@@ -106,8 +106,10 @@ A Markdown file opens as it reads. Double-click in it to edit it there, and pres
 Code blocks have a button that copies them; while editing a long file, only those near the caret do.
 
 Live edits a file as it reads. It hides marks like `**` until the caret is at them, and changes
-nothing you don't type. Return goes on with a list and Tab moves an item in. Tables, images and HTML
-show as their source, and links can't be followed there yet.
+nothing you don't type. Return goes on with a list and Tab moves an item in. Tables,
+images, Mermaid diagrams and HTML are drawn, and show their source while the caret is in it; those
+inside lists and quotes always show it, as do all in a file too long for typing to keep up. Links in the text can't be followed there yet. There are
+pages to try in [examples/markdown](examples/markdown).
 
 The preview shows unsaved text too, with tables, coloured code and Mermaid diagrams. Links lead to
 files, lines and headings in the folder, or to the browser. Cmd-F works in it.

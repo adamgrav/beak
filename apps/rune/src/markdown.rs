@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use rune::image::Image;
-use rune::{El, ImageCache, ScrollSpec, TextStyle, Tx, col, row};
+use rune::{El, ElementInfo, ImageCache, ScrollSpec, TextHit, TextStyle, Tx, col, row};
 use rune_kit::markdown::{Dialect, Highlight, InputEdit, InputTransform, MissingImage, Rendered};
 use rune_kit::{CopyButton, CopyButtonState, Kit, Markdown, MarkdownStyle};
 
@@ -236,6 +236,22 @@ fn source_of(
     }
 }
 
+/// Where in `text` the place `hit` is from, which is in `block`, drawn in what `under` names.
+fn source_at(
+    text: &str,
+    block: Range<usize>,
+    under: Option<&str>,
+    hit: &TextHit,
+    all: &[ElementInfo],
+) -> Option<usize> {
+    let shown = all.iter().find(|e| e.path == hit.path())?.text.as_deref()?;
+    let before = all.iter().take_while(|e| e.path != hit.path());
+    let same = before.filter(|e| {
+        e.text.as_deref() == Some(shown) && under.is_none_or(|k| e.path.split('/').any(|p| p == k))
+    });
+    source_of(text, block, shown, same.count(), hit.offset())
+}
+
 /// The code blocks' copy buttons.
 #[derive(Clone, Default)]
 pub struct Copies {
@@ -395,6 +411,15 @@ fn html(text: &str) -> Vec<InputEdit> {
     edits
 }
 
+/// `text` with its tags read as Markdown.
+pub fn without_html(text: &str) -> String {
+    let mut out = text.to_owned();
+    for e in html(text).into_iter().rev() {
+        out.replace_range(e.range, &e.replacement);
+    }
+    out
+}
+
 fn transform(text: &str) -> InputTransform {
     let front = front_matter(text).map(|n| text[..n].to_owned());
     let key = front.clone();
@@ -473,18 +498,13 @@ impl Buffer {
 }
 
 /// The file `b` as it reads.
-pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
-    let text = &b.edit.text;
-    let selected = b.edit.range();
-    let marks = s.buffers.marks.found(selected);
-    let marks = marks.map(|(hit, on)| (vec![hit], Highlight::new().current_match(on)));
+/// `text`, from the file in `b`, as it reads.
+pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
     let (images, root, from) = (s.images.clone(), s.edits.root.clone(), b.path.clone());
     let (copies, kit) = (s.copies.clone(), k.clone());
-    let page = Markdown::new(text.as_str())
+    Markdown::new(text)
         .style(style(k))
-        .block_keys(block_keys(text, &b.live.page(text, k).blocks))
         .input_transform(transform(text))
-        .highlights(marks)
         .images(move |src| {
             // Fetching one would tell its server that the file was opened.
             let local = scheme(src).is_none() && !src.starts_with("//");
@@ -513,8 +533,17 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         .code_frame_key(s.copies.copied())
         .on_link_tx(|s: &mut State, link, tx| s.follow(link, tx))
         .tasks_read_only()
+}
+
+pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
+    let text = &b.edit.text;
+    let selected = b.edit.range();
+    let marks = s.buffers.marks.found(selected);
+    let marks = marks.map(|(hit, on)| (vec![hit], Highlight::new().current_match(on)));
+    let page = reader(s, b, text, k)
+        .block_keys(block_keys(text, &b.live.page(text, k).blocks))
+        .highlights(marks)
         .selectable(true)
-        .scroll_wide(true)
         .build(k)
         .key("text");
     let scroll = b.preview_scroll.clone();
@@ -587,15 +616,8 @@ impl State {
                         .copied()
                         .filter(|_| key.is_some())
                         .unwrap_or(text.len());
-                    let element = all.iter().find(|e| e.path == hit.path());
-                    let at = element.and_then(|e| e.text.as_deref()).and_then(|shown| {
-                        let before = all.iter().take_while(|e| e.path != hit.path());
-                        let same = before.filter(|e| {
-                            e.text.as_deref() == Some(shown)
-                                && key.is_none_or(|(_, k)| e.path.split('/').any(|p| p == k))
-                        });
-                        source_of(text, start..end, shown, same.count(), hit.offset())
-                    });
+                    let under = key.map(|(_, key)| key.as_str());
+                    let at = source_at(text, start..end, under, &hit, all);
                     b.shown = As::Live;
                     b.edit.set_caret(at.unwrap_or(start));
                     b.edit.focused = true;
@@ -617,6 +639,25 @@ impl State {
                 });
             },
         );
+    }
+
+    /// Edits the source of a block that is drawn in the page, from where it was pressed.
+    pub fn edit_drawn(&mut self, under: String, block: Range<usize>, into: usize, tx: &mut Tx) {
+        let Some(point) = tx.press_point() else {
+            return;
+        };
+        let (x, y) = (point.window_x, point.window_y);
+        tx.text_at_in(under.clone(), x, y, true, move |_: &mut State, hit, tx| {
+            tx.read_elements(move |s: &mut State, all, _| {
+                let Some(b) = s.buffers.current_mut() else {
+                    return;
+                };
+                let text = &b.edit.text;
+                let at = hit.and_then(|hit| source_at(text, block, Some(&under), &hit, all));
+                b.edit.set_caret(at.unwrap_or(into));
+                b.edit.focused = true;
+            });
+        });
     }
 
     /// Shows the page being edited as it reads, at the same place.
@@ -678,14 +719,6 @@ impl State {
 mod tests {
     use super::*;
 
-    fn apply(text: &str) -> String {
-        let mut out = text.to_owned();
-        for e in html(text).into_iter().rev() {
-            out.replace_range(e.range, &e.replacement);
-        }
-        out
-    }
-
     #[test]
     fn links_stay_in_the_folder() {
         let to = |from, to| resolve(from, to);
@@ -723,20 +756,22 @@ mod tests {
     #[test]
     fn reads_html_as_markdown() {
         assert_eq!(
-            apply("<p align=\"center\">\n    <img width='90' src=\"a b.png\" alt=\"[x]\">\n</p>\n"),
+            without_html(
+                "<p align=\"center\">\n    <img width='90' src=\"a b.png\" alt=\"[x]\">\n</p>\n"
+            ),
             "\n![x](<a b.png#width=90>)\n\n\n\n"
         );
         assert_eq!(
-            apply("<a href=\"x\"><b>y</b></a> <br/>"),
+            without_html("<a href=\"x\"><b>y</b></a> <br/>"),
             "[**y**](<x>) \\\n"
         );
-        assert_eq!(apply("a <!-- b\nc --> d"), "a  d");
+        assert_eq!(without_html("a <!-- b\nc --> d"), "a  d");
         for same in [
             "`<b>` Vec<T> <https://a> 1 < 2",
             "```\n<b>\n```\n",
             "<unknown>",
         ] {
-            assert_eq!(apply(same), same);
+            assert_eq!(without_html(same), same);
         }
     }
 
