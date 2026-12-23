@@ -49,3 +49,7 @@ Release builds, 23 December 2026. Medians of three or four launches.
   visible window. The two methods are not directly comparable.
 - Rune's slow start on the large repository is mostly `DiffState` measuring the length of every
   line before the first frame. Loading full texts only when needed might avoid it; untested.
+
+## Licence
+
+MIT. Icons taken from Pierre keep their own terms: see `apps/rune/src/icons/LICENSES.md`.
