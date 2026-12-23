@@ -27,12 +27,15 @@ fn base(k: &Kit) -> DiffView<State> {
 }
 
 pub fn changes(s: &State, k: &Kit) -> El {
-    let (header_kit, row_kit) = (k.clone(), k.clone());
+    let (header_kit, row_kit, find_kit) = (k.clone(), k.clone(), k.clone());
     base(k)
         .syntax_theme(theme::syntax(k))
         .fold_row(FoldRow::LineInfo)
         .scroll_bar(true)
         .on_edit(State::on_edit)
+        .text_highlights(move |s: &State, file, at| {
+            s.diff_find.highlights(&s.diff, file, at, &find_kit)
+        })
         .file_header(move |s: &State, file, collapsed| header(s, file, collapsed, &header_kit))
         .decorate_row(move |s: &State, meta, el| match meta.kind {
             DiffRowKind::Gap(gap) => fold_bar(s, meta.file, gap, &row_kit),

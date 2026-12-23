@@ -117,20 +117,27 @@ impl State {
         };
         let matcher = field.and_then(Field::matcher).transpose();
         self.find.error = matcher.as_ref().err().cloned();
-        self.buffers.marks.matcher = matcher.ok().flatten();
+        let matcher = matcher.ok().flatten();
+        if self.screen == Screen::Changes {
+            self.diff_find.set(matcher);
+            return;
+        }
+        self.buffers.marks.matcher = matcher;
         self.buffers.mark();
     }
 
-    pub fn open_find(&mut self, _: &mut Tx) {
-        let selected = self.selected_text();
-        let Some(b) = self
-            .buffers
-            .current()
-            .filter(|_| self.screen != Screen::Changes)
-        else {
-            return;
+    pub fn open_find(&mut self, tx: &mut Tx) {
+        let selected = if self.screen == Screen::Changes {
+            self.diff_find.origin = self.diff.visible_rows().start;
+            let selected = tx.text_selection().map(|s| s.text.clone());
+            selected.filter(|s| !s.is_empty() && !s.contains('\n'))
+        } else {
+            let Some(b) = self.buffers.current() else {
+                return;
+            };
+            self.find.origin = b.edit.range().0;
+            self.selected_text()
         };
-        self.find.origin = b.edit.range().0;
         self.find.open = true;
         self.buffers.blur();
         self.search.blur();
@@ -139,7 +146,7 @@ impl State {
     }
 
     pub fn open_replace(&mut self, tx: &mut Tx) {
-        self.find.replacing = true;
+        self.find.replacing |= self.screen != Screen::Changes;
         self.open_find(tx);
     }
 
@@ -199,18 +206,24 @@ impl State {
 
     /// Goes to the next match, or the previous one.
     pub fn find_next(&mut self, forward: bool, tx: &mut Tx) {
-        if self.screen == Screen::Changes {
-            return;
-        }
         if !self.find.open {
+            self.diff_find.origin = self.diff.visible_rows().start;
             self.find.open = true;
             self.look();
+        }
+        if self.screen == Screen::Changes {
+            self.step_in_diff(forward, tx);
+            return;
         }
         self.buffers.step(forward, tx);
     }
 
     fn find_changed(&mut self, tx: &mut Tx) {
         self.look();
+        if self.screen == Screen::Changes {
+            self.step_in_diff(true, tx);
+            return;
+        }
         let origin = self.find.origin;
         if let Some(b) = self.buffers.current_mut() {
             b.edit.set_caret(origin.min(b.edit.text.len()));
@@ -218,17 +231,27 @@ impl State {
         self.buffers.step(true, tx);
     }
 
-    fn close_find(&mut self) {
+    fn close_find(&mut self, tx: &mut Tx) {
         self.find.open = false;
+        self.find.blur();
         self.look();
-        self.buffers.focus();
+        self.focus_editor(tx);
     }
 }
 
-/// The find bar, over the top right corner of the editor.
+/// The find bar, over the top right corner of the editor or the diff.
 pub fn bar(s: &State, k: &Kit) -> Option<El> {
-    let b = s.buffers.current().filter(|_| s.find.open)?;
-    let marks = &s.buffers.marks;
+    if !s.find.open {
+        return None;
+    }
+    let in_diff = s.screen == Screen::Changes;
+    let (current, count) = if in_diff {
+        s.diff_find.count(&s.diff)
+    } else {
+        let marks = &s.buffers.marks;
+        let selection = s.buffers.current()?.edit.range();
+        (marks.current(selection), marks.hits.len())
+    };
     let mut bar = FindBar::new(&s.find.field.edit)
         .label("Find in file")
         .placeholder("Find")
@@ -240,14 +263,14 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
             |s| &mut s.find.field,
             State::find_changed,
         ))
-        .matches(marks.current(b.edit.range()), marks.hits.len())
+        .matches(current, count)
         .on_edit(|s: &mut State| &mut s.find.field.edit)
         .on_change(State::find_changed)
         .on_step(|s: &mut State, forward, tx| s.find_next(forward, tx))
-        .on_close(|s: &mut State, _: &mut Tx| s.close_find())
+        .on_close(|s: &mut State, tx: &mut Tx| s.close_find(tx))
         // Straight to the other field, past the buttons.
-        .on_key(|s: &mut State, ev, _: &mut Tx| {
-            let other = ev.key == Key::Tab && !ev.mods.shift && s.find.replacing;
+        .on_key(move |s: &mut State, ev, _: &mut Tx| {
+            let other = ev.key == Key::Tab && !ev.mods.shift && s.find.replacing && !in_diff;
             if other {
                 s.find.field.edit.focused = false;
                 let with = &mut s.find.with;
@@ -267,7 +290,9 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
         .px(0.0)
         .py(0.0)
         .border_sides([0.0; 4], Color::TRANSPARENT);
-    let replacing = s.find.replacing;
+    let replacing = s.find.replacing && !in_diff;
+    // Clear of the buttons on the header of a file.
+    let top = if in_diff { 52.0 } else { 8.0 };
     let fields = col()
         .key("fields")
         .grow(1.0)
@@ -277,14 +302,14 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
         .children(replacing.then(|| replace_row(s, k)));
     let card = row()
         .key("find")
-        .pin(None, Some(8.0), Some(20.0), None)
+        .pin(None, Some(top), Some(20.0), None)
         .w(480.0)
         .padding(4.0)
         .gap(2.0)
         .radius(k.radius.md)
         .fill(k.c.surface_raised)
         .border(0.5, k.c.border_base)
-        .child(expander(replacing, |s| s.find.replacing ^= true))
+        .children((!in_diff).then(|| expander(replacing, |s| s.find.replacing ^= true)))
         .child(fields);
     Some(k.elevate(card, &k.elevation.floating))
 }
@@ -327,7 +352,7 @@ fn replace_row(s: &State, k: &Kit) -> El {
             match ev.key {
                 Key::Enter if ev.mods.cmd => s.replace_all(),
                 Key::Enter => s.replace_one(tx),
-                Key::Escape => s.close_find(),
+                Key::Escape => s.close_find(tx),
                 Key::Tab if ev.mods.shift => {
                     s.find.with.focused = false;
                     s.find.field.focus(None);

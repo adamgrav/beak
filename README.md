@@ -29,7 +29,7 @@ just bench ~/some/repo
 | Cmd-Shift-O | Open a folder in a new window |
 | Cmd-P | Go to a file by part of its name; `name:12` goes to a line |
 | Ctrl-G | Go to a line |
-| Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file, next, previous |
+| Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file or the diff, next, previous |
 | Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
 | Cmd-Shift-V | Show a Markdown file as it reads, or its source |
@@ -97,12 +97,14 @@ Changes on disk show by themselves, with unsaved edits kept. The buttons on a fi
 stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
 
 - The diff lists staged changes first. They can't be edited there: a double click opens the file.
+- Finding looks through the lines on show: not in folds and collapsed files, and up to 10,000
+  matches. A match in a long line may be past the edge, as the diff can't be scrolled to it.
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
   unsaved edits to those files, and refuses while a file has conflicts.
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
 - Git runs the repository's hooks, and what it says when a commit fails is shown.
 
-Not there yet: pushing and pulling, and finding text inside the diff.
+Not there yet: pushing and pulling.
 
 ## Measurements
 

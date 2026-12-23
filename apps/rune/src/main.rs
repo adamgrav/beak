@@ -3,6 +3,7 @@
 mod buffers;
 mod changes;
 mod commands;
+mod diff_find;
 mod edit;
 mod files;
 mod find;
@@ -34,6 +35,7 @@ use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
 
 use buffers::Buffers;
+use diff_find::DiffFind;
 use edit::{Edits, Then};
 use find::Find;
 use graph::Graph;
@@ -98,6 +100,7 @@ struct State {
     edits: Edits,
     sidebar: PaneState,
     terminals: Terminals,
+    diff_find: DiffFind,
 }
 
 impl State {
@@ -135,6 +138,7 @@ impl State {
             edits: Edits::default(),
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
             terminals: Terminals::default(),
+            diff_find: DiffFind::default(),
         };
         s.diff.set_mode(DiffMode::Split);
         let Some(folder) = folder else {
@@ -203,6 +207,7 @@ impl State {
             if self.stale {
                 self.fill_diff();
             }
+            self.look();
             return;
         }
         if before == Screen::Changes {
@@ -399,7 +404,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(changes::changes(s, &k)),
+                    .child(changes::changes(s, &k))
+                    .children(find::bar(s, &k)),
             ),
     };
     let main = col()
