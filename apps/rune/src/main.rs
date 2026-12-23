@@ -16,6 +16,7 @@ mod search;
 mod sidebar;
 mod source;
 mod sync;
+mod terminal;
 mod theme;
 mod work;
 
@@ -41,6 +42,7 @@ use markdown::{Images, is_markdown};
 use palette::Palette;
 use search::Search;
 use source::{Shown, Source};
+use terminal::Terminals;
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
 use work::Worker;
 
@@ -95,6 +97,7 @@ struct State {
     colors: Rc<Colors>,
     edits: Edits,
     sidebar: PaneState,
+    terminals: Terminals,
 }
 
 impl State {
@@ -131,6 +134,7 @@ impl State {
             colors: Rc::new(Colors::new(&[])),
             edits: Edits::default(),
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
+            terminals: Terminals::default(),
         };
         s.diff.set_mode(DiffMode::Split);
         let Some(folder) = folder else {
@@ -373,6 +377,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             none.to_owned()
         })
     });
+    let (width, height) = cx.window_size();
+    let panel_h = s.terminals.shown_height(height - BAR_H);
     let main = match message {
         Some(m) => col()
             .w_full()
@@ -380,9 +386,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .padding(48.0)
             .child(text(m).font(k.ty.ui).color(k.c.text_muted)),
         None if s.screen != Screen::Changes => {
-            let (width, height) = cx.window_size();
             let side = RAIL_W + s.sidebar.shown_width();
-            buffers::editor(s, [width - side, height - BAR_H], &k)
+            buffers::editor(s, [width - side, height - BAR_H - panel_h], &k)
         }
         None => col()
             .w_full()
@@ -397,6 +402,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(changes::changes(s, &k)),
             ),
     };
+    let main = col()
+        .w_full()
+        .h_full()
+        .child(col().key("main").w_full().grow(1.0).min_h(0.0).child(main))
+        .children(s.terminals.open.then(|| terminal::panel(s, panel_h, &k)));
     let body = SplitView::new(main)
         .sidebar(
             &s.sidebar,
@@ -424,6 +434,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
+        .on_paste(|s: &mut State, text, _| s.paste_in_terminal(text))
         .child(bar)
         .child(body)
         .children(palette::view(s, &k))
@@ -443,7 +454,7 @@ fn app(folder: Option<PathBuf>) -> App<State> {
         on_key: Some(commands::on_key),
         setup: Some(State::start),
         poll: Some(|s: &mut State, _, tx: &mut Tx| {
-            let any = s.poll();
+            let any = s.poll() | s.poll_terminals(tx);
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }
@@ -465,6 +476,7 @@ fn app(folder: Option<PathBuf>) -> App<State> {
     commands::menu_items()
         .fold(app, App::menu_item)
         .chrome(chrome)
+        .on_ime(|s, ime, _| s.terminal_ime(ime))
         .on_focus(|s, on, _| {
             if on {
                 s.look_outside();

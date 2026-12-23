@@ -27,7 +27,7 @@ const fn command(
 
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 
-static COMMANDS: [Command; 24] = [
+static COMMANDS: [Command; 26] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -55,6 +55,10 @@ static COMMANDS: [Command; 24] = [
     }),
     // Without an item of our own for these keys, macOS closes the window instead.
     command("File", "Close Tab", "mod+w", |s, tx| {
+        if s.terminals.focused {
+            s.hide_terminal(tx);
+            return;
+        }
         let open = s.buffers.current().map(|b| b.path.clone());
         match open {
             Some(path) if s.screen != Screen::Changes => s.close_tab(path, tx),
@@ -94,6 +98,8 @@ static COMMANDS: [Command; 24] = [
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {
         s.sidebar.toggle();
     }),
+    command("View", "Terminal", "ctrl+`", State::toggle_terminal),
+    command("View", "New Terminal", "ctrl+shift+`", State::new_terminal),
     command("View", "Edit in Diff", "mod+e", |s, tx| {
         if s.screen == Screen::Changes {
             let file = s.diff.editing().unwrap_or(s.diff.visible_file());
@@ -120,9 +126,15 @@ impl Command {
 
 pub fn menu_items() -> impl Iterator<Item = MenuItem<State>> {
     COMMANDS.iter().map(|c| {
-        MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx))
+        let item = MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx))
             .menu(c.menu)
-            .key_equivalent(c.keys.parse().expect("a valid shortcut"))
+            .key_equivalent(c.keys.parse().expect("a valid shortcut"));
+        // The terminal has a use for most of these.
+        if c.keys.starts_with("ctrl") {
+            item.keys_first()
+        } else {
+            item
+        }
     })
 }
 

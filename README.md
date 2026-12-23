@@ -34,6 +34,7 @@ just bench ~/some/repo
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
 | Cmd-Shift-V | Show a Markdown file as it reads, or its source |
 | Cmd-B | Show or hide the sidebar |
+| Ctrl-\`, Ctrl-Shift-\` | Show or hide the terminal, open another one |
 | Cmd-S, Cmd-Shift-S, Cmd-Option-S | Save the file being edited, under another name, or all of them |
 | Cmd-W, Cmd-Shift-W | Close the tab, the window |
 | Cmd-Enter | Commit, in the message box |
@@ -56,6 +57,16 @@ them out.
 - Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
   selection can't span lines. Whole files have no such limit.
 - Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
+
+## Terminal
+
+The panel below the editor runs your login shell in the open folder, on the terminal of
+[Alacritty](https://github.com/alacritty/alacritty). Drag its top edge to resize it. Cmd-K clears it,
+Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
+
+- Hidden terminals keep running, also when the window changes to another folder.
+- Closing a window ends its terminals without asking, whatever runs in them.
+- It scrolls back 10,000 lines. Links can't be clicked, and there is no search.
 
 ## Replacing
 
@@ -91,7 +102,7 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
 - Git runs the repository's hooks, and what it says when a commit fails is shown.
 
-Not there yet: pushing and pulling, a terminal, and finding text inside the diff.
+Not there yet: pushing and pulling, and finding text inside the diff.
 
 ## Measurements
 

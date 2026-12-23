@@ -120,6 +120,8 @@ impl State {
         new.sidebar = std::mem::replace(&mut self.sidebar, rune_kit::PaneState::new(0.0));
         new.sidebar.set_open(true);
         new.titled = std::mem::take(&mut self.titled);
+        // What runs in them goes on.
+        new.terminals = std::mem::take(&mut self.terminals);
         let waker = self.waker.take();
         *self = new;
         if let Some(waker) = waker {
