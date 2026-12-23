@@ -6,18 +6,20 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use rune::image::Image;
-use rune::{Cursor, El, ElementInfo, ImageCache, TextHit, TextStyle, Tx, col, el, icon, row};
+use rune::{El, ElementInfo, ImageCache, TextHit, TextStyle, Tx, col, el, row};
 use rune_kit::markdown::{Dialect, InputEdit, InputTransform, MissingImage, Rendered};
 use rune_kit::{CopyButton, CopyButtonState, Kit, Markdown, MarkdownStyle, Preview};
 
 use crate::buffers::{As, Buffer, floor};
 use crate::edit::Ask;
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{State, icons, live};
+use crate::{State, live};
 
 pub const WIDTH: f32 = 780.0;
 /// The lines of a table.
-const LINE: &str = "#3f3f3f";
+pub const LINE: &str = "#4f4f4f";
+/// Between the cells of a table.
+pub const RULES: &str = "#343434";
 /// The bar beside a quote.
 pub const QUOTE: &str = "#5c5c5c";
 /// A checkbox's outline and size.
@@ -198,7 +200,7 @@ fn headings(text: &str) -> Vec<(usize, String)> {
 
 /// Where in `text` the character at `offset` of what an element shows is from. `nth` tells it
 /// from others in `block` that show the same.
-fn source_of(
+pub fn source_of(
     text: &str,
     block: Range<usize>,
     shown: &str,
@@ -424,7 +426,7 @@ fn transform(text: &str) -> InputTransform {
     .key(key)
 }
 
-fn style(k: &Kit) -> MarkdownStyle {
+pub fn style(k: &Kit) -> MarkdownStyle {
     let font = |size: f32, line_height: f32, weight: f32| TextStyle {
         size,
         line_height,
@@ -456,7 +458,8 @@ fn style(k: &Kit) -> MarkdownStyle {
         .rule(hex(SEPARATOR))
         .diagram_surface(hex(BG), hex(LINE), hex(PANEL))
         .table_outline(Some(hex(LINE)))
-        .table_rules(hex(LINE))
+        .table_rules(hex(RULES))
+        .table_column_rules(Some(hex(RULES)))
         .quote(hex(QUOTE), 3.0, 13.0, hex(TEXT))
         .task_checkbox(
             BOX,
@@ -484,7 +487,7 @@ fn style(k: &Kit) -> MarkdownStyle {
 /// `text`, from the file in `b`, as it reads.
 pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
     let (images, root, from) = (s.images.clone(), s.edits.root.clone(), b.path.clone());
-    let (copies, kit, editable) = (s.copies.clone(), k.clone(), b.locked.is_none());
+    let (copies, kit) = (s.copies.clone(), k.clone());
     Markdown::new(text)
         .style(style(k))
         .input_transform(transform(text))
@@ -500,23 +503,10 @@ pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
                 s.zoom.reset();
                 s.enlarged = Some((image.clone(), alt.clone()));
             });
-            // Pressing it is for what the picture is in, which goes to its source.
-            let pencil = row()
-                .w(28.0)
-                .h(28.0)
-                .center()
-                .radius(6.0)
-                .fill(hex(PANEL))
-                .border(1.0, hex(LINE))
-                .cursor(Cursor::Pointer)
-                .group_opacity(0.0, 1.0)
-                .pin(None, Some(8.0), Some(8.0), None)
-                .child(icon(&icons::PENCIL, 16.0).color(hex(TEXT)));
             let asked = frame.src.rsplit_once("#width=");
             let asked = asked.and_then(|(_, w)| w.parse::<f32>().ok());
             let own = frame.image.intrinsic_size().map(|[w, _]| w);
-            let framed = col().w_full().hover_group().child(el);
-            let framed = framed.children(editable.then_some(pencil));
+            let framed = col().w_full().child(el);
             row().w_full().child(match asked.or(own) {
                 Some(width) => framed.max_w(width),
                 None => framed,

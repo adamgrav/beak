@@ -16,6 +16,7 @@ use rune_kit::syntax::Highlighter;
 use rune_markdown::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
 use crate::buffers::Buffer;
+use crate::cells::{self, Place};
 use crate::files::shown;
 use crate::markdown::{self, BOX, OUTLINE, QUOTE, WIDTH, front_matter, without_html};
 use crate::theme::{self, BG, CODE_CHAR_W, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
@@ -67,6 +68,8 @@ struct Drawn {
     stays: bool,
     /// Where the caret goes in it, unless a place in it was pressed.
     into: usize,
+    /// Whether it is a table, to edit a cell at a time.
+    table: bool,
 }
 
 impl Drawn {
@@ -229,7 +232,7 @@ struct Reader<'a> {
 }
 
 impl Page {
-    fn new(text: &str, k: &Kit) -> Page {
+    pub fn new(text: &str, k: &Kit) -> Page {
         let starts = text.match_indices('\n').map(|(i, _)| i + 1);
         let mut page = Reader {
             text,
@@ -568,7 +571,13 @@ impl Reader<'_> {
                 Tag::CodeBlock(_) => (line_end(self.text, range.start) + 1).min(range.end),
                 _ => range.start,
             };
-            self.page.drawn.push(Drawn { range, stays, into });
+            let table = matches!(o.tag, Tag::Table(_));
+            self.page.drawn.push(Drawn {
+                range,
+                stays,
+                into,
+                table,
+            });
         }
     }
 
@@ -883,6 +892,52 @@ impl Page {
     }
 
     /// Where the caret goes in a drawn block, if that is the line below or above `at`.
+    /// The table that `at` is in.
+    pub fn table_at(&self, at: usize) -> Option<Range<usize>> {
+        let mut tables = self.drawn.iter().filter(|d| d.table).map(|d| &d.range);
+        tables.find(|r| r.start <= at && at <= r.end).cloned()
+    }
+
+    /// The cell of `table` that `at` is in, and the place in it that is nearest.
+    fn cell_at(&self, table: &Range<usize>, at: usize) -> (usize, usize, Place) {
+        if at >= table.end {
+            return (usize::MAX, usize::MAX, Place::End);
+        }
+        let before = &self.text[table.start..at];
+        let line = before.matches('\n').count();
+        let row = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+        let pipes = row.matches('|').count() - row.matches("\\|").count();
+        let place = if at == table.start {
+            Place::Start
+        } else {
+            Place::End
+        };
+        (line - usize::from(line > 0), pipes.saturating_sub(1), place)
+    }
+
+    /// Where the caret goes from `block` on its way up or down.
+    pub fn beside(&self, block: Range<usize>, down: bool) -> Option<usize> {
+        if down {
+            let next = (block.end + 1).min(self.text.len());
+            return Some(self.settle(next, Some(&Key::Right)));
+        }
+        let at = block.start.checked_sub(1)?;
+        Some(self.settle(at, None)).filter(|at| *at < block.start)
+    }
+
+    /// Whether it is text with nothing that takes a line of its own.
+    pub fn is_prose(&self) -> bool {
+        self.drawn.is_empty() && self.fills.is_empty() && self.markers.is_empty()
+    }
+
+    pub fn spans(&self) -> Vec<Span> {
+        self.spans.clone()
+    }
+
+    pub fn strikes(&self) -> Vec<(usize, usize, Option<Color>)> {
+        self.struck.iter().map(|r| (r.start, r.end, None)).collect()
+    }
+
     fn enter_drawn(&self, at: usize, down: bool) -> Option<usize> {
         let near = if down {
             line_end(&self.text, at) + 1
@@ -900,7 +955,7 @@ impl Page {
     }
 
     /// The marks to leave out while `selected` is, and those to show as something else.
-    fn hidden(&self, selected: Option<(usize, usize)>) -> (Vec<Range<usize>>, Vec<Shown>) {
+    pub fn hidden(&self, selected: Option<(usize, usize)>) -> (Vec<Range<usize>>, Vec<Shown>) {
         let near = |m: &&Mark| {
             let touches = |(a, b): (usize, usize)| a <= m.near.end && m.near.start <= b;
             !selected.is_some_and(touches)
@@ -1072,14 +1127,23 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         let key = format!("drawn-{i}");
         let (under, range, into) = (key.clone(), d.range.clone(), d.into);
         let known = b.live.heights.borrow().get(&source).copied();
-        let reads = markdown::reader(s, b, &source, k);
         let start = d.range.start;
-        let reads = if b.locked.is_none() {
-            reads.on_task_tx(move |s: &mut State, _, at, _, _| s.toggle_task(start + at))
-        } else {
-            reads
+        let shown = cells::Shown {
+            block: range.clone(),
+            key: &key,
+            names: &page.names,
         };
-        let reads = reads.build(k);
+        let table = d.table.then(|| cells::view(s, b, &shown, k)).flatten();
+        let is_table = table.is_some();
+        let reads = table.unwrap_or_else(|| {
+            let reads = markdown::reader(s, b, &source, k);
+            let reads = if b.locked.is_none() {
+                reads.on_task_tx(move |s: &mut State, _, at, _, _| s.toggle_task(start + at))
+            } else {
+                reads
+            };
+            reads.build(k)
+        });
         let heights = b.live.heights.clone();
         let reads = col().w_full().child(reads.w_full());
         let reads = reads.on_layout_tx(move |_: &mut State, [_, _, _, height], tx| {
@@ -1094,14 +1158,14 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             }
             heights.insert(source.clone(), height);
         });
-        let block =
-            col()
-                .key(key)
-                .w_full()
-                .child(reads)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.edit_drawn(under.clone(), range.clone(), into, tx);
-                });
+        let block = col().key(key).w_full().child(reads);
+        let block = if is_table {
+            block
+        } else {
+            block.on_press(move |s: &mut State, tx: &mut Tx| {
+                s.edit_drawn(under.clone(), range.clone(), into, tx);
+            })
+        };
         let at = if source_shows(d) {
             d.range.end
         } else {
@@ -1250,7 +1314,7 @@ fn delete_back(edit: &mut TextEdit, page: &Page) -> bool {
     if a != line.start || before == 0 || !text[before..a].contains("\n\n") {
         return false;
     }
-    if page.raw_at(before) && line.is_empty() {
+    if page.raw_at(before) && (line.is_empty() || page.table_at(before).is_some()) {
         edit.set_caret(before);
     } else if page.raw_at(before) {
         return false;
@@ -1291,6 +1355,9 @@ fn indent(edit: &mut TextEdit, out: bool) -> bool {
 impl State {
     /// Follows a link or ticks a checkbox. Where the caret is, they are text.
     fn press_page(&mut self, press: &InputPress, tx: &mut Tx) -> bool {
+        if let Some(b) = self.buffers.current_mut() {
+            b.cell = None;
+        }
         let Some(b) = self.buffers.current() else {
             return false;
         };
@@ -1379,6 +1446,11 @@ impl State {
         }
         let key = went.as_ref().map(|ev| &ev.key);
         let to = page.settle(at, key);
+        if let Some(table) = page.table_at(to).filter(|_| b.locked.is_none()) {
+            let (r, c, place) = page.cell_at(&table, to);
+            self.edit_cell(table.start, r, c, place);
+            return;
+        }
         if to == at {
             return;
         }
@@ -1391,6 +1463,10 @@ impl State {
     }
 
     fn live_key(&mut self, ev: &KeyEvent) -> bool {
+        // A cell has its own.
+        if self.buffers.current().is_some_and(|b| b.cell.is_some()) {
+            return false;
+        }
         let m = ev.mods;
         if ev.key == Key::Escape && !self.find.open {
             self.buffers.blur();
@@ -1416,8 +1492,13 @@ impl State {
                 let into = page
                     .enter_drawn(from, ev.key == Key::Down)
                     .filter(|_| from == to);
-                if let Some(at) = into {
-                    b.edit.set_caret(at);
+                if let Some((at, table)) = into.map(|at| (at, page.table_at(at))) {
+                    if let Some(table) = table {
+                        let (r, c, place) = page.cell_at(&table, at);
+                        self.edit_cell(table.start, r, c, place);
+                    } else {
+                        b.edit.set_caret(at);
+                    }
                 }
                 return into.is_some();
             }
@@ -1435,7 +1516,14 @@ impl State {
             }
             Key::Backspace => {
                 let page = b.live.page(&b.edit.text, &theme::kit());
-                delete_back(&mut b.edit, &page)
+                let done = delete_back(&mut b.edit, &page);
+                let (from, to) = b.edit.range();
+                let table = page.table_at(from).filter(|t| from == to && t.end == from);
+                if let Some(table) = table.filter(|_| done && b.edit.text == page.text) {
+                    self.edit_cell(table.start, usize::MAX, usize::MAX, Place::End);
+                    return true;
+                }
+                done
             }
             Key::Tab => {
                 if !indent(&mut b.edit, m.shift) && !m.shift {

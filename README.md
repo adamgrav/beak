@@ -119,10 +119,14 @@ within a paragraph are joined, so Return starts a new paragraph, or goes on with
 and Shift-Return breaks the line. Tab moves a list item in. Click a checkbox to tick it, and a link
 to follow it to a file, line or heading in the folder, or to the browser.
 
-Tables, images, Mermaid diagrams and HTML are drawn, and show their source while the caret is in it.
-So do lists, quotes and paragraphs that contain them. In a file too long for typing to keep up they
-always show it. Click an image to see it large, or the pencil in its corner to edit it. Code blocks
-have a button that copies them; in a long file, only those near the caret do.
+Click a cell of a table to edit it. Tab and Return go on to the next cell and the row below, and make
+a row at the end. The bars beside a table add a column or row; right-click a cell to move, align or
+delete one. Only the cells that you change are written differently.
+
+Images, Mermaid diagrams and HTML are drawn, and show their source while the caret is in it. So do
+lists, quotes and paragraphs that contain them or a table. In a file too long for typing to keep up
+they always show it. Click an image to see it large. Code blocks have a button that copies them; in
+a long file, only those near the caret do.
 
 There are pages to try in [examples/markdown](examples/markdown).
 

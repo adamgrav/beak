@@ -1,7 +1,7 @@
 # Tables
 
-Click a cell to edit its source at that place. Press Down from the line above to go in with the
-keyboard, and move out to see the table again.
+Click a cell to edit it, or press Down from the line above. Tab and Return go on to other cells. Move
+the pointer over a table to add a column or row, and right-click a cell for more.
 
 ## Alignment
 

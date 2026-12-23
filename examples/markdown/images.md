@@ -1,6 +1,6 @@
 # Images
 
-Click a picture to see it large. The pencil in its corner shows its source above it, to edit.
+Click a picture to see it large. Press Down from the line above to edit its source.
 
 ## A PNG
 

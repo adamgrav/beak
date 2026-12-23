@@ -1,6 +1,7 @@
 //! The repository's files and changes in `rune-kit`'s tree, editor and diff, dressed in Pierre's
 //! dark palette.
 mod buffers;
+mod cells;
 mod changes;
 mod commands;
 mod diff_find;
@@ -19,6 +20,7 @@ mod sidebar;
 mod source;
 mod start;
 mod sync;
+mod table;
 mod terminal;
 mod theme;
 mod windows;

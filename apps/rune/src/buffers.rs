@@ -10,7 +10,7 @@ use crate::edit::{Edits, Then, dot};
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, icons, lang, live, markdown};
+use crate::{Screen, State, cells, icons, lang, live, markdown};
 
 pub const TABS_H: f32 = 36.0;
 
@@ -27,6 +27,8 @@ pub struct Buffer {
     scroll: CodeLayoutHandle,
     pub shown: As,
     pub live: live::Cache,
+    /// The table cell that is being edited, in place of the text around it.
+    pub cell: Option<cells::Editing>,
     pub live_scroll: Rc<Cell<f32>>,
 }
 
@@ -56,6 +58,7 @@ impl Buffer {
                 As::Source
             },
             live: live::Cache::default(),
+            cell: None,
             live_scroll: Rc::default(),
         }
     }
@@ -63,6 +66,9 @@ impl Buffer {
     /// Lets it be typed in, unless it is a page that nobody has clicked in yet. That is to be read
     /// first.
     pub fn focus(&mut self) {
+        if self.cell.is_some() {
+            return;
+        }
         let unread = self.shown == As::Page && self.edit.range() == (0, 0);
         self.edit.focused = !unread || self.edit.text.trim().is_empty();
     }
@@ -204,6 +210,7 @@ impl Buffers {
     pub fn blur(&mut self) {
         for b in &mut self.open {
             b.edit.focused = false;
+            b.cell = None;
         }
     }
 
