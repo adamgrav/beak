@@ -475,10 +475,15 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
             ("Changed on disk", message, buttons)
         }
         Ask::Discard(op) => {
-            let Op::Discard { tracked, untracked } = op else {
-                return layer;
-            };
             let mut message = Vec::new();
+            let (tracked, untracked): (&[_], &[_]) = match op {
+                Op::Discard { tracked, untracked } => (tracked, untracked),
+                Op::Rewrite { path, .. } => {
+                    message.push(format!("This change to {path} is lost for good."));
+                    (&[], &[])
+                }
+                _ => return layer,
+            };
             if !tracked.is_empty() {
                 message.push(format!(
                     "The changes to these are lost for good:\n{}",

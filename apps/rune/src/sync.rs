@@ -103,6 +103,9 @@ impl State {
                 Op::Unstage(_) => "Couldn\u{2019}t unstage",
                 Op::Discard { .. } => "Couldn\u{2019}t discard",
                 Op::Commit(..) => "Couldn\u{2019}t commit",
+                Op::Index { staged: false, .. } => "Couldn\u{2019}t stage",
+                Op::Index { staged: true, .. } => "Couldn\u{2019}t unstage",
+                Op::Rewrite { .. } => "Couldn\u{2019}t discard",
                 Op::FastForward => "Couldn\u{2019}t pull",
                 Op::Replace(_) => "Couldn\u{2019}t replace",
                 Op::Restore(_) => "Couldn\u{2019}t undo everything",
@@ -204,6 +207,7 @@ impl State {
             .map(|c| (of.clone(), c.staged, c.path.clone()))
             .collect();
         self.colors = Rc::new(Colors::new(&diffs));
+        self.blocks = diffs.iter().map(crate::blocks::of).collect();
         self.diff.set_files(diffs);
         self.diff.set_highlight_provider(self.colors.clone());
         for (i, key) in self.shown.iter().enumerate() {

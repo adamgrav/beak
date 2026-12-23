@@ -24,6 +24,11 @@ fn command(root: &Path, args: &[&str]) -> Command {
 }
 
 fn finish(command: &mut Command, input: &[u8]) -> io::Result<()> {
+    finish_with(command, input).map(drop)
+}
+
+/// Runs `command` with `input`, and returns what it writes.
+fn finish_with(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -35,7 +40,7 @@ fn finish(command: &mut Command, input: &[u8]) -> io::Result<()> {
     let out = child.wait_with_output()?;
     let written = writer.join().expect("writer thread");
     if out.status.success() {
-        return written;
+        return written.map(|()| out.stdout);
     }
     // Hooks may report on either.
     let said = [out.stderr, out.stdout].concat();
@@ -61,6 +66,29 @@ pub fn stage(root: &Path, paths: &[String]) -> io::Result<()> {
 
 pub fn unstage(root: &Path, paths: &[String]) -> io::Result<()> {
     run_on(root, &["reset", "-q"], paths)
+}
+
+/// Stages `to` as the text of the file at `path`, whose staged text must still be `from`.
+pub fn write_index(root: &Path, path: &str, from: &str, to: &str) -> io::Result<()> {
+    let listed = finish_with(
+        &mut command(root, &["ls-files", "-s", "-z", "--", path]),
+        b"",
+    )?;
+    let listed = String::from_utf8_lossy(&listed);
+    // Its mode, id and stage, which is 0 without a conflict.
+    let mut fields = listed.split([' ', '\t']);
+    let (mode, id, stage) = (fields.next(), fields.next(), fields.next());
+    let (Some(mode), Some(id), Some("0")) = (mode, id, stage) else {
+        return Err(crate::changed_meanwhile());
+    };
+    if finish_with(&mut command(root, &["cat-file", "blob", id]), b"")? != from.as_bytes() {
+        return Err(crate::changed_meanwhile());
+    }
+    let args = ["hash-object", "-w", "--stdin", "--path", path];
+    let new = finish_with(&mut command(root, &args), to.as_bytes())?;
+    let new = String::from_utf8_lossy(&new);
+    let info = format!("{mode},{},{path}", new.trim());
+    run(root, &["update-index", "--cacheinfo", &info], b"")
 }
 
 /// Puts back what is staged, or else committed, in place of `tracked` files, and moves
@@ -362,6 +390,21 @@ mod tests {
         stage(&dir, &paths(&["a [1]"])).unwrap();
         commit(&dir, "First\n\n# not a comment\n").unwrap();
         assert!(commit(&dir, "nothing").is_err());
+
+        // A part of a change.
+        write("a [1]", "0\none\n2\n");
+        let part = |from, to| write_index(&dir, "a [1]", from, to);
+        part("one\n", "one\n2\n").unwrap();
+        assert!(part("one\n", "lost\n").is_err());
+        assert!(write_index(&dir, "a 1", "other\n", "").is_err());
+        assert_eq!(
+            [&shown(&dir)[0], &shown(&dir)[2]],
+            [
+                &row("a [1]", true, Status::Modified, "one\n", "one\n2\n"),
+                &row("a [1]", false, Status::Modified, "one\n2\n", "0\none\n2\n"),
+            ]
+        );
+        part("one\n2\n", "one\n").unwrap();
 
         // Staged, then changed again.
         write("a [1]", "two\n");

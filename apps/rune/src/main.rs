@@ -1,5 +1,6 @@
 //! The repository's files and changes in `rune-kit`'s tree, editor and diff, dressed in Pierre's
 //! dark palette.
+mod blocks;
 mod buffers;
 mod cells;
 mod changes;
@@ -112,6 +113,8 @@ struct State {
     commit_request: Latest<Result<Shown, String>>,
     /// Which commit, side and path each file of the diff is of.
     shown: Vec<(Option<String>, bool, String)>,
+    /// The blocks of each file of the diff.
+    blocks: Vec<Vec<blocks::Block>>,
     diff: DiffState,
     colors: Rc<Colors>,
     edits: Edits,
@@ -158,6 +161,7 @@ impl State {
             commit: None,
             commit_request: Latest::default(),
             shown: Vec::new(),
+            blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
             colors: Rc::new(Colors::new(&[])),
             edits: Edits::default(),

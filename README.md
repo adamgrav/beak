@@ -150,6 +150,9 @@ There are pages to try in [examples/markdown](examples/markdown).
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
 stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
 
+Point at a run of changed lines to stage, unstage or discard only that. This needs the file to be
+saved, and one that is new or deleted only goes as a whole.
+
 Page, at the top right, shows changed Markdown files as they read, with the words, table cells and
 checkboxes that changed marked. Source shows their lines again.
 

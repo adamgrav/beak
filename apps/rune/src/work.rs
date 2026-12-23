@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use repo::git::Commit;
-use repo::{Change, Compare, Snapshot, Status};
+use repo::{Change, Compare, SaveError, Snapshot, Status};
 use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
@@ -29,6 +29,20 @@ pub enum Op {
         tracked: Vec<String>,
         untracked: Vec<String>,
     },
+    /// Stages `to` as the text of a file, if `from` still is.
+    Index {
+        path: String,
+        from: String,
+        to: String,
+        /// This takes back what was staged.
+        staged: bool,
+    },
+    /// Writes a file, if it still holds `from`.
+    Rewrite {
+        path: String,
+        from: String,
+        to: String,
+    },
     /// Moves on to what was fetched.
     FastForward,
     /// Stages the files first, if any.
@@ -47,6 +61,12 @@ impl Op {
             Op::Commit(message, paths) => {
                 repo::git::stage(root, paths).and_then(|()| repo::git::commit(root, message))
             }
+            Op::Index { path, from, to, .. } => repo::git::write_index(root, path, from, to),
+            Op::Rewrite { path, from, to } => match repo::save(&root.join(path), Some(from), to) {
+                Ok(()) => Ok(()),
+                Err(SaveError::Io(e)) => Err(e),
+                Err(SaveError::Changed) => Err(repo::changed_meanwhile()),
+            },
             Op::FastForward => repo::git::fast_forward(root),
             Op::Restore(files) => return replace::restore(root, files),
             // Has more to say than whether it worked.

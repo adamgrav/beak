@@ -23,6 +23,13 @@ pub enum Status {
     Conflicted,
 }
 
+impl Status {
+    /// Whether there is a file before and after, so that a part of the change makes sense alone.
+    pub fn is_edit(self) -> bool {
+        matches!(self, Status::Modified | Status::Renamed)
+    }
+}
+
 /// What changes are measured between.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
@@ -439,6 +446,11 @@ fn uniform_breaks(text: &str) -> bool {
     let count = |s: &str| text.matches(s).count();
     let crlf = count("\r\n");
     count("\r") == crlf && (crlf == 0 || count("\n") == crlf)
+}
+
+/// Says that a file is not as it was when it was read.
+pub fn changed_meanwhile() -> io::Error {
+    io::Error::other("Something else has changed the file since it was shown.")
 }
 
 #[derive(Debug)]
