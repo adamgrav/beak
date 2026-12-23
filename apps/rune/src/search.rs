@@ -239,8 +239,10 @@ impl State {
             Some((path.to_owned(), text.to_owned()))
         });
         let drafts: BTreeMap<_, _> = drafts.collect();
+        let git = edits.git;
         s.request.request(edits.root.clone(), move |root| {
-            repo::search::search(&root, &matcher, &drafts, LIMIT, &stop).map_err(|e| e.to_string())
+            repo::search::search(&root, git, &matcher, &drafts, LIMIT, &stop)
+                .map_err(|e| e.to_string())
         });
     }
 

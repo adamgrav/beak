@@ -14,6 +14,8 @@ use crate::{Screen, State, diff_options, icons};
 #[derive(Default)]
 pub struct Edits {
     pub root: PathBuf,
+    /// Whether `root` is a Git repository.
+    pub git: bool,
     /// Why some changed files can't be edited, by path.
     locked: BTreeMap<String, &'static str>,
     drafts: BTreeMap<String, Draft>,
@@ -69,6 +71,7 @@ impl Edits {
     /// Takes in the files as they are on disk now, keeping what is unsaved.
     pub fn loaded(&mut self, snapshot: &Snapshot) {
         self.root.clone_from(&snapshot.root);
+        self.git = snapshot.git;
         self.drafts.retain(|_, d| d.unsaved.is_some());
         let locked = snapshot.changes.iter();
         self.locked = locked
@@ -164,6 +167,7 @@ impl State {
             }
             DiffEdit::Changed => {
                 if let Some(text) = self.diff.edit_text() {
+                    self.colors.edited(file, text.clone());
                     self.edits.changed(&path, text);
                 }
                 self.count();

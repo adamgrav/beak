@@ -39,14 +39,15 @@ double-click a line on the new side to edit it there. Unsaved text is the same i
 - Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting a
   version that changed on disk since it was loaded.
 - Symlinks, binary files and files that mix line endings can't be edited: saving would damage them.
+- A folder outside Git opens too, without its changes, up to its first 20,000 files.
 - The file tree and the search leave out what Git ignores. The search also skips symlinks and
   files that aren't UTF-8 text, looks through unsaved text, and stops at 10,000 matches.
 - Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
   selection can't span lines. Whole files have no such limit.
 - Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
 
-Not there yet: finding text inside the diff, replacing text, staging, committing, and noticing
-changes on disk without Cmd-R.
+Not there yet: finding text inside the diff, replacing text, rendering Markdown, staging,
+committing, and noticing changes on disk without Cmd-R.
 
 ## Measurements
 

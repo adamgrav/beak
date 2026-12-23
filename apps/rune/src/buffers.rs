@@ -3,13 +3,12 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use rune::{Cursor, El, TextEdit, Tx, col, icon, row, text};
-use rune_kit::syntax::lang_for_path;
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 
 use crate::edit::{Edits, Then, dot};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, icons};
+use crate::{Screen, State, icons, lang};
 
 pub const TABS_H: f32 = 36.0;
 
@@ -414,7 +413,7 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     };
     let code = CodeEditor::new(&b.edit)
         .label(b.path.clone())
-        .language_opt(lang_for_path(&b.path).map(str::to_owned))
+        .language_opt(lang::of(&b.path, &b.edit.text).map(str::to_owned))
         .syntax_theme(theme::syntax(k))
         .style(theme::code_font(k))
         .plain()

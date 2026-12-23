@@ -85,12 +85,13 @@ pub struct Found {
 /// `drafts` over what is on disk. Gives up soon after `stop` is set.
 pub fn search(
     root: &Path,
+    git: bool,
     matcher: &Matcher,
     drafts: &BTreeMap<String, String>,
     limit: usize,
     stop: &AtomicBool,
 ) -> std::io::Result<Found> {
-    let paths = crate::files(root)?;
+    let paths = crate::files(root, git)?;
     let (next, count) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let found = Mutex::new(Vec::new());
     let work = || {
@@ -272,7 +273,8 @@ mod tests {
         let matcher = query("needle", "").matcher().unwrap();
         let drafts = BTreeMap::from([("edited".to_owned(), "\nneedles".to_owned())]);
         let run = |limit, stop| {
-            let found = search(&dir, &matcher, &drafts, limit, &AtomicBool::new(stop)).unwrap();
+            let found =
+                search(&dir, true, &matcher, &drafts, limit, &AtomicBool::new(stop)).unwrap();
             let files = found.files.into_iter();
             let files: Vec<_> = files.map(|(p, h)| (p, h.len(), h[0].line)).collect();
             (files, found.more)

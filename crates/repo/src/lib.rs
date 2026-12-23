@@ -40,6 +40,9 @@ pub struct Change {
 pub struct Snapshot {
     #[serde(skip)]
     pub root: PathBuf,
+    /// Whether `root` is a Git repository, or else any folder.
+    #[serde(skip)]
+    pub git: bool,
     pub name: String,
     pub branch: String,
     pub changes: Vec<Change>,
@@ -84,10 +87,42 @@ fn output(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Every change in the repository containing `dir`, sorted by path.
+/// The folder at the top of the repository containing `dir`, if it is in one.
+fn top(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let out = git(dir)
+        .env("LC_ALL", "C")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    if out.status.success() {
+        let top = String::from_utf8_lossy(&out.stdout);
+        return Ok(Some(PathBuf::from(top.trim_end_matches('\n'))));
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    if error.contains("not a git repository") {
+        Ok(None)
+    } else {
+        Err(io::Error::other(error.trim().to_owned()))
+    }
+}
+
+fn name(root: &Path) -> String {
+    let name = root.file_name().unwrap_or(root.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+/// Every change in the repository containing `dir`, sorted by path. A folder outside of any
+/// has none.
 pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
-    let top = output(dir, &["rev-parse", "--show-toplevel"])?;
-    let root = PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches('\n'));
+    let Some(root) = top(dir)? else {
+        let root = fs::canonicalize(dir)?;
+        return Ok(Snapshot {
+            name: name(&root),
+            root,
+            git: false,
+            branch: String::new(),
+            changes: Vec::new(),
+        });
+    };
     let (branch, entries) = status(&root)?;
 
     let wanted: Vec<&str> = entries
@@ -134,13 +169,10 @@ pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
         });
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
-    let name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     Ok(Snapshot {
+        name: name(&root),
         root,
-        name,
+        git: true,
         branch,
         changes,
     })
@@ -165,8 +197,16 @@ fn text(bytes: Vec<u8>) -> Option<String> {
     }
 }
 
-/// Every tracked and untracked file on disk, but for ignored ones, sorted by path.
-pub fn files(root: &Path) -> io::Result<Vec<String>> {
+/// How many files of a folder outside Git are listed. Nothing says there which are of no
+/// interest, and it may be a whole disk.
+pub const FOLDER_LIMIT: usize = 20_000;
+
+/// Every file on disk, sorted by path: tracked and untracked ones, but not ignored ones, in a
+/// Git repository, or all in another folder, up to [`FOLDER_LIMIT`].
+pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
+    if !git {
+        return folder(root);
+    }
     let list = |args: &[&str]| {
         let out = output(root, &[&["ls-files", "-z"], args].concat())?;
         let paths = out.split(|b| *b == 0).filter(|p| !p.is_empty());
@@ -176,6 +216,39 @@ pub fn files(root: &Path) -> io::Result<Vec<String>> {
     let gone = list(&["--deleted"])?;
     let all = list(&["--cached", "--others", "--exclude-standard"])?;
     Ok(all.difference(&gone).cloned().collect())
+}
+
+/// The files in and under `root`, those nearest to it first when there are too many.
+fn folder(root: &Path) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut folders = std::collections::VecDeque::from([String::new()]);
+    while let Some(folder) = folders.pop_front() {
+        let entries = match fs::read_dir(root.join(&folder)) {
+            Ok(entries) => entries,
+            // Some of what is further down may be closed to us.
+            Err(_) if !folder.is_empty() => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = if folder.is_empty() {
+                name.clone()
+            } else {
+                format!("{folder}/{name}")
+            };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && name != ".git" => folders.push_back(path),
+                Ok(kind) if !kind.is_dir() && name != ".DS_Store" => found.push(path),
+                _ => {}
+            }
+        }
+        if found.len() >= FOLDER_LIMIT {
+            break;
+        }
+    }
+    found.truncate(FOLDER_LIMIT);
+    found.sort_unstable();
+    Ok(found)
 }
 
 /// The status of every changed file, by path.
@@ -440,7 +513,8 @@ mod tests {
         fs::write(dir.join("new.txt"), "new\n").unwrap();
 
         let s = snapshot(&dir.join("sub dir")).unwrap();
-        let files = files(&s.root).unwrap();
+        assert!(s.git);
+        let files = files(&s.root, true).unwrap();
         let statuses = statuses(&s.root).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(s.branch, "trunk");
@@ -527,6 +601,22 @@ mod tests {
         save(&dir.join("gone"), None, "x").unwrap();
         assert_eq!(fs::read_to_string(dir.join("gone")).unwrap(), "x");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_a_folder_outside_git() {
+        let dir = std::env::temp_dir().join(format!("repo-folder-{}", std::process::id()));
+        fs::create_dir_all(dir.join("b/c")).unwrap();
+        for name in ["z", "b/c/d", "b/a", ".DS_Store"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let s = snapshot(&dir).unwrap();
+        let files = files(&s.root, s.git).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!s.git && s.changes.is_empty());
+        assert!(s.name.starts_with("repo-folder-"));
+        assert_eq!(files, ["b/a", "b/c/d", "z"]);
+        assert!(snapshot(&dir).is_err());
     }
 
     #[test]

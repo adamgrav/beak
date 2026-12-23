@@ -6,6 +6,7 @@ mod commands;
 mod edit;
 mod find;
 mod icons;
+mod lang;
 mod palette;
 mod search;
 mod sidebar;
@@ -22,6 +23,7 @@ use rune_kit::{FileNode, FileTree, Kit, PaneState, SplitView, TreeModel};
 use buffers::Buffers;
 use edit::{Edits, Then};
 use find::Find;
+use lang::Colors;
 use palette::Palette;
 use search::Search;
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
@@ -57,6 +59,7 @@ struct State {
     /// The folder chosen in a row that shows several as one.
     folder: Option<String>,
     diff: DiffState,
+    colors: Rc<Colors>,
     edits: Edits,
     sidebar: PaneState,
 }
@@ -81,7 +84,7 @@ impl State {
             branch: String::new(),
             summary: String::new(),
             error: None,
-            screen: Screen::Changes,
+            screen: Screen::Files,
             explorer: TreeModel::new(),
             paths: Vec::new(),
             statuses: Rc::default(),
@@ -93,6 +96,7 @@ impl State {
             files: TreeModel::new(),
             folder: None,
             diff: DiffState::new(Vec::new()),
+            colors: Rc::new(Colors::new(std::iter::empty())),
             edits: Edits::default(),
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
         };
@@ -138,6 +142,9 @@ impl State {
         }
         let changes = snapshot.changes.iter();
         self.statuses = Rc::new(changes.map(|c| (c.path.clone(), c.status)).collect());
+        let changes = snapshot.changes.into_iter();
+        self.colors = Rc::new(Colors::new(changes.map(|c| (c.path, c.old, c.new))));
+        self.diff.set_highlight_provider(self.colors.clone());
         self.list_files();
         self.stale = false;
         if self.screen == Screen::Search {
@@ -150,7 +157,7 @@ impl State {
 
     /// Lists the files again, leaving open folders open.
     fn list_files(&mut self) {
-        let paths = match repo::files(&self.edits.root) {
+        let paths = match repo::files(&self.edits.root, self.edits.git) {
             Ok(paths) => paths,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -190,6 +197,9 @@ impl State {
     }
 
     fn after_save(&mut self) {
+        if !self.edits.git {
+            return;
+        }
         match repo::statuses(&self.edits.root) {
             Ok(statuses) => self.statuses = Rc::new(statuses),
             Err(e) => self.error = Some(e.to_string()),
@@ -228,6 +238,13 @@ impl State {
             .fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
         let files = self.diff.files().len();
         let noun = if files == 1 { "file" } else { "files" };
+        if !self.edits.git {
+            self.summary.clear();
+            if self.paths.len() == repo::FOLDER_LIMIT {
+                self.summary = format!("First {} files", repo::FOLDER_LIMIT);
+            }
+            return;
+        }
         self.summary = format!(
             "{}  ·  {files} {noun}  +{added} \u{2212}{removed}",
             self.branch
@@ -372,8 +389,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let message = s.error.clone().or_else(|| {
-        (s.screen == Screen::Changes && s.diff.files().is_empty())
-            .then(|| "No changes in the working tree.".to_owned())
+        (s.screen == Screen::Changes && s.diff.files().is_empty()).then(|| {
+            let none = if s.edits.git {
+                "No changes in the working tree."
+            } else {
+                "This folder is not in a Git repository, so there are no changes to show."
+            };
+            none.to_owned()
+        })
     });
     let main = match message {
         Some(m) => col()
@@ -425,9 +448,10 @@ fn main() {
     let spec = AppSpec {
         scenes: &[
             ("unified", |s: &mut State| {
-                s.diff.set_mode(DiffMode::Unified)
+                s.screen = Screen::Changes;
+                s.diff.set_mode(DiffMode::Unified);
             }),
-            ("files", |s: &mut State| s.screen = Screen::Files),
+            ("changes", |s: &mut State| s.screen = Screen::Changes),
         ],
         on_key: Some(commands::on_key),
         setup: Some(|s: &mut State, waker| s.search.set_waker(waker)),

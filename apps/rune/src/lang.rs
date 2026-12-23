@@ -1,0 +1,271 @@
+//! Which language a file is in, and its colours in the diff.
+use std::cell::{OnceCell, RefCell};
+
+use rune_kit::diff::{DiffHighlightProvider, LineRef, ProvidedHighlights, Side};
+use rune_kit::syntax::{Highlight, Highlighter, SyntaxSession, lang_for_path};
+
+/// Rune's name for the language of the file at `path`, which holds `text`.
+pub fn of(path: &str, text: &str) -> Option<&'static str> {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let known = by_name(&name).or_else(|| lang_for_path(path));
+    // `auto` is a guess at any language: what the file says of itself is better.
+    match known {
+        Some(lang) if lang != "auto" => Some(lang),
+        _ => by_shebang(text).or(known),
+    }
+}
+
+/// The files that Rune leaves plain, though it knows their language.
+fn by_name(name: &str) -> Option<&'static str> {
+    let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+    Some(match name {
+        "justfile" | ".justfile" => "just",
+        ".envrc" | ".profile" | ".bashrc" | ".bash_profile" | ".bash_aliases" | ".bash_logout"
+        | ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin" | ".zlogout" | ".xinitrc" | "pkgbuild" => {
+            "bash"
+        }
+        "cargo.lock" | "poetry.lock" | "uv.lock" | "pdm.lock" | "pipfile" => "toml",
+        "flake.lock" | "composer.lock" | "deno.lock" | "bun.lock" | "pipfile.lock"
+        | ".prettierrc" | ".eslintrc" | ".babelrc" | ".swcrc" | ".jshintrc" => "json",
+        "yarn.lock" | ".clang-format" | ".clang-tidy" | ".clangd" => "yaml",
+        "gemfile.lock" | "podfile.lock" => "yaml",
+        "podfile" => "ruby",
+        "sconstruct" | "sconscript" | "tiltfile" => "python",
+        "jenkinsfile" => "groovy",
+        "caddyfile" => "nginx",
+        "containerfile" => "dockerfile",
+        "gnumakefile" => "makefile",
+        ".vimrc" | ".gvimrc" => "vim",
+        ".luacheckrc" => "lua",
+        ".editorconfig" | ".gitconfig" | ".gitmodules" | ".npmrc" | ".hgrc" | ".flake8"
+        | ".pylintrc" | ".coveragerc" => "ini",
+        // A comment or a pattern on each line.
+        ".gitignore"
+        | ".gitattributes"
+        | ".dockerignore"
+        | ".npmignore"
+        | ".prettierignore"
+        | ".eslintignore"
+        | ".ignore"
+        | ".rgignore"
+        | ".fdignore"
+        | ".helmignore"
+        | ".git-blame-ignore-revs"
+        | ".mailmap"
+        | "codeowners" => "codeowners",
+        _ if name == ".env" || name.starts_with(".env.") || extension == "env" => "dotenv",
+        _ if name.starts_with("dockerfile.") => "dockerfile",
+        _ => match extension {
+            "just" => "just",
+            "ini" | "cfg" | "conf" | "properties" | "desktop" | "service" | "socket" | "timer"
+            | "mount" | "target" | "network" | "netdev" => "ini",
+            "plist" | "entitlements" | "storyboard" | "xib" | "xcscheme" | "tmtheme" => "xml",
+            "webmanifest" | "geojson" | "code-workspace" | "sublime-project" | "ipynb" => "json",
+            "csv" | "tsv" => "csv",
+            "sh" | "bash" | "zsh" => "bash",
+            _ => return None,
+        },
+    })
+}
+
+/// The language of a script, from the program its first line names.
+fn by_shebang(text: &str) -> Option<&'static str> {
+    let line = text.strip_prefix("#!")?.lines().next()?;
+    let mut words = line
+        .split([' ', '\t', '/'])
+        .filter(|w| !w.is_empty() && !w.starts_with('-') && !w.contains('='));
+    let program = words.rfind(|w| {
+        let w = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        PROGRAMS.iter().any(|(name, _)| *name == w)
+    })?;
+    let program = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let found = PROGRAMS.iter().find(|(name, _)| *name == program);
+    found.map(|(_, lang)| *lang)
+}
+
+const PROGRAMS: [(&str, &str); 17] = [
+    ("sh", "bash"),
+    ("bash", "bash"),
+    ("dash", "bash"),
+    ("ksh", "bash"),
+    ("zsh", "bash"),
+    ("fish", "fish"),
+    ("nu", "nushell"),
+    ("python", "python"),
+    ("node", "javascript"),
+    ("bun", "typescript"),
+    ("deno", "typescript"),
+    ("ruby", "ruby"),
+    ("perl", "perl"),
+    ("lua", "lua"),
+    ("php", "php"),
+    ("awk", "awk"),
+    ("just", "just"),
+];
+
+/// The colours of the files in the diff, each read whole, so that a string or comment that
+/// begins in a folded part has its colour in the lines below as well.
+pub struct Colors(Vec<File>);
+
+struct File {
+    lang: Option<&'static str>,
+    old: Text,
+    new: RefCell<Text>,
+}
+
+/// One side of a file, coloured once it comes into view.
+#[derive(Default)]
+struct Text {
+    text: String,
+    revision: u64,
+    lines: OnceCell<Vec<Line>>,
+}
+
+struct Line {
+    start: usize,
+    colors: Box<[Highlight]>,
+}
+
+impl Text {
+    fn new(text: String, revision: u64) -> Text {
+        Text {
+            text,
+            revision,
+            lines: OnceCell::new(),
+        }
+    }
+
+    /// The colours of line `n`, counted from 1, if it reads `line`.
+    fn colors(&self, lang: &'static str, n: u32, line: &str) -> Option<Vec<Highlight>> {
+        let lines = self.lines.get_or_init(|| lines(lang, &self.text));
+        let found = lines.get(n as usize - 1)?;
+        let same = self.text[found.start..].starts_with(line);
+        same.then(|| {
+            let within = found.colors.iter().filter(|h| h.0.end <= line.len());
+            within.cloned().collect()
+        })
+    }
+}
+
+fn lines(lang: &'static str, text: &str) -> Vec<Line> {
+    let mut session = SyntaxSession::new(Some(lang), text);
+    session.flush();
+    let mut colors = Vec::new();
+    (0..session.line_count())
+        .map(|i| {
+            colors.clear();
+            session.line_highlights_into(i, &mut colors);
+            Line {
+                start: session.line_byte_offset(i).unwrap_or(text.len()),
+                colors: colors.as_slice().into(),
+            }
+        })
+        .collect()
+}
+
+impl Colors {
+    /// Takes the path of each file and its two sides.
+    pub fn new(files: impl Iterator<Item = (String, String, String)>) -> Colors {
+        let files = files.map(|(path, old, new)| File {
+            lang: of(&path, if new.is_empty() { &old } else { &new }),
+            old: Text::new(old, 0),
+            new: RefCell::new(Text::new(new, 0)),
+        });
+        Colors(files.collect())
+    }
+
+    /// Takes in an edit of a file's new side.
+    pub fn edited(&self, file: usize, text: String) {
+        if let Some(f) = self.0.get(file) {
+            let revision = f.new.borrow().revision + 1;
+            f.new.replace(Text::new(text, revision));
+        }
+    }
+}
+
+impl DiffHighlightProvider for Colors {
+    fn line_version(&self, file: usize, at: LineRef) -> u64 {
+        match (self.0.get(file), at.side) {
+            (Some(f), Side::New) => f.new.borrow().revision,
+            _ => 0,
+        }
+    }
+
+    fn line_highlights(&self, file: usize, at: LineRef, line: &str) -> ProvidedHighlights {
+        let runs = self.0.get(file).and_then(|f| {
+            let lang = f.lang?;
+            let found = match at.side {
+                Side::Old => f.old.colors(lang, at.line, line),
+                Side::New => f.new.borrow().colors(lang, at.line, line),
+            };
+            Some(found.unwrap_or_else(|| {
+                let alone = Highlighter::builtin().highlight(Some(lang), line);
+                alone.to_vec()
+            }))
+        });
+        ProvidedHighlights {
+            runs: runs.unwrap_or_default(),
+            pending: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_files_by_name_then_by_what_runs_them() {
+        for (path, lang) in [
+            ("a/justfile", "just"),
+            ("Cargo.lock", "toml"),
+            (".envrc", "bash"),
+            (".env.local", "dotenv"),
+            (".gitignore", "codeowners"),
+            ("README.md", "markdown"),
+            ("src/a.rs", "rust"),
+        ] {
+            assert_eq!(of(path, ""), Some(lang), "{path}");
+        }
+        assert_eq!(of("LICENSE", "text"), None);
+        for (text, lang) in [
+            ("#!/bin/sh\n", Some("bash")),
+            ("#!/usr/bin/env -S python3.12 -u\n", Some("python")),
+            ("#!/usr/bin/env FOO=1 node\n", Some("javascript")),
+            ("#!/usr/bin/env\n", None),
+            ("# node", None),
+        ] {
+            assert_eq!(of("run", text), lang, "{text}");
+        }
+    }
+
+    #[test]
+    fn names_only_languages_that_rune_has() {
+        let names = ["just", "bash", "toml", "json", "yaml", "ruby", "python"];
+        let more = ["groovy", "nginx", "dockerfile", "makefile", "vim", "lua"];
+        let rest = ["ini", "codeowners", "dotenv", "xml", "csv"];
+        let programs = PROGRAMS.iter().map(|p| p.1);
+        for name in names.into_iter().chain(more).chain(rest).chain(programs) {
+            let found = SyntaxSession::new(Some(name), "").lang_name();
+            assert_ne!(found, "auto", "{name}");
+        }
+    }
+
+    #[test]
+    fn colours_a_line_by_what_comes_before_it() {
+        let text = "/* one\ntwo */\nfn a() {}\n".to_owned();
+        let file = ("a.rs".to_owned(), String::new(), text);
+        let colors = Colors::new(std::iter::once(file));
+        let at = |line| LineRef::new(Side::New, line);
+        let of = |line, text: &str| colors.line_highlights(0, at(line), text).runs;
+        assert_eq!(of(2, "two */").len(), 1);
+        assert_eq!(of(2, "two */")[0].0, 0..6);
+        // Asked about another text, it looks at that alone.
+        assert_ne!(of(2, "let two = 2;"), of(2, "two */"));
+        assert_eq!(colors.line_version(0, at(2)), 0);
+        colors.edited(0, "fn b() {}\n".to_owned());
+        assert_eq!(colors.line_version(0, at(2)), 1);
+        assert!(!of(1, "fn b() {}").is_empty());
+        assert!(of(9, "").is_empty());
+    }
+}
