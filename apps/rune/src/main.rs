@@ -10,6 +10,7 @@ mod files;
 mod find;
 mod graph;
 mod icons;
+mod kept;
 mod lang;
 mod live;
 mod markdown;
@@ -28,7 +29,7 @@ mod theme;
 mod windows;
 mod work;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -47,6 +48,7 @@ use diff_find::DiffFind;
 use edit::{Edits, Then};
 use find::Find;
 use graph::Graph;
+use kept::{Found, Kept};
 use lang::Colors;
 use markdown::{Images, is_markdown};
 use palette::Palette;
@@ -117,6 +119,7 @@ struct State {
     terminals: Terminals,
     diff_find: DiffFind,
     start_page: Start,
+    keeper: kept::Keeper,
     /// What this window is called among all.
     key: String,
 }
@@ -162,6 +165,7 @@ impl State {
             terminals: Terminals::default(),
             diff_find: DiffFind::default(),
             start_page: Start::default(),
+            keeper: kept::Keeper::default(),
             key,
         };
         s.diff.set_mode(DiffMode::Split);
@@ -388,6 +392,7 @@ fn body(s: &State, main: El, k: &Kit) -> El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit();
+    s.keep_soon();
     let bar = row()
         .key("bar")
         .w_full()
@@ -494,8 +499,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(markdown::enlarged(s, [width, height], &k))
 }
 
-/// The window `key` on `folder`, or an empty one.
-fn app(key: String, folder: Option<PathBuf>) -> App<State> {
+/// The window `key` on `folder`, or an empty one. With `kept`, it is as it was then.
+fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
     let spec = AppSpec {
         scenes: &[
             ("unified", |s: &mut State| {
@@ -505,8 +510,14 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
             ("changes", |s: &mut State| s.screen = Screen::Changes),
         ],
         on_key: Some(commands::on_key),
-        setup: Some(State::start),
+        setup: Some(|s: &mut State, waker| {
+            s.start(waker);
+            for found in OTHERS.take() {
+                open_as(found.kept.folder(), Some(found));
+            }
+        }),
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
+            s.poll_keeper(tx);
             let gliding = s.zoom.poll(now, tx);
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
             if any && let Some(then) = s.leaving.take() {
@@ -526,7 +537,18 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
         traffic_lights: Some((14.0, 12.0)),
         drag_regions: true,
     };
-    let app = App::new_with(spec, move || State::load(key.clone(), folder.as_deref()));
+    let placement = kept.as_ref().and_then(Kept::placement);
+    let app = App::new_with(spec, move || {
+        let mut s = State::load(key.clone(), folder.as_deref());
+        if let Some(kept) = kept.clone() {
+            s.bring_back(kept);
+        }
+        s
+    });
+    let app = match placement {
+        Some(placement) => app.window_placement(placement),
+        None => app,
+    };
     commands::menu_items()
         .fold(app, App::menu_item)
         .chrome(chrome)
@@ -534,19 +556,31 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
         .on_focus(|s, on, _| {
             if on {
                 windows::focused(&s.key);
+                s.used();
                 s.look_outside();
                 s.refresh_start();
             }
         })
         .on_open_files(State::open_from_outside)
-        .on_close(|s, _| windows::closed(&s.key))
+        .on_placement(|s, placement, _| {
+            s.moved(placement);
+            false
+        })
+        .on_close(|s, _| {
+            windows::closed(&s.key);
+            // Those that close as the app quits come back.
+            if !rune::quitting() {
+                s.keep_no_more();
+            }
+        })
         .on_close_request(|s, tx| {
             s.close_window(tx);
             CloseResponse::Defer
         })
         .on_quit_request(|s, tx| {
             let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
-            if !unsaved.is_empty() {
+            let kept = s.keep(true);
+            if !unsaved.is_empty() && !kept {
                 s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
                 if let Some(key) = tx.window_key().map(str::to_owned) {
                     tx.focus_window(key);
@@ -561,11 +595,26 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
 }
 
 fn open_window(folder: Option<PathBuf>) {
+    open_as(folder, None);
+}
+
+/// Opens another window, as `found` was if given.
+fn open_as(folder: Option<PathBuf>, found: Option<Found>) {
     thread_local!(static OPENED: Cell<usize> = const { Cell::new(0) });
     let n = OPENED.get() + 1;
     OPENED.set(n);
     let key = format!("window-{n}");
-    rune::open_window(WindowSpec::from_app(key.clone(), app(key, folder)));
+    let kept = found.map(|f| f.claim(&key));
+    if let Some(root) = &folder {
+        // What is to open meanwhile may be for this one.
+        windows::shows(&key, root, std::sync::Arc::new(|| {}));
+    }
+    rune::open_window(WindowSpec::from_app(key.clone(), app(key, folder, kept)));
+}
+
+thread_local! {
+    /// The windows of the last run that are still to be opened.
+    static OTHERS: RefCell<Vec<Found>> = const { RefCell::new(Vec::new()) };
 }
 
 fn main() {
@@ -580,5 +629,20 @@ fn main() {
     } else {
         repo::dir_from_args()
     };
-    app("main".to_owned(), folder).run();
+    let (mut found, lost): (Vec<_>, Vec<_>) = kept::begin().into_iter().partition(Found::is_useful);
+    lost.into_iter().for_each(Found::forget);
+    let first = match &folder {
+        Some(folder) => {
+            let root = repo::open(folder).map(|(root, _)| root).ok();
+            found
+                .iter()
+                .position(|f| Some(&f.kept.root) == root.as_ref())
+        }
+        // The one used last.
+        None => found.len().checked_sub(1),
+    };
+    let first = first.map(|i| found.remove(i).claim("main"));
+    OTHERS.set(found);
+    let folder = folder.or_else(|| first.as_ref()?.folder());
+    app("main".to_owned(), folder, first).run();
 }

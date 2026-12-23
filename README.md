@@ -109,6 +109,16 @@ as `~/notes`. Return opens it, and Cmd-Return opens it in a new window.
 
 The list is in `~/Library/Application Support/Beak/folders`.
 
+## Quitting
+
+Quitting asks nothing: the next start brings back the windows, their tabs, how far they were scrolled
+and what was not saved, which also outlasts a crash, but for the last second. Closing a tab or window
+does ask, as that is for good. Terminals don't come back.
+
+- This is kept in `~/Library/Application Support/Beak/windows`, unsaved text included, readable only
+  by you.
+- If a file changed on disk meanwhile, saving asks which text to keep.
+
 ## Markdown
 
 A Markdown file opens as a page that reads as it would elsewhere. Click in it to edit it there, and

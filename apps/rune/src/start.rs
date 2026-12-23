@@ -72,8 +72,8 @@ impl Folders {
     }
 }
 
-/// Where the folders are kept. A build for testing keeps none unless told where.
-fn file() -> Option<PathBuf> {
+/// Where Beak keeps things. A build for testing keeps nothing unless told where.
+pub fn state_dir() -> Option<PathBuf> {
     let told = env::var_os("BEAK_STATE").map(PathBuf::from);
     let usual = || {
         let home = PathBuf::from(env::var_os("HOME")?);
@@ -84,8 +84,11 @@ fn file() -> Option<PathBuf> {
         })
     };
     let testing = cfg!(any(test, feature = "tooling"));
-    let dir = told.or_else(|| if testing { None } else { usual() })?;
-    Some(dir.join("folders"))
+    told.or_else(|| if testing { None } else { usual() })
+}
+
+fn file() -> Option<PathBuf> {
+    Some(state_dir()?.join("folders"))
 }
 
 fn read() -> Folders {

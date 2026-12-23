@@ -23,7 +23,10 @@ thread_local! {
 /// Notes that the window `key` shows `root`.
 pub fn shows(key: &str, root: &Path, waker: Waker) {
     WINDOWS.with_borrow_mut(|all| match all.iter_mut().find(|w| w.key == key) {
-        Some(w) => root.clone_into(&mut w.root),
+        Some(w) => {
+            root.clone_into(&mut w.root);
+            w.waker = waker;
+        }
         None => all.push(Window {
             key: key.to_owned(),
             root: root.to_owned(),

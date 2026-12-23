@@ -23,8 +23,8 @@ pub struct Buffer {
     /// Why the text can't be edited, if so.
     pub locked: Option<&'static str>,
     /// Opened with one click: the next file opened that way takes its place.
-    preview: bool,
-    scroll: CodeLayoutHandle,
+    pub preview: bool,
+    pub scroll: CodeLayoutHandle,
     pub shown: As,
     pub live: live::Cache,
     /// The table cell that is being edited, in place of the text around it.

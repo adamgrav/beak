@@ -78,6 +78,12 @@ impl Edits {
         unsaved.map(|(path, _)| path.as_str())
     }
 
+    /// Each file with unsaved text: its path, the text on disk that it goes back to, and its own.
+    pub fn drafts(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        let drafts = self.drafts.iter();
+        drafts.filter_map(|(path, d)| Some((&**path, &*d.disk, d.unsaved.as_deref()?)))
+    }
+
     /// The text a file has here, saved or not.
     pub fn text(&self, path: &str) -> Option<&str> {
         let draft = self.drafts.get(path)?;
