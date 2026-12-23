@@ -60,7 +60,28 @@ pub struct Snapshot {
     pub git: bool,
     pub name: String,
     pub branch: String,
+    #[serde(skip)]
+    pub link: Link,
     pub changes: Vec<Change>,
+}
+
+/// Where the branch that is checked out goes when it is pushed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// Nowhere: there is no remote, no branch or no commit.
+    #[default]
+    None,
+    /// It follows no other branch yet, but could be published to this remote.
+    Remote(String),
+    Upstream {
+        name: String,
+        /// How many commits only this side has.
+        ahead: usize,
+        /// How many only the other side had when it was last fetched.
+        behind: usize,
+        /// The branch that this one follows is not there.
+        gone: bool,
+    },
 }
 
 /// The folder to open: the first argument, or the working directory. None if the app was started
@@ -148,10 +169,16 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
             root,
             git: false,
             branch: String::new(),
+            link: Link::None,
             changes: Vec::new(),
         });
     }
-    let (branch, entries) = status(&root)?;
+    let Head {
+        branch,
+        link,
+        entries,
+        ..
+    } = status(&root)?;
 
     struct Side {
         status: Status,
@@ -225,6 +252,7 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
         root,
         git: true,
         branch,
+        link,
         changes,
     })
 }
@@ -259,7 +287,7 @@ fn change(
     }
 }
 
-fn status(root: &Path) -> io::Result<(String, Vec<Entry>)> {
+fn status(root: &Path) -> io::Result<Head> {
     let args = [
         "status",
         "--porcelain=v2",
@@ -267,7 +295,14 @@ fn status(root: &Path) -> io::Result<(String, Vec<Entry>)> {
         "-z",
         "--untracked-files=all",
     ];
-    Ok(parse(&output(root, &args)?))
+    let mut head = parse(&output(root, &args)?);
+    if head.link == Link::None && head.can_publish {
+        let remotes = String::from_utf8_lossy(&output(root, &["remote"])?).into_owned();
+        let origin = remotes.lines().find(|r| *r == "origin");
+        let remote = origin.or(remotes.lines().next());
+        head.link = remote.map_or(Link::None, |r| Link::Remote(r.to_owned()));
+    }
+    Ok(head)
 }
 
 fn text(bytes: Vec<u8>) -> Option<String> {
@@ -444,14 +479,47 @@ struct Entry {
     unstaged: Option<Status>,
 }
 
-fn parse(out: &[u8]) -> (String, Vec<Entry>) {
+struct Head {
+    branch: String,
+    link: Link,
+    /// Whether there is a branch with a commit.
+    can_publish: bool,
+    entries: Vec<Entry>,
+}
+
+fn parse(out: &[u8]) -> Head {
     let mut branch = String::new();
+    let mut link = Link::None;
+    let mut can_publish = true;
     let mut entries = Vec::new();
     let mut fields = out.split(|b| *b == 0).map(String::from_utf8_lossy);
     while let Some(f) = fields.next() {
         if let Some(b) = f.strip_prefix("# branch.head ") {
+            can_publish &= b != "(detached)";
             branch = b.to_owned();
             continue;
+        }
+        if f == "# branch.oid (initial)" {
+            can_publish = false;
+        } else if let Some(name) = f.strip_prefix("# branch.upstream ") {
+            link = Link::Upstream {
+                name: name.to_owned(),
+                ahead: 0,
+                behind: 0,
+                gone: true,
+            };
+        } else if let Some(counts) = f.strip_prefix("# branch.ab ")
+            && let Link::Upstream {
+                ahead,
+                behind,
+                gone,
+                ..
+            } = &mut link
+        {
+            let mut counts = counts.split(' ').map(|n| n[1..].parse().unwrap_or(0));
+            *ahead = counts.next().unwrap_or(0);
+            *behind = counts.next().unwrap_or(0);
+            *gone = false;
         }
         let (kind, rest) = f.split_once(' ').unwrap_or((&f, ""));
         // Fields before the path in porcelain v2: 7 for ordinary, 8 renamed, 9 unmerged.
@@ -509,7 +577,12 @@ fn parse(out: &[u8]) -> (String, Vec<Entry>) {
             _ => continue,
         });
     }
-    (branch, entries)
+    Head {
+        branch,
+        link,
+        can_publish,
+        entries,
+    }
 }
 
 /// The contents of files in Git's store, by name: `HEAD:path`, or `:path` for what is staged.

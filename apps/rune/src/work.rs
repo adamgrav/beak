@@ -29,6 +29,8 @@ pub enum Op {
         tracked: Vec<String>,
         untracked: Vec<String>,
     },
+    /// Moves on to what was fetched.
+    FastForward,
     /// Stages the files first, if any.
     Commit(String, Vec<String>),
     Replace(Replace),
@@ -45,12 +47,24 @@ impl Op {
             Op::Commit(message, paths) => {
                 repo::git::stage(root, paths).and_then(|()| repo::git::commit(root, message))
             }
+            Op::FastForward => repo::git::fast_forward(root),
             Op::Restore(files) => return replace::restore(root, files),
             // Has more to say than whether it worked.
             Op::Replace(_) => Ok(()),
         };
         done.map_err(|e| e.to_string())
     }
+}
+
+/// What talks to a remote. It may take long, so it doesn't hold up the rest.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sync {
+    Fetch,
+    /// Only the first half: moving on to what was fetched changes files, and waits its turn.
+    Pull,
+    Push,
+    /// To this remote, for the first time.
+    Publish(String),
 }
 
 /// The repository as it is now.
@@ -68,6 +82,7 @@ pub enum Answer {
     Touched,
     Failed(String),
     Done(Op, Result<(), String>),
+    Synced(Sync, Result<(), String>),
     Replaced(Replaced, Result<(), String>),
 }
 
@@ -80,6 +95,9 @@ enum Ask {
 pub struct Worker {
     asks: Sender<Ask>,
     answers: Receiver<Answer>,
+    outbox: Sender<Answer>,
+    root: PathBuf,
+    waker: Waker,
     /// Stops watching when dropped.
     watcher: Option<Watcher>,
 }
@@ -96,21 +114,25 @@ impl Worker {
         };
         let watcher = watch(&root, &git_dirs, asks.clone());
         let desk = Desk {
-            root,
+            root: root.clone(),
             git,
             git_dirs,
             inbox,
         };
+        let (to, wake) = (outbox.clone(), waker.clone());
         std::thread::spawn(move || {
             desk.work(|answer| {
-                let open = outbox.send(answer).is_ok();
-                waker();
+                let open = to.send(answer).is_ok();
+                wake();
                 open
             });
         });
         let worker = Worker {
             asks,
             answers,
+            outbox,
+            root,
+            waker,
             watcher,
         };
         worker.read();
@@ -131,6 +153,19 @@ impl Worker {
 
     pub fn run(&self, op: Op) {
         let _ = self.asks.send(Ask::Run(op));
+    }
+
+    pub fn sync(&self, sync: Sync) {
+        let (root, to, wake) = (self.root.clone(), self.outbox.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let done = match &sync {
+                Sync::Fetch | Sync::Pull => repo::git::fetch(&root),
+                Sync::Push => repo::git::push(&root),
+                Sync::Publish(remote) => repo::git::publish(&root, remote),
+            };
+            let _ = to.send(Answer::Synced(sync, done.map_err(|e| e.to_string())));
+            wake();
+        });
     }
 
     pub fn answer(&self) -> Option<Answer> {

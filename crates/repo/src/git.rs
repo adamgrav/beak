@@ -3,17 +3,27 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Blobs, Change, Status, change, git, output};
+use crate::{Blobs, Change, Link, Status, change, git, output};
 
 /// Runs Git with `input`, and fails with what it says if it fails.
 fn run(root: &Path, args: &[&str], input: &[u8]) -> io::Result<()> {
-    let mut child = Command::new("git")
+    finish(&mut command(root, args), input)
+}
+
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         // A path is that path, whatever characters are in it.
         .arg("--literal-pathspecs")
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+fn finish(command: &mut Command, input: &[u8]) -> io::Result<()> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -76,6 +86,52 @@ pub fn discard(root: &Path, tracked: &[String], untracked: &[String]) -> io::Res
         let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         Err(io::Error::other(said))
     }
+}
+
+/// Runs something that talks to a remote, which may take long.
+fn run_remote(root: &Path, args: &[&str]) -> io::Result<()> {
+    let mut command = command(root, args);
+    // There is nowhere to type a password or a yes: rather fail than wait for one unseen.
+    if std::env::var_os("SSH_ASKPASS").is_none() {
+        command
+            .env("SSH_ASKPASS", "false")
+            .env("SSH_ASKPASS_REQUIRE", "force");
+    }
+    finish(&mut command, b"")
+}
+
+pub fn fetch(root: &Path) -> io::Result<()> {
+    run_remote(root, &["fetch", "-q"])
+}
+
+/// Pushes the branch to where it goes.
+pub fn push(root: &Path) -> io::Result<()> {
+    run_remote(root, &["push", "-q"])
+}
+
+/// Pushes the branch to one of its name on `remote`, and follows that from then on.
+pub fn publish(root: &Path, remote: &str) -> io::Result<()> {
+    run_remote(root, &["push", "-q", "--set-upstream", remote, "HEAD"])
+}
+
+/// Moves the branch on to the one it follows, as last fetched, if it has nothing of its own.
+pub fn fast_forward(root: &Path) -> io::Result<()> {
+    let head = crate::status(root)?;
+    if let Link::Upstream {
+        name,
+        ahead: 1..,
+        behind: 1..,
+        ..
+    } = head.link
+    {
+        return Err(io::Error::other(format!(
+            "{} and {name} both have commits that the other lacks. In a terminal, \
+             \u{201c}git pull --rebase\u{201d} puts yours after the others, and \
+             \u{201c}git pull --no-rebase\u{201d} merges them.",
+            head.branch
+        )));
+    }
+    run(root, &["merge", "-q", "--ff-only", "@{upstream}"], b"")
 }
 
 /// Commits what is staged.
@@ -347,6 +403,72 @@ mod tests {
         assert!(!ignores_all(&dir, &paths(&["out", "b"])).unwrap());
         assert_eq!(dirs(&dir).unwrap().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn publishes_pushes_and_pulls() {
+        let top = std::env::temp_dir().join(format!("repo-remote-{}", std::process::id()));
+        fs::create_dir_all(&top).unwrap();
+        git_run(&top, &["init", "-q", "--bare", "-b", "trunk", "remote"]);
+        let make = |name: &str| {
+            git_run(&top, &["init", "-q", "-b", "trunk", name]);
+            let dir = top.join(name);
+            for (key, value) in [
+                ("user.name", "t"),
+                ("user.email", "t@example.com"),
+                ("commit.gpgsign", "false"),
+                ("core.hooksPath", "/dev/null"),
+            ] {
+                git_run(&dir, &["config", key, value]);
+            }
+            dir
+        };
+        let save = |dir: &Path, name: &str| {
+            fs::write(dir.join(name), "text\n").unwrap();
+            stage(dir, &[name.to_owned()]).unwrap();
+            commit(dir, name).unwrap();
+        };
+        let link = |dir: &Path| snapshot(dir, Compare::Stages).unwrap().link;
+        let apart = |ahead, behind| Link::Upstream {
+            name: "origin/trunk".to_owned(),
+            ahead,
+            behind,
+            gone: false,
+        };
+
+        let (one, two) = (make("one"), make("two"));
+        git_run(&one, &["remote", "add", "origin", "../remote"]);
+        assert_eq!(link(&one), Link::None);
+        save(&one, "a");
+        assert_eq!(link(&one), Link::Remote("origin".to_owned()));
+        publish(&one, "origin").unwrap();
+        assert_eq!(link(&one), apart(0, 0));
+        save(&one, "b");
+        assert_eq!(link(&one), apart(1, 0));
+        push(&one).unwrap();
+        assert_eq!(link(&one), apart(0, 0));
+
+        git_run(&two, &["remote", "add", "origin", "../remote"]);
+        fetch(&two).unwrap();
+        git_run(&two, &["reset", "-q", "--hard", "origin/trunk~1"]);
+        git_run(&two, &["branch", "-q", "-u", "origin/trunk"]);
+        assert_eq!(link(&two), apart(0, 1));
+        fast_forward(&two).unwrap();
+        assert!(two.join("b").exists());
+        save(&two, "c");
+        push(&two).unwrap();
+
+        save(&one, "d");
+        assert!(push(&one).is_err());
+        fetch(&one).unwrap();
+        assert_eq!(link(&one), apart(1, 1));
+        let refused = fast_forward(&one).unwrap_err().to_string();
+        assert!(refused.contains("trunk and origin/trunk both"), "{refused}");
+        assert_eq!(link(&one), apart(1, 1));
+
+        git_run(&one, &["checkout", "-q", "--detach"]);
+        assert_eq!(link(&one), Link::None);
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

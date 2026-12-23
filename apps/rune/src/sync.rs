@@ -8,7 +8,7 @@ use rune_kit::FileTree;
 use crate::edit::Ask;
 use crate::graph::Graph;
 use crate::lang::Colors;
-use crate::work::{Answer, Fresh, Op, Worker, diff};
+use crate::work::{Answer, Fresh, Op, Sync, Worker, diff};
 use crate::{Screen, State};
 
 /// The status of each changed file: what became of it since the last commit, staged or not.
@@ -55,6 +55,7 @@ impl State {
                     self.running -= 1;
                     self.done(&op, result);
                 }
+                Answer::Synced(sync, result) => self.synced(&sync, result),
                 Answer::Replaced(replaced, result) => {
                     self.running -= 1;
                     self.replaced(replaced);
@@ -88,6 +89,9 @@ impl State {
                 self.source.message = rune::TextEdit::new("");
             }
         }
+        if *op == Op::FastForward {
+            self.source.syncing = None;
+        }
         if matches!(op, Op::Restore(_)) {
             self.start_search();
         }
@@ -97,8 +101,29 @@ impl State {
                 Op::Unstage(_) => "Couldn\u{2019}t unstage",
                 Op::Discard { .. } => "Couldn\u{2019}t discard",
                 Op::Commit(..) => "Couldn\u{2019}t commit",
+                Op::FastForward => "Couldn\u{2019}t pull",
                 Op::Replace(_) => "Couldn\u{2019}t replace",
                 Op::Restore(_) => "Couldn\u{2019}t undo everything",
+            };
+            self.edits.ask = Some(Ask::Notice(title, e));
+        }
+    }
+
+    fn synced(&mut self, sync: &Sync, result: Result<(), String>) {
+        if result.is_ok() && *sync == Sync::Pull {
+            self.run(Op::FastForward);
+            return;
+        }
+        self.source.syncing = None;
+        if let Some(worker) = &self.worker {
+            worker.read();
+        }
+        if let Err(e) = result {
+            let title = match sync {
+                Sync::Fetch => "Couldn\u{2019}t fetch",
+                Sync::Pull => "Couldn\u{2019}t pull",
+                Sync::Push => "Couldn\u{2019}t push",
+                Sync::Publish(_) => "Couldn\u{2019}t publish the branch",
             };
             self.edits.ask = Some(Ask::Notice(title, e));
         }

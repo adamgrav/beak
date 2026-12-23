@@ -7,6 +7,7 @@ use crate::{Screen, State};
 struct Command {
     menu: &'static str,
     title: &'static str,
+    /// Empty if there are none.
     keys: &'static str,
     run: fn(&mut State, &mut Tx),
 }
@@ -27,7 +28,7 @@ const fn command(
 
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 
-static COMMANDS: [Command; 26] = [
+static COMMANDS: [Command; 29] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -106,6 +107,9 @@ static COMMANDS: [Command; 26] = [
             s.toggle_edit(file, tx);
         }
     }),
+    command("Git", "Fetch", "", |s, _| s.fetch()),
+    command("Git", "Pull", "", |s, _| s.pull()),
+    command("Git", "Push", "", |s, _| s.push()),
 ];
 
 impl Command {
@@ -126,9 +130,12 @@ impl Command {
 
 pub fn menu_items() -> impl Iterator<Item = MenuItem<State>> {
     COMMANDS.iter().map(|c| {
-        let item = MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx))
-            .menu(c.menu)
-            .key_equivalent(c.keys.parse().expect("a valid shortcut"));
+        let item =
+            MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx)).menu(c.menu);
+        if c.keys.is_empty() {
+            return item;
+        }
+        let item = item.key_equivalent(c.keys.parse().expect("a valid shortcut"));
         // The terminal has a use for most of these.
         if c.keys.starts_with("ctrl") {
             item.keys_first()
@@ -162,7 +169,7 @@ mod tests {
     #[test]
     fn every_command_has_keys_of_its_own() {
         let mut seen = std::collections::BTreeSet::new();
-        for c in &COMMANDS {
+        for c in COMMANDS.iter().filter(|c| !c.keys.is_empty()) {
             assert!(c.keys.parse::<Chord>().is_ok(), "{}", c.keys);
             assert!(c.keys.parse::<rune::Shortcut>().is_ok(), "{}", c.keys);
             assert!(seen.insert(c.keys), "{} is taken", c.keys);

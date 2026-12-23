@@ -1,7 +1,7 @@
 //! Source control: the message, the staged and other changes, and the commits below them.
 use std::collections::BTreeSet;
 
-use repo::{Change, Status};
+use repo::{Change, Link, Status};
 use rune::{Anim, Color, Cursor, El, Icon, Key, Span, TextEdit, Tx, col, icon, rich, row, text};
 use rune_kit::diff::FileDiff;
 use rune_kit::{FileNode, FileTree, Kit, SplitPane, TextArea};
@@ -10,7 +10,7 @@ use rune_kit::{Tree, TreeItem, TreeModel, TreeRow};
 use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::work::{Op, diffs};
+use crate::work::{Op, Sync, diffs};
 use crate::{State, graph, icons};
 
 /// A row of the tree of changes.
@@ -32,6 +32,8 @@ enum Kind {
 pub struct Source {
     pub message: TextEdit,
     pub committing: bool,
+    /// What is going on with the remote.
+    pub syncing: Option<Sync>,
     tree: TreeModel<Node>,
     /// The folder chosen in a row that shows several as one.
     folder: Option<String>,
@@ -45,6 +47,7 @@ impl Default for Source {
         Source {
             message: TextEdit::new(""),
             committing: false,
+            syncing: None,
             tree: TreeModel::new().key("changes"),
             folder: None,
             share: 0.6,
@@ -222,6 +225,34 @@ impl State {
         self.leave(paths, Then::Run(op), tx);
     }
 
+    fn sync(&mut self, sync: Sync) {
+        if let (Some(worker), None) = (&self.worker, &self.source.syncing) {
+            worker.sync(sync.clone());
+            self.source.syncing = Some(sync);
+        }
+    }
+
+    pub fn fetch(&mut self) {
+        if self.snapshot.link != Link::None {
+            self.sync(Sync::Fetch);
+        }
+    }
+
+    pub fn pull(&mut self) {
+        if matches!(self.snapshot.link, Link::Upstream { gone: false, .. }) {
+            self.sync(Sync::Pull);
+        }
+    }
+
+    /// Pushes the branch, or publishes one that is not on a remote yet.
+    pub fn push(&mut self) {
+        match &self.snapshot.link {
+            Link::None => {}
+            Link::Remote(remote) => self.sync(Sync::Publish(remote.clone())),
+            Link::Upstream { .. } => self.sync(Sync::Push),
+        }
+    }
+
     /// Shows what a commit changed, or the working tree again if it is shown already.
     pub fn show_commit(&mut self, id: &str, _: &mut Tx) {
         if self.commit.as_ref().is_some_and(|c| c.id == id) {
@@ -254,7 +285,7 @@ pub struct Shown {
 fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {
     row()
         .key(label.clone())
-        .w(20.0)
+        .min_w(20.0)
         .h(20.0)
         .center()
         .radius(4.0)
@@ -420,6 +451,50 @@ fn changes(s: &State, k: &Kit) -> El {
     .build(s, k)
 }
 
+/// The buttons that fetch, pull and push, with how many commits there are for each.
+fn remote(s: &State, k: &Kit) -> Option<El> {
+    let (name, ahead, behind) = match &s.snapshot.link {
+        Link::None => return None,
+        Link::Remote(name) => (name, None, None),
+        Link::Upstream {
+            name,
+            ahead,
+            behind,
+            gone,
+        } => (name, Some(*ahead), (!gone).then_some(*behind)),
+    };
+    let doing = s.source.syncing.as_ref().map(|sync| match sync {
+        Sync::Fetch => "Fetching\u{2026}",
+        Sync::Pull => "Pulling\u{2026}",
+        Sync::Push => "Pushing\u{2026}",
+        Sync::Publish(_) => "Publishing\u{2026}",
+    });
+    let out = row().key("remote").h(20.0).items_center().gap(2.0);
+    if let Some(doing) = doing {
+        return Some(out.child(text(doing).font(k.ty.small).color(hex(MUTED))));
+    }
+    let button = |label: String, glyph, count: usize, run: fn(&mut State)| {
+        let b = action(label, glyph, run);
+        if count == 0 {
+            return b;
+        }
+        let count = text(count.to_string()).font(k.ty.small).color(hex(TEXT));
+        b.px(4.0).gap(2.0).child(count)
+    };
+    let fetch = button(format!("Fetch {name}"), &icons::FETCH, 0, State::fetch);
+    let pull = |n| button(format!("Pull from {name}"), &icons::PULL, n, State::pull);
+    let push = match ahead {
+        Some(n) => button(format!("Push to {name}"), &icons::PUSH, n, State::push),
+        None => {
+            let label = format!("Publish {} to {name}", s.snapshot.branch);
+            let word = text("Publish").font(k.ty.small).color(hex(TEXT));
+            let b = action(label, &icons::PUSH, State::push);
+            b.px(4.0).gap(2.0).child(word)
+        }
+    };
+    Some(out.child(fetch).children(behind.map(pull)).child(push))
+}
+
 pub fn sidebar(s: &State, k: &Kit) -> El {
     let panel = col()
         .key("sidebar")
@@ -459,7 +534,9 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
                     -std::f32::consts::FRAC_PI_2
                 }),
         )
-        .child(text("Commits").font(k.ty.ui).color(hex(TEXT)));
+        .child(text("Commits").font(k.ty.ui).color(hex(TEXT)))
+        .child(row().grow(1.0))
+        .children(remote(s, k));
     if !open {
         return panel
             .child(top.grow(1.0).min_h(0.0))

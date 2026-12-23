@@ -104,7 +104,14 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
 - Git runs the repository's hooks, and what it says when a commit fails is shown.
 
-Not there yet: pushing and pulling.
+The buttons beside Commits, and the Git menu, fetch, pull and push. They count the commits to pull,
+as of the last fetch, and to push. A branch that is on no remote yet can be published, to `origin` if
+there is one.
+
+- Pulling only moves the branch forward. If both sides have new commits, it changes nothing: merge or
+  rebase in the terminal. Nothing is ever force-pushed.
+- Git can't ask for a password here. Keys and tokens have to come from an SSH agent, the keychain or
+  a credential helper; connect to a new SSH host once in the terminal.
 
 ## Measurements
 

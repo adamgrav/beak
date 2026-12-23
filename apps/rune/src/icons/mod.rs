@@ -124,6 +124,19 @@ pub static CHANGES: Icon = own(
     "changes",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M4.5 5.25v5.5M11.5 7.25c0 2.5-3.5 1.75-6 3.75"/><path fill="none" stroke="currentColor" stroke-width="1.25" d="M4.5 1.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M4.5 10.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M11.5 3.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5"/>"#,
 );
+/// An arrow going round.
+pub static FETCH: Icon = own(
+    "fetch",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M12.9 6.5A5.1 5.1 0 1 0 13.1 8.6M13.25 3.5v3.25H10"/>"#,
+);
+pub static PULL: Icon = own(
+    "pull",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M8 3v10M4.25 9.25 8 13l3.75-3.75"/>"#,
+);
+pub static PUSH: Icon = own(
+    "push",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M8 13V3M4.25 6.75 8 3l3.75 3.75"/>"#,
+);
 pub static PENCIL: Icon = own(
     "pencil",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M10.6 3.1a1.2 1.2 0 0 1 1.7 0l.6.6a1.2 1.2 0 0 1 0 1.7l-7.2 7.2-2.9.6.6-2.9zM9.4 4.3l2.3 2.3"/>"#,
