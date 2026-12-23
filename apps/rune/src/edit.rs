@@ -7,6 +7,7 @@ use rune::{Cursor, El, Icon, Tx, icon, row, text};
 use rune_kit::diff::{DiffEdit, DiffRowKind, FileStatus, Side};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 
+use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
@@ -16,7 +17,7 @@ use crate::{Screen, State, icons};
 #[derive(Default)]
 pub struct Edits {
     pub root: PathBuf,
-    /// Whether `root` is a Git repository.
+    /// Whether `root` is a Git repository. It is empty while no folder is open.
     pub git: bool,
     drafts: BTreeMap<String, Draft>,
     pub ask: Option<Ask>,
@@ -47,11 +48,22 @@ pub enum Ask {
 pub enum Then {
     Stay,
     Close(String),
+    CloseWindow,
     Quit,
+    /// Open this folder in place of the one that is.
+    Folder(PathBuf),
     Run(Op),
 }
 
 impl Edits {
+    pub fn has_folder(&self) -> bool {
+        !self.root.as_os_str().is_empty()
+    }
+
+    pub fn forget(&mut self, path: &str) {
+        self.drafts.remove(path);
+    }
+
     /// The unsaved text of the file at `path`.
     pub fn draft(&self, path: &str) -> Option<&str> {
         self.drafts.get(path)?.unsaved.as_deref()
@@ -204,6 +216,7 @@ impl State {
             }
         };
         match current {
+            Some(path) if is_untitled(&path) => self.save_as(path, Vec::new(), Then::Stay, tx),
             Some(path) => self.save(vec![path], false, Then::Stay, tx),
             None => self.save_all(tx),
         }
@@ -218,6 +231,9 @@ impl State {
     /// With `over`, replaces files that changed on disk too.
     pub fn save(&mut self, paths: Vec<String>, over: bool, then: Then, tx: &mut Tx) {
         self.edits.ask = None;
+        let (mut untitled, paths): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|p| is_untitled(p));
+        untitled.retain(|p| self.edits.is_unsaved(p));
         let (mut changed, mut failed, mut saved) = (Vec::new(), Vec::new(), false);
         for path in paths {
             let Some(draft) = self.edits.drafts.get_mut(&path) else {
@@ -244,7 +260,12 @@ impl State {
             let title = "Couldn\u{2019}t save";
             self.edits.ask = Some(Ask::Notice(title, failed.join("\n")));
         } else if !changed.is_empty() {
+            // The others are still to be saved after these.
+            changed.extend(untitled);
             self.edits.ask = Some(Ask::Changed(changed, then));
+        } else if !untitled.is_empty() {
+            let first = untitled.remove(0);
+            self.save_as(first, untitled, then, tx);
         } else {
             self.go_on(then, tx);
         }
@@ -267,7 +288,7 @@ impl State {
         for path in paths {
             self.edits.drafts.remove(path);
         }
-        if !matches!(then, Then::Quit) {
+        if !matches!(then, Then::Quit | Then::CloseWindow | Then::Folder(_)) {
             self.buffers.refresh(&mut self.edits);
             if self.commit.is_none() {
                 self.fill_diff();
@@ -282,7 +303,7 @@ impl State {
         match then {
             Then::Stay => {}
             Then::Close(path) => self.buffers.close(&path, tx),
-            Then::Quit => self.quit(tx),
+            Then::Quit | Then::CloseWindow | Then::Folder(_) => self.give_up(then, tx),
             Then::Run(op) => {
                 if let Op::Discard { tracked, untracked } = &op {
                     for path in tracked.iter().chain(untracked) {
@@ -374,7 +395,8 @@ pub fn dot() -> El {
 /// `paths`, one on each line, or the first of them when there are many.
 pub fn some(paths: &[String]) -> String {
     const MOST: usize = 12;
-    let mut out = paths[..paths.len().min(MOST)].join("\n");
+    let first = paths.iter().take(MOST).map(|p| shown(p));
+    let mut out = first.collect::<Vec<_>>().join("\n");
     if paths.len() > MOST {
         out += &format!("\nand {} more", paths.len() - MOST);
     }
@@ -388,7 +410,10 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
         return layer;
     };
     let close = |s: &mut State, tx: &mut Tx| {
-        s.edits.ask = None;
+        if let Some(Ask::Unsaved(_, Then::Quit) | Ask::Changed(_, Then::Quit)) = s.edits.ask.take()
+        {
+            tx.cancel_quit();
+        }
         s.focus_editor(tx);
     };
     let button = |label: &str, variant| Button::new(label).variant(variant);
@@ -411,6 +436,8 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
             let why = match then {
                 Then::Stay => "Save or discard your edits to:",
                 Then::Close(_) => "Closing would lose your edits to:",
+                Then::CloseWindow => "Closing the window would lose your edits to:",
+                Then::Folder(_) => "Opening another folder would lose your edits to:",
                 Then::Quit => "Quitting would lose your edits to:",
                 Then::Run(_) => "The commit would not have your unsaved edits to:",
             };

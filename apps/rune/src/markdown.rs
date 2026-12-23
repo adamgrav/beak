@@ -69,7 +69,7 @@ impl Images {
 }
 
 /// Where a link or picture in the file at `from` leads: a path in the folder that is open, unless
-/// it is outside.
+/// it is outside. A file outside may lead anywhere.
 fn resolve(from: &str, to: &str) -> Option<String> {
     let to = to.split(['#', '?']).next().unwrap_or_default();
     let to = percent(to);
@@ -86,10 +86,12 @@ fn resolve(from: &str, to: &str) -> Option<String> {
                 out.pop()?;
             }
             Component::CurDir => {}
+            Component::RootDir if from.starts_with('/') => {}
             _ => return None,
         }
     }
-    Some(out.join("/"))
+    let root = if joined.is_absolute() { "/" } else { "" };
+    Some(format!("{root}{}", out.join("/")))
 }
 
 /// `text` with its `%20` and the like read.

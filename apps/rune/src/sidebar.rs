@@ -7,7 +7,7 @@ use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeStyle};
 
 use crate::State;
 use crate::theme::{ADDED, DELETED, MODIFIED, MUTED, PANEL, RENAMED, TEXT, hex};
-use crate::{edit, icons, theme};
+use crate::{edit, files, icons, theme};
 
 pub const INDENT: f32 = 18.0;
 pub const PADDING: f32 = 8.0;
@@ -70,6 +70,9 @@ pub fn badge(status: Option<Status>, unsaved: bool, k: &Kit) -> Option<El> {
 
 /// The tree of every file.
 pub fn explorer(s: &State, k: &Kit) -> El {
+    if !s.edits.has_folder() {
+        return panel(files::no_folder(k));
+    }
     let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
     let statuses = s.statuses.clone();
     let folders: BTreeSet<String> = statuses
@@ -109,6 +112,13 @@ pub fn explorer(s: &State, k: &Kit) -> El {
             s.open(id, None, false, tx);
         }
     })
+    .on_menu(|s: &mut State, id, at, tx| {
+        let folder = s.folder_of(id);
+        s.tree_menu(folder, at, tx);
+    })
+    .on_background_menu(|s: &mut State, at, tx| s.tree_menu(String::new(), at, tx))
+    .on_rename(|s: &mut State, id, name, tx| s.named(id, name, tx))
+    .on_rename_cancel(|s: &mut State, id, tx| s.named(id, "", tx))
     .on_open(|s: &mut State, id: &str, tx: &mut Tx| s.open(id, None, true, tx))
     .build(s, k);
     panel(tree)

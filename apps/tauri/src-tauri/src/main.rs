@@ -42,7 +42,7 @@ fn log(line: String) {
 }
 
 fn main() {
-    let dir = repo::dir_from_args();
+    let dir = repo::dir_from_args().unwrap_or_else(|| ".".into());
     tauri::Builder::default()
         .setup(move |app| {
             app.manage(Repo(dir.clone()));

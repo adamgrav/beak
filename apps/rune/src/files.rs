@@ -1,0 +1,371 @@
+//! Choosing folders, making new files, and saving them where the user says.
+use std::fs;
+use std::io;
+use std::path::{Component, Path};
+
+use rune::{El, FileDialogOptions, PointerPress, PopupItem, PopupMenu, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, FileNode, Kit};
+
+use crate::buffers::Buffer;
+use crate::edit::{Ask, Then};
+use crate::theme::{MUTED, hex};
+use crate::{Screen, State};
+
+/// What the path of a file that was never saved starts with. Paths in the open folder are relative
+/// and nothing is ever written to the top of the disk, so no real file has such a path.
+const UNTITLED: &str = "/Untitled-";
+/// The name in the tree of a file that is still to be named.
+const UNNAMED: &str = "\0";
+
+pub fn is_untitled(path: &str) -> bool {
+    path.starts_with(UNTITLED)
+}
+
+/// `path` for people to read.
+pub fn shown(path: &str) -> &str {
+    if is_untitled(path) { &path[1..] } else { path }
+}
+
+/// What the file at `target` is called here: by its path in `root`, or by the whole path when it
+/// is outside.
+fn path_in(root: &Path, target: &Path) -> String {
+    // The folder may be reached through a link.
+    let real = target
+        .parent()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .zip(target.file_name())
+        .map_or_else(|| target.to_owned(), |(dir, name)| dir.join(name));
+    let inside = real.strip_prefix(root).ok();
+    let inside = inside.filter(|_| !root.as_os_str().is_empty());
+    inside.unwrap_or(&real).to_string_lossy().into_owned()
+}
+
+/// Makes an empty file called `name`, which may lead through new folders, and returns its path in
+/// `root`.
+fn make(root: &Path, folder: &str, name: &str) -> io::Result<String> {
+    let name = name.trim();
+    let plain = |c| matches!(c, Component::Normal(_));
+    if name.ends_with('/') || !Path::new(name).components().all(plain) {
+        return Err(io::Error::other("this is not a name for a file"));
+    }
+    let path = if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    };
+    let target = root.join(&path);
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::File::create_new(target) {
+        Ok(_) => Ok(path),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(io::Error::other("it exists already"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+impl State {
+    /// Opens a tab for a file that has no name yet.
+    pub fn new_tab(&mut self, tx: &mut Tx) {
+        let mut names = (1..).map(|n| format!("{UNTITLED}{n}"));
+        let path = names.find(|p| !self.buffers.has(p)).expect("no end");
+        if self.screen == Screen::Changes {
+            self.show(Screen::Files, tx);
+        }
+        self.edits.opened(&path, "");
+        let at = self.buffers.open.len().min(self.buffers.active + 1);
+        let buffer = Buffer::new(&path, "", None, false);
+        self.buffers.open.insert(at, buffer);
+        self.buffers.activate(at, tx);
+        self.buffers.focus();
+    }
+
+    /// Asks for a file or folder to open in this window.
+    pub fn choose_what_to_open(&mut self, tx: &mut Tx) {
+        let mut options = FileDialogOptions::new().allow_directories(true);
+        options.directory = self.edits.has_folder().then(|| self.edits.root.clone());
+        tx.open_file(options, |s: &mut State, answer, tx| match answer {
+            Ok(Some(path)) if path.is_dir() => {
+                let unsaved = s.edits.unsaved().map(str::to_owned).collect();
+                s.leave(unsaved, Then::Folder(path), tx);
+            }
+            Ok(Some(path)) => {
+                let path = path_in(&s.edits.root, &path);
+                s.open(&path, None, true, tx);
+            }
+            Ok(None) => {}
+            Err(e) => s.notice("Can\u{2019}t open", e.to_string()),
+        });
+    }
+
+    pub fn choose_for_new_window(&mut self, tx: &mut Tx) {
+        let mut options = FileDialogOptions::new();
+        options.directory = self.edits.has_folder().then(|| self.edits.root.clone());
+        tx.open_folder(options, |s: &mut State, answer, _| match answer {
+            Ok(Some(path)) => crate::open_window(Some(path)),
+            Ok(None) => {}
+            Err(e) => s.notice("Can\u{2019}t open", e.to_string()),
+        });
+    }
+
+    /// Opens `folder` in place of what the window shows.
+    pub fn change_folder(&mut self, folder: &Path, tx: &mut Tx) {
+        let mut new = State::load(Some(folder));
+        if let Some(e) = new.error.take() {
+            self.notice("Can\u{2019}t open", format!("{}: {e}", folder.display()));
+            return;
+        }
+        new.sidebar = std::mem::replace(&mut self.sidebar, rune_kit::PaneState::new(0.0));
+        new.sidebar.set_open(true);
+        new.titled = std::mem::take(&mut self.titled);
+        let waker = self.waker.take();
+        *self = new;
+        if let Some(waker) = waker {
+            self.start(waker);
+        }
+        self.focus_editor(tx);
+    }
+
+    pub fn close_window(&mut self, tx: &mut Tx) {
+        let unsaved = self.edits.unsaved().map(str::to_owned).collect();
+        self.leave(unsaved, Then::CloseWindow, tx);
+    }
+
+    /// Nothing says when a file outside the folder changes, so that is looked up now and then.
+    pub fn look_outside(&mut self) {
+        if self.buffers.open.iter().any(|b| b.path.starts_with('/')) {
+            self.buffers.refresh(&mut self.edits);
+        }
+    }
+
+    fn notice(&mut self, title: &'static str, message: String) {
+        self.edits.ask = Some(Ask::Notice(title, message));
+    }
+
+    /// Asks where to save the open file at `path`. Then saves `rest` and goes on with `then`.
+    pub fn save_as(&mut self, path: String, rest: Vec<String>, then: Then, tx: &mut Tx) {
+        if let Some(at) = self.buffers.open.iter().position(|b| b.path == path) {
+            // So that it can be seen which one is meant.
+            self.buffers.activate(at, tx);
+        }
+        let mut options = FileDialogOptions::new();
+        let folder = if is_untitled(&path) {
+            options.message = Some(format!("Save {} as", shown(&path)));
+            // Without an extension, as it would stay behind the one that is typed.
+            options.file_name = Some("Untitled".to_owned());
+            let chosen = self.explorer.cursor().map(|id| self.folder_of(id));
+            Some(self.edits.root.join(chosen.unwrap_or_default()))
+        } else {
+            let old = self.edits.root.join(&path);
+            let name = old.file_name().map(|n| n.to_string_lossy().into_owned());
+            options.file_name = name;
+            old.parent().map(Path::to_owned)
+        };
+        options.directory = folder.filter(|f| f.is_dir());
+        tx.save_file(options, move |s: &mut State, answer, tx| match answer {
+            Ok(Some(target)) => match s.write_as(&path, &target, tx) {
+                Ok(new) => {
+                    let then = match then {
+                        Then::Close(old) if old == path => Then::Close(new),
+                        then => then,
+                    };
+                    s.save(rest, false, then, tx);
+                }
+                Err(e) => {
+                    s.notice("Couldn\u{2019}t save", format!("{}: {e}", target.display()));
+                    tx.cancel_quit();
+                }
+            },
+            Ok(None) => {
+                tx.cancel_quit();
+                s.focus_editor(tx);
+            }
+            Err(e) => {
+                s.notice("Couldn\u{2019}t save", e.to_string());
+                tx.cancel_quit();
+            }
+        });
+    }
+
+    /// Writes the open file at `path` to `target`, which its tab shows from then on. The dialog has
+    /// asked already whether to replace a file there.
+    fn write_as(&mut self, path: &str, target: &Path, tx: &mut Tx) -> io::Result<String> {
+        let text = self.edits.text(path).unwrap_or_default().to_owned();
+        repo::save(target, None, &text).map_err(|e| match e {
+            repo::SaveError::Io(e) => e,
+            repo::SaveError::Changed => io::Error::other("it changed on disk"),
+        })?;
+        let new = path_in(&self.edits.root, target);
+        self.edits.forget(path);
+        self.edits.forget(&new);
+        self.edits.opened(&new, &text);
+        if new != path {
+            // Its text was just replaced.
+            self.buffers.open.retain(|b| b.path != new);
+        }
+        let at = self.buffers.open.iter().position(|b| b.path == path);
+        if let Some(at) = at {
+            let b = &mut self.buffers.open[at];
+            b.path.clone_from(&new);
+            b.locked = None;
+            self.buffers.activate(at, tx);
+            self.buffers.focus();
+        }
+        self.list_file(&new);
+        self.after_save();
+        self.explorer.reveal(&new, tx);
+        Ok(new)
+    }
+
+    /// Lists the new file at `path` without waiting for the folder to be read again.
+    fn list_file(&mut self, path: &str) {
+        if path.starts_with('/') {
+            return;
+        }
+        if let Err(at) = self.paths.binary_search_by(|p| (**p).cmp(path)) {
+            let mut paths = std::mem::take(&mut self.paths);
+            paths.insert(at, path.to_owned());
+            self.list_files(paths);
+        }
+    }
+
+    /// The folder that `id` in the tree is, or is in.
+    pub fn folder_of(&self, id: &str) -> String {
+        if self.explorer.get(id).is_some_and(|n| n.dir) {
+            return id.to_owned();
+        }
+        id.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned()
+    }
+
+    /// What can be done in `folder`.
+    pub fn tree_menu(&mut self, folder: String, at: PointerPress, tx: &mut Tx) {
+        let menu = PopupMenu::new().item(PopupItem::new("new", "New File\u{2026}"));
+        tx.popup_menu(menu, at, move |s: &mut State, picked, tx| {
+            if picked == Some("new") {
+                s.name_file(&folder, "");
+                if let Some(id) = s.explorer.editing().map(str::to_owned) {
+                    s.explorer.reveal(&id, tx);
+                }
+            }
+        });
+    }
+
+    /// Adds a row to the tree for the name of a new file in `folder`.
+    pub fn name_file(&mut self, folder: &str, typed: &str) {
+        let parent = (!folder.is_empty()).then_some(folder);
+        let id = format!("{folder}/{UNNAMED}");
+        let node = FileNode {
+            name: String::new(),
+            path: id.clone(),
+            dir: false,
+            data: Some(()),
+        };
+        if !self.explorer.contains(&id) && !self.explorer.insert(parent, id.clone(), node) {
+            return;
+        }
+        self.buffers.blur();
+        self.explorer.expand_to(&id);
+        self.explorer.begin_edit(&id, typed);
+        if let Some(edit) = self.explorer.editor_mut() {
+            edit.set_caret(typed.len());
+        }
+    }
+
+    /// The folder and the name so far of the file being named.
+    pub fn naming(&self) -> Option<(String, String)> {
+        let folder = self.explorer.editing()?.strip_suffix(UNNAMED)?;
+        let typed = self.explorer.editor()?.text.clone();
+        Some((folder.trim_end_matches('/').to_owned(), typed))
+    }
+
+    /// Makes the file that was given a name in the row at `id`, or with no name, does not.
+    pub fn named(&mut self, id: &str, name: &str, tx: &mut Tx) {
+        let folder = id.strip_suffix(UNNAMED).unwrap_or_default();
+        let folder = folder.trim_end_matches('/').to_owned();
+        // Takes the row for the name away.
+        let paths = std::mem::take(&mut self.paths);
+        self.list_files(paths);
+        let mut made = None;
+        if !name.trim().is_empty() {
+            match make(&self.edits.root, &folder, name) {
+                Ok(path) => made = Some(path),
+                Err(e) => self.notice("Couldn\u{2019}t make the file", format!("{name}: {e}")),
+            }
+        }
+        if let Some(path) = made {
+            self.list_file(&path);
+            self.after_save();
+            self.open(&path, None, true, tx);
+        }
+    }
+}
+
+fn open_button(k: &Kit) -> El {
+    Button::new("Open\u{2026}")
+        .variant(ButtonVariant::Submit)
+        .on_press(|s: &mut State, tx: &mut Tx| s.choose_what_to_open(tx))
+        .build(k)
+}
+
+fn note(message: &'static str, k: &Kit) -> El {
+    text(message).font(k.ty.ui).color(hex(MUTED))
+}
+
+/// Stands in for the tree.
+pub fn no_folder(k: &Kit) -> El {
+    col()
+        .w_full()
+        .padding(8.0)
+        .gap(10.0)
+        .child(note("No folder is open.", k))
+        .child(row().child(open_button(k)))
+}
+
+/// Stands in for the editor.
+pub fn nothing_open(s: &State, k: &Kit) -> El {
+    let page = col().w_full().h_full().center().gap(12.0);
+    if s.edits.has_folder() {
+        return page.child(note("Choose a file to open it.", k));
+    }
+    page.child(note("Open a file or folder, or start a new file.", k))
+        .child(
+            row().gap(8.0).child(open_button(k)).child(
+                Button::new("New File")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.new_tab(tx))
+                    .build(k),
+            ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn makes_files_only_inside() {
+        let root = std::env::temp_dir().join(format!("viewer-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        assert_eq!(make(&root, "", "a.txt").unwrap(), "a.txt");
+        assert_eq!(make(&root, "sub", " b/c.rs ").unwrap(), "sub/b/c.rs");
+        for name in ["a.txt", "../x", "/x", "x/", "."] {
+            assert!(make(&root, "", name).is_err(), "{name}");
+        }
+        assert_eq!(path_in(&root, &root.join("sub/new")), "sub/new");
+        let outside = path_in(&root.join("sub"), &root.join("a.txt"));
+        assert_eq!(Path::new(&outside), root.join("a.txt"));
+        assert!(path_in(Path::new(""), &root.join("a.txt")).starts_with('/'));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn untitled_files_have_no_real_path() {
+        assert!(is_untitled("/Untitled-1") && !is_untitled("Untitled-1"));
+        assert_eq!(shown("/Untitled-1"), "Untitled-1");
+        assert_eq!(shown("/tmp/a"), "/tmp/a");
+    }
+}

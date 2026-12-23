@@ -6,6 +6,7 @@ use rune::{Cursor, El, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 
 use crate::edit::{Edits, Then, dot};
+use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{Screen, State, icons, lang, markdown};
@@ -29,7 +30,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    fn new(path: &str, text: &str, locked: Option<&'static str>, preview: bool) -> Buffer {
+    pub fn new(path: &str, text: &str, locked: Option<&'static str>, preview: bool) -> Buffer {
         let mut edit = TextEdit::new(text.replace("\r\n", "\n"));
         edit.set_caret(0);
         Buffer {
@@ -186,10 +187,11 @@ impl Buffers {
     }
 
     /// Shows the tab at `i` where it was last scrolled to.
-    fn activate(&mut self, i: usize, tx: &mut Tx) {
+    pub fn activate(&mut self, i: usize, tx: &mut Tx) {
         self.blur();
         self.active = i;
-        if let Some(path) = self.current().map(|b| b.path.clone()) {
+        let path = self.current().map(|b| b.path.clone());
+        if let Some(path) = path.filter(|p| !is_untitled(p)) {
             self.recent.retain(|p| *p != path);
             self.recent.insert(0, path);
             self.recent.truncate(20);
@@ -243,6 +245,9 @@ impl Buffers {
                 edits.opened(&b.path, &text);
                 b.crlf = text.contains("\r\n");
                 b.locked = locked;
+            } else if edits.text(&b.path).is_none() {
+                // Not on disk, or no more: what is typed from here on is unsaved.
+                edits.opened(&b.path, &b.text());
             }
             if let Some(text) = edits.text(&b.path) {
                 b.set_text(text);
@@ -386,7 +391,7 @@ fn tabs(s: &State, k: &Kit) -> El {
             .gap(6.0)
             .items_center()
             .role("tab")
-            .label(b.path.clone())
+            .label(shown(&b.path).to_owned())
             .a11y_selected(on)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -414,14 +419,10 @@ fn tabs(s: &State, k: &Kit) -> El {
 /// The open files, in as much room as given.
 pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     let Some(b) = s.buffers.current() else {
-        return col().w_full().h_full().center().child(
-            text("Choose a file to open it.")
-                .font(k.ty.ui)
-                .color(hex(MUTED)),
-        );
+        return files::nothing_open(s, k);
     };
     let code = CodeEditor::new(&b.edit)
-        .label(b.path.clone())
+        .label(shown(&b.path).to_owned())
         .language_opt(lang::of(&b.path, &b.edit.text).map(str::to_owned))
         .syntax_theme(theme::syntax(k))
         .style(theme::code_font(k))

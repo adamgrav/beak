@@ -63,11 +63,16 @@ pub struct Snapshot {
     pub changes: Vec<Change>,
 }
 
-/// The folder to open: the first argument, or the working directory.
-pub fn dir_from_args() -> PathBuf {
-    std::env::args_os()
-        .nth(1)
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+/// The folder to open: the first argument, or the working directory. None if the app was started
+/// from the Finder, which gives neither.
+pub fn dir_from_args() -> Option<PathBuf> {
+    let first = std::env::args_os().nth(1).map(PathBuf::from);
+    if let Some(dir) = first.filter(|a| !a.to_string_lossy().starts_with('-')) {
+        return Some(dir);
+    }
+    std::env::current_dir()
+        .ok()
+        .filter(|dir| dir != Path::new("/"))
 }
 
 /// Prints the time since `VIEWER_T0` (Unix milliseconds), for measuring startup.

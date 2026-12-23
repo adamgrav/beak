@@ -23,21 +23,29 @@ just bench ~/some/repo
 
 | Keys | |
 | --- | --- |
-| Cmd-P | Open a file by part of its name; `name:12` goes to a line |
+| Cmd-T, Cmd-N | New file in a tab; Cmd-S asks where to save it |
+| Cmd-Shift-N | New window |
+| Cmd-O | Open a file or folder in this window |
+| Cmd-Shift-O | Open a folder in a new window |
+| Cmd-P | Go to a file by part of its name; `name:12` goes to a line |
 | Ctrl-G | Go to a line |
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file, next, previous |
 | Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
 | Cmd-Shift-V | Show a Markdown file as it reads, or its source |
 | Cmd-B | Show or hide the sidebar |
-| Cmd-S, Cmd-Option-S | Save the file being edited, or all of them |
-| Cmd-W | Close the tab |
+| Cmd-S, Cmd-Shift-S, Cmd-Option-S | Save the file being edited, under another name, or all of them |
+| Cmd-W, Cmd-Shift-W | Close the tab, the window |
 | Cmd-Enter | Commit, in the message box |
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
 
 One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.
+
+Right-click in the file tree to make a new file there; a name such as `sub/name.txt` makes the folder
+too. Files from outside the open folder can be edited as well, but Search, Changes and Cmd-P leave
+them out.
 
 - Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting a
   version that changed on disk since it was loaded.

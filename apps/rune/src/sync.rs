@@ -29,10 +29,11 @@ fn statuses(changes: &[Change]) -> BTreeMap<String, Status> {
 impl State {
     /// Opens the folder, and starts reading what changed in it.
     pub fn start(&mut self, waker: rune::Waker) {
+        self.waker = Some(waker.clone());
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
         self.images.start(waker.clone());
-        if self.error.is_none() {
+        if self.error.is_none() && self.edits.has_folder() {
             let root = self.edits.root.clone();
             self.worker = Some(Worker::start(root, self.edits.git, waker));
         }
@@ -226,8 +227,12 @@ impl State {
         if let Some(b) = self.buffers.current() {
             tree.select(&b.path);
         }
+        let naming = self.naming();
         self.explorer = tree;
         self.paths = paths;
+        if let Some((folder, name)) = naming {
+            self.name_file(&folder, &name);
+        }
     }
 
     /// Counts the changes for the title bar.

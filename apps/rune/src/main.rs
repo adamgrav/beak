@@ -4,6 +4,7 @@ mod buffers;
 mod changes;
 mod commands;
 mod edit;
+mod files;
 mod find;
 mod graph;
 mod icons;
@@ -18,11 +19,16 @@ mod sync;
 mod theme;
 mod work;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use repo::{Snapshot, Status};
-use rune::{App, AppSpec, Chrome, Cursor, Cx, El, Latest, QuitResponse, Tx, col, icon, row, text};
+use rune::{
+    App, AppSpec, Chrome, CloseResponse, Cursor, Cx, El, Latest, QuitResponse, Tx, Waker,
+    WindowSpec, col, icon, row, text,
+};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
 
@@ -58,8 +64,11 @@ struct State {
     worker: Option<Worker>,
     /// How many things the worker was asked to do and has not finished.
     running: usize,
-    /// Quit as soon as nothing is running: a file must not be left half replaced.
-    quitting: bool,
+    /// What to do as soon as nothing is running: a file must not be left half replaced.
+    leaving: Option<Then>,
+    waker: Option<Waker>,
+    /// The title that the window was given last.
+    titled: String,
     screen: Screen,
     /// Every file, for the Files screen.
     explorer: TreeModel<FileNode<()>>,
@@ -89,15 +98,18 @@ struct State {
 }
 
 impl State {
-    fn load() -> State {
+    /// Without a folder, the window starts empty.
+    fn load(folder: Option<&Path>) -> State {
         let mut s = State {
             title: String::new(),
             summary: String::new(),
             error: None,
-            loading: true,
+            loading: folder.is_some(),
             worker: None,
             running: 0,
-            quitting: false,
+            leaving: None,
+            waker: None,
+            titled: String::new(),
             screen: Screen::Files,
             explorer: TreeModel::new(),
             paths: Vec::new(),
@@ -121,7 +133,10 @@ impl State {
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
         };
         s.diff.set_mode(DiffMode::Split);
-        match repo::open(&repo::dir_from_args()) {
+        let Some(folder) = folder else {
+            return s;
+        };
+        match repo::open(folder) {
             Ok((root, git)) => {
                 s.title = repo::name(&root);
                 s.edits.root = root;
@@ -148,11 +163,22 @@ impl State {
         }
     }
 
-    /// Quits once nothing is running, unless that has led to a question.
-    fn quit(&mut self, tx: &mut Tx) {
-        self.quitting = self.edits.ask.is_none();
-        if self.quitting && self.running == 0 {
-            tx.quit();
+    /// Gives up what the window shows once nothing is running, unless that has led to a question.
+    fn give_up(&mut self, then: Then, tx: &mut Tx) {
+        if self.edits.ask.is_some() {
+            self.leaving = None;
+            tx.cancel_quit();
+        } else if self.running > 0 {
+            self.leaving = Some(then);
+        } else {
+            self.leaving = None;
+            match then {
+                // Asks the other windows too.
+                Then::Quit => tx.request_quit(),
+                Then::CloseWindow => tx.close_window(),
+                Then::Folder(folder) => self.change_folder(&folder, tx),
+                _ => {}
+            }
         }
     }
 
@@ -318,7 +344,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         (Screen::Changes, _) => bar.child(modes(s, &k)),
         (_, Some(b)) => bar
             .child(
-                text(b.path.clone())
+                text(files::shown(&b.path).to_owned())
                     .font(k.ty.ui)
                     .color(k.c.text_muted)
                     .truncate_head()
@@ -337,6 +363,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         (s.screen == Screen::Changes && s.diff.files().is_empty()).then(|| {
             let none = if s.loading {
                 "Reading the changes\u{2026}"
+            } else if !s.edits.has_folder() {
+                "Open a folder to see its changes."
             } else if s.edits.git {
                 "No changes in the working tree."
             } else {
@@ -402,7 +430,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(edit::dialog(s, &k))
 }
 
-fn main() {
+/// A window on `folder`, or an empty one.
+fn app(folder: Option<PathBuf>) -> App<State> {
     let spec = AppSpec {
         scenes: &[
             ("unified", |s: &mut State| {
@@ -415,33 +444,59 @@ fn main() {
         setup: Some(State::start),
         poll: Some(|s: &mut State, _, tx: &mut Tx| {
             let any = s.poll();
-            if any && s.quitting {
-                s.quit(tx);
+            if any && let Some(then) = s.leaving.take() {
+                s.give_up(then, tx);
+            }
+            if s.titled != s.title {
+                s.titled.clone_from(&s.title);
+                tx.set_title(s.title.clone());
             }
             any
         }),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
-        ..AppSpec::new("Diff Viewer", (1440.0, 900.0), State::load, view)
+        ..AppSpec::without_init("Diff Viewer", (1440.0, 900.0), view)
     };
     let chrome = Chrome {
         full_size_content: true,
         traffic_lights: Some((14.0, 12.0)),
         drag_regions: true,
     };
-    let app = commands::menu_items().fold(App::new(spec), App::menu_item);
-    app.chrome(chrome)
-        .on_quit_request(|s, _| {
-            let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
-            if unsaved.is_empty() {
-                s.quitting = s.running > 0;
-                return if s.quitting {
-                    QuitResponse::Defer
-                } else {
-                    QuitResponse::Quit
-                };
+    let app = App::new_with(spec, move || State::load(folder.as_deref()));
+    commands::menu_items()
+        .fold(app, App::menu_item)
+        .chrome(chrome)
+        .on_focus(|s, on, _| {
+            if on {
+                s.look_outside();
             }
-            s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
+        })
+        .on_close_request(|s, tx| {
+            s.close_window(tx);
+            CloseResponse::Defer
+        })
+        .on_quit_request(|s, tx| {
+            let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
+            if !unsaved.is_empty() {
+                s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
+                if let Some(key) = tx.window_key().map(str::to_owned) {
+                    tx.focus_window(key);
+                }
+            } else if s.running > 0 {
+                s.leaving = Some(Then::Quit);
+            } else {
+                return QuitResponse::Quit;
+            }
             QuitResponse::Defer
         })
-        .run();
+}
+
+fn open_window(folder: Option<PathBuf>) {
+    thread_local!(static OPENED: Cell<usize> = const { Cell::new(0) });
+    let n = OPENED.get() + 1;
+    OPENED.set(n);
+    rune::open_window(WindowSpec::from_app(format!("window-{n}"), app(folder)));
+}
+
+fn main() {
+    app(repo::dir_from_args()).run();
 }

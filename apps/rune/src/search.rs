@@ -275,6 +275,11 @@ impl State {
                 return;
             }
         };
+        if !self.edits.has_folder() {
+            s.show(Found::default());
+            s.status = Ok("No folder is open".to_owned());
+            return;
+        }
         let stop = Arc::<AtomicBool>::default();
         s.stop = stop.clone();
         let edits = &self.edits;

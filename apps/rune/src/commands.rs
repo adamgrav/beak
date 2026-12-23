@@ -1,7 +1,7 @@
 //! What the menus and keys do.
 use rune::{Chord, Key, KeyEvent, MenuItem, Tx};
 
-use crate::edit::Ask;
+use crate::edit::{Ask, Then};
 use crate::{Screen, State};
 
 struct Command {
@@ -25,11 +25,29 @@ const fn command(
     }
 }
 
-static COMMANDS: [Command; 17] = [
-    command("File", "Open File\u{2026}", "mod+p", |s, _| {
-        s.open_palette("")
+const GO_TO_FILE: &str = "Go to File\u{2026}";
+
+static COMMANDS: [Command; 24] = [
+    command("File", "New Tab", "mod+t", State::new_tab),
+    command("File", "New File", "mod+n", State::new_tab),
+    command("File", "New Window", "mod+shift+n", |_, _| {
+        crate::open_window(None);
     }),
+    command("File", "Open\u{2026}", "mod+o", State::choose_what_to_open),
+    command(
+        "File",
+        "Open Folder in New Window\u{2026}",
+        "mod+shift+o",
+        State::choose_for_new_window,
+    ),
+    command("File", GO_TO_FILE, "mod+p", |s, _| s.open_palette("")),
     command("File", "Save", "mod+s", State::save_current),
+    command("File", "Save As\u{2026}", "mod+shift+s", |s, tx| {
+        let open = s.buffers.current().map(|b| b.path.clone());
+        if let Some(path) = open.filter(|_| s.screen != Screen::Changes) {
+            s.save_as(path, Vec::new(), Then::Stay, tx);
+        }
+    }),
     command("File", "Save All", "mod+alt+s", State::save_all),
     command("File", "Reload from Disk", "mod+r", |s, tx| {
         s.reload();
@@ -40,9 +58,10 @@ static COMMANDS: [Command; 17] = [
         let open = s.buffers.current().map(|b| b.path.clone());
         match open {
             Some(path) if s.screen != Screen::Changes => s.close_tab(path, tx),
-            _ => tx.request_quit(),
+            _ => s.close_window(tx),
         }
     }),
+    command("File", "Close Window", "mod+shift+w", State::close_window),
     command("Edit", "Find", "mod+f", State::open_find),
     command("Edit", "Find Next", "mod+g", |s, tx| s.find_next(true, tx)),
     command("Edit", "Find Previous", "mod+shift+g", |s, tx| {
@@ -91,7 +110,7 @@ impl Command {
         }
         if s.palette.is_some() {
             s.close_palette(tx);
-            if self.title.starts_with("Open File") {
+            if self.title == GO_TO_FILE {
                 return;
             }
         }
