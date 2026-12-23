@@ -1,0 +1,117 @@
+//! Which icon a file gets: Pierre's set, and a few of our own for types it has none for.
+mod pierre;
+
+use rune::{Color, Icon};
+
+pub use pierre::{
+    EXPAND, EXPAND_ALL, FileIcon, SYMBOL_ADDED, SYMBOL_DELETED, SYMBOL_MODIFIED, SYMBOL_MOVED,
+    TREE_CHEVRON,
+};
+
+const GRAY: &str = "#adadb1";
+
+/// The icon for the file at `path`, and its colour.
+pub fn for_path(path: &str) -> (&'static Icon, Color) {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let (icon, color) = lookup(&name).unwrap_or((&pierre::DEFAULT, GRAY));
+    (icon, rune::hex(color).expect("a valid colour"))
+}
+
+fn lookup(name: &str) -> Option<FileIcon> {
+    if let Some(found) = own_name(name).or_else(|| pierre::by_name(name)) {
+        return Some(found);
+    }
+    // The longest extension first, so `a.test.ts` is a test before it is TypeScript.
+    let mut rest = name;
+    while let Some((_, extension)) = rest.split_once('.') {
+        if let Some(found) = own_extension(extension).or_else(|| pierre::by_extension(extension)) {
+            return Some(found);
+        }
+        rest = extension;
+    }
+    None
+}
+
+fn own_name(name: &str) -> Option<FileIcon> {
+    Some(match name {
+        "justfile" | ".justfile" | "makefile" | "gnumakefile" | "cmakelists.txt" => {
+            (&TERMINAL, "#ffd452")
+        }
+        ".envrc" => (&pierre::BASH, "#5ecc71"),
+        "flake.lock" | "go.sum" => (&LOCK, GRAY),
+        "license" | "licence" | "copying" | "notice" => (&pierre::TEXT, GRAY),
+        _ => return None,
+    })
+}
+
+fn own_extension(extension: &str) -> Option<FileIcon> {
+    Some(match extension {
+        "nix" => (&NIX, "#69b1ff"),
+        "lock" => (&LOCK, GRAY),
+        "fish" | "nu" => (&pierre::BASH, "#5ecc71"),
+        "ps1" | "psm1" | "bat" | "cmd" => (&TERMINAL, "#69b1ff"),
+        "toml" | "ini" | "cfg" | "conf" | "plist" | "env" | "service" | "desktop" => {
+            (&SETTINGS, GRAY)
+        }
+        "java" | "scala" | "lua" | "php" | "dart" | "hs" | "ml" | "clj" | "r" | "jl" | "wgsl"
+        | "glsl" | "metal" => (&CODE, "#64d1db"),
+        "diff" | "patch" => (&DIFF, "#d568ea"),
+        _ => return None,
+    })
+}
+
+const fn own(name: &'static str, body: &'static str) -> Icon {
+    Icon {
+        name,
+        view: 16.0,
+        body,
+    }
+}
+
+pub static PENCIL: Icon = own(
+    "pencil",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M10.6 3.1a1.2 1.2 0 0 1 1.7 0l.6.6a1.2 1.2 0 0 1 0 1.7l-7.2 7.2-2.9.6.6-2.9zM9.4 4.3l2.3 2.3"/>"#,
+);
+/// A snowflake of six arms.
+static NIX: Icon = own(
+    "file-nix",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M8 1.5v13M2.37 4.75l11.26 6.5M13.63 4.75l-11.26 6.5M6.2 2.6 8 4.4l1.8-1.8M6.2 13.4 8 11.6l1.8 1.8M2.4 7.2l2.45-.66-.65-2.46M13.6 8.8l-2.45.66.65 2.46M4.2 11.92l.65-2.46-2.45-.66M11.8 4.08l-.65 2.46 2.45.66"/>"#,
+);
+static LOCK: Icon = own(
+    "file-lock",
+    r#"<path fill="currentColor" opacity=".3" d="M4 7h8a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 12 14H4a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 4 7"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M5 7V5a3 3 0 0 1 6 0v2M8 9.75v1.5"/>"#,
+);
+static SETTINGS: Icon = own(
+    "file-settings",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M2 4.75h5.5M12.5 4.75H14M2 11.25h1.5M8.5 11.25H14"/><path fill="currentColor" d="M10 2.75a2 2 0 1 1 0 4 2 2 0 0 1 0-4M6 9.25a2 2 0 1 1 0 4 2 2 0 0 1 0-4"/>"#,
+);
+static TERMINAL: Icon = own(
+    "file-terminal",
+    r#"<path fill="currentColor" opacity=".25" d="M3.5 2h9A1.5 1.5 0 0 1 14 3.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-9A1.5 1.5 0 0 1 3.5 2"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="m5 5.5 2.5 2.5L5 10.5M9 10.5h2"/>"#,
+);
+static CODE: Icon = own(
+    "file-code",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M5 4 1.5 8 5 12M11 4l3.5 4-3.5 4M9.25 3l-2.5 10"/>"#,
+);
+static DIFF: Icon = own(
+    "file-diff",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M8 2v7M4.5 5.5h7M4.5 13h7"/>"#,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_an_icon_by_name_then_longest_extension() {
+        let name = |path| for_path(path).0.name;
+        assert_eq!(name("docs/README.md"), "pierre-markdown");
+        assert_eq!(name("src/a.test.ts"), "pierre-typescript-test");
+        assert_eq!(name("src/a.b.ts"), "pierre-typescript");
+        assert_eq!(name("Dockerfile"), "pierre-docker");
+        assert_eq!(name("nixos/flake.nix"), "file-nix");
+        assert_eq!(name("nixos/flake.lock"), "file-lock");
+        assert_eq!(name("Justfile"), "file-terminal");
+        assert_eq!(name("no-extension"), "pierre-default");
+    }
+}

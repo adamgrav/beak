@@ -1,0 +1,484 @@
+//! Reads what changed in a Git working tree, for both viewers, and saves edited files.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+/// One changed file, with its text at `HEAD` and in the working tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: Status,
+    pub old: String,
+    pub new: String,
+    /// Either side is not UTF-8 text, so `old` and `new` are empty.
+    pub binary: bool,
+    /// Why the file must not be edited, when saving it as text would lose something.
+    #[serde(skip)]
+    pub locked: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    #[serde(skip)]
+    pub root: PathBuf,
+    pub name: String,
+    pub branch: String,
+    pub changes: Vec<Change>,
+}
+
+/// The folder to open: the first argument, or the working directory.
+pub fn dir_from_args() -> PathBuf {
+    std::env::args_os()
+        .nth(1)
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Prints the time since `VIEWER_T0` (Unix milliseconds), for measuring startup.
+pub fn report_ready() {
+    let Some(t0) = std::env::var("VIEWER_T0")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    println!("ready {:.0}", now.as_secs_f64() * 1000.0 - t0);
+}
+
+fn git(root: &Path) -> Command {
+    let mut c = Command::new("git");
+    // Reading must never take the index lock from a Git command the user is running.
+    c.arg("--no-optional-locks").arg("-C").arg(root);
+    c
+}
+
+fn output(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let out = git(root).args(args).output()?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ))
+    }
+}
+
+/// Every change in the repository containing `dir`, sorted by path.
+pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
+    let top = output(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches('\n'));
+    let status = output(
+        &root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    let (branch, entries) = parse(&status);
+
+    let wanted: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.in_head())
+        .map(|e| e.old_path.as_deref().unwrap_or(&e.path))
+        .collect();
+    let mut blobs = head_blobs(&root, &wanted)?;
+
+    let mut changes = Vec::with_capacity(entries.len());
+    for e in entries {
+        let old_name = e.old_path.as_deref().unwrap_or(&e.path);
+        let old = if e.in_head() {
+            blobs.remove(old_name).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (new, regular) = if e.status == Status::Deleted {
+            (Vec::new(), false)
+        } else {
+            worktree(&root.join(&e.path))?
+        };
+        let (old, new, binary) = match (text(old), text(new)) {
+            (Some(o), Some(n)) => (o, n, false),
+            _ => (String::new(), String::new(), true),
+        };
+        let locked = if !regular {
+            Some("it is not a regular file")
+        } else if binary {
+            Some("it is not UTF-8 text")
+        } else if !uniform_breaks(&new) {
+            Some("it mixes different line endings")
+        } else {
+            None
+        };
+        changes.push(Change {
+            path: e.path,
+            old_path: e.old_path,
+            status: e.status,
+            old,
+            new,
+            binary,
+            locked,
+        });
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(Snapshot {
+        root,
+        name,
+        branch,
+        changes,
+    })
+}
+
+fn text(bytes: Vec<u8>) -> Option<String> {
+    if bytes.contains(&0) {
+        None
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// Whether every line ends the same way. The editor writes one kind of line break, so saving a
+/// file that mixes them would change lines nobody touched.
+fn uniform_breaks(text: &str) -> bool {
+    let count = |s: &str| text.matches(s).count();
+    let crlf = count("\r\n");
+    count("\r") == crlf && (crlf == 0 || count("\n") == crlf)
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    /// The file no longer holds the text it was loaded with, or is gone.
+    Changed,
+    Io(io::Error),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(e: io::Error) -> Self {
+        SaveError::Io(e)
+    }
+}
+
+/// Replaces the contents of the regular file at `path` with `new`, whole or not at all.
+///
+/// With `expected`, fails with [`SaveError::Changed`] unless the file still holds that text.
+/// Without it, a file that is gone is made again.
+pub fn save(path: &Path, expected: Option<&str>, new: &str) -> Result<(), SaveError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match expected {
+                Some(_) => Err(SaveError::Changed),
+                None => Ok(fs::File::create_new(path)?.write_all(new.as_bytes())?),
+            };
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Renaming over a symlink would replace the link, and writing through it another file.
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file").into());
+    }
+    if let Some(expected) = expected
+        && fs::read(path)? != expected.as_bytes()
+    {
+        return Err(SaveError::Changed);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let write = || {
+        // A copy first, to keep the file's permissions and other attributes.
+        fs::copy(path, &temp)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&temp)?;
+        f.write_all(new.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&temp, path)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        SaveError::Io(e)
+    })
+}
+
+/// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
+/// file.
+fn worktree(path: &Path) -> io::Result<(Vec<u8>, bool)> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        // Deleted between `git status` and now.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(e) => return Err(e),
+    };
+    if meta.is_symlink() {
+        let target = fs::read_link(path)?.to_string_lossy().into_owned();
+        Ok((target.into_bytes(), false))
+    } else if meta.is_dir() {
+        Ok((Vec::new(), false))
+    } else {
+        Ok((fs::read(path)?, true))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Entry {
+    path: String,
+    old_path: Option<String>,
+    status: Status,
+}
+
+impl Entry {
+    fn in_head(&self) -> bool {
+        !matches!(self.status, Status::Added | Status::Untracked)
+    }
+}
+
+fn parse(out: &[u8]) -> (String, Vec<Entry>) {
+    let mut branch = String::new();
+    let mut entries = Vec::new();
+    let mut fields = out.split(|b| *b == 0).map(String::from_utf8_lossy);
+    while let Some(f) = fields.next() {
+        if let Some(b) = f.strip_prefix("# branch.head ") {
+            branch = b.to_owned();
+            continue;
+        }
+        let (kind, rest) = f.split_once(' ').unwrap_or((&f, ""));
+        // Fields before the path in porcelain v2: 7 for ordinary, 8 renamed, 9 unmerged.
+        let path = |skip: usize| {
+            rest.splitn(skip + 1, ' ')
+                .nth(skip)
+                .unwrap_or("")
+                .to_owned()
+        };
+        match kind {
+            "1" => {
+                let xy = rest.get(..2).unwrap_or("..");
+                let status = match xy {
+                    // Added to the index, then deleted: nothing to compare with HEAD.
+                    "AD" => continue,
+                    _ if xy.starts_with('A') || xy == ".A" => Status::Added,
+                    _ if xy.contains('D') => Status::Deleted,
+                    _ => Status::Modified,
+                };
+                entries.push(Entry {
+                    path: path(7),
+                    old_path: None,
+                    status,
+                });
+            }
+            "2" => {
+                let old = fields.next().unwrap_or_default().into_owned();
+                entries.push(Entry {
+                    path: path(8),
+                    old_path: Some(old),
+                    status: Status::Renamed,
+                });
+            }
+            "u" => entries.push(Entry {
+                path: path(9),
+                old_path: None,
+                status: Status::Modified,
+            }),
+            "?" => entries.push(Entry {
+                path: rest.to_owned(),
+                old_path: None,
+                status: Status::Untracked,
+            }),
+            _ => {}
+        }
+    }
+    (branch, entries)
+}
+
+/// The contents of `paths` at `HEAD`, read through one Git process.
+fn head_blobs(root: &Path, paths: &[&str]) -> io::Result<BTreeMap<String, Vec<u8>>> {
+    let mut blobs = BTreeMap::new();
+    if paths.is_empty() {
+        return Ok(blobs);
+    }
+    let mut child = git(root)
+        .args(["cat-file", "--batch", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let request: Vec<u8> = paths
+        .iter()
+        .flat_map(|p| format!("HEAD:{p}\0").into_bytes())
+        .collect();
+    let writer = std::thread::spawn(move || stdin.write_all(&request));
+    let mut out = Vec::new();
+    child.stdout.take().expect("piped").read_to_end(&mut out)?;
+    writer.join().expect("writer thread")?;
+    child.wait()?;
+
+    let mut rest = &out[..];
+    for path in paths {
+        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        let mut words = header.rsplit(' ');
+        let (Some(size), Some("blob")) = (
+            words.next().and_then(|s| s.parse::<usize>().ok()),
+            words.next(),
+        ) else {
+            continue;
+        };
+        blobs.insert((*path).to_owned(), rest[..size].to_vec());
+        rest = &rest[size + 1..];
+    }
+    Ok(blobs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn reads_every_kind_of_change() {
+        let dir = std::env::temp_dir().join(format!("repo-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub dir")).unwrap();
+        run(&dir, &["init", "-q", "-b", "trunk"]);
+        fs::write(dir.join("sub dir/ä file.txt"), "one\n").unwrap();
+        fs::write(dir.join("gone.txt"), "bye\n").unwrap();
+        fs::write(dir.join("before.txt"), "same contents, moved\n").unwrap();
+        fs::write(dir.join("image.bin"), [0u8, 1]).unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "first"]);
+        fs::write(dir.join("sub dir/ä file.txt"), "two\n").unwrap();
+        fs::remove_file(dir.join("gone.txt")).unwrap();
+        run(&dir, &["mv", "before.txt", "after.txt"]);
+        fs::write(dir.join("image.bin"), [0u8, 2]).unwrap();
+        fs::write(dir.join("staged.txt"), "staged\n").unwrap();
+        run(&dir, &["add", "staged.txt"]);
+        fs::write(dir.join("new.txt"), "new\n").unwrap();
+
+        let s = snapshot(&dir.join("sub dir")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(s.branch, "trunk");
+        let got: Vec<_> = s
+            .changes
+            .iter()
+            .map(|c| (&*c.path, c.status, &*c.old, &*c.new, c.binary))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "after.txt",
+                    Status::Renamed,
+                    "same contents, moved\n",
+                    "same contents, moved\n",
+                    false
+                ),
+                ("gone.txt", Status::Deleted, "bye\n", "", false),
+                ("image.bin", Status::Modified, "", "", true),
+                ("new.txt", Status::Untracked, "", "new\n", false),
+                ("staged.txt", Status::Added, "", "staged\n", false),
+                (
+                    "sub dir/ä file.txt",
+                    Status::Modified,
+                    "one\n",
+                    "two\n",
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn saves_only_over_the_text_it_was_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("repo-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.sh");
+        fs::write(&file, "one\r\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        save(&file, Some("one\r\n"), "two\r\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\r\n");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let stale = save(&file, Some("one\r\n"), "three\n");
+        assert!(matches!(stale, Err(SaveError::Changed)));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\r\n");
+        save(&file, None, "three\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "three\n");
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("run.sh", &link).unwrap();
+        assert!(matches!(save(&link, None, "four\n"), Err(SaveError::Io(_))));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "three\n");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(matches!(save(&file, None, "five\n"), Err(SaveError::Io(_))));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file");
+
+        let gone = save(&dir.join("gone"), Some(""), "x");
+        assert!(matches!(gone, Err(SaveError::Changed)));
+        save(&dir.join("gone"), None, "x").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("gone")).unwrap(), "x");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_mixed_line_breaks() {
+        for even in ["", "a", "a\nb", "a\n", "a\r\nb\r\n", "a\r\nb"] {
+            assert!(uniform_breaks(even), "{even:?}");
+        }
+        for mixed in ["a\r\nb\n", "a\rb", "a\nb\r", "a\r\r\n"] {
+            assert!(!uniform_breaks(mixed), "{mixed:?}");
+        }
+    }
+}
