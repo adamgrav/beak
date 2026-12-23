@@ -29,18 +29,20 @@ icons:
     node scripts/icons.mjs
     cargo fmt
 
-# Build the native macOS app icon from its vector master
+# Compile the macOS app icon from its Icon Composer source, which needs Xcode 26 or later
 app-icon:
     #!/bin/sh
     set -eu
-    assets=apps/rune/assets
-    icons=target/Beak.iconset
-    mkdir -p "$icons"
-    for size in 16 32 128 256 512; do
-        resvg --width "$size" "$assets/Beak.svg" "$icons/icon_${size}x${size}.png"
-        resvg --width "$((size * 2))" "$assets/Beak.svg" "$icons/icon_${size}x${size}@2x.png"
-    done
-    iconutil -c icns "$icons" -o "$assets/Beak.icns"
+    assets=$PWD/apps/rune/assets
+    out=$PWD/target/app-icon
+    rm -rf "$out"
+    mkdir -p "$out"
+    # Nix points DEVELOPER_DIR at its own SDK, which has no actool.
+    DEVELOPER_DIR=${XCODE:-/Applications/Xcode.app}/Contents/Developer /usr/bin/xcrun actool "$assets/Beak.icon" \
+        --compile "$out" --app-icon Beak --platform macosx --minimum-deployment-target 14.0 \
+        --output-partial-info-plist "$out/partial.plist" \
+        --output-format human-readable-text --errors --warnings
+    cp "$out/Assets.car" "$out/Beak.icns" "$assets/"
 
 # Build target/Beak.app, signed for this computer only unless CODESIGN_IDENTITY names a certificate
 app:
@@ -51,7 +53,7 @@ app:
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/bin"
     cp target/release/beak "$app/Contents/MacOS/"
-    cp apps/rune/assets/Beak.icns "$app/Contents/Resources/"
+    cp apps/rune/assets/Assets.car apps/rune/assets/Beak.icns "$app/Contents/Resources/"
     cp apps/rune/bundle/beak "$app/Contents/Resources/bin/"
     version=$(cargo pkgid -p beak | sed 's/.*[#@]//')
     sed "s/VERSION/$version/" apps/rune/bundle/Info.plist >"$app/Contents/Info.plist"
