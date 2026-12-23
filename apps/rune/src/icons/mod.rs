@@ -124,6 +124,15 @@ pub static CHANGES: Icon = own(
     "changes",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M4.5 5.25v5.5M11.5 7.25c0 2.5-3.5 1.75-6 3.75"/><path fill="none" stroke="currentColor" stroke-width="1.25" d="M4.5 1.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M4.5 10.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M11.5 3.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5"/>"#,
 );
+/// A pushpin.
+pub static PIN: Icon = own(
+    "pin",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M5.75 2.75h4.5M6.5 2.75v3.5L4.25 9h7.5L9.5 6.25v-3.5M8 9v4.25"/>"#,
+);
+pub static PINNED: Icon = own(
+    "pinned",
+    r#"<path fill="currentColor" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M5.75 2.75h4.5M6.5 2.75v3.5L4.25 9h7.5L9.5 6.25v-3.5zM8 9v4.25"/>"#,
+);
 /// An arrow going round.
 pub static FETCH: Icon = own(
     "fetch",

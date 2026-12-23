@@ -444,7 +444,7 @@ fn tabs(s: &State, k: &Kit) -> El {
 /// The open files, in as much room as given.
 pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     let Some(b) = s.buffers.current() else {
-        return files::nothing_open(s, k);
+        return files::nothing_open(k);
     };
     let code = CodeEditor::new(&b.edit)
         .label(shown(&b.path).to_owned())

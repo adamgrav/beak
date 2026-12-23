@@ -100,6 +100,15 @@ become of it; replace one, a file's, or with Cmd-Enter all.
   line break and a tab, and `$$` and `\\` for the signs themselves.
 - Replacing in 3,000 files takes several seconds, as each is flushed to disk.
 
+## Opening screen
+
+A window without a folder lists the folders that were open before, with their branch, the commits to
+push and the number of changes. The pin at the end of a line keeps a folder at the top. Type to
+find one: repositories that lie beside those you opened are found as well, and so is any path, such
+as `~/notes`. Return opens it, and Cmd-Return opens it in a new window.
+
+The list is in `~/Library/Application Support/Beak/folders`.
+
 ## Markdown
 
 A Markdown file opens as it reads. Double-click in it to edit it there, and press Escape to go back.

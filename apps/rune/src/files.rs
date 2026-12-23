@@ -326,20 +326,9 @@ pub fn no_folder(k: &Kit) -> El {
 }
 
 /// Stands in for the editor.
-pub fn nothing_open(s: &State, k: &Kit) -> El {
-    let page = col().w_full().h_full().center().gap(12.0);
-    if s.edits.has_folder() {
-        return page.child(note("Choose a file to open it.", k));
-    }
-    page.child(note("Open a file or folder, or start a new file.", k))
-        .child(
-            row().gap(8.0).child(open_button(k)).child(
-                Button::new("New File")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|s: &mut State, tx: &mut Tx| s.new_tab(tx))
-                    .build(k),
-            ),
-        )
+pub fn nothing_open(k: &Kit) -> El {
+    let note = note("Choose a file to open it.", k);
+    col().w_full().h_full().center().child(note)
 }
 
 #[cfg(test)]

@@ -42,7 +42,8 @@ impl State {
 
     /// Takes in what was done in the background. Says whether anything was.
     pub fn poll(&mut self) -> bool {
-        let mut any = self.poll_search() | self.images.arrived();
+        self.poll_start();
+        let mut any = self.poll_search() | self.images.arrived() | self.start_page.poll();
         while let Some(answer) = self.worker.as_ref().and_then(Worker::answer) {
             any = true;
             match answer {

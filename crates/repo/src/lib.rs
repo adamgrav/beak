@@ -311,6 +311,49 @@ fn status(root: &Path) -> io::Result<Head> {
     Ok(head)
 }
 
+/// How a folder is, in short.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Glance {
+    /// The branch, or none outside a repository or on no branch.
+    pub branch: Option<String>,
+    /// How many files are not as committed.
+    pub changes: usize,
+    /// How many commits were not pushed.
+    pub ahead: usize,
+}
+
+impl Glance {
+    fn parse(out: &str) -> Glance {
+        let mut glance = Glance::default();
+        for line in out.lines() {
+            if let Some(branch) = line.strip_prefix("# branch.head ") {
+                glance.branch = (branch != "(detached)").then(|| branch.to_owned());
+            } else if let Some(counts) = line.strip_prefix("# branch.ab +") {
+                let ahead = counts.split(' ').next();
+                glance.ahead = ahead.and_then(|n| n.parse().ok()).unwrap_or_default();
+            } else if !line.starts_with('#') {
+                glance.changes += 1;
+            }
+        }
+        glance
+    }
+}
+
+/// Looks at `dir` without reading its changes.
+pub fn glance(dir: &Path) -> io::Result<Glance> {
+    if top(dir)?.is_none() {
+        return Ok(Glance::default());
+    }
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=all",
+    ];
+    let out = output_of(env::apply(git(dir).args(args)))?;
+    Ok(Glance::parse(&String::from_utf8_lossy(&out)))
+}
+
 fn text(bytes: Vec<u8>) -> Option<String> {
     if bytes.contains(&0) {
         None
@@ -653,6 +696,19 @@ impl Blobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glances() {
+        let out = "# branch.oid 1\n# branch.head a b\n# branch.upstream o/a\n# branch.ab +2 -1\n\
+                   1 .M N... 1 1 1 a a x\n? new\n";
+        let glance = Glance::parse(out);
+        assert_eq!(glance.branch.as_deref(), Some("a b"));
+        assert_eq!((glance.changes, glance.ahead), (2, 2));
+        assert_eq!(
+            Glance::parse("# branch.head (detached)\n"),
+            Glance::default()
+        );
+    }
 
     pub(crate) fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")

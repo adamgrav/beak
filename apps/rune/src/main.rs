@@ -17,6 +17,7 @@ mod replace;
 mod search;
 mod sidebar;
 mod source;
+mod start;
 mod sync;
 mod terminal;
 mod theme;
@@ -47,6 +48,7 @@ use markdown::{Images, is_markdown};
 use palette::Palette;
 use search::Search;
 use source::{Shown, Source};
+use start::Start;
 use terminal::Terminals;
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
 use work::Worker;
@@ -105,6 +107,7 @@ struct State {
     sidebar: PaneState,
     terminals: Terminals,
     diff_find: DiffFind,
+    start_page: Start,
     /// What this window is called among all.
     key: String,
 }
@@ -146,14 +149,17 @@ impl State {
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
             terminals: Terminals::default(),
             diff_find: DiffFind::default(),
+            start_page: Start::default(),
             key,
         };
         s.diff.set_mode(DiffMode::Split);
         let Some(folder) = folder else {
+            s.start_page.focus();
             return s;
         };
         match repo::open(folder) {
             Ok((root, git)) => {
+                start::opened(&root);
                 s.title = repo::name(&root);
                 s.edits.root = root;
                 s.edits.git = git;
@@ -338,6 +344,36 @@ fn rail(s: &State, k: &Kit) -> El {
         .child(changes)
 }
 
+/// What is below the title bar: `main`, with the sidebar beside it unless there is nothing yet.
+fn body(s: &State, main: El, k: &Kit) -> El {
+    if s.is_blank() {
+        return main;
+    }
+    let body = SplitView::new(main)
+        .sidebar(
+            &s.sidebar,
+            |s: &mut State| &mut s.sidebar,
+            match s.screen {
+                Screen::Files => sidebar::explorer(s, k),
+                Screen::Search => search::sidebar(s, k),
+                Screen::Changes => source::sidebar(s, k),
+            },
+        )
+        .titlebar(false)
+        .hide_sidebar_toggle()
+        .flat_main(true)
+        .build(k)
+        .grow(1.0)
+        .min_w(0.0);
+    row()
+        .key("body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(rail(s, k))
+        .child(body)
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit();
     let bar = row()
@@ -399,6 +435,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (width, height) = cx.window_size();
     let panel_h = s.terminals.shown_height(height - BAR_H);
     let main = match message {
+        _ if s.is_blank() => start::view(s, &k),
         Some(m) => col()
             .w_full()
             .h_full()
@@ -427,36 +464,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .child(col().key("main").w_full().grow(1.0).min_h(0.0).child(main))
         .children(s.terminals.open.then(|| terminal::panel(s, panel_h, &k)));
-    let body = SplitView::new(main)
-        .sidebar(
-            &s.sidebar,
-            |s: &mut State| &mut s.sidebar,
-            match s.screen {
-                Screen::Files => sidebar::explorer(s, &k),
-                Screen::Search => search::sidebar(s, &k),
-                Screen::Changes => source::sidebar(s, &k),
-            },
-        )
-        .titlebar(false)
-        .hide_sidebar_toggle()
-        .flat_main(true)
-        .build(&k)
-        .grow(1.0)
-        .min_w(0.0);
-    let body = row()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(rail(s, &k))
-        .child(body);
     col()
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
         .on_paste(|s: &mut State, text, _| s.paste_in_terminal(text))
         .child(bar)
-        .child(body)
+        .child(body(s, main, &k))
         .children(palette::view(s, &k))
         .children(edit::dialog(s, &k))
 }
@@ -501,6 +515,7 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
             if on {
                 windows::focused(&s.key);
                 s.look_outside();
+                s.refresh_start();
             }
         })
         .on_open_files(State::open_from_outside)

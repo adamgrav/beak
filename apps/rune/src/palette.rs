@@ -1,4 +1,6 @@
 //! Opening a file by typing part of its name.
+use std::ops::Range;
+
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rune::text;
@@ -19,10 +21,10 @@ pub struct Palette {
 }
 
 #[derive(Debug, PartialEq)]
-struct Match {
-    path: String,
+pub struct Match {
+    pub path: String,
     /// The bytes of `path` that were typed.
-    marks: Vec<usize>,
+    pub marks: Vec<usize>,
 }
 
 /// Splits `name:12` into the name and the line.
@@ -48,7 +50,7 @@ fn haystack<'a>(path: &'a str, chars: &'a mut Vec<char>) -> Utf32Str<'a> {
 }
 
 /// The paths that hold what was typed, best first: those that hold it in the file's name lead.
-fn rank(paths: &[String], typed: &str, matcher: &mut Matcher) -> Vec<Match> {
+pub fn rank(paths: &[String], typed: &str, matcher: &mut Matcher) -> Vec<Match> {
     let pattern = Pattern::new(
         typed,
         CaseMatching::Smart,
@@ -172,18 +174,22 @@ impl State {
     }
 }
 
+/// `part` of `path`, with the bytes at `marks` standing out.
+pub fn marked(path: &str, part: Range<usize>, marks: &[usize], color: &str) -> El {
+    let marks = marks.iter().filter(|at| part.contains(*at));
+    let spans = marks.map(|at| {
+        let len = path[*at..].chars().next().map_or(1, char::len_utf8);
+        Span::new(at - part.start, at - part.start + len)
+            .color(hex(MODIFIED))
+            .weight(600.0)
+    });
+    let spans = spans.collect::<Vec<_>>();
+    rich(path[part].to_owned(), spans).color(hex(color))
+}
+
 fn choice(m: &Match, i: usize, on: bool, k: &Kit) -> El {
     let split = m.path.rfind('/').map_or(0, |i| i + 1);
-    let part = |from: usize, to: usize, color| {
-        let marks = m.marks.iter().filter(|at| (from..to).contains(*at));
-        let spans = marks.map(|at| {
-            let len = m.path[*at..].chars().next().map_or(1, char::len_utf8);
-            Span::new(at - from, at - from + len)
-                .color(hex(MODIFIED))
-                .weight(600.0)
-        });
-        rich(m.path[from..to].to_owned(), spans.collect::<Vec<_>>()).color(hex(color))
-    };
+    let part = |from, to, color| marked(&m.path, from..to, &m.marks, color);
     let (glyph, color) = icons::for_path(&m.path);
     let e = row()
         .key(m.path.clone())
