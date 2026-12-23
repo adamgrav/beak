@@ -1,5 +1,5 @@
 {
-  description = "Carbon, a code editor built around reading diffs";
+  description = "Beak, a code editor built around reading diffs";
   inputs.nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
 
   outputs =

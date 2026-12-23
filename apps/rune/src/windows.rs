@@ -1,4 +1,4 @@
-//! Which window opens what the Finder, the Dock or the `carbon` command hands to the app.
+//! Which window opens what the Finder, the Dock or the `beak` command hands to the app.
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 

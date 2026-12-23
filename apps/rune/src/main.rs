@@ -475,7 +475,7 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
             any
         }),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
-        ..AppSpec::without_init("Carbon", (1440.0, 900.0), view)
+        ..AppSpec::without_init("Beak", (1440.0, 900.0), view)
     };
     let chrome = Chrome {
         full_size_content: true,
