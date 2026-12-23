@@ -1,15 +1,34 @@
-# Diff viewer
+# Carbon
 
 A small, native code editor built around reading diffs: every file or every change on the left, the
 file or its diff on the right. It is written in Rust with [Rune](https://github.com/anomalyco/rune).
 A Tauri app showing only the diffs stays alongside as the reference for how Pierre's own components
 look and behave.
 
-- `apps/rune`: the editor, using `rune-kit`'s tree, code editor and diff with Pierre's dark colours and icons.
+- `apps/rune`: Carbon itself, using `rune-kit`'s tree, code editor and diff with Pierre's dark colours and icons.
   `just icons` copies the icons from the installed packages; file types Pierre has none for are in
   `src/icons/mod.rs`.
 - `apps/tauri`: `@pierre/diffs` and `@pierre/trees` in a Tauri web view.
 - `crates/repo`: the Git reader both use, and saving.
+
+## Installing
+
+On an Apple silicon Mac with [Nix](https://nixos.org):
+
+```sh
+nix develop -c just install
+carbon .
+```
+
+That puts `Carbon.app` in `/Applications` and the `carbon` command in `/usr/local/bin`; name another
+folder with `just install ~/bin`. The app is signed for your own computer only, unless
+`CODESIGN_IDENTITY` names a certificate.
+
+`carbon` opens files and folders. A folder in a repository opens the whole repository, in the window
+that shows it already if there is one, and otherwise in a new one. A file opens in the window whose
+folder it is in, or else in the one used last. The Finder's Open With and the Dock icon do the same.
+
+## Developing
 
 ```sh
 nix develop
@@ -102,6 +121,7 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
   unsaved edits to those files, and refuses while a file has conflicts.
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
+- Carbon uses the Git and the environment of your login shell, also when opened from the Dock.
 - Git runs the repository's hooks, and what it says when a commit fails is shown.
 
 The buttons beside Commits, and the Git menu, fetch, pull and push. They count the commits to pull,

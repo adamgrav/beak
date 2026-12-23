@@ -19,6 +19,7 @@ mod source;
 mod sync;
 mod terminal;
 mod theme;
+mod windows;
 mod work;
 
 use std::cell::Cell;
@@ -101,11 +102,13 @@ struct State {
     sidebar: PaneState,
     terminals: Terminals,
     diff_find: DiffFind,
+    /// What this window is called among all.
+    key: String,
 }
 
 impl State {
     /// Without a folder, the window starts empty.
-    fn load(folder: Option<&Path>) -> State {
+    fn load(key: String, folder: Option<&Path>) -> State {
         let mut s = State {
             title: String::new(),
             summary: String::new(),
@@ -139,6 +142,7 @@ impl State {
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
             terminals: Terminals::default(),
             diff_find: DiffFind::default(),
+            key,
         };
         s.diff.set_mode(DiffMode::Split);
         let Some(folder) = folder else {
@@ -447,8 +451,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(edit::dialog(s, &k))
 }
 
-/// A window on `folder`, or an empty one.
-fn app(folder: Option<PathBuf>) -> App<State> {
+/// The window `key` on `folder`, or an empty one.
+fn app(key: String, folder: Option<PathBuf>) -> App<State> {
     let spec = AppSpec {
         scenes: &[
             ("unified", |s: &mut State| {
@@ -460,7 +464,7 @@ fn app(folder: Option<PathBuf>) -> App<State> {
         on_key: Some(commands::on_key),
         setup: Some(State::start),
         poll: Some(|s: &mut State, _, tx: &mut Tx| {
-            let any = s.poll() | s.poll_terminals(tx);
+            let any = s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }
@@ -471,23 +475,26 @@ fn app(folder: Option<PathBuf>) -> App<State> {
             any
         }),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
-        ..AppSpec::without_init("Diff Viewer", (1440.0, 900.0), view)
+        ..AppSpec::without_init("Carbon", (1440.0, 900.0), view)
     };
     let chrome = Chrome {
         full_size_content: true,
         traffic_lights: Some((14.0, 12.0)),
         drag_regions: true,
     };
-    let app = App::new_with(spec, move || State::load(folder.as_deref()));
+    let app = App::new_with(spec, move || State::load(key.clone(), folder.as_deref()));
     commands::menu_items()
         .fold(app, App::menu_item)
         .chrome(chrome)
         .on_ime(|s, ime, _| s.terminal_ime(ime))
         .on_focus(|s, on, _| {
             if on {
+                windows::focused(&s.key);
                 s.look_outside();
             }
         })
+        .on_open_files(State::open_from_outside)
+        .on_close(|s, _| windows::closed(&s.key))
         .on_close_request(|s, tx| {
             s.close_window(tx);
             CloseResponse::Defer
@@ -512,9 +519,21 @@ fn open_window(folder: Option<PathBuf>) {
     thread_local!(static OPENED: Cell<usize> = const { Cell::new(0) });
     let n = OPENED.get() + 1;
     OPENED.set(n);
-    rune::open_window(WindowSpec::from_app(format!("window-{n}"), app(folder)));
+    let key = format!("window-{n}");
+    rune::open_window(WindowSpec::from_app(key.clone(), app(key, folder)));
 }
 
 fn main() {
-    app(repo::dir_from_args()).run();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let folder = if exe
+        .parent()
+        .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+    {
+        repo::env::adopt(terminal::users_shell());
+        // What to open comes as an event.
+        None
+    } else {
+        repo::dir_from_args()
+    };
+    app("main".to_owned(), folder).run();
 }

@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Blobs, Change, Link, Status, change, git, output};
+use crate::{Blobs, Change, Link, Status, change, env, git, output};
 
 /// Runs Git with `input`, and fails with what it says if it fails.
 fn run(root: &Path, args: &[&str], input: &[u8]) -> io::Result<()> {
@@ -19,6 +19,7 @@ fn command(root: &Path, args: &[&str]) -> Command {
         .arg("--literal-pathspecs")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    env::apply(&mut command);
     command
 }
 

@@ -34,7 +34,7 @@ def run(app):
     with tempfile.TemporaryDirectory() as ready, open(f"{ready}/.log", "w+") as log:
         t0 = time.time()
         env = os.environ | {"RUNE_READY_DIR": ready, "VIEWER_T0": str(t0 * 1000)}
-        p = subprocess.Popen([ROOT / f"target/release/viewer-{app}", REPO], env=env, stdout=log)
+        p = subprocess.Popen([ROOT / "target/release" / {"rune": "carbon", "tauri": "viewer-tauri"}[app], REPO], env=env, stdout=log)
         try:
             ms = None
             while ms is None:

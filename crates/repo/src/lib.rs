@@ -1,4 +1,5 @@
 //! Reads what changed in a Git working tree, for both viewers, and saves edited files.
+pub mod env;
 pub mod git;
 pub mod search;
 
@@ -118,7 +119,11 @@ fn git(root: &Path) -> Command {
 }
 
 fn output(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let out = git(root).args(args).output()?;
+    output_of(git(root).args(args))
+}
+
+fn output_of(command: &mut Command) -> io::Result<Vec<u8>> {
+    let out = command.output()?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -295,7 +300,8 @@ fn status(root: &Path) -> io::Result<Head> {
         "-z",
         "--untracked-files=all",
     ];
-    let mut head = parse(&output(root, &args)?);
+    // Git may have to run a filter, such as that of LFS, to tell whether a file changed.
+    let mut head = parse(&output_of(env::apply(git(root).args(args)))?);
     if head.link == Link::None && head.can_publish {
         let remotes = String::from_utf8_lossy(&output(root, &["remote"])?).into_owned();
         let origin = remotes.lines().find(|r| *r == "origin");

@@ -1,5 +1,5 @@
 {
-  description = "Diff viewer prototypes in Rune and Tauri";
+  description = "Carbon, a code editor built around reading diffs";
   inputs.nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
 
   outputs =

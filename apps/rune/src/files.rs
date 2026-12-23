@@ -28,7 +28,7 @@ pub fn shown(path: &str) -> &str {
 
 /// What the file at `target` is called here: by its path in `root`, or by the whole path when it
 /// is outside.
-fn path_in(root: &Path, target: &Path) -> String {
+pub fn path_in(root: &Path, target: &Path) -> String {
     // The folder may be reached through a link.
     let real = target
         .parent()
@@ -112,7 +112,7 @@ impl State {
 
     /// Opens `folder` in place of what the window shows.
     pub fn change_folder(&mut self, folder: &Path, tx: &mut Tx) {
-        let mut new = State::load(Some(folder));
+        let mut new = State::load(self.key.clone(), Some(folder));
         if let Some(e) = new.error.take() {
             self.notice("Can\u{2019}t open", format!("{}: {e}", folder.display()));
             return;

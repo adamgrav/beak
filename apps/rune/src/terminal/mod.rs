@@ -3,6 +3,8 @@ mod keys;
 mod screen;
 mod session;
 
+pub use session::users_shell;
+
 use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};

@@ -9,7 +9,7 @@ use crate::edit::Ask;
 use crate::graph::Graph;
 use crate::lang::Colors;
 use crate::work::{Answer, Fresh, Op, Sync, Worker, diff};
-use crate::{Screen, State};
+use crate::{Screen, State, windows};
 
 /// The status of each changed file: what became of it since the last commit, staged or not.
 fn statuses(changes: &[Change]) -> BTreeMap<String, Status> {
@@ -30,6 +30,7 @@ impl State {
     /// Opens the folder, and starts reading what changed in it.
     pub fn start(&mut self, waker: rune::Waker) {
         self.waker = Some(waker.clone());
+        windows::shows(&self.key, &self.edits.root, waker.clone());
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
         self.images.start(waker.clone());
