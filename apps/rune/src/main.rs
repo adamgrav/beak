@@ -1,26 +1,47 @@
-//! The Rune side: the repository's changes in `rune-kit`'s tree and diff, dressed in Pierre's
+//! The repository's files and changes in `rune-kit`'s tree, editor and diff, dressed in Pierre's
 //! dark palette.
+mod buffers;
 mod changes;
+mod commands;
 mod edit;
 mod icons;
 mod sidebar;
 mod theme;
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use repo::{Change, Status};
-use rune::{App, AppSpec, Chrome, Cx, El, KeyEvent, QuitResponse, Tx, col, row, text};
+use rune::{App, AppSpec, Chrome, Cursor, Cx, El, QuitResponse, Tx, col, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffOptions, DiffState, FileDiff};
 use rune_kit::{FileNode, FileTree, Kit, PaneState, SplitView, TreeModel};
 
+use buffers::Buffers;
 use edit::{Edits, Then};
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
 
 const BAR_H: f32 = 40.0;
+const RAIL_W: f32 = 44.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    Files,
+    Changes,
+}
 
 struct State {
     title: String,
     branch: String,
     summary: String,
     error: Option<String>,
+    screen: Screen,
+    /// Every file, for the Files screen.
+    explorer: TreeModel<FileNode<()>>,
+    paths: Vec<String>,
+    statuses: Rc<BTreeMap<String, Status>>,
+    buffers: Buffers,
+    /// The diff no longer shows the files as they are.
+    stale: bool,
     files: TreeModel<FileNode<Status>>,
     /// The folder chosen in a row that shows several as one.
     folder: Option<String>,
@@ -49,6 +70,12 @@ impl State {
             branch: String::new(),
             summary: String::new(),
             error: None,
+            screen: Screen::Changes,
+            explorer: TreeModel::new(),
+            paths: Vec::new(),
+            statuses: Rc::default(),
+            buffers: Buffers::default(),
+            stale: false,
             files: TreeModel::new(),
             folder: None,
             diff: DiffState::new(Vec::new()),
@@ -60,8 +87,9 @@ impl State {
         s
     }
 
+    /// Reads the repository again. What is not saved yet stays, in the diff as well.
     fn reload(&mut self) {
-        let snapshot = match repo::snapshot(&repo::dir_from_args()) {
+        let mut snapshot = match repo::snapshot(&repo::dir_from_args()) {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -74,6 +102,12 @@ impl State {
             FileTree::new().build(snapshot.changes.iter().map(|c| (c.path.as_str(), c.status)));
         self.files.expand_all();
         self.edits.loaded(&snapshot);
+        self.buffers.refresh(&mut self.edits);
+        for c in &mut snapshot.changes {
+            if let (None, Some(text)) = (c.locked, self.edits.draft(&c.path)) {
+                text.clone_into(&mut c.new);
+            }
+        }
         self.diff
             .set_files(snapshot.changes.iter().map(file_diff).collect());
         // Rune goes on editing a file whose text came back the same.
@@ -81,9 +115,82 @@ impl State {
             let c = &snapshot.changes[file];
             self.edits.opened(&c.path, &c.new);
         }
+        // An edited file that is no longer a change has no place in the diff.
+        let lost: Vec<String> = self.edits.unsaved().map(str::to_owned).collect();
+        for path in lost {
+            if !self.buffers.has(&path) && self.diff.file_index(&path).is_none() {
+                self.buffers.adopt(&path, &self.edits);
+            }
+        }
+        let changes = snapshot.changes.iter();
+        self.statuses = Rc::new(changes.map(|c| (c.path.clone(), c.status)).collect());
+        self.list_files();
+        self.stale = false;
         self.branch = snapshot.branch;
         self.title = snapshot.name;
         self.count();
+    }
+
+    /// Lists the files again, leaving open folders open.
+    fn list_files(&mut self) {
+        let paths = match repo::files(&self.edits.root) {
+            Ok(paths) => paths,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        if paths == self.paths {
+            return;
+        }
+        let mut tree = FileTree::new()
+            .key("explorer")
+            .build(paths.iter().map(|p| (p, ())));
+        let mut folders: Vec<&str> = self.explorer.children(None).collect();
+        while let Some(id) = folders.pop() {
+            if self.explorer.is_expanded(id) {
+                tree.set_expanded(id, true);
+            }
+            folders.extend(self.explorer.children(Some(id)));
+        }
+        if let Some(b) = self.buffers.current() {
+            tree.select(&b.path);
+        }
+        self.explorer = tree;
+        self.paths = paths;
+    }
+
+    /// Shows `screen` with the sidebar, or hides the sidebar when it already does.
+    fn go_to(&mut self, screen: Screen, tx: &mut Tx) {
+        if self.screen == screen {
+            self.sidebar.toggle();
+        } else {
+            self.sidebar.set_open(true);
+            self.show(screen, tx);
+        }
+    }
+
+    fn after_save(&mut self) {
+        match repo::statuses(&self.edits.root) {
+            Ok(statuses) => self.statuses = Rc::new(statuses),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn show(&mut self, screen: Screen, tx: &mut Tx) {
+        if self.screen == screen {
+            return;
+        }
+        self.screen = screen;
+        match screen {
+            Screen::Files => {
+                self.diff.stop_edit();
+                self.buffers.refresh(&mut self.edits);
+                self.buffers.restore_scroll(tx);
+            }
+            Screen::Changes if self.stale => self.reload(),
+            Screen::Changes => {}
+        }
     }
 
     /// Counts the changes for the title bar.
@@ -93,10 +200,11 @@ impl State {
             .files()
             .iter()
             .fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
+        let files = self.diff.files().len();
+        let noun = if files == 1 { "file" } else { "files" };
         self.summary = format!(
-            "{}  ·  {} files  +{added} \u{2212}{removed}",
-            self.branch,
-            self.diff.files().len()
+            "{}  ·  {files} {noun}  +{added} \u{2212}{removed}",
+            self.branch
         );
     }
 
@@ -142,7 +250,70 @@ fn modes(s: &State, k: &Kit) -> El {
         .child(button("Split", DiffMode::Split))
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+/// The buttons down the left edge.
+fn rail(s: &State, k: &Kit) -> El {
+    let button = |screen: Screen, label: &'static str, glyph| {
+        let on = s.screen == screen && s.sidebar.is_open();
+        let b = row()
+            .key(label)
+            .w(32.0)
+            .h(32.0)
+            .center()
+            .radius(6.0)
+            .role("tab")
+            .label(label)
+            .a11y_selected(s.screen == screen)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.go_to(screen, tx))
+            .child(icon(glyph, 20.0).color(hex(if on { TEXT } else { MUTED })));
+        if on {
+            b.fill(hex(theme::SEPARATOR))
+        } else {
+            b.hover(hex("#222222"))
+        }
+    };
+    let mut changes = button(Screen::Changes, "Changes", &icons::CHANGES);
+    if !s.statuses.is_empty() {
+        let count = s.statuses.len();
+        let mut font = k.ty.ui;
+        font.size = 9.0;
+        font.line_height = 12.0;
+        font.weight = 600.0;
+        changes = changes.child(
+            row()
+                .pin(None, None, Some(-1.0), Some(-1.0))
+                .h(14.0)
+                .min_w(14.0)
+                .px(3.0)
+                .center()
+                .radius(7.0)
+                .fill(hex(theme::MODIFIED))
+                .child(
+                    text(if count > 99 {
+                        "99+".to_owned()
+                    } else {
+                        count.to_string()
+                    })
+                    .font(font)
+                    .color(hex(BG)),
+                ),
+        );
+    }
+    col()
+        .key("rail")
+        .w(RAIL_W)
+        .h_full()
+        .pt(4.0)
+        .gap(4.0)
+        .items_center()
+        .fill(hex(PANEL))
+        .role("tablist")
+        .label("Views")
+        .child(button(Screen::Files, "Files", &icons::FILES))
+        .child(changes)
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit();
     let bar = row()
         .key("bar")
@@ -160,13 +331,21 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .color(k.c.text_base),
         )
         .child(text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted))
-        .child(row().grow(1.0))
-        .child(modes(s, &k));
+        .child(row().grow(1.0));
+    let bar = match (s.screen, s.buffers.current()) {
+        (Screen::Changes, _) => bar.child(modes(s, &k)),
+        (Screen::Files, Some(b)) => bar.child(
+            text(b.path.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .truncate_head()
+                .shrink(),
+        ),
+        _ => bar,
+    };
 
     let message = s.error.clone().or_else(|| {
-        s.diff
-            .files()
-            .is_empty()
+        (s.screen == Screen::Changes && s.diff.files().is_empty())
             .then(|| "No changes in the working tree.".to_owned())
     });
     let main = match message {
@@ -175,20 +354,31 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .h_full()
             .padding(48.0)
             .child(text(m).font(k.ty.ui).color(k.c.text_muted)),
+        None if s.screen == Screen::Files => buffers::editor(s, cx.window_size().1 - BAR_H, &k),
         None => changes::changes(s, &k),
     };
     let body = SplitView::new(main)
         .sidebar(
             &s.sidebar,
             |s: &mut State| &mut s.sidebar,
-            sidebar::sidebar(s, &k),
+            match s.screen {
+                Screen::Files => sidebar::explorer(s, &k),
+                Screen::Changes => sidebar::sidebar(s, &k),
+            },
         )
         .titlebar(false)
         .hide_sidebar_toggle()
         .flat_main(true)
         .build(&k)
         .grow(1.0)
-        .min_h(0.0);
+        .min_w(0.0);
+    let body = row()
+        .key("body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(rail(s, &k))
+        .child(body);
     col()
         .w_full()
         .h_full()
@@ -198,47 +388,31 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .children(edit::dialog(s, &k))
 }
 
-fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.edits.ask.is_some() {
-        return false;
-    }
-    if ev.is_command('r') {
-        s.leave(Then::Reload, tx);
-        return true;
-    }
-    if ev.is_command('s') {
-        s.save(&[], None, tx);
-        return true;
-    }
-    if ev.is_command('e') {
-        let file = s.diff.editing().unwrap_or(s.diff.visible_file());
-        s.toggle_edit(file, tx);
-        return true;
-    }
-    s.diff.key(ev, tx)
-}
-
 fn main() {
     let spec = AppSpec {
-        scenes: &[("unified", |s: &mut State| {
-            s.diff.set_mode(DiffMode::Unified)
-        })],
-        on_key: Some(on_key),
+        scenes: &[
+            ("unified", |s: &mut State| {
+                s.diff.set_mode(DiffMode::Unified)
+            }),
+            ("files", |s: &mut State| s.screen = Screen::Files),
+        ],
+        on_key: Some(commands::on_key),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
-        ..AppSpec::new("Viewer (Rune)", (1440.0, 900.0), State::load, view)
+        ..AppSpec::new("Diff Viewer", (1440.0, 900.0), State::load, view)
     };
     let chrome = Chrome {
         full_size_content: true,
         traffic_lights: Some((14.0, 12.0)),
         drag_regions: true,
     };
-    App::new(spec)
-        .chrome(chrome)
+    let app = commands::menu_items().fold(App::new(spec), App::menu_item);
+    app.chrome(chrome)
         .on_quit_request(|s, _| {
-            if s.edits.unsaved().next().is_none() {
+            let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
+            if unsaved.is_empty() {
                 return QuitResponse::Quit;
             }
-            s.edits.ask = Some(edit::Ask::Unsaved(Then::Quit));
+            s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
             QuitResponse::Defer
         })
         .run();

@@ -17,7 +17,7 @@ use crate::{State, edit, icons};
 const INSET: f32 = 8.0;
 const RADIUS: f32 = 6.0;
 const LINE: f32 = 2.0;
-const LINE_H: f32 = 20.0;
+const LINE_H: f32 = theme::CODE_LINE_H;
 const BAR_H: f32 = 32.0;
 /// How many lines a press on a fold bar opens, as Rune's own does.
 const STEP: u32 = 20;

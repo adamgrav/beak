@@ -1,5 +1,5 @@
 //! Reads what changed in a Git working tree, for both viewers, and saves edited files.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -86,17 +86,7 @@ fn output(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
 pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
     let top = output(dir, &["rev-parse", "--show-toplevel"])?;
     let root = PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches('\n'));
-    let status = output(
-        &root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "-z",
-            "--untracked-files=all",
-        ],
-    )?;
-    let (branch, entries) = parse(&status);
+    let (branch, entries) = status(&root)?;
 
     let wanted: Vec<&str> = entries
         .iter()
@@ -154,12 +144,59 @@ pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
     })
 }
 
+fn status(root: &Path) -> io::Result<(String, Vec<Entry>)> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+    ];
+    Ok(parse(&output(root, &args)?))
+}
+
 fn text(bytes: Vec<u8>) -> Option<String> {
     if bytes.contains(&0) {
         None
     } else {
         String::from_utf8(bytes).ok()
     }
+}
+
+/// Every tracked and untracked file on disk, but for ignored ones, sorted by path.
+pub fn files(root: &Path) -> io::Result<Vec<String>> {
+    let list = |args: &[&str]| {
+        let out = output(root, &[&["ls-files", "-z"], args].concat())?;
+        let paths = out.split(|b| *b == 0).filter(|p| !p.is_empty());
+        let paths = paths.map(|p| String::from_utf8_lossy(p).into_owned());
+        io::Result::Ok(paths.collect::<BTreeSet<_>>())
+    };
+    let gone = list(&["--deleted"])?;
+    let all = list(&["--cached", "--others", "--exclude-standard"])?;
+    Ok(all.difference(&gone).cloned().collect())
+}
+
+/// The status of every changed file, by path.
+pub fn statuses(root: &Path) -> io::Result<BTreeMap<String, Status>> {
+    let (_, entries) = status(root)?;
+    Ok(entries.into_iter().map(|e| (e.path, e.status)).collect())
+}
+
+/// A file's text, and why it must not be edited, if so.
+pub fn read(path: &Path) -> io::Result<(String, Option<&'static str>)> {
+    let link = fs::symlink_metadata(path)?.is_symlink();
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    let text = text(fs::read(path)?).ok_or_else(|| io::Error::other("it is not UTF-8 text"))?;
+    let locked = if link {
+        Some("it is a symbolic link")
+    } else if !uniform_breaks(&text) {
+        Some("it mixes different line endings")
+    } else {
+        None
+    };
+    Ok((text, locked))
 }
 
 /// Whether every line ends the same way. The editor writes one kind of line break, so saving a
@@ -401,8 +438,22 @@ mod tests {
         fs::write(dir.join("new.txt"), "new\n").unwrap();
 
         let s = snapshot(&dir.join("sub dir")).unwrap();
+        let files = files(&s.root).unwrap();
+        let statuses = statuses(&s.root).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(s.branch, "trunk");
+        assert_eq!(
+            files,
+            [
+                "after.txt",
+                "image.bin",
+                "new.txt",
+                "staged.txt",
+                "sub dir/ä file.txt"
+            ]
+        );
+        assert_eq!(statuses.len(), s.changes.len());
+        assert_eq!(statuses["gone.txt"], Status::Deleted);
         let got: Vec<_> = s
             .changes
             .iter()
@@ -457,6 +508,10 @@ mod tests {
 
         let link = dir.join("link");
         std::os::unix::fs::symlink("run.sh", &link).unwrap();
+        let locked = Some("it is a symbolic link");
+        assert_eq!(read(&link).unwrap(), ("three\n".to_owned(), locked));
+        assert_eq!(read(&file).unwrap(), ("three\n".to_owned(), None));
+        assert!(read(&dir).is_err());
         assert!(matches!(save(&link, None, "four\n"), Err(SaveError::Io(_))));
         assert_eq!(fs::read_to_string(&file).unwrap(), "three\n");
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());

@@ -1,10 +1,11 @@
-# Diff viewer prototypes
+# Diff viewer
 
-The same screen built twice: changed files on the left, their diffs on the right, compared with
-`HEAD`. Rune is the one being developed; the Tauri app stays as the reference for how Pierre's own
-components look and behave.
+A small, native code editor built around reading diffs: every file or every change on the left, the
+file or its diff on the right. It is written in Rust with [Rune](https://github.com/anomalyco/rune).
+A Tauri app showing only the diffs stays alongside as the reference for how Pierre's own components
+look and behave.
 
-- `apps/rune`: all Rust, using `rune-kit`'s tree and diff with Pierre's dark colours and icons.
+- `apps/rune`: the editor, using `rune-kit`'s tree, code editor and diff with Pierre's dark colours and icons.
   `just icons` copies the icons from the installed packages; file types Pierre has none for are in
   `src/icons/mod.rs`.
 - `apps/tauri`: `@pierre/diffs` and `@pierre/trees` in a Tauri web view.
@@ -18,19 +19,30 @@ just check
 just bench ~/some/repo
 ```
 
-Cmd-R reloads the changes. Neither app watches for changes, stages or commits.
+## Editing
 
-## Editing (Rune app)
+| Keys | |
+| --- | --- |
+| Cmd-Shift-E, Ctrl-Shift-G | Files, Changes |
+| Cmd-B | Show or hide the sidebar |
+| Cmd-S, Cmd-Option-S | Save the file being edited, or all of them |
+| Cmd-W | Close the tab |
+| Cmd-R | Read the files from disk again, keeping unsaved edits |
+| Cmd-E | Edit inside the diff |
 
-Double-click a line on the new side, press a file's pencil, or press Cmd-E. While editing, a click on
-any other file's new side moves the caret there. Escape stops editing and keeps the text unsaved;
-Cmd-S saves every unsaved file. A dot marks unsaved files.
+One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
+double-click a line on the new side to edit it there. Unsaved text is the same in both places.
 
-- Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting
-  a version that changed on disk since it was loaded.
+- Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting a
+  version that changed on disk since it was loaded.
 - Symlinks, binary files and files that mix line endings can't be edited: saving would damage them.
-- Only one line at a time is a text field (`DiffState::start_edit` in Rune), so a selection can't
-  span lines, and undo history ends when editing stops or moves to another file.
+- The file tree leaves out what Git ignores.
+- Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
+  selection can't span lines. Whole files have no such limit.
+- Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
+
+Not there yet: finding text, opening files by name, staging, committing, and noticing changes on
+disk without Cmd-R.
 
 ## Measurements
 

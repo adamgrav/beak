@@ -1,22 +1,21 @@
-//! Editing a file inside its diff, and saving it to the working tree.
+//! What has been edited, in a diff or in a whole file, and saving it to the working tree.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use repo::{SaveError, Snapshot};
-use rune::{Cursor, El, Tx, icon, row, text};
-use rune_kit::diff::{DiffEdit, DiffRowKind, Side};
+use rune::{Cursor, El, Icon, Tx, icon, row, text};
+use rune_kit::diff::{DiffEdit, DiffRowKind, FileStatus, Side};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
-use crate::{State, diff_options, icons};
+use crate::{Screen, State, diff_options, icons};
 
-/// What saving needs to know about the files on disk.
+/// The text of every file that was opened for editing, wherever it is edited.
 #[derive(Default)]
 pub struct Edits {
-    root: PathBuf,
-    /// Why some files can't be edited, by path.
+    pub root: PathBuf,
+    /// Why some changed files can't be edited, by path.
     locked: BTreeMap<String, &'static str>,
-    /// Every file edited since it was loaded, by path.
     drafts: BTreeMap<String, Draft>,
     pub ask: Option<Ask>,
 }
@@ -24,68 +23,93 @@ pub struct Edits {
 struct Draft {
     /// The text the file on disk is known to hold.
     disk: String,
-    unsaved: bool,
+    /// The text that is not saved yet.
+    unsaved: Option<String>,
 }
 
 /// A dialog waiting for an answer.
 #[derive(Clone)]
 pub enum Ask {
-    Unsaved(Then),
+    /// Going on would lose the edits to these files.
+    Unsaved(Vec<String>, Then),
     /// These files changed on disk after they were loaded.
-    Changed(Vec<String>, Option<Then>),
+    Changed(Vec<String>, Then),
     Notice(&'static str, String),
 }
 
-/// What to do once nothing is unsaved.
-#[derive(Clone, Copy)]
+/// What to do once a question is settled.
+#[derive(Clone)]
 pub enum Then {
-    Reload,
+    Stay,
+    Close(String),
     Quit,
 }
 
 impl Edits {
+    /// The unsaved text of the file at `path`.
+    pub fn draft(&self, path: &str) -> Option<&str> {
+        self.drafts.get(path)?.unsaved.as_deref()
+    }
+
     pub fn is_unsaved(&self, path: &str) -> bool {
-        self.drafts.get(path).is_some_and(|d| d.unsaved)
+        self.draft(path).is_some()
     }
 
     pub fn unsaved(&self) -> impl Iterator<Item = &str> {
-        let unsaved = self.drafts.iter().filter(|(_, d)| d.unsaved);
+        let unsaved = self.drafts.iter().filter(|(_, d)| d.unsaved.is_some());
         unsaved.map(|(path, _)| path.as_str())
     }
 
+    /// The text a file has here, saved or not.
+    pub fn text(&self, path: &str) -> Option<&str> {
+        let draft = self.drafts.get(path)?;
+        Some(draft.unsaved.as_ref().unwrap_or(&draft.disk))
+    }
+
+    /// Takes in the files as they are on disk now, keeping what is unsaved.
     pub fn loaded(&mut self, snapshot: &Snapshot) {
         self.root.clone_from(&snapshot.root);
-        self.drafts.clear();
+        self.drafts.retain(|_, d| d.unsaved.is_some());
         let locked = snapshot.changes.iter();
         self.locked = locked
             .filter_map(|c| Some((c.path.clone(), c.locked?)))
             .collect();
     }
 
+    /// Notes the text on disk of a file about to be edited.
     pub fn opened(&mut self, path: &str, text: &str) {
-        self.drafts.entry(path.to_owned()).or_insert_with(|| Draft {
-            disk: text.to_owned(),
-            unsaved: false,
-        });
+        if !self.is_unsaved(path) {
+            let draft = Draft {
+                disk: text.to_owned(),
+                unsaved: None,
+            };
+            self.drafts.insert(path.to_owned(), draft);
+        }
     }
 
-    fn refuse(&mut self, path: &str) -> bool {
-        let Some(why) = self.locked.get(path) else {
-            return false;
-        };
+    pub fn changed(&mut self, path: &str, text: String) {
+        if let Some(draft) = self.drafts.get_mut(path) {
+            draft.unsaved = (text != draft.disk).then_some(text);
+        }
+    }
+
+    pub fn refuse(&mut self, path: &str, why: &str) {
         let message = format!("{path} is read-only here because {why}.");
         self.ask = Some(Ask::Notice("Can\u{2019}t edit this file", message));
-        true
     }
 }
 
 impl State {
-    /// Starts editing `file` at `line` of its new side.
+    /// Starts editing `file` of the diff at `line` of its new side.
     pub fn edit(&mut self, file: usize, line: u32, tx: &mut Tx) {
         let Some(f) = self.diff.files().get(file) else {
             return;
         };
-        if self.edits.refuse(f.path()) || !self.diff.can_edit(file) {
+        if let Some(why) = self.edits.locked.get(f.path()).copied() {
+            self.edits.refuse(f.path(), why);
+            return;
+        }
+        if !self.diff.can_edit(file) {
             return;
         }
         if let Some(text) = f.text(Side::New) {
@@ -96,31 +120,42 @@ impl State {
         }
     }
 
-    pub fn focus_editor(&self, tx: &mut Tx) {
-        if let Some(key) = self.diff.edit_key() {
-            tx.focus_when_shown_in(key, "field", false);
+    pub fn focus_editor(&mut self, tx: &mut Tx) {
+        match self.screen {
+            Screen::Files => self.buffers.focus(),
+            Screen::Changes => {
+                if let Some(key) = self.diff.edit_key() {
+                    tx.focus_when_shown_in(key, "field", false);
+                }
+            }
         }
+    }
+
+    /// The first line of `file`'s new side on screen.
+    pub fn line_on_screen(&self, file: usize) -> u32 {
+        let shown = self.diff.visible_rows();
+        shown
+            .filter_map(|i| self.diff.row_meta(i))
+            .filter(|m| m.file == file && m.kind == DiffRowKind::Line)
+            .find_map(|m| m.new_line)
+            .unwrap_or(1)
     }
 
     /// Starts editing `file` at its first line on screen, or stops if it is being edited.
     pub fn toggle_edit(&mut self, file: usize, tx: &mut Tx) {
         if self.diff.editing() == Some(file) {
             self.diff.stop_edit();
-            return;
+        } else {
+            self.edit(file, self.line_on_screen(file), tx);
         }
-        let shown = self.diff.visible_rows();
-        let line = shown
-            .filter_map(|i| self.diff.row_meta(i))
-            .filter(|m| m.file == file && m.kind == DiffRowKind::Line)
-            .find_map(|m| m.new_line);
-        self.edit(file, line.unwrap_or(1), tx);
     }
 
     pub fn on_edit(&mut self, file: usize, event: DiffEdit, tx: &mut Tx) {
         let path = self.diff.files()[file].path().to_owned();
         match event {
             DiffEdit::Started => {
-                if self.edits.refuse(&path) {
+                if let Some(why) = self.edits.locked.get(&path).copied() {
+                    self.edits.refuse(&path, why);
                     self.diff.cancel_edit();
                 } else if let Some(text) = self.diff.edit_text() {
                     self.edits.opened(&path, &text);
@@ -128,9 +163,8 @@ impl State {
                 }
             }
             DiffEdit::Changed => {
-                let text = self.diff.edit_text();
-                if let (Some(draft), Some(text)) = (self.edits.drafts.get_mut(&path), text) {
-                    draft.unsaved = text != draft.disk;
+                if let Some(text) = self.diff.edit_text() {
+                    self.edits.changed(&path, text);
                 }
                 self.count();
             }
@@ -140,109 +174,162 @@ impl State {
         }
     }
 
-    fn text_of(&self, path: &str) -> Option<String> {
-        let file = self.diff.file_index(path)?;
-        if self.diff.editing() == Some(file) {
-            self.diff.edit_text()
-        } else {
-            self.diff.files()[file].text(Side::New).map(str::to_owned)
+    /// Saves the file being edited, or every file when none is.
+    pub fn save_current(&mut self, tx: &mut Tx) {
+        let current = match self.screen {
+            Screen::Files => self.buffers.current().map(|b| b.path.clone()),
+            Screen::Changes => {
+                let file = self.diff.editing();
+                file.map(|f| self.diff.files()[f].path().to_owned())
+            }
+        };
+        match current {
+            Some(path) => self.save(vec![path], false, Then::Stay, tx),
+            None => self.save_all(tx),
         }
     }
 
-    /// Saves every unsaved file, and those in `over` even if they changed on disk, then goes on
-    /// with `then` if all of them were saved.
-    pub fn save(&mut self, over: &[String], then: Option<Then>, tx: &mut Tx) {
+    pub fn save_all(&mut self, tx: &mut Tx) {
+        let paths = self.edits.unsaved().map(str::to_owned).collect();
+        self.save(paths, false, Then::Stay, tx);
+    }
+
+    /// Saves those of `paths` that are unsaved, then goes on with `then` if all of them were.
+    /// With `over`, replaces files that changed on disk too.
+    pub fn save(&mut self, paths: Vec<String>, over: bool, then: Then, tx: &mut Tx) {
         self.edits.ask = None;
-        let paths: Vec<String> = self.edits.unsaved().map(str::to_owned).collect();
-        let (mut changed, mut failed) = (Vec::new(), Vec::new());
+        let (mut changed, mut failed, mut saved) = (Vec::new(), Vec::new(), false);
         for path in paths {
-            let Some(text) = self.text_of(&path) else {
-                failed.push(format!("{path}: its text is no longer loaded"));
-                continue;
-            };
             let Some(draft) = self.edits.drafts.get_mut(&path) else {
                 continue;
             };
-            let expected = (!over.contains(&path)).then_some(draft.disk.as_str());
-            match repo::save(&self.edits.root.join(&path), expected, &text) {
+            let Some(text) = &draft.unsaved else {
+                continue;
+            };
+            let expected = (!over).then_some(draft.disk.as_str());
+            match repo::save(&self.edits.root.join(&path), expected, text) {
                 Ok(()) => {
-                    draft.disk = text;
-                    draft.unsaved = false;
+                    draft.disk.clone_from(text);
+                    draft.unsaved = None;
+                    saved = true;
                 }
                 Err(SaveError::Changed) => changed.push(path),
                 Err(SaveError::Io(e)) => failed.push(format!("{path}: {e}")),
             }
+        }
+        if saved {
+            self.after_save();
         }
         if !failed.is_empty() {
             let title = "Couldn\u{2019}t save";
             self.edits.ask = Some(Ask::Notice(title, failed.join("\n")));
         } else if !changed.is_empty() {
             self.edits.ask = Some(Ask::Changed(changed, then));
-        } else if let Some(then) = then {
-            self.go_on(then, tx);
-        }
-    }
-
-    /// Does `then` now, or asks first when that would lose unsaved text.
-    pub fn leave(&mut self, then: Then, tx: &mut Tx) {
-        if self.edits.unsaved().next().is_some() {
-            self.edits.ask = Some(Ask::Unsaved(then));
         } else {
             self.go_on(then, tx);
         }
     }
 
+    /// Goes on with `then`, asking first if that would lose edits to any of `paths`.
+    pub fn leave(&mut self, paths: Vec<String>, then: Then, tx: &mut Tx) {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .filter(|p| self.edits.is_unsaved(p))
+            .collect();
+        if paths.is_empty() {
+            self.go_on(then, tx);
+        } else {
+            self.edits.ask = Some(Ask::Unsaved(paths, then));
+        }
+    }
+
+    fn discard(&mut self, paths: &[String], then: Then, tx: &mut Tx) {
+        for path in paths {
+            self.edits.drafts.remove(path);
+        }
+        if !matches!(then, Then::Quit) {
+            self.reload();
+        }
+        self.go_on(then, tx);
+    }
+
     fn go_on(&mut self, then: Then, tx: &mut Tx) {
         self.edits.ask = None;
         match then {
-            Then::Reload => {
-                self.reload();
-                self.focus_editor(tx);
-            }
+            Then::Stay => {}
+            Then::Close(path) => self.buffers.close(&path, tx),
             Then::Quit => tx.quit(),
         }
     }
 }
 
-/// The unsaved mark, Save and Edit buttons of a file's header.
+fn button(key: &'static str, label: String) -> El {
+    row()
+        .key(key)
+        .h(24.0)
+        .center()
+        .radius(5.0)
+        .hover(hex(SEPARATOR))
+        .cursor(Cursor::Pointer)
+        .label(label)
+}
+
+fn icon_button(key: &'static str, label: String, glyph: &'static Icon, on: bool) -> El {
+    let button = button(key, label)
+        .w(24.0)
+        .child(icon(glyph, 16.0).color(hex(if on { TEXT } else { MUTED })));
+    if on {
+        button.fill(hex(SEPARATOR))
+    } else {
+        button
+    }
+}
+
+/// The buttons of a file's header in the diff.
 pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
-    let path = s.diff.files()[file].path();
-    let button = |key: &'static str, label: String| {
-        row()
-            .key(key)
-            .h(24.0)
-            .center()
-            .radius(5.0)
-            .hover(hex(SEPARATOR))
-            .cursor(Cursor::Pointer)
-            .label(label)
-    };
+    let f = &s.diff.files()[file];
+    let path = f.path();
     let mut out = Vec::new();
     if s.edits.is_unsaved(path) {
+        let (to_save, to_drop) = (path.to_owned(), path.to_owned());
+        out.push(
+            button("discard", format!("Discard edits to {path}"))
+                .px(8.0)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.leave(vec![to_drop.clone()], Then::Stay, tx);
+                })
+                .child(text("Discard").font(k.ty.ui).color(hex(MUTED))),
+        );
         out.push(
             button("save", format!("Save {path}"))
                 .px(8.0)
                 .gap(6.0)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.save(&[], None, tx);
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.save(vec![to_save.clone()], false, Then::Stay, tx);
                     s.focus_editor(tx);
                 })
                 .child(dot())
                 .child(text("Save").font(k.ty.ui).color(hex(TEXT))),
         );
     }
+    if f.status != FileStatus::Deleted {
+        let target = path.to_owned();
+        out.push(
+            icon_button("open", format!("Open {path}"), &icons::OPEN, false).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    let line = s.line_on_screen(file);
+                    s.open(&target, Some(line), true, tx);
+                },
+            ),
+        );
+    }
     if s.diff.can_edit(file) {
         let on = s.diff.editing() == Some(file);
         let label = if on { "Stop editing" } else { "Edit" };
-        let pencil = button("edit", format!("{label} {path}"))
-            .w(24.0)
-            .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_edit(file, tx))
-            .child(icon(&icons::PENCIL, 16.0).color(hex(if on { TEXT } else { MUTED })));
-        out.push(if on {
-            pencil.fill(hex(SEPARATOR))
-        } else {
-            pencil
-        });
+        out.push(
+            icon_button("edit", format!("{label} {path}"), &icons::PENCIL, on)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_edit(file, tx)),
+        );
     }
     out
 }
@@ -263,45 +350,44 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
         s.focus_editor(tx);
     };
     let button = |label: &str, variant| Button::new(label).variant(variant);
-    let list = |paths: &[String]| paths.join("\n");
+    let discard = |label: &str, paths: &[String], then: &Then| {
+        let (paths, then) = (paths.to_vec(), then.clone());
+        button(label, ButtonVariant::Danger).on_press(move |s: &mut State, tx: &mut Tx| {
+            s.discard(&paths, then.clone(), tx);
+        })
+    };
+    let save = |label: &str, variant, paths: &[String], over: bool, then: &Then| {
+        let (paths, then) = (paths.to_vec(), then.clone());
+        button(label, variant).on_press(move |s: &mut State, tx: &mut Tx| {
+            s.save(paths.clone(), over, then.clone(), tx);
+        })
+    };
+    let cancel = || button("Cancel", ButtonVariant::Neutral).on_press(close);
     let buttons = row().w_full().gap(8.0).justify_end();
     let (title, message, buttons) = match ask {
-        Ask::Unsaved(then) => {
-            let then = *then;
-            let paths: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
-            let doing = match then {
-                Then::Reload => "Reloading",
-                Then::Quit => "Quitting",
+        Ask::Unsaved(paths, then) => {
+            let why = match then {
+                Then::Stay => "Save or discard your edits to:",
+                Then::Close(_) => "Closing would lose your edits to:",
+                Then::Quit => "Quitting would lose your edits to:",
             };
-            let message = format!("{doing} would lose your edits to:\n{}", list(&paths));
-            let discard = button("Discard edits", ButtonVariant::Danger)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.go_on(then, tx));
-            let save = button("Save", ButtonVariant::Submit)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.save(&[], Some(then), tx));
             let buttons = buttons
-                .child(discard.build(k))
+                .child(discard("Discard edits", paths, then).build(k))
                 .child(row().grow(1.0))
-                .child(
-                    button("Cancel", ButtonVariant::Neutral)
-                        .on_press(close)
-                        .build(k),
-                )
-                .child(save.build(k));
+                .child(cancel().build(k))
+                .child(save("Save", ButtonVariant::Submit, paths, false, then).build(k));
+            let message = format!("{why}\n{}", paths.join("\n"));
             ("Unsaved edits", message, buttons)
         }
         Ask::Changed(paths, then) => {
-            let (over, then) = (paths.clone(), *then);
+            let buttons = buttons
+                .child(discard("Discard mine", paths, then).build(k))
+                .child(save("Overwrite", ButtonVariant::Danger, paths, true, then).build(k))
+                .child(row().grow(1.0))
+                .child(cancel().build(k));
             let message = format!(
-                "Something else changed these since they were loaded. Overwriting replaces that \
-                 version with yours:\n{}",
-                list(paths)
-            );
-            let overwrite = button("Overwrite", ButtonVariant::Danger)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.save(&over, then, tx));
-            let buttons = buttons.child(overwrite.build(k)).child(
-                button("Cancel", ButtonVariant::Submit)
-                    .on_press(close)
-                    .build(k),
+                "Something else changed these since they were loaded:\n{}",
+                paths.join("\n")
             );
             ("Changed on disk", message, buttons)
         }

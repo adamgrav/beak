@@ -1,4 +1,4 @@
-//! The tree of changed files, drawn as `@pierre/trees` draws it.
+//! The trees of all files and of changed ones, drawn as `@pierre/trees` draws it.
 use std::collections::BTreeSet;
 
 use repo::Status;
@@ -25,7 +25,7 @@ fn mark(s: Status) -> (&'static str, Color) {
     }
 }
 
-pub fn sidebar(s: &State, k: &Kit) -> El {
+fn style(k: &Kit) -> TreeStyle {
     let mut style = TreeStyle::from_kit(k)
         .label(k.ty.ui, hex(MUTED), hex(TEXT))
         .chevron_only_folders(true)
@@ -39,8 +39,85 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     style.padding = PADDING;
     style.selected = hex("#19283c99");
     style.guide = hex("#fafafa1a");
+    style
+}
+
+fn panel(tree: El) -> El {
+    col()
+        .key("sidebar")
+        .w_full()
+        .h_full()
+        .px(10.0)
+        .py(1.0)
+        .fill(hex(PANEL))
+        .child(tree.grow(1.0).min_h(0.0))
+}
+
+/// What stands at the right end of a changed file's row: its status, or a dot while unsaved.
+fn badge(status: Option<Status>, unsaved: bool, k: &Kit) -> Option<El> {
+    let mark = match status {
+        _ if unsaved => edit::dot(),
+        Some(status) => {
+            let (letter, color) = mark(status);
+            text(letter).font(theme::strong(k)).color(color)
+        }
+        None => return None,
+    };
+    // As wide as a folder's dot and its margins, so the two line up.
+    Some(row().w(16.0).center().child(mark))
+}
+
+/// The tree of every file.
+pub fn explorer(s: &State, k: &Kit) -> El {
+    let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
+    let statuses = s.statuses.clone();
+    let folders: BTreeSet<String> = statuses
+        .keys()
+        .flat_map(|path| path.match_indices('/').map(|(i, _)| path[..i].to_owned()))
+        .collect();
+    let kit = k.clone();
+    let tree = Tree::new(
+        |s: &State| &s.explorer,
+        |s: &mut State| &mut s.explorer,
+        |n: &FileNode<()>| &n.name,
+    )
+    .name("Files")
+    .style(style(k))
+    .row(move |n, _| {
+        let item = TreeItem::new(n.name.clone());
+        if n.dir {
+            return if folders.contains(&n.path) {
+                item.dot(hex("#009fff80"))
+            } else {
+                item
+            };
+        }
+        let status = statuses.get(&n.path).copied();
+        let (icon, icon_color) = icons::for_path(&n.path);
+        let mut item = item.icon(icon).icon_color(icon_color);
+        if let Some(status) = status {
+            item = item.label_color(mark(status).1);
+        }
+        match badge(status, unsaved.contains(&n.path), &kit) {
+            Some(badge) => item.trailing(badge),
+            None => item,
+        }
+    })
+    .on_select(|s: &mut State, id: &str, tx: &mut Tx| {
+        if s.explorer.get(id).is_some_and(|n| !n.dir) {
+            s.open(id, None, false, tx);
+        }
+    })
+    .on_open(|s: &mut State, id: &str, tx: &mut Tx| s.open(id, None, true, tx))
+    .build(s, k);
+    panel(tree)
+}
+
+/// The tree of changed files.
+pub fn sidebar(s: &State, k: &Kit) -> El {
+    let style = style(k);
     let font = k.ty.ui;
-    let badge = theme::strong(k);
+    let kit = k.clone();
     let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
     let tree = Tree::new(
         |s: &State| &s.files,
@@ -49,7 +126,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     )
     .name("Changed files")
     .style(style)
-    .row(move |n, r| {
+    .row(move |n, _| {
         let Some(status) = n.data else {
             let item = TreeItem::new(n.name.clone()).dot(hex("#009fff80"));
             // `folder_parts` draws these over the row, each part on its own.
@@ -59,20 +136,15 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
                 item
             };
         };
-        let (letter, color) = mark(status);
         let (icon, icon_color) = icons::for_path(&n.path);
-        let _ = r;
-        let letter = text(letter).font(badge).color(color);
-        TreeItem::new(n.name.clone())
+        let item = TreeItem::new(n.name.clone())
             .icon(icon)
             .icon_color(icon_color)
-            .label_color(color)
-            // As wide as a folder's dot and its margins, so the two line up.
-            .trailing(row().w(16.0).center().child(if unsaved.contains(&n.path) {
-                edit::dot()
-            } else {
-                letter
-            }))
+            .label_color(mark(status).1);
+        match badge(Some(status), unsaved.contains(&n.path), &kit) {
+            Some(badge) => item.trailing(badge),
+            None => item,
+        }
     })
     .row_el(move |s: &State, n: &FileNode<Status>, r: &TreeRow, e: El| {
         let e = if n.dir && n.name.contains('/') {
@@ -90,17 +162,8 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         s.folder = None;
         s.show_path(id, tx);
     })
-    .build(s, k)
-    .grow(1.0)
-    .min_h(0.0);
-    col()
-        .key("sidebar")
-        .w_full()
-        .h_full()
-        .px(10.0)
-        .py(1.0)
-        .fill(hex(PANEL))
-        .child(tree)
+    .build(s, k);
+    panel(tree)
 }
 
 /// The path of each part of a row that shows several folders as one: `a/b/c` at `x/a/b/c` is

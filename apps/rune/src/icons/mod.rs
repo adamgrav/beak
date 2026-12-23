@@ -68,34 +68,53 @@ const fn own(name: &'static str, body: &'static str) -> Icon {
     }
 }
 
+pub static CLOSE: Icon = own(
+    "close",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="m4.75 4.75 6.5 6.5M11.25 4.75l-6.5 6.5"/>"#,
+);
+/// An arrow out of a box.
+pub static OPEN: Icon = own(
+    "open",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M9.5 2.75h3.75V6.5M13 3 7.75 8.25M6.75 3.75H4.5A1.75 1.75 0 0 0 2.75 5.5v6a1.75 1.75 0 0 0 1.75 1.75h6a1.75 1.75 0 0 0 1.75-1.75V9.25"/>"#,
+);
+/// Two sheets of paper.
+pub static FILES: Icon = own(
+    "files",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M6.75 1.75h3.5l3 3v4.5a1.5 1.5 0 0 1-1.5 1.5h-5a1.5 1.5 0 0 1-1.5-1.5v-6a1.5 1.5 0 0 1 1.5-1.5M10 2v3h3M2.75 5.25v7a2 2 0 0 0 2 2h5"/>"#,
+);
+/// A branch leaving a line of commits and joining it again.
+pub static CHANGES: Icon = own(
+    "changes",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M4.5 5.25v5.5M11.5 7.25c0 2.5-3.5 1.75-6 3.75"/><path fill="none" stroke="currentColor" stroke-width="1.25" d="M4.5 1.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M4.5 10.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M11.5 3.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5"/>"#,
+);
 pub static PENCIL: Icon = own(
     "pencil",
-    r#"<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M10.6 3.1a1.2 1.2 0 0 1 1.7 0l.6.6a1.2 1.2 0 0 1 0 1.7l-7.2 7.2-2.9.6.6-2.9zM9.4 4.3l2.3 2.3"/>"#,
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M10.6 3.1a1.2 1.2 0 0 1 1.7 0l.6.6a1.2 1.2 0 0 1 0 1.7l-7.2 7.2-2.9.6.6-2.9zM9.4 4.3l2.3 2.3"/>"#,
 );
 /// A snowflake of six arms.
 static NIX: Icon = own(
     "file-nix",
-    r#"<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M8 1.5v13M2.37 4.75l11.26 6.5M13.63 4.75l-11.26 6.5M6.2 2.6 8 4.4l1.8-1.8M6.2 13.4 8 11.6l1.8 1.8M2.4 7.2l2.45-.66-.65-2.46M13.6 8.8l-2.45.66.65 2.46M4.2 11.92l.65-2.46-2.45-.66M11.8 4.08l-.65 2.46 2.45.66"/>"#,
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M8 1.5v13M2.37 4.75l11.26 6.5M13.63 4.75l-11.26 6.5M6.2 2.6 8 4.4l1.8-1.8M6.2 13.4 8 11.6l1.8 1.8M2.4 7.2l2.45-.66-.65-2.46M13.6 8.8l-2.45.66.65 2.46M4.2 11.92l.65-2.46-2.45-.66M11.8 4.08l-.65 2.46 2.45.66"/>"#,
 );
 static LOCK: Icon = own(
     "file-lock",
-    r#"<path fill="currentColor" opacity=".3" d="M4 7h8a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 12 14H4a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 4 7"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M5 7V5a3 3 0 0 1 6 0v2M8 9.75v1.5"/>"#,
+    r#"<path fill="currentColor" opacity=".3" d="M4 7h8a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 12 14H4a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 4 7"/><path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M5 7V5a3 3 0 0 1 6 0v2M8 9.75v1.5"/>"#,
 );
 static SETTINGS: Icon = own(
     "file-settings",
-    r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M2 4.75h5.5M12.5 4.75H14M2 11.25h1.5M8.5 11.25H14"/><path fill="currentColor" d="M10 2.75a2 2 0 1 1 0 4 2 2 0 0 1 0-4M6 9.25a2 2 0 1 1 0 4 2 2 0 0 1 0-4"/>"#,
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M2 4.75h5.5M12.5 4.75H14M2 11.25h1.5M8.5 11.25H14"/><path fill="currentColor" d="M10 2.75a2 2 0 1 1 0 4 2 2 0 0 1 0-4M6 9.25a2 2 0 1 1 0 4 2 2 0 0 1 0-4"/>"#,
 );
 static TERMINAL: Icon = own(
     "file-terminal",
-    r#"<path fill="currentColor" opacity=".25" d="M3.5 2h9A1.5 1.5 0 0 1 14 3.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-9A1.5 1.5 0 0 1 3.5 2"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="m5 5.5 2.5 2.5L5 10.5M9 10.5h2"/>"#,
+    r#"<path fill="currentColor" opacity=".25" d="M3.5 2h9A1.5 1.5 0 0 1 14 3.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-9A1.5 1.5 0 0 1 3.5 2"/><path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="m5 5.5 2.5 2.5L5 10.5M9 10.5h2"/>"#,
 );
 static CODE: Icon = own(
     "file-code",
-    r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M5 4 1.5 8 5 12M11 4l3.5 4-3.5 4M9.25 3l-2.5 10"/>"#,
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M5 4 1.5 8 5 12M11 4l3.5 4-3.5 4M9.25 3l-2.5 10"/>"#,
 );
 static DIFF: Icon = own(
     "file-diff",
-    r#"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M8 2v7M4.5 5.5h7M4.5 13h7"/>"#,
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M8 2v7M4.5 5.5h7M4.5 13h7"/>"#,
 );
 
 #[cfg(test)]

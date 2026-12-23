@@ -18,6 +18,8 @@ pub const RENAMED: &str = "#ffd452";
 pub const EMPTY_GUTTER: &str = "#141414";
 pub const STRIPE: &str = "#1d1d1d";
 
+pub const CODE_LINE_H: f32 = 20.0;
+
 pub fn hex(s: &str) -> Color {
     rune::hex(s).expect("a valid colour")
 }
@@ -47,7 +49,7 @@ pub fn strong(k: &Kit) -> TextStyle {
 pub fn code_font(k: &Kit) -> TextStyle {
     TextStyle {
         size: 13.0,
-        line_height: 20.0,
+        line_height: CODE_LINE_H,
         family: Family::Mono,
         ..k.ty.ui
     }
