@@ -9,6 +9,7 @@ mod graph;
 mod icons;
 mod lang;
 mod palette;
+mod replace;
 mod search;
 mod sidebar;
 mod source;
@@ -53,6 +54,10 @@ struct State {
     /// The changes were not read yet.
     loading: bool,
     worker: Option<Worker>,
+    /// How many things the worker was asked to do and has not finished.
+    running: usize,
+    /// Quit as soon as nothing is running: a file must not be left half replaced.
+    quitting: bool,
     screen: Screen,
     /// Every file, for the Files screen.
     explorer: TreeModel<FileNode<()>>,
@@ -88,6 +93,8 @@ impl State {
             error: None,
             loading: true,
             worker: None,
+            running: 0,
+            quitting: false,
             screen: Screen::Files,
             explorer: TreeModel::new(),
             paths: Vec::new(),
@@ -134,6 +141,14 @@ impl State {
         } else {
             self.sidebar.set_open(true);
             self.show(screen, tx);
+        }
+    }
+
+    /// Quits once nothing is running, unless that has led to a question.
+    fn quit(&mut self, tx: &mut Tx) {
+        self.quitting = self.edits.ask.is_none();
+        if self.quitting && self.running == 0 {
+            tx.quit();
         }
     }
 
@@ -375,7 +390,13 @@ fn main() {
         ],
         on_key: Some(commands::on_key),
         setup: Some(State::start),
-        poll: Some(|s: &mut State, _, _: &mut Tx| s.poll()),
+        poll: Some(|s: &mut State, _, tx: &mut Tx| {
+            let any = s.poll();
+            if any && s.quitting {
+                s.quit(tx);
+            }
+            any
+        }),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
         ..AppSpec::new("Diff Viewer", (1440.0, 900.0), State::load, view)
     };
@@ -389,7 +410,12 @@ fn main() {
         .on_quit_request(|s, _| {
             let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
             if unsaved.is_empty() {
-                return QuitResponse::Quit;
+                s.quitting = s.running > 0;
+                return if s.quitting {
+                    QuitResponse::Defer
+                } else {
+                    QuitResponse::Quit
+                };
             }
             s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
             QuitResponse::Defer

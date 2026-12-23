@@ -2,17 +2,22 @@
 use std::ops::Range;
 
 use repo::search::Matcher;
-use rune::{El, TextHighlight, Tx, row};
-use rune_kit::{FindBar, FindBarStatusPlacement, Kit};
+use rune::{Color, Cursor, El, Key, TextEdit, TextHighlight, Tx, col, icon, row};
+use rune_kit::{FindBar, FindBarAppearance, FindBarStatusPlacement, Kit, TextInput};
 
 use crate::buffers::Buffers;
+use crate::replace::button;
 use crate::search::{Field, toggles};
-use crate::{Screen, State};
+use crate::theme::{MUTED, SEPARATOR, hex};
+use crate::{Screen, State, icons};
 
 #[derive(Default)]
 pub struct Find {
     pub open: bool,
     field: Field,
+    /// The bar also has a field for the text to replace matches with.
+    replacing: bool,
+    with: TextEdit,
     error: Option<String>,
     /// Where the caret was when the search began: typing more of a word starts from there again.
     origin: usize,
@@ -66,6 +71,7 @@ impl Marks {
 impl Find {
     pub fn blur(&mut self) {
         self.field.edit.focused = false;
+        self.with.focused = false;
     }
 }
 
@@ -116,9 +122,68 @@ impl State {
         self.find.origin = b.edit.range().0;
         self.find.open = true;
         self.buffers.blur();
-        self.search.field.edit.focused = false;
+        self.search.blur();
         self.find.field.focus(selected);
         self.look();
+    }
+
+    pub fn open_replace(&mut self, tx: &mut Tx) {
+        self.find.replacing = true;
+        self.open_find(tx);
+    }
+
+    /// The open file, unless it can't be edited: then says so.
+    fn replaceable(&mut self) -> bool {
+        let Some(b) = self.buffers.current() else {
+            return false;
+        };
+        if let Some(why) = b.locked {
+            self.edits.refuse(&b.path, why);
+        }
+        b.locked.is_none()
+    }
+
+    /// Replaces the match that is selected and goes to the next. With none selected, only goes.
+    fn replace_one(&mut self, tx: &mut Tx) {
+        if !self.replaceable() {
+            return;
+        }
+        let with = &self.find.with.text;
+        let marks = &self.buffers.marks;
+        if let (Some(b), Some(matcher)) = (
+            self.buffers.open.get_mut(self.buffers.active),
+            &marks.matcher,
+        ) && marks.current(b.edit.range()).is_some()
+        {
+            let with = matcher.replacement(with);
+            let at = b.edit.range().0;
+            let new = matcher.replacements(&b.edit.text, &with);
+            let new = new.into_iter().find(|(m, _)| m.start == at);
+            if let Some((_, new)) = new {
+                b.edit.insert(&new);
+                self.find.origin = b.edit.range().1;
+                self.typed();
+            }
+        }
+        self.buffers.step(true, tx);
+    }
+
+    /// Replaces every match in the open file, which takes one undo to take back.
+    fn replace_all(&mut self) {
+        if !self.replaceable() {
+            return;
+        }
+        let with = &self.find.with.text;
+        let marks = &self.buffers.marks;
+        if let (Some(b), Some(matcher)) = (
+            self.buffers.open.get_mut(self.buffers.active),
+            &marks.matcher,
+        ) {
+            let with = matcher.replacement(with);
+            let (new, _) = matcher.replace(&b.edit.text, &with, None);
+            b.set_text(&new);
+            self.typed();
+        }
     }
 
     /// Goes to the next match, or the previous one.
@@ -156,7 +221,7 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
     let mut bar = FindBar::new(&s.find.field.edit)
         .label("Find in file")
         .placeholder("Find")
-        .width(Some(440.0))
+        .width(None)
         .show_search_icon(false)
         .status_placement(FindBarStatusPlacement::Beside)
         .option(toggles(
@@ -168,16 +233,117 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
         .on_edit(|s: &mut State| &mut s.find.field.edit)
         .on_change(State::find_changed)
         .on_step(|s: &mut State, forward, tx| s.find_next(forward, tx))
-        .on_close(|s: &mut State, _: &mut Tx| s.close_find());
+        .on_close(|s: &mut State, _: &mut Tx| s.close_find())
+        // Straight to the other field, past the buttons.
+        .on_key(|s: &mut State, ev, _: &mut Tx| {
+            let other = ev.key == Key::Tab && !ev.mods.shift && s.find.replacing;
+            if other {
+                s.find.field.edit.focused = false;
+                let with = &mut s.find.with;
+                with.set_selection(0, with.text.len());
+                with.focused = true;
+            }
+            other
+        })
+        .appearance(FindBarAppearance::Inline);
     if let Some(e) = &s.find.error {
         bar = bar.status_text(e.clone());
     }
-    Some(
-        row()
-            .key("find")
-            .pin(None, Some(8.0), Some(20.0), None)
-            .child(bar.build(k)),
-    )
+    // The card is ours, to hold the other field as well.
+    let bar = bar
+        .build(k)
+        .fill(Color::TRANSPARENT)
+        .px(0.0)
+        .py(0.0)
+        .border_sides([0.0; 4], Color::TRANSPARENT);
+    let replacing = s.find.replacing;
+    let fields = col()
+        .key("fields")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(bar)
+        .children(replacing.then(|| replace_row(s, k)));
+    let card = row()
+        .key("find")
+        .pin(None, Some(8.0), Some(20.0), None)
+        .w(480.0)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(k.c.surface_raised)
+        .border(0.5, k.c.border_base)
+        .child(expander(replacing, |s| s.find.replacing ^= true))
+        .child(fields);
+    Some(k.elevate(card, &k.elevation.floating))
+}
+
+/// Shows or hides the field for the replacement.
+pub fn expander(open: bool, toggle: fn(&mut State)) -> El {
+    row()
+        .key("replacing")
+        .w(18.0)
+        .h(28.0)
+        .center()
+        .shrink_by(0.0)
+        .radius(4.0)
+        .hover(hex(SEPARATOR))
+        .cursor(Cursor::Pointer)
+        .label("Replace")
+        .help("Replace")
+        .expanded(open)
+        .on_press(move |s: &mut State, _: &mut Tx| toggle(s))
+        .child(
+            icon(&icons::TREE_CHEVRON, 16.0)
+                .color(hex(MUTED))
+                .rotate(if open {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                }),
+        )
+}
+
+fn replace_row(s: &State, k: &Kit) -> El {
+    let any = !s.buffers.marks.hits.is_empty();
+    let field = TextInput::new(&s.find.with)
+        .label("Replace with")
+        .placeholder("Replace")
+        .width(None)
+        .plain()
+        .on_edit(|s: &mut State| &mut s.find.with)
+        .on_key_preview(|s: &mut State, ev, tx| {
+            match ev.key {
+                Key::Enter if ev.mods.cmd => s.replace_all(),
+                Key::Enter => s.replace_one(tx),
+                Key::Escape => s.close_find(),
+                Key::Tab if ev.mods.shift => {
+                    s.find.with.focused = false;
+                    s.find.field.focus(None);
+                }
+                _ => return false,
+            }
+            true
+        })
+        .build(k)
+        .key("with")
+        .grow(1.0)
+        .min_w(0.0);
+    let all = "Replace every match in this file (\u{2318}\u{23ce})";
+    row()
+        .key("replace")
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(field)
+        .child(button(
+            "Replace",
+            "Replace this match (\u{23ce})",
+            any,
+            k,
+            State::replace_one,
+        ))
+        .child(button("All", all, any, k, |s, _| s.replace_all()))
 }
 
 #[cfg(test)]

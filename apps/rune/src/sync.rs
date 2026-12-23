@@ -49,7 +49,18 @@ impl State {
                     self.loading = false;
                     self.error = Some(e);
                 }
-                Answer::Done(op, result) => self.done(&op, result),
+                Answer::Done(op, result) => {
+                    self.running -= 1;
+                    self.done(&op, result);
+                }
+                Answer::Replaced(replaced, result) => {
+                    self.running -= 1;
+                    self.replaced(replaced);
+                    if let Err(e) = result {
+                        let title = "Couldn\u{2019}t replace in every file";
+                        self.edits.ask = Some(Ask::Notice(title, e));
+                    }
+                }
             }
         }
         if let Some(shown) = self.commit_request.take() {
@@ -75,12 +86,17 @@ impl State {
                 self.source.message = rune::TextEdit::new("");
             }
         }
+        if matches!(op, Op::Restore(_)) {
+            self.start_search();
+        }
         if let Err(e) = result {
             let title = match op {
                 Op::Stage(_) => "Couldn\u{2019}t stage",
                 Op::Unstage(_) => "Couldn\u{2019}t unstage",
                 Op::Discard { .. } => "Couldn\u{2019}t discard",
                 Op::Commit(..) => "Couldn\u{2019}t commit",
+                Op::Replace(_) => "Couldn\u{2019}t replace",
+                Op::Restore(_) => "Couldn\u{2019}t undo everything",
             };
             self.edits.ask = Some(Ask::Notice(title, e));
         }
@@ -123,7 +139,8 @@ impl State {
         if listed {
             self.list_files(files);
         }
-        if (changed || listed) && self.screen == Screen::Search {
+        // Without Git, nothing tells whether a file's text changed.
+        if (changed || listed || !self.edits.git) && self.screen == Screen::Search {
             self.start_search();
         }
         self.count();

@@ -109,6 +109,11 @@ pub static MINUS: Icon = own(
     "minus",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M3.5 8h9"/>"#,
 );
+/// One box turning into another.
+pub static REPLACE: Icon = own(
+    "replace",
+    r#"<g stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M2.75 2.75h4v4h-4zM10 3.5h1.5a1 1 0 0 1 1 1V7M10.9 5.6l1.6 1.6 1.6-1.6"/><path fill="currentColor" d="M9.25 9.75h4v3.5h-4z"/></g>"#,
+);
 /// An arrow turning back.
 pub static UNDO: Icon = own(
     "undo",

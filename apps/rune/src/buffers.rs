@@ -19,7 +19,7 @@ pub struct Buffer {
     crlf: bool,
     indent: IndentStyle,
     /// Why the text can't be edited, if so.
-    locked: Option<&'static str>,
+    pub locked: Option<&'static str>,
     /// Opened with one click: the next file opened that way takes its place.
     preview: bool,
     scroll: CodeLayoutHandle,
@@ -50,7 +50,7 @@ impl Buffer {
     }
 
     /// Takes in `text`, as an edit that can be undone.
-    fn set_text(&mut self, text: &str) {
+    pub fn set_text(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n");
         if self.edit.text == text {
             return;
@@ -316,7 +316,7 @@ impl State {
         self.buffers.open[self.buffers.active].reveal(start..end, view, tx);
     }
 
-    fn typed(&mut self) {
+    pub fn typed(&mut self) {
         if let Some(b) = self.buffers.current_mut() {
             b.preview = false;
             let text = b.text();

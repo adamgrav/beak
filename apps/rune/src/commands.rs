@@ -1,6 +1,7 @@
 //! What the menus and keys do.
-use rune::{Chord, KeyEvent, MenuItem, Tx};
+use rune::{Chord, Key, KeyEvent, MenuItem, Tx};
 
+use crate::edit::Ask;
 use crate::{Screen, State};
 
 struct Command {
@@ -24,7 +25,7 @@ const fn command(
     }
 }
 
-static COMMANDS: [Command; 14] = [
+static COMMANDS: [Command; 16] = [
     command("File", "Open File\u{2026}", "mod+p", |s, _| {
         s.open_palette("")
     }),
@@ -46,6 +47,11 @@ static COMMANDS: [Command; 14] = [
     command("Edit", "Find Next", "mod+g", |s, tx| s.find_next(true, tx)),
     command("Edit", "Find Previous", "mod+shift+g", |s, tx| {
         s.find_next(false, tx);
+    }),
+    command("Edit", "Replace", "mod+alt+f", State::open_replace),
+    command("Edit", "Replace in All Files", "mod+shift+h", |s, tx| {
+        s.search.replacing = true;
+        s.open_search(tx);
     }),
     command("Edit", "Go to Line\u{2026}", "ctrl+g", |s, _| {
         s.open_palette(":");
@@ -96,8 +102,13 @@ pub fn menu_items() -> impl Iterator<Item = MenuItem<State>> {
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.edits.ask.is_some() {
-        return false;
+    if let Some(ask) = &s.edits.ask {
+        // What can be taken back needs no more than the return key.
+        let sure = ev.key == Key::Enter && matches!(ask, Ask::Replace(_) | Ask::Notice(..));
+        if sure && let Some(Ask::Replace(replace)) = s.edits.ask.take() {
+            s.replace(replace);
+        }
+        return sure;
     }
     let pressed = |c: &&Command| c.keys.parse::<Chord>().is_ok_and(|keys| keys.matches(ev));
     if let Some(command) = COMMANDS.iter().find(pressed) {

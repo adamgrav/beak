@@ -11,6 +11,8 @@ use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
 
+use crate::replace::{self, Replace, Replaced, Rewrite};
+
 /// How many commits the graph shows.
 const COMMITS: usize = 500;
 /// How long nothing must happen on disk before the files are read again.
@@ -29,19 +31,25 @@ pub enum Op {
     },
     /// Stages the files first, if any.
     Commit(String, Vec<String>),
+    Replace(Replace),
+    /// Writes files back as they were.
+    Restore(Vec<Rewrite>),
 }
 
 impl Op {
-    fn run(&self, root: &Path) -> io::Result<()> {
-        match self {
+    fn run(&self, root: &Path) -> Result<(), String> {
+        let done = match self {
             Op::Stage(paths) => repo::git::stage(root, paths),
             Op::Unstage(paths) => repo::git::unstage(root, paths),
             Op::Discard { tracked, untracked } => repo::git::discard(root, tracked, untracked),
             Op::Commit(message, paths) => {
-                repo::git::stage(root, paths)?;
-                repo::git::commit(root, message)
+                repo::git::stage(root, paths).and_then(|()| repo::git::commit(root, message))
             }
-        }
+            Op::Restore(files) => return replace::restore(root, files),
+            // Has more to say than whether it worked.
+            Op::Replace(_) => Ok(()),
+        };
+        done.map_err(|e| e.to_string())
     }
 }
 
@@ -60,6 +68,7 @@ pub enum Answer {
     Touched,
     Failed(String),
     Done(Op, Result<(), String>),
+    Replaced(Replaced, Result<(), String>),
 }
 
 enum Ask {
@@ -166,9 +175,15 @@ impl Desk {
             match ask {
                 Ask::Read => {}
                 Ask::Run(op) => {
-                    let result = op.run(&self.root).map_err(|e| e.to_string());
+                    let done = if let Op::Replace(replace) = &op {
+                        let (replaced, result) = replace.run(&self.root);
+                        Answer::Replaced(replaced, result)
+                    } else {
+                        let result = op.run(&self.root);
+                        Answer::Done(op, result)
+                    };
                     // The new state first, so that no one sees the old one as the outcome.
-                    if !answer(self.read()) || !answer(Answer::Done(op, result)) {
+                    if !answer(self.read()) || !answer(done) {
                         return;
                     }
                     read = false;

@@ -1,15 +1,19 @@
 //! Searching all files, in the sidebar.
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use repo::search::{Found, Hit, Matcher, Query};
-use rune::{Cursor, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, TextEdit, Tx, col, icon};
-use rune::{row, text};
+use rune::{Anim, Cursor, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, TextEdit};
+use rune::{TextHighlight, Tx, col, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::theme::{self, BG, DELETED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::edit::Ask;
+use crate::find::expander;
+use crate::replace::{Replace, Replaced, amount, button};
+use crate::theme::{self, ADDED, BG, DELETED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{Screen, State, icons};
 
 const LIMIT: usize = 10_000;
@@ -105,7 +109,16 @@ enum Row {
 
 pub struct Search {
     pub field: Field,
+    /// The sidebar also has a field for the text to replace results with.
+    pub replacing: bool,
+    pub with: TextEdit,
     request: Latest<Result<Found, String>>,
+    /// The query and replacement that `found` answers.
+    asked: (Query, String),
+    /// Whether `found` is up to date, so that its results may be replaced.
+    pub settled: bool,
+    /// The last replacing, until something else is searched for.
+    pub replaced: Option<Replaced>,
     /// Ends the search that is running, once its answer is no longer wanted.
     stop: Arc<AtomicBool>,
     found: Found,
@@ -113,13 +126,18 @@ pub struct Search {
     rows: Vec<Row>,
     folded: BTreeSet<String>,
     at: Option<usize>,
-    status: Result<String, String>,
+    pub status: Result<String, String>,
 }
 
 impl Default for Search {
     fn default() -> Search {
         Search {
             field: Field::default(),
+            replacing: false,
+            with: TextEdit::new(""),
+            asked: Default::default(),
+            settled: false,
+            replaced: None,
             request: Latest::default().debounce(Duration::from_millis(80)),
             stop: Arc::default(),
             found: Found::default(),
@@ -134,6 +152,36 @@ impl Default for Search {
 impl Search {
     pub fn set_waker(&self, waker: rune::Waker) {
         self.request.set_waker(waker);
+    }
+
+    pub fn blur(&mut self) {
+        self.field.edit.focused = false;
+        self.with.focused = false;
+    }
+
+    /// The results to replace: the one in `row` or those of its file, or else all of them.
+    fn replace(&self, row: Option<usize>) -> Option<Replace> {
+        let usable = self.settled && self.replacing && (row.is_some() || !self.found.more);
+        let row = row.map(|row| self.rows.get(row));
+        let files = self
+            .found
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(f, (path, hits))| {
+                let wanted = |h: usize| match row {
+                    Some(Some(Row::File(file))) => *file == f,
+                    Some(Some(Row::Hit(file, hit))) => (*file, *hit) == (f, h),
+                    Some(None) => false,
+                    None => true,
+                };
+                let hits = hits.iter().enumerate().filter(|(h, _)| wanted(*h));
+                let places: Vec<_> = hits.map(|(_, hit)| (hit.line, hit.range.start)).collect();
+                (!places.is_empty()).then(|| (path.clone(), places))
+            });
+        let files: Vec<_> = files.collect();
+        let (query, with) = self.asked.clone();
+        (usable && !files.is_empty()).then_some(Replace { query, with, files })
     }
 
     fn show(&mut self, found: Found) {
@@ -187,16 +235,11 @@ impl Search {
 
     fn count(&self) -> String {
         let hits: usize = self.found.files.iter().map(|f| f.1.len()).sum();
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
         let files = self.found.files.len();
         match hits {
             0 => "No results".to_owned(),
             _ if self.found.more => format!("More than {hits} results, not all shown"),
-            _ => format!(
-                "{hits} result{} in {files} file{}",
-                plural(hits),
-                plural(files)
-            ),
+            _ => amount(hits, files),
         }
     }
 }
@@ -208,7 +251,7 @@ impl State {
         self.sidebar.set_open(true);
         self.show(Screen::Search, tx);
         self.buffers.blur();
-        let changed = selected.is_some();
+        let changed = selected.is_some() || self.search.replacing;
         self.search.field.focus(selected);
         if changed {
             self.start_search();
@@ -218,6 +261,7 @@ impl State {
     pub fn start_search(&mut self) {
         self.look();
         let s = &mut self.search;
+        s.settled = false;
         s.stop.store(true, Relaxed);
         s.request.cancel();
         let matcher = match s.field.matcher() {
@@ -240,8 +284,10 @@ impl State {
         });
         let drafts: BTreeMap<_, _> = drafts.collect();
         let git = edits.git;
+        s.asked = (s.field.query(), s.with.text.clone());
+        let with = s.replacing.then(|| matcher.replacement(&s.with.text));
         s.request.request(edits.root.clone(), move |root| {
-            repo::search::search(&root, git, &matcher, &drafts, LIMIT, &stop)
+            repo::search::search(&root, git, (&matcher, with.as_ref()), &drafts, LIMIT, &stop)
                 .map_err(|e| e.to_string())
         });
     }
@@ -253,11 +299,18 @@ impl State {
             Some(Ok(found)) => {
                 s.show(found);
                 s.status = Ok(s.count());
+                s.settled = true;
             }
             Some(Err(e)) => s.status = Err(e),
             None => return false,
         }
         true
+    }
+
+    fn ask_to_replace(&mut self) {
+        if let Some(replace) = self.search.replace(None) {
+            self.edits.ask = Some(Ask::Replace(replace));
+        }
     }
 
     fn choose(&mut self, row: usize, keep: bool, tx: &mut Tx) {
@@ -293,6 +346,21 @@ impl State {
     }
 }
 
+/// The line of `hit`, with what would replace the match after it, and where both are.
+fn preview(hit: &Hit) -> (String, Option<Range<usize>>, Range<usize>) {
+    let Some(new) = &hit.new else {
+        return (hit.excerpt.clone(), None, 0..0);
+    };
+    let new = new.replace('\n', "\u{21b5}").replace('\t', " ");
+    let (before, after) = hit.excerpt.split_at(hit.mark.end);
+    let shown = format!("{before}{new}{after}");
+    (
+        shown,
+        Some(hit.mark.clone()),
+        before.len()..before.len() + new.len(),
+    )
+}
+
 fn result(s: &State, i: usize, k: &Kit) -> El {
     let search = &s.search;
     let chosen = search.at == Some(i);
@@ -306,6 +374,8 @@ fn result(s: &State, i: usize, k: &Kit) -> El {
         .radius(6.0)
         .cursor(Cursor::Pointer)
         .role("treeitem")
+        .hover_group()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .a11y_selected(chosen);
     let base = if chosen {
         base.fill(hex("#19283c99"))
@@ -316,6 +386,32 @@ fn result(s: &State, i: usize, k: &Kit) -> El {
     // A row may be built before others appear above it, so its handlers look it up by key.
     let find =
         move |s: &State| (0..s.search.rows.len()).find(|i| s.search.key(*i).as_ref() == Some(&key));
+    let replaceable = search.replacing && search.settled;
+    let one = |label: &'static str| {
+        let find = find.clone();
+        replaceable.then(|| {
+            row()
+                .key("replace")
+                .pin(None, Some(2.0), Some(4.0), None)
+                .w(20.0)
+                .h(20.0)
+                .center()
+                .radius(4.0)
+                .fill(hex(PANEL))
+                .hover(hex(SEPARATOR))
+                .cursor(Cursor::Pointer)
+                .group_opacity(0.0, 1.0)
+                .label(label)
+                .help(label)
+                .on_press(move |s: &mut State, _: &mut Tx| {
+                    let row = find(s);
+                    if let Some(replace) = row.and_then(|row| s.search.replace(Some(row))) {
+                        s.replace(replace);
+                    }
+                })
+                .child(icon(&icons::REPLACE, 16.0).color(hex(MUTED)))
+        })
+    };
     match search.rows[i] {
         Row::File(f) => {
             let (path, hits) = &search.found.files[f];
@@ -323,7 +419,9 @@ fn result(s: &State, i: usize, k: &Kit) -> El {
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let (glyph, color) = icons::for_path(path);
             let path = path.clone();
-            base.label(path.clone())
+            let one = one("Replace all in this file");
+            base.children(one)
+                .label(path.clone())
                 .expanded(open)
                 .on_press(move |s: &mut State, _: &mut Tx| {
                     let folded = &mut s.search.folded;
@@ -361,6 +459,20 @@ fn result(s: &State, i: usize, k: &Kit) -> El {
         Row::Hit(f, h) => {
             let hit = &search.found.files[f].1[h];
             let again = find.clone();
+            let one = one("Replace");
+            let (shown, struck, new) = preview(hit);
+            let mut line = text(shown)
+                .font(k.ty.ui)
+                .color(hex(if chosen { TEXT } else { MUTED }));
+            line = if new.is_empty() && struck.is_none() {
+                line.text_highlight(k.find_highlight(hit.mark.clone(), false))
+            } else {
+                let tint =
+                    |range, color| TextHighlight::new(range, hex(color).alpha(0.3)).radius(2.0);
+                let old = hit.mark.clone();
+                line.strike(old.start, old.end, Some(hex(DELETED)))
+                    .text_highlights([tint(old, DELETED), tint(new, ADDED)])
+            };
             base.pl(34.0)
                 .label(format!("Line {}: {}", hit.line, hit.excerpt))
                 .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -373,17 +485,32 @@ fn result(s: &State, i: usize, k: &Kit) -> El {
                         s.choose(i, true, tx);
                     }
                 })
-                .child(
-                    text(hit.excerpt.clone())
-                        .font(k.ty.ui)
-                        .color(hex(if chosen { TEXT } else { MUTED }))
-                        .text_highlight(k.find_highlight(hit.mark.clone(), false))
-                        .truncate()
-                        .shrink()
-                        .grow(1.0),
-                )
+                .child(line.truncate().shrink().grow(1.0))
+                .children(one)
         }
     }
+}
+
+/// The field for the replacement.
+fn with(s: &State, k: &Kit) -> El {
+    TextInput::new(&s.search.with)
+        .label("Replace with")
+        .placeholder("Replace")
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.search.with)
+        .on_change(|s: &mut State, _: &mut Tx| {
+            s.search.replaced = None;
+            s.start_search();
+        })
+        .on_key_preview(|s: &mut State, ev, _| {
+            let all = ev.key == Key::Enter && ev.mods.cmd;
+            if all {
+                s.ask_to_replace();
+            }
+            all
+        })
+        .build(k)
+        .fill(hex(BG))
 }
 
 pub fn sidebar(s: &State, k: &Kit) -> El {
@@ -401,6 +528,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         .on_edit(|s: &mut State| &mut s.search.field.edit)
         .on_change(|s: &mut State, _: &mut Tx| {
             s.search.at = None;
+            s.search.replaced = None;
             s.start_search();
         })
         .on_key_preview(|s: &mut State, ev, tx| s.search_key(ev, tx))
@@ -410,6 +538,24 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         Ok(status) => (status, MUTED),
         Err(e) => (e, DELETED),
     };
+    // What was just done matters more than what is left, until something else is searched for.
+    let (status, color) = match &search.replaced {
+        Some(done) if search.status.is_ok() && search.settled => (done.summary(), TEXT),
+        _ => (status.clone(), color),
+    };
+    let undo = search.replaced.is_some().then(|| {
+        let help = "Take the last replacing back";
+        button("Undo", help, search.settled, k, |s, _| s.undo_replace())
+    });
+    let all = search.replacing.then(|| {
+        let help = if search.found.more {
+            "There are too many results: search for something narrower"
+        } else {
+            "Replace every result (\u{2318}\u{23ce})"
+        };
+        let any = search.settled && !search.found.more && !search.rows.is_empty();
+        button("Replace All", help, any, k, |s, _| s.ask_to_replace())
+    });
     let kit = k.clone();
     let rows = col()
         .key("rows")
@@ -427,16 +573,44 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         .h_full()
         .px(10.0)
         .fill(hex(PANEL))
-        .child(field)
         .child(
-            row().h(28.0).px(2.0).items_center().child(
-                text(status.clone())
-                    .font(k.ty.small)
-                    .color(hex(color))
-                    .role("status")
-                    .truncate()
-                    .shrink(),
-            ),
+            row()
+                .key("fields")
+                .w_full()
+                .gap(2.0)
+                .child(expander(search.replacing, |s| {
+                    s.search.replacing ^= true;
+                    s.start_search();
+                }))
+                .child(
+                    col()
+                        .key("both")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .child(field)
+                        .children(search.replacing.then(|| with(s, k))),
+                ),
+        )
+        .child(
+            row()
+                .key("status")
+                .w_full()
+                .h(32.0)
+                .px(2.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    text(status)
+                        .font(k.ty.small)
+                        .color(hex(color))
+                        .role("status")
+                        .truncate()
+                        .shrink()
+                        .grow(1.0),
+                )
+                .children(undo)
+                .children(all),
         )
         .child(
             col()

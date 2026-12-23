@@ -7,6 +7,7 @@ use rune::{Cursor, El, Icon, Tx, icon, row, text};
 use rune_kit::diff::{DiffEdit, DiffRowKind, FileStatus, Side};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 
+use crate::replace::{Replace, amount};
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
 use crate::{Screen, State, icons};
@@ -37,6 +38,7 @@ pub enum Ask {
     Changed(Vec<String>, Then),
     /// This would throw away changes for good.
     Discard(Op),
+    Replace(Replace),
     Notice(&'static str, String),
 }
 
@@ -280,7 +282,7 @@ impl State {
         match then {
             Then::Stay => {}
             Then::Close(path) => self.buffers.close(&path, tx),
-            Then::Quit => tx.quit(),
+            Then::Quit => self.quit(tx),
             Then::Run(op) => {
                 if let Op::Discard { tracked, untracked } = &op {
                     for path in tracked.iter().chain(untracked) {
@@ -370,7 +372,7 @@ pub fn dot() -> El {
 }
 
 /// `paths`, one on each line, or the first of them when there are many.
-fn some(paths: &[String]) -> String {
+pub fn some(paths: &[String]) -> String {
     const MOST: usize = 12;
     let mut out = paths[..paths.len().min(MOST)].join("\n");
     if paths.len() > MOST {
@@ -458,6 +460,28 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 .on_press(move |s: &mut State, tx: &mut Tx| s.go_on(then.clone(), tx));
             let buttons = buttons.child(cancel().build(k)).child(go.build(k));
             ("Discard changes?", message.join("\n\n"), buttons)
+        }
+        Ask::Replace(replace) => {
+            let what = amount(replace.hits(), replace.files.len());
+            let with = if replace.with.is_empty() {
+                "nothing".to_owned()
+            } else {
+                format!("\u{201c}{}\u{201d}", replace.with)
+            };
+            let mut message = format!("Replace {what} with {with}?");
+            let mut paths = replace.files.iter().map(|f| &f.0);
+            if paths.any(|p| s.edits.is_unsaved(p)) {
+                message += "\nFiles with unsaved edits stay unsaved.";
+            }
+            let replace = replace.clone();
+            let go = button("Replace", ButtonVariant::Submit).on_press(
+                move |s: &mut State, _: &mut Tx| {
+                    s.edits.ask = None;
+                    s.replace(replace.clone());
+                },
+            );
+            let buttons = buttons.child(cancel().build(k)).child(go.build(k));
+            ("Replace all?", message, buttons)
         }
         Ask::Notice(title, message) => {
             let ok = button("OK", ButtonVariant::Submit).on_press(close);

@@ -156,6 +156,7 @@ impl State {
     pub fn run(&mut self, op: Op) {
         if let Some(worker) = &self.worker {
             self.source.committing |= matches!(op, Op::Commit(..));
+            self.running += 1;
             worker.run(op);
         }
     }

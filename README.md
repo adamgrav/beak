@@ -26,6 +26,7 @@ just bench ~/some/repo
 | Cmd-P | Open a file by part of its name; `name:12` goes to a line |
 | Ctrl-G | Go to a line |
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file, next, previous |
+| Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
 | Cmd-B | Show or hide the sidebar |
 | Cmd-S, Cmd-Option-S | Save the file being edited, or all of them |
@@ -47,6 +48,19 @@ double-click a line on the new side to edit it there. Unsaved text is the same i
   selection can't span lines. Whole files have no such limit.
 - Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
 
+## Replacing
+
+In the open file, Enter in the replace field replaces the match and goes on to the next, and
+Cmd-Enter replaces them all, as one step for Cmd-Z. In all files, each result shows what would
+become of it; replace one, a file's, or with Cmd-Enter all.
+
+- Only the listed results are replaced. If a file changed since, what no longer matches is skipped.
+- Files are saved right away, except those with unsaved edits, which stay unsaved. Undo in the
+  sidebar takes the last replacing back, but not in files that changed since.
+- With a regular expression, `$1`, `${name}` and `$&` stand for what matched, `\n` and `\t` for a
+  line break and a tab, and `$$` and `\\` for the signs themselves.
+- Replacing in 3,000 files takes several seconds, as each is flushed to disk.
+
 ## Source control
 
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
@@ -58,8 +72,8 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
 - Git runs the repository's hooks, and what it says when a commit fails is shown.
 
-Not there yet: pushing and pulling, a terminal, finding text inside the diff, replacing text, and
-rendering Markdown.
+Not there yet: pushing and pulling, a terminal, finding text inside the diff, and rendering
+Markdown.
 
 ## Measurements
 
