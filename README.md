@@ -51,6 +51,7 @@ just bench ~/some/repo
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file or the diff, next, previous |
 | Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
+| Option-F5, Option-Shift-F5 | Next change in the file, previous |
 | Cmd-Shift-V | Show a Markdown file as it reads, or its source |
 | Cmd-B | Show or hide the sidebar |
 | Cmd-J, Cmd-Shift-J | Show or hide the terminal, open another one |
@@ -152,6 +153,10 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 
 Point at a run of changed lines to stage, unstage or discard only that. This needs the file to be
 saved, and one that is new or deleted only goes as a whole.
+
+In an open file, bars beside the line numbers mark what differs from what is staged, or else committed:
+green for new lines, blue for changed ones, and a red dot below which lines are gone. Click one to see
+what was there and to put it back, which can be undone. A Markdown file shows them in its source.
 
 Page, at the top right, shows changed Markdown files as they read, with the words, table cells and
 checkboxes that changed marked. Source shows their lines again.

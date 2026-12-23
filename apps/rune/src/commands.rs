@@ -29,7 +29,7 @@ const fn command(
 
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 
-static COMMANDS: [Command; 29] = [
+static COMMANDS: [Command; 31] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -80,6 +80,12 @@ static COMMANDS: [Command; 29] = [
     }),
     command("Edit", "Go to Line\u{2026}", "ctrl+g", |s, _| {
         s.open_palette(":");
+    }),
+    command("Edit", "Next Change", "alt+f5", |s, tx| {
+        s.step_change(true, tx);
+    }),
+    command("Edit", "Previous Change", "alt+shift+f5", |s, tx| {
+        s.step_change(false, tx);
     }),
     command("View", "Search", "mod+shift+f", State::open_search),
     command("View", "Files", "mod+shift+e", |s, tx| {
@@ -159,6 +165,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let pressed = |c: &&Command| c.keys.parse::<Chord>().is_ok_and(|keys| keys.matches(ev));
     if let Some(command) = COMMANDS.iter().find(pressed) {
         command.run(s, tx);
+        return true;
+    }
+    if ev.key == Key::Escape && s.peek.take().is_some() {
         return true;
     }
     if s.screen == Screen::Changes {

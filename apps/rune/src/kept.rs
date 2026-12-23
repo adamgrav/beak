@@ -507,7 +507,14 @@ mod tests {
         assert!(found.is_empty());
         drop((lock, second));
 
-        let (_, _third, found) = begin_in(&all).unwrap();
+        // A test that starts a program meanwhile may hold on to the lock for a moment.
+        let found = loop {
+            let (_, _, found) = begin_in(&all).unwrap();
+            if !found.is_empty() {
+                break found;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         let roots: Vec<_> = found
             .iter()
             .map(|f| f.kept.root.to_str().unwrap())

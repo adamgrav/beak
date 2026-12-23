@@ -10,6 +10,7 @@ mod edit;
 mod files;
 mod find;
 mod graph;
+mod gutter;
 mod icons;
 mod kept;
 mod lang;
@@ -99,6 +100,8 @@ struct State {
     zoom: rune_kit::ImageZoom,
     images: Rc<Images>,
     find: Find,
+    /// The change in the open file whose old text shows.
+    peek: Option<gutter::Peek>,
     search: Search,
     palette: Option<Palette>,
     /// The diff no longer shows the files as they are.
@@ -151,6 +154,7 @@ impl State {
             zoom: rune_kit::ImageZoom::new(),
             images: Rc::default(),
             find: Find::default(),
+            peek: None,
             search: Search::default(),
             palette: None,
             stale: false,

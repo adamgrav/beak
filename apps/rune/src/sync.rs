@@ -157,6 +157,7 @@ impl State {
         self.snapshot = snapshot;
         self.edits.loaded(&self.snapshot);
         self.buffers.refresh(&mut self.edits);
+        self.compare_open();
         if log != self.graph.log {
             self.graph = Graph::new(log);
         }

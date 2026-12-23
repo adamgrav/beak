@@ -3,14 +3,14 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Cursor, El, TextEdit, Tx, col, icon, row, text};
+use rune::{Cursor, El, Key, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 
 use crate::edit::{Edits, Then, dot};
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, cells, icons, lang, live, markdown};
+use crate::{Screen, State, cells, gutter, icons, lang, live, markdown};
 
 pub const TABS_H: f32 = 36.0;
 
@@ -25,6 +25,8 @@ pub struct Buffer {
     /// Opened with one click: the next file opened that way takes its place.
     pub preview: bool,
     pub scroll: CodeLayoutHandle,
+    /// How the text differs from what is staged.
+    pub since: gutter::Since,
     pub shown: As,
     pub live: live::Cache,
     /// The table cell that is being edited, in place of the text around it.
@@ -52,6 +54,7 @@ impl Buffer {
             locked,
             preview,
             scroll: CodeLayoutHandle::new(),
+            since: gutter::Since::default(),
             shown: if markdown::is_markdown(path) {
                 As::Page
             } else {
@@ -95,7 +98,7 @@ impl Buffer {
     }
 
     /// Where `line`, counted from 1, starts and ends.
-    fn line(&self, line: u32) -> Range<usize> {
+    pub fn line(&self, line: u32) -> Range<usize> {
         let text = &self.edit.text;
         let starts = text.match_indices('\n').map(|(i, _)| i + 1);
         let start = std::iter::once(0).chain(starts).nth(line as usize - 1);
@@ -329,6 +332,7 @@ impl State {
             self.buffers.open[at].shown = As::Source;
             self.buffers.open[at].go_to_line(line);
         }
+        self.compare_open();
         self.buffers.activate(at, tx);
         let b = &mut self.buffers.open[at];
         if keep || self.edits.is_unsaved(path) {
@@ -370,6 +374,7 @@ impl State {
             let text = b.text();
             self.edits.changed(&b.path, text);
             self.stale = true;
+            self.peek = None;
             self.buffers.mark();
             if self.screen == Screen::Search {
                 self.start_search();
@@ -467,6 +472,10 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
         .layout_handle(&b.scroll)
         .text_highlights(s.buffers.marks.highlights(b.edit.range(), k))
         .cache_key(&b.path)
+        .gutter_line_fills(gutter::fills(b))
+        // Without this, the key would leave the text as well.
+        .on_key(|s: &mut State, ev, _: &mut Tx| ev.key == Key::Escape && s.peek.take().is_some())
+        .on_gutter_press(|s: &mut State, ev, _: &mut Tx| s.press_mark(ev))
         .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
         .on_change(|s: &mut State, _: &mut Tx| s.typed());
     let mut out = col().w_full().h_full().child(tabs(s, k));
@@ -490,8 +499,24 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             .w_full()
             .child(match b.shown {
                 As::Page => live::view(s, b, height, k),
-                As::Source => code.height(height).build(k).key(b.path.clone()),
+                As::Source => {
+                    let code = code.height(height).build(k).key(b.path.clone());
+                    if s.peek.is_some() {
+                        // It would stay behind where it is.
+                        code.on_wheel(|s: &mut State, _, _: &mut Tx| {
+                            s.peek = None;
+                            false
+                        })
+                    } else {
+                        code
+                    }
+                }
             })
+            .children(
+                (b.shown == As::Source)
+                    .then(|| gutter::peek(s, b, height, k))
+                    .flatten(),
+            )
             .children(find::bar(s, k)),
     )
 }

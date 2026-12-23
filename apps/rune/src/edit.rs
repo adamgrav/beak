@@ -84,6 +84,11 @@ impl Edits {
         drafts.filter_map(|(path, d)| Some((&**path, &*d.disk, d.unsaved.as_deref()?)))
     }
 
+    /// The text that the file at `path` is known to hold on disk.
+    pub fn disk(&self, path: &str) -> Option<&str> {
+        self.drafts.get(path).map(|d| &*d.disk)
+    }
+
     /// The text a file has here, saved or not.
     pub fn text(&self, path: &str) -> Option<&str> {
         let draft = self.drafts.get(path)?;
