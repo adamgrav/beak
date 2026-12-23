@@ -102,6 +102,10 @@ become of it; replace one, a file's, or with Cmd-Enter all.
 
 ## Markdown
 
+Live edits a file as it reads. It hides marks like `**` until the caret is at them, and changes
+nothing you don't type. Return goes on with a list and Tab moves an item in. Tables, images and HTML
+show as their source, and links can't be followed there yet.
+
 The preview shows unsaved text too, with tables, coloured code and Mermaid diagrams. Links lead to
 files, lines and headings in the folder, or to the browser. Cmd-F works in it.
 

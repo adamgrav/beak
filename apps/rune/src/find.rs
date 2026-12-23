@@ -5,11 +5,11 @@ use repo::search::Matcher;
 use rune::{Color, Cursor, El, Key, TextEdit, TextHighlight, Tx, col, icon, row};
 use rune_kit::{FindBar, FindBarAppearance, FindBarStatusPlacement, Kit, TextInput};
 
-use crate::buffers::Buffers;
+use crate::buffers::{As, Buffers};
 use crate::replace::button;
 use crate::search::{Field, toggles};
 use crate::theme::{MUTED, SEPARATOR, hex};
-use crate::{Screen, State, icons, markdown};
+use crate::{Screen, State, icons, live, markdown};
 
 #[derive(Default)]
 pub struct Find {
@@ -86,13 +86,14 @@ impl Buffers {
         };
         if let Some(hit) = self.marks.next(b.edit.range(), forward) {
             b.edit.set_selection(hit.start, hit.end);
-            if b.rendered {
-                if let Some(i) = self.marks.current(b.edit.range()) {
+            match (b.shown, self.marks.current(b.edit.range())) {
+                (As::Source, _) => b.reveal(hit, self.view.get(), tx),
+                (As::Live, Some(i)) => live::reveal(&b.path, i, tx),
+                (As::Page, Some(i)) => {
                     let mark = rune_kit::Markdown::highlight_key(i);
                     tx.scroll_center_unless_visible_in(markdown::scroll_key(&b.path), mark);
                 }
-            } else {
-                b.reveal(hit, self.view.get(), tx);
+                (_, None) => {}
             }
         }
     }

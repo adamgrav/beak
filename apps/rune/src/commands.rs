@@ -1,6 +1,7 @@
 //! What the menus and keys do.
 use rune::{Chord, Key, KeyEvent, MenuItem, Tx};
 
+use crate::buffers::As;
 use crate::edit::{Ask, Then};
 use crate::{Screen, State};
 
@@ -28,7 +29,7 @@ const fn command(
 
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 
-static COMMANDS: [Command; 29] = [
+static COMMANDS: [Command; 30] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -91,9 +92,15 @@ static COMMANDS: [Command; 29] = [
         s.show(Screen::Changes, tx);
     }),
     command("View", "Markdown Preview", "mod+shift+v", |s, tx| {
-        let on = s.buffers.current().is_some_and(|b| !b.rendered);
+        let shown = s.buffers.current().map(|b| b.shown);
         if s.screen != Screen::Changes {
-            s.preview(on, tx);
+            let page = shown == Some(As::Page);
+            s.show_as(if page { As::Source } else { As::Page }, tx);
+        }
+    }),
+    command("View", "Edit Markdown Live", "", |s, tx| {
+        if s.screen != Screen::Changes {
+            s.show_as(As::Live, tx);
         }
     }),
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {

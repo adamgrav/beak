@@ -11,11 +11,11 @@ use rune_kit::markdown::{Highlight, InputEdit, InputTransform, MissingImage};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
 use crate::State;
-use crate::buffers::Buffer;
+use crate::buffers::{As, Buffer};
 use crate::edit::Ask;
 use crate::theme::{self, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 
-const WIDTH: f32 = 780.0;
+pub const WIDTH: f32 = 780.0;
 
 pub fn is_markdown(path: &str) -> bool {
     let extension = path.rsplit_once('.').map(|(_, e)| e.to_lowercase());
@@ -199,7 +199,7 @@ fn go_to_heading(slug: &str, tx: &mut Tx) {
 }
 
 /// The length of the lines between `---` that a file may begin with.
-fn front_matter(text: &str) -> Option<usize> {
+pub fn front_matter(text: &str) -> Option<usize> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---\n").map(|i| i + 5);
     let end = end.or_else(|| rest.ends_with("\n---").then_some(rest.len()))?;
@@ -459,14 +459,16 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
 }
 
 impl State {
-    /// Shows the open Markdown file as it reads, or its source.
-    pub fn preview(&mut self, on: bool, tx: &mut Tx) {
+    /// Shows the open Markdown file in another way.
+    pub fn show_as(&mut self, shown: As, tx: &mut Tx) {
         let Some(b) = self.buffers.current_mut().filter(|b| is_markdown(&b.path)) else {
             return;
         };
-        b.rendered = on;
+        b.shown = shown;
+        b.edit.clear_concealed();
+        b.edit.clear_replacements();
         self.buffers.restore_scroll(tx);
-        if !on {
+        if shown != As::Page {
             self.buffers.focus();
         }
     }
@@ -501,7 +503,7 @@ impl State {
             && line.is_none()
             && self.buffers.current().is_some_and(|b| b.path == path)
         {
-            self.preview(true, tx);
+            self.show_as(As::Page, tx);
             if let Some(heading) = heading {
                 go_to_heading(&heading.to_lowercase(), tx);
             }

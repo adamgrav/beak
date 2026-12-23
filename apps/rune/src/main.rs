@@ -10,6 +10,7 @@ mod find;
 mod graph;
 mod icons;
 mod lang;
+mod live;
 mod markdown;
 mod palette;
 mod replace;
@@ -35,6 +36,7 @@ use rune::{
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
 
+use buffers::As;
 use buffers::Buffers;
 use diff_find::DiffFind;
 use edit::{Edits, Then};
@@ -364,10 +366,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .shrink(),
             )
             .children(is_markdown(&b.path).then(|| {
-                let show = |on| move |s: &mut State, tx: &mut Tx| s.preview(on, tx);
+                let show = |as_| move |s: &mut State, tx: &mut Tx| s.show_as(as_, tx);
                 switch("Markdown")
-                    .child(choice("Source", !b.rendered, &k, show(false)))
-                    .child(choice("Preview", b.rendered, &k, show(true)))
+                    .child(choice(
+                        "Source",
+                        b.shown == As::Source,
+                        &k,
+                        show(As::Source),
+                    ))
+                    .child(choice("Live", b.shown == As::Live, &k, show(As::Live)))
+                    .child(choice("Preview", b.shown == As::Page, &k, show(As::Page)))
             })),
         _ => bar,
     };
