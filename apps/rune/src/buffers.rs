@@ -1,9 +1,13 @@
 //! Whole files open for editing, and their tabs.
+use std::cell::Cell;
+use std::ops::Range;
+
 use rune::{Cursor, El, TextEdit, Tx, col, icon, row, text};
 use rune_kit::syntax::lang_for_path;
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 
 use crate::edit::{Edits, Then, dot};
+use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{Screen, State, icons};
 
@@ -11,7 +15,7 @@ pub const TABS_H: f32 = 36.0;
 
 pub struct Buffer {
     pub path: String,
-    edit: TextEdit,
+    pub edit: TextEdit,
     /// The file ends its lines with CRLF; `edit` holds plain line feeds.
     crlf: bool,
     indent: IndentStyle,
@@ -58,18 +62,55 @@ impl Buffer {
         self.edit.set_caret(floor(&text, caret));
     }
 
-    fn go_to_line(&mut self, line: u32) {
-        let starts = self.edit.text.match_indices('\n').map(|(i, _)| i + 1);
+    /// Where `line`, counted from 1, starts and ends.
+    fn line(&self, line: u32) -> Range<usize> {
+        let text = &self.edit.text;
+        let starts = text.match_indices('\n').map(|(i, _)| i + 1);
         let start = std::iter::once(0).chain(starts).nth(line as usize - 1);
-        self.edit.set_caret(start.unwrap_or(self.edit.text.len()));
+        let start = start.unwrap_or(text.len());
+        let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+        start..end
+    }
+
+    fn go_to_line(&mut self, line: u32) {
+        self.edit.set_caret(self.line(line).start);
         // A few lines down from the top, for some context.
         let above = line.saturating_sub(6) as f32;
         self.scroll
             .set_scroll_offset([0.0, above * theme::CODE_LINE_H]);
     }
 
+    /// Scrolls to `range` if it is out of sight in a `view` this wide and high.
+    pub fn reveal(&self, range: Range<usize>, view: [f32; 2], tx: &mut Tx) {
+        let before = &self.edit.text[..range.start];
+        let y = before.matches('\n').count() as f32 * theme::CODE_LINE_H;
+        let [_, top] = self.scroll.scroll_offset();
+        // The find bar may cover the first lines.
+        let margin = 2.0 * theme::CODE_LINE_H;
+        if (y < top + margin && top > 0.0) || y + margin > top + view[1] {
+            let y = (y - view[1] / 2.0).max(0.0);
+            tx.scroll_to_instant(self.scroll_key(), 0.0, y);
+        }
+        // Near enough: tabs and wide characters only make for more room to the right.
+        let columns = |s: &str| {
+            s.chars()
+                .map(|c| if c == '\t' { 4.0 } else { 1.0 })
+                .sum::<f32>()
+        };
+        let line = before.rfind('\n').map_or(0, |i| i + 1);
+        let to = columns(&self.edit.text[line..range.end]) * theme::CODE_CHAR_W;
+        // As far to the left as shows it.
+        let x = if to + 80.0 > view[0] {
+            to + 160.0 - view[0]
+        } else {
+            0.0
+        };
+        let key = format!("{}/body/scroll-x-scroll-area/scroll-x", self.scroll_key());
+        tx.scroll_to_instant(key, x, 0.0);
+    }
+
     /// The editor's viewport, inside the box Rune puts around it for the scroll bar.
-    fn scroll_key(&self) -> String {
+    pub fn scroll_key(&self) -> String {
         format!("{}/scroll-scroll-area/scroll", self.path)
     }
 }
@@ -106,8 +147,13 @@ fn indent(text: &str) -> IndentStyle {
 
 #[derive(Default)]
 pub struct Buffers {
-    open: Vec<Buffer>,
-    active: usize,
+    pub open: Vec<Buffer>,
+    pub active: usize,
+    /// The files shown last, the latest first.
+    pub recent: Vec<String>,
+    pub marks: Marks,
+    /// How much of a file shows, as last drawn.
+    pub view: Cell<[f32; 2]>,
 }
 
 impl Buffers {
@@ -115,7 +161,7 @@ impl Buffers {
         self.open.get(self.active)
     }
 
-    fn current_mut(&mut self) -> Option<&mut Buffer> {
+    pub fn current_mut(&mut self) -> Option<&mut Buffer> {
         self.open.get_mut(self.active)
     }
 
@@ -129,13 +175,29 @@ impl Buffers {
         }
     }
 
-    /// Shows the tab at `i` where it was last scrolled to.
-    fn activate(&mut self, i: usize, tx: &mut Tx) {
+    pub fn blur(&mut self) {
         for b in &mut self.open {
             b.edit.focused = false;
         }
+    }
+
+    /// Shows the tab at `i` where it was last scrolled to.
+    fn activate(&mut self, i: usize, tx: &mut Tx) {
+        self.blur();
         self.active = i;
+        if let Some(path) = self.current().map(|b| b.path.clone()) {
+            self.recent.retain(|p| *p != path);
+            self.recent.insert(0, path);
+            self.recent.truncate(20);
+        }
+        self.mark();
         self.restore_scroll(tx);
+    }
+
+    /// Finds the matches in the current file again.
+    pub fn mark(&mut self) {
+        let text = self.open.get(self.active).map_or("", |b| &b.edit.text);
+        self.marks.update(text);
     }
 
     pub fn restore_scroll(&self, tx: &mut Tx) {
@@ -180,6 +242,7 @@ impl Buffers {
                 b.set_text(text);
             }
         }
+        self.mark();
     }
 }
 
@@ -214,7 +277,9 @@ impl State {
                 }
             }
         };
-        self.show(Screen::Files, tx);
+        if self.screen == Screen::Changes {
+            self.show(Screen::Files, tx);
+        }
         if let Some(line) = line {
             self.buffers.open[at].go_to_line(line);
         }
@@ -229,12 +294,39 @@ impl State {
         self.explorer.reveal(path, tx);
     }
 
+    /// Opens the file at `path` with `range` of `line` selected.
+    pub fn open_hit(
+        &mut self,
+        path: &str,
+        line: u32,
+        range: Range<usize>,
+        keep: bool,
+        tx: &mut Tx,
+    ) {
+        let shown = self.buffers.current().is_some_and(|b| b.path == path);
+        self.open(path, (!shown).then_some(line), keep, tx);
+        let Some(b) = self.buffers.current_mut().filter(|b| b.path == path) else {
+            return;
+        };
+        // The text may have changed since it was searched.
+        let line = b.line(line);
+        let at = |i: usize| line.start + floor(&b.edit.text[line.clone()], i);
+        b.edit.set_selection(at(range.start), at(range.end));
+        let (start, end) = b.edit.range();
+        let view = self.buffers.view.get();
+        self.buffers.open[self.buffers.active].reveal(start..end, view, tx);
+    }
+
     fn typed(&mut self) {
         if let Some(b) = self.buffers.current_mut() {
             b.preview = false;
             let text = b.text();
             self.edits.changed(&b.path, text);
             self.stale = true;
+            self.buffers.mark();
+            if self.screen == Screen::Search {
+                self.start_search();
+            }
         }
     }
 
@@ -311,8 +403,8 @@ fn tabs(s: &State, k: &Kit) -> El {
     bar
 }
 
-/// The open files, `height` points high.
-pub fn editor(s: &State, height: f32, k: &Kit) -> El {
+/// The open files, in as much room as given.
+pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     let Some(b) = s.buffers.current() else {
         return col().w_full().h_full().center().child(
             text("Choose a file to open it.")
@@ -330,6 +422,7 @@ pub fn editor(s: &State, height: f32, k: &Kit) -> El {
         .indent(b.indent)
         .read_only(b.locked.is_some())
         .layout_handle(&b.scroll)
+        .text_highlights(s.buffers.marks.highlights(b.edit.range(), k))
         .cache_key(&b.path)
         .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
         .on_change(|s: &mut State, _: &mut Tx| s.typed());
@@ -346,7 +439,15 @@ pub fn editor(s: &State, height: f32, k: &Kit) -> El {
             ),
         );
     }
-    out.child(code.height(height).build(k).key(b.path.clone()))
+    const GUTTER_W: f32 = 60.0;
+    s.buffers.view.set([width - GUTTER_W, height]);
+    out.child(
+        col()
+            .key("page")
+            .w_full()
+            .child(code.height(height).build(k).key(b.path.clone()))
+            .children(find::bar(s, k)),
+    )
 }
 
 #[cfg(test)]

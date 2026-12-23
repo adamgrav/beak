@@ -122,7 +122,7 @@ impl State {
 
     pub fn focus_editor(&mut self, tx: &mut Tx) {
         match self.screen {
-            Screen::Files => self.buffers.focus(),
+            Screen::Files | Screen::Search => self.buffers.focus(),
             Screen::Changes => {
                 if let Some(key) = self.diff.edit_key() {
                     tx.focus_when_shown_in(key, "field", false);
@@ -177,7 +177,7 @@ impl State {
     /// Saves the file being edited, or every file when none is.
     pub fn save_current(&mut self, tx: &mut Tx) {
         let current = match self.screen {
-            Screen::Files => self.buffers.current().map(|b| b.path.clone()),
+            Screen::Files | Screen::Search => self.buffers.current().map(|b| b.path.clone()),
             Screen::Changes => {
                 let file = self.diff.editing();
                 file.map(|f| self.diff.files()[f].path().to_owned())

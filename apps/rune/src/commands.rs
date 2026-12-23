@@ -24,7 +24,10 @@ const fn command(
     }
 }
 
-static COMMANDS: [Command; 8] = [
+static COMMANDS: [Command; 14] = [
+    command("File", "Open File\u{2026}", "mod+p", |s, _| {
+        s.open_palette("")
+    }),
     command("File", "Save", "mod+s", State::save_current),
     command("File", "Save All", "mod+alt+s", State::save_all),
     command("File", "Reload from Disk", "mod+r", |s, tx| {
@@ -35,10 +38,19 @@ static COMMANDS: [Command; 8] = [
     command("File", "Close Tab", "mod+w", |s, tx| {
         let open = s.buffers.current().map(|b| b.path.clone());
         match open {
-            Some(path) if s.screen == Screen::Files => s.close_tab(path, tx),
+            Some(path) if s.screen != Screen::Changes => s.close_tab(path, tx),
             _ => tx.request_quit(),
         }
     }),
+    command("Edit", "Find", "mod+f", State::open_find),
+    command("Edit", "Find Next", "mod+g", |s, tx| s.find_next(true, tx)),
+    command("Edit", "Find Previous", "mod+shift+g", |s, tx| {
+        s.find_next(false, tx);
+    }),
+    command("Edit", "Go to Line\u{2026}", "ctrl+g", |s, _| {
+        s.open_palette(":");
+    }),
+    command("View", "Search", "mod+shift+f", State::open_search),
     command("View", "Files", "mod+shift+e", |s, tx| {
         s.sidebar.set_open(true);
         s.show(Screen::Files, tx);
@@ -62,9 +74,16 @@ static COMMANDS: [Command; 8] = [
 impl Command {
     /// Runs it, unless a dialog is waiting for an answer.
     fn run(&self, s: &mut State, tx: &mut Tx) {
-        if s.edits.ask.is_none() {
-            (self.run)(s, tx);
+        if s.edits.ask.is_some() {
+            return;
         }
+        if s.palette.is_some() {
+            s.close_palette(tx);
+            if self.title.starts_with("Open File") {
+                return;
+            }
+        }
+        (self.run)(s, tx);
     }
 }
 

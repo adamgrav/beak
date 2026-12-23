@@ -82,6 +82,25 @@ pub static FILES: Icon = own(
     "files",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M6.75 1.75h3.5l3 3v4.5a1.5 1.5 0 0 1-1.5 1.5h-5a1.5 1.5 0 0 1-1.5-1.5v-6a1.5 1.5 0 0 1 1.5-1.5M10 2v3h3M2.75 5.25v7a2 2 0 0 0 2 2h5"/>"#,
 );
+pub static SEARCH: Icon = own(
+    "search",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9M10.25 10.25l3.25 3.25"/>"#,
+);
+/// Aa
+pub static CASE: Icon = own(
+    "match-case",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M1.75 11.5 4.75 4l3 7.5M2.75 9h4M14 7v4.5M11.75 7a2.25 2.25 0 1 1 0 4.5 2.25 2.25 0 0 1 0-4.5"/>"#,
+);
+/// ab between the ends of a word.
+pub static WORD: Icon = own(
+    "match-word",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M1.75 11.5v2h12.5v-2M6.5 5.5V10M4.5 5.5a2.25 2.25 0 1 1 0 4.5 2.25 2.25 0 0 1 0-4.5M9.5 2.75V10M11.5 5.5a2.25 2.25 0 1 1 0 4.5 2.25 2.25 0 0 1 0-4.5"/>"#,
+);
+/// .*
+pub static REGEX: Icon = own(
+    "match-regex",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M10 2.75v6.5M7.2 4.4l5.6 3.2M12.8 4.4 7.2 7.6"/><path fill="currentColor" d="M4 10.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5"/>"#,
+);
 /// A branch leaving a line of commits and joining it again.
 pub static CHANGES: Icon = own(
     "changes",

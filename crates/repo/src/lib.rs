@@ -1,4 +1,6 @@
 //! Reads what changed in a Git working tree, for both viewers, and saves edited files.
+pub mod search;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};

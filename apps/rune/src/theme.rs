@@ -19,6 +19,7 @@ pub const EMPTY_GUTTER: &str = "#141414";
 pub const STRIPE: &str = "#1d1d1d";
 
 pub const CODE_LINE_H: f32 = 20.0;
+pub const CODE_CHAR_W: f32 = 7.8;
 
 pub fn hex(s: &str) -> Color {
     rune::hex(s).expect("a valid colour")

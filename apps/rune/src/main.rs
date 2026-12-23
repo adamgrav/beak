@@ -4,7 +4,10 @@ mod buffers;
 mod changes;
 mod commands;
 mod edit;
+mod find;
 mod icons;
+mod palette;
+mod search;
 mod sidebar;
 mod theme;
 
@@ -18,6 +21,9 @@ use rune_kit::{FileNode, FileTree, Kit, PaneState, SplitView, TreeModel};
 
 use buffers::Buffers;
 use edit::{Edits, Then};
+use find::Find;
+use palette::Palette;
+use search::Search;
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
 
 const BAR_H: f32 = 40.0;
@@ -26,6 +32,8 @@ const RAIL_W: f32 = 44.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Files,
+    /// The open files as well, with a search of all files beside them.
+    Search,
     Changes,
 }
 
@@ -40,6 +48,9 @@ struct State {
     paths: Vec<String>,
     statuses: Rc<BTreeMap<String, Status>>,
     buffers: Buffers,
+    find: Find,
+    search: Search,
+    palette: Option<Palette>,
     /// The diff no longer shows the files as they are.
     stale: bool,
     files: TreeModel<FileNode<Status>>,
@@ -75,6 +86,9 @@ impl State {
             paths: Vec::new(),
             statuses: Rc::default(),
             buffers: Buffers::default(),
+            find: Find::default(),
+            search: Search::default(),
+            palette: None,
             stale: false,
             files: TreeModel::new(),
             folder: None,
@@ -126,6 +140,9 @@ impl State {
         self.statuses = Rc::new(changes.map(|c| (c.path.clone(), c.status)).collect());
         self.list_files();
         self.stale = false;
+        if self.screen == Screen::Search {
+            self.start_search();
+        }
         self.branch = snapshot.branch;
         self.title = snapshot.name;
         self.count();
@@ -164,6 +181,8 @@ impl State {
     fn go_to(&mut self, screen: Screen, tx: &mut Tx) {
         if self.screen == screen {
             self.sidebar.toggle();
+        } else if screen == Screen::Search {
+            self.open_search(tx);
         } else {
             self.sidebar.set_open(true);
             self.show(screen, tx);
@@ -177,19 +196,26 @@ impl State {
         }
     }
 
+    /// Changes what stands beside the editor, or shows the diff in its place.
     fn show(&mut self, screen: Screen, tx: &mut Tx) {
         if self.screen == screen {
             return;
         }
-        self.screen = screen;
-        match screen {
-            Screen::Files => {
-                self.diff.stop_edit();
-                self.buffers.refresh(&mut self.edits);
-                self.buffers.restore_scroll(tx);
+        let before = std::mem::replace(&mut self.screen, screen);
+        if screen == Screen::Changes {
+            if self.stale {
+                self.reload();
             }
-            Screen::Changes if self.stale => self.reload(),
-            Screen::Changes => {}
+            return;
+        }
+        if before == Screen::Changes {
+            self.diff.stop_edit();
+            self.buffers.refresh(&mut self.edits);
+            self.buffers.restore_scroll(tx);
+        }
+        self.look();
+        if screen == Screen::Search {
+            self.start_search();
         }
     }
 
@@ -310,6 +336,7 @@ fn rail(s: &State, k: &Kit) -> El {
         .role("tablist")
         .label("Views")
         .child(button(Screen::Files, "Files", &icons::FILES))
+        .child(button(Screen::Search, "Search", &icons::SEARCH))
         .child(changes)
 }
 
@@ -334,7 +361,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(row().grow(1.0));
     let bar = match (s.screen, s.buffers.current()) {
         (Screen::Changes, _) => bar.child(modes(s, &k)),
-        (Screen::Files, Some(b)) => bar.child(
+        (_, Some(b)) => bar.child(
             text(b.path.clone())
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
@@ -354,7 +381,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .padding(48.0)
             .child(text(m).font(k.ty.ui).color(k.c.text_muted)),
-        None if s.screen == Screen::Files => buffers::editor(s, cx.window_size().1 - BAR_H, &k),
+        None if s.screen != Screen::Changes => {
+            let (width, height) = cx.window_size();
+            let side = RAIL_W + s.sidebar.shown_width();
+            buffers::editor(s, [width - side, height - BAR_H], &k)
+        }
         None => changes::changes(s, &k),
     };
     let body = SplitView::new(main)
@@ -363,6 +394,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             |s: &mut State| &mut s.sidebar,
             match s.screen {
                 Screen::Files => sidebar::explorer(s, &k),
+                Screen::Search => search::sidebar(s, &k),
                 Screen::Changes => sidebar::sidebar(s, &k),
             },
         )
@@ -385,6 +417,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(k.c.bg_base)
         .child(bar)
         .child(body)
+        .children(palette::view(s, &k))
         .children(edit::dialog(s, &k))
 }
 
@@ -397,6 +430,8 @@ fn main() {
             ("files", |s: &mut State| s.screen = Screen::Files),
         ],
         on_key: Some(commands::on_key),
+        setup: Some(|s: &mut State, waker| s.search.set_waker(waker)),
+        poll: Some(|s: &mut State, _, _: &mut Tx| s.poll_search()),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
         ..AppSpec::new("Diff Viewer", (1440.0, 900.0), State::load, view)
     };
