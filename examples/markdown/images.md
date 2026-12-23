@@ -1,6 +1,6 @@
 # Images
 
-Click a picture to edit its source, which shows above it while the caret is there.
+Click a picture to see it large. The pencil in its corner shows its source above it, to edit.
 
 ## A PNG
 
@@ -20,8 +20,7 @@ Click a picture to edit its source, which shows above it while the caret is ther
 
 ## In the middle of a sentence
 
-The icon ![a beak](images/beak.png) is in this sentence, where only its description shows while
-editing.
+The icon ![a beak](images/beak.png) is in this sentence. Click the words to edit them.
 
 ## Missing, and from the web
 

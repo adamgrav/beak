@@ -1,25 +1,28 @@
-//! Markdown files as they read, in place of their source.
-use std::cell::{Cell, RefCell};
+//! How Markdown reads: its colours and pictures, where its links lead, and the HTML in it.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
 use std::time::SystemTime;
 
 use rune::image::Image;
-use rune::{El, ElementInfo, ImageCache, ScrollSpec, TextHit, TextStyle, Tx, col, row};
-use rune_kit::markdown::{Dialect, Highlight, InputEdit, InputTransform, MissingImage, Rendered};
-use rune_kit::{CopyButton, CopyButtonState, Kit, Markdown, MarkdownStyle};
+use rune::{Cursor, El, ElementInfo, ImageCache, TextHit, TextStyle, Tx, col, el, icon, row};
+use rune_kit::markdown::{Dialect, InputEdit, InputTransform, MissingImage, Rendered};
+use rune_kit::{CopyButton, CopyButtonState, Kit, Markdown, MarkdownStyle, Preview};
 
-use crate::State;
-use crate::buffers::{As, Buffer, TABS_H, floor};
+use crate::buffers::{As, Buffer, floor};
 use crate::edit::Ask;
-use crate::live;
-use crate::theme::{self, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::{State, icons, live};
 
 pub const WIDTH: f32 = 780.0;
-/// Where the page begins in the window.
-const TOP: f32 = crate::BAR_H + TABS_H;
+/// The lines of a table.
+const LINE: &str = "#3f3f3f";
+/// The bar beside a quote.
+pub const QUOTE: &str = "#5c5c5c";
+/// A checkbox's outline and size.
+pub const OUTLINE: &str = "#5c5c5c";
+pub const BOX: f32 = 16.0;
 
 pub fn is_markdown(path: &str) -> bool {
     let extension = path.rsplit_once('.').map(|(_, e)| e.to_lowercase());
@@ -163,7 +166,7 @@ fn slug(text: &str) -> String {
     out
 }
 
-/// Where each heading starts, and the key that finds it.
+/// Where each heading starts, and the name that links to it use.
 fn headings(text: &str) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut seen = HashMap::new();
@@ -172,7 +175,7 @@ fn headings(text: &str) -> Vec<(usize, String)> {
         let n = seen.entry(slug.clone()).or_insert(0);
         let key = if *n == 0 { slug } else { format!("{slug}-{n}") };
         *n += 1;
-        out.push((at, heading_key(&key)));
+        out.push((at, key));
     };
     let mut last: Option<(usize, &str)> = None;
     for (at, line) in prose_lines(text) {
@@ -191,21 +194,6 @@ fn headings(text: &str) -> Vec<(usize, String)> {
         last = (!bare.is_empty() && !under).then_some((at, bare));
     }
     out
-}
-
-fn heading_key(slug: &str) -> String {
-    format!("heading-{slug}")
-}
-
-fn block_key(at: usize) -> String {
-    format!("block-{at}")
-}
-
-/// Where each of `blocks` starts, and the key that finds it.
-fn block_keys(text: &str, blocks: &[usize]) -> Vec<(usize, String)> {
-    let mut keys = headings(text);
-    keys.extend(blocks.iter().map(|at| (*at, block_key(*at))));
-    keys
 }
 
 /// Where in `text` the character at `offset` of what an element shows is from. `nth` tells it
@@ -277,11 +265,6 @@ impl Copies {
         .label("Copy code")
         .build(k)
     }
-}
-
-fn go_to_heading(slug: &str, tx: &mut Tx) {
-    const ABOVE: f32 = 20.0;
-    tx.scroll_key_to(heading_key(slug), ABOVE);
 }
 
 /// The length of the lines between `---` that a file may begin with.
@@ -461,6 +444,7 @@ fn style(k: &Kit) -> MarkdownStyle {
         line_height: 19.0,
         ..theme::code_font(k)
     };
+    let c = &k.c;
     let style = MarkdownStyle::from_kit(k)
         .text(hex(TEXT))
         .muted(hex(MUTED))
@@ -470,6 +454,20 @@ fn style(k: &Kit) -> MarkdownStyle {
         .inline_code_bg(hex("#262626"))
         .link(hex(MODIFIED))
         .rule(hex(SEPARATOR))
+        .diagram_surface(hex(BG), hex(LINE), hex(PANEL))
+        .table_outline(Some(hex(LINE)))
+        .table_rules(hex(LINE))
+        .quote(hex(QUOTE), 3.0, 13.0, hex(TEXT))
+        .task_checkbox(
+            BOX,
+            4.0,
+            8.0,
+            None,
+            c.surface_weak,
+            hex(TEXT),
+            rune::Color::TRANSPARENT,
+            hex(OUTLINE),
+        )
         .syntax_theme(theme::syntax(k));
     let style = (1..)
         .zip(sizes)
@@ -483,25 +481,10 @@ fn style(k: &Kit) -> MarkdownStyle {
         .heading_rule(2, hex(SEPARATOR), 6.0)
 }
 
-/// Where a file is scrolled to while it shows as it reads.
-#[derive(Clone, Default)]
-pub struct Scroll(Rc<Cell<f32>>);
-
-pub fn scroll_key(path: &str) -> String {
-    format!("preview {path}")
-}
-
-impl Buffer {
-    pub fn restore_preview(&self, tx: &mut Tx) {
-        tx.scroll_to_instant(scroll_key(&self.path), 0.0, self.preview_scroll.0.get());
-    }
-}
-
-/// The file `b` as it reads.
 /// `text`, from the file in `b`, as it reads.
 pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
     let (images, root, from) = (s.images.clone(), s.edits.root.clone(), b.path.clone());
-    let (copies, kit) = (s.copies.clone(), k.clone());
+    let (copies, kit, editable) = (s.copies.clone(), k.clone(), b.locked.is_none());
     Markdown::new(text)
         .style(style(k))
         .input_transform(transform(text))
@@ -511,14 +494,33 @@ pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
             let path = local.then(|| resolve(&from, src)).flatten()?;
             images.get(&root.join(path))
         })
-        .image_frame(|el, frame| {
+        .image_frame(move |el, frame| {
+            let (image, alt) = (frame.image.clone(), frame.alt.to_owned());
+            let el = el.on_press(move |s: &mut State, _: &mut Tx| {
+                s.zoom.reset();
+                s.enlarged = Some((image.clone(), alt.clone()));
+            });
+            // Pressing it is for what the picture is in, which goes to its source.
+            let pencil = row()
+                .w(28.0)
+                .h(28.0)
+                .center()
+                .radius(6.0)
+                .fill(hex(PANEL))
+                .border(1.0, hex(LINE))
+                .cursor(Cursor::Pointer)
+                .group_opacity(0.0, 1.0)
+                .pin(None, Some(8.0), Some(8.0), None)
+                .child(icon(&icons::PENCIL, 16.0).color(hex(TEXT)));
             let asked = frame.src.rsplit_once("#width=");
             let asked = asked.and_then(|(_, w)| w.parse::<f32>().ok());
             let own = frame.image.intrinsic_size().map(|[w, _]| w);
-            match asked.or(own) {
-                Some(width) => row().w_full().child(el.max_w(width)),
-                None => el,
-            }
+            let framed = col().w_full().hover_group().child(el);
+            let framed = framed.children(editable.then_some(pencil));
+            row().w_full().child(match asked.or(own) {
+                Some(width) => framed.max_w(width),
+                None => framed,
+            })
         })
         .missing_image(MissingImage::AltText)
         .code_frame(move |card, code| {
@@ -532,41 +534,24 @@ pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
         })
         .code_frame_key(s.copies.copied())
         .on_link_tx(|s: &mut State, link, tx| s.follow(link, tx))
-        .tasks_read_only()
 }
 
-pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
-    let text = &b.edit.text;
-    let selected = b.edit.range();
-    let marks = s.buffers.marks.found(selected);
-    let marks = marks.map(|(hit, on)| (vec![hit], Highlight::new().current_match(on)));
-    let page = reader(s, b, text, k)
-        .block_keys(block_keys(text, &b.live.page(text, k).blocks))
-        .highlights(marks)
-        .selectable(true)
-        .build(k)
-        .key("text");
-    let scroll = b.preview_scroll.clone();
-    col()
-        .key(scroll_key(&b.path))
-        .w_full()
-        .h(height)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .on_scroll_offset(move |at| scroll.0.set(at.offset[1]))
-        .on_double_press(|s: &mut State, tx: &mut Tx| s.edit_here(tx))
-        .role("document")
-        .label(b.path.clone())
-        .child(
-            col()
-                .w_full()
-                .px(40.0)
-                .pt(28.0)
-                .pb(80.0)
-                .items_center()
-                .child(page.w_full().max_w(WIDTH)),
-        )
+/// The picture that was pressed, as large as the window allows.
+pub fn enlarged(s: &State, window: [f32; 2], k: &Kit) -> Option<El> {
+    let (image, alt) = s.enlarged.as_ref()?;
+    let [w, h] = image.size()?;
+    let picture = el()
+        .key("enlarged picture")
+        .role("image")
+        .label(alt.clone())
+        .pixels(image.pixels());
+    let preview = Preview::new(|s: &mut State| &mut s.zoom, [w as f32, h as f32], picture)
+        .label(if alt.is_empty() { "Picture" } else { alt })
+        .on_close(|s: &mut State, _| s.enlarged = None);
+    let preview = preview.build(&s.zoom, k, window, false);
+    let behind = el().key("enlarged").fill(hex(BG).alpha(0.92));
+    let behind = behind.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    Some(behind.child(preview))
 }
 
 impl State {
@@ -579,66 +564,7 @@ impl State {
         b.edit.clear_concealed();
         b.edit.clear_replacements();
         self.buffers.restore_scroll(tx);
-        if shown != As::Page {
-            self.buffers.focus();
-        }
-    }
-
-    /// Edits the page where it was pressed, which stays where it is.
-    fn edit_here(&mut self, tx: &mut Tx) {
-        let Some(b) = self.buffers.current().filter(|b| b.locked.is_none()) else {
-            return;
-        };
-        let Some(point) = tx.press_point() else {
-            return;
-        };
-        let (x, y, path) = (point.window_x, point.window_y, b.path.clone());
-        tx.text_at_in(
-            scroll_key(&path),
-            x,
-            y,
-            true,
-            move |_: &mut State, hit, tx| {
-                let Some(hit) = hit else { return };
-                tx.read_elements(move |s: &mut State, all, tx| {
-                    let k = theme::kit();
-                    let Some(b) = s.buffers.current_mut().filter(|b| b.path == path) else {
-                        return;
-                    };
-                    let text = &b.edit.text;
-                    let page = b.live.page(text, &k);
-                    let keys = block_keys(text, &page.blocks);
-                    let parts: Vec<&str> = hit.path().split('/').collect();
-                    let key = keys.iter().find(|(_, key)| parts.contains(&key.as_str()));
-                    let start = key.map_or(0, |(at, _)| *at);
-                    let next = page.blocks.iter().find(|at| **at > start);
-                    let end = next
-                        .copied()
-                        .filter(|_| key.is_some())
-                        .unwrap_or(text.len());
-                    let under = key.map(|(_, key)| key.as_str());
-                    let at = source_at(text, start..end, under, &hit, all);
-                    b.shown = As::Live;
-                    b.edit.set_caret(at.unwrap_or(start));
-                    b.edit.focused = true;
-                    // About there until it is laid out, and exactly then.
-                    let key = live::scroll_key(&b.path);
-                    tx.scroll_to_instant(key.clone(), 0.0, b.preview_scroll.0.get());
-                    let place = [live::PLACE];
-                    tx.read_highlights_after_layout(
-                        key.clone(),
-                        place,
-                        move |_: &mut State, at, tx| {
-                            if let Some(Some(place)) = at.highlights.first() {
-                                let [_, top, _, height] = place.viewport_rect;
-                                let by = top + height / 2.0 - (y - TOP);
-                                tx.scroll_to_instant(key, 0.0, (at.scroll_offset[1] + by).max(0.0));
-                            }
-                        },
-                    );
-                });
-            },
-        );
+        self.buffers.focus();
     }
 
     /// Edits the source of a block that is drawn in the page, from where it was pressed.
@@ -660,25 +586,21 @@ impl State {
         });
     }
 
-    /// Shows the page being edited as it reads, at the same place.
-    pub fn read_here(&mut self, tx: &mut Tx) {
-        let y = tx.input_caret("text").map_or(TOP, |[_, y, ..]| y);
-        self.show_as(As::Page, tx);
+    /// Scrolls to the heading that links call `slug`.
+    fn go_to_heading(&mut self, slug: &str, tx: &mut Tx) {
         let Some(b) = self.buffers.current_mut() else {
             return;
         };
-        b.edit.focused = false;
-        let (text, at) = (&b.edit.text, b.edit.range().0);
-        let page = b.live.page(text, &theme::kit());
-        let block = page.blocks.iter().rev().find(|start| **start <= at);
-        let keys = block_keys(text, &page.blocks);
-        if let Some((_, key)) = keys.into_iter().find(|(start, _)| Some(start) == block) {
-            tx.scroll_key_to(key, y - TOP);
+        let headings = headings(&b.edit.text);
+        if let Some((at, _)) = headings.into_iter().find(|(_, name)| name == slug) {
+            b.edit.set_caret(at);
+            b.edit.focused = false;
+            live::scroll_to_caret(&b.path, tx);
         }
     }
 
     /// Goes where a link in the open file leads.
-    fn follow(&mut self, link: &str, tx: &mut Tx) {
+    pub fn follow(&mut self, link: &str, tx: &mut Tx) {
         let Some(from) = self.buffers.current().map(|b| b.path.clone()) else {
             return;
         };
@@ -690,7 +612,7 @@ impl State {
         }
         let heading = link.split_once('#').map(|(_, h)| percent(h));
         if link.starts_with('#') {
-            go_to_heading(&heading.unwrap_or_default().to_lowercase(), tx);
+            self.go_to_heading(&heading.unwrap_or_default().to_lowercase(), tx);
             return;
         }
         let path = resolve(&from, link).filter(|p| self.edits.root.join(p).is_file());
@@ -709,7 +631,7 @@ impl State {
         {
             self.show_as(As::Page, tx);
             if let Some(heading) = heading {
-                go_to_heading(&heading.to_lowercase(), tx);
+                self.go_to_heading(&heading.to_lowercase(), tx);
             }
         }
     }
@@ -741,15 +663,7 @@ mod tests {
         let text = "# The `code` & [link](to/x)\n```\n# not one\n```\nTitle\n---\n## Same\n## Same ##\n#no\n";
         let got = headings(text);
         let keys: Vec<_> = got.iter().map(|h| h.1.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "heading-the-code--link",
-                "heading-title",
-                "heading-same",
-                "heading-same-1"
-            ]
-        );
+        assert_eq!(keys, ["the-code--link", "title", "same", "same-1"]);
         assert!(text[got[1].0..].starts_with("Title"));
     }
 

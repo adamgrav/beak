@@ -85,6 +85,9 @@ struct State {
     statuses: Rc<BTreeMap<String, Status>>,
     buffers: Buffers,
     copies: markdown::Copies,
+    /// The picture that is shown large.
+    enlarged: Option<(rune::image::Image, String)>,
+    zoom: rune_kit::ImageZoom,
     images: Rc<Images>,
     find: Find,
     search: Search,
@@ -131,6 +134,8 @@ impl State {
             statuses: Rc::default(),
             buffers: Buffers::default(),
             copies: markdown::Copies::default(),
+            enlarged: None,
+            zoom: rune_kit::ImageZoom::new(),
             images: Rc::default(),
             find: Find::default(),
             search: Search::default(),
@@ -412,8 +417,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         &k,
                         show(As::Source),
                     ))
-                    .child(choice("Live", b.shown == As::Live, &k, show(As::Live)))
-                    .child(choice("Preview", b.shown == As::Page, &k, show(As::Page)))
+                    .child(choice("Page", b.shown == As::Page, &k, show(As::Page)))
             })),
         _ => bar,
     };
@@ -473,6 +477,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(body(s, main, &k))
         .children(palette::view(s, &k))
         .children(edit::dialog(s, &k))
+        .children(markdown::enlarged(s, [width, height], &k))
 }
 
 /// The window `key` on `folder`, or an empty one.
@@ -487,8 +492,9 @@ fn app(key: String, folder: Option<PathBuf>) -> App<State> {
         ],
         on_key: Some(commands::on_key),
         setup: Some(State::start),
-        poll: Some(|s: &mut State, _, tx: &mut Tx| {
-            let any = s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
+        poll: Some(|s: &mut State, now, tx: &mut Tx| {
+            let gliding = s.zoom.poll(now, tx);
+            let any = gliding | s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }

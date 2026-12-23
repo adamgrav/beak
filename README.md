@@ -111,17 +111,20 @@ The list is in `~/Library/Application Support/Beak/folders`.
 
 ## Markdown
 
-A Markdown file opens as it reads. Double-click in it to edit it there, and press Escape to go back.
-Code blocks have a button that copies them; while editing a long file, only those near the caret do.
+A Markdown file opens as a page that reads as it would elsewhere. Click in it to edit it there, and
+press Escape to only read. Cmd-Shift-V goes to its source and back.
 
-Live edits a file as it reads. It hides marks like `**` until the caret is at them, and changes
-nothing you don't type. Return goes on with a list and Tab moves an item in. Tables,
-images, Mermaid diagrams and HTML are drawn, and show their source while the caret is in it; those
-inside lists and quotes always show it, as do all in a file too long for typing to keep up. Links in the text can't be followed there yet. There are
-pages to try in [examples/markdown](examples/markdown).
+The page hides marks like `**` until the caret is at them, and changes nothing you don't type. Lines
+within a paragraph are joined, so Return starts a new paragraph, or goes on with a list or quote,
+and Shift-Return breaks the line. Tab moves a list item in. Click a checkbox to tick it, and a link
+to follow it to a file, line or heading in the folder, or to the browser.
 
-The preview shows unsaved text too, with tables, coloured code and Mermaid diagrams. Links lead to
-files, lines and headings in the folder, or to the browser. Cmd-F works in it.
+Tables, images, Mermaid diagrams and HTML are drawn, and show their source while the caret is in it.
+So do lists, quotes and paragraphs that contain them. In a file too long for typing to keep up they
+always show it. Click an image to see it large, or the pencil in its corner to edit it. Code blocks
+have a button that copies them; in a long file, only those near the caret do.
+
+There are pages to try in [examples/markdown](examples/markdown).
 
 - Pictures from the web are not fetched, as that would tell their server that the file was opened:
   their description shows instead. Those in the folder can be PNG, JPEG, GIF, WebP or SVG.

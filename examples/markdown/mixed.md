@@ -7,7 +7,8 @@ A page with a bit of everything, to see how it reads and how it feels to edit.
 ## What changed
 
 - [x] Tables, pictures and diagrams show while editing
-- [ ] Links can be followed there
+- [x] Checkboxes can be ticked, and [links](tables.md) followed
+- [ ] Changes show on the page itself
   - Nested, with `code`
 
 | Area    | Before | After |

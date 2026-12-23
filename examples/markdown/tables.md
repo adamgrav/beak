@@ -35,7 +35,7 @@ keyboard, and move out to see the table again.
 
 ## Right after text
 
-The table below has no empty line above it. While editing, such a table shows as its source.
+The table below has no empty line above it.
 | A | B |
 | - | - |
 | 1 | 2 |

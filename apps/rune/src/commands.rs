@@ -29,7 +29,7 @@ const fn command(
 
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 
-static COMMANDS: [Command; 30] = [
+static COMMANDS: [Command; 29] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -91,16 +91,11 @@ static COMMANDS: [Command; 30] = [
         s.sidebar.set_open(true);
         s.show(Screen::Changes, tx);
     }),
-    command("View", "Markdown Preview", "mod+shift+v", |s, tx| {
+    command("View", "Markdown Source", "mod+shift+v", |s, tx| {
         let shown = s.buffers.current().map(|b| b.shown);
         if s.screen != Screen::Changes {
             let page = shown == Some(As::Page);
             s.show_as(if page { As::Source } else { As::Page }, tx);
-        }
-    }),
-    command("View", "Edit Markdown Live", "", |s, tx| {
-        if s.screen != Screen::Changes {
-            s.show_as(As::Live, tx);
         }
     }),
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {
@@ -166,7 +161,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         command.run(s, tx);
         return true;
     }
-    s.screen == Screen::Changes && s.diff.key(ev, tx)
+    if s.screen == Screen::Changes {
+        return s.diff.key(ev, tx);
+    }
+    !s.terminals.focused && s.undo_unfocused(ev)
 }
 
 #[cfg(test)]

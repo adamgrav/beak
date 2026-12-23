@@ -9,7 +9,7 @@ use crate::buffers::{As, Buffers};
 use crate::replace::button;
 use crate::search::{Field, toggles};
 use crate::theme::{MUTED, SEPARATOR, hex};
-use crate::{Screen, State, icons, live, markdown};
+use crate::{Screen, State, icons, live};
 
 #[derive(Default)]
 pub struct Find {
@@ -88,11 +88,7 @@ impl Buffers {
             b.edit.set_selection(hit.start, hit.end);
             match (b.shown, self.marks.current(b.edit.range())) {
                 (As::Source, _) => b.reveal(hit, self.view.get(), tx),
-                (As::Live, Some(i)) => live::reveal(&b.path, i, tx),
-                (As::Page, Some(i)) => {
-                    let mark = rune_kit::Markdown::highlight_key(i);
-                    tx.scroll_center_unless_visible_in(markdown::scroll_key(&b.path), mark);
-                }
+                (As::Page, Some(i)) => live::reveal(&b.path, i, tx),
                 (_, None) => {}
             }
         }

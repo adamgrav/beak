@@ -1,28 +1,48 @@
-//! Markdown edited as it reads. The text stays the file's own: marks like `**` are hidden until
-//! the caret is at them, and nothing is rewritten.
-use std::cell::RefCell;
-use std::collections::HashMap;
+//! A Markdown file as it reads, to edit in place. The text stays the file's own: marks like `**`
+//! are hidden until the caret is at them, and nothing is rewritten.
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
 use rune::{
-    El, Key, KeyEvent, LineFill, LineLayout, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle,
-    Tx, col, text_input,
+    Color, Cursor, El, InputPress, Key, KeyEvent, LineFill, LineLayout, ScrollSpec, Span, TextEdit,
+    TextHighlight, TextStyle, Tx, col, row, text_input,
 };
 use rune_kit::Kit;
 use rune_kit::headless::TextField;
 use rune_kit::syntax::Highlighter;
 use rune_markdown::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
-use crate::State;
 use crate::buffers::Buffer;
 use crate::files::shown;
-use crate::markdown::{self, WIDTH, front_matter};
-use crate::theme::{self, CODE_CHAR_W, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::markdown::{self, BOX, OUTLINE, QUOTE, WIDTH, front_matter, without_html};
+use crate::theme::{self, BG, CODE_CHAR_W, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::{As, State};
 
 const CODE_BG: &str = "#262626";
 const PAD: f32 = 12.0;
+const SIZE: f32 = 14.0;
+const LINE_H: f32 = 23.0;
+/// How far each list is set in, up to its text.
+const INDENT: f32 = 32.0;
+/// The space after a list's marker makes its line this much higher than others.
+const ITEM_GAP: f32 = 4.0;
+/// Between the items of a list with empty lines between them.
+const LOOSE_GAP: f32 = 8.0;
+/// Shown in place of a line break, which leaves an empty line one that can have a height. What
+/// follows the break keeps Up and Down from going past the line, as they go to the nearer end of
+/// what is shown for something else.
+const EMPTY: &str = " \n\u{200b}";
+/// How far under a heading its line is.
+const RULE_AT: f32 = 4.0;
+/// The room above the page.
+const TOP: f32 = 28.0;
+/// For a mark that never shows as it is written.
+const NEVER: Range<usize> = usize::MAX..usize::MAX;
+/// How wide a tick is between its thin spaces.
+const TICK_W: f32 = 12.0;
 const NOWRAP: LineLayout = LineLayout {
     first_line_x: 0.0,
     wrap_x: 0.0,
@@ -61,6 +81,31 @@ impl Drawn {
     }
 }
 
+/// A list item's checkbox, `[x]`.
+#[derive(Debug, PartialEq)]
+struct Task {
+    range: Range<usize>,
+    done: bool,
+}
+
+/// Room below the line at `at`, where no empty line makes it.
+#[derive(Debug, PartialEq)]
+struct Room {
+    at: usize,
+    height: f32,
+    /// Whether a line runs across the page in it.
+    rule: bool,
+}
+
+/// A block of the page, and the least room above and below it.
+struct Block {
+    range: Range<usize>,
+    above: f32,
+    below: f32,
+    /// Whether a line runs across the page under it.
+    rule: bool,
+}
+
 /// How a text looks, whatever is selected.
 #[derive(Default)]
 pub struct Page {
@@ -71,8 +116,19 @@ pub struct Page {
     lines: Vec<LineLayout>,
     /// The code in each fenced block.
     code: Vec<Range<usize>>,
-    /// Where each block of the page starts.
-    pub blocks: Vec<usize>,
+    tasks: Vec<Task>,
+    /// Where links lead.
+    links: Vec<(Range<usize>, String)>,
+    struck: Vec<Range<usize>>,
+    /// The empty lines that only part two blocks. They are as high as the room between those.
+    gaps: Vec<Range<usize>>,
+    rooms: Vec<Room>,
+    /// The indentation and marker of each list item, up to its text.
+    markers: Vec<Range<usize>>,
+    /// What keeps its line breaks: code, tables and HTML.
+    raw: Vec<Range<usize>>,
+    /// The line breaks within paragraphs, which read as spaces.
+    soft: Vec<usize>,
     drawn: Vec<Drawn>,
     /// The lines that say where links by name lead, which a block drawn alone needs too.
     names: String,
@@ -84,6 +140,11 @@ pub struct Cache {
     page: RefCell<Rc<Page>>,
     /// How high each source is when drawn. Rune takes long to find out.
     heights: Rc<RefCell<HashMap<String, f32>>>,
+    /// The page as of the last move of the caret, and the key that made the one under way.
+    moved_in: RefCell<Rc<Page>>,
+    went: RefCell<Option<KeyEvent>>,
+    /// Whether the pointer is over something to press.
+    over: Rc<Cell<bool>>,
 }
 
 impl Cache {
@@ -161,6 +222,10 @@ struct Reader<'a> {
     /// Whether the paragraph has pictures, and whether it has anything else.
     pictures: bool,
     words: bool,
+    /// Whether the block at the top has something that only Rune's reader can show.
+    rich: bool,
+    /// The lines whose place in a list is settled.
+    settled: HashSet<usize>,
 }
 
 impl Page {
@@ -172,10 +237,15 @@ impl Page {
             page: Page::default(),
             pictures: false,
             words: false,
+            rich: false,
+            settled: HashSet::new(),
         };
+        let mut blocks: Vec<Block> = Vec::new();
         let front = front_matter(text).unwrap_or(0);
         if front > 0 {
-            page.code(0..text[..front].trim_end().len(), Some("yaml"), k);
+            let range = 0..text[..front].trim_end().len();
+            page.code(range.clone(), Some("yaml"), k);
+            blocks.push(page.block(&Tag::CodeBlock(CodeBlockKind::Indented), range));
         }
         let options = [
             Options::ENABLE_TABLES,
@@ -189,16 +259,18 @@ impl Page {
             let range = range.start + front..range.end + front;
             if let Event::End(_) = event {
                 if let Some(closed) = open.pop() {
-                    let quoted = open.iter().any(|o| matches!(o.tag, Tag::BlockQuote(_)));
-                    page.element(&closed, quoted, k);
+                    page.table_after_text(&closed);
+                    page.element(&closed, &open, k);
                     if open.is_empty() {
                         page.draw(&closed);
+                        let block = page.block(&closed.tag, closed.range);
+                        blocks.push(block);
                     }
                 }
                 continue;
             }
             if open.is_empty() {
-                page.page.blocks.push(line_start(text, range.start));
+                page.rich = false;
             }
             if let Some(o) = open.last_mut() {
                 let from = o.inner.as_ref().map_or(range.start, |i| i.start);
@@ -207,7 +279,19 @@ impl Page {
             let pictured = open.iter().any(|o| matches!(o.tag, Tag::Image { .. }));
             match &event {
                 Event::Start(Tag::Paragraph) => (page.pictures, page.words) = (false, false),
-                Event::Start(Tag::Image { .. }) => page.pictures = true,
+                Event::Start(Tag::Image { .. }) => {
+                    page.pictures = true;
+                    page.rich |= !matches!(open.first().map(|o| &o.tag), Some(Tag::Paragraph));
+                }
+                Event::Start(Tag::Table(_)) => page.rich |= !open.is_empty(),
+                Event::InlineHtml(html) => {
+                    page.rich |= !html.starts_with("<!--") && without_html(html) != **html;
+                    page.words = true;
+                }
+                Event::Html(html) => {
+                    let nested = !matches!(open.first().map(|o| &o.tag), Some(Tag::HtmlBlock));
+                    page.rich |= nested && !without_html(html).trim().is_empty();
+                }
                 Event::Text(text) => page.words |= !pictured && !text.trim().is_empty(),
                 Event::Start(_) | Event::SoftBreak | Event::HardBreak => {}
                 _ => page.words |= !pictured,
@@ -224,14 +308,30 @@ impl Page {
                     page.around(&range, range.start + ticks..range.end - ticks);
                     page.style(&range, |s| s.mono().size(12.5).bg(hex(CODE_BG), 2.0));
                 }
-                Event::Rule => page.rule(range),
+                Event::Rule => {
+                    page.rule(range.clone());
+                    if open.is_empty() {
+                        blocks.push(Block {
+                            range: range.start..line_end(text, range.start),
+                            above: 20.0,
+                            below: 20.0,
+                            rule: false,
+                        });
+                    }
+                }
                 Event::TaskListMarker(done) => {
-                    // With the `- ` before it, which its item has made a bullet of.
-                    page.hide(
-                        range.clone(),
-                        if done { "\u{2611}" } else { "\u{2610}" },
-                        None,
-                    );
+                    // Thin spaces make the glyph as wide as its box.
+                    page.hide(range.clone(), "\u{2009}\u{2713}\u{2009}", None);
+                    page.style(&range, |s| s.size(11.0));
+                    page.page.tasks.push(Task { range, done });
+                }
+                Event::SoftBreak => {
+                    if let Some(i) = text[range.clone()].find('\n') {
+                        page.page.soft.push(range.start + i);
+                    }
+                }
+                Event::HardBreak if text[range.clone()].starts_with('\\') => {
+                    page.hide(range.start..range.start + 1, "", None);
                 }
                 Event::Html(_) | Event::InlineHtml(_) => {
                     page.style(&range, |s| s.mono().size(12.5).color(hex(MUTED)));
@@ -239,12 +339,21 @@ impl Page {
                 _ => {}
             }
         }
+        page.space(&blocks);
         // Typing would lag with this much in a text field.
         const ROOM: usize = 8 << 20;
         if page.page.drawn.len() * text.len() > ROOM {
             page.page.drawn.clear();
         }
+        if page.page.rooms.len() * text.len() > ROOM {
+            page.page.rooms.clear();
+        }
         let named = |l: &&str| l.trim_start().starts_with('[') && l.contains("]:");
+        for line in lines(text, 0..text.len()) {
+            if named(&&text[line.clone()]) && !page.page.raw_at(line.start) {
+                page.style(&line, |s| s.color(hex(MUTED)));
+            }
+        }
         Page {
             text: text.to_owned(),
             names: text.lines().filter(named).collect::<Vec<_>>().join("\n"),
@@ -262,12 +371,183 @@ impl Reader<'_> {
         }
     }
 
+    /// Has a paragraph drawn that goes on with a table. Rune's reader sees one there, as GitHub
+    /// does, but its parser sees text.
+    fn table_after_text(&mut self, o: &Open) {
+        let row = |line: &str| {
+            let mut cells = line.trim().trim_matches('|').split('|');
+            let rule = |c: &str| {
+                c.contains('-') && c.trim().trim_matches(':').trim_matches('-').is_empty()
+            };
+            line.contains('|') && cells.all(rule)
+        };
+        let text = &self.text[o.range.clone()];
+        if matches!(o.tag, Tag::Paragraph) && text.lines().skip(1).any(row) {
+            self.rich = true;
+            self.page.soft.retain(|at| !o.range.contains(at));
+            self.page.raw.push(o.range.clone());
+        }
+    }
+
+    /// The room around a block, and where it is.
+    fn block(&self, tag: &Tag, range: Range<usize>) -> Block {
+        // Above and below a heading's text, which is higher here than it needs to be.
+        let (above, below) = match tag {
+            Tag::Heading { level, .. } => match level {
+                HeadingLevel::H1 => (24.0, 17.0),
+                HeadingLevel::H2 => (22.0, 15.0),
+                _ => (18.0, 6.0),
+            },
+            Tag::List(_) => (8.0, 12.0),
+            Tag::BlockQuote(_) => (16.0, 16.0),
+            Tag::Table(_) => (12.0, 16.0),
+            Tag::CodeBlock(_) => (12.0, 20.0),
+            Tag::Paragraph if self.pictures && !self.words => (20.0, 20.0),
+            _ => (0.0, 12.0),
+        };
+        let end = range.start + self.text[range.clone()].trim_end().len();
+        Block {
+            range: range.start..end,
+            above,
+            below,
+            rule: matches!(
+                tag,
+                Tag::Heading {
+                    level: HeadingLevel::H1 | HeadingLevel::H2,
+                    ..
+                }
+            ),
+        }
+    }
+
+    /// Draws a line under the heading in `range`, as the edge of a ground that sticks out from
+    /// under another. The edge at the top goes under a third, on the empty line there.
+    fn underline(&mut self, range: &Range<usize>, next: Option<&Block>) {
+        if own_rule(range, next) {
+            self.page.rooms.push(Room {
+                at: range.end,
+                height: RULE_AT + 1.0,
+                rule: true,
+            });
+            return;
+        }
+        let ground = |range: &Range<usize>, color: &str, out: f32| {
+            let fill = LineFill::new(range.start, range.end).bg(hex(color));
+            fill.radius(0.0).outset(0.0, out)
+        };
+        self.page
+            .fills
+            .push(ground(range, SEPARATOR, RULE_AT + 1.0));
+        self.page.fills.push(ground(range, BG, RULE_AT));
+        if range.start > 0 {
+            let above = line_start(self.text, range.start - 1)..range.start;
+            if self.text[above.clone()].trim().is_empty() {
+                self.page.fills.push(ground(&above, BG, 0.0));
+            }
+        }
+    }
+
+    /// Sets the blocks apart, by the empty lines between them if there are any.
+    fn space(&mut self, blocks: &[Block]) {
+        let text = self.text;
+        let size = |height: f32| height * SIZE / LINE_H;
+        // Other grounds go over these.
+        let others = std::mem::take(&mut self.page.fills);
+        for (i, a) in blocks.iter().enumerate() {
+            let Some(b) = blocks.get(i + 1) else {
+                if a.rule {
+                    self.underline(&a.range, blocks.get(i + 1));
+                }
+                continue;
+            };
+            let between = &text[a.range.end..b.range.start.max(a.range.end)];
+            let close = between.matches('\n').count() < 2;
+            let drawn = |d: &Drawn| d.range.end == a.range.end;
+            if close && !self.page.drawn.iter().any(drawn) {
+                self.page.rooms.push(Room {
+                    at: a.range.end,
+                    height: a.below.max(b.above).max(1.0),
+                    rule: a.rule,
+                });
+            } else if a.rule {
+                self.underline(&a.range, blocks.get(i + 1));
+            }
+        }
+        self.page.fills.extend(others);
+        let mut at = 0;
+        let mut run: Vec<Range<usize>> = Vec::new();
+        while at <= text.len() {
+            let line = at..line_end(text, at);
+            at = line.end + 1;
+            let raw = self.page.raw_at(line.start);
+            let blank = text[line.clone()].trim().is_empty();
+            if line.end == text.len() || raw || !blank {
+                self.blanks(
+                    std::mem::take(&mut run),
+                    line.end == text.len() && blank,
+                    blocks,
+                );
+                // Nothing else gives a line its height if all of it is hidden.
+                let quoted = text[line.clone()].trim_matches([' ', '>']).is_empty();
+                if line.end < text.len() && (blank || quoted) {
+                    self.hide(line.end..line.end + 1, EMPTY, Some(NEVER));
+                    if !raw {
+                        self.style(&(line.end..at), |s| s.size(size(12.0)));
+                    }
+                }
+            } else {
+                run.push(line.start..at);
+            }
+        }
+        for at in std::mem::take(&mut self.page.soft) {
+            self.hide(at..at + 1, " ", Some(NEVER));
+            self.page.soft.push(at);
+        }
+    }
+
+    /// Lays out empty lines that follow each other, which may be the last ones.
+    fn blanks(&mut self, run: Vec<Range<usize>>, last: bool, blocks: &[Block]) {
+        let count = run.len();
+        for (i, line) in run.into_iter().enumerate() {
+            let next = blocks.partition_point(|b| b.range.start < line.start);
+            let before = next.checked_sub(1).map(|i| &blocks[i]);
+            let inside = before.is_some_and(|b| line.start < b.range.end);
+            // Between those, a caret has a line to itself.
+            let gap = before.is_some() && (i == 0 || i + 1 == count && !last && count > 2);
+            let height = if inside {
+                LOOSE_GAP
+            } else if gap {
+                // The room for a heading's line has part of it.
+                let above = before.map_or(0.0, |b| {
+                    let taken = b.rule && own_rule(&b.range, blocks.get(next));
+                    b.below - if taken { RULE_AT + 1.0 } else { 0.0 }
+                });
+                above.max(blocks.get(next).map_or(0.0, |b| b.above))
+            } else {
+                LINE_H
+            };
+            self.hide(line.clone(), EMPTY, Some(NEVER));
+            self.style(&line, |s| s.size(height * SIZE / LINE_H));
+            if gap || inside {
+                self.page.gaps.push(line);
+            }
+        }
+    }
+
     /// Has the block drawn if Rune's text field can't show it as it reads.
     fn draw(&mut self, o: &Open) {
         let source = self.text[o.range.clone()].trim_end();
         let stays = match &o.tag {
+            _ if self.rich => false,
             Tag::Table(_) => false,
-            Tag::Paragraph => self.pictures && !self.words,
+            Tag::Paragraph if self.words => {
+                if !self.pictures {
+                    return;
+                }
+                false
+            }
+            Tag::Paragraph if !self.pictures => return,
+            Tag::Paragraph => true,
             Tag::HtmlBlock => {
                 if markdown::without_html(source).trim().is_empty() {
                     return;
@@ -279,11 +559,12 @@ impl Reader<'_> {
             }
             _ => return,
         };
-        if stays || !matches!(o.tag, Tag::Paragraph | Tag::CodeBlock(_)) {
+        if stays || self.rich || !matches!(o.tag, Tag::CodeBlock(_)) {
             let range = o.range.start..o.range.start + source.len();
             let into = match o.tag {
+                _ if self.rich => range.start,
                 // Before the `)`, as around it the picture would stop being alone.
-                Tag::Paragraph => range.end - 1,
+                Tag::Paragraph if stays => range.end - 1,
                 Tag::CodeBlock(_) => (line_end(self.text, range.start) + 1).min(range.end),
                 _ => range.start,
             };
@@ -325,7 +606,7 @@ impl Reader<'_> {
         old.nowrap |= layout.nowrap;
     }
 
-    fn element(&mut self, o: &Open, quoted: bool, k: &Kit) {
+    fn element(&mut self, o: &Open, around: &[Open], k: &Kit) {
         let trimmed = self.text[o.range.clone()].trim_end().len();
         let range = o.range.start..o.range.start + trimmed;
         let sides = |n: usize| range.start + n..range.end.saturating_sub(n);
@@ -364,13 +645,17 @@ impl Reader<'_> {
             Tag::Strikethrough => {
                 let tildes = self.text[range.clone()].bytes();
                 self.around(&range, sides(tildes.take_while(|b| *b == b'~').count()));
-                self.style(&range, |s| s.color(hex(MUTED)));
+                self.page.struck.push(range);
             }
-            Tag::Link { .. } => {
+            Tag::Link { dest_url, .. } => {
                 if let Some(inner) = o.inner.clone() {
                     self.around(&range, inner);
                 }
-                self.style(&range, |s| s.color(hex(MODIFIED)));
+                self.style(&range, |s| {
+                    let color = hex(MODIFIED);
+                    s.color(color).underline(color.alpha(0.4))
+                });
+                self.page.links.push((range, dest_url.to_string()));
             }
             Tag::Image { .. } => {
                 if let Some(inner) = o.inner.clone() {
@@ -378,8 +663,16 @@ impl Reader<'_> {
                 }
                 self.style(&range, |s| s.color(hex(MUTED)));
             }
-            Tag::Item => self.item(range),
-            Tag::BlockQuote(_) if !quoted => self.quote(range),
+            Tag::Item => {
+                let depth = around.iter().filter(|o| matches!(o.tag, Tag::List(_)));
+                self.item(range, depth.count());
+            }
+            Tag::BlockQuote(_) => {
+                if !around.iter().any(|o| matches!(o.tag, Tag::BlockQuote(_))) {
+                    self.quote(range);
+                }
+            }
+            Tag::HtmlBlock => self.page.raw.push(range),
             Tag::CodeBlock(kind) => {
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => info.split([' ', ',']).next(),
@@ -388,6 +681,7 @@ impl Reader<'_> {
                 self.fenced(range, lang.filter(|l| !l.is_empty()), k);
             }
             Tag::Table(_) => {
+                self.page.raw.push(range.clone());
                 self.style(&range, |s| s.mono().size(12.5));
                 for line in lines(self.text, range) {
                     self.layout(line.start, NOWRAP);
@@ -398,11 +692,12 @@ impl Reader<'_> {
         }
     }
 
-    /// A list item, whose marker is as wide as it is in the source, so that nothing moves.
-    fn item(&mut self, range: Range<usize>) {
+    /// A list item in `depth` lists, set in as far as those are, whatever its source is.
+    fn item(&mut self, range: Range<usize>, depth: usize) {
         let line = line_start(self.text, range.start)..line_end(self.text, range.start);
         // In a quote, or on the line of the item around it.
         let before = &self.text[line.start..range.start];
+        let first = before.trim_matches([' ', '\t', '>']).is_empty();
         let from = if before.trim().is_empty() {
             line.start
         } else {
@@ -412,54 +707,72 @@ impl Reader<'_> {
             return;
         };
         let (at, end) = (from + m.at, from + m.end);
-        self.style(&(from..end), |s| s.mono().size(13.0));
-        self.style(&(at..end), |s| s.color(hex(MUTED)));
-        if m.len == 1 {
-            self.page.marks.push(Mark {
-                range: at..at + 1,
-                shown_as: "\u{2022}",
-                // The same width, so there is no need to show it.
-                near: usize::MAX..usize::MAX,
+        let task = self.page.tasks.iter().rev();
+        let task = task.map(|t| t.range.clone()).find(|t| t.start == end);
+        let tasked = task.is_some();
+        let tall = 13.0 * (LINE_H + ITEM_GAP) / LINE_H;
+        let char_w = CODE_CHAR_W / 13.0;
+        let mut width = char_w * (13.0 * (m.end - m.at - 1) as f32 + tall);
+        self.style(&(at..end), |s| s.mono().size(13.0).color(hex(MUTED)));
+        if let Some(task) = task {
+            self.hide(at..end, "", Some(NEVER));
+            // The box is wider than its glyph, by as much on either side.
+            width = BOX + 8.0 - (BOX - TICK_W) / 2.0;
+            self.style(&(task.end..task.end + 1), |s| {
+                s.mono().size((width - TICK_W) / char_w)
             });
+        } else {
+            self.style(&(end - 1..end), |s| s.size(tall));
+            if m.len == 1 {
+                self.hide(at..at + 1, "\u{2022}", Some(NEVER));
+            }
         }
-        if from == line.start {
-            let wrap_x = self.text[from..end].chars().count() as f32 * CODE_CHAR_W;
+        let text_x = INDENT * depth as f32;
+        if first && self.settled.insert(self.line(line.start)) {
+            let box_len = if tasked { 4 } else { 0 };
+            self.page
+                .markers
+                .push(line.start..(end + box_len).min(line.end));
+            self.hide(from..at, "", Some(NEVER));
             let layout = LineLayout {
-                wrap_x,
-                ..LineLayout::default()
+                first_line_x: (text_x - width).max(0.0),
+                wrap_x: text_x,
+                nowrap: false,
             };
-            self.layout(from, layout);
+            self.layout(line.start, layout);
         }
         // The lines it goes on over are indented as far as its text.
         for line in lines(self.text, (line.end + 1).min(range.end)..range.end) {
+            if !self.settled.insert(self.line(line.start)) {
+                continue;
+            }
             let text = &self.text[line.clone()];
             let indent = text.len() - text.trim_start_matches(' ').len();
-            let at = self.line(line.start);
-            let done = self.page.lines.get(at).is_some_and(|l| !l.is_default());
-            if indent > 0 && !done {
-                self.style(&(line.start..line.start + indent), |s| s.mono().size(13.0));
-                let layout = LineLayout {
-                    wrap_x: indent as f32 * CODE_CHAR_W,
-                    ..LineLayout::default()
-                };
-                self.layout(line.start, layout);
+            if !text.trim().is_empty() {
+                let indent = indent.min(end - from);
+                self.hide(line.start..line.start + indent, "", Some(NEVER));
             }
+            let layout = LineLayout {
+                first_line_x: text_x,
+                wrap_x: text_x,
+                nowrap: false,
+            };
+            self.layout(line.start, layout);
         }
     }
 
     fn quote(&mut self, range: Range<usize>) {
-        const INDENT: f32 = 16.0;
+        const PAD: f32 = 16.0;
         let start = line_start(self.text, range.start);
         self.page
             .fills
-            .push(LineFill::new(start, range.end).left_bar(3.0, hex("#404040")));
-        self.style(&(start..range.end), |s| s.color(hex(MUTED)));
+            .push(LineFill::new(start, range.end).left_bar(3.0, hex(QUOTE)));
         for line in lines(self.text, start..range.end) {
             let marks = self.text[line.clone()].trim_start_matches([' ', '>']).len();
             self.hide(line.start..line.end - marks, "", Some(line.clone()));
             let layout = LineLayout {
-                first_line_x: INDENT,
-                wrap_x: INDENT,
+                first_line_x: PAD,
+                wrap_x: PAD,
                 nowrap: false,
             };
             self.layout(line.start, layout);
@@ -474,6 +787,7 @@ impl Reader<'_> {
             return;
         }
         let last = line_start(self.text, range.end)..range.end;
+        let indent = self.text[last.clone()].len() - self.text[last.clone()].trim_start().len();
         let closing = self.text[last.clone()].trim();
         let closed = last.start > first.start && closing.starts_with(&fence[..3]);
         let end = if closed { last.start } else { range.end };
@@ -487,16 +801,17 @@ impl Reader<'_> {
             .spans
             .extend(theme::syntax(k).spans(&colors, inner.start));
         self.style(&first, |s| s.color(hex(MUTED)));
-        self.hide(first, "", Some(range.clone()));
+        // Not empty, for the lines to be as high as they are when they show.
+        self.hide(first, " ", Some(range.clone()));
         if closed {
             self.style(&last, |s| s.color(hex(MUTED)));
-            // Not empty, for the ground to reach below it.
-            self.hide(last, " ", Some(range));
+            self.hide(last.start + indent..last.end, " ", Some(range));
         }
     }
 
     /// Lines of code on a ground of their own.
     fn code(&mut self, range: Range<usize>, lang: Option<&str>, k: &Kit) {
+        self.page.raw.push(range.clone());
         self.style(&range, |s| s.mono().size(12.5));
         if lang.is_some() {
             let colors = Highlighter::builtin().highlight(lang, &self.text[range.clone()]);
@@ -526,6 +841,47 @@ impl Reader<'_> {
 }
 
 impl Page {
+    /// Whether the line break at the end of the line at `at` is one that shows.
+    fn raw_at(&self, at: usize) -> bool {
+        self.raw.iter().any(|r| r.start <= at && at <= r.end)
+    }
+
+    fn gap_at(&self, at: usize) -> Option<&Range<usize>> {
+        let i = self.gaps.partition_point(|g| g.end <= at);
+        self.gaps.get(i).filter(|g| g.start <= at)
+    }
+
+    /// Where the caret goes instead of `at`: a line that only parts two blocks, the one after the
+    /// last, or a list item's marker. `went` is the key that took it there.
+    fn settle(&self, at: usize, went: Option<&Key>) -> usize {
+        let within = |m: &&Range<usize>| m.start <= at && at < m.end;
+        if let Some(marker) = self.markers.iter().find(within) {
+            return match went {
+                Some(Key::Left) if marker.start > 0 => self.settle(marker.start - 1, went),
+                _ => marker.end,
+            };
+        }
+        let len = self.text.len();
+        let after_all = at == len && self.text.ends_with('\n');
+        let at = if after_all { len - 1 } else { at };
+        match self.gap_at(at) {
+            Some(gap) if went == Some(&Key::Right) && gap.end < len => self.settle(gap.end, went),
+            Some(gap) => gap.start.saturating_sub(1),
+            None => at,
+        }
+    }
+
+    /// Where the link leads whose text is at `at`.
+    fn link_at(&self, at: usize) -> Option<&(Range<usize>, String)> {
+        self.links.iter().find(|(range, _)| range.contains(&at))
+    }
+
+    /// The checkbox at `at`, or before the space there.
+    fn task_at(&self, at: usize) -> Option<&Task> {
+        let mut tasks = self.tasks.iter();
+        tasks.find(|t| t.range.start <= at && at <= t.range.end)
+    }
+
     /// Where the caret goes in a drawn block, if that is the line below or above `at`.
     fn enter_drawn(&self, at: usize, down: bool) -> Option<usize> {
         let near = if down {
@@ -574,10 +930,22 @@ fn match_key(i: usize) -> String {
     format!("match {i}")
 }
 
-/// Scrolls to match `i` of the search in the file at `path`, if it is out of sight.
 /// What finds the caret's place.
-pub const PLACE: &str = "place";
+const PLACE: &str = "place";
 
+/// Has the line with the caret at the top of the page, once that is laid out.
+pub fn scroll_to_caret(path: &str, tx: &mut Tx) {
+    const ABOVE: f32 = 20.0;
+    let key = scroll_key(path);
+    tx.read_highlights_after_layout(key.clone(), [PLACE], move |_: &mut State, at, tx| {
+        if let Some(Some(place)) = at.highlights.first() {
+            let to = at.scroll_offset[1] + place.viewport_rect[1] - ABOVE;
+            tx.scroll_to_instant(key, 0.0, to.max(0.0));
+        }
+    });
+}
+
+/// Scrolls to match `i` of the search in the file at `path`, if it is out of sight.
 pub fn reveal(path: &str, i: usize, tx: &mut Tx) {
     tx.scroll_center_highlight_unless_visible_in(scroll_key(path), "text", match_key(i));
 }
@@ -608,12 +976,42 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         TextHighlight::new(at..end, hex(TEXT).alpha(0.0)).key(key)
     };
     let caret = spot(b.edit.range().0, PLACE.to_owned());
+    // No line is lower than this, not even one that is there to set two blocks apart. The spans
+    // give the others their height.
+    let least = if b.edit.text.trim().is_empty() {
+        LINE_H
+    } else {
+        4.0
+    };
     let style = TextStyle {
-        size: 14.0,
-        line_height: 23.0,
+        size: SIZE * least / LINE_H,
+        line_height: least,
         weight: 400.0,
         ..k.ty.ui
     };
+    let mut spans = vec![Span::new(0, b.edit.text.len()).size(SIZE)];
+    spans.extend(page.spans.iter().cloned());
+    // Something is about to be typed there.
+    if let Some(gap) = selected.and_then(|(a, b)| page.gap_at(a).filter(|_| a == b)) {
+        spans.push(Span::new(gap.start, gap.end).size(SIZE));
+    }
+    let boxes = page.tasks.iter().filter(|t| {
+        let raw = selected.is_some_and(|(a, b)| a <= t.range.end && t.range.start <= b);
+        !raw && !covered(t.range.start)
+    });
+    let boxes = boxes.map(|t| {
+        let ground = if t.done {
+            k.c.surface_weak
+        } else {
+            Color::TRANSPARENT
+        };
+        TextHighlight::new(t.range.clone(), ground)
+            .color(hex(TEXT).alpha(if t.done { 1.0 } else { 0.0 }))
+            .ring(hex(OUTLINE), 1.0)
+            .radius(4.0)
+            .pad((BOX - TICK_W) / 2.0)
+            .vpad(1.5)
+    });
     let area = text_input(&b.edit, style)
         .key("text")
         .label(shown(&b.path).to_owned())
@@ -632,9 +1030,26 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
                 .copied()
                 .filter(|f| !covered(f.start as usize)),
         )
-        .spans(page.spans.clone())
-        .text_highlights(found.chain([caret]))
-        .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit));
+        .spans(spans)
+        .strikes(page.struck.iter().map(|r| (r.start, r.end, None)))
+        .text_highlights(boxes.chain(found).chain([caret]))
+        .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
+        .on_input_press(State::press_page)
+        .on_hover_offset(State::hover_page);
+    let area = if b.live.over.get() {
+        area.cursor(Cursor::Pointer)
+    } else {
+        area
+    };
+    let rooms = page.rooms.iter().filter(|r| !covered(r.at.max(1) - 1));
+    let area = rooms.fold(area, |area, room| {
+        let line = room.rule.then(|| {
+            let line = row().w_full().h(1.0).fill(hex(SEPARATOR));
+            line.pin(Some(RULE_AT), Some(0.0), None, Some(0.0))
+        });
+        let room_el = col().w_full().h(room.height).fill(hex(BG)).children(line);
+        area.line_widget(room.at, room.height, room_el)
+    });
     // Each hangs from the line of its fence, taking next to no room of its own.
     // Rune takes longer over each the longer the text, so a long one has only those by the caret.
     const ROOM: usize = 1 << 20;
@@ -657,7 +1072,14 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         let key = format!("drawn-{i}");
         let (under, range, into) = (key.clone(), d.range.clone(), d.into);
         let known = b.live.heights.borrow().get(&source).copied();
-        let reads = markdown::reader(s, b, &source, k).build(k);
+        let reads = markdown::reader(s, b, &source, k);
+        let start = d.range.start;
+        let reads = if b.locked.is_none() {
+            reads.on_task_tx(move |s: &mut State, _, at, _, _| s.toggle_task(start + at))
+        } else {
+            reads
+        };
+        let reads = reads.build(k);
         let heights = b.live.heights.clone();
         let reads = col().w_full().child(reads.w_full());
         let reads = reads.on_layout_tx(move |_: &mut State, [_, _, _, height], tx| {
@@ -692,8 +1114,9 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
     });
     let area = TextField::wrap(area)
         .read_only(b.locked.is_some())
-        .on_key(|s: &mut State, ev, tx| s.live_key(ev, tx))
+        .on_key(|s: &mut State, ev, _| s.live_key(ev))
         .on_change(|s: &mut State, _: &mut Tx| s.typed())
+        .on_selection(State::caret_moved)
         .build();
     let scroll = b.live_scroll.clone();
     col()
@@ -708,24 +1131,73 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             col()
                 .w_full()
                 .px(40.0)
-                .pt(28.0)
+                .pt(TOP)
                 .pb(80.0)
                 .items_center()
-                .child(col().w_full().max_w(WIDTH).clip_x().child(area)),
+                .child(col().w_full().max_w(WIDTH).clip_x().child(area))
+                // Over the edge that the line under a heading at the top leaves above it.
+                .child(row().w_full().h(TOP - 2.0).fill(hex(BG)).pin(
+                    Some(0.0),
+                    Some(0.0),
+                    None,
+                    Some(0.0),
+                )),
         )
 }
 
-/// Return in a list begins the next item. In an empty one it goes up a level or ends the list.
-fn new_line(edit: &mut TextEdit) -> bool {
+/// Whether the line under the heading in `range` has to be an element, which costs more than the
+/// edge of a ground: what goes over the one above the `next` heading would hide this one's.
+fn own_rule(range: &Range<usize>, next: Option<&Block>) -> bool {
+    range.start > 0 && next.is_some_and(|b| b.rule)
+}
+
+/// Starts a paragraph at the caret, set apart from what is before and after it.
+fn new_paragraph(edit: &mut TextEdit, page: &Page) {
+    let (a, b) = edit.range();
+    let text = &edit.text;
+    // What the paragraph is split at, and not between.
+    let line = line_start(text, a);
+    let start = line + text[line..a].trim_end_matches(' ').len();
+    let spaces = text[b..].len() - text[b..].trim_start_matches(' ').len();
+    let end = b + spaces;
+    let end = end + usize::from(page.soft.contains(&end));
+    let last = end == text.len();
+    edit.set_selection(start, end);
+    edit.insert(if last { "\n\n\n" } else { "\n\n" });
+    if last {
+        edit.set_caret(edit.text.len() - 1);
+    }
+}
+
+/// Return begins the next paragraph, or the next item in a list or line in a quote. In an empty
+/// one it goes up a level or ends the list. False if it only breaks the line.
+fn new_line(edit: &mut TextEdit, page: &Page) -> bool {
     let (a, b) = edit.range();
     let line = line_start(&edit.text, a)..line_end(&edit.text, a);
     let text = &edit.text[line.clone()];
-    let Some(m) = marker(text) else {
-        return false;
-    };
-    if a != b || a < line.start + m.end {
+    let front = edit.text.starts_with("---\n") && !edit.text[4.min(a)..a].contains("\n---");
+    let starts = |marks: &[&str]| marks.iter().any(|m| text.trim_start().starts_with(m));
+    if page.raw_at(a) || front || text.trim().is_empty() || starts(&["|", "```", "~~~"]) {
         return false;
     }
+    if text.starts_with('>') {
+        if text.trim_matches(['>', ' ']).is_empty() && a == b {
+            // The empty line above it in the quote goes too.
+            let above = line_start(&edit.text, line.start.saturating_sub(1));
+            let empty = edit.text[above..line.start].trim_matches(['>', ' ', '\n']);
+            let from = if empty.is_empty() { above } else { line.start };
+            edit.set_selection(from.saturating_sub(1), line.end);
+            edit.insert("");
+            new_paragraph(edit, page);
+        } else {
+            edit.insert("\n>\n> ");
+        }
+        return true;
+    }
+    let Some(m) = marker(text).filter(|m| a == b && a >= line.start + m.end) else {
+        new_paragraph(edit, page);
+        return true;
+    };
     let (rest, task) = match &text[m.end..] {
         t if ["[ ] ", "[x] ", "[X] "].iter().any(|b| t.starts_with(b)) => (&t[4..], "[ ] "),
         t => (t, ""),
@@ -734,8 +1206,9 @@ fn new_line(edit: &mut TextEdit) -> bool {
         return indent(edit, true);
     }
     if rest.trim().is_empty() {
-        edit.set_selection(line.start, line.end);
+        edit.set_selection(line.start.saturating_sub(1), line.end);
         edit.insert("");
+        new_paragraph(edit, page);
         return true;
     }
     let mark = &text[m.at..m.at + m.len];
@@ -746,6 +1219,45 @@ fn new_line(edit: &mut TextEdit) -> bool {
     let space = &text[m.at + m.len..m.end];
     let insert = format!("\n{}{next}{space}{task}", &text[..m.at]);
     edit.insert(&insert);
+    true
+}
+
+/// Deletes backwards what doesn't show as a character: the marker of a list item, or what parts
+/// two paragraphs.
+fn delete_back(edit: &mut TextEdit, page: &Page) -> bool {
+    let (a, b) = edit.range();
+    if a != b || page.raw_at(a) {
+        return false;
+    }
+    let text = &edit.text;
+    let line = line_start(text, a)..line_end(text, a);
+    if let Some(m) = marker(&text[line.clone()]) {
+        let content = line.start + m.end;
+        let task = page.tasks.iter().any(|t| t.range.start == content);
+        if a != content + if task { 4 } else { 0 } {
+            return false;
+        }
+        if m.at > 0 {
+            return indent(edit, true);
+        }
+        let above = line_start(text, line.start.saturating_sub(1));
+        let apart = line.start > 0 && !text[above..line.start].trim().is_empty();
+        edit.set_selection(line.start, a);
+        edit.insert(if apart { "\n" } else { "" });
+        return true;
+    }
+    let before = text[..a].trim_end_matches([' ', '\n']).len();
+    if a != line.start || before == 0 || !text[before..a].contains("\n\n") {
+        return false;
+    }
+    if page.raw_at(before) && line.is_empty() {
+        edit.set_caret(before);
+    } else if page.raw_at(before) {
+        return false;
+    } else {
+        edit.set_selection(before, a);
+        edit.insert("");
+    }
     true
 }
 
@@ -777,11 +1289,118 @@ fn indent(edit: &mut TextEdit, out: bool) -> bool {
 }
 
 impl State {
-    fn live_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    /// Follows a link or ticks a checkbox. Where the caret is, they are text.
+    fn press_page(&mut self, press: &InputPress, tx: &mut Tx) -> bool {
+        let Some(b) = self.buffers.current() else {
+            return false;
+        };
+        let page = b.live.page(&b.edit.text, &theme::kit());
+        let Some(at) = press.glyph_offset().filter(|_| !press.mods().shift) else {
+            return false;
+        };
+        let caret = b.edit.focused.then(|| b.edit.range());
+        let shown = |r: &Range<usize>| caret.is_some_and(|(a, b)| a <= r.end && r.start <= b);
+        if let Some(task) = page.task_at(at).filter(|t| !shown(&t.range)) {
+            if b.locked.is_none() {
+                self.toggle_task(task.range.start);
+            }
+            return true;
+        }
+        match page.link_at(at) {
+            Some((range, to)) if press.mods().cmd || !shown(range) => {
+                self.follow(to, tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn hover_page(&mut self, at: Option<usize>, tx: &mut Tx) {
+        let Some(b) = self.buffers.current() else {
+            return;
+        };
+        let page = b.live.page(&b.edit.text, &theme::kit());
+        let over = at.is_some_and(|at| page.task_at(at).is_some() || page.link_at(at).is_some());
+        if b.live.over.replace(over) == over {
+            tx.live_only();
+        }
+    }
+
+    /// Ticks the checkbox at `at`, or unticks it, and leaves the caret where it is.
+    fn toggle_task(&mut self, at: usize) {
+        let Some(b) = self.buffers.current_mut() else {
+            return;
+        };
+        let Some(mark @ (" " | "x" | "X")) = b.edit.text.get(at + 1..at + 2) else {
+            return;
+        };
+        let with = if mark == " " { "x" } else { " " };
+        let (anchor, focus) = (b.edit.anchor, b.edit.focus);
+        b.edit.set_selection(at + 1, at + 2);
+        b.edit.insert(with);
+        b.edit.set_selection(anchor, focus);
+        self.typed();
+    }
+
+    /// Undoes or redoes on a page that is only read, where a checkbox can be ticked all the same.
+    pub fn undo_unfocused(&mut self, ev: &KeyEvent) -> bool {
+        let is = |keys: &str| {
+            keys.parse::<rune::Chord>()
+                .is_ok_and(|keys| keys.matches(ev))
+        };
+        let (undo, redo) = (is("mod+z"), is("mod+shift+z"));
+        let Some(b) = self.buffers.current_mut() else {
+            return false;
+        };
+        let read = b.shown == As::Page && !b.edit.focused && b.locked.is_none();
+        if !read || !(undo || redo) {
+            return false;
+        }
+        if undo {
+            b.edit.undo();
+        } else {
+            b.edit.redo();
+        }
+        self.typed();
+        true
+    }
+
+    /// Takes the caret past lines that are only there to set blocks apart.
+    fn caret_moved(&mut self, tx: &mut Tx) {
+        let Some(b) = self.buffers.current_mut() else {
+            return;
+        };
+        let page = b.live.page(&b.edit.text, &theme::kit());
+        let went = b.live.went.take();
+        let typed = !Rc::ptr_eq(&b.live.moved_in.replace(page.clone()), &page);
+        let (at, to) = b.edit.range();
+        if typed || at != to {
+            return;
+        }
+        let key = went.as_ref().map(|ev| &ev.key);
+        let to = page.settle(at, key);
+        if to == at {
+            return;
+        }
+        let gap = page.gap_at(at).is_some_and(|g| g.end < page.text.len());
+        match went {
+            // On to the next line, at the column it came from.
+            Some(ev) if gap && matches!(ev.key, Key::Up | Key::Down) => tx.send_key(ev),
+            _ => b.edit.set_caret(to),
+        }
+    }
+
+    fn live_key(&mut self, ev: &KeyEvent) -> bool {
         let m = ev.mods;
         if ev.key == Key::Escape && !self.find.open {
-            self.read_here(tx);
+            self.buffers.blur();
             return true;
+        }
+        if let Some(b) = self.buffers.current() {
+            b.live.went.replace(Some(ev.clone()));
+            // The page as it is before the key, for telling whether that types.
+            let page = b.live.page(&b.edit.text, &theme::kit());
+            b.live.moved_in.replace(page);
         }
         let Some(b) = self.buffers.current_mut().filter(|b| b.locked.is_none()) else {
             return false;
@@ -802,7 +1421,22 @@ impl State {
                 }
                 return into.is_some();
             }
-            Key::Enter if !m.shift => new_line(&mut b.edit),
+            Key::Enter => {
+                let page = b.live.page(&b.edit.text, &theme::kit());
+                if !m.shift {
+                    new_line(&mut b.edit, &page)
+                } else if page.raw_at(b.edit.focus) {
+                    false
+                } else {
+                    // One that Markdown keeps.
+                    b.edit.insert("\\\n");
+                    true
+                }
+            }
+            Key::Backspace => {
+                let page = b.live.page(&b.edit.text, &theme::kit());
+                delete_back(&mut b.edit, &page)
+            }
             Key::Tab => {
                 if !indent(&mut b.edit, m.shift) && !m.shift {
                     b.edit.insert("    ");
@@ -838,20 +1472,25 @@ mod tests {
     #[test]
     fn hides_marks_away_from_the_caret() {
         for (text, want) in [
-            ("# One #\n\ntwo", "One\n\ntwo"),
+            ("# One #\n\ntwo", "One\n~two"),
             ("**a** _b_ ~~c~~ `d` ***e***", "a b c d e"),
             ("[a](b) <https://c> https://d", "a https://c https://d"),
             ("[**a**](b)", "a"),
-            ("- a\n  - b\n1. c", "\u{2022} a\n  \u{2022} b\n1. c"),
-            ("> a\n> b\nc", "a\nb\nc"),
-            ("```rust\nlet x;\n```\n", "\nlet x;\n \n"),
+            ("- a\n  - b\n1. c", "\u{2022} a\n\u{2022} b\n1. c"),
+            ("> a\n> b\nc", "a b c"),
+            ("a\\\nb", "a\nb"),
+            (
+                "- [x] a\n- [ ] b",
+                "\u{2009}\u{2713}\u{2009} a\n\u{2009}\u{2713}\u{2009} b",
+            ),
+            ("```rust\nlet x;\n```\n", " \nlet x;\n \n"),
             ("---\na: b\n---\n**c**", "---\na: b\n---\nc"),
             ("2 * 3 ** a", "2 * 3 ** a"),
             ("caf\u{e9} **\u{e9}**", "caf\u{e9} \u{e9}"),
             ("#", "#"),
-            ("```", ""),
+            ("```", " "),
         ] {
-            assert_eq!(shows(text, None), want);
+            assert_eq!(shows(text, None).replace(EMPTY, "~"), want);
         }
     }
 
@@ -877,12 +1516,21 @@ mod tests {
         }
         let image = "<img src=\"a.png\">";
         assert_eq!(drawn(image), [(image.into(), false)]);
-        for not in [
+        for whole in [
             "a ![b](c)",
             "- ![a](b)",
+            "`a` ![b](c)",
+            "- a\n\n  | b |\n  | - |",
+            "press <kbd>a</kbd>",
+            "a\n| b | c |\n| - | :-: |\n| d | e |",
+        ] {
+            assert_eq!(drawn(whole), [(whole.into(), false)]);
+        }
+        for not in [
             "<!-- a -->",
             "```rust\n```",
-            "`a` ![b](c)",
+            "a <!-- b --> c",
+            "<https://a>",
         ] {
             assert_eq!(drawn(not), []);
         }
@@ -908,7 +1556,7 @@ mod tests {
         assert_eq!(shows(text, Some((5, 5))), "**a** b");
         assert_eq!(shows(text, Some((7, 7))), "a _b_");
         assert_eq!(shows(text, Some((0, 9))), text);
-        assert_eq!(shows("> a\n> b", Some((3, 3))), "> a\nb");
+        assert_eq!(shows("> a\n> b", Some((3, 3))), "> a b");
     }
 
     fn typed(text: &str, at: usize, f: impl Fn(&mut TextEdit) -> bool) -> Option<String> {
@@ -923,14 +1571,69 @@ mod tests {
 
     #[test]
     fn return_goes_on_with_a_list() {
+        let new_line = |e: &mut TextEdit| new_line(e, &Page::new(&e.text, &theme::kit()));
         let at_end = |text: &str| typed(text, text.len(), new_line);
         assert_eq!(at_end("- a").as_deref(), Some("- a\n- |"));
         assert_eq!(at_end("  9. a").as_deref(), Some("  9. a\n  10. |"));
         assert_eq!(at_end("- [x] a").as_deref(), Some("- [x] a\n- [ ] |"));
-        assert_eq!(at_end("- a\n- ").as_deref(), Some("- a\n|"));
+        assert_eq!(at_end("- a\n- ").as_deref(), Some("- a\n\n|\n"));
         assert_eq!(at_end("- a\n  - ").as_deref(), Some("- a\n- |"));
-        assert_eq!(at_end("a - b"), None);
-        assert_eq!(typed("- a", 0, new_line), None);
+        assert_eq!(at_end("> a").as_deref(), Some("> a\n>\n> |"));
+        assert_eq!(at_end("> a\n>\n> ").as_deref(), Some("> a\n\n|\n"));
+    }
+
+    #[test]
+    fn return_starts_a_paragraph() {
+        let new_line = |text: &str, at| {
+            typed(text, at, |e| {
+                new_line(e, &Page::new(&e.text, &theme::kit()))
+            })
+        };
+        assert_eq!(new_line("a - b", 5).as_deref(), Some("a - b\n\n|\n"));
+        assert_eq!(new_line("a\n", 1).as_deref(), Some("a\n\n|\n"));
+        assert_eq!(new_line("a\n\nb", 1).as_deref(), Some("a\n\n|\n\nb"));
+        assert_eq!(new_line("a b", 2).as_deref(), Some("a\n\n|b"));
+        assert_eq!(new_line("a\nb", 1).as_deref(), Some("a\n\n|b"));
+        for (text, at) in [
+            ("```\na\n```\n", 5),
+            ("---\na: b", 8),
+            ("| a |", 5),
+            ("```rust", 7),
+            ("a\n\n", 3),
+        ] {
+            assert_eq!(new_line(text, at), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn backspace_joins_what_shows_apart() {
+        let back = |text: &str, at| {
+            typed(text, at, |e| {
+                delete_back(e, &Page::new(&e.text, &theme::kit()))
+            })
+        };
+        assert_eq!(back("a\n\nb", 3).as_deref(), Some("a|b"));
+        assert_eq!(back("- a\n- b", 6).as_deref(), Some("- a\n\n|b"));
+        assert_eq!(back("- [ ] a", 6).as_deref(), Some("|a"));
+        assert_eq!(back("- a\n  - b", 8).as_deref(), Some("- a\n- |b"));
+        assert_eq!(back("ab", 1), None);
+        assert_eq!(back("```\na\n```\n\nb", 11), None);
+    }
+
+    #[test]
+    fn keeps_the_caret_off_what_sets_blocks_apart() {
+        let settle = |text: &str, at, key| Page::new(text, &theme::kit()).settle(at, key);
+        let text = "a\n\nb\n";
+        assert_eq!(settle(text, 2, None), 1);
+        assert_eq!(settle(text, 2, Some(&Key::Right)), 3);
+        assert_eq!(settle(text, text.len(), None), 4);
+        assert_eq!(settle("a\n\n\n\nb", 3, None), 3);
+        let list = "- a\n  - [ ] b";
+        assert_eq!(settle(list, 5, None), 12);
+        assert_eq!(settle(list, 11, Some(&Key::Left)), 3);
+        assert_eq!(settle(list, 0, Some(&Key::Left)), 2);
+        assert_eq!(settle("a\n\n- b", 3, Some(&Key::Left)), 1);
+        assert_eq!(settle("```\n\n```", 4, None), 4);
     }
 
     #[test]

@@ -26,7 +26,6 @@ pub struct Buffer {
     preview: bool,
     scroll: CodeLayoutHandle,
     pub shown: As,
-    pub preview_scroll: markdown::Scroll,
     pub live: live::Cache,
     pub live_scroll: Rc<Cell<f32>>,
 }
@@ -35,8 +34,6 @@ pub struct Buffer {
 #[derive(Clone, Copy, PartialEq)]
 pub enum As {
     Source,
-    /// As it reads, to edit.
-    Live,
     /// As it reads.
     Page,
 }
@@ -53,15 +50,21 @@ impl Buffer {
             locked,
             preview,
             scroll: CodeLayoutHandle::new(),
-            shown: match (markdown::is_markdown(path), text.trim().is_empty()) {
-                (false, _) => As::Source,
-                (true, true) => As::Live,
-                (true, false) => As::Page,
+            shown: if markdown::is_markdown(path) {
+                As::Page
+            } else {
+                As::Source
             },
-            preview_scroll: markdown::Scroll::default(),
             live: live::Cache::default(),
             live_scroll: Rc::default(),
         }
+    }
+
+    /// Lets it be typed in, unless it is a page that nobody has clicked in yet. That is to be read
+    /// first.
+    pub fn focus(&mut self) {
+        let unread = self.shown == As::Page && self.edit.range() == (0, 0);
+        self.edit.focused = !unread || self.edit.text.trim().is_empty();
     }
 
     /// The text as the file holds it.
@@ -194,7 +197,7 @@ impl Buffers {
 
     pub fn focus(&mut self) {
         if let Some(b) = self.current_mut() {
-            b.edit.focused = true;
+            b.focus();
         }
     }
 
@@ -229,8 +232,7 @@ impl Buffers {
             return;
         };
         match b.shown {
-            As::Page => b.restore_preview(tx),
-            As::Live => {
+            As::Page => {
                 tx.scroll_to_instant(live::scroll_key(&b.path), 0.0, b.live_scroll.get());
             }
             As::Source => {
@@ -326,7 +328,7 @@ impl State {
             b.preview = false;
         }
         if keep {
-            b.edit.focused = true;
+            b.focus();
         }
         self.explorer.reveal(path, tx);
     }
@@ -480,8 +482,7 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             .key("page")
             .w_full()
             .child(match b.shown {
-                As::Page => markdown::view(s, b, height, k),
-                As::Live => live::view(s, b, height, k),
+                As::Page => live::view(s, b, height, k),
                 As::Source => code.height(height).build(k).key(b.path.clone()),
             })
             .children(find::bar(s, k)),
