@@ -8,6 +8,7 @@ mod find;
 mod graph;
 mod icons;
 mod lang;
+mod markdown;
 mod palette;
 mod replace;
 mod search;
@@ -30,6 +31,7 @@ use edit::{Edits, Then};
 use find::Find;
 use graph::Graph;
 use lang::Colors;
+use markdown::{Images, is_markdown};
 use palette::Palette;
 use search::Search;
 use source::{Shown, Source};
@@ -64,6 +66,7 @@ struct State {
     paths: Vec<String>,
     statuses: Rc<BTreeMap<String, Status>>,
     buffers: Buffers,
+    images: Rc<Images>,
     find: Find,
     search: Search,
     palette: Option<Palette>,
@@ -100,6 +103,7 @@ impl State {
             paths: Vec::new(),
             statuses: Rc::default(),
             buffers: Buffers::default(),
+            images: Rc::default(),
             find: Find::default(),
             search: Search::default(),
             palette: None,
@@ -183,36 +187,48 @@ impl State {
     }
 }
 
-/// Two rounded buttons, the chosen one raised.
 fn modes(s: &State, k: &Kit) -> El {
-    let button = |label: &'static str, mode: DiffMode| {
-        let on = s.diff.mode() == mode;
-        let b = row()
-            .key(label)
-            .h(24.0)
-            .px(12.0)
-            .center()
-            .radius(5.0)
-            .role("radio")
-            .label(label)
-            .checked(on)
-            .on_press(move |s: &mut State, _: &mut Tx| s.diff.set_mode(mode))
-            .child(
-                text(label)
-                    .font(k.ty.ui)
-                    .color(hex(if on { TEXT } else { MUTED })),
-            );
-        if on { b.fill(hex("#2a2a2a")) } else { b }
-    };
+    let split = s.diff.mode() == DiffMode::Split;
+    let set = |mode| move |s: &mut State, _: &mut Tx| s.diff.set_mode(mode);
+    switch("Diff layout")
+        .child(choice("Unified", !split, k, set(DiffMode::Unified)))
+        .child(choice("Split", split, k, set(DiffMode::Split)))
+}
+
+/// A row for some rounded buttons, the chosen one raised.
+fn switch(label: &'static str) -> El {
     row()
         .key("modes")
         .padding(2.0)
         .radius(7.0)
+        .shrink_by(0.0)
         .fill(hex(BG))
         .role("radiogroup")
-        .label("Diff layout")
-        .child(button("Unified", DiffMode::Unified))
-        .child(button("Split", DiffMode::Split))
+        .label(label)
+}
+
+fn choice(
+    label: &'static str,
+    on: bool,
+    k: &Kit,
+    choose: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let b = row()
+        .key(label)
+        .h(24.0)
+        .px(12.0)
+        .center()
+        .radius(5.0)
+        .role("radio")
+        .label(label)
+        .checked(on)
+        .on_press(choose)
+        .child(
+            text(label)
+                .font(k.ty.ui)
+                .color(hex(if on { TEXT } else { MUTED })),
+        );
+    if on { b.fill(hex("#2a2a2a")) } else { b }
 }
 
 /// The buttons down the left edge.
@@ -300,13 +316,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(row().grow(1.0));
     let bar = match (s.screen, s.buffers.current()) {
         (Screen::Changes, _) => bar.child(modes(s, &k)),
-        (_, Some(b)) => bar.child(
-            text(b.path.clone())
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .truncate_head()
-                .shrink(),
-        ),
+        (_, Some(b)) => bar
+            .child(
+                text(b.path.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .truncate_head()
+                    .shrink(),
+            )
+            .children(is_markdown(&b.path).then(|| {
+                let show = |on| move |s: &mut State, tx: &mut Tx| s.preview(on, tx);
+                switch("Markdown")
+                    .child(choice("Source", !b.rendered, &k, show(false)))
+                    .child(choice("Preview", b.rendered, &k, show(true)))
+            })),
         _ => bar,
     };
 

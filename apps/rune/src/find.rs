@@ -9,7 +9,7 @@ use crate::buffers::Buffers;
 use crate::replace::button;
 use crate::search::{Field, toggles};
 use crate::theme::{MUTED, SEPARATOR, hex};
-use crate::{Screen, State, icons};
+use crate::{Screen, State, icons, markdown};
 
 #[derive(Default)]
 pub struct Find {
@@ -45,13 +45,17 @@ impl Marks {
     }
 
     pub fn highlights(&self, selection: (usize, usize), k: &Kit) -> Vec<TextHighlight> {
+        let found = self.found(selection);
+        found
+            .map(|(hit, on)| k.find_highlight(hit, on).radius(2.0).pad(0.0))
+            .collect()
+    }
+
+    /// The matches, and whether each is the selected one.
+    pub fn found(&self, selection: (usize, usize)) -> impl Iterator<Item = (Range<usize>, bool)> {
         let current = self.current(selection);
         let hits = self.hits.iter().cloned().enumerate();
-        hits.map(|(i, hit)| {
-            let on = current == Some(i);
-            k.find_highlight(hit, on).radius(2.0).pad(0.0)
-        })
-        .collect()
+        hits.map(move |(i, hit)| (hit, current == Some(i)))
     }
 
     /// The match after `selection`, or before it, going round at the ends.
@@ -82,7 +86,14 @@ impl Buffers {
         };
         if let Some(hit) = self.marks.next(b.edit.range(), forward) {
             b.edit.set_selection(hit.start, hit.end);
-            b.reveal(hit, self.view.get(), tx);
+            if b.rendered {
+                if let Some(i) = self.marks.current(b.edit.range()) {
+                    let mark = rune_kit::Markdown::highlight_key(i);
+                    tx.scroll_center_unless_visible_in(markdown::scroll_key(&b.path), mark);
+                }
+            } else {
+                b.reveal(hit, self.view.get(), tx);
+            }
         }
     }
 }

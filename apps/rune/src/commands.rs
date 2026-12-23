@@ -25,7 +25,7 @@ const fn command(
     }
 }
 
-static COMMANDS: [Command; 16] = [
+static COMMANDS: [Command; 17] = [
     command("File", "Open File\u{2026}", "mod+p", |s, _| {
         s.open_palette("")
     }),
@@ -65,6 +65,12 @@ static COMMANDS: [Command; 16] = [
     command("View", "Changes", "ctrl+shift+g", |s, tx| {
         s.sidebar.set_open(true);
         s.show(Screen::Changes, tx);
+    }),
+    command("View", "Markdown Preview", "mod+shift+v", |s, tx| {
+        let on = s.buffers.current().is_some_and(|b| !b.rendered);
+        if s.screen != Screen::Changes {
+            s.preview(on, tx);
+        }
     }),
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {
         s.sidebar.toggle();

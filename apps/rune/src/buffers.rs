@@ -8,7 +8,7 @@ use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 use crate::edit::{Edits, Then, dot};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, icons, lang};
+use crate::{Screen, State, icons, lang, markdown};
 
 pub const TABS_H: f32 = 36.0;
 
@@ -23,6 +23,9 @@ pub struct Buffer {
     /// Opened with one click: the next file opened that way takes its place.
     preview: bool,
     scroll: CodeLayoutHandle,
+    /// Shows as it reads, not its source.
+    pub rendered: bool,
+    pub preview_scroll: markdown::Scroll,
 }
 
 impl Buffer {
@@ -37,6 +40,8 @@ impl Buffer {
             locked,
             preview,
             scroll: CodeLayoutHandle::new(),
+            rendered: false,
+            preview_scroll: markdown::Scroll::default(),
         }
     }
 
@@ -200,7 +205,9 @@ impl Buffers {
     }
 
     pub fn restore_scroll(&self, tx: &mut Tx) {
-        if let Some(b) = self.current() {
+        if let Some(b) = self.current().filter(|b| b.rendered) {
+            b.restore_preview(tx);
+        } else if let Some(b) = self.current() {
             let [x, y] = b.scroll.scroll_offset();
             tx.scroll_to_instant(b.scroll_key(), x, y);
         }
@@ -280,6 +287,7 @@ impl State {
             self.show(Screen::Files, tx);
         }
         if let Some(line) = line {
+            self.buffers.open[at].rendered = false;
             self.buffers.open[at].go_to_line(line);
         }
         self.buffers.activate(at, tx);
@@ -307,6 +315,7 @@ impl State {
         let Some(b) = self.buffers.current_mut().filter(|b| b.path == path) else {
             return;
         };
+        b.rendered = false;
         // The text may have changed since it was searched.
         let line = b.line(line);
         let at = |i: usize| line.start + floor(&b.edit.text[line.clone()], i);
@@ -444,7 +453,11 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
         col()
             .key("page")
             .w_full()
-            .child(code.height(height).build(k).key(b.path.clone()))
+            .child(if b.rendered {
+                markdown::view(s, b, height, k)
+            } else {
+                code.height(height).build(k).key(b.path.clone())
+            })
             .children(find::bar(s, k)),
     )
 }

@@ -1,0 +1,583 @@
+//! Markdown files as they read, in place of their source.
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::SystemTime;
+
+use rune::image::Image;
+use rune::{El, ImageCache, ScrollSpec, TextStyle, Tx, col, row};
+use rune_kit::markdown::{Highlight, InputEdit, InputTransform, MissingImage};
+use rune_kit::{Kit, Markdown, MarkdownStyle};
+
+use crate::State;
+use crate::buffers::Buffer;
+use crate::edit::Ask;
+use crate::theme::{self, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+
+const WIDTH: f32 = 780.0;
+
+pub fn is_markdown(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, e)| e.to_lowercase());
+    matches!(
+        extension.as_deref(),
+        Some("md" | "markdown" | "mdown" | "mkd")
+    )
+}
+
+/// The pictures in the files, read once and again when they change.
+#[derive(Default)]
+pub struct Images {
+    cache: RefCell<Option<ImageCache>>,
+    read: RefCell<HashMap<PathBuf, (SystemTime, Image)>>,
+    /// Those that were not decoded yet when they were first asked for.
+    waiting: RefCell<Vec<Image>>,
+}
+
+impl Images {
+    pub fn start(&self, waker: rune::Waker) {
+        self.cache.replace(Some(ImageCache::new(waker)));
+    }
+
+    /// Whether a picture was decoded since this was last asked, so that it can be drawn now.
+    pub fn arrived(&self) -> bool {
+        let mut waiting = self.waiting.borrow_mut();
+        let before = waiting.len();
+        waiting.retain(|image| !image.is_ready());
+        waiting.len() < before
+    }
+
+    fn get(&self, path: &Path) -> Option<Image> {
+        const LIMIT: u64 = 64 << 20;
+        let meta = std::fs::metadata(path).ok()?;
+        let time = meta.modified().ok()?;
+        if let Some((read, image)) = self.read.borrow().get(path)
+            && *read == time
+        {
+            return Some(image.clone());
+        }
+        let small = meta.is_file() && meta.len() <= LIMIT;
+        let bytes = small.then(|| std::fs::read(path).ok()).flatten()?;
+        let image = self.cache.borrow().as_ref()?.load(bytes);
+        if !image.is_ready() {
+            self.waiting.borrow_mut().push(image.clone());
+        }
+        let mut read = self.read.borrow_mut();
+        read.insert(path.to_owned(), (time, image.clone()));
+        Some(image)
+    }
+}
+
+/// Where a link or picture in the file at `from` leads: a path in the folder that is open, unless
+/// it is outside.
+fn resolve(from: &str, to: &str) -> Option<String> {
+    let to = to.split(['#', '?']).next().unwrap_or_default();
+    let to = percent(to);
+    let base = Path::new(from).parent().unwrap_or(Path::new(""));
+    let joined = match to.strip_prefix('/') {
+        Some(from_root) => PathBuf::from(from_root),
+        None => base.join(&to),
+    };
+    let mut out = Vec::new();
+    for part in joined.components() {
+        match part {
+            Component::Normal(part) => out.push(part.to_str()?),
+            Component::ParentDir => {
+                out.pop()?;
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out.join("/"))
+}
+
+/// `text` with its `%20` and the like read.
+fn percent(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = text.as_bytes().iter();
+    while let Some(&b) = bytes.next() {
+        let hex = bytes.as_slice().get(..2).filter(|_| b == b'%');
+        let hex = hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        if hex.is_some() {
+            bytes.nth(1);
+        }
+        out.push(hex.unwrap_or(b));
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// The scheme that `link` names, if any, such as `https:`.
+fn scheme(link: &str) -> Option<&str> {
+    let (scheme, _) = link.split_once(':')?;
+    let ok = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    (!scheme.is_empty() && scheme.chars().all(ok)).then_some(scheme)
+}
+
+/// Goes through the lines of `text` outside fenced code, with where each starts.
+fn prose_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut at = 0;
+    text.split_inclusive('\n').filter_map(move |line| {
+        let start = at;
+        at += line.len();
+        let bare = line.trim_start();
+        let mark = bare.chars().next().filter(|c| "`~".contains(*c));
+        let run = mark.map_or(0, |c| bare.len() - bare.trim_start_matches(c).len());
+        match fence {
+            Some((c, n)) => {
+                if mark == Some(c) && run >= n && bare[run..].trim().is_empty() {
+                    fence = None;
+                }
+                None
+            }
+            None if run >= 3 && !(mark == Some('`') && bare[run..].contains('`')) => {
+                fence = mark.map(|c| (c, run));
+                None
+            }
+            None => Some((start, line)),
+        }
+    })
+}
+
+/// The name that a link to the heading `text` uses, as GitHub makes it.
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ']' && chars.peek() == Some(&'(') {
+            // Where a link leads is no part of its text.
+            chars.by_ref().find(|c| *c == ')');
+        } else if c == ' ' {
+            out.push('-');
+        } else if c.is_alphanumeric() || c == '-' || c == '_' {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Where each heading starts, and the key that finds it.
+fn headings(text: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut seen = HashMap::new();
+    let mut add = |at, title: &str| {
+        let slug = slug(title);
+        let n = seen.entry(slug.clone()).or_insert(0);
+        let key = if *n == 0 { slug } else { format!("{slug}-{n}") };
+        *n += 1;
+        out.push((at, heading_key(&key)));
+    };
+    let mut last: Option<(usize, &str)> = None;
+    for (at, line) in prose_lines(text) {
+        let bare = line.trim();
+        let level = bare.len() - bare.trim_start_matches('#').len();
+        let title = &bare[level..];
+        if (1..=6).contains(&level) && (title.is_empty() || title.starts_with([' ', '\t'])) {
+            add(at, title.trim_end_matches('#'));
+            last = None;
+            continue;
+        }
+        let under = !bare.is_empty() && ["=", "-"].iter().any(|c| bare.replace(c, "").is_empty());
+        if let Some((at, title)) = last.filter(|_| under) {
+            add(at, title);
+        }
+        last = (!bare.is_empty() && !under).then_some((at, bare));
+    }
+    out
+}
+
+fn heading_key(slug: &str) -> String {
+    format!("heading-{slug}")
+}
+
+fn go_to_heading(slug: &str, tx: &mut Tx) {
+    const ABOVE: f32 = 20.0;
+    tx.scroll_key_to(heading_key(slug), ABOVE);
+}
+
+/// The length of the lines between `---` that a file may begin with.
+fn front_matter(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("---\n")?;
+    let end = rest.find("\n---\n").map(|i| i + 5);
+    let end = end.or_else(|| rest.ends_with("\n---").then_some(rest.len()))?;
+    Some(4 + end)
+}
+
+/// A tag at the start of `text`: its name with a slash if it closes, what it says, and its length.
+fn tag(text: &str) -> Option<(String, &str, usize)> {
+    if text.starts_with("<!--") {
+        return Some(("!".into(), "", text.find("-->")? + 3));
+    }
+    let inner = text.strip_prefix('<')?;
+    let slash = usize::from(inner.starts_with('/'));
+    let name = &inner[slash..];
+    let length = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(0);
+    let mut quote = None;
+    let end = inner.char_indices().find(|(_, c)| {
+        match quote {
+            Some(q) if *c == q => quote = None,
+            None if "\"'".contains(*c) => quote = Some(*c),
+            _ => {}
+        }
+        *c == '>' && quote.is_none()
+    });
+    let end = end?.0;
+    // `<https://…>` is no tag, nor is `<T>` of any interest.
+    let after = name[length..].chars().next()?;
+    (length > 0 && (after.is_whitespace() || "/>".contains(after))).then(|| {
+        let name = inner[..slash + length].to_lowercase();
+        (name, &inner[slash + length..end], end + 2)
+    })
+}
+
+fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attributes;
+    while let Some(at) = rest.find('=') {
+        let key = rest[..at].trim().rsplit(char::is_whitespace).next()?;
+        let value = rest[at + 1..].trim_start();
+        let (value, after) = match value.chars().next()? {
+            q @ ('"' | '\'') => value[1..].split_once(q)?,
+            _ => value.split_once(char::is_whitespace).unwrap_or((value, "")),
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Rewrites the HTML that Markdown files tend to hold as Markdown, since Rune leaves HTML out.
+fn html(text: &str) -> Vec<InputEdit> {
+    let mut edits = Vec::new();
+    let mut links = Vec::new();
+    // Up to here, a comment or tag that spans lines was dealt with.
+    let mut done = 0;
+    for (start, line) in prose_lines(text) {
+        let mut at = start.max(done);
+        let end = start + line.len();
+        // Indentation in front of a tag would make what is left a code block.
+        let mut only_tags = true;
+        while at < end {
+            let rest = &text[at..end];
+            let ticks = rest.len() - rest.trim_start_matches('`').len();
+            if ticks > 0 {
+                let close = rest[ticks..].find(&rest[..ticks]);
+                at += close.map_or(ticks, |i| 2 * ticks + i);
+                only_tags = false;
+                continue;
+            }
+            let Some((name, attributes, length)) = tag(&text[at..]) else {
+                let c = rest.chars().next().map_or(1, char::len_utf8);
+                only_tags &= rest.starts_with([' ', '\t']);
+                at += c;
+                continue;
+            };
+            let with = match name.as_str() {
+                "img" => attribute(attributes, "src").map(|src| {
+                    let alt = attribute(attributes, "alt").unwrap_or_default();
+                    let width = attribute(attributes, "width");
+                    let width = width.and_then(|w| w.trim_end_matches("px").parse::<u32>().ok());
+                    let width = width.map_or(String::new(), |w| format!("#width={w}"));
+                    format!("![{}](<{src}{width}>)", alt.replace(['[', ']'], ""))
+                }),
+                "a" => {
+                    let to = attribute(attributes, "href").unwrap_or_default();
+                    links.push(to);
+                    Some(if to.is_empty() { "" } else { "[" }.to_owned())
+                }
+                "/a" => Some(match links.pop() {
+                    Some(to) if !to.is_empty() => format!("](<{to}>)"),
+                    _ => String::new(),
+                }),
+                "br" => Some("\\\n".into()),
+                "hr" => Some("\n\n---\n\n".into()),
+                "b" | "strong" | "/b" | "/strong" => Some("**".into()),
+                "i" | "em" | "/i" | "/em" => Some("*".into()),
+                "code" | "/code" | "kbd" | "/kbd" => Some("`".into()),
+                "summary" => Some("\n\n**".into()),
+                "/summary" => Some("**\n\n".into()),
+                "li" => Some("\n- ".into()),
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    let level = name[1..].parse().unwrap_or(1);
+                    Some(format!("\n\n{} ", "#".repeat(level)))
+                }
+                "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" | "/p" | "/div" | "/center"
+                | "/details" | "/ul" | "/ol" => Some("\n\n".into()),
+                "!" | "p" | "div" | "center" | "details" | "ul" | "ol" | "/li" | "span"
+                | "/span" | "sub" | "/sub" | "sup" | "/sup" | "picture" | "/picture" | "source"
+                | "small" | "/small" => Some(String::new()),
+                _ => None,
+            };
+            if let Some(with) = with {
+                let from = if only_tags { start.max(done) } else { at };
+                edits.push(InputEdit::new(from..at + length, with));
+                done = at + length;
+            } else {
+                only_tags = false;
+            }
+            at += length;
+        }
+    }
+    edits
+}
+
+fn transform(text: &str) -> InputTransform {
+    let front = front_matter(text).map(|n| text[..n].to_owned());
+    let key = front.clone();
+    InputTransform::new(move |part| {
+        let Some(front) = front.as_deref().filter(|f| part.starts_with(f)) else {
+            return html(part);
+        };
+        let close = front.trim_end().len() - 3;
+        let mut edits = vec![
+            InputEdit::new(0..3, "```yaml"),
+            InputEdit::new(close..close + 3, "```"),
+        ];
+        edits.extend(html(&part[front.len()..]).into_iter().map(|e| {
+            let range = e.range.start + front.len()..e.range.end + front.len();
+            InputEdit::new(range, e.replacement)
+        }));
+        edits
+    })
+    .key(key)
+}
+
+fn style(k: &Kit) -> MarkdownStyle {
+    let font = |size: f32, line_height: f32, weight: f32| TextStyle {
+        size,
+        line_height,
+        weight,
+        ..k.ty.ui
+    };
+    let sizes = [
+        (26.0, 34.0),
+        (20.0, 28.0),
+        (17.0, 25.0),
+        (15.0, 23.0),
+        (14.0, 22.0),
+        (14.0, 22.0),
+    ];
+    let code = TextStyle {
+        size: 12.5,
+        line_height: 19.0,
+        ..theme::code_font(k)
+    };
+    let style = MarkdownStyle::from_kit(k)
+        .text(hex(TEXT))
+        .muted(hex(MUTED))
+        .body_font(font(14.0, 23.0, 400.0))
+        .code_block_font(code)
+        .code_block(hex(PANEL), hex(SEPARATOR))
+        .inline_code_bg(hex("#262626"))
+        .link(hex(MODIFIED))
+        .rule(hex(SEPARATOR))
+        .syntax_theme(theme::syntax(k));
+    let style = (1..)
+        .zip(sizes)
+        .fold(style, |style, (level, (size, line_height))| {
+            style
+                .heading_font(level, font(size, line_height, 600.0))
+                .heading_level_color(level, hex(if level == 6 { MUTED } else { TEXT }))
+        });
+    style
+        .heading_rule(1, hex(SEPARATOR), 8.0)
+        .heading_rule(2, hex(SEPARATOR), 6.0)
+}
+
+/// Where a file is scrolled to while it shows as it reads.
+#[derive(Clone, Default)]
+pub struct Scroll(Rc<Cell<f32>>);
+
+pub fn scroll_key(path: &str) -> String {
+    format!("preview {path}")
+}
+
+impl Buffer {
+    pub fn restore_preview(&self, tx: &mut Tx) {
+        tx.scroll_to_instant(scroll_key(&self.path), 0.0, self.preview_scroll.0.get());
+    }
+}
+
+/// The file `b` as it reads.
+pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
+    let text = &b.edit.text;
+    let selected = b.edit.range();
+    let marks = s.buffers.marks.found(selected);
+    let marks = marks.map(|(hit, on)| (vec![hit], Highlight::new().current_match(on)));
+    let (images, root, from) = (s.images.clone(), s.edits.root.clone(), b.path.clone());
+    let page = Markdown::new(text.as_str())
+        .style(style(k))
+        .block_keys(headings(text))
+        .input_transform(transform(text))
+        .highlights(marks)
+        .images(move |src| {
+            // Fetching one would tell its server that the file was opened.
+            let local = scheme(src).is_none() && !src.starts_with("//");
+            let path = local.then(|| resolve(&from, src)).flatten()?;
+            images.get(&root.join(path))
+        })
+        .image_frame(|el, frame| {
+            let asked = frame.src.rsplit_once("#width=");
+            let asked = asked.and_then(|(_, w)| w.parse::<f32>().ok());
+            let own = frame.image.intrinsic_size().map(|[w, _]| w);
+            match asked.or(own) {
+                Some(width) => row().w_full().child(el.max_w(width)),
+                None => el,
+            }
+        })
+        .missing_image(MissingImage::AltText)
+        .on_link_tx(|s: &mut State, link, tx| s.follow(link, tx))
+        .tasks_read_only()
+        .selectable(true)
+        .scroll_wide(true)
+        .build(k)
+        .key("text");
+    let scroll = b.preview_scroll.clone();
+    col()
+        .key(scroll_key(&b.path))
+        .w_full()
+        .h(height)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(move |at| scroll.0.set(at.offset[1]))
+        .role("document")
+        .label(b.path.clone())
+        .child(
+            col()
+                .w_full()
+                .px(40.0)
+                .pt(28.0)
+                .pb(80.0)
+                .items_center()
+                .child(page.w_full().max_w(WIDTH)),
+        )
+}
+
+impl State {
+    /// Shows the open Markdown file as it reads, or its source.
+    pub fn preview(&mut self, on: bool, tx: &mut Tx) {
+        let Some(b) = self.buffers.current_mut().filter(|b| is_markdown(&b.path)) else {
+            return;
+        };
+        b.rendered = on;
+        self.buffers.restore_scroll(tx);
+        if !on {
+            self.buffers.focus();
+        }
+    }
+
+    /// Goes where a link in the open file leads.
+    fn follow(&mut self, link: &str, tx: &mut Tx) {
+        let Some(from) = self.buffers.current().map(|b| b.path.clone()) else {
+            return;
+        };
+        if let Some(scheme) = scheme(link) {
+            if matches!(scheme, "http" | "https" | "mailto") {
+                let _ = tx.open_url(link);
+            }
+            return;
+        }
+        let heading = link.split_once('#').map(|(_, h)| percent(h));
+        if link.starts_with('#') {
+            go_to_heading(&heading.unwrap_or_default().to_lowercase(), tx);
+            return;
+        }
+        let path = resolve(&from, link).filter(|p| self.edits.root.join(p).is_file());
+        let Some(path) = path else {
+            let message = format!("{link} is not a file in this folder.");
+            self.edits.ask = Some(Ask::Notice("Can\u{2019}t follow this link", message));
+            return;
+        };
+        let line = heading
+            .as_deref()
+            .and_then(|h| h.strip_prefix('L')?.parse().ok());
+        self.open(&path, line, true, tx);
+        if is_markdown(&path)
+            && line.is_none()
+            && self.buffers.current().is_some_and(|b| b.path == path)
+        {
+            self.preview(true, tx);
+            if let Some(heading) = heading {
+                go_to_heading(&heading.to_lowercase(), tx);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(text: &str) -> String {
+        let mut out = text.to_owned();
+        for e in html(text).into_iter().rev() {
+            out.replace_range(e.range, &e.replacement);
+        }
+        out
+    }
+
+    #[test]
+    fn links_stay_in_the_folder() {
+        let to = |from, to| resolve(from, to);
+        assert_eq!(
+            to("docs/a.md", "b%20c.md#x").as_deref(),
+            Some("docs/b c.md")
+        );
+        assert_eq!(
+            to("docs/a.md", "../src/./x.rs").as_deref(),
+            Some("src/x.rs")
+        );
+        assert_eq!(to("docs/a.md", "/x.png").as_deref(), Some("x.png"));
+        assert_eq!(to("docs/a.md", "../../x"), None);
+        assert_eq!(scheme("https://a"), Some("https"));
+        assert_eq!(scheme("a/b:c"), None);
+    }
+
+    #[test]
+    fn names_headings_as_github_does() {
+        let text = "# The `code` & [link](to/x)\n```\n# not one\n```\nTitle\n---\n## Same\n## Same ##\n#no\n";
+        let got = headings(text);
+        let keys: Vec<_> = got.iter().map(|h| h.1.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "heading-the-code--link",
+                "heading-title",
+                "heading-same",
+                "heading-same-1"
+            ]
+        );
+        assert!(text[got[1].0..].starts_with("Title"));
+    }
+
+    #[test]
+    fn reads_html_as_markdown() {
+        assert_eq!(
+            apply("<p align=\"center\">\n    <img width='90' src=\"a b.png\" alt=\"[x]\">\n</p>\n"),
+            "\n![x](<a b.png#width=90>)\n\n\n\n"
+        );
+        assert_eq!(
+            apply("<a href=\"x\"><b>y</b></a> <br/>"),
+            "[**y**](<x>) \\\n"
+        );
+        assert_eq!(apply("a <!-- b\nc --> d"), "a  d");
+        for same in [
+            "`<b>` Vec<T> <https://a> 1 < 2",
+            "```\n<b>\n```\n",
+            "<unknown>",
+        ] {
+            assert_eq!(apply(same), same);
+        }
+    }
+
+    #[test]
+    fn finds_front_matter() {
+        assert_eq!(front_matter("---\na: b\n---\nc"), Some(13));
+        assert_eq!(front_matter("---\na: b\n---"), Some(12));
+        assert_eq!(front_matter("---\na\n"), None);
+        assert_eq!(front_matter("a\n---\nb\n---\n"), None);
+    }
+}

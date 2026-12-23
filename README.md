@@ -28,6 +28,7 @@ just bench ~/some/repo
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file, next, previous |
 | Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
+| Cmd-Shift-V | Show a Markdown file as it reads, or its source |
 | Cmd-B | Show or hide the sidebar |
 | Cmd-S, Cmd-Option-S | Save the file being edited, or all of them |
 | Cmd-W | Close the tab |
@@ -61,6 +62,16 @@ become of it; replace one, a file's, or with Cmd-Enter all.
   line break and a tab, and `$$` and `\\` for the signs themselves.
 - Replacing in 3,000 files takes several seconds, as each is flushed to disk.
 
+## Markdown
+
+The preview shows unsaved text too, with tables, coloured code and Mermaid diagrams. Links lead to
+files, lines and headings in the folder, or to the browser. Cmd-F works in it.
+
+- Pictures from the web are not fetched, as that would tell their server that the file was opened:
+  their description shows instead. Those in the folder can be PNG, JPEG, GIF, WebP or SVG.
+- Rune leaves HTML out. The tags that READMEs tend to use are read as Markdown; others are dropped,
+  and so is centring.
+
 ## Source control
 
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
@@ -72,8 +83,7 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
 - Git runs the repository's hooks, and what it says when a commit fails is shown.
 
-Not there yet: pushing and pulling, a terminal, finding text inside the diff, and rendering
-Markdown.
+Not there yet: pushing and pulling, a terminal, and finding text inside the diff.
 
 ## Measurements
 

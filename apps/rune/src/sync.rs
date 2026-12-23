@@ -31,6 +31,7 @@ impl State {
     pub fn start(&mut self, waker: rune::Waker) {
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
+        self.images.start(waker.clone());
         if self.error.is_none() {
             let root = self.edits.root.clone();
             self.worker = Some(Worker::start(root, self.edits.git, waker));
@@ -39,7 +40,7 @@ impl State {
 
     /// Takes in what was done in the background. Says whether anything was.
     pub fn poll(&mut self) -> bool {
-        let mut any = self.poll_search();
+        let mut any = self.poll_search() | self.images.arrived();
         while let Some(answer) = self.worker.as_ref().and_then(Worker::answer) {
             any = true;
             match answer {
