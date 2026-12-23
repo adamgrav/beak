@@ -28,3 +28,16 @@ bench repo=".": web
 icons:
     node scripts/icons.mjs
     cargo fmt
+
+# Build the native macOS app icon from its vector master
+app-icon:
+    #!/bin/sh
+    set -eu
+    assets=apps/rune/assets
+    icons=target/Carbon.iconset
+    mkdir -p "$icons"
+    for size in 16 32 128 256 512; do
+        resvg --width "$size" "$assets/Carbon.svg" "$icons/icon_${size}x${size}.png"
+        resvg --width "$((size * 2))" "$assets/Carbon.svg" "$icons/icon_${size}x${size}@2x.png"
+    done
+    iconutil -c icns "$icons" -o "$assets/Carbon.icns"

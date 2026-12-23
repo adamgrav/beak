@@ -16,6 +16,7 @@
           rustfmt
           clippy
           just
+          resvg
           nixfmt
           nodejs
           python3
