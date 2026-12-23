@@ -1,21 +1,25 @@
 //! Markdown files as they read, in place of their source.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
 use rune::image::Image;
 use rune::{El, ImageCache, ScrollSpec, TextStyle, Tx, col, row};
-use rune_kit::markdown::{Highlight, InputEdit, InputTransform, MissingImage};
-use rune_kit::{Kit, Markdown, MarkdownStyle};
+use rune_kit::markdown::{Dialect, Highlight, InputEdit, InputTransform, MissingImage, Rendered};
+use rune_kit::{CopyButton, CopyButtonState, Kit, Markdown, MarkdownStyle};
 
 use crate::State;
-use crate::buffers::{As, Buffer};
+use crate::buffers::{As, Buffer, TABS_H, floor};
 use crate::edit::Ask;
+use crate::live;
 use crate::theme::{self, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 
 pub const WIDTH: f32 = 780.0;
+/// Where the page begins in the window.
+const TOP: f32 = crate::BAR_H + TABS_H;
 
 pub fn is_markdown(path: &str) -> bool {
     let extension = path.rsplit_once('.').map(|(_, e)| e.to_lowercase());
@@ -191,6 +195,72 @@ fn headings(text: &str) -> Vec<(usize, String)> {
 
 fn heading_key(slug: &str) -> String {
     format!("heading-{slug}")
+}
+
+fn block_key(at: usize) -> String {
+    format!("block-{at}")
+}
+
+/// Where each of `blocks` starts, and the key that finds it.
+fn block_keys(text: &str, blocks: &[usize]) -> Vec<(usize, String)> {
+    let mut keys = headings(text);
+    keys.extend(blocks.iter().map(|at| (*at, block_key(*at))));
+    keys
+}
+
+/// Where in `text` the character at `offset` of what an element shows is from. `nth` tells it
+/// from others in `block` that show the same.
+fn source_of(
+    text: &str,
+    block: Range<usize>,
+    shown: &str,
+    nth: usize,
+    offset: usize,
+) -> Option<usize> {
+    let page = Rendered::new_with_transform(text, Dialect::new(), &transform(text));
+    let source = |i: usize, range| page.source_ranges(text, i, range).into_iter().next();
+    let mut found = page.texts().enumerate().filter_map(|(i, whole)| {
+        let first = whole.chars().next()?.len_utf8();
+        let within = block.contains(&source(i, 0..first)?.start);
+        let at = within.then(|| whole.find(shown.trim_end())).flatten()?;
+        Some((i, whole, at))
+    });
+    let (i, whole, at) = found.nth(nth)?;
+    let at = floor(whole, at + offset);
+    match whole[at..].chars().next() {
+        Some(c) => source(i, at..at + c.len_utf8()).map(|r| r.start),
+        None => {
+            let last = whole.chars().next_back()?.len_utf8();
+            source(i, at - last..at).map(|r| r.end)
+        }
+    }
+}
+
+/// The code blocks' copy buttons.
+#[derive(Clone, Default)]
+pub struct Copies {
+    state: CopyButtonState,
+    /// The block copied last.
+    last: usize,
+}
+
+impl Copies {
+    fn copied(&self) -> Option<usize> {
+        self.state.is_copied().then_some(self.last)
+    }
+
+    /// Copies `source`, the code of block `i`.
+    pub fn button(&self, i: usize, source: &str, k: &Kit) -> El {
+        let source = source.to_owned();
+        CopyButton::on_press_tx(move |s: &mut State, tx| {
+            s.copies.last = i;
+            tx.copy(source.clone());
+            s.copies.state.trigger_tx(CopyButton::DEFAULT_DURATION, tx);
+        })
+        .copied(self.copied() == Some(i))
+        .label("Copy code")
+        .build(k)
+    }
 }
 
 fn go_to_heading(slug: &str, tx: &mut Tx) {
@@ -409,9 +479,10 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
     let marks = s.buffers.marks.found(selected);
     let marks = marks.map(|(hit, on)| (vec![hit], Highlight::new().current_match(on)));
     let (images, root, from) = (s.images.clone(), s.edits.root.clone(), b.path.clone());
+    let (copies, kit) = (s.copies.clone(), k.clone());
     let page = Markdown::new(text.as_str())
         .style(style(k))
-        .block_keys(headings(text))
+        .block_keys(block_keys(text, &b.live.page(text, k).blocks))
         .input_transform(transform(text))
         .highlights(marks)
         .images(move |src| {
@@ -430,6 +501,16 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             }
         })
         .missing_image(MissingImage::AltText)
+        .code_frame(move |card, code| {
+            let source = code.source.trim_end_matches('\n');
+            let button = copies.button(code.index, source, &kit);
+            col()
+                .key(format!("code-{}", code.index))
+                .w_full()
+                .child(card)
+                .child(button.pin(None, Some(6.0), Some(6.0), None))
+        })
+        .code_frame_key(s.copies.copied())
         .on_link_tx(|s: &mut State, link, tx| s.follow(link, tx))
         .tasks_read_only()
         .selectable(true)
@@ -445,6 +526,7 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             stick_bottom: false,
         })
         .on_scroll_offset(move |at| scroll.0.set(at.offset[1]))
+        .on_double_press(|s: &mut State, tx: &mut Tx| s.edit_here(tx))
         .role("document")
         .label(b.path.clone())
         .child(
@@ -470,6 +552,87 @@ impl State {
         self.buffers.restore_scroll(tx);
         if shown != As::Page {
             self.buffers.focus();
+        }
+    }
+
+    /// Edits the page where it was pressed, which stays where it is.
+    fn edit_here(&mut self, tx: &mut Tx) {
+        let Some(b) = self.buffers.current().filter(|b| b.locked.is_none()) else {
+            return;
+        };
+        let Some(point) = tx.press_point() else {
+            return;
+        };
+        let (x, y, path) = (point.window_x, point.window_y, b.path.clone());
+        tx.text_at_in(
+            scroll_key(&path),
+            x,
+            y,
+            true,
+            move |_: &mut State, hit, tx| {
+                let Some(hit) = hit else { return };
+                tx.read_elements(move |s: &mut State, all, tx| {
+                    let k = theme::kit();
+                    let Some(b) = s.buffers.current_mut().filter(|b| b.path == path) else {
+                        return;
+                    };
+                    let text = &b.edit.text;
+                    let page = b.live.page(text, &k);
+                    let keys = block_keys(text, &page.blocks);
+                    let parts: Vec<&str> = hit.path().split('/').collect();
+                    let key = keys.iter().find(|(_, key)| parts.contains(&key.as_str()));
+                    let start = key.map_or(0, |(at, _)| *at);
+                    let next = page.blocks.iter().find(|at| **at > start);
+                    let end = next
+                        .copied()
+                        .filter(|_| key.is_some())
+                        .unwrap_or(text.len());
+                    let element = all.iter().find(|e| e.path == hit.path());
+                    let at = element.and_then(|e| e.text.as_deref()).and_then(|shown| {
+                        let before = all.iter().take_while(|e| e.path != hit.path());
+                        let same = before.filter(|e| {
+                            e.text.as_deref() == Some(shown)
+                                && key.is_none_or(|(_, k)| e.path.split('/').any(|p| p == k))
+                        });
+                        source_of(text, start..end, shown, same.count(), hit.offset())
+                    });
+                    b.shown = As::Live;
+                    b.edit.set_caret(at.unwrap_or(start));
+                    b.edit.focused = true;
+                    // About there until it is laid out, and exactly then.
+                    let key = live::scroll_key(&b.path);
+                    tx.scroll_to_instant(key.clone(), 0.0, b.preview_scroll.0.get());
+                    let place = [live::PLACE];
+                    tx.read_highlights_after_layout(
+                        key.clone(),
+                        place,
+                        move |_: &mut State, at, tx| {
+                            if let Some(Some(place)) = at.highlights.first() {
+                                let [_, top, _, height] = place.viewport_rect;
+                                let by = top + height / 2.0 - (y - TOP);
+                                tx.scroll_to_instant(key, 0.0, (at.scroll_offset[1] + by).max(0.0));
+                            }
+                        },
+                    );
+                });
+            },
+        );
+    }
+
+    /// Shows the page being edited as it reads, at the same place.
+    pub fn read_here(&mut self, tx: &mut Tx) {
+        let y = tx.input_caret("text").map_or(TOP, |[_, y, ..]| y);
+        self.show_as(As::Page, tx);
+        let Some(b) = self.buffers.current_mut() else {
+            return;
+        };
+        b.edit.focused = false;
+        let (text, at) = (&b.edit.text, b.edit.range().0);
+        let page = b.live.page(text, &theme::kit());
+        let block = page.blocks.iter().rev().find(|start| **start <= at);
+        let keys = block_keys(text, &page.blocks);
+        if let Some((_, key)) = keys.into_iter().find(|(start, _)| Some(start) == block) {
+            tx.scroll_key_to(key, y - TOP);
         }
     }
 
@@ -575,6 +738,19 @@ mod tests {
         ] {
             assert_eq!(apply(same), same);
         }
+    }
+
+    #[test]
+    fn finds_where_shown_text_is_from() {
+        let text = "# One *two*\n\n- same **x**\n- same **x**\n\nsame x\n";
+        let list = text.find("- same").unwrap();
+        let end = text.find("\n\nsame").unwrap();
+        let find = |block, nth, offset| source_of(text, block, "same x", nth, offset);
+        assert_eq!(source_of(text, 0..list, "One two", 0, 4), Some(7));
+        assert_eq!(find(list..end, 0, 5), Some(list + 9));
+        assert_eq!(find(list..end, 1, 0), text.rfind("- same").map(|i| i + 2));
+        assert_eq!(find(end..text.len(), 0, 6), Some(text.len() - 1));
+        assert_eq!(find(0..list, 0, 0), None);
     }
 
     #[test]

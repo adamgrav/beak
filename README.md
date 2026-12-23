@@ -102,6 +102,9 @@ become of it; replace one, a file's, or with Cmd-Enter all.
 
 ## Markdown
 
+A Markdown file opens as it reads. Double-click in it to edit it there, and press Escape to go back.
+Code blocks have a button that copies them; while editing a long file, only those near the caret do.
+
 Live edits a file as it reads. It hides marks like `**` until the caret is at them, and changes
 nothing you don't type. Return goes on with a list and Tab moves an item in. Tables, images and HTML
 show as their source, and links can't be followed there yet.

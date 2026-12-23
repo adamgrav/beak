@@ -53,7 +53,11 @@ impl Buffer {
             locked,
             preview,
             scroll: CodeLayoutHandle::new(),
-            shown: As::Source,
+            shown: match (markdown::is_markdown(path), text.trim().is_empty()) {
+                (false, _) => As::Source,
+                (true, true) => As::Live,
+                (true, false) => As::Page,
+            },
             preview_scroll: markdown::Scroll::default(),
             live: live::Cache::default(),
             live_scroll: Rc::default(),
@@ -135,7 +139,7 @@ impl Buffer {
 }
 
 /// The last character boundary of `text` at or before `at`.
-fn floor(text: &str, at: usize) -> usize {
+pub fn floor(text: &str, at: usize) -> usize {
     let mut at = at.min(text.len());
     while !text.is_char_boundary(at) {
         at -= 1;

@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use rune::{
-    El, Key, KeyEvent, LineFill, LineLayout, ScrollSpec, Span, TextEdit, TextStyle, Tx, col,
-    text_input,
+    El, Key, KeyEvent, LineFill, LineLayout, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle,
+    Tx, col, text_input,
 };
 use rune_kit::Kit;
 use rune_kit::headless::TextField;
@@ -40,12 +40,16 @@ struct Mark {
 
 /// How a text looks, whatever is selected.
 #[derive(Default)]
-struct Page {
+pub struct Page {
     text: String,
     marks: Vec<Mark>,
     spans: Vec<Span>,
     fills: Vec<LineFill>,
     lines: Vec<LineLayout>,
+    /// The code in each fenced block.
+    code: Vec<Range<usize>>,
+    /// Where each block of the page starts.
+    pub blocks: Vec<usize>,
 }
 
 /// The page last drawn, for as long as the text stays the same.
@@ -53,7 +57,7 @@ struct Page {
 pub struct Cache(RefCell<Rc<Page>>);
 
 impl Cache {
-    fn page(&self, text: &str, k: &Kit) -> Rc<Page> {
+    pub fn page(&self, text: &str, k: &Kit) -> Rc<Page> {
         if self.0.borrow().text != text {
             self.0.replace(Rc::new(Page::new(text, k)));
         }
@@ -154,6 +158,9 @@ impl Page {
                     page.element(&closed, quoted, k);
                 }
                 continue;
+            }
+            if open.is_empty() {
+                page.page.blocks.push(line_start(text, range.start));
             }
             if let Some(o) = open.last_mut() {
                 let from = o.inner.as_ref().map_or(range.start, |i| i.start);
@@ -385,6 +392,9 @@ impl Reader<'_> {
         let end = if closed { last.start } else { range.end };
         let inner = (first.end + 1).min(end)..end;
         let colors = Highlighter::builtin().highlight(lang, &self.text[inner.clone()]);
+        if !self.text[inner.clone()].trim().is_empty() {
+            self.page.code.push(inner.clone());
+        }
         self.code(range.clone(), None, k);
         self.page
             .spans
@@ -461,6 +471,9 @@ fn match_key(i: usize) -> String {
 }
 
 /// Scrolls to match `i` of the search in the file at `path`, if it is out of sight.
+/// What finds the caret's place.
+pub const PLACE: &str = "place";
+
 pub fn reveal(path: &str, i: usize, tx: &mut Tx) {
     tx.scroll_center_highlight_unless_visible_in(scroll_key(path), "text", match_key(i));
 }
@@ -472,6 +485,14 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
     let (gone, shown_as) = page.hidden(selected);
     let found = s.buffers.marks.found(b.edit.range()).enumerate();
     let found = found.map(|(i, (hit, on))| k.find_highlight(hit, on).key(match_key(i)));
+    let spot = |at: usize, key: String| {
+        let end = b.edit.text[at..]
+            .chars()
+            .next()
+            .map_or(at, |c| at + c.len_utf8());
+        TextHighlight::new(at..end, hex(TEXT).alpha(0.0)).key(key)
+    };
+    let caret = spot(b.edit.range().0, PLACE.to_owned());
     let style = TextStyle {
         size: 14.0,
         line_height: 23.0,
@@ -492,11 +513,25 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         .line_layouts(page.lines.clone())
         .line_fills(page.fills.iter().copied())
         .spans(page.spans.clone())
-        .text_highlights(found)
+        .text_highlights(found.chain([caret]))
         .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit));
+    // Each hangs from the line of its fence, taking next to no room of its own.
+    // Rune takes longer over each the longer the text, so a long one has only those by the caret.
+    const ROOM: usize = 1 << 20;
+    let mut code: Vec<_> = page.code.iter().enumerate().collect();
+    let at = b.edit.range().0;
+    code.sort_by_key(|(_, code)| code.start.abs_diff(at).min(code.end.abs_diff(at)));
+    code.truncate((ROOM / b.edit.text.len().max(1)).max(1));
+    let area = code.into_iter().fold(area, |area, (i, code)| {
+        let source = b.edit.text[code.clone()].trim_end_matches('\n');
+        let button = s.copies.button(i, source, k);
+        let button = button.pin(None, Some(-20.0), Some(6.0), None);
+        let hung = col().key(format!("copy-{i}")).child(button);
+        area.line_widget(code.start - 1, 0.5, hung)
+    });
     let area = TextField::wrap(area)
         .read_only(b.locked.is_some())
-        .on_key(|s: &mut State, ev, _| s.live_key(ev))
+        .on_key(|s: &mut State, ev, tx| s.live_key(ev, tx))
         .on_change(|s: &mut State, _: &mut Tx| s.typed())
         .build();
     let scroll = b.live_scroll.clone();
@@ -581,8 +616,12 @@ fn indent(edit: &mut TextEdit, out: bool) -> bool {
 }
 
 impl State {
-    fn live_key(&mut self, ev: &KeyEvent) -> bool {
+    fn live_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let m = ev.mods;
+        if ev.key == Key::Escape && !self.find.open {
+            self.read_here(tx);
+            return true;
+        }
         let Some(b) = self.buffers.current_mut().filter(|b| b.locked.is_none()) else {
             return false;
         };
