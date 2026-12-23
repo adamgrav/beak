@@ -140,6 +140,11 @@ There are pages to try in [examples/markdown](examples/markdown).
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
 stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
 
+Page, at the top right, shows changed Markdown files as they read, with the words, table cells and
+checkboxes that changed marked. Source shows their lines again.
+
+- Pages are only to read: the button in a file's header opens it to edit. Finding skips them. Images,
+  diagrams and HTML that changed show whole, the old above the new.
 - The diff lists staged changes first. They can't be edited there: a double click opens the file.
 - Finding looks through the lines on show: not in folds and collapsed files, and up to 10,000
   matches. A match in a long line may be past the edge, as the diff can't be scrolled to it.

@@ -10,7 +10,7 @@ use rune::{El, ElementInfo, ImageCache, TextHit, TextStyle, Tx, col, el, row};
 use rune_kit::markdown::{Dialect, InputEdit, InputTransform, MissingImage, Rendered};
 use rune_kit::{CopyButton, CopyButtonState, Kit, Markdown, MarkdownStyle, Preview};
 
-use crate::buffers::{As, Buffer, floor};
+use crate::buffers::{As, floor};
 use crate::edit::Ask;
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{State, live};
@@ -426,6 +426,16 @@ fn transform(text: &str) -> InputTransform {
     .key(key)
 }
 
+/// The size and line height of each level of heading.
+pub const HEADINGS: [(f32, f32); 6] = [
+    (26.0, 34.0),
+    (20.0, 28.0),
+    (17.0, 25.0),
+    (15.0, 23.0),
+    (14.0, 22.0),
+    (14.0, 22.0),
+];
+
 pub fn style(k: &Kit) -> MarkdownStyle {
     let font = |size: f32, line_height: f32, weight: f32| TextStyle {
         size,
@@ -433,14 +443,6 @@ pub fn style(k: &Kit) -> MarkdownStyle {
         weight,
         ..k.ty.ui
     };
-    let sizes = [
-        (26.0, 34.0),
-        (20.0, 28.0),
-        (17.0, 25.0),
-        (15.0, 23.0),
-        (14.0, 22.0),
-        (14.0, 22.0),
-    ];
     let code = TextStyle {
         size: 12.5,
         line_height: 19.0,
@@ -473,7 +475,7 @@ pub fn style(k: &Kit) -> MarkdownStyle {
         )
         .syntax_theme(theme::syntax(k));
     let style = (1..)
-        .zip(sizes)
+        .zip(HEADINGS)
         .fold(style, |style, (level, (size, line_height))| {
             style
                 .heading_font(level, font(size, line_height, 600.0))
@@ -484,9 +486,9 @@ pub fn style(k: &Kit) -> MarkdownStyle {
         .heading_rule(2, hex(SEPARATOR), 6.0)
 }
 
-/// `text`, from the file in `b`, as it reads.
-pub fn reader(s: &State, b: &Buffer, text: &str, k: &Kit) -> Markdown {
-    let (images, root, from) = (s.images.clone(), s.edits.root.clone(), b.path.clone());
+/// `text`, from the file at `path`, as it reads.
+pub fn reader(s: &State, path: &str, text: &str, k: &Kit) -> Markdown {
+    let (images, root, from) = (s.images.clone(), s.edits.root.clone(), path.to_owned());
     let (copies, kit) = (s.copies.clone(), k.clone());
     Markdown::new(text)
         .style(style(k))

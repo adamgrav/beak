@@ -13,7 +13,9 @@ mod icons;
 mod lang;
 mod live;
 mod markdown;
+mod pages;
 mod palette;
+mod prose;
 mod replace;
 mod search;
 mod sidebar;
@@ -87,6 +89,8 @@ struct State {
     statuses: Rc<BTreeMap<String, Status>>,
     buffers: Buffers,
     copies: markdown::Copies,
+    /// The Markdown files of the diff as they read.
+    pages: pages::Pages,
     /// The picture that is shown large.
     enlarged: Option<(rune::image::Image, String)>,
     zoom: rune_kit::ImageZoom,
@@ -136,6 +140,7 @@ impl State {
             statuses: Rc::default(),
             buffers: Buffers::default(),
             copies: markdown::Copies::default(),
+            pages: pages::Pages::default(),
             enlarged: None,
             zoom: rune_kit::ImageZoom::new(),
             images: Rc::default(),
@@ -401,7 +406,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted))
         .child(row().grow(1.0));
     let bar = match (s.screen, s.buffers.current()) {
-        (Screen::Changes, _) => bar.child(modes(s, &k)),
+        (Screen::Changes, _) => bar
+            .children(s.has_pages().then(|| {
+                let show = |on| move |s: &mut State, _: &mut Tx| s.show_pages(on);
+                switch("Markdown")
+                    .child(choice("Source", !s.pages.on, &k, show(false)))
+                    .child(choice("Page", s.pages.on, &k, show(true)))
+            }))
+            .child(modes(s, &k)),
         (_, Some(b)) => bar
             .child(
                 text(files::shown(&b.path).to_owned())

@@ -120,10 +120,11 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
                 None => {
                     let source = format!("{}\n\n{}", alone(&source), shown.names);
                     let style = markdown::style(k).body_font(font);
-                    col()
-                        .min_w(0.0)
-                        .shrink()
-                        .child(markdown::reader(s, b, &source, k).style(style).build(k))
+                    col().min_w(0.0).shrink().child(
+                        markdown::reader(s, &b.path, &source, k)
+                            .style(style)
+                            .build(k),
+                    )
                 }
             };
             let sides = [

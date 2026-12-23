@@ -211,6 +211,7 @@ impl State {
                 self.diff.set_collapsed(i, true);
             }
         }
+        self.keep_pages();
         // Rune goes on editing a file whose text came back the same, wherever it is now.
         if let Some(file) = self.diff.editing() {
             if self.is_live(file) {

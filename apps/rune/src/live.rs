@@ -1136,7 +1136,7 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         let table = d.table.then(|| cells::view(s, b, &shown, k)).flatten();
         let is_table = table.is_some();
         let reads = table.unwrap_or_else(|| {
-            let reads = markdown::reader(s, b, &source, k);
+            let reads = markdown::reader(s, &b.path, &source, k);
             let reads = if b.locked.is_none() {
                 reads.on_task_tx(move |s: &mut State, _, at, _, _| s.toggle_task(start + at))
             } else {

@@ -126,8 +126,8 @@ impl State {
         let Some(f) = self.diff.files().get(file) else {
             return;
         };
-        if !self.is_live(file) {
-            // What is staged or committed stays as it is: this goes to the file instead.
+        if !self.is_live(file) || self.is_page(file) {
+            // What is staged or committed stays as it is, and so does a page: this goes to the file instead.
             let path = f.path().to_owned();
             if self.paths.contains(&path) {
                 self.open(&path, Some(line), true, tx);
@@ -376,7 +376,7 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
             ),
         );
     }
-    if s.is_live(file) && s.diff.can_edit(file) {
+    if s.is_live(file) && s.diff.can_edit(file) && !s.is_page(file) {
         let on = s.diff.editing() == Some(file);
         let label = if on { "Stop editing" } else { "Edit" };
         out.push(

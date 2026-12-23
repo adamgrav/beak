@@ -12,7 +12,7 @@ use rune_kit::diff::{
 use crate::theme::{
     self, ADDED, BG, DELETED, EMPTY_GUTTER, FAINT, MODIFIED, MUTED, SEPARATOR, STRIPE, TEXT, hex,
 };
-use crate::{State, edit, icons};
+use crate::{State, edit, icons, pages};
 
 const INSET: f32 = 8.0;
 const RADIUS: f32 = 6.0;
@@ -36,16 +36,22 @@ pub fn changes(s: &State, k: &Kit) -> El {
         .text_highlights(move |s: &State, file, at| {
             s.diff_find.highlights(&s.diff, file, at, &find_kit)
         })
-        .file_header(move |s: &State, file, collapsed| header(s, file, collapsed, &header_kit))
+        .file_header(move |s: &State, file, _| header(s, file, &header_kit))
         .decorate_row(move |s: &State, meta, el| match meta.kind {
             DiffRowKind::Gap(gap) => fold_bar(s, meta.file, gap, &row_kit),
             DiffRowKind::Line => line(s, meta, el, &row_kit),
+            DiffRowKind::FileHeader if s.is_page(meta.file) && !s.is_folded(meta.file) => {
+                // As wide as the window, though lines of other files may be wider.
+                let page = pages::view(s, meta.file, &row_kit);
+                let page = page.map(|p| DiffView::<State>::sticky_annotation(&s.diff, p));
+                col().w_full().child(el).children(page)
+            }
             _ => el,
         })
         .build(s, k)
 }
 
-fn header(s: &State, file: usize, collapsed: bool, k: &Kit) -> El {
+fn header(s: &State, file: usize, k: &Kit) -> El {
     let f = &s.diff.files()[file];
     let (glyph, color) = match f.status {
         FileStatus::Added => (&icons::SYMBOL_ADDED, ADDED),
@@ -70,18 +76,22 @@ fn header(s: &State, file: usize, collapsed: bool, k: &Kit) -> El {
         .items_center()
         .fill(hex(BG))
         .cursor(Cursor::Pointer)
-        .expanded(!collapsed)
+        .expanded(!s.is_folded(file))
         .label(format!(
             "{} {}",
-            if collapsed { "Expand" } else { "Collapse" },
+            if s.is_folded(file) {
+                "Expand"
+            } else {
+                "Collapse"
+            },
             f.path()
         ))
         .on_press(move |s: &mut State, _: &mut Tx| {
-            let collapsed = s.diff.collapsed(file);
+            let folded = s.is_folded(file);
             if s.diff.editing() == Some(file) {
                 s.diff.stop_edit();
             }
-            s.diff.set_collapsed(file, !collapsed);
+            s.fold(file, !folded);
         })
         .child(icon(glyph, 16.0).color(hex(color)));
     if let (FileStatus::Renamed | FileStatus::Copied, Some(old)) = (f.status, f.old_path.as_deref())
