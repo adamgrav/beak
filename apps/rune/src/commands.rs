@@ -99,8 +99,8 @@ static COMMANDS: [Command; 29] = [
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {
         s.sidebar.toggle();
     }),
-    command("View", "Terminal", "ctrl+`", State::toggle_terminal),
-    command("View", "New Terminal", "ctrl+shift+`", State::new_terminal),
+    command("View", "Terminal", "mod+j", State::toggle_terminal),
+    command("View", "New Terminal", "mod+shift+j", State::new_terminal),
     command("View", "Edit in Diff", "mod+e", |s, tx| {
         if s.screen == Screen::Changes {
             let file = s.diff.editing().unwrap_or(s.diff.visible_file());

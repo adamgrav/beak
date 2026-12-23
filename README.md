@@ -34,7 +34,7 @@ just bench ~/some/repo
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
 | Cmd-Shift-V | Show a Markdown file as it reads, or its source |
 | Cmd-B | Show or hide the sidebar |
-| Ctrl-\`, Ctrl-Shift-\` | Show or hide the terminal, open another one |
+| Cmd-J, Cmd-Shift-J | Show or hide the terminal, open another one |
 | Cmd-S, Cmd-Shift-S, Cmd-Option-S | Save the file being edited, under another name, or all of them |
 | Cmd-W, Cmd-Shift-W | Close the tab, the window |
 | Cmd-Enter | Commit, in the message box |
