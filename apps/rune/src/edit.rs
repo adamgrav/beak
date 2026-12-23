@@ -8,7 +8,8 @@ use rune_kit::diff::{DiffEdit, DiffRowKind, FileStatus, Side};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, diff_options, icons};
+use crate::work::{Op, diff_options};
+use crate::{Screen, State, icons};
 
 /// The text of every file that was opened for editing, wherever it is edited.
 #[derive(Default)]
@@ -16,8 +17,6 @@ pub struct Edits {
     pub root: PathBuf,
     /// Whether `root` is a Git repository.
     pub git: bool,
-    /// Why some changed files can't be edited, by path.
-    locked: BTreeMap<String, &'static str>,
     drafts: BTreeMap<String, Draft>,
     pub ask: Option<Ask>,
 }
@@ -36,6 +35,8 @@ pub enum Ask {
     Unsaved(Vec<String>, Then),
     /// These files changed on disk after they were loaded.
     Changed(Vec<String>, Then),
+    /// This would throw away changes for good.
+    Discard(Op),
     Notice(&'static str, String),
 }
 
@@ -45,6 +46,7 @@ pub enum Then {
     Stay,
     Close(String),
     Quit,
+    Run(Op),
 }
 
 impl Edits {
@@ -70,13 +72,15 @@ impl Edits {
 
     /// Takes in the files as they are on disk now, keeping what is unsaved.
     pub fn loaded(&mut self, snapshot: &Snapshot) {
-        self.root.clone_from(&snapshot.root);
-        self.git = snapshot.git;
+        for c in snapshot.changes.iter().filter(|c| !c.staged) {
+            // Something else wrote the same text.
+            if let Some(d) = self.drafts.get_mut(&c.path)
+                && d.unsaved.as_ref() == Some(&c.new)
+            {
+                d.disk = d.unsaved.take().unwrap_or_default();
+            }
+        }
         self.drafts.retain(|_, d| d.unsaved.is_some());
-        let locked = snapshot.changes.iter();
-        self.locked = locked
-            .filter_map(|c| Some((c.path.clone(), c.locked?)))
-            .collect();
     }
 
     /// Notes the text on disk of a file about to be edited.
@@ -108,7 +112,15 @@ impl State {
         let Some(f) = self.diff.files().get(file) else {
             return;
         };
-        if let Some(why) = self.edits.locked.get(f.path()).copied() {
+        if !self.is_live(file) {
+            // What is staged or committed stays as it is: this goes to the file instead.
+            let path = f.path().to_owned();
+            if self.paths.contains(&path) {
+                self.open(&path, Some(line), true, tx);
+            }
+            return;
+        }
+        if let Some(why) = self.snapshot.changes[file].locked {
             self.edits.refuse(f.path(), why);
             return;
         }
@@ -157,7 +169,9 @@ impl State {
         let path = self.diff.files()[file].path().to_owned();
         match event {
             DiffEdit::Started => {
-                if let Some(why) = self.edits.locked.get(&path).copied() {
+                if !self.is_live(file) {
+                    self.diff.cancel_edit();
+                } else if let Some(why) = self.snapshot.changes[file].locked {
                     self.edits.refuse(&path, why);
                     self.diff.cancel_edit();
                 } else if let Some(text) = self.diff.edit_text() {
@@ -252,6 +266,10 @@ impl State {
             self.edits.drafts.remove(path);
         }
         if !matches!(then, Then::Quit) {
+            self.buffers.refresh(&mut self.edits);
+            if self.commit.is_none() {
+                self.fill_diff();
+            }
             self.reload();
         }
         self.go_on(then, tx);
@@ -263,6 +281,14 @@ impl State {
             Then::Stay => {}
             Then::Close(path) => self.buffers.close(&path, tx),
             Then::Quit => tx.quit(),
+            Then::Run(op) => {
+                if let Op::Discard { tracked, untracked } = &op {
+                    for path in tracked.iter().chain(untracked) {
+                        self.edits.drafts.remove(path);
+                    }
+                }
+                self.run(op);
+            }
         }
     }
 }
@@ -294,7 +320,7 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
     let f = &s.diff.files()[file];
     let path = f.path();
     let mut out = Vec::new();
-    if s.edits.is_unsaved(path) {
+    if s.is_live(file) && s.edits.is_unsaved(path) {
         let (to_save, to_drop) = (path.to_owned(), path.to_owned());
         out.push(
             button("discard", format!("Discard edits to {path}"))
@@ -316,7 +342,7 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
                 .child(text("Save").font(k.ty.ui).color(hex(TEXT))),
         );
     }
-    if f.status != FileStatus::Deleted {
+    if f.status != FileStatus::Deleted && s.paths.binary_search_by(|p| (**p).cmp(path)).is_ok() {
         let target = path.to_owned();
         out.push(
             icon_button("open", format!("Open {path}"), &icons::OPEN, false).on_press(
@@ -327,7 +353,7 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
             ),
         );
     }
-    if s.diff.can_edit(file) {
+    if s.is_live(file) && s.diff.can_edit(file) {
         let on = s.diff.editing() == Some(file);
         let label = if on { "Stop editing" } else { "Edit" };
         out.push(
@@ -341,6 +367,16 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
 /// Marks a file with unsaved text.
 pub fn dot() -> El {
     row().w(6.0).h(6.0).radius(3.0).fill(hex(TEXT))
+}
+
+/// `paths`, one on each line, or the first of them when there are many.
+fn some(paths: &[String]) -> String {
+    const MOST: usize = 12;
+    let mut out = paths[..paths.len().min(MOST)].join("\n");
+    if paths.len() > MOST {
+        out += &format!("\nand {} more", paths.len() - MOST);
+    }
+    out
 }
 
 /// The open question, if any.
@@ -374,13 +410,21 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 Then::Stay => "Save or discard your edits to:",
                 Then::Close(_) => "Closing would lose your edits to:",
                 Then::Quit => "Quitting would lose your edits to:",
+                Then::Run(_) => "The commit would not have your unsaved edits to:",
+            };
+            let without = if let Then::Run(_) = then {
+                let then = then.clone();
+                button("Leave out", ButtonVariant::Neutral)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.go_on(then.clone(), tx))
+            } else {
+                discard("Discard edits", paths, then)
             };
             let buttons = buttons
-                .child(discard("Discard edits", paths, then).build(k))
+                .child(without.build(k))
                 .child(row().grow(1.0))
                 .child(cancel().build(k))
                 .child(save("Save", ButtonVariant::Submit, paths, false, then).build(k));
-            let message = format!("{why}\n{}", paths.join("\n"));
+            let message = format!("{why}\n{}", some(paths));
             ("Unsaved edits", message, buttons)
         }
         Ask::Changed(paths, then) => {
@@ -391,9 +435,29 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 .child(cancel().build(k));
             let message = format!(
                 "Something else changed these since they were loaded:\n{}",
-                paths.join("\n")
+                some(paths)
             );
             ("Changed on disk", message, buttons)
+        }
+        Ask::Discard(op) => {
+            let Op::Discard { tracked, untracked } = op else {
+                return layer;
+            };
+            let mut message = Vec::new();
+            if !tracked.is_empty() {
+                message.push(format!(
+                    "The changes to these are lost for good:\n{}",
+                    some(tracked)
+                ));
+            }
+            if !untracked.is_empty() {
+                message.push(format!("These go to the Trash:\n{}", some(untracked)));
+            }
+            let then = Then::Run(op.clone());
+            let go = button("Discard", ButtonVariant::Danger)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.go_on(then.clone(), tx));
+            let buttons = buttons.child(cancel().build(k)).child(go.build(k));
+            ("Discard changes?", message.join("\n\n"), buttons)
         }
         Ask::Notice(title, message) => {
             let ok = button("OK", ButtonVariant::Submit).on_press(close);

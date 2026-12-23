@@ -1,0 +1,273 @@
+//! Keeping what the window shows in step with the disk.
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use repo::{Change, Status};
+use rune_kit::FileTree;
+
+use crate::edit::Ask;
+use crate::graph::Graph;
+use crate::lang::Colors;
+use crate::work::{Answer, Fresh, Op, Worker, diff};
+use crate::{Screen, State};
+
+/// The status of each changed file: what became of it since the last commit, staged or not.
+fn statuses(changes: &[Change]) -> BTreeMap<String, Status> {
+    let mut out = BTreeMap::new();
+    // Staged ones come first.
+    for c in changes {
+        let status = match (out.get(&c.path), c.status) {
+            // A new file that was changed again is still new.
+            (Some(first @ (Status::Added | Status::Renamed)), Status::Modified) => *first,
+            (_, status) => status,
+        };
+        out.insert(c.path.clone(), status);
+    }
+    out
+}
+
+impl State {
+    /// Opens the folder, and starts reading what changed in it.
+    pub fn start(&mut self, waker: rune::Waker) {
+        self.search.set_waker(waker.clone());
+        self.commit_request.set_waker(waker.clone());
+        if self.error.is_none() {
+            let root = self.edits.root.clone();
+            self.worker = Some(Worker::start(root, self.edits.git, waker));
+        }
+    }
+
+    /// Takes in what was done in the background. Says whether anything was.
+    pub fn poll(&mut self) -> bool {
+        let mut any = self.poll_search();
+        while let Some(answer) = self.worker.as_ref().and_then(Worker::answer) {
+            any = true;
+            match answer {
+                Answer::Fresh(fresh) => self.take_in(fresh),
+                Answer::Touched => self.buffers.refresh(&mut self.edits),
+                Answer::Failed(e) => {
+                    self.loading = false;
+                    self.error = Some(e);
+                }
+                Answer::Done(op, result) => self.done(&op, result),
+            }
+        }
+        if let Some(shown) = self.commit_request.take() {
+            any = true;
+            match shown {
+                Ok(shown) => {
+                    self.commit = Some(shown);
+                    self.fill_diff();
+                }
+                Err(e) => {
+                    self.edits.ask = Some(Ask::Notice("Can\u{2019}t show this commit", e));
+                }
+            }
+        }
+        any
+    }
+
+    fn done(&mut self, op: &Op, result: Result<(), String>) {
+        if let Op::Commit(message, _) = op {
+            self.source.committing = false;
+            // What was typed meanwhile is for the next one.
+            if result.is_ok() && self.source.message.text == *message {
+                self.source.message = rune::TextEdit::new("");
+            }
+        }
+        if let Err(e) = result {
+            let title = match op {
+                Op::Stage(_) => "Couldn\u{2019}t stage",
+                Op::Unstage(_) => "Couldn\u{2019}t unstage",
+                Op::Discard { .. } => "Couldn\u{2019}t discard",
+                Op::Commit(..) => "Couldn\u{2019}t commit",
+            };
+            self.edits.ask = Some(Ask::Notice(title, e));
+        }
+    }
+
+    /// Reads the files again, though nothing says that they changed.
+    pub fn reload(&mut self) {
+        self.buffers.refresh(&mut self.edits);
+        if let Some(worker) = &self.worker {
+            worker.read();
+        }
+    }
+
+    /// Shows the repository as it is now. What is not saved yet stays, in the diff as well.
+    fn take_in(&mut self, fresh: Fresh) {
+        let Fresh {
+            snapshot,
+            diffs,
+            files,
+            log,
+        } = fresh;
+        self.loading = false;
+        self.error = None;
+        let changed = snapshot.changes != self.snapshot.changes;
+        let listed = files != self.paths;
+        self.snapshot = snapshot;
+        self.edits.loaded(&self.snapshot);
+        self.buffers.refresh(&mut self.edits);
+        if log != self.graph.log {
+            self.graph = Graph::new(log);
+        }
+        if changed {
+            self.diffs = diffs;
+            self.statuses = Rc::new(statuses(&self.snapshot.changes));
+            self.source.list(&self.snapshot.changes);
+        }
+        if (changed || self.stale) && self.commit.is_none() {
+            self.fill_diff();
+        }
+        if listed {
+            self.list_files(files);
+        }
+        if (changed || listed) && self.screen == Screen::Search {
+            self.start_search();
+        }
+        self.count();
+    }
+
+    /// Whether the diff shows the working tree, not a commit or what is staged, at `file`.
+    pub fn is_live(&self, file: usize) -> bool {
+        let live = |c: &Change| !c.staged;
+        self.commit.is_none() && self.snapshot.changes.get(file).is_some_and(live)
+    }
+
+    /// Fills the diff with the commit to show, or else the changes with their unsaved text.
+    pub fn fill_diff(&mut self) {
+        let old = self.diff.files().iter().zip(&self.shown);
+        let folded = old.enumerate().filter(|(i, _)| self.diff.collapsed(*i));
+        let folded: BTreeSet<_> = folded.map(|(_, (_, key))| key.clone()).collect();
+
+        let (changes, mut diffs) = match &self.commit {
+            Some(shown) => (&shown.changes, shown.diffs.clone()),
+            None => (&self.snapshot.changes, self.diffs.clone()),
+        };
+        let of = self.commit.as_ref().map(|c| c.id.clone());
+        if of.is_none() {
+            for (c, d) in changes.iter().zip(&mut diffs) {
+                if let (false, None, Some(text)) = (c.staged, c.locked, self.edits.draft(&c.path)) {
+                    *d = diff(c, Some(text));
+                }
+            }
+        }
+        self.shown = changes
+            .iter()
+            .map(|c| (of.clone(), c.staged, c.path.clone()))
+            .collect();
+        self.colors = Rc::new(Colors::new(&diffs));
+        self.diff.set_files(diffs);
+        self.diff.set_highlight_provider(self.colors.clone());
+        for (i, key) in self.shown.iter().enumerate() {
+            if folded.contains(key) {
+                self.diff.set_collapsed(i, true);
+            }
+        }
+        // Rune goes on editing a file whose text came back the same, wherever it is now.
+        if let Some(file) = self.diff.editing() {
+            if self.is_live(file) {
+                let c = &self.snapshot.changes[file];
+                self.edits.opened(&c.path, &c.new);
+            } else {
+                self.diff.stop_edit();
+            }
+        }
+        if of.is_none() {
+            self.stale = false;
+            self.adopt_lost();
+        }
+        self.count();
+    }
+
+    /// Opens a tab for each unsaved file that has no place in the diff any more.
+    fn adopt_lost(&mut self) {
+        let lost: Vec<String> = self.edits.unsaved().map(str::to_owned).collect();
+        for path in lost {
+            let mut changes = self.snapshot.changes.iter();
+            let shown = changes.any(|c| !c.staged && c.path == path);
+            if !shown && !self.buffers.has(&path) {
+                self.buffers.adopt(&path, &self.edits);
+            }
+        }
+    }
+
+    /// Lists the files again, leaving open folders open.
+    pub fn list_files(&mut self, paths: Vec<String>) {
+        let mut tree = FileTree::new()
+            .key("explorer")
+            .build(paths.iter().map(|p| (p, ())));
+        let mut folders: Vec<&str> = self.explorer.children(None).collect();
+        while let Some(id) = folders.pop() {
+            if self.explorer.is_expanded(id) {
+                tree.set_expanded(id, true);
+            }
+            folders.extend(self.explorer.children(Some(id)));
+        }
+        if let Some(b) = self.buffers.current() {
+            tree.select(&b.path);
+        }
+        self.explorer = tree;
+        self.paths = paths;
+    }
+
+    /// Counts the changes for the title bar.
+    pub fn count(&mut self) {
+        if !self.edits.git {
+            self.summary.clear();
+            if self.paths.len() == repo::FOLDER_LIMIT {
+                self.summary = format!("First {} files", repo::FOLDER_LIMIT);
+            }
+            return;
+        }
+        if self.commit.is_some() {
+            return;
+        }
+        let files = self.diff.files().iter();
+        let (added, removed) =
+            files.fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
+        let files = self.statuses.len();
+        let noun = if files == 1 { "file" } else { "files" };
+        let branch = &self.snapshot.branch;
+        self.summary = match files {
+            0 => branch.clone(),
+            _ => format!("{branch}  ·  {files} {noun}  +{added} \u{2212}{removed}"),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_status_for_a_file_on_both_sides() {
+        let change = |path: &str, staged, status| Change {
+            path: path.to_owned(),
+            old_path: None,
+            status,
+            staged,
+            old: String::new(),
+            new: String::new(),
+            binary: false,
+            locked: None,
+        };
+        let got = statuses(&[
+            change("new", true, Status::Added),
+            change("old", true, Status::Modified),
+            change("gone", false, Status::Deleted),
+            change("new", false, Status::Modified),
+            change("old", false, Status::Deleted),
+        ]);
+        let got: Vec<_> = got.iter().map(|(p, s)| (&**p, *s)).collect();
+        assert_eq!(
+            got,
+            [
+                ("gone", Status::Deleted),
+                ("new", Status::Added),
+                ("old", Status::Deleted)
+            ]
+        );
+    }
+}

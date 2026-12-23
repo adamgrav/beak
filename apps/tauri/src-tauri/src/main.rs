@@ -7,7 +7,7 @@ struct Repo(PathBuf);
 
 #[tauri::command(async)]
 fn snapshot(repo: State<'_, Repo>) -> Result<repo::Snapshot, String> {
-    repo::snapshot(&repo.0).map_err(|e| e.to_string())
+    repo::snapshot(&repo.0, repo::Compare::Head).map_err(|e| e.to_string())
 }
 
 /// Scrolls the diff 120 px a frame for 300 frames, then reports the gaps between frames.

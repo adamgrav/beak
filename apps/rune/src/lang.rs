@@ -1,7 +1,7 @@
 //! Which language a file is in, and its colours in the diff.
 use std::cell::{OnceCell, RefCell};
 
-use rune_kit::diff::{DiffHighlightProvider, LineRef, ProvidedHighlights, Side};
+use rune_kit::diff::{DiffHighlightProvider, FileDiff, LineRef, ProvidedHighlights, Side};
 use rune_kit::syntax::{Highlight, Highlighter, SyntaxSession, lang_for_path};
 
 /// Rune's name for the language of the file at `path`, which holds `text`.
@@ -109,16 +109,17 @@ pub struct Colors(Vec<File>);
 
 struct File {
     lang: Option<&'static str>,
-    old: Text,
-    new: RefCell<Text>,
+    diff: FileDiff,
+    old: OnceCell<Vec<Line>>,
+    new: OnceCell<Vec<Line>>,
+    edited: RefCell<Option<Edited>>,
 }
 
-/// One side of a file, coloured once it comes into view.
-#[derive(Default)]
-struct Text {
+/// The new side, once it was edited.
+struct Edited {
     text: String,
     revision: u64,
-    lines: OnceCell<Vec<Line>>,
+    lines: Vec<Line>,
 }
 
 struct Line {
@@ -126,24 +127,30 @@ struct Line {
     colors: Box<[Highlight]>,
 }
 
-impl Text {
-    fn new(text: String, revision: u64) -> Text {
-        Text {
-            text,
-            revision,
-            lines: OnceCell::new(),
-        }
-    }
+/// The colours of line `n` of `text`, counted from 1, if it reads `line`.
+fn of_line(lines: &[Line], text: &str, n: u32, line: &str) -> Option<Vec<Highlight>> {
+    let found = lines.get(n as usize - 1)?;
+    let same = text[found.start..].starts_with(line);
+    same.then(|| {
+        let within = found.colors.iter().filter(|h| h.0.end <= line.len());
+        within.cloned().collect()
+    })
+}
 
-    /// The colours of line `n`, counted from 1, if it reads `line`.
-    fn colors(&self, lang: &'static str, n: u32, line: &str) -> Option<Vec<Highlight>> {
-        let lines = self.lines.get_or_init(|| lines(lang, &self.text));
-        let found = lines.get(n as usize - 1)?;
-        let same = self.text[found.start..].starts_with(line);
-        same.then(|| {
-            let within = found.colors.iter().filter(|h| h.0.end <= line.len());
-            within.cloned().collect()
-        })
+impl File {
+    fn colors(&self, at: LineRef, line: &str) -> Option<Vec<Highlight>> {
+        let lang = self.lang?;
+        if at.side == Side::New
+            && let Some(e) = &*self.edited.borrow()
+        {
+            return of_line(&e.lines, &e.text, at.line, line);
+        }
+        let text = self.diff.text(at.side)?;
+        let side = match at.side {
+            Side::Old => &self.old,
+            Side::New => &self.new,
+        };
+        of_line(side.get_or_init(|| lines(lang, text)), text, at.line, line)
     }
 }
 
@@ -164,21 +171,31 @@ fn lines(lang: &'static str, text: &str) -> Vec<Line> {
 }
 
 impl Colors {
-    /// Takes the path of each file and its two sides.
-    pub fn new(files: impl Iterator<Item = (String, String, String)>) -> Colors {
-        let files = files.map(|(path, old, new)| File {
-            lang: of(&path, if new.is_empty() { &old } else { &new }),
-            old: Text::new(old, 0),
-            new: RefCell::new(Text::new(new, 0)),
-        });
-        Colors(files.collect())
+    pub fn new(diffs: &[FileDiff]) -> Colors {
+        let file = |diff: &FileDiff| {
+            let text = |side| diff.text(side).filter(|t| !t.is_empty());
+            let text = text(Side::New).or(text(Side::Old)).unwrap_or_default();
+            File {
+                lang: of(diff.path(), text),
+                diff: diff.clone(),
+                old: OnceCell::new(),
+                new: OnceCell::new(),
+                edited: RefCell::new(None),
+            }
+        };
+        Colors(diffs.iter().map(file).collect())
     }
 
     /// Takes in an edit of a file's new side.
     pub fn edited(&self, file: usize, text: String) {
         if let Some(f) = self.0.get(file) {
-            let revision = f.new.borrow().revision + 1;
-            f.new.replace(Text::new(text, revision));
+            let revision = f.edited.borrow().as_ref().map_or(0, |e| e.revision) + 1;
+            let lines = f.lang.map_or_else(Vec::new, |lang| lines(lang, &text));
+            f.edited.replace(Some(Edited {
+                text,
+                revision,
+                lines,
+            }));
         }
     }
 }
@@ -186,22 +203,18 @@ impl Colors {
 impl DiffHighlightProvider for Colors {
     fn line_version(&self, file: usize, at: LineRef) -> u64 {
         match (self.0.get(file), at.side) {
-            (Some(f), Side::New) => f.new.borrow().revision,
+            (Some(f), Side::New) => f.edited.borrow().as_ref().map_or(0, |e| e.revision),
             _ => 0,
         }
     }
 
     fn line_highlights(&self, file: usize, at: LineRef, line: &str) -> ProvidedHighlights {
-        let runs = self.0.get(file).and_then(|f| {
-            let lang = f.lang?;
-            let found = match at.side {
-                Side::Old => f.old.colors(lang, at.line, line),
-                Side::New => f.new.borrow().colors(lang, at.line, line),
-            };
-            Some(found.unwrap_or_else(|| {
-                let alone = Highlighter::builtin().highlight(Some(lang), line);
-                alone.to_vec()
-            }))
+        let file = self.0.get(file);
+        let runs = file.and_then(|f| {
+            f.colors(at, line).or_else(|| {
+                let alone = Highlighter::builtin().highlight(Some(f.lang?), line);
+                Some(alone.to_vec())
+            })
         });
         ProvidedHighlights {
             runs: runs.unwrap_or_default(),
@@ -253,9 +266,8 @@ mod tests {
 
     #[test]
     fn colours_a_line_by_what_comes_before_it() {
-        let text = "/* one\ntwo */\nfn a() {}\n".to_owned();
-        let file = ("a.rs".to_owned(), String::new(), text);
-        let colors = Colors::new(std::iter::once(file));
+        let text = "/* one\ntwo */\nfn a() {}\n";
+        let colors = Colors::new(&[FileDiff::from_texts("a.rs", "", text)]);
         let at = |line| LineRef::new(Side::New, line);
         let of = |line, text: &str| colors.line_highlights(0, at(line), text).runs;
         assert_eq!(of(2, "two */").len(), 1);

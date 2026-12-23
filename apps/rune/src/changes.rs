@@ -89,6 +89,7 @@ fn header(s: &State, file: usize, collapsed: bool, k: &Kit) -> El {
     }
     bar = bar
         .child(path(f.path(), TEXT).key("path"))
+        .children(staged(s, file, k))
         .child(row().key("space").grow(1.0));
     let code = theme::code_font(k);
     for (sign, count, color) in [
@@ -100,6 +101,21 @@ fn header(s: &State, file: usize, collapsed: bool, k: &Kit) -> El {
         }
     }
     bar.children(edit::controls(s, file, k))
+}
+
+/// Marks a file whose staged changes these are.
+fn staged(s: &State, file: usize, k: &Kit) -> Option<El> {
+    let change = s.snapshot.changes.get(file);
+    let staged = s.commit.is_none() && change.is_some_and(|c| c.staged);
+    staged.then(|| {
+        row()
+            .h(16.0)
+            .px(5.0)
+            .items_center()
+            .radius(4.0)
+            .fill(hex(ADDED).alpha(0.2))
+            .child(text("Staged").font(k.ty.small).color(hex(ADDED)))
+    })
 }
 
 /// Unchanged lines between two hunks: a rounded bar, parted at its buttons and, in split mode,

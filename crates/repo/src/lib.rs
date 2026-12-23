@@ -1,4 +1,5 @@
 //! Reads what changed in a Git working tree, for both viewers, and saves edited files.
+pub mod git;
 pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,15 +18,29 @@ pub enum Status {
     Deleted,
     Renamed,
     Untracked,
+    /// A merge left it for the user to settle.
+    Conflicted,
 }
 
-/// One changed file, with its text at `HEAD` and in the working tree.
+/// What changes are measured between.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Compare {
+    /// The last commit and the working tree.
+    Head,
+    /// The last commit and what is staged, then that and the working tree.
+    Stages,
+}
+
+/// One changed file, with its text before and after.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
     pub path: String,
     pub old_path: Option<String>,
     pub status: Status,
+    /// `new` is what is staged, not what is in the working tree.
+    #[serde(skip)]
+    pub staged: bool,
     pub old: String,
     pub new: String,
     /// Either side is not UTF-8 text, so `old` and `new` are empty.
@@ -35,7 +50,7 @@ pub struct Change {
     pub locked: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     #[serde(skip)]
@@ -105,16 +120,24 @@ fn top(dir: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn name(root: &Path) -> String {
+/// The repository containing `dir`, or `dir` itself outside of any, and whether it is one.
+pub fn open(dir: &Path) -> io::Result<(PathBuf, bool)> {
+    Ok(match top(dir)? {
+        Some(root) => (root, true),
+        None => (fs::canonicalize(dir)?, false),
+    })
+}
+
+pub fn name(root: &Path) -> String {
     let name = root.file_name().unwrap_or(root.as_os_str());
     name.to_string_lossy().into_owned()
 }
 
-/// Every change in the repository containing `dir`, sorted by path. A folder outside of any
-/// has none.
-pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
-    let Some(root) = top(dir)? else {
-        let root = fs::canonicalize(dir)?;
+/// Every change in the repository containing `dir`, staged ones first, then sorted by path. A
+/// folder outside of any has none.
+pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
+    let (root, git) = open(dir)?;
+    if !git {
         return Ok(Snapshot {
             name: name(&root),
             root,
@@ -122,53 +145,76 @@ pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
             branch: String::new(),
             changes: Vec::new(),
         });
-    };
+    }
     let (branch, entries) = status(&root)?;
 
-    let wanted: Vec<&str> = entries
-        .iter()
-        .filter(|e| e.in_head())
-        .map(|e| e.old_path.as_deref().unwrap_or(&e.path))
-        .collect();
-    let mut blobs = head_blobs(&root, &wanted)?;
-
-    let mut changes = Vec::with_capacity(entries.len());
-    for e in entries {
-        let old_name = e.old_path.as_deref().unwrap_or(&e.path);
-        let old = if e.in_head() {
-            blobs.remove(old_name).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let (new, regular) = if e.status == Status::Deleted {
-            (Vec::new(), false)
-        } else {
-            worktree(&root.join(&e.path))?
-        };
-        let (old, new, binary) = match (text(old), text(new)) {
-            (Some(o), Some(n)) => (o, n, false),
-            _ => (String::new(), String::new(), true),
-        };
-        let locked = if !regular {
-            Some("it is not a regular file")
-        } else if binary {
-            Some("it is not UTF-8 text")
-        } else if !uniform_breaks(&new) {
-            Some("it mixes different line endings")
-        } else {
-            None
-        };
-        changes.push(Change {
-            path: e.path,
-            old_path: e.old_path,
-            status: e.status,
-            old,
-            new,
-            binary,
-            locked,
-        });
+    struct Side {
+        status: Status,
+        staged: bool,
+        old_path: Option<String>,
+        old: Option<String>,
     }
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut sides = Vec::new();
+    for e in entries {
+        let old_path = e.old_path.as_deref().unwrap_or(&e.path);
+        let has_old = |s| !matches!(s, Status::Added | Status::Untracked);
+        let mut add = |status, staged, from: &str, renamed: bool| {
+            let old_path = if renamed { old_path } else { &e.path };
+            let side = Side {
+                status,
+                staged,
+                old_path: renamed.then(|| old_path.to_owned()),
+                old: has_old(status).then(|| format!("{from}:{old_path}")),
+            };
+            sides.push((e.path.clone(), side));
+        };
+        let renamed = |s| s == Status::Renamed;
+        match compare {
+            Compare::Head => {
+                if let Some(status) = e.status {
+                    add(status, false, "HEAD", renamed(status));
+                }
+            }
+            Compare::Stages => {
+                if let Some(status) = e.staged {
+                    add(status, true, "HEAD", renamed(status));
+                }
+                match e.unstaged {
+                    Some(Status::Conflicted) => add(Status::Conflicted, false, "HEAD", false),
+                    Some(status) => add(status, false, "", renamed(status)),
+                    None => {}
+                }
+            }
+        }
+    }
+    let staged = |(path, side): &(String, Side)| {
+        let there = side.staged && side.status != Status::Deleted;
+        there.then(|| format!(":{path}"))
+    };
+    let wanted = sides.iter().flat_map(|s| [s.1.old.clone(), staged(s)]);
+    let blobs = Blobs::read(&root, wanted.flatten().collect())?;
+
+    let mut changes = Vec::with_capacity(sides.len());
+    for entry in sides {
+        let index = staged(&entry);
+        let (path, side) = entry;
+        let (new, regular) = if side.status == Status::Deleted {
+            (Vec::new(), false)
+        } else if side.staged {
+            (blobs.get(index), true)
+        } else {
+            worktree(&root.join(&path))?
+        };
+        let mut change = change(path, side.old_path, side.status, blobs.get(side.old), new);
+        if side.staged {
+            change.staged = true;
+            change.locked = Some("it is staged");
+        } else if !regular {
+            change.locked = Some("it is not a regular file");
+        }
+        changes.push(change);
+    }
+    changes.sort_by(|a, b| (!a.staged, &a.path).cmp(&(!b.staged, &b.path)));
     Ok(Snapshot {
         name: name(&root),
         root,
@@ -176,6 +222,36 @@ pub fn snapshot(dir: &Path) -> io::Result<Snapshot> {
         branch,
         changes,
     })
+}
+
+fn change(
+    path: String,
+    old_path: Option<String>,
+    status: Status,
+    old: Vec<u8>,
+    new: Vec<u8>,
+) -> Change {
+    let (old, new, binary) = match (text(old), text(new)) {
+        (Some(o), Some(n)) => (o, n, false),
+        _ => (String::new(), String::new(), true),
+    };
+    let locked = if binary {
+        Some("it is not UTF-8 text")
+    } else if !uniform_breaks(&new) {
+        Some("it mixes different line endings")
+    } else {
+        None
+    };
+    Change {
+        path,
+        old_path,
+        status,
+        staged: false,
+        old,
+        new,
+        binary,
+        locked,
+    }
 }
 
 fn status(root: &Path) -> io::Result<(String, Vec<Entry>)> {
@@ -249,12 +325,6 @@ fn folder(root: &Path) -> io::Result<Vec<String>> {
     found.truncate(FOLDER_LIMIT);
     found.sort_unstable();
     Ok(found)
-}
-
-/// The status of every changed file, by path.
-pub fn statuses(root: &Path) -> io::Result<BTreeMap<String, Status>> {
-    let (_, entries) = status(root)?;
-    Ok(entries.into_iter().map(|e| (e.path, e.status)).collect())
 }
 
 /// A file's text, and why it must not be edited, if so.
@@ -361,13 +431,12 @@ fn worktree(path: &Path) -> io::Result<(Vec<u8>, bool)> {
 struct Entry {
     path: String,
     old_path: Option<String>,
-    status: Status,
-}
-
-impl Entry {
-    fn in_head(&self) -> bool {
-        !matches!(self.status, Status::Added | Status::Untracked)
-    }
+    /// From the last commit to the working tree, which may be the same.
+    status: Option<Status>,
+    /// From the last commit to what is staged.
+    staged: Option<Status>,
+    /// From what is staged to the working tree.
+    unstaged: Option<Status>,
 }
 
 fn parse(out: &[u8]) -> (String, Vec<Entry>) {
@@ -387,94 +456,121 @@ fn parse(out: &[u8]) -> (String, Vec<Entry>) {
                 .unwrap_or("")
                 .to_owned()
         };
-        match kind {
-            "1" => {
-                let xy = rest.get(..2).unwrap_or("..");
-                let status = match xy {
-                    // Added to the index, then deleted: nothing to compare with HEAD.
-                    "AD" => continue,
-                    _ if xy.starts_with('A') || xy == ".A" => Status::Added,
-                    _ if xy.contains('D') => Status::Deleted,
-                    _ => Status::Modified,
-                };
-                entries.push(Entry {
-                    path: path(7),
-                    old_path: None,
-                    status,
-                });
-            }
-            "2" => {
-                let old = fields.next().unwrap_or_default().into_owned();
-                entries.push(Entry {
-                    path: path(8),
-                    old_path: Some(old),
-                    status: Status::Renamed,
-                });
-            }
-            "u" => entries.push(Entry {
+        let part = |at: usize| match rest.as_bytes().get(at) {
+            Some(b'A') => Some(Status::Added),
+            Some(b'D') => Some(Status::Deleted),
+            Some(b'R') => Some(Status::Renamed),
+            Some(b'.') | None => None,
+            Some(_) => Some(Status::Modified),
+        };
+        let (staged, unstaged) = (part(0), part(1));
+        entries.push(match kind {
+            "1" => Entry {
+                path: path(7),
+                old_path: None,
+                status: match (staged, unstaged) {
+                    // Added, then deleted: there is nothing to compare.
+                    (Some(Status::Added), Some(Status::Deleted)) => None,
+                    (Some(Status::Added), _) | (None, Some(Status::Added)) => Some(Status::Added),
+                    (Some(Status::Deleted), _) | (_, Some(Status::Deleted)) => {
+                        Some(Status::Deleted)
+                    }
+                    _ => Some(Status::Modified),
+                },
+                staged,
+                unstaged,
+            },
+            "2" => Entry {
+                path: path(8),
+                old_path: Some(fields.next().unwrap_or_default().into_owned()),
+                status: Some(Status::Renamed),
+                staged,
+                unstaged,
+            },
+            "u" => Entry {
                 path: path(9),
                 old_path: None,
-                status: Status::Modified,
-            }),
-            "?" => entries.push(Entry {
+                status: Some(Status::Modified),
+                staged: None,
+                unstaged: Some(Status::Conflicted),
+            },
+            "?" => Entry {
                 path: rest.to_owned(),
                 old_path: None,
-                status: Status::Untracked,
-            }),
-            _ => {}
-        }
+                status: Some(Status::Untracked),
+                staged: None,
+                unstaged: Some(Status::Untracked),
+            },
+            _ => continue,
+        });
     }
     (branch, entries)
 }
 
-/// The contents of `paths` at `HEAD`, read through one Git process.
-fn head_blobs(root: &Path, paths: &[&str]) -> io::Result<BTreeMap<String, Vec<u8>>> {
-    let mut blobs = BTreeMap::new();
-    if paths.is_empty() {
-        return Ok(blobs);
-    }
-    let mut child = git(root)
-        .args(["cat-file", "--batch", "-z"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let request: Vec<u8> = paths
-        .iter()
-        .flat_map(|p| format!("HEAD:{p}\0").into_bytes())
-        .collect();
-    let writer = std::thread::spawn(move || stdin.write_all(&request));
-    let mut out = Vec::new();
-    child.stdout.take().expect("piped").read_to_end(&mut out)?;
-    writer.join().expect("writer thread")?;
-    child.wait()?;
+/// The contents of files in Git's store, by name: `HEAD:path`, or `:path` for what is staged.
+struct Blobs(BTreeMap<String, Vec<u8>>);
 
-    let mut rest = &out[..];
-    for path in paths {
-        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
-            break;
-        };
-        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
-        rest = &rest[end + 1..];
-        let mut words = header.rsplit(' ');
-        let (Some(size), Some("blob")) = (
-            words.next().and_then(|s| s.parse::<usize>().ok()),
-            words.next(),
-        ) else {
-            continue;
-        };
-        blobs.insert((*path).to_owned(), rest[..size].to_vec());
-        rest = &rest[size + 1..];
+impl Blobs {
+    fn get(&self, name: Option<String>) -> Vec<u8> {
+        let found = name.and_then(|name| self.0.get(&name));
+        found.cloned().unwrap_or_default()
     }
-    Ok(blobs)
+
+    /// Reads them all through one Git process. Those that don't exist read as empty.
+    fn read(root: &Path, names: Vec<String>) -> io::Result<Blobs> {
+        let mut blobs = BTreeMap::new();
+        if names.is_empty() {
+            return Ok(Blobs(blobs));
+        }
+        let mut child = git(root)
+            .args(["cat-file", "--batch", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let request: Vec<u8> = names
+            .iter()
+            .flat_map(|name| format!("{name}\0").into_bytes())
+            .collect();
+        let writer = std::thread::spawn(move || stdin.write_all(&request));
+        let mut out = Vec::new();
+        child.stdout.take().expect("piped").read_to_end(&mut out)?;
+        writer.join().expect("writer thread")?;
+        child.wait()?;
+
+        let mut rest = &out[..];
+        for name in names {
+            // What is missing is answered by its name, which may hold a line break.
+            let missing = format!("{name} missing\n");
+            if let Some(after) = rest.strip_prefix(missing.as_bytes()) {
+                rest = after;
+                continue;
+            }
+            let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = &rest[end + 1..];
+            let mut words = header.rsplit(' ');
+            let size = words.next().and_then(|s| s.parse::<usize>().ok());
+            let Some(size) = size.filter(|size| *size < rest.len()) else {
+                return Err(io::Error::other(format!("Git answered {header}")));
+            };
+            if words.next() == Some("blob") {
+                blobs.insert(name, rest[..size].to_vec());
+            }
+            rest = &rest[size + 1..];
+        }
+        Ok(Blobs(blobs))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run(dir: &Path, args: &[&str]) {
+    pub(crate) fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -512,10 +608,9 @@ mod tests {
         run(&dir, &["add", "staged.txt"]);
         fs::write(dir.join("new.txt"), "new\n").unwrap();
 
-        let s = snapshot(&dir.join("sub dir")).unwrap();
+        let s = snapshot(&dir.join("sub dir"), Compare::Head).unwrap();
         assert!(s.git);
         let files = files(&s.root, true).unwrap();
-        let statuses = statuses(&s.root).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(s.branch, "trunk");
         assert_eq!(
@@ -528,8 +623,6 @@ mod tests {
                 "sub dir/ä file.txt"
             ]
         );
-        assert_eq!(statuses.len(), s.changes.len());
-        assert_eq!(statuses["gone.txt"], Status::Deleted);
         let got: Vec<_> = s
             .changes
             .iter()
@@ -610,13 +703,13 @@ mod tests {
         for name in ["z", "b/c/d", "b/a", ".DS_Store"] {
             fs::write(dir.join(name), "x").unwrap();
         }
-        let s = snapshot(&dir).unwrap();
+        let s = snapshot(&dir, Compare::Stages).unwrap();
         let files = files(&s.root, s.git).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(!s.git && s.changes.is_empty());
         assert!(s.name.starts_with("repo-folder-"));
         assert_eq!(files, ["b/a", "b/c/d", "z"]);
-        assert!(snapshot(&dir).is_err());
+        assert!(snapshot(&dir, Compare::Stages).is_err());
     }
 
     #[test]

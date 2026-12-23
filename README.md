@@ -30,6 +30,7 @@ just bench ~/some/repo
 | Cmd-B | Show or hide the sidebar |
 | Cmd-S, Cmd-Option-S | Save the file being edited, or all of them |
 | Cmd-W | Close the tab |
+| Cmd-Enter | Commit, in the message box |
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
 
@@ -46,8 +47,19 @@ double-click a line on the new side to edit it there. Unsaved text is the same i
   selection can't span lines. Whole files have no such limit.
 - Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
 
-Not there yet: finding text inside the diff, replacing text, rendering Markdown, staging,
-committing, and noticing changes on disk without Cmd-R.
+## Source control
+
+Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
+stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
+
+- The diff lists staged changes first. They can't be edited there: a double click opens the file.
+- With nothing staged, Commit All stages every change shown and commits it. It asks first about
+  unsaved edits to those files, and refuses while a file has conflicts.
+- Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
+- Git runs the repository's hooks, and what it says when a commit fails is shown.
+
+Not there yet: pushing and pulling, a terminal, finding text inside the diff, replacing text, and
+rendering Markdown.
 
 ## Measurements
 
@@ -64,8 +76,11 @@ Release builds, 23 December 2026. Medians of three or four launches.
 - Scrolling the large repository 36,000 px: Rune needed 4.7 ms of CPU per frame at p95,
   measured offscreen. Tauri's frames were 17 ms apart at the median and 20 to 21 ms at p95 in a
   visible window. The two methods are not directly comparable.
-- Rune's slow start on the large repository is mostly `DiffState` measuring the length of every
-  line before the first frame. Loading full texts only when needed might avoid it; untested.
+- The table is from when Rune opened on the diff. It now opens on the files, in about 130 ms for both
+  repositories, and reads the changes in the background. On the large one, showing the diff for the
+  first time takes one frame of about 560 ms, and a change on disk one of about 65 ms.
+- That slow first diff is mostly `DiffState` measuring the length of every
+  line before it is drawn. Loading full texts only when needed might avoid it; untested.
 
 ## Licence
 

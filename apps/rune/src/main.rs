@@ -5,28 +5,35 @@ mod changes;
 mod commands;
 mod edit;
 mod find;
+mod graph;
 mod icons;
 mod lang;
 mod palette;
 mod search;
 mod sidebar;
+mod source;
+mod sync;
 mod theme;
+mod work;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use repo::{Change, Status};
-use rune::{App, AppSpec, Chrome, Cursor, Cx, El, QuitResponse, Tx, col, icon, row, text};
-use rune_kit::diff::{DiffMode, DiffOptions, DiffState, FileDiff};
-use rune_kit::{FileNode, FileTree, Kit, PaneState, SplitView, TreeModel};
+use repo::{Snapshot, Status};
+use rune::{App, AppSpec, Chrome, Cursor, Cx, El, Latest, QuitResponse, Tx, col, icon, row, text};
+use rune_kit::diff::{DiffMode, DiffState, FileDiff};
+use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
 
 use buffers::Buffers;
 use edit::{Edits, Then};
 use find::Find;
+use graph::Graph;
 use lang::Colors;
 use palette::Palette;
 use search::Search;
+use source::{Shown, Source};
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
+use work::Worker;
 
 const BAR_H: f32 = 40.0;
 const RAIL_W: f32 = 44.0;
@@ -41,9 +48,11 @@ enum Screen {
 
 struct State {
     title: String,
-    branch: String,
     summary: String,
     error: Option<String>,
+    /// The changes were not read yet.
+    loading: bool,
+    worker: Option<Worker>,
     screen: Screen,
     /// Every file, for the Files screen.
     explorer: TreeModel<FileNode<()>>,
@@ -55,35 +64,30 @@ struct State {
     palette: Option<Palette>,
     /// The diff no longer shows the files as they are.
     stale: bool,
-    files: TreeModel<FileNode<Status>>,
-    /// The folder chosen in a row that shows several as one.
-    folder: Option<String>,
+    snapshot: Snapshot,
+    /// The diff of each change in `snapshot`, without unsaved text.
+    diffs: Vec<FileDiff>,
+    source: Source,
+    graph: Graph,
+    /// The commit that the diff shows in place of the changes.
+    commit: Option<Shown>,
+    commit_request: Latest<Result<Shown, String>>,
+    /// Which commit, side and path each file of the diff is of.
+    shown: Vec<(Option<String>, bool, String)>,
     diff: DiffState,
     colors: Rc<Colors>,
     edits: Edits,
     sidebar: PaneState,
 }
 
-fn diff_options() -> DiffOptions {
-    DiffOptions::new().context(4)
-}
-
-fn file_diff(c: &Change) -> FileDiff {
-    let new_file = matches!(c.status, Status::Added | Status::Untracked);
-    let old = (!new_file).then(|| c.old_path.clone().unwrap_or_else(|| c.path.clone()));
-    let new = (c.status != Status::Deleted).then(|| c.path.clone());
-    let mut f = FileDiff::between_with(old, new, &c.old, &c.new, diff_options());
-    f.binary = c.binary;
-    f
-}
-
 impl State {
     fn load() -> State {
         let mut s = State {
             title: String::new(),
-            branch: String::new(),
             summary: String::new(),
             error: None,
+            loading: true,
+            worker: None,
             screen: Screen::Files,
             explorer: TreeModel::new(),
             paths: Vec::new(),
@@ -93,95 +97,32 @@ impl State {
             search: Search::default(),
             palette: None,
             stale: false,
-            files: TreeModel::new(),
-            folder: None,
+            snapshot: Snapshot::default(),
+            diffs: Vec::new(),
+            source: Source::default(),
+            graph: Graph::default(),
+            commit: None,
+            commit_request: Latest::default(),
+            shown: Vec::new(),
             diff: DiffState::new(Vec::new()),
-            colors: Rc::new(Colors::new(std::iter::empty())),
+            colors: Rc::new(Colors::new(&[])),
             edits: Edits::default(),
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
         };
         s.diff.set_mode(DiffMode::Split);
-        s.reload();
+        match repo::open(&repo::dir_from_args()) {
+            Ok((root, git)) => {
+                s.title = repo::name(&root);
+                s.edits.root = root;
+                s.edits.git = git;
+                match repo::files(&s.edits.root, git) {
+                    Ok(files) => s.list_files(files),
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+            }
+            Err(e) => s.error = Some(e.to_string()),
+        }
         s
-    }
-
-    /// Reads the repository again. What is not saved yet stays, in the diff as well.
-    fn reload(&mut self) {
-        let mut snapshot = match repo::snapshot(&repo::dir_from_args()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return;
-            }
-        };
-        self.error = None;
-        self.folder = None;
-        self.files =
-            FileTree::new().build(snapshot.changes.iter().map(|c| (c.path.as_str(), c.status)));
-        self.files.expand_all();
-        self.edits.loaded(&snapshot);
-        self.buffers.refresh(&mut self.edits);
-        for c in &mut snapshot.changes {
-            if let (None, Some(text)) = (c.locked, self.edits.draft(&c.path)) {
-                text.clone_into(&mut c.new);
-            }
-        }
-        self.diff
-            .set_files(snapshot.changes.iter().map(file_diff).collect());
-        // Rune goes on editing a file whose text came back the same.
-        if let Some(file) = self.diff.editing() {
-            let c = &snapshot.changes[file];
-            self.edits.opened(&c.path, &c.new);
-        }
-        // An edited file that is no longer a change has no place in the diff.
-        let lost: Vec<String> = self.edits.unsaved().map(str::to_owned).collect();
-        for path in lost {
-            if !self.buffers.has(&path) && self.diff.file_index(&path).is_none() {
-                self.buffers.adopt(&path, &self.edits);
-            }
-        }
-        let changes = snapshot.changes.iter();
-        self.statuses = Rc::new(changes.map(|c| (c.path.clone(), c.status)).collect());
-        let changes = snapshot.changes.into_iter();
-        self.colors = Rc::new(Colors::new(changes.map(|c| (c.path, c.old, c.new))));
-        self.diff.set_highlight_provider(self.colors.clone());
-        self.list_files();
-        self.stale = false;
-        if self.screen == Screen::Search {
-            self.start_search();
-        }
-        self.branch = snapshot.branch;
-        self.title = snapshot.name;
-        self.count();
-    }
-
-    /// Lists the files again, leaving open folders open.
-    fn list_files(&mut self) {
-        let paths = match repo::files(&self.edits.root, self.edits.git) {
-            Ok(paths) => paths,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return;
-            }
-        };
-        if paths == self.paths {
-            return;
-        }
-        let mut tree = FileTree::new()
-            .key("explorer")
-            .build(paths.iter().map(|p| (p, ())));
-        let mut folders: Vec<&str> = self.explorer.children(None).collect();
-        while let Some(id) = folders.pop() {
-            if self.explorer.is_expanded(id) {
-                tree.set_expanded(id, true);
-            }
-            folders.extend(self.explorer.children(Some(id)));
-        }
-        if let Some(b) = self.buffers.current() {
-            tree.select(&b.path);
-        }
-        self.explorer = tree;
-        self.paths = paths;
     }
 
     /// Shows `screen` with the sidebar, or hides the sidebar when it already does.
@@ -196,13 +137,10 @@ impl State {
         }
     }
 
+    /// Without a watcher, nothing else would say that the files changed.
     fn after_save(&mut self) {
-        if !self.edits.git {
-            return;
-        }
-        match repo::statuses(&self.edits.root) {
-            Ok(statuses) => self.statuses = Rc::new(statuses),
-            Err(e) => self.error = Some(e.to_string()),
+        if let Some(worker) = &self.worker {
+            worker.saved();
         }
     }
 
@@ -214,7 +152,7 @@ impl State {
         let before = std::mem::replace(&mut self.screen, screen);
         if screen == Screen::Changes {
             if self.stale {
-                self.reload();
+                self.fill_diff();
             }
             return;
         }
@@ -226,37 +164,6 @@ impl State {
         self.look();
         if screen == Screen::Search {
             self.start_search();
-        }
-    }
-
-    /// Counts the changes for the title bar.
-    fn count(&mut self) {
-        let (added, removed) = self
-            .diff
-            .files()
-            .iter()
-            .fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
-        let files = self.diff.files().len();
-        let noun = if files == 1 { "file" } else { "files" };
-        if !self.edits.git {
-            self.summary.clear();
-            if self.paths.len() == repo::FOLDER_LIMIT {
-                self.summary = format!("First {} files", repo::FOLDER_LIMIT);
-            }
-            return;
-        }
-        self.summary = format!(
-            "{}  ·  {files} {noun}  +{added} \u{2212}{removed}",
-            self.branch
-        );
-    }
-
-    /// Scrolls to the file at `path`, or to the first one in the folder there.
-    fn show_path(&mut self, path: &str, tx: &mut Tx) {
-        let inside = |file: &str| file.strip_prefix(path).is_some_and(|r| r.starts_with('/'));
-        let first = || self.diff.files().iter().position(|f| inside(f.path()));
-        if let Some(file) = self.diff.file_index(path).or_else(first) {
-            self.diff.scroll_to_file(file, tx);
         }
     }
 }
@@ -390,7 +297,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let message = s.error.clone().or_else(|| {
         (s.screen == Screen::Changes && s.diff.files().is_empty()).then(|| {
-            let none = if s.edits.git {
+            let none = if s.loading {
+                "Reading the changes\u{2026}"
+            } else if s.edits.git {
                 "No changes in the working tree."
             } else {
                 "This folder is not in a Git repository, so there are no changes to show."
@@ -409,7 +318,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let side = RAIL_W + s.sidebar.shown_width();
             buffers::editor(s, [width - side, height - BAR_H], &k)
         }
-        None => changes::changes(s, &k),
+        None => col()
+            .w_full()
+            .h_full()
+            .children(source::commit_bar(s, &k))
+            .child(
+                col()
+                    .key("diff")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(changes::changes(s, &k)),
+            ),
     };
     let body = SplitView::new(main)
         .sidebar(
@@ -418,7 +338,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             match s.screen {
                 Screen::Files => sidebar::explorer(s, &k),
                 Screen::Search => search::sidebar(s, &k),
-                Screen::Changes => sidebar::sidebar(s, &k),
+                Screen::Changes => source::sidebar(s, &k),
             },
         )
         .titlebar(false)
@@ -454,8 +374,8 @@ fn main() {
             ("changes", |s: &mut State| s.screen = Screen::Changes),
         ],
         on_key: Some(commands::on_key),
-        setup: Some(|s: &mut State, waker| s.search.set_waker(waker)),
-        poll: Some(|s: &mut State, _, _: &mut Tx| s.poll_search()),
+        setup: Some(State::start),
+        poll: Some(|s: &mut State, _, _: &mut Tx| s.poll()),
         families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
         ..AppSpec::new("Diff Viewer", (1440.0, 900.0), State::load, view)
     };

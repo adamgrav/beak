@@ -101,6 +101,19 @@ pub static REGEX: Icon = own(
     "match-regex",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M10 2.75v6.5M7.2 4.4l5.6 3.2M12.8 4.4 7.2 7.6"/><path fill="currentColor" d="M4 10.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5"/>"#,
 );
+pub static PLUS: Icon = own(
+    "plus",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M8 3.5v9M3.5 8h9"/>"#,
+);
+pub static MINUS: Icon = own(
+    "minus",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M3.5 8h9"/>"#,
+);
+/// An arrow turning back.
+pub static UNDO: Icon = own(
+    "undo",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M5.75 2.75 3 5.5l2.75 2.75M3.25 5.5h6a3.75 3.75 0 0 1 0 7.5H6"/>"#,
+);
 /// A branch leaving a line of commits and joining it again.
 pub static CHANGES: Icon = own(
     "changes",

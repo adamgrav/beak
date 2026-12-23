@@ -1,0 +1,646 @@
+//! Source control: the message, the staged and other changes, and the commits below them.
+use std::collections::BTreeSet;
+
+use repo::{Change, Status};
+use rune::{Anim, Color, Cursor, El, Icon, Key, Span, TextEdit, Tx, col, icon, rich, row, text};
+use rune_kit::diff::FileDiff;
+use rune_kit::{FileNode, FileTree, Kit, SplitPane, TextArea};
+use rune_kit::{Tree, TreeItem, TreeModel, TreeRow};
+
+use crate::edit::{Ask, Then};
+use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
+use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::work::{Op, diffs};
+use crate::{State, graph, icons};
+
+/// A row of the tree of changes.
+struct Node {
+    name: String,
+    path: String,
+    staged: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// All staged changes, or all others, and how many there are.
+    Group(usize),
+    Folder,
+    File(Status),
+}
+
+pub struct Source {
+    pub message: TextEdit,
+    pub committing: bool,
+    tree: TreeModel<Node>,
+    /// The folder chosen in a row that shows several as one.
+    folder: Option<String>,
+    /// The part of the height that the commits don't take.
+    share: f32,
+    graph_open: bool,
+}
+
+impl Default for Source {
+    fn default() -> Source {
+        Source {
+            message: TextEdit::new(""),
+            committing: false,
+            tree: TreeModel::new().key("changes"),
+            folder: None,
+            share: 0.6,
+            graph_open: true,
+        }
+    }
+}
+
+/// The same file may be staged and changed again, so a path alone does not name a row.
+fn id(staged: bool, path: &str) -> String {
+    format!("{}/{path}", if staged { "staged" } else { "changed" })
+}
+
+fn tree(changes: &[Change]) -> TreeModel<Node> {
+    let mut out = TreeModel::new().key("changes");
+    for staged in [true, false] {
+        let of = || changes.iter().filter(|c| c.staged == staged);
+        let count = of().count();
+        if count == 0 {
+            continue;
+        }
+        let name = if staged { "Staged Changes" } else { "Changes" };
+        let top = id(staged, "");
+        let group = Node {
+            name: name.to_owned(),
+            path: String::new(),
+            staged,
+            kind: Kind::Group(count),
+        };
+        out.insert_branch(None, top.clone(), group);
+        let files = FileTree::new().build(of().map(|c| (c.path.as_str(), c.status)));
+        let children = |parent: Option<&str>| {
+            let mut ids: Vec<_> = files.children(parent).map(str::to_owned).collect();
+            ids.reverse();
+            ids
+        };
+        let mut left: Vec<_> = children(None);
+        let mut parents = vec![top.clone(); left.len()];
+        while let (Some(path), Some(parent)) = (left.pop(), parents.pop()) {
+            let Some(FileNode {
+                name, dir, data, ..
+            }) = files.get(&path)
+            else {
+                continue;
+            };
+            let key = id(staged, &path);
+            let node = Node {
+                name: name.clone(),
+                path: path.clone(),
+                staged,
+                kind: data.map_or(Kind::Folder, Kind::File),
+            };
+            if *dir {
+                out.insert_branch(Some(&parent), key.clone(), node);
+                let inside = children(Some(&path));
+                parents.extend(vec![key; inside.len()]);
+                left.extend(inside);
+            } else {
+                out.insert(Some(&parent), key, node);
+            }
+        }
+    }
+    out.expand_all();
+    out
+}
+
+fn within(path: &str, folder: &str) -> bool {
+    let rest = path.strip_prefix(folder);
+    folder.is_empty() || rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+impl Source {
+    /// Lists `changes`, leaving closed folders closed.
+    pub fn list(&mut self, changes: &[Change]) {
+        let mut new = tree(changes);
+        let mut ids: Vec<&str> = self.tree.children(None).collect();
+        while let Some(id) = ids.pop() {
+            if self.tree.is_branch(id) && !self.tree.is_expanded(id) {
+                new.set_expanded(id, false);
+            }
+            ids.extend(self.tree.children(Some(id)));
+        }
+        if let Some(id) = self.tree.selected().next().filter(|id| new.contains(id)) {
+            new.select(id);
+        } else {
+            self.folder = None;
+        }
+        self.tree = new;
+    }
+}
+
+impl State {
+    /// The changes at or under `path`, on one side.
+    fn changes_in(&self, staged: bool, path: &str) -> impl Iterator<Item = &Change> {
+        let changes = self.snapshot.changes.iter();
+        changes.filter(move |c| c.staged == staged && within(&c.path, path))
+    }
+
+    /// Scrolls to the first change at or under `path`.
+    fn show_change(&mut self, staged: bool, path: &str, tx: &mut Tx) {
+        self.close_commit();
+        let mut changes = self.snapshot.changes.iter();
+        let file = changes.position(|c| c.staged == staged && within(&c.path, path));
+        if let Some(file) = file {
+            self.diff.scroll_to_file(file, tx);
+        }
+    }
+
+    pub fn run(&mut self, op: Op) {
+        if let Some(worker) = &self.worker {
+            self.source.committing |= matches!(op, Op::Commit(..));
+            worker.run(op);
+        }
+    }
+
+    fn stage(&mut self, staged: bool, path: &str) {
+        let changes = self.changes_in(staged, path);
+        let paths = changes.flat_map(|c| [Some(&c.path), c.old_path.as_ref()]);
+        let paths = paths.flatten().cloned().collect();
+        self.run(if staged {
+            Op::Unstage(paths)
+        } else {
+            Op::Stage(paths)
+        });
+    }
+
+    fn ask_to_discard(&mut self, path: &str) {
+        let (untracked, tracked): (Vec<_>, Vec<_>) = self
+            .changes_in(false, path)
+            .partition(|c| c.status == Status::Untracked);
+        let paths = |changes: Vec<&Change>| changes.iter().map(|c| c.path.clone()).collect();
+        let op = Op::Discard {
+            tracked: paths(tracked),
+            untracked: paths(untracked),
+        };
+        self.edits.ask = Some(Ask::Discard(op));
+    }
+
+    /// The files a commit would take in though they aren't staged: all of them, if none is.
+    fn unstaged_to_commit(&self) -> Vec<String> {
+        if self.snapshot.changes.iter().any(|c| c.staged) {
+            return Vec::new();
+        }
+        let changes = self.snapshot.changes.iter();
+        let paths = changes.flat_map(|c| [Some(&c.path), c.old_path.as_ref()]);
+        paths.flatten().cloned().collect()
+    }
+
+    fn can_commit(&self) -> bool {
+        !self.source.message.text.trim().is_empty()
+            && !self.snapshot.changes.is_empty()
+            && !self.source.committing
+    }
+
+    pub fn commit(&mut self, tx: &mut Tx) {
+        if !self.can_commit() {
+            return;
+        }
+        // Staging a file tells Git that its conflicts are resolved, so that is not done unasked.
+        let changes = self.snapshot.changes.iter();
+        let conflicts = changes.filter(|c| c.status == Status::Conflicted);
+        let conflicts: Vec<&str> = conflicts.map(|c| c.path.as_str()).collect();
+        if !conflicts.is_empty() {
+            let list = conflicts.join("\n");
+            self.edits.ask = Some(Ask::Notice(
+                "Can\u{2019}t commit yet",
+                format!("Resolve the conflicts in these files, then stage them:\n{list}"),
+            ));
+            return;
+        }
+        // What is staged already stays as it is, whatever is unsaved.
+        let paths = self.unstaged_to_commit();
+        let op = Op::Commit(self.source.message.text.clone(), paths.clone());
+        self.leave(paths, Then::Run(op), tx);
+    }
+
+    /// Shows what a commit changed, or the working tree again if it is shown already.
+    pub fn show_commit(&mut self, id: &str, _: &mut Tx) {
+        if self.commit.as_ref().is_some_and(|c| c.id == id) {
+            self.close_commit();
+            return;
+        }
+        let root = self.edits.root.clone();
+        self.commit_request.request(id.to_owned(), move |id| {
+            let changes = repo::git::commit_changes(&root, &id).map_err(|e| e.to_string())?;
+            let diffs = diffs(&changes);
+            Ok(Shown { id, changes, diffs })
+        });
+    }
+
+    pub fn close_commit(&mut self) {
+        self.commit_request.cancel();
+        if self.commit.take().is_some() {
+            self.fill_diff();
+        }
+    }
+}
+
+/// A commit shown in place of the changes.
+pub struct Shown {
+    pub id: String,
+    pub changes: Vec<Change>,
+    pub diffs: Vec<FileDiff>,
+}
+
+fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(label.clone())
+        .w(20.0)
+        .h(20.0)
+        .center()
+        .radius(4.0)
+        .hover(hex(SEPARATOR))
+        .cursor(Cursor::Pointer)
+        .help(label.clone())
+        .label(label)
+        .on_press(move |s: &mut State, _: &mut Tx| run(s))
+        .child(icon(glyph, 16.0).color(hex(MUTED)))
+}
+
+/// The buttons at the end of a row, which show while the pointer is on it.
+fn actions(n: &Node) -> El {
+    let what = match n.kind {
+        Kind::Group(_) => "all".to_owned(),
+        _ => n.name.clone(),
+    };
+    let mut out = row()
+        .key("actions")
+        .pin(None, Some(2.0), Some(28.0), None)
+        .h(20.0)
+        .radius(4.0)
+        .fill(hex(PANEL))
+        .group_opacity(0.0, 1.0);
+    if !n.staged {
+        let path = n.path.clone();
+        let label = format!("Discard {what}");
+        out = out.child(action(label, &icons::UNDO, move |s| {
+            s.ask_to_discard(&path)
+        }));
+    }
+    let (staged, path) = (n.staged, n.path.clone());
+    let (word, glyph) = if staged {
+        ("Unstage", &icons::MINUS)
+    } else {
+        ("Stage", &icons::PLUS)
+    };
+    let label = format!("{word} {what}");
+    out.child(action(label, glyph, move |s| s.stage(staged, &path)))
+}
+
+fn message(s: &State, k: &Kit) -> El {
+    let branch = &s.snapshot.branch;
+    let area = TextArea::new(&s.source.message)
+        .label("Commit message")
+        .placeholder(format!("Message for {branch}"))
+        .width(None)
+        .auto_grow(1, 8)
+        .on_edit(|s: &mut State| &mut s.source.message)
+        .on_key_preview(|s: &mut State, ev, tx| {
+            let commit = ev.key == Key::Enter && ev.mods.cmd;
+            if commit {
+                s.commit(tx);
+            }
+            commit
+        })
+        .build(k)
+        .fill(hex(BG));
+    let staged = s.snapshot.changes.iter().filter(|c| c.staged).count();
+    let label = match staged {
+        _ if s.source.committing => "Committing\u{2026}".to_owned(),
+        0 => "Commit All".to_owned(),
+        n => format!("Commit {n} Staged"),
+    };
+    let ready = s.can_commit();
+    let button = row()
+        .key("commit")
+        .w_full()
+        .h(28.0)
+        .center()
+        .radius(6.0)
+        .role("button")
+        .label(label.clone())
+        .disabled(!ready)
+        .fill(hex(if ready { "#0a84d6" } else { "#242424" }))
+        .on_press(|s: &mut State, tx: &mut Tx| s.commit(tx))
+        .child(
+            text(label)
+                .font(theme::strong(k))
+                .color(hex(if ready { TEXT } else { "#737373" })),
+        );
+    let button = if ready {
+        button.hover(hex("#1a93e5")).cursor(Cursor::Pointer)
+    } else {
+        button
+    };
+    col()
+        .key("message")
+        .w_full()
+        .gap(8.0)
+        .pb(8.0)
+        .child(area)
+        .child(button)
+}
+
+fn changes(s: &State, k: &Kit) -> El {
+    let font = k.ty.ui;
+    let kit = k.clone();
+    let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
+    Tree::new(
+        |s: &State| &s.source.tree,
+        |s: &mut State| &mut s.source.tree,
+        |n: &Node| &n.name,
+    )
+    .name("Changes")
+    .style(style(k))
+    .row(move |n: &Node, _| {
+        let item = TreeItem::new(n.name.clone());
+        match n.kind {
+            Kind::Group(count) => {
+                let count = text(count.to_string()).font(kit.ty.small).color(hex(MUTED));
+                item.label_color(hex(TEXT))
+                    .trailing(row().min_w(16.0).justify_center().child(count))
+            }
+            // `folder_parts` draws these over the row, each part on its own.
+            Kind::Folder if n.name.contains('/') => {
+                item.dot(hex("#009fff80")).label_color(Color::TRANSPARENT)
+            }
+            Kind::Folder => item.dot(hex("#009fff80")),
+            Kind::File(status) => {
+                let (icon, icon_color) = icons::for_path(&n.path);
+                let item = item
+                    .icon(icon)
+                    .icon_color(icon_color)
+                    .label_color(mark(status).1);
+                match badge(Some(status), !n.staged && unsaved.contains(&n.path), &kit) {
+                    Some(badge) => item.trailing(badge),
+                    None => item,
+                }
+            }
+        }
+    })
+    .row_el(move |s: &State, n: &Node, r: &TreeRow, e: El| {
+        let e = if n.kind == Kind::Folder && n.name.contains('/') {
+            e.child(folder_parts(s, n, r, font))
+        } else {
+            e
+        };
+        let e = e
+            .hover_group()
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .child(actions(n));
+        if r.selected {
+            e.outline(1.0, -1.0, hex(MODIFIED))
+        } else {
+            e
+        }
+    })
+    .on_select(|s: &mut State, id: &str, tx: &mut Tx| {
+        s.source.folder = None;
+        if let Some(n) = s.source.tree.get(id) {
+            let (staged, path) = (n.staged, n.path.clone());
+            s.show_change(staged, &path, tx);
+        }
+    })
+    .on_open(|s: &mut State, id: &str, tx: &mut Tx| {
+        let file = s.source.tree.get(id);
+        let file = file.filter(|n| matches!(n.kind, Kind::File(s) if s != Status::Deleted));
+        if let Some(path) = file.map(|n| n.path.clone()) {
+            s.open(&path, None, true, tx);
+        }
+    })
+    .build(s, k)
+}
+
+pub fn sidebar(s: &State, k: &Kit) -> El {
+    let panel = col()
+        .key("sidebar")
+        .w_full()
+        .h_full()
+        .px(10.0)
+        .py(1.0)
+        .fill(hex(PANEL));
+    if !s.edits.git {
+        return panel;
+    }
+    let top = col()
+        .key("top")
+        .w_full()
+        .h_full()
+        .child(message(s, k))
+        .child(changes(s, k).grow(1.0).min_h(0.0));
+    let open = s.source.graph_open;
+    let title = row()
+        .key("title")
+        .w_full()
+        .h(ROW_H + 4.0)
+        .px(PADDING)
+        .gap(GAP)
+        .items_center()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .expanded(open)
+        .label("Commits")
+        .on_press(|s: &mut State, _: &mut Tx| s.source.graph_open = !s.source.graph_open)
+        .child(
+            icon(&icons::TREE_CHEVRON, 16.0)
+                .color(hex(MUTED))
+                .rotate(if open {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                }),
+        )
+        .child(text("Commits").font(k.ty.ui).color(hex(TEXT)));
+    if !open {
+        return panel
+            .child(top.grow(1.0).min_h(0.0))
+            .child(row().w_full().h(1.0).fill(hex(SEPARATOR)))
+            .child(title);
+    }
+    let commits = col()
+        .w_full()
+        .h_full()
+        .child(title)
+        .child(graph::view(s, k));
+    let split = SplitPane::vertical(s.source.share, top, commits)
+        .key("source")
+        .min_sizes(140.0, 80.0)
+        .divider_color(hex(SEPARATOR))
+        .label("Resize the commits")
+        .on_change(|s: &mut State, share| s.source.share = share)
+        .on_double_press(|s: &mut State| s.source.share = 0.6)
+        .build(k);
+    panel.child(split.grow(1.0).min_h(0.0))
+}
+
+/// What is above the diff while it shows a commit.
+pub fn commit_bar(s: &State, k: &Kit) -> Option<El> {
+    let shown = s.commit.as_ref()?;
+    let found = s.graph.commit(&shown.id);
+    let (subject, author) = found.map_or(("", ""), |c| (&c.subject, &c.author));
+    let count = shown.changes.len();
+    let files = if count == 1 { "file" } else { "files" };
+    let id = &shown.id[..10.min(shown.id.len())];
+    let bar = row()
+        .key("commit")
+        .w_full()
+        .h(36.0)
+        .px(16.0)
+        .gap(10.0)
+        .items_center()
+        .shrink_by(0.0)
+        .fill(hex(PANEL))
+        .child(
+            text(subject.to_owned())
+                .font(theme::strong(k))
+                .color(hex(TEXT))
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            text(format!("{author}  ·  {id}  ·  {count} {files}"))
+                .font(k.ty.ui)
+                .color(hex(MUTED))
+                .shrink_by(0.0),
+        )
+        .child(row().grow(1.0))
+        .child(action(
+            "Back to changes".into(),
+            &icons::CLOSE,
+            State::close_commit,
+        ));
+    Some(bar)
+}
+
+/// The path of each part of a row that shows several folders as one: `a/b/c` at `x/a/b/c` is
+/// `x/a`, `x/a/b` and `x/a/b/c`.
+fn part_paths<'a>(path: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let start = path.len() - name.len();
+    let mut at = start;
+    name.split('/').map(move |part| {
+        let end = at + part.len();
+        at = end + 1;
+        (part, &path[..end])
+    })
+}
+
+/// The folders of a compacted row, each underlined under the pointer and selected by a click.
+fn folder_parts(s: &State, n: &Node, r: &TreeRow, font: rune::TextStyle) -> El {
+    let color = hex(if r.selected { TEXT } else { MUTED });
+    let x = PADDING + r.depth as f32 * INDENT + CHEVRON + GAP;
+    let mut parts = row().key("parts").h(ROW_H).center_y().absolute(x, 0.0);
+    for (i, (part, path)) in part_paths(&n.path, &n.name).enumerate() {
+        if i > 0 {
+            parts = parts.child(text("/").font(font).color(color).mx(2.0).a11y_hidden());
+        }
+        let chosen = r.selected && s.source.folder.as_deref() == Some(path);
+        let line = Span::new(0, part.len()).underline(color);
+        let underlined = rich(part.to_owned(), vec![line]).font(font).color(color);
+        let (staged, target) = (n.staged, path.to_owned());
+        let id = id(staged, &n.path);
+        let mut folder = row()
+            .key(path.to_owned())
+            .h(ROW_H)
+            .center_y()
+            .hover_group()
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .cursor(Cursor::Pointer)
+            .label(format!("Select folder {path}"))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.source.tree.select(&id);
+                s.source.folder = Some(target.clone());
+                s.show_change(staged, &target, tx);
+            });
+        folder = if chosen {
+            folder.child(underlined)
+        } else {
+            folder
+                .child(text(part.to_owned()).font(font).color(color))
+                .child(
+                    row()
+                        .absolute(0.0, 0.0)
+                        .h(ROW_H)
+                        .center_y()
+                        .group_opacity(0.0, 1.0)
+                        .a11y_hidden()
+                        .child(underlined),
+                )
+        };
+        parts = parts.child(folder);
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_part_of_a_compacted_folder_has_its_own_path() {
+        let parts: Vec<_> = part_paths("x/a/b/c", "a/b/c").collect();
+        assert_eq!(parts, [("a", "x/a"), ("b", "x/a/b"), ("c", "x/a/b/c")]);
+        assert_eq!(
+            part_paths("docs", "docs").collect::<Vec<_>>(),
+            [("docs", "docs")]
+        );
+    }
+
+    fn change(path: &str, staged: bool) -> Change {
+        Change {
+            path: path.to_owned(),
+            old_path: None,
+            status: Status::Modified,
+            staged,
+            old: String::new(),
+            new: String::new(),
+            binary: false,
+            locked: None,
+        }
+    }
+
+    #[test]
+    fn lists_a_file_on_both_sides_and_keeps_folders_closed() {
+        let mut source = Source::default();
+        let all = [
+            change("a/b/c", true),
+            change("a/b/c", false),
+            change("d", false),
+        ];
+        source.list(&all);
+        let rows = |s: &Source| {
+            let rows = (0..s.tree.visible_len()).map(|i| s.tree.visible_id(i).unwrap().to_owned());
+            rows.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&source),
+            [
+                "staged/",
+                "staged/a/b",
+                "staged/a/b/c",
+                "changed/",
+                "changed/a/b",
+                "changed/a/b/c",
+                "changed/d"
+            ]
+        );
+        source.tree.set_expanded("changed/a/b", false);
+        source.tree.select("changed/d");
+        source.list(&all[1..]);
+        assert_eq!(rows(&source), ["changed/", "changed/a/b", "changed/d"]);
+        assert!(source.tree.is_selected("changed/d"));
+    }
+
+    #[test]
+    fn a_folder_holds_only_what_is_under_it() {
+        assert!(within("a/b", "a") && within("a", "a") && within("a", ""));
+        assert!(!within("ab", "a"));
+    }
+}
