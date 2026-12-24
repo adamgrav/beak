@@ -268,7 +268,8 @@ impl State {
             self.stale = true;
         }
         let empty = self.buffers.open.is_empty();
-        if !is_untitled(&path) {
+        // It comes beside what is open, a preview included.
+        if !is_untitled(&path) && self.load_tab(&path, false).is_some() {
             self.open_in_window(&path, None, true, tx);
         }
         if self.has(&path) {
@@ -440,6 +441,30 @@ mod tests {
 
     fn names(p: &Buffers) -> Vec<&str> {
         p.open.iter().map(|b| b.path.as_str()).collect()
+    }
+
+    #[test]
+    fn a_dropped_tab_replaces_no_preview() {
+        let root = std::env::temp_dir().join(format!("beak-previews-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let tx = &mut Tx::default();
+        let mut from = window("one", &root, &[], tx);
+        from.open("b", None, false, tx);
+        let mut to = window("two", &root, &[], tx);
+        to.open("a", None, false, tx);
+        let (side, here) = (from.buffers.id, to.buffers.id);
+        to.dropped(&from.dragged(side, "b"), Target::In(here, None), tx);
+        assert_eq!(names(&to.buffers), ["a", "b"]);
+        assert!(to.buffers.open[0].preview && !to.buffers.open[1].preview);
+        // The next preview still takes the place of the one before.
+        to.open("c", None, false, tx);
+        assert_eq!(names(&to.buffers), ["c", "b"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

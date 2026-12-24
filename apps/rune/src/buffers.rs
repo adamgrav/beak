@@ -358,34 +358,37 @@ impl State {
         }
     }
 
+    /// The tab of the file at `path`, which is read if it has none yet. A new one takes the place
+    /// of a preview only if that is to be `replace`d.
+    pub fn load_tab(&mut self, path: &str, replace: bool) -> Option<usize> {
+        if let Some(at) = self.buffers.open.iter().position(|b| b.path == path) {
+            return Some(at);
+        }
+        let (disk, locked) = match read(&self.edits.root, path) {
+            Ok(read) => read,
+            Err(e) => {
+                let message = format!("{path} can\u{2019}t be opened: {e}.");
+                self.edits.ask = Some(crate::edit::Ask::Notice("Can\u{2019}t open", message));
+                return None;
+            }
+        };
+        self.edits.opened(path, &disk);
+        let text = self.edits.text(path).unwrap_or(&disk);
+        let buffer = Buffer::new(path, text, locked, true);
+        let open = &mut self.buffers.open;
+        if let Some(i) = open.iter().position(|b| replace && b.preview) {
+            open[i] = buffer;
+            return Some(i);
+        }
+        let i = open.len().min(self.buffers.active + 1);
+        open.insert(i, buffer);
+        Some(i)
+    }
+
     /// The same, whatever other windows have open.
     pub fn open_in_window(&mut self, path: &str, line: Option<u32>, keep: bool, tx: &mut Tx) {
-        let at = self.buffers.open.iter().position(|b| b.path == path);
-        let at = match at {
-            Some(i) => i,
-            None => {
-                let (disk, locked) = match read(&self.edits.root, path) {
-                    Ok(read) => read,
-                    Err(e) => {
-                        let message = format!("{path} can\u{2019}t be opened: {e}.");
-                        self.edits.ask =
-                            Some(crate::edit::Ask::Notice("Can\u{2019}t open", message));
-                        return;
-                    }
-                };
-                self.edits.opened(path, &disk);
-                let text = self.edits.text(path).unwrap_or(&disk);
-                let buffer = Buffer::new(path, text, locked, true);
-                let open = &mut self.buffers.open;
-                if let Some(i) = open.iter().position(|b| b.preview) {
-                    open[i] = buffer;
-                    i
-                } else {
-                    let i = open.len().min(self.buffers.active + 1);
-                    open.insert(i, buffer);
-                    i
-                }
-            }
+        let Some(at) = self.load_tab(path, true) else {
+            return;
         };
         if self.screen == Screen::Changes {
             self.show(Screen::Files, tx);

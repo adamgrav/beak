@@ -370,7 +370,11 @@ impl State {
             used: now(),
             frame,
             sidebar: Some((self.sidebar.width(), false)),
-            tabs: vec![Tab::of(b)],
+            // It was moved here to stay.
+            tabs: vec![Tab {
+                preview: false,
+                ..Tab::of(b)
+            }],
             drafts: drafts.map(Draft::of).collect(),
             ..Kept::default()
         }
