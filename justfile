@@ -50,6 +50,7 @@ app:
     cp target/release/beak "$app/Contents/MacOS/"
     cp crates/beak/assets/Assets.car crates/beak/assets/Beak.icns "$app/Contents/Resources/"
     cp crates/beak/bundle/beak "$app/Contents/Resources/bin/"
+    python3 scripts/licences.py "$app/Contents/Resources/Licences.txt"
     version=$(cargo pkgid -p beak | sed 's/.*[#@]//')
     sed "s/VERSION/$version/" crates/beak/bundle/Info.plist >"$app/Contents/Info.plist"
     # Nix's compiler links to its own copy of this library, which other computers don't have.
@@ -61,7 +62,12 @@ app:
         echo "Beak.app would only run on this computer" >&2
         exit 1
     fi
-    /usr/bin/codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
+    set -- --force --sign "${CODESIGN_IDENTITY:--}"
+    if [ -n "${CODESIGN_IDENTITY-}" ]; then
+        # What Apple asks of an app that others download.
+        set -- "$@" --options runtime --timestamp=none --entitlements crates/beak/bundle/entitlements.plist
+    fi
+    /usr/bin/codesign "$@" "$app"
 
 # Install Beak.app, and the beak command in a folder on the PATH
 install bin="/usr/local/bin": app

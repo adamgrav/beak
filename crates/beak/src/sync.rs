@@ -35,6 +35,7 @@ impl State {
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
         self.branches.set_waker(waker.clone());
+        self.installing.set_waker(waker.clone());
         self.history_request.set_waker(waker.clone());
         self.blame.request.set_waker(waker.clone());
         self.images.start(waker.clone());
@@ -71,6 +72,10 @@ impl State {
                     }
                 }
             }
+        }
+        if let Some(how) = self.installing.take() {
+            any = true;
+            self.installed(how);
         }
         if let Some(branches) = self.branches.take() {
             any = true;

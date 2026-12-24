@@ -12,6 +12,9 @@
 
 ## Opening files and folders
 
+"Install beak Command" in the Beak menu puts the `beak` command in `/usr/local/bin`, for which macOS may
+ask for your password. `just install` does it by itself.
+
 `beak` opens files and folders. A folder in a repository opens the whole repository, in the window
 that shows it already if there is one, and otherwise in a new one. A file opens in the window whose
 folder it is in, or else in the one used last. The Finder's Open With and the Dock icon do the same.

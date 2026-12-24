@@ -15,7 +15,8 @@ use crate::find::{self, Marks};
 use crate::table::difference;
 use crate::theme::{self, MUTED, hex};
 use crate::{
-    Screen, State, cells, gutter, history, lang, live, markdown, outline, pictures, settings,
+    Screen, State, cells, gutter, history, install, lang, live, markdown, outline, pictures,
+    settings,
 };
 
 pub struct Buffer {
@@ -331,6 +332,7 @@ impl Buffers {
         for b in &mut self.open {
             if !edits.is_unsaved(&b.path)
                 && let Ok((text, locked)) = repo::read(&edits.root.join(&b.path))
+                && !install::is_part(&edits.root.join(&b.path))
             {
                 edits.opened(&b.path, &text);
                 b.crlf = text.contains("\r\n");
@@ -479,6 +481,7 @@ impl State {
 pub fn read(root: &Path, path: &str) -> io::Result<(String, Option<&'static str>)> {
     let path = root.join(path);
     match repo::read(&path) {
+        Ok((text, _)) if install::is_part(&path) => Ok((text, Some("it is a part of Beak"))),
         Err(_) if path.is_file() && repo::is_picture(&path.to_string_lossy()) => {
             Ok((String::new(), Some("it is a picture")))
         }

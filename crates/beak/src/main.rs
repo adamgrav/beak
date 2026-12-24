@@ -16,6 +16,7 @@ mod graph;
 mod gutter;
 mod history;
 mod icons;
+mod install;
 mod kept;
 mod lang;
 mod live;
@@ -143,6 +144,8 @@ struct State {
     commit_request: Latest<Result<Shown, String>>,
     /// The branches to choose from.
     branches: Latest<Result<Vec<Branch>, String>>,
+    /// How putting the command in its place went.
+    installing: Latest<Result<String, String>>,
     /// Which commit, side and path each file of the diff is of.
     shown: Vec<(Option<String>, bool, String)>,
     /// The blocks of each file of the diff.
@@ -208,6 +211,7 @@ impl State {
             commit: None,
             commit_request: Latest::default(),
             branches: Latest::default(),
+            installing: Latest::default(),
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),

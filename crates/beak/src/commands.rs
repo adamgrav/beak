@@ -11,6 +11,7 @@ use crate::windows::Note;
 use crate::{Screen, State, review, settings};
 
 struct Command {
+    /// Empty for that of the app itself.
     menu: &'static str,
     title: &'static str,
     /// Empty if there are none.
@@ -49,7 +50,7 @@ const FOR_OWNER: [&str; 9] = [
 ];
 const TERMINAL: &str = "Terminal";
 
-static COMMANDS: [Command; 69] = [
+static COMMANDS: [Command; 71] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -267,6 +268,10 @@ static COMMANDS: [Command; 69] = [
     command("Git", "Fetch", "", |s, _| s.fetch()),
     command("Git", "Pull", "", |s, _| s.pull()),
     command("Git", "Push", "", |s, _| s.push()),
+    command("", "Install beak Command\u{2026}", "", |s, _| {
+        s.install_command();
+    }),
+    command("Help", "Licences", "", State::show_licences),
 ];
 
 impl Command {
@@ -345,8 +350,12 @@ pub fn symbols(keys: &str) -> String {
 
 pub fn menu_items() -> impl Iterator<Item = MenuItem<State>> {
     COMMANDS.iter().map(|c| {
-        let item =
-            MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx)).menu(c.menu);
+        let item = MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx));
+        let item = if c.menu.is_empty() {
+            item
+        } else {
+            item.menu(c.menu)
+        };
         if c.keys.is_empty() {
             return item;
         }
