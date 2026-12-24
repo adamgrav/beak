@@ -12,7 +12,7 @@ use rune_kit::diff::{
 use crate::theme::{
     self, ADDED, BG, DELETED, EMPTY_GUTTER, FAINT, MODIFIED, MUTED, SEPARATOR, STRIPE, TEXT, hex,
 };
-use crate::{State, blocks, edit, icons, pages, pictures, settings};
+use crate::{State, blocks, edit, icons, pages, pictures, review, settings};
 
 const INSET: f32 = 8.0;
 const RADIUS: f32 = 6.0;
@@ -27,12 +27,15 @@ fn base(k: &Kit) -> DiffView<State> {
 
 /// The diffs, in a column of this width.
 pub fn changes(s: &State, width: f32, k: &Kit) -> El {
-    let (header_kit, row_kit, find_kit) = (k.clone(), k.clone(), k.clone());
+    let (header_kit, row_kit) = (k.clone(), k.clone());
+    let (find_kit, note_kit) = (k.clone(), k.clone());
     base(k)
         .syntax_theme(theme::syntax(k))
         .fold_row(FoldRow::LineInfo)
         .scroll_bar(true)
         .on_edit(State::on_edit)
+        .on_comment(|s: &mut State, lines, _: &mut Tx| s.write_note(lines))
+        .annotation(move |s: &State, a| review::under(s, a, &note_kit))
         .text_highlights(move |s: &State, file, at| {
             s.diff_find.highlights(&s.diff, file, at, &find_kit)
         })
@@ -277,12 +280,19 @@ fn middle() -> El {
 /// striped where it has no such line.
 fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
     let gutter = base(k).annotation_gutter_w(&s.diff, meta.file);
-    let edge = || {
+    let cursor = s.diff.cursor().filter(|c| c.file == meta.file);
+    // It makes way for the button for a note, which the pointed at and the selected line have.
+    let edge = |old: Option<u32>, new: Option<u32>| {
+        let here = cursor.is_some_and(|c| match c.at.side {
+            Side::Old => old == Some(c.at.line),
+            Side::New => new == Some(c.at.line),
+        });
         row()
             .absolute(gutter - LINE, 0.0)
             .w(LINE)
             .h_full()
             .fill(hex(BG))
+            .group_opacity(if here { 0.0 } else { 1.0 }, 0.0)
     };
     let split = s.diff.mode() == DiffMode::Split && s.diff.single_column(meta.file).is_none();
     let over = row()
@@ -294,13 +304,13 @@ fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
         .a11y_hidden();
     let over = if split {
         let half = |side: Side| {
-            let there = match side {
-                Side::Old => meta.old_line.is_some(),
-                Side::New => meta.new_line.is_some(),
+            let (old, new) = match side {
+                Side::Old => (meta.old_line, None),
+                Side::New => (None, meta.new_line),
             };
             let half = row().grow(1.0).w(0.0).h_full();
-            if there {
-                half.child(edge())
+            if old.or(new).is_some() {
+                half.child(edge(old, new))
             } else {
                 half.child(row().w(gutter - LINE).h_full().fill(hex(EMPTY_GUTTER)))
                     .child(row().w(LINE).h_full())
@@ -319,9 +329,15 @@ fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
             .child(middle())
     } else {
         // The numbers hold still while the code scrolls sideways under them.
-        over.child(row().sticky_left(0.0).w(gutter).h_full().child(edge()))
+        let edge = edge(meta.old_line, meta.new_line);
+        over.child(row().sticky_left(0.0).w(gutter).h_full().child(edge))
     };
-    let mut out = col().w_full().child(el).child(over);
+    let mut out = col()
+        .w_full()
+        .hover_group()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .child(el)
+        .child(over);
     // The last line of a file stands clear of the next file's header.
     let next = s.diff.row_meta(meta.index + 1).map(|m| m.kind);
     if matches!(next, None | Some(DiffRowKind::FileHeader)) {

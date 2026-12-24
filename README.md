@@ -157,6 +157,18 @@ Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
 many spaces Tab inserts in a file that doesn't show its own indentation. Tab characters always look
 four wide, a limit in Rune.
 
+## Review notes
+
+In Changes, press the + that shows beside the line numbers, or drag over the numbers first for several
+lines, and write what should change (⌥⌘N does the same for the selected lines). It works in a commit, too.
+"Copy Notes" in the sidebar, or ⇧⌥⌘N, copies all notes as one message with the file, the lines and
+their code, to paste to a coding agent or a colleague.
+
+- A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
+- Copied notes stay, marked as such, until you remove them. The next copy has only the new ones.
+- They are kept in `~/Library/Application Support/Beak/notes`, not in the repository.
+- Markdown shown as a page has no line numbers: switch to its source to add a note.
+
 ## Quitting
 
 Quitting asks nothing: the next start brings back the windows, their tabs, how far they were scrolled

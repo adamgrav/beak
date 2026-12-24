@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buffers::{As, Buffer, Buffers, floor, next_id};
 use crate::files::is_untitled;
+use crate::review::Writing;
 use crate::windows::Place;
 use crate::{Screen, State, start};
 
@@ -44,6 +45,7 @@ pub struct Kept {
     outline: bool,
     /// The commit message being written.
     message: String,
+    note: Option<Writing>,
     tabs: Vec<Tab>,
     active: usize,
     /// The other side of a split editor.
@@ -175,7 +177,8 @@ pub fn begin() -> Vec<Found> {
     )
 }
 
-fn private(dir: &Path) -> io::Result<()> {
+/// Makes the folder `dir`, for nobody but the user to read.
+pub fn private(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -322,7 +325,7 @@ impl State {
     pub fn duplicate(&self) {
         let mut kept = self.as_kept();
         (kept.id, kept.used) = (0, now());
-        (kept.drafts, kept.message) = (Vec::new(), String::new());
+        (kept.drafts, kept.message, kept.note) = (Vec::new(), String::new(), None);
         let beside = kept.beside.iter_mut().map(|b| &mut b.tabs);
         for tabs in std::iter::once(&mut kept.tabs).chain(beside) {
             tabs.retain(|t| !is_untitled(&t.path));
@@ -493,6 +496,7 @@ impl State {
             blame: self.blame.on,
             outline: self.outline,
             message: self.source.typed().to_owned(),
+            note: self.review.writing(),
             active,
             tabs,
             beside: beside.filter(|b| !b.tabs.is_empty()),
@@ -537,6 +541,7 @@ impl State {
         self.blame.on = kept.blame;
         self.outline = kept.outline;
         self.source.message = rune::TextEdit::new(kept.message);
+        self.review.go_on(kept.note);
         for d in &kept.drafts {
             let real = !is_untitled(&d.path);
             let disk = real.then(|| repo::read(&self.edits.root.join(&d.path)).ok());

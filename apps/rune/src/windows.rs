@@ -427,6 +427,7 @@ impl State {
             }
         };
         self.edits.moved(old, new);
+        self.move_notes(old, new);
         for b in panes::all(&mut self.buffers, &mut self.beside) {
             moved(&mut b.path);
         }

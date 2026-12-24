@@ -82,6 +82,11 @@ pub static OUTLINE: Icon = own(
     "outline",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M2.75 4h10.5M5.75 8h7.5M5.75 12h7.5"/>"#,
 );
+/// A speech bubble.
+pub static NOTE: Icon = own(
+    "note",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M4.25 2.75h7.5a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H7.5L4.75 13.25v-2.5h-.5a1.5 1.5 0 0 1-1.5-1.5v-5a1.5 1.5 0 0 1 1.5-1.5"/>"#,
+);
 /// Two sheets of paper.
 pub static FILES: Icon = own(
     "files",

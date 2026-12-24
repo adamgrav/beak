@@ -1,7 +1,7 @@
 //! Runs of changed lines, which can be staged, unstaged or discarded one by one.
 use std::ops::Range;
 
-use rune::{Cursor, El, Icon, Tx, icon, row};
+use rune::{Cursor, El, Icon, Tx, col, icon, row};
 use rune_kit::diff::{DiffRowMeta, FileDiff};
 
 use crate::edit::Ask;
@@ -128,7 +128,10 @@ pub fn hovered(s: &State, meta: DiffRowMeta, line: El) -> El {
         return line;
     };
     let (file, staged) = (meta.file, s.snapshot.changes[meta.file].staged);
-    let line = line.hover_group_shared(format!("block-{file}-{at}"));
+    let line = col()
+        .w_full()
+        .child(line)
+        .hover_group_shared(format!("block-{file}-{at}"));
     let is = |line: Option<u32>, start| line.is_some_and(|n| n as usize == start + 1);
     let first = if block.old.is_empty() {
         is(meta.new_line, block.new.start)

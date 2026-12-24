@@ -247,6 +247,7 @@ impl State {
             }
         }
         self.keep_pages();
+        self.find_notes();
         // Rune goes on editing a file whose text came back the same, wherever it is now.
         if let Some(file) = self.diff.editing() {
             if self.is_live(file) {

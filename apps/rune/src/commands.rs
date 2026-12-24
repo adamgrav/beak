@@ -8,7 +8,7 @@ use crate::edit::{Ask, Then};
 use crate::entries::Entry;
 use crate::tabs::Act;
 use crate::windows::Note;
-use crate::{Screen, State, settings};
+use crate::{Screen, State, review, settings};
 
 struct Command {
     menu: &'static str,
@@ -36,7 +36,7 @@ const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
 /// Those that a small window leaves to the one it belongs to.
-const FOR_OWNER: [&str; 8] = [
+const FOR_OWNER: [&str; 9] = [
     "Duplicate Window",
     "Replace in All Files",
     "Search",
@@ -45,10 +45,11 @@ const FOR_OWNER: [&str; 8] = [
     TERMINAL,
     "New Terminal",
     "Amend Last Commit\u{2026}",
+    "Copy Review Notes",
 ];
 const TERMINAL: &str = "Terminal";
 
-static COMMANDS: [Command; 67] = [
+static COMMANDS: [Command; 69] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -249,6 +250,19 @@ static COMMANDS: [Command; 67] = [
     }),
     command("Git", "Show or Hide Blame", "mod+alt+b", |s, _| {
         s.blame.on = !s.blame.on;
+    }),
+    command("Git", "Add Review Note", "mod+alt+n", |s, _| {
+        match s.diff.selection().filter(|_| review::can_note(s)) {
+            Some(lines) => s.write_note(lines),
+            None => s.notice(
+                "No lines selected",
+                "Click or drag over the line numbers in Changes, or press + beside them."
+                    .to_owned(),
+            ),
+        }
+    }),
+    command("Git", "Copy Review Notes", "mod+alt+shift+n", |s, tx| {
+        s.copy_notes(tx);
     }),
     command("Git", "Fetch", "", |s, _| s.fetch()),
     command("Git", "Pull", "", |s, _| s.pull()),

@@ -27,6 +27,7 @@ mod panes;
 mod pictures;
 mod prose;
 mod replace;
+mod review;
 mod search;
 mod settings;
 mod sidebar;
@@ -136,6 +137,7 @@ struct State {
     blame: history::Blames,
     /// Whether the headings of Markdown files are listed beside them.
     outline: bool,
+    review: review::Review,
     /// The commit that the diff shows in place of the changes.
     commit: Option<Shown>,
     commit_request: Latest<Result<Shown, String>>,
@@ -202,6 +204,7 @@ impl State {
             history_request: Latest::default(),
             blame: history::Blames::default(),
             outline: false,
+            review: review::Review::default(),
             commit: None,
             commit_request: Latest::default(),
             branches: Latest::default(),
@@ -231,6 +234,9 @@ impl State {
                 s.title = repo::name(&root);
                 s.edits.root = root;
                 s.edits.git = git;
+                if git {
+                    s.review.read(&s.edits.root);
+                }
                 match repo::files(&s.edits.root, git) {
                     Ok(files) => s.list_files(files),
                     Err(e) => s.error = Some(e.to_string()),
@@ -669,6 +675,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
                 windows::focused(&s.key);
                 s.used();
                 s.look_outside();
+                s.read_notes();
                 s.refresh_start();
             }
         })
@@ -682,6 +689,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             windows::closed(&s.key);
             // Those that close as the app quits come back.
             if !rune::quitting() {
+                s.keep_note();
                 s.close_small();
                 s.keep_no_more();
             }

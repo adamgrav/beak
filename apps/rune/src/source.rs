@@ -12,7 +12,7 @@ use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::work::{Op, Sync, diffs};
-use crate::{State, graph, history, icons};
+use crate::{State, graph, history, icons, review};
 
 /// A row of the tree of changes.
 struct Node {
@@ -622,7 +622,8 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         .w_full()
         .h_full()
         .child(message(s, k))
-        .child(changes(s, k).grow(1.0).min_h(0.0));
+        .child(changes(s, k).grow(1.0).min_h(0.0))
+        .children(review::list(s, k));
     let open = s.source.graph_open;
     let title = row()
         .key("title")
