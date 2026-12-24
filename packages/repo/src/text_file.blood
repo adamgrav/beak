@@ -1,0 +1,81 @@
+/// Reads and saves one file of text.
+namespace repo
+
+@derive(Eq, Show)
+pub struct TextFile {
+    pub text: str
+    /// Why it must not be edited, if so.
+    pub locked: Option<str> = .None
+}
+
+/// The text of the file at `path`.
+pub fn read(path: str) -> TextFile needs { std.sys.Fs } fails { Fault } {
+    let link = io(try std.sys.Fs.stat(path))?.kind is .Symlink
+    let there = io(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)))?
+    if !(there.kind is .File) { fail Fault.new("it is not a regular file") }
+    let .Some(text) = into_text(io(try std.sys.Fs.read(path))?) else { fail Fault.new("it is not UTF-8 text") }
+    let locked: Option<str> = if link {
+        .Some("it is a symbolic link")
+    } else if !uniform_breaks(text) {
+        .Some("it mixes different line endings")
+    } else {
+        .None
+    }
+    TextFile { text, locked }
+}
+
+@derive(Eq, Show)
+pub enum SaveError {
+    /// The file no longer holds the text it was loaded with, or is gone.
+    Changed
+    Failed { why: Fault }
+}
+
+/// Replaces the contents of the regular file at `path` with `new`, whole or not at all.
+///
+/// With `expected`, fails with [[SaveError.Changed]] unless the file still holds that text. Without it, a
+/// file that is gone is made again.
+pub fn save(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError } {
+    try { save_now(path, expected, new)? } catch {
+        SaveError.Changed => fail SaveError.Changed
+        SaveError.Failed { why } => fail SaveError.Failed { why }
+        Fault { text } => fail SaveError.Failed { why: Fault { text } }
+    }
+}
+
+priv fn save_now(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError, Fault } {
+    let .Some(stat) = look(path)? else {
+        if expected is .Some(_) { fail SaveError.Changed }
+        let file = io(try std.sys.Fs.open(path, .CreateNew))?
+        let wrote = try std.sys.Fs.write_all(file, new)
+        std.sys.Fs.close_quiet(move file)
+        io(move wrote)?
+        return
+    }
+    // Renaming over a symlink would replace the link, and writing through it another file.
+    if !(stat.kind is .File) { fail Fault.new("not a regular file") }
+    if expected is .Some(text) && !std.bytes.eq(io(try std.sys.Fs.read(path))?.view_of(), text) { fail SaveError.Changed }
+    let folder = std.path.parent(path) ?? ""
+    let temp = std.path.join(folder, ".${folder_name(path)}.${std.sys.Process.pid()}.tmp")
+    let done = try put_in_place(path, temp, new)
+    if move done is .Err(why) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail why
+    }
+}
+
+/// Writes `new` to `temp`, a copy of the file at `path`, and moves it there.
+priv fn put_in_place(path: str, temp: str, new: str) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    // One that was left behind would be in the way.
+    let _ = try std.sys.Fs.remove(temp)
+    // A copy first, to keep the file's permissions and other attributes.
+    copy_as_is(path, temp)?
+    let file = io(try std.sys.Fs.open(temp, .Truncate))?
+    let wrote = try {
+        std.sys.Fs.write_all(file, new)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move file)
+    io(move wrote)?
+    io(try std.sys.Fs.rename(temp, path))?
+}
