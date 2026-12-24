@@ -1,9 +1,9 @@
 # Measurements
 
-Release builds of what comes after 0.1.1, 24 December 2026, on an M3 Pro with a window of 1440×900.
+Release builds of 0.1.2, 24 December 2026, on an M3 Pro with a window of 1440×900.
 Memory is what it settles at, with SF Mono; JetBrains Mono with its icons adds about 12 MB.
 
-| | 0.1.1 | Now |
+| | 0.1.1 | 0.1.2 |
 | --- | ---: | ---: |
 | Memory, 4 files | 106 MB | 67 MB |
 | Memory, 200 files, 106,000 lines | 195 MB | 125 MB |
