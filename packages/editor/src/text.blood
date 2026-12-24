@@ -1,0 +1,332 @@
+/// Text of any length that can be changed anywhere without copying the rest of it. It is kept as
+/// pieces of whole lines, each a few thousand bytes long, so a line is always one stretch of
+/// memory. What every piece starts at is kept beside them: finding a place is a search among those,
+/// and a change adds to the ones after it.
+namespace editor
+
+priv struct Piece {
+    text: str
+    /// Where the lines after the first start. Pieces of several lines stay below 64 KB.
+    starts: Vec<u16>
+}
+
+pub struct Text {
+    pieces: Vec<Piece>
+    /// The byte and the line that each piece starts with, and at the end those of the whole text.
+    at: Vec<u64>
+    line: Vec<u64>
+}
+
+/// Pieces are made this long, and cut in two when they grow to more than twice as much.
+priv const PIECE: u64 = 4096
+priv const NEWLINE: u8 = 10
+
+priv fn starts_in(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let at: u64 = 0
+    loop {
+        at = std.text.find_byte_in(text, at, text.len, NEWLINE)
+        if at >= text.len { break }
+        at += 1
+        if at < text.len { out.push(at.to_u16()) }
+    }
+    out
+}
+
+priv fn Piece.of(move text: str) -> Piece {
+    // A piece longer than this is one line, which has no starts to keep.
+    let starts = if text.len <= PIECE * 2 { starts_in(text) } else { [] }
+    Piece { text: move text, starts: move starts }
+}
+
+/// Cuts `text` into pieces of whole lines and adds them to `out`. The last one ends wherever the
+/// text does.
+priv fn cut(text: str, mut out: Vec<Piece>) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while text.len - at > PIECE * 2 {
+        let end = PIECE
+        while end > 0 && bytes[at + end - 1] != NEWLINE { end -= 1 }
+        if end == 0 {
+            let far = std.text.find_byte_in(text, at + PIECE, text.len, NEWLINE)
+            if far >= text.len { break }
+            end = far + 1 - at
+        }
+        out.push(Piece.of(text[at..at + end].clone()))
+        at += end
+    }
+    if at < text.len || at == 0 { out.push(Piece.of(text[at..].clone())) }
+}
+
+/// How many lines end in `p`.
+priv fn Piece.ends(p: Piece) -> u64 {
+    p.starts.len() + if p.text.ends_with("\n") { 1 } else { 0 }
+}
+
+pub fn Text.new(text: str = "") -> Text {
+    let pieces: Vec<Piece> = Vec.with_capacity(text.len / PIECE + 1)
+    cut(text, mut pieces)
+    if text.ends_with("\n") { pieces.push(Piece.of("")) }
+    let t = Text { pieces: move pieces, at: [], line: [] }
+    t.count_from(0)
+    t
+}
+
+/// Works out where the pieces from `from` on start.
+priv fn Text.count_from(mut t: Text, from: u64) {
+    let at: u64 = if from == 0 { 0 } else { t.at[from] }
+    let line: u64 = if from == 0 { 0 } else { t.line[from] }
+    t.at.truncate(from)
+    t.line.truncate(from)
+    for i in from..t.pieces.len() {
+        t.at.push(at)
+        t.line.push(line)
+        at += t.pieces[i].text.len
+        line += t.pieces[i].ends()
+    }
+    t.at.push(at)
+    t.line.push(line + 1)
+}
+
+pub fn Text.len(t: Text) -> u64 { t.at[t.pieces.len()] }
+pub fn Text.is_empty(t: Text) -> bool { t.len() == 0 }
+
+/// How many lines there are: one more than line breaks.
+pub fn Text.lines(t: Text) -> u64 { t.line[t.pieces.len()] }
+
+/// The last of `starts` that is not after `to`.
+priv fn before(starts: Vec<u64>, count: u64, to: u64) -> u64 {
+    let (lo, hi) = (0u64, count)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= to { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The piece that byte `at` is in. The place between two belongs to the second.
+priv fn Text.piece_of(t: Text, at: u64) -> u64 { before(t.at, t.pieces.len(), at) }
+
+/// The piece and the place in it that a line starts and ends at, without its line break.
+priv fn Text.place(t: Text, line: u64) -> (u64, u64, u64) {
+    let i = before(t.line, t.pieces.len(), line)
+    let nth = line - t.line[i]
+    let p = t.pieces[i]
+    let from = if nth == 0 { 0 } else { p.starts[nth - 1].to_u64() }
+    let to = if nth < p.starts.len() { p.starts[nth].to_u64() - 1 } else if p.text.ends_with("\n") { p.text.len - 1 } else { p.text.len }
+    (i, from, to)
+}
+
+/// The text of a line, without its line break. Lines count from 0.
+pub fn Text.line(t: Text, line: u64) -> view str requires line < t.lines() {
+    let (i, from, to) = t.place(line)
+    t.pieces[i].text[from..to]
+}
+
+pub fn Text.line_start(t: Text, line: u64) -> u64 requires line < t.lines() {
+    let (i, from, _) = t.place(line)
+    t.at[i] + from
+}
+
+/// Where a line ends, before its line break.
+pub fn Text.line_end(t: Text, line: u64) -> u64 requires line < t.lines() {
+    let (i, _, to) = t.place(line)
+    t.at[i] + to
+}
+
+/// The line that byte `at` is in. A line break belongs to the line that it ends.
+pub fn Text.line_of(t: Text, at: u64) -> u64 {
+    let i = t.piece_of(at)
+    let inside = at - t.at[i]
+    let starts: [u16] = t.pieces[i].starts
+    let (lo, hi) = (0u64, starts.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid].to_u64() <= inside { lo = mid + 1 } else { hi = mid }
+    }
+    t.line[i] + lo
+}
+
+/// The byte at `at`, or none at the end.
+pub fn Text.byte(t: Text, at: u64) -> Option<u8> {
+    if at >= t.len() { return .None }
+    let i = t.piece_of(at)
+    .Some(t.pieces[i].text.byte(at - t.at[i]))
+}
+
+/// The nearest place at or before `at` that is not inside a character.
+pub fn Text.floor(t: Text, at: u64) -> u64 {
+    if at >= t.len() { return t.len() }
+    let i = t.piece_of(at)
+    t.at[i] + t.pieces[i].text.floor_char_boundary(at - t.at[i])
+}
+
+/// A copy of what is between two places.
+pub fn Text.slice(t: Text, from: u64, to: u64) -> str requires from <= to && to <= t.len() {
+    let first = t.piece_of(from)
+    if to <= t.at[first + 1] { return t.pieces[first].text[from - t.at[first]..to - t.at[first]].clone() }
+    let out = std.text.with_capacity(to - from)
+    for i in first..t.pieces.len() {
+        if t.at[i] >= to { break }
+        let start = if i == first { from - t.at[i] } else { 0 }
+        out.push(t.pieces[i].text[start..std.num.min(t.pieces[i].text.len, to - t.at[i])])
+    }
+    out
+}
+
+/// A copy of all of it.
+pub fn Text.all(t: Text) -> str { t.slice(0, t.len()) }
+
+/// For reading all of it in order without a copy: how many stretches it is in, and each of them.
+/// Every stretch holds whole lines.
+pub fn Text.stretches(t: Text) -> u64 { t.pieces.len() }
+pub fn Text.stretch(t: Text, i: u64) -> view str { t.pieces[i].text[..] }
+pub fn Text.stretch_start(t: Text, i: u64) -> u64 { t.at[i] }
+/// The stretch that a place is in.
+pub fn Text.stretch_of(t: Text, at: u64) -> u64 { t.piece_of(at) }
+
+/// Whether `other` is at `at`.
+pub fn Text.has(t: Text, at: u64, other: str) -> bool {
+    if at + other.len > t.len() { return false }
+    let i = t.piece_of(at)
+    let done: u64 = 0
+    while done < other.len {
+        let from = at + done - t.at[i]
+        let many = std.num.min(other.len - done, t.pieces[i].text.len - from)
+        if many > 0 {
+            let a: [u8] = t.pieces[i].text
+            let b: [u8] = other
+            if a[from..from + many] != b[done..done + many] { return false }
+        }
+        done += many
+        i += 1
+    }
+    true
+}
+
+pub fn Text.same(t: Text, other: str) -> bool { t.len() == other.len && t.has(0, other) }
+
+/// Puts `with` in place of what is between two places, which must be between characters.
+pub fn Text.replace(mut t: Text, from: u64, to: u64, with: str) requires from <= to && to <= t.len() {
+    let first = t.piece_of(from)
+    let ends = t.piece_of(to)
+    let last = ends
+    let head = from - t.at[first]
+    let tail = to - t.at[ends]
+    let len = head + with.len + t.pieces[ends].text.len - tail
+    // A piece that has become small takes the next one in, or many of them would add up.
+    if len < PIECE / 4 && last + 1 < t.pieces.len() && t.pieces[last + 1].text.len < PIECE {
+        last += 1
+        len += t.pieces[last].text.len
+    }
+    let whole = std.text.with_capacity(len)
+    whole.push(t.pieces[first].text[..head])
+    whole.push(with)
+    whole.push(t.pieces[ends].text[tail..])
+    if last > ends { whole.push(t.pieces[last].text) }
+
+    let ends_text = last + 1 == t.pieces.len()
+    if len <= PIECE * 2 {
+        let old = std.mem.replace(mut t.pieces[first], Piece.of(move whole))
+        if first == last {
+            let more = t.pieces[first].ends()
+            t.moved(first, old.text.len, old.ends(), t.pieces[first].text.len, more)
+            return
+        }
+        t.drop_pieces(first + 1, last)
+    } else {
+        let fresh: Vec<Piece> = []
+        cut(whole, mut fresh)
+        t.put_pieces(first, last, move fresh)
+    }
+    let end = t.pieces.len() - 1
+    if ends_text && t.pieces[end].text.ends_with("\n") { t.pieces.push(Piece.of("")) }
+    t.count_from(first)
+}
+
+/// Says to the pieces after `i` that it was `was` long with so many line breaks and is now `now`.
+priv fn Text.moved(mut t: Text, i: u64, was: u64, was_ends: u64, now: u64, now_ends: u64) {
+    if now != was {
+        for j in i + 1..t.at.len() { t.at[j] = t.at[j] + now - was }
+    }
+    if now_ends != was_ends {
+        for j in i + 1..t.line.len() { t.line[j] = t.line[j] + now_ends - was_ends }
+    }
+    let end = t.pieces.len() - 1
+    if i == end && t.pieces[end].text.ends_with("\n") {
+        t.pieces.push(Piece.of(""))
+        t.count_from(end)
+    }
+}
+
+/// Takes out the pieces from `from` to `to`, that one too.
+priv fn Text.drop_pieces(mut t: Text, from: u64, to: u64) {
+    let many = to + 1 - from
+    for i in to + 1..t.pieces.len() { t.pieces.swap(i - many, i) }
+    t.pieces.truncate(t.pieces.len() - many)
+}
+
+/// Puts `fresh` in place of the pieces from `first` to `last`.
+priv fn Text.put_pieces(mut t: Text, first: u64, last: u64, move fresh: Vec<Piece>) {
+    let old = std.mem.replace(mut t.pieces, Vec.with_capacity(t.pieces.len() + fresh.len()))
+    let i: u64 = 0
+    for p in move old {
+        if i == first { for f in move std.mem.take(mut fresh) { t.pieces.push(move f) } }
+        if i < first || i > last { t.pieces.push(move p) }
+        i += 1
+    }
+}
+
+/// Where `what` is next, from `from` on.
+pub fn Text.find(t: Text, what: str, from: u64) -> Option<u64> {
+    if what.len == 0 || from + what.len > t.len() { return .None }
+    // A stretch ends with a line, so what goes over a line's end is looked for by its first line.
+    let head = std.num.min(std.text.find_byte_in(what, 0, what.len, NEWLINE) + 1, what.len)
+    for i in t.piece_of(from)..t.pieces.len() {
+        let at = if from > t.at[i] { from - t.at[i] } else { 0 }
+        loop {
+            let found = t.pieces[i].text.find_from(what[..head], at) catch { NotFound => break }
+            if head == what.len || t.has(t.at[i] + found, what) { return .Some(t.at[i] + found) }
+            at = found + 1
+        }
+    }
+    .None
+}
+
+/// What differs between a text and `new`: from where to where in the text, and in `new`.
+pub fn Text.difference(t: Text, new: str) -> (u64, u64, u64, u64) {
+    let b: [u8] = new
+    let most = std.num.min(t.len(), new.len)
+    let start: u64 = 0
+    for p in t.pieces {
+        if start >= most { break }
+        let a: [u8] = p.text
+        let many = std.num.min(a.len, most - start)
+        if a[..many] == b[start..start + many] {
+            start += many
+            continue
+        }
+        let i: u64 = 0
+        while a[i] == b[start + i] { i += 1 }
+        start += i
+        break
+    }
+    start = std.num.min(t.floor(start), new.floor_char_boundary(start))
+    let same: u64 = 0
+    let i = t.pieces.len()
+    while i > 0 && same < most - start {
+        i -= 1
+        let a: [u8] = t.pieces[i].text
+        let many = std.num.min(a.len, most - start - same)
+        if a[a.len - many..] == b[new.len - same - many..new.len - same] {
+            same += many
+            continue
+        }
+        let n: u64 = 0
+        while a[a.len - 1 - n] == b[new.len - same - 1 - n] { n += 1 }
+        same += n
+        break
+    }
+    while !new.is_char_boundary(new.len - same) { same -= 1 }
+    (start, t.len() - same, start, new.len - same)
+}
