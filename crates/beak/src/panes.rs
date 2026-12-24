@@ -34,7 +34,7 @@ pub enum Spot {
 }
 
 /// A tab as it is dragged.
-struct Dragged {
+pub struct Dragged {
     window: String,
     side: u32,
     root: PathBuf,
@@ -205,10 +205,14 @@ impl State {
             return;
         };
         self.buffers.take(i);
-        if !self.has(path) {
-            self.edits.forget(path);
-            self.stale = true;
+        // A file is open in one window only, so the other side gives it up too.
+        if let Some(beside) = &mut self.beside
+            && let Some(i) = beside.open.iter().position(|b| b.path == path)
+        {
+            beside.take(i);
         }
+        self.edits.forget(path);
+        self.stale = true;
         self.settle();
         if !self.buffers.open.is_empty() {
             self.buffers.activate(self.buffers.active, tx);
@@ -227,7 +231,7 @@ impl State {
         crate::open_as(kept.folder(), |_| Some(kept));
     }
 
-    fn dragged(&self, side: u32, path: &str) -> Dragged {
+    pub fn dragged(&self, side: u32, path: &str) -> Dragged {
         let mut unsaved = self.edits.drafts().filter(|(p, ..)| *p == path);
         Dragged {
             window: self.key.clone(),
@@ -240,7 +244,24 @@ impl State {
         }
     }
 
-    fn dropped(&mut self, d: &Dragged, to: Target, tx: &mut Tx) {
+    /// Gives the tab of `path` up if another window took it, or a window of its own.
+    pub fn drag_ended(&mut self, side: u32, path: &str, how: PayloadDragOutcome, tx: &mut Tx) {
+        self.spot = None;
+        let taken = TAKEN.take();
+        match how {
+            PayloadDragOutcome::Dropped if taken => {
+                self.use_pane(side);
+                self.let_go(path, tx);
+            }
+            PayloadDragOutcome::ReleasedOutside { screen } => {
+                self.use_pane(side);
+                self.tab_to_window(path, screen, tx);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn dropped(&mut self, d: &Dragged, to: Target, tx: &mut Tx) {
         self.spot = None;
         if d.window == self.key {
             // On the text it is over already.
@@ -302,19 +323,7 @@ pub fn draggable(s: &State, p: &Buffers, i: usize, tab: El) -> El {
     target(
         tab.on_drag_payload(move |s: &State| Some(DragPayload::new(s.dragged(side, &from))))
             .on_payload_drag_end(move |s: &mut State, how, tx: &mut Tx| {
-                s.spot = None;
-                let taken = TAKEN.take();
-                match how {
-                    PayloadDragOutcome::Dropped if taken => {
-                        s.use_pane(side);
-                        s.let_go(&path, tx);
-                    }
-                    PayloadDragOutcome::ReleasedOutside { screen } => {
-                        s.use_pane(side);
-                        s.tab_to_window(&path, screen, tx);
-                    }
-                    _ => {}
-                }
+                s.drag_ended(side, &path, how, tx);
             }),
         move |at| Spot::Tab(side, place(at)),
     )
@@ -514,12 +523,10 @@ mod tests {
         other.dropped(&dragged, to, tx);
         assert!(!TAKEN.take() && other.edits.ask.is_some());
 
-        // This one still shows it on the other side, and forgets it with that.
-        s.let_go("a", tx);
-        assert!(s.edits.is_unsaved("a"));
-        s.use_pane(first);
+        // This one gives it up on both sides, as the text is there now.
         s.let_go("a", tx);
         assert!(!s.has("a") && !s.edits.is_unsaved("a"));
+        s.use_pane(first);
 
         // The last tab takes its side along.
         s.close_here(&["b".to_owned()], tx);

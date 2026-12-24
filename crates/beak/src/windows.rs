@@ -366,7 +366,10 @@ impl State {
             self.notice("Can\u{2019}t move back", message);
             return;
         }
-        let tabs = open().map(|b| Taken {
+        // What is on both sides goes there once.
+        let here = &self.buffers;
+        let twice = |b: &&Buffer| here.has(&b.path) && !here.open.iter().any(|o| o.id == b.id);
+        let tabs = open().filter(|b| !twice(b)).map(|b| Taken {
             tab: b.again(),
             disk: self.edits.disk(&b.path).unwrap_or_default().to_owned(),
             unsaved: self.edits.draft(&b.path).map(str::to_owned),
@@ -379,6 +382,8 @@ impl State {
         for path in &open {
             self.edits.forget(path);
         }
+        // Whatever was asked about them no longer is for this window.
+        self.edits.ask = None;
         self.drop_tabs(&open);
     }
 

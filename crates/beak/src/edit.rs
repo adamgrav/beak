@@ -312,11 +312,26 @@ impl State {
         }
     }
 
+    /// Asks about all unsaved text if there is more than in `paths`: tabs may have come from a small
+    /// window since the first question.
+    fn ask_again(&mut self, paths: &[String], then: &Then) -> bool {
+        let unsaved: Vec<_> = self.edits.unsaved().map(str::to_owned).collect();
+        let more = unsaved.iter().any(|p| !paths.contains(p));
+        if more {
+            self.edits.ask = Some(Ask::Unsaved(unsaved, then.clone()));
+        }
+        more
+    }
+
     fn discard(&mut self, paths: &[String], then: Then, tx: &mut Tx) {
+        let leaves = matches!(then, Then::Quit | Then::CloseWindow | Then::Folder(_));
+        if leaves && self.ask_again(paths, &then) {
+            return;
+        }
         for path in paths {
             self.edits.drafts.remove(path);
         }
-        if !matches!(then, Then::Quit | Then::CloseWindow | Then::Folder(_)) {
+        if !leaves {
             self.refresh();
             if self.commit.is_none() {
                 self.fill_diff();
@@ -331,7 +346,11 @@ impl State {
         match then {
             Then::Stay => {}
             Then::Close(paths) => self.close_here(&paths, tx),
-            Then::Quit | Then::CloseWindow | Then::Folder(_) => self.give_up(then, tx),
+            Then::Quit | Then::CloseWindow | Then::Folder(_) => {
+                if !self.ask_again(&[], &then) {
+                    self.give_up(then, tx);
+                }
+            }
             Then::Run(op) => {
                 if let Op::Discard { tracked, untracked } = &op {
                     for path in tracked.iter().chain(untracked) {
