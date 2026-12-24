@@ -1,0 +1,82 @@
+/// What Git and the disk are asked to do.
+namespace repo
+
+/// Something that is done in its turn, one after the other.
+@derive(Eq)
+pub enum Op {
+    Stage { paths: Vec<str> }
+    Unstage { paths: Vec<str> }
+    Discard {
+        /// As they were shown.
+        tracked: Vec<Change>
+        untracked: Vec<str>
+        /// Paths and the text of these that was not saved when it was asked whether to discard them.
+        unsaved: Vec<(str, str)>
+    }
+    /// Stages `to` as the text of a file, if `from` still is. With `staged`, this takes back what
+    /// was staged.
+    Index { path: str, from: str, to: str, staged: bool }
+    /// Writes a file, if it still holds `from`.
+    Rewrite { path: str, from: str, to: str }
+    /// Moves files or folders to the Trash.
+    Trash { paths: Vec<str> }
+    /// Moves on to what was fetched.
+    FastForward
+    /// Checks out this branch, which may only be on this remote.
+    Switch { name: str, remote: Option<str> }
+    /// Makes a branch and checks it out.
+    Branch { name: str }
+    /// Stages the files first, if any.
+    Commit { message: str, paths: Vec<str> }
+    /// Gives the last commit this message, and what is staged as well, if it still is this one.
+    Amend { message: str, id: str }
+    Replace { what: Replace }
+    /// Writes files back as they were.
+    Restore { files: Vec<Rewrite> }
+}
+
+/// What talks to a remote. It may take long, so it doesn't hold up the rest.
+@derive(Eq, Show)
+pub enum Sync {
+    Fetch
+    /// Only the first half: moving on to what was fetched changes files, and waits its turn.
+    Pull
+    Push
+    /// To this remote, for the first time.
+    Publish { remote: str }
+}
+
+/// Does `op` in `root`. [[Op.Replace]] is not done here, as it has more to say than whether it worked.
+fn Op.run(op: Op, root: str) needs { Machine, Trash, std.tasks.Tasks } fails { Fault } {
+    match op {
+        .Stage { paths } => stage(root, paths)?
+        .Unstage { paths } => unstage(root, paths)?
+        .Discard { tracked, untracked, .. } => discard(root, tracked, untracked)?
+        .Index { path, from, to, .. } => write_index(root, path, from, to)?
+        .Rewrite { path, from, to } => {
+            try { save("$root/$path", .Some(from.clone()), to)? } catch {
+                SaveError.Changed => fail Fault.changed_meanwhile()
+                SaveError.Failed { why } => fail why
+            }
+        }
+        .Trash { paths } => trash(root, paths)?
+        .FastForward => fast_forward(root)?
+        .Switch { name, remote } => switch(root, name, remote)?
+        .Branch { name } => create_branch(root, name)?
+        .Commit { message, paths } => {
+            stage(root, paths)?
+            commit(root, message)?
+        }
+        .Amend { message, id } => amend(root, id, message)?
+        .Replace { .. } => {}
+        .Restore { files } => restore(root, files)?
+    }
+}
+
+fn Sync.run(sync: Sync, root: str) needs { std.sys.Process, Shell } fails { Fault } {
+    match sync {
+        .Fetch | .Pull => fetch(root)?
+        .Push => push(root)?
+        .Publish { remote } => publish(root, remote)?
+    }
+}
