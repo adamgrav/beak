@@ -1,0 +1,197 @@
+/// Where the characters of code are: each in one column or two, and tabs up to the next stop. Only
+/// writing whose letters join or go from right to left is laid out as a whole, as wide as its font
+/// makes it.
+namespace editor
+
+/// How wide a tab is, at most, in columns.
+pub const TAB: u64 = 4
+
+pub struct Grid {
+    pub ruler: Ruler = Ruler {}
+    pub code: kit.Code = kit.Code {}
+}
+
+/// What a stretch of a line is, which says how it is drawn and where a caret can be in it.
+@derive(Eq, Show, Copy)
+pub enum Cells { Plain, Tab, Wide, Joined { rtl: bool } }
+
+/// `from..to` of a line in the columns from `col` to `col + wide`.
+@derive(Copy)
+pub struct Stretch { pub from: u64, pub to: u64, pub col: f32, pub wide: f32, pub cells: Cells }
+
+fn is_rtl(c: u32) -> bool { c >= 0x590 && c <= 0x8ff || c >= 0xfb1d && c <= 0xfdff || c >= 0xfe70 && c <= 0xfeff }
+priv fn is_joined(c: u32) -> bool { is_rtl(c) || c >= 0x900 && c <= 0xdff || c >= 0x1000 && c <= 0x109f || c >= 0x1780 && c <= 0x17ff }
+fn is_wide(c: u32) -> bool { c >= 0x3041 && c <= 0x3096 || c >= 0x30a0 && c <= 0x30ff || c >= 0x3400 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7a3 }
+
+/// Where the plain characters from `at` on end.
+priv fn plain_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len && b[i] < 128 && b[i] != 9 { i += 1 }
+    // The last may carry a mark that stands over it.
+    if i < b.len && b[i] >= 128 && i > at { i - 1 } else { i }
+}
+
+/// The stretch of a line that starts at byte `at` and column `col`.
+pub fn Grid.stretch(g: Grid, s: str, at: u64, col: f32) -> Stretch requires at < s.len {
+    let b: [u8] = s
+    let end = plain_end(b, at)
+    if end > at { return Stretch { from: at, to: end, col, wide: (end - at).to_f32(), cells: .Plain } }
+    if b[at] == 9 {
+        let tab = TAB.to_f32()
+        return Stretch { from: at, to: at + 1, col, wide: ((col / tab + 0.001).floor() + 1.0) * tab - col, cells: .Tab }
+    }
+    let c = std.text.scalar_at(s, at)
+    if is_wide(c) {
+        let i = at
+        let many: u64 = 0
+        while i < b.len && b[i] >= 0xe3 && b[i] <= 0xed && is_wide(std.text.scalar_at(s, i)) {
+            i += 3
+            many += 1
+        }
+        // A mark that follows belongs to the last one.
+        if i < b.len && b[i] >= 128 && many > 1 {
+            i -= 3
+            many -= 1
+        }
+        if i == b.len || b[i] < 128 || many > 1 { return Stretch { from: at, to: i, col, wide: many.to_f32() * 2.0, cells: .Wide } }
+    }
+    if is_joined(c) {
+        let i = at
+        let last = at
+        while i < b.len {
+            let d = std.text.decode_char(s, i)
+            i += d.len
+            if is_joined(d.c) { last = i } else if d.c == 9 || d.c >= 48 && d.c < 128 { break }
+        }
+        let wide = (g.ruler.known(s[at..last], g.code.font()) / g.code.char_w - 0.01).ceil()
+        return Stretch { from: at, to: last, col, wide: std.num.max(wide, 1.0), cells: .Joined { rtl: is_rtl(c) } }
+    }
+    let next = std.text.next_grapheme(s, at)
+    Stretch { from: at, to: next, col, wide: std.num.max(std.text.str_width_range(s, at, next), 1).to_f32(), cells: .Wide }
+}
+
+/// In which column byte `at` of a line is. Where the direction turns, that is the side on which the
+/// character after it starts.
+pub fn Grid.column(g: Grid, s: str, at: u64) -> f32 {
+    let col: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len && i <= at {
+        let t = g.stretch(s, i, col)
+        if at < t.to { return g.within(s, t, at) }
+        if t.to == s.len { return g.within_or_end(s, t, at) }
+        col += t.wide
+        i = t.to
+    }
+    col
+}
+
+/// The column of a place inside a stretch.
+fn Grid.within(g: Grid, s: str, t: Stretch, at: u64) -> f32 {
+    match t.cells {
+        .Plain => t.col + (at - t.from).to_f32()
+        .Wide => t.col + (at - t.from).to_f32() / (t.to - t.from).to_f32() * t.wide
+        .Tab => t.col
+        .Joined(rtl) => {
+            let (before, all) = g.share(s, t, at)
+            let part = before / all * t.wide
+            if rtl { t.col + t.wide - part } else { t.col + part }
+        }
+    }
+}
+
+/// How wide the letters of a joined stretch are up to `at` and all together, each by itself.
+priv fn Grid.share(g: Grid, s: str, t: Stretch, at: u64) -> (f32, f32) {
+    let before: f32 = 0.0
+    let all: f32 = 0.0
+    let i = t.from
+    while i < t.to {
+        let next = std.num.min(std.text.next_grapheme(s, i), t.to)
+        let w = g.ruler.known(s[i..next], g.code.font())
+        if i < at { before += w }
+        all += w
+        i = next
+    }
+    (before, std.num.max(all, 0.1))
+}
+
+/// The place in a line nearest to a column, which may be within one.
+pub fn Grid.at_column(g: Grid, s: str, col: f32) -> u64 {
+    if col <= 0.0 && !starts_rtl(s) { return 0 }
+    let now: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len {
+        let t = g.stretch(s, i, now)
+        if col < now + t.wide { return g.nearest(s, t, col) }
+        now += t.wide
+        i = t.to
+    }
+    s.len
+}
+
+priv fn starts_rtl(s: str) -> bool { s.len > 0 && s.byte(0) >= 128 && is_rtl(std.text.scalar_at(s, 0)) }
+
+priv fn Grid.nearest(g: Grid, s: str, t: Stretch, col: f32) -> u64 {
+    match t.cells {
+        .Plain => return t.from + std.num.max(col - t.col, 0.0).round().to_u64()
+        .Tab => return if col - t.col < t.wide / 2.0 { t.from } else { t.to }
+        _ => {}
+    }
+    let best = t.from
+    let far = std.f32.MAX
+    let i = t.from
+    // Every character of a wide stretch takes two columns unless it is alone.
+    if t.cells == .Wide {
+        let each = if t.wide > 2.0 { 3u64 } else { t.to - t.from }
+        let many = ((col - t.col) / (t.wide / ((t.to - t.from) / each).to_f32())).round().to_u64()
+        return std.num.min(t.from + many * each, t.to)
+    }
+    loop {
+        let d = (g.within_or_end(s, t, i) - col).abs()
+        if d < far {
+            far = d
+            best = i
+        }
+        if i >= t.to { return best }
+        i = std.num.min(std.text.next_grapheme(s, i), t.to)
+    }
+}
+
+fn Grid.within_or_end(g: Grid, s: str, t: Stretch, at: u64) -> f32 {
+    if at < t.to { return g.within(s, t, at) }
+    if t.cells is .Joined(rtl) && rtl { t.col } else { t.col + t.wide }
+}
+
+/// Measures what a line has of joined writing, so that it is known when it is drawn.
+pub fn Grid.measure(mut g: Grid, s: str) {
+    if std.text.is_ascii(s) { return }
+    let font = g.code.font()
+    let i: u64 = 0
+    while i < s.len {
+        let t = g.stretch(s, i, 0.0)
+        if t.cells is .Joined(_) {
+            let _ = g.ruler.width(s[t.from..t.to], font)
+            let j = t.from
+            while j < t.to {
+                let next = std.num.min(std.text.next_grapheme(s, j), t.to)
+                let _ = g.ruler.width(s[j..next], font)
+                j = next
+            }
+        }
+        i = t.to
+    }
+}
+
+impl Shown for Grid {
+    fn beside(mut s: Grid, t: Text, c: Caret, down: bool) -> Option<Caret> {
+        let line = t.line_of(c.focus)
+        if (if down { line + 1 >= t.lines() } else { line == 0 }) { return .None }
+        let goal = c.goal ?? s.column(t.line(line), c.focus - t.line_start(line))
+        let to = if down { line + 1 } else { line - 1 }
+        .Some(Caret { goal: .Some(goal), ..Caret.at(t.line_start(to) + s.at_column(t.line(to), goal)) })
+    }
+    fn edge(mut s: Grid, t: Text, c: Caret, end: bool) -> Caret {
+        let line = t.line_of(c.focus)
+        Caret.at(if end { t.line_end(line) } else { t.line_start(line) })
+    }
+    fn clear(mut s: Grid, t: Text, at: u64, forward: bool) -> u64 { at }
+}

@@ -1,0 +1,260 @@
+/// What the keys of macOS do to a text.
+namespace editor
+
+/// What came of a key, for whoever has the text. What changed in the text is told by `Edit.rev`.
+pub struct Did {
+    /// The key was for the text, even if there was nothing to do.
+    pub used: bool = true
+    /// To be put on the clipboard.
+    pub copy: Option<str> = .None
+    /// What is on the clipboard is wanted, by `Edit.paste`.
+    pub paste: bool = false
+    /// Enter in a field, or with Command in a page.
+    pub submit: bool = false
+    /// Escape, when there was no more than one caret.
+    pub leave: bool = false
+    /// Scroll by this many pages; the carets stay.
+    pub pages: i64 = 0
+}
+
+priv fn unused() -> Did { Did { used: false } }
+
+/// Does what a key does. `page` is how many lines show at once.
+pub fn Edit.key<S: Shown>(mut e: Edit, mut s: S, key: ui.KeyIn, mods: ui.Mods, page: u64 = 20) -> Did {
+    if mods.cmd && key is .Char(c) { return e.command(c, mods) }
+    if mods.ctrl && !mods.opt && !mods.cmd && key is .Char(c) { return e.control(mut s, c, mods.shift, page) }
+    let only_shift = !mods.cmd && !mods.opt && !mods.ctrl
+    let many = e.has_more_carets()
+    match key {
+        .Left | .Right => {
+            let right = key == .Right
+            let reach: Reach = if mods.cmd { .Edge } else if mods.opt || mods.ctrl { .Word } else { .Char }
+            e.go(mut s, reach, right, mods.shift)
+        }
+        .Up | .Down => e.go(mut s, if mods.cmd { .Text } else if mods.opt && !mods.ctrl { .Paragraph } else { .Row }, key == .Down, mods.shift)
+        .Home | .End => e.go(mut s, if e.style == .Code && !mods.cmd && !mods.ctrl { .Edge } else { .Text }, key == .End, mods.shift)
+        .PageUp | .PageDown => {
+            let down = key == .PageDown
+            if only_shift && !mods.shift { return Did { pages: if down { 1 } else { -1 } } }
+            e.go_page(mut s, down, mods.shift, page)
+        }
+        .Escape => return Did { leave: !e.one_caret() }
+        .Backspace => {
+            if e.locked { return Did {} }
+            e.erase_with(mut s, if mods.cmd { .Edge } else if mods.opt || mods.ctrl { .Word } else { .Char }, false)
+        }
+        .Delete => {
+            if e.locked { return Did {} }
+            e.erase_with(mut s, if mods.cmd { .Edge } else if mods.opt || mods.ctrl { .Word } else { .Char }, true)
+        }
+        .Space => {
+            if mods.cmd || mods.ctrl { return unused() }
+            e.typed(" ")
+        }
+        .Tab => {
+            if e.style != .Code || !only_shift { return unused() }
+            if !e.locked { if mods.shift { let _ = e.outdent() } else { e.indent_more() } }
+        }
+        .Enter => return e.enter(mods, only_shift, many)
+        _ => return unused()
+    }
+    Did {}
+}
+
+priv fn Edit.enter(mut e: Edit, mods: ui.Mods, only_shift: bool, many: bool) -> Did {
+    match e.style {
+        .Line => return Did { submit: true }
+        .Note => { if !mods.shift && !mods.opt { return Did { submit: true } } }
+        _ => { if mods.cmd || mods.ctrl { return Did { submit: true } } }
+    }
+    if !e.locked { if e.style == .Code && only_shift && !mods.shift { e.new_line() } else { e.put("\n", .Typed) } }
+    Did {}
+}
+
+/// The shortcuts that every text has. Others are left to the app.
+priv fn Edit.command(mut e: Edit, c: u32, mods: ui.Mods) -> Did {
+    if mods.ctrl || mods.opt { return unused() }
+    let c = if c >= 65 && c <= 90 { c + 32 } else { c }
+    if mods.shift && c != 122 { return unused() }
+    match c {
+        97 => e.select_all()
+        99 => return Did { copy: e.copied() }
+        120 => return Did { copy: e.cut() }
+        118 => return Did { paste: !e.locked }
+        122 => { let _ = if mods.shift { e.redo() } else { e.undo() } }
+        _ => return unused()
+    }
+    Did {}
+}
+
+/// The keys with Control that come from Emacs.
+priv fn Edit.control<S: Shown>(mut e: Edit, mut s: S, c: u32, shift: bool, page: u64) -> Did {
+    match if c >= 65 && c <= 90 { c + 32 } else { c } {
+        97 => e.go(mut s, .Edge, false, shift)
+        101 => e.go(mut s, .Edge, true, shift)
+        98 => e.go(mut s, .Char, false, shift)
+        102 => e.go(mut s, .Char, true, shift)
+        112 => e.go(mut s, .Row, false, shift)
+        110 => e.go(mut s, .Row, true, shift)
+        118 => e.go_page(mut s, true, shift, page)
+        100 => { if !e.locked { e.erase_with(mut s, .Char, true) } }
+        104 => { if !e.locked { e.erase_with(mut s, .Char, false) } }
+        107 => { if !e.locked { e.erase_with(mut s, .Edge, true) } }
+        111 => {
+            if e.locked || e.style == .Line { return Did {} }
+            let was = e.carets.clone()
+            e.group() { mut e =>
+                e.put("\n", .Other)
+                let all = [Caret.at(c.focus - 1) for c in e.carets.all]
+                e.place(Carets { all: move all, main: was.main })
+            }
+        }
+        116 => { if !e.locked { e.transpose() } }
+        121 => { if !e.locked && !e.killed.is_empty() { e.insert(e.killed.clone()) } }
+        _ => return unused()
+    }
+    Did {}
+}
+
+/// What has been typed or put in by an input method.
+pub fn Edit.typed(mut e: Edit, text: str) {
+    if e.locked { return }
+    let clean = e.fitted(text)
+    if !clean.is_empty() { e.put(clean, .Typed) }
+}
+
+/// `text` as it can be in this one: with plain line breaks, or none in a field of one line.
+priv fn Edit.fitted(e: Edit, text: str) -> str {
+    if e.style == .Line { return text.replace("\r", "").replace("\n", "") }
+    if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text.clone() }
+}
+
+/// What is to be copied, or none if nothing is selected.
+pub fn Edit.copied(e: Edit) -> Option<str> { if e.has_selection() { .Some(e.selected()) } else { .None } }
+
+pub fn Edit.cut(mut e: Edit) -> Option<str> {
+    if e.locked || !e.has_selection() { return e.copied() }
+    let out = e.selected()
+    e.insert("")
+    .Some(move out)
+}
+
+/// Puts `text` in at every caret, or a line of it at each if there are as many.
+pub fn Edit.paste(mut e: Edit, text: str) {
+    if e.locked { return }
+    let clean = e.fitted(text)
+    if e.has_more_carets() {
+        let lines = std.text.split(clean, "\n")
+        if lines.len() == e.carets.all.len() {
+            let changes: Vec<Change> = []
+            for i in 0..lines.len() {
+                let c = e.carets.all[i]
+                changes.push(Change { from: c.from(), to: c.to(), with: lines[i].clone() })
+            }
+            e.apply_at_carets(move changes, .Other)
+            return
+        }
+    }
+    e.put(clean, .Other)
+}
+
+/// How far a key goes.
+@derive(Eq, Copy)
+enum Reach { Char, Word, Edge, Paragraph, Row, Text }
+
+priv fn Edit.go<S: Shown>(mut e: Edit, mut s: S, reach: Reach, on: bool, select: bool) {
+    let all: Vec<Caret> = Vec.with_capacity(e.carets.all.len())
+    for c in e.carets.all {
+        let sideways = reach == .Char || reach == .Word || reach == .Edge
+        if !select && !c.is_empty() && sideways {
+            // An arrow first only lets go of what is selected, at the end it points to.
+            all.push(Caret.at(if on { c.to() } else { c.from() }))
+            continue
+        }
+        let to = e.stop(mut s, c, reach, on)
+        all.push(if select { Caret { anchor: c.anchor, ..to } } else { Caret { anchor: to.focus, ..to } })
+    }
+    e.set_carets(Carets { all: move all, main: e.carets.main })
+}
+
+/// Where a caret comes to when it goes so far.
+priv fn Edit.stop<S: Shown>(e: Edit, mut s: S, c: Caret, reach: Reach, on: bool) -> Caret {
+    match reach {
+        .Char => Caret.at(s.clear(e.text, if on { e.text.next(c.focus) } else { e.text.before(c.focus) }, on))
+        .Word => Caret.at(s.clear(e.text, if on { e.text.word_after(c.focus) } else { e.text.word_before(c.focus) }, on))
+        .Edge => s.edge(e.text, c, on)
+        .Paragraph => Caret.at(s.clear(e.text, e.text.paragraph(c.focus, on), on))
+        .Row => s.beside(e.text, c, on) ?? Caret.at(if on { e.text.len() } else { 0 })
+        .Text => Caret.at(if on { e.text.len() } else { 0 })
+    }
+}
+
+priv fn Edit.go_page<S: Shown>(mut e: Edit, mut s: S, down: bool, select: bool, page: u64) {
+    let all: Vec<Caret> = Vec.with_capacity(e.carets.all.len())
+    for was in e.carets.all {
+        let c = was
+        for _ in 0..std.num.max(page, 1) {
+            let .Some(next) = s.beside(e.text, c, down) else {
+                c = Caret.at(if down { e.text.len() } else { 0 })
+                break
+            }
+            c = next
+        }
+        all.push(Caret { anchor: if select { was.anchor } else { c.focus }, ..c })
+    }
+    e.set_carets(Carets { all: move all, main: e.carets.main })
+}
+
+/// Erases what is selected, or else from the caret as far as `reach` says.
+priv fn Edit.erase_with<S: Shown>(mut e: Edit, mut s: S, reach: Reach, on: bool) {
+    let ends: Vec<(u64, u64)> = Vec.with_capacity(e.carets.all.len())
+    for c in e.carets.all {
+        if !c.is_empty() {
+            ends.push((c.from(), c.to()))
+            continue
+        }
+        let at = c.focus
+        let to = match reach {
+            .Word => e.stop(mut s, c, .Word, on).focus
+            .Edge => {
+                let edge = if on { s.edge(e.text, c, true).focus } else { e.text.line_start(e.text.line_of(at)) }
+                // At the end of a line its break goes.
+                if on && edge == at && e.text.byte(at) == .Some(10) { at + 1 } else { edge }
+            }
+            _ => s.clear(e.text, if on { e.text.next(at) } else { e.text.back(at) }, on)
+        }
+        ends.push((std.num.min(at, to), std.num.max(at, to)))
+    }
+    e.erase(if reach == .Char { .Erased } else { .ErasedRun }, ends)
+}
+
+/// Swaps the characters on both sides of the caret, or the two before it at the end of a line.
+priv fn Edit.transpose(mut e: Edit) {
+    let c = e.caret()
+    if e.has_more_carets() || !c.is_empty() || c.focus == 0 { return }
+    let at = c.focus
+    let line = e.text.line_of(at)
+    let mid = if at < e.text.line_end(line) { at } else { e.text.before(at) }
+    if mid <= e.text.line_start(line) { return }
+    let from = e.text.before(mid)
+    let to = e.text.next(mid)
+    let with = "${e.text.slice(mid, to)}${e.text.slice(from, mid)}"
+    e.apply([Change { from, to, with: move with }], Carets { all: [Caret.at(to)] }, .Other)
+}
+
+/// Whether a key means something to a text. The others are for the app.
+pub fn Edit.takes(e: Edit, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char(c) => {
+            let c = if c >= 65 && c <= 90 { c + 32 } else { c }
+            if mods.cmd { return !mods.ctrl && !mods.opt && (c == 122 || !mods.shift && (c == 97 || c == 99 || c == 120 || c == 118)) }
+            if !mods.ctrl || mods.opt { return false }
+            for k in [97u32, 98, 100, 101, 102, 104, 107, 110, 111, 112, 116, 118, 121] { if k == c { return true } }
+            false
+        }
+        .Tab => e.style == .Code && !mods.cmd && !mods.opt && !mods.ctrl
+        .Space => !mods.cmd && !mods.ctrl
+        .F(_) | .Hotkey(_) => false
+        _ => true
+    }
+}

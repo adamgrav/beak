@@ -1,0 +1,481 @@
+/// A text shown as a page: in rows as wide as there is room for, in letters of any size, with some
+/// of it left out and other things between the lines. The fields of the app are small pages.
+///
+/// Every paragraph that has been in sight is laid out, the height of the others is a guess. Of a
+/// text that changes only the paragraphs that did are laid out again.
+namespace editor
+
+/// The room around the text.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub pad_x: f32 = 0.0
+    pub top: f32 = 0.0
+    pub bottom: f32 = 0.0
+    /// The text is no wider than this, and in the middle if there is more room.
+    pub most_w: Option<f32> = .None
+    /// Otherwise a line is as long as it is, and the view goes sideways.
+    pub wraps: bool = true
+}
+
+/// A paragraph and what is known of it.
+struct Para {
+    from: u64
+    to: u64
+    /// Stands for all that it is laid out by.
+    name: u64
+    h: f32
+    /// The height is no guess.
+    known: bool
+    /// The room above and below it for other things.
+    above: f32
+    below: f32
+    /// The first of what is left out that may be in it.
+    hidden: u64
+    set: Set
+    flow: Option<Flow>
+}
+
+pub struct Page {
+    pub scroll: kit.Scroll = kit.Scroll {}
+    pub ruler: Ruler = Ruler {}
+    pub frame: Frame = Frame {}
+    /// The app sets these to have them shown.
+    pub marks: Vec<Mark> = []
+    pub focused: bool = false
+    pub blink: Blink = Blink {}
+    sheet: Sheet = Sheet {}
+    w: f32 = 0.0
+    h: f32 = 0.0
+    pieces: Vec<Para> = []
+    /// Where each paragraph starts, with the room above it, and where the last one ends.
+    tops: Vec<f32> = []
+    /// The spans of each paragraph, and where in them those of each start.
+    spans: Vec<u32> = []
+    spans_at: Vec<u64> = []
+    /// The text that all this is of.
+    rev: Option<u64> = .None
+    wide: f32 = 0.0
+    held: Held = .Nothing
+    x: f32 = 0.0
+    y: f32 = 0.0
+    composing: str = ""
+    composing_at: u64 = 0
+    /// The caret is to be in sight once the text is measured.
+    reveals: bool = false
+}
+
+/// More paragraphs than this don't stay laid out.
+priv const KEPT: u64 = 600
+
+/// How wide the text can be, and how far in it starts.
+pub fn Page.column(p: Page) -> (f32, f32) {
+    let room = std.num.max(p.w - p.frame.pad_x * 2.0, 1.0)
+    let w = if p.frame.most_w is .Some(most) { std.num.min(room, most) } else { room }
+    (p.frame.pad_x + ((room - w) / 2.0).floor(), w)
+}
+
+/// Takes in the text as it is now, how it looks and how much room there is. To be called after
+/// each event that changed the text or what is selected, and before drawing a new size.
+pub fn Page.show(mut p: Page, e: Edit, move sheet: Sheet, w: f32, h: f32) {
+    let same = p.w == w && p.sheet.base == sheet.base
+    p.sheet = move sheet
+    p.w = w
+    p.h = h
+    if !same { for i in 0..p.pieces.len() { p.pieces[i].forget() } }
+    p.arrange(e)
+}
+
+/// As `show`, with the same looks and room as before.
+pub fn Page.keep(mut p: Page, e: Edit) {
+    if p.rev is .Some(rev) && rev != e.rev() {
+        if e.since(rev) is .Some(deltas) { p.sheet.follow(deltas) }
+    }
+    p.arrange(e)
+}
+
+/// Follows the fonts of a window from now on, given its `Window.core.host_handle()`.
+pub fn Page.follow(mut p: Page, host: u64) {
+    p.ruler.follow(host)
+    for i in 0..p.pieces.len() { p.pieces[i].forget() }
+}
+
+priv fn Para.forget(mut p: Para) {
+    p.name = 0
+    p.known = false
+    p.flow = .None
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    let h = (h ^ v) * 0x9e3779b97f4a7c15
+    h ^ h >> 32
+}
+priv fn mix_f(h: u64, v: f32) -> u64 { mix(h, v.to_bits().to_u64()) }
+@overflow(wrap)
+priv fn mix_text(h: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let h = h
+    for c in b { h = (h ^ c.to_u64()) * 0x100000001b3 }
+    mix(h, b.len)
+}
+priv fn mix_color(h: u64, c: Option<ui.Color>) -> u64 {
+    match c {
+        .Some(c) => mix_f(mix_f(mix_f(mix_f(h, c.r), c.g), c.b), c.a)
+        .None => mix(h, 7)
+    }
+}
+priv fn mix_flag(h: u64, f: Option<bool>) -> u64 { mix(h, if f is .Some(v) { if v { 1 } else { 2 } } else { 3 }) }
+
+/// Finds the paragraphs, and takes over what was known of those that are the same.
+priv fn Page.arrange(mut p: Page, e: Edit) {
+    p.rev = .Some(e.rev())
+    let t = e.text
+    let old = std.mem.replace(mut p.pieces, [])
+    let caret = e.caret().focus
+    let (_, room) = p.column()
+    let next_hidden: u64 = 0
+    let next_line: u64 = 0
+    let line: u64 = 0
+    while line < t.lines() {
+        let from = t.line_start(line)
+        let to = t.line_end(line)
+        while next_hidden < p.sheet.hidden.len() && p.sheet.hidden[next_hidden].to <= from { next_hidden += 1 }
+        while next_line < p.sheet.lines.len() && p.sheet.lines[next_line].at < from { next_line += 1 }
+        let name = mix_text(0xcbf29ce484222325, t.line(line))
+        let i = next_hidden
+        while i < p.sheet.hidden.len() && p.sheet.hidden[i].from <= to {
+            let gone = p.sheet.hidden[i]
+            name = mix_text(mix(mix(name, gone.from.saturating_sub(from)), gone.to - from), gone.shown)
+            if gone.to > to {
+                // Its break is left out, so the line goes on with the next.
+                let last = t.line_of(std.num.min(gone.to, t.len()))
+                for j in line + 1..last + 1 { name = mix_text(name, t.line(j)) }
+                line = last
+                to = t.line_end(last)
+            }
+            i += 1
+        }
+        let set = if next_line < p.sheet.lines.len() && p.sheet.lines[next_line].at <= to { p.sheet.lines[next_line] } else { Set { at: from } }
+        name = mix_f(mix_f(mix(name, if set.nowrap { 1 } else { 0 }), set.first_x), set.wrap_x)
+        if set.empty_h is .Some(h) { name = mix_f(name, h) }
+        if !p.composing.is_empty() && caret >= from && caret <= to { name = mix_text(mix(name, caret - from), p.composing) }
+        // A letter is about half as wide as it is high.
+        let rows = if p.frame.wraps { ((to - from).to_f32() * p.sheet.base.size * 0.48 / room).ceil() } else { 1.0 }
+        p.pieces.push(Para { from, to, name, h: p.sheet.base.line_h * std.num.max(rows, 1.0), known: false, above: 0.0, below: 0.0, hidden: next_hidden, set, flow: .None })
+        line += 1
+    }
+    p.give_spans()
+    p.give_rooms()
+    p.reuse(move old)
+    p.stack()
+    p.look_around(e)
+}
+
+/// The paragraph that a place is in.
+fn Page.piece_of(p: Page, at: u64) -> u64 {
+    let (lo, hi) = (0u64, p.pieces.len().saturating_sub(1))
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if p.pieces[mid].from <= at { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Finds out which spans are in which paragraphs, in the order that they were given.
+priv fn Page.give_spans(mut p: Page) {
+    let many = p.pieces.len()
+    let count: Vec<u64> = Vec.filled(many + 1, 0)
+    let reach: Vec<(u32, u32)> = Vec.with_capacity(p.sheet.spans.len())
+    for s in p.sheet.spans {
+        let first = p.piece_of(s.from)
+        let last = first
+        while last + 1 < many && p.pieces[last + 1].from < s.to { last += 1 }
+        reach.push((first.to_u32(), last.to_u32()))
+        for i in first..last + 1 { count[i + 1] += 1 }
+    }
+    for i in 0..many { count[i + 1] += count[i] }
+    let at = count.clone()
+    let spans: Vec<u32> = Vec.filled(count[many], 0)
+    for n in 0..reach.len() {
+        for i in reach[n].0.to_u64()..reach[n].1.to_u64() + 1 {
+            spans[at[i]] = n.to_u32()
+            at[i] += 1
+            let s = p.sheet.spans[n]
+            let from = p.pieces[i].from
+            let name = mix(mix(p.pieces[i].name, s.from.saturating_sub(from)), std.num.min(s.to, p.pieces[i].to + 1).saturating_sub(from))
+            name = mix_f(mix_f(name, s.size ?? 0.0), s.line_h ?? 0.0)
+            name = mix_flag(mix_flag(mix_flag(mix_flag(name, s.bold), s.italic), s.mono), s.strike)
+            p.pieces[i].name = mix_color(mix_color(mix_color(name, s.color), s.back), s.underline)
+        }
+    }
+    p.spans = move spans
+    p.spans_at = move count
+}
+
+priv fn Page.give_rooms(mut p: Page) {
+    for r in p.sheet.rooms {
+        let i = p.piece_of(r.at)
+        if r.above { p.pieces[i].above += r.h } else { p.pieces[i].below += r.h }
+    }
+}
+
+priv fn Page.reuse(mut p: Page, move old: Vec<Para>) {
+    let old = move old
+    let (a, b) = (old.len(), p.pieces.len())
+    let head: u64 = 0
+    while head < a && head < b && old[head].name == p.pieces[head].name {
+        p.pieces[head].take(mut old[head])
+        head += 1
+    }
+    let tail: u64 = 0
+    while tail < a - head && tail < b - head && old[a - 1 - tail].name == p.pieces[b - 1 - tail].name {
+        p.pieces[b - 1 - tail].take(mut old[a - 1 - tail])
+        tail += 1
+    }
+    if a > head + tail {
+        // Paragraphs that others were put between, or that have changed.
+        let by_name: Map<u64, u64> = Map.new()
+        for i in head..a - tail { by_name.insert(old[i].name, i) }
+        for i in head..b - tail {
+            if by_name.lookup(p.pieces[i].name) is .Some(j) { p.pieces[i].take(mut old[j]) } else if i < a - tail {
+                // The best guess for one that has changed is that it is as high as before.
+                p.pieces[i].h = old[i].h
+                p.pieces[i].known = old[i].known
+            }
+        }
+    }
+}
+priv fn Para.take(mut p: Para, mut old: Para) {
+    p.h = old.h
+    p.known = old.known
+    let .Some(f) = std.mem.replace(mut old.flow, .None) else { return }
+    if p.from != old.from { f.shift(old.from, p.from) }
+    p.flow = .Some(move f)
+}
+
+/// Adds up the heights.
+priv fn Page.stack(mut p: Page) {
+    p.tops.clear()
+    let y: f32 = 0.0
+    let wide: f32 = 0.0
+    for i in p.pieces {
+        p.tops.push(y)
+        y += i.above + i.h + i.below
+        if i.flow is .Some(f) { wide = std.num.max(wide, f.wide) }
+    }
+    p.tops.push(y)
+    p.wide = wide
+    let (_, room) = p.column()
+    let across = if p.frame.wraps { p.w } else { std.num.max(p.w, wide + p.w - room + CARET_ROOM) }
+    p.scroll.fit(p.w, p.h, across, y + p.frame.top + p.frame.bottom)
+}
+/// A caret after the last letter of a line shows as well.
+priv const CARET_ROOM: f32 = 2.0
+
+/// Lays a paragraph out if that isn't done, and says by how much it is higher than was thought.
+priv fn Page.lay(mut p: Page, t: Text, caret: u64, i: u64) -> f32 {
+    if p.pieces[i].flow is .Some(_) { return 0.0 }
+    let (_, room) = p.column()
+    let k = p.pieces[i].copy_place()
+    let (a, b) = (p.spans_at[i], p.spans_at[i + 1])
+    let f = lay(t, k.from, k.to, p.sheet, p.spans.view_of()[a..b], k.hidden, k.set, if p.frame.wraps { .Some(room) } else { .None }, mut p.ruler, p.composing, caret)
+    let more = f.h - p.pieces[i].h
+    p.pieces[i].h = f.h
+    p.pieces[i].known = !f.rough
+    p.pieces[i].flow = .Some(move f)
+    more
+}
+priv struct Spot { from: u64, to: u64, hidden: u64, set: Set }
+priv fn Para.copy_place(p: Para) -> Spot { Spot { from: p.from, to: p.to, hidden: p.hidden, set: p.set } }
+
+/// The first and one past the last of the paragraphs in sight.
+fn Page.pieces_in_sight(p: Page) -> (u64, u64) {
+    let y = p.scroll.y - p.frame.top
+    let (lo, hi) = (0u64, p.pieces.len().saturating_sub(1))
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if p.tops[mid] <= y { lo = mid } else { hi = mid - 1 }
+    }
+    let end = lo
+    while end < p.pieces.len() && p.tops[end] < y + p.h { end += 1 }
+    (lo, end)
+}
+
+/// Lays out what is in sight. Where a guess was wrong, the paragraph `stay` keeps its place, or else
+/// what was in sight before.
+fn Page.look_around(mut p: Page, e: Edit, stay: Option<u64> = .None) {
+    let laid: u64 = 0
+    let (first, end) = p.pieces_in_sight()
+    let still = first
+    while still + 1 < end && !p.pieces[still].known { still += 1 }
+    if still < p.pieces.len() && !p.pieces[still].known { still = first }
+    if stay is .Some(i) { still = i }
+    let y = p.tops[still] - p.scroll.y
+    for _ in 0..12u64 {
+        let (first, end) = p.pieces_in_sight()
+        let moved = false
+        for i in first..end {
+            if p.pieces[i].flow is .Some(_) { continue }
+            laid += 1
+            if p.lay(e.text, e.caret().focus, i) != 0.0 { moved = true }
+        }
+        if !moved { break }
+        p.stack()
+        let _ = p.scroll.to(p.scroll.x, p.tops[still] - y)
+    }
+    if laid > 0 {
+        // What is wider than all before gives a line more room.
+        if !p.frame.wraps { p.stack() }
+        p.drop_far()
+    }
+}
+
+priv fn Page.drop_far(mut p: Page) {
+    if p.pieces.len() <= KEPT { return }
+    let (first, end) = p.pieces_in_sight()
+    let (a, b) = (first.saturating_sub(KEPT / 2), end + KEPT / 2)
+    for i in 0..p.pieces.len() { if i < a || i > b { p.pieces[i].flow = .None } }
+}
+
+/// Finds out how wide the text is that was not known, and lays it out once more. The app's loop
+/// calls this after events and `show`. Says whether anything is in another place now.
+pub fn Page.settle(mut p: Page, e: Edit) -> bool needs { ui.WindowHost } {
+    let any = false
+    for _ in 0..6u64 {
+        if !p.ruler.settle() { break }
+        any = true
+        for i in 0..p.pieces.len() { if p.pieces[i].flow is .Some(f) && f.rough { p.pieces[i].flow = .None } }
+        if p.reveals {
+            p.reveals = false
+            p.reveal(e)
+        }
+        p.look_around(e)
+    }
+    p.reveals = false
+    any
+}
+
+/// How high the whole page is.
+pub fn Page.full_h(p: Page) -> f32 { p.scroll.full_h }
+
+/// Where a caret is, from the top left corner of the view, and how high its row is. The paragraph
+/// has to be laid out, as all are that are in sight; otherwise it is where that starts.
+pub fn Page.place(p: Page, c: Caret) -> (f32, f32, f32) {
+    let (left, _) = p.column()
+    let i = p.piece_of(c.focus)
+    let top = p.frame.top + p.tops[i] + p.pieces[i].above - p.scroll.y
+    let .Some(f) = p.pieces[i].flow else { return (left - p.scroll.x, top, p.sheet.base.line_h) }
+    let at = f.shown_at(c.focus)
+    // Within what an input method has there.
+    if !p.composing.is_empty() { for k in f.parts { if !k.own && k.from == k.to && k.from == c.focus { at = std.num.min(k.at + p.composing_at, k.end) } } }
+    let row = f.row_of(at, c.upper)
+    (left + f.x_of(row, at, p.ruler) - p.scroll.x, top + f.rows[row].y, f.rows[row].h)
+}
+/// The caret's rectangle in the view, which is where an input method shows its choices.
+pub fn Page.caret_rect(p: Page, e: Edit) -> ui.Rect {
+    let (x, y, h) = p.place(e.caret())
+    ui.Rect.new(x, y, 1.5, h)
+}
+
+/// Where what goes into room `i` of the sheet belongs, from the top left corner of the view.
+pub fn Page.room(p: Page, i: u64) -> ui.Rect {
+    let r = p.sheet.rooms[i]
+    let n = p.piece_of(r.at)
+    let y = p.frame.top + p.tops[n] - p.scroll.y
+    if !r.above { y += p.pieces[n].above + p.pieces[n].h }
+    // Those before it in the same place.
+    let j = i
+    while j > 0 && p.piece_of(p.sheet.rooms[j - 1].at) == n {
+        j -= 1
+        if p.sheet.rooms[j].above == r.above { y += p.sheet.rooms[j].h }
+    }
+    let (left, w) = p.column()
+    ui.Rect.new(left, y, w, r.h)
+}
+
+/// The caret nearest to a point of the view, and the start of the character that is there.
+pub fn Page.hit(p: Page, x: f32, y: f32) -> (Caret, u64) {
+    let (left, _) = p.column()
+    let (x, y) = (x - left + p.scroll.x, y + p.scroll.y - p.frame.top)
+    let (lo, hi) = (0u64, p.pieces.len().saturating_sub(1))
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if p.tops[mid] <= y { lo = mid } else { hi = mid - 1 }
+    }
+    let k = p.pieces[lo]
+    let .Some(f) = k.flow else { return (Caret.at(k.from), k.from) }
+    let y = y - p.tops[lo] - k.above
+    let row: u64 = 0
+    while row + 1 < f.rows.len() && f.rows[row + 1].y <= y { row += 1 }
+    f.caret_at(row, x, p.ruler)
+}
+
+priv fn Flow.caret_at(f: Flow, row: u64, x: f32, ruler: Ruler) -> (Caret, u64) {
+    let (at, under) = f.at_x(row, x, ruler)
+    let upper = row + 1 < f.rows.len() && at == f.rows[row].to
+    if f.parts.is_empty() { return (Caret.at(f.start), f.start) }
+    (Caret { upper, ..Caret.at(f.text_at(at)) }, f.text_at(under))
+}
+
+/// Shows the caret, going no further than is needed.
+pub fn Page.reveal(mut p: Page, e: Edit) {
+    p.reveals = true
+    let c = e.caret()
+    let i = p.piece_of(c.focus)
+    if p.lay(e.text, e.caret().focus, i) != 0.0 { p.stack() }
+    let (x, y, h) = p.place(c)
+    let above = if i == 0 { p.frame.top } else { 0.0 }
+    let below = if i + 1 == p.pieces.len() { p.frame.bottom } else { 0.0 }
+    let dy = if y - above < 0.0 { y - above } else if y + h + below > p.h { std.num.min(y + h + below - p.h, y - above) } else { 0.0 }
+    let (left, room) = p.column()
+    let dx: f32 = 0.0
+    if !p.frame.wraps { if x < left { dx = x - left } else if x + CARET_ROOM > left + room { dx = x + CARET_ROOM - left - room } }
+    if dx != 0.0 || dy != 0.0 { let _ = p.scroll.by(dx, dy) }
+    p.look_around(e, .Some(i))
+}
+
+/// Shows a range in the middle if it is out of sight.
+pub fn Page.reveal_range(mut p: Page, e: Edit, from: u64, to: u64) {
+    if p.lay(e.text, e.caret().focus, p.piece_of(from)) != 0.0 { p.stack() }
+    let (_, y, h) = p.place(Caret.at(from))
+    if y < h * 2.0 && p.scroll.y > 0.0 || y + h * 2.0 > p.h { let _ = p.scroll.by(0.0, y - (p.h - h) / 2.0) }
+    p.look_around(e, .Some(p.piece_of(from)))
+}
+
+impl Shown for Page {
+    fn beside(mut s: Page, t: Text, c: Caret, down: bool) -> Option<Caret> {
+        let i = s.piece_of(c.focus)
+        let .Some(f) = s.pieces[i].flow else { return .None }
+        let at = f.shown_at(c.focus)
+        let row = f.row_of(at, c.upper)
+        let goal = c.goal ?? f.x_of(row, at, s.ruler)
+        if down && row + 1 < f.rows.len() { return .Some(Caret { goal: .Some(goal), ..f.caret_at(row + 1, goal, s.ruler).0 }) }
+        if !down && row > 0 { return .Some(Caret { goal: .Some(goal), ..f.caret_at(row - 1, goal, s.ruler).0 }) }
+        loop {
+            if (if down { i + 1 >= s.pieces.len() } else { i == 0 }) { return .None }
+            i = if down { i + 1 } else { i - 1 }
+            let _ = s.lay(t, std.u64.MAX, i)
+            let .Some(f) = s.pieces[i].flow else { return .None }
+            // Lines that don't show at all are passed.
+            if f.h > 0.0 { return .Some(Caret { goal: .Some(goal), ..f.caret_at(if down { 0 } else { f.rows.len() - 1 }, goal, s.ruler).0 }) }
+        }
+    }
+    fn edge(mut s: Page, t: Text, c: Caret, end: bool) -> Caret {
+        let i = s.piece_of(c.focus)
+        let .Some(f) = s.pieces[i].flow else { return c }
+        if f.parts.is_empty() { return Caret.at(f.start) }
+        let row = f.row_of(f.shown_at(c.focus), c.upper)
+        if row == 0 && !end { return Caret.at(s.pieces[i].from) }
+        if row + 1 == f.rows.len() && end { return Caret.at(s.pieces[i].to) }
+        Caret { upper: end, ..Caret.at(f.text_at(if end { f.rows[row].to } else { f.rows[row].from })) }
+    }
+    fn clear(mut s: Page, t: Text, at: u64, forward: bool) -> u64 {
+        let hidden = s.sheet.hidden
+        let (lo, hi) = (0u64, hidden.len())
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if hidden[mid].to <= at { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < hidden.len() && hidden[lo].from < at { if forward { hidden[lo].to } else { hidden[lo].from } } else { at }
+    }
+}
