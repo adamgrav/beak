@@ -1067,35 +1067,9 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             .pad((BOX - TICK_W) / 2.0)
             .vpad(1.5)
     });
-    let area = text_input(&b.edit, style)
-        .key("text")
-        .label(shown(&b.path).to_owned())
-        .color(hex(TEXT))
-        .caret(hex(TEXT), k.selection())
-        .w_full()
-        .wrap_anywhere()
-        .return_inserts_newline(true)
-        .line_home_end(true)
-        .conceal(gone)
-        .replace_ranges(shown_as)
-        .line_layouts(page.lines.clone())
-        .line_fills(
-            page.fills
-                .iter()
-                .copied()
-                .filter(|f| !covered(f.start as usize)),
-        )
-        .spans(spans)
-        .strikes(page.struck.iter().map(|r| (r.start, r.end, None)))
-        .text_highlights(boxes.chain(found).chain([caret]))
-        .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
-        .on_input_press(State::press_page)
-        .on_hover_offset(State::hover_page);
-    let area = if b.live.over.get() {
-        area.cursor(Cursor::Pointer)
-    } else {
-        area
-    };
+    // Rune goes through all that the field has with each thing it is given, so what takes longest,
+    // the spans, is last.
+    let area = text_input(&b.edit, style);
     let rooms = page.rooms.iter().filter(|r| !covered(r.at.max(1) - 1));
     let area = rooms.fold(area, |area, room| {
         let line = room.rule.then(|| {
@@ -1176,6 +1150,35 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             None => area.line_widget_auto(at, block),
         }
     });
+    let area = area
+        .key("text")
+        .label(shown(&b.path).to_owned())
+        .color(hex(TEXT))
+        .caret(hex(TEXT), k.selection())
+        .w_full()
+        .wrap_anywhere()
+        .return_inserts_newline(true)
+        .line_home_end(true)
+        .line_layouts(page.lines.clone())
+        .line_fills(
+            page.fills
+                .iter()
+                .copied()
+                .filter(|f| !covered(f.start as usize)),
+        )
+        .strikes(page.struck.iter().map(|r| (r.start, r.end, None)))
+        .text_highlights(boxes.chain(found).chain([caret]))
+        .conceal(gone)
+        .replace_ranges(shown_as)
+        .spans(spans)
+        .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
+        .on_input_press(State::press_page)
+        .on_hover_offset(State::hover_page);
+    let area = if b.live.over.get() {
+        area.cursor(Cursor::Pointer)
+    } else {
+        area
+    };
     let area = TextField::wrap(area)
         .read_only(b.locked.is_some())
         .on_key(|s: &mut State, ev, _| s.live_key(ev))

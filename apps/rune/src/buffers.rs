@@ -460,24 +460,29 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     let Some(b) = s.buffers.current() else {
         return files::nothing_open(k);
     };
-    let code = CodeEditor::new(&b.edit)
-        .label(shown(&b.path).to_owned())
-        .language_opt(lang::of(&b.path, &b.edit.text).map(str::to_owned))
-        .syntax_theme(theme::syntax(k))
-        .style(theme::code_font(k))
-        .plain()
-        .scroll_bar(true)
-        .indent(b.indent)
-        .read_only(b.locked.is_some())
-        .layout_handle(&b.scroll)
-        .text_highlights(s.buffers.marks.highlights(b.edit.range(), k))
-        .cache_key(&b.path)
-        .gutter_line_fills(gutter::fills(b))
-        // Without this, the key would leave the text as well.
-        .on_key(|s: &mut State, ev, _: &mut Tx| ev.key == Key::Escape && s.peek.take().is_some())
-        .on_gutter_press(|s: &mut State, ev, _: &mut Tx| s.press_mark(ev))
-        .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
-        .on_change(|s: &mut State, _: &mut Tx| s.typed());
+    // Only made when it shows: a long text takes a while.
+    let code = || {
+        CodeEditor::new(&b.edit)
+            .label(shown(&b.path).to_owned())
+            .language_opt(lang::of(&b.path, &b.edit.text).map(str::to_owned))
+            .syntax_theme(theme::syntax(k))
+            .style(theme::code_font(k))
+            .plain()
+            .scroll_bar(true)
+            .indent(b.indent)
+            .read_only(b.locked.is_some())
+            .layout_handle(&b.scroll)
+            .text_highlights(s.buffers.marks.highlights(b.edit.range(), k))
+            .cache_key(&b.path)
+            .gutter_line_fills(gutter::fills(b))
+            // Without this, the key would leave the text as well.
+            .on_key(|s: &mut State, ev, _: &mut Tx| {
+                ev.key == Key::Escape && s.peek.take().is_some()
+            })
+            .on_gutter_press(|s: &mut State, ev, _: &mut Tx| s.press_mark(ev))
+            .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
+            .on_change(|s: &mut State, _: &mut Tx| s.typed())
+    };
     let mut out = col().w_full().h_full().child(tabs(s, k));
     let mut height = height - TABS_H;
     if let Some(why) = b.locked {
@@ -500,7 +505,7 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             .child(match b.shown {
                 As::Page => live::view(s, b, height, k),
                 As::Source => {
-                    let code = code.height(height).build(k).key(b.path.clone());
+                    let code = code().height(height).build(k).key(b.path.clone());
                     if s.peek.is_some() {
                         // It would stay behind where it is.
                         code.on_wheel(|s: &mut State, _, _: &mut Tx| {
