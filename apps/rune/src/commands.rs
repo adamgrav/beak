@@ -1,5 +1,6 @@
 //! What the menus and keys do.
 use rune::{Chord, Key, KeyEvent, MenuItem, Tx};
+use rune_kit::diff::DiffMode;
 
 use crate::buffers::As;
 use crate::edit::{Ask, Then};
@@ -28,8 +29,9 @@ const fn command(
 }
 
 const GO_TO_FILE: &str = "Go to File\u{2026}";
+const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 31] = [
+static COMMANDS: [Command; 34] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -87,6 +89,7 @@ static COMMANDS: [Command; 31] = [
     command("Edit", "Previous Change", "alt+shift+f5", |s, tx| {
         s.step_change(false, tx);
     }),
+    command("View", PALETTE, "mod+shift+p", |s, _| s.open_palette(">")),
     command("View", "Search", "mod+shift+f", State::open_search),
     command("View", "Files", "mod+shift+e", |s, tx| {
         s.sidebar.set_open(true);
@@ -99,7 +102,9 @@ static COMMANDS: [Command; 31] = [
     }),
     command("View", "Markdown Source", "mod+shift+v", |s, tx| {
         let shown = s.buffers.current().map(|b| b.shown);
-        if s.screen != Screen::Changes {
+        if s.screen == Screen::Changes {
+            s.show_pages(!s.pages.on);
+        } else {
             let page = shown == Some(As::Page);
             s.show_as(if page { As::Source } else { As::Page }, tx);
         }
@@ -109,12 +114,22 @@ static COMMANDS: [Command; 31] = [
     }),
     command("View", "Terminal", "mod+j", State::toggle_terminal),
     command("View", "New Terminal", "mod+shift+j", State::new_terminal),
+    command("View", "Unified or Split Diff", "", |s, _| {
+        let split = s.diff.mode() == DiffMode::Split;
+        let mode = if split {
+            DiffMode::Unified
+        } else {
+            DiffMode::Split
+        };
+        s.diff.set_mode(mode);
+    }),
     command("View", "Edit in Diff", "mod+e", |s, tx| {
         if s.screen == Screen::Changes {
             let file = s.diff.editing().unwrap_or(s.diff.visible_file());
             s.toggle_edit(file, tx);
         }
     }),
+    command("Git", "Switch Branch\u{2026}", "", |s, _| s.choose_branch()),
     command("Git", "Fetch", "", |s, _| s.fetch()),
     command("Git", "Pull", "", |s, _| s.pull()),
     command("Git", "Push", "", |s, _| s.push()),
@@ -126,14 +141,53 @@ impl Command {
         if s.edits.ask.is_some() {
             return;
         }
-        if s.palette.is_some() {
+        if let Some(p) = &s.palette {
+            let again = match self.title {
+                GO_TO_FILE => p.is_of_files(),
+                PALETTE => p.is_of_commands(),
+                _ => false,
+            };
             s.close_palette(tx);
-            if self.title == GO_TO_FILE {
+            if again {
                 return;
             }
         }
         (self.run)(s, tx);
     }
+}
+
+/// What the palette offers: the place of each command, with its title and keys.
+pub fn listed() -> impl Iterator<Item = (usize, String, String)> {
+    let all = COMMANDS.iter().enumerate();
+    all.filter(|(_, c)| c.title != PALETTE).map(|(i, c)| {
+        let title = c.title.trim_end_matches('\u{2026}');
+        let title = if c.menu == "Git" {
+            format!("Git: {title}")
+        } else {
+            title.to_owned()
+        };
+        (i, title, symbols(c.keys))
+    })
+}
+
+pub fn run(at: usize, s: &mut State, tx: &mut Tx) {
+    COMMANDS[at].run(s, tx);
+}
+
+/// `keys` as menus show them.
+fn symbols(keys: &str) -> String {
+    let part = |part: &str| match part {
+        "ctrl" => "\u{2303}".to_owned(),
+        "alt" => "\u{2325}".to_owned(),
+        "shift" => "\u{21e7}".to_owned(),
+        "mod" => "\u{2318}".to_owned(),
+        key => key.to_uppercase(),
+    };
+    let mut parts: Vec<&str> = keys.split('+').collect();
+    // In the order that macOS has them.
+    let order = ["ctrl", "alt", "shift", "mod"];
+    parts.sort_by_key(|p| order.iter().position(|o| o == p).unwrap_or(order.len()));
+    parts.into_iter().map(part).collect()
 }
 
 pub fn menu_items() -> impl Iterator<Item = MenuItem<State>> {
@@ -179,6 +233,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_keys_as_menus_do() {
+        assert_eq!(symbols("mod+shift+p"), "\u{21e7}\u{2318}P");
+        assert_eq!(symbols("alt+f5"), "\u{2325}F5");
+        assert_eq!(symbols(""), "");
+    }
 
     #[test]
     fn every_command_has_keys_of_its_own() {

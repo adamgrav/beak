@@ -33,6 +33,7 @@ impl State {
         windows::shows(&self.key, &self.edits.root, waker.clone());
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
+        self.branches.set_waker(waker.clone());
         self.images.start(waker.clone());
         if self.error.is_none() && self.edits.has_folder() {
             let root = self.edits.root.clone();
@@ -67,6 +68,10 @@ impl State {
                     }
                 }
             }
+        }
+        if let Some(branches) = self.branches.take() {
+            any = true;
+            self.list_branches(branches);
         }
         if let Some(shown) = self.commit_request.take() {
             any = true;
@@ -106,6 +111,8 @@ impl State {
                 Op::Index { staged: false, .. } => "Couldn\u{2019}t stage",
                 Op::Index { staged: true, .. } => "Couldn\u{2019}t unstage",
                 Op::Rewrite { .. } => "Couldn\u{2019}t discard",
+                Op::Switch(..) => "Couldn\u{2019}t switch branches",
+                Op::Branch(_) => "Couldn\u{2019}t make the branch",
                 Op::FastForward => "Couldn\u{2019}t pull",
                 Op::Replace(_) => "Couldn\u{2019}t replace",
                 Op::Restore(_) => "Couldn\u{2019}t undo everything",
@@ -285,10 +292,9 @@ impl State {
             files.fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
         let files = self.statuses.len();
         let noun = if files == 1 { "file" } else { "files" };
-        let branch = &self.snapshot.branch;
         self.summary = match files {
-            0 => branch.clone(),
-            _ => format!("{branch}  ·  {files} {noun}  +{added} \u{2212}{removed}"),
+            0 => String::new(),
+            _ => format!("{files} {noun}  +{added} \u{2212}{removed}"),
         };
     }
 }

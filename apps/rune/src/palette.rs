@@ -1,21 +1,27 @@
-//! Opening a file by typing part of its name.
+//! Choosing a file, a command or a branch by typing part of its name.
 use std::ops::Range;
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use repo::git::Branch;
 use rune::text;
 use rune::{Cursor, El, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, Tx, col, icon, rich, row};
 use rune_kit::{Kit, TextInput};
 
+use crate::edit::{Ask, Then};
+use crate::graph::ago;
 use crate::theme::{MODIFIED, MUTED, SEPARATOR, TEXT, hex};
-use crate::{State, icons};
+use crate::work::Op;
+use crate::{State, commands, icons};
 
 const SHOWN: usize = 50;
 const ROW_H: f32 = 28.0;
 
 pub struct Palette {
     edit: TextEdit,
-    rows: Vec<Match>,
+    rows: Vec<Row>,
+    /// The branches, when they are what there is to choose from.
+    branches: Option<Vec<Branch>>,
     at: usize,
     matcher: Matcher,
 }
@@ -25,6 +31,67 @@ pub struct Match {
     pub path: String,
     /// The bytes of `path` that were typed.
     pub marks: Vec<usize>,
+}
+
+/// One of the things to choose from.
+struct Row {
+    what: What,
+    /// What was typed is marked in this.
+    name: Match,
+    /// Stands at the end.
+    note: String,
+}
+
+enum What {
+    File,
+    /// The place of the command among all.
+    Command(usize),
+    Branch(Branch),
+    NewBranch,
+}
+
+impl Palette {
+    /// What was typed after the `>` that asks for commands.
+    fn command(&self) -> Option<&str> {
+        let typed = self.edit.text.strip_prefix('>');
+        typed.filter(|_| self.branches.is_none())
+    }
+
+    pub fn is_of_commands(&self) -> bool {
+        self.command().is_some()
+    }
+
+    pub fn is_of_files(&self) -> bool {
+        self.branches.is_none() && !self.is_of_commands()
+    }
+}
+
+/// Those of `all` whose names hold what was typed, best first, or all if nothing was.
+fn among<T>(mut all: Vec<(String, T)>, typed: &str, matcher: &mut Matcher) -> Vec<(Match, T)> {
+    if typed.trim().is_empty() {
+        let whole = |(path, it)| {
+            (
+                Match {
+                    path,
+                    marks: Vec::new(),
+                },
+                it,
+            )
+        };
+        return all.into_iter().take(SHOWN).map(whole).collect();
+    }
+    let names: Vec<String> = all.iter().map(|(name, _)| name.clone()).collect();
+    let found = rank(&names, typed, matcher).into_iter();
+    let found = found.filter_map(|m| {
+        let at = all.iter().position(|(name, _)| *name == m.path)?;
+        Some((m, all.swap_remove(at).1))
+    });
+    found.collect()
+}
+
+/// A name for a branch from what was typed: Git allows no spaces.
+fn branch_name(typed: &str) -> String {
+    typed.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
 /// Splits `name:12` into the name and the line.
@@ -98,6 +165,7 @@ impl State {
         self.palette = Some(Palette {
             edit,
             rows: Vec::new(),
+            branches: None,
             at: 0,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
         });
@@ -109,13 +177,80 @@ impl State {
         self.focus_editor(tx);
     }
 
+    /// Offers the branches, as soon as Git has listed them.
+    pub fn choose_branch(&mut self) {
+        if !self.edits.git {
+            return;
+        }
+        let root = self.edits.root.clone();
+        self.branches.request((), move |()| {
+            repo::git::branches(&root).map_err(|e| e.to_string())
+        });
+    }
+
+    pub fn list_branches(&mut self, branches: Result<Vec<Branch>, String>) {
+        match branches {
+            Ok(branches) => {
+                self.open_palette("");
+                if let Some(p) = &mut self.palette {
+                    p.branches = Some(branches);
+                }
+                self.fill_palette();
+            }
+            Err(e) => self.edits.ask = Some(Ask::Notice("Can\u{2019}t list the branches", e)),
+        }
+    }
+
     fn fill_palette(&mut self) {
         let Some(p) = &mut self.palette else {
             return;
         };
         p.at = 0;
+        if let Some(branches) = &p.branches {
+            let typed = p.edit.text.trim();
+            let all = branches
+                .iter()
+                .map(|b| (b.name.clone(), b.clone()))
+                .collect();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let now = now.map_or(0, |d| d.as_secs() as i64);
+            let rows = among(all, typed, &mut p.matcher).into_iter();
+            let rows = rows.map(|(name, branch)| Row {
+                name,
+                note: match &branch.remote {
+                    _ if branch.current => "current".to_owned(),
+                    Some(remote) => format!("{remote}, {}", ago(now - branch.time)),
+                    None => ago(now - branch.time),
+                },
+                what: What::Branch(branch),
+            });
+            let new = branch_name(typed);
+            let taken = new.is_empty() || branches.iter().any(|b| b.name == new);
+            let new = (!taken).then(|| Row {
+                what: What::NewBranch,
+                name: Match {
+                    path: new,
+                    marks: Vec::new(),
+                },
+                note: "new branch".to_owned(),
+            });
+            p.rows = rows.chain(new).collect();
+            return;
+        }
+        if let Some(typed) = p.command() {
+            let typed = typed.to_owned();
+            let all = commands::listed().map(|(at, title, keys)| (title, (at, keys)));
+            let rows = among(all.collect(), &typed, &mut p.matcher).into_iter();
+            let rows = rows.map(|(name, (at, keys))| Row {
+                what: What::Command(at),
+                name,
+                note: keys,
+            });
+            p.rows = rows.collect();
+            return;
+        }
         let (name, line) = split_line(&p.edit.text);
-        p.rows = if name.trim().is_empty() {
+        let files = if name.trim().is_empty() {
             if line.is_some() || p.edit.text.starts_with(':') {
                 Vec::new()
             } else {
@@ -134,21 +269,51 @@ impl State {
         } else {
             rank(&self.paths, name, &mut p.matcher)
         };
+        let row = |name| Row {
+            what: What::File,
+            name,
+            note: String::new(),
+        };
+        p.rows = files.into_iter().map(row).collect();
     }
 
     fn pick(&mut self, at: usize, tx: &mut Tx) {
         let Some(p) = &self.palette else {
             return;
         };
-        let line = split_line(&p.edit.text).1;
-        let path = match p.rows.get(at) {
-            Some(row) => Some(row.path.clone()),
-            None if line.is_some() => self.buffers.current().map(|b| b.path.clone()),
-            None => None,
+        let line = split_line(&p.edit.text).1.filter(|_| p.is_of_files());
+        let Some(row) = p.rows.get(at) else {
+            let open = self.buffers.current().map(|b| b.path.clone());
+            if let (Some(path), Some(_)) = (open, line) {
+                self.palette = None;
+                self.open(&path, line, true, tx);
+            }
+            return;
         };
-        if let Some(path) = path {
-            self.palette = None;
-            self.open(&path, line, true, tx);
+        let name = row.name.path.clone();
+        match &row.what {
+            What::File => {
+                self.palette = None;
+                self.open(&name, line, true, tx);
+            }
+            What::Command(at) => {
+                let at = *at;
+                self.close_palette(tx);
+                commands::run(at, self, tx);
+            }
+            What::Branch(branch) => {
+                let op = Op::Switch(name, branch.remote.clone());
+                let stay = branch.current;
+                self.close_palette(tx);
+                if !stay {
+                    let unsaved = self.edits.unsaved().map(str::to_owned).collect();
+                    self.leave(unsaved, Then::Run(op), tx);
+                }
+            }
+            What::NewBranch => {
+                self.close_palette(tx);
+                self.run(Op::Branch(name));
+            }
         }
     }
 
@@ -169,7 +334,7 @@ impl State {
             }
             _ => return false,
         }
-        tx.scroll_into_view_in("choices", p.rows[p.at].path.clone());
+        tx.scroll_into_view_in("choices", choice_key(&p.rows[p.at]));
         true
     }
 }
@@ -187,12 +352,32 @@ pub fn marked(path: &str, part: Range<usize>, marks: &[usize], color: &str) -> E
     rich(path[part].to_owned(), spans).color(hex(color))
 }
 
-fn choice(m: &Match, i: usize, on: bool, k: &Kit) -> El {
-    let split = m.path.rfind('/').map_or(0, |i| i + 1);
+fn choice_key(r: &Row) -> String {
+    let of = match &r.what {
+        What::File => "",
+        What::Command(_) => "command ",
+        What::Branch(b) => b.remote.as_deref().unwrap_or("branch "),
+        What::NewBranch => "new ",
+    };
+    format!("{of}{}", r.name.path)
+}
+
+fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
+    let m = &r.name;
+    let file = matches!(r.what, What::File);
+    let split = m.path.rfind('/').filter(|_| file).map_or(0, |i| i + 1);
     let part = |from, to, color| marked(&m.path, from..to, &m.marks, color);
-    let (glyph, color) = icons::for_path(&m.path);
+    let glyph = match r.what {
+        What::File => {
+            let (glyph, color) = icons::for_path(&m.path);
+            Some(icon(glyph, 16.0).color(color))
+        }
+        What::Command(_) => None,
+        What::Branch(_) => Some(icon(&icons::CHANGES, 16.0).color(hex(MUTED))),
+        What::NewBranch => Some(icon(&icons::PLUS, 16.0).color(hex(MUTED))),
+    };
     let e = row()
-        .key(m.path.clone())
+        .key(choice_key(r))
         .w_full()
         .h(ROW_H)
         .shrink_by(0.0)
@@ -205,13 +390,19 @@ fn choice(m: &Match, i: usize, on: bool, k: &Kit) -> El {
         .a11y_selected(on)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| s.pick(i, tx))
-        .child(icon(glyph, 16.0).color(color))
+        .children(glyph)
         .child(part(split, m.path.len(), TEXT).font(k.ty.ui));
     let e = if split > 0 {
         let folder = part(0, split - 1, MUTED).font(k.ty.small);
         e.child(folder.truncate_head().shrink())
     } else {
         e
+    };
+    let e = if r.note.is_empty() {
+        e
+    } else {
+        let note = text(r.note.clone()).font(k.ty.ui).color(hex(MUTED));
+        e.child(row().grow(1.0)).child(note.shrink_by(0.0))
     };
     if on {
         e.fill(hex("#19283c"))
@@ -222,9 +413,18 @@ fn choice(m: &Match, i: usize, on: bool, k: &Kit) -> El {
 
 pub fn view(s: &State, k: &Kit) -> Option<El> {
     let p = s.palette.as_ref()?;
+    let (label, hint) = if p.branches.is_some() {
+        (
+            "Switch branch",
+            "Type part of a branch\u{2019}s name, or a new one",
+        )
+    } else {
+        let hint = "Type part of a file\u{2019}s name, :12 to go to a line, or > for commands";
+        ("Open file", hint)
+    };
     let field = TextInput::new(&p.edit)
-        .label("Open file")
-        .placeholder("Type part of a file\u{2019}s name, or :12 to go to a line")
+        .label(label)
+        .placeholder(hint)
         .width(None)
         .height(36.0)
         .plain()
@@ -244,7 +444,7 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
             stick_bottom: false,
         })
         .role("listbox")
-        .label("Files");
+        .label("Choices");
     for (i, m) in p.rows.iter().enumerate() {
         list = list.child(choice(m, i, i == p.at, k));
     }
@@ -252,6 +452,8 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
         let (name, line) = split_line(&p.edit.text);
         let open = s.buffers.current().is_some();
         let note = match line {
+            _ if p.is_of_commands() => "No commands match.".to_owned(),
+            _ if p.branches.is_some() => "There are no branches yet.".to_owned(),
             _ if !name.trim().is_empty() => "No files match.".to_owned(),
             _ if !open => "Open a file first to go to a line in it.".to_owned(),
             Some(line) => format!("Return goes to line {line}."),
@@ -282,7 +484,7 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
             .pt(8.0)
             .child(
                 card.role("dialog")
-                    .label("Open file")
+                    .label(label)
                     .modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_palette(tx)),
             ),
     )
@@ -291,6 +493,26 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offers_all_until_something_is_typed() {
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let all = || {
+            ["Save", "Save All", "Fetch"]
+                .map(|n| (n.to_owned(), n.len()))
+                .to_vec()
+        };
+        let mut names = |typed| {
+            let found = among(all(), typed, &mut matcher).into_iter();
+            found.map(|(m, len)| (m.path, len)).collect::<Vec<_>>()
+        };
+        assert_eq!(names(" ").len(), 3);
+        assert_eq!(
+            names("save"),
+            [("Save".to_owned(), 4), ("Save All".to_owned(), 8)]
+        );
+        assert_eq!(branch_name(" fix  the bug "), "fix-the-bug");
+    }
 
     #[test]
     fn splits_off_a_line() {

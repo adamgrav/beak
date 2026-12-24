@@ -47,6 +47,7 @@ just bench ~/some/repo
 | Cmd-O | Open a file or folder in this window |
 | Cmd-Shift-O | Open a folder in a new window |
 | Cmd-P | Go to a file by part of its name; `name:12` goes to a line |
+| Cmd-Shift-P | Any command by its name |
 | Ctrl-G | Go to a line |
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file or the diff, next, previous |
 | Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
@@ -150,6 +151,9 @@ There are pages to try in [examples/markdown](examples/markdown).
 
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
 stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
+
+Click the branch at the top to switch to another one or to make one, by typing its name. Changes that
+are not committed come along; if they are in the way, nothing happens and Beak says which files.
 
 Point at a run of changed lines to stage, unstage or discard only that. This needs the file to be
 saved, and one that is new or deleted only goes as a whole.

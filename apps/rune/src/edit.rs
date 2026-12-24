@@ -450,9 +450,10 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 Then::CloseWindow => "Closing the window would lose your edits to:",
                 Then::Folder(_) => "Opening another folder would lose your edits to:",
                 Then::Quit => "Quitting would lose your edits to:",
+                Then::Run(Op::Switch(..)) => "Save or discard these before switching branches:",
                 Then::Run(_) => "The commit would not have your unsaved edits to:",
             };
-            let without = if let Then::Run(_) = then {
+            let without = if let Then::Run(Op::Commit(..)) = then {
                 let then = then.clone();
                 button("Leave out", ButtonVariant::Neutral)
                     .on_press(move |s: &mut State, tx: &mut Tx| s.go_on(then.clone(), tx))

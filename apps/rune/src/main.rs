@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use repo::git::Branch;
 use repo::{Snapshot, Status};
 use rune::{
     App, AppSpec, Chrome, CloseResponse, Cursor, Cx, El, Latest, QuitResponse, Tx, Waker,
@@ -114,6 +115,8 @@ struct State {
     /// The commit that the diff shows in place of the changes.
     commit: Option<Shown>,
     commit_request: Latest<Result<Shown, String>>,
+    /// The branches to choose from.
+    branches: Latest<Result<Vec<Branch>, String>>,
     /// Which commit, side and path each file of the diff is of.
     shown: Vec<(Option<String>, bool, String)>,
     /// The blocks of each file of the diff.
@@ -164,6 +167,7 @@ impl State {
             graph: Graph::default(),
             commit: None,
             commit_request: Latest::default(),
+            branches: Latest::default(),
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
@@ -398,6 +402,26 @@ fn body(s: &State, main: El, k: &Kit) -> El {
         .child(body)
 }
 
+/// The branch that is checked out, to choose another one.
+fn branch(s: &State, k: &Kit) -> Option<El> {
+    let name = &s.snapshot.branch;
+    (s.edits.git && !name.is_empty()).then(|| {
+        row()
+            .key("branch")
+            .h(24.0)
+            .px(6.0)
+            .gap(4.0)
+            .items_center()
+            .radius(5.0)
+            .hover(hex("#262626"))
+            .cursor(Cursor::Pointer)
+            .label(format!("Branch {name}"))
+            .on_press(|s: &mut State, _: &mut Tx| s.choose_branch())
+            .child(icon(&icons::CHANGES, 14.0).color(hex(MUTED)))
+            .child(text(name.clone()).font(k.ty.ui).color(hex(MUTED)))
+    })
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit();
     s.keep_soon();
@@ -416,6 +440,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .font(theme::strong(&k))
                 .color(k.c.text_base),
         )
+        .children(branch(s, &k))
         .child(text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted))
         .child(row().grow(1.0));
     let bar = match (s.screen, s.buffers.current()) {

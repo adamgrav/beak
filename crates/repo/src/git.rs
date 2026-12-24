@@ -168,6 +168,88 @@ pub fn commit(root: &Path, message: &str) -> io::Result<()> {
     run(root, &["commit", "-q", "-F", "-"], message.as_bytes())
 }
 
+/// A branch, here or as last fetched from a remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    /// The remote that it is on, if there is none of its name here.
+    pub remote: Option<String>,
+    /// Whether it is checked out.
+    pub current: bool,
+    /// When its last commit was made, in Unix seconds.
+    pub time: i64,
+}
+
+/// The branches here and those only on a remote, the one with the latest commit first.
+pub fn branches(root: &Path) -> io::Result<Vec<Branch>> {
+    let args = [
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)",
+        "refs/heads",
+        "refs/remotes",
+    ];
+    let out = output(root, &args)?;
+    let out = String::from_utf8_lossy(&out);
+    let mut all = Vec::new();
+    for line in out.lines() {
+        let mut fields = line.split('\0');
+        let (Some(name), Some(head), Some(time)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (name, remote) = if let Some(name) = name.strip_prefix("refs/heads/") {
+            (name, None)
+        } else if let Some((remote, name)) = name
+            .strip_prefix("refs/remotes/")
+            .and_then(|n| n.split_once('/'))
+        {
+            (name, Some(remote.to_owned()))
+        } else {
+            continue;
+        };
+        all.push(Branch {
+            name: name.to_owned(),
+            remote,
+            current: head == "*",
+            time: time.parse().unwrap_or_default(),
+        });
+    }
+    let here = all.iter().filter(|b| b.remote.is_none());
+    let here: std::collections::HashSet<_> = here.map(|b| b.name.clone()).collect();
+    all.retain(|b| b.remote.is_none() || b.name != "HEAD" && !here.contains(&b.name));
+    Ok(all)
+}
+
+/// Checks out the branch `name`. One that is only on `remote` is made here first, to follow that.
+/// Changes that are not committed come along, unless they are in the way: then nothing happens.
+pub fn switch(root: &Path, name: &str, remote: Option<&str>) -> io::Result<()> {
+    let done = if let Some(remote) = remote {
+        let from = format!("{remote}/{name}");
+        run(root, &["switch", "-q", "-c", name, "--track", &from], b"")
+    } else {
+        run(root, &["switch", "-q", "--no-guess", name], b"")
+    };
+    done.map_err(|e| {
+        let said = e.to_string();
+        // Git lists the files that are in the way, each after a tab.
+        let files: Vec<_> = said.lines().filter_map(|l| l.strip_prefix('\t')).collect();
+        if files.is_empty() {
+            return e;
+        }
+        let files = files.join("\n");
+        io::Error::other(format!(
+            "The other branch has different versions of files that you changed. Commit or discard \
+             your changes to these first:\n{files}"
+        ))
+    })
+}
+
+/// Makes the branch `name` at the current commit, and checks it out.
+pub fn create_branch(root: &Path, name: &str) -> io::Result<()> {
+    run(root, &["switch", "-q", "-c", name], b"")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     pub id: String,
@@ -405,6 +487,22 @@ mod tests {
             ]
         );
         part("one\n2\n", "one\n").unwrap();
+
+        // Another branch, with a change that it doesn't mind.
+        write("a [1]", "one!\n");
+        create_branch(&dir, "side/way").unwrap();
+        assert!(create_branch(&dir, "no way").is_err());
+        stage(&dir, &paths(&["a [1]"])).unwrap();
+        commit(&dir, "Aside").unwrap();
+        write("a [1]", "in the way\n");
+        let e = switch(&dir, "trunk", None).unwrap_err().to_string();
+        assert!(e.ends_with("first:\na [1]"), "{e}");
+        discard(&dir, &paths(&["a [1]"]), &[]).unwrap();
+        switch(&dir, "trunk", None).unwrap();
+        let all = branches(&dir).unwrap();
+        let mut all: Vec<_> = all.iter().map(|b| (&*b.name, b.current)).collect();
+        all.sort_unstable();
+        assert_eq!(all, [("side/way", false), ("trunk", true)]);
 
         // Staged, then changed again.
         write("a [1]", "two\n");

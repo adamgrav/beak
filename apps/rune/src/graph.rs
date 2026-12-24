@@ -182,7 +182,7 @@ fn draw(place: &Place, hollow: bool) -> El {
 }
 
 /// How long ago, in the largest unit that fits.
-fn ago(seconds: i64) -> String {
+pub fn ago(seconds: i64) -> String {
     let units = [
         (31_557_600, "y"),
         (2_629_800, "mo"),

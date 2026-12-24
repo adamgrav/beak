@@ -45,6 +45,10 @@ pub enum Op {
     },
     /// Moves on to what was fetched.
     FastForward,
+    /// Checks out this branch, which may only be on this remote.
+    Switch(String, Option<String>),
+    /// Makes a branch and checks it out.
+    Branch(String),
     /// Stages the files first, if any.
     Commit(String, Vec<String>),
     Replace(Replace),
@@ -67,6 +71,8 @@ impl Op {
                 Err(SaveError::Io(e)) => Err(e),
                 Err(SaveError::Changed) => Err(repo::changed_meanwhile()),
             },
+            Op::Switch(name, remote) => repo::git::switch(root, name, remote.as_deref()),
+            Op::Branch(name) => repo::git::create_branch(root, name),
             Op::FastForward => repo::git::fast_forward(root),
             Op::Restore(files) => return replace::restore(root, files),
             // Has more to say than whether it worked.
