@@ -1,0 +1,143 @@
+/// Drives a widget as a person would, without a screen: what is posted here goes through the same
+/// loop as the events of a real window. For tests, pictures and measurements.
+namespace kit
+
+pub struct Rig<S, Msg> {
+    pub s: S
+    pub run: ui.app.Runner<u32, Msg>
+    pub w: f32
+    pub h: f32
+}
+
+pub const KEY_UP: i32 = 63232
+pub const KEY_DOWN: i32 = 63233
+pub const KEY_LEFT: i32 = 63234
+pub const KEY_RIGHT: i32 = 63235
+pub const KEY_F1: i32 = 63236
+pub const KEY_DELETE: i32 = 63272
+pub const KEY_HOME: i32 = 63273
+pub const KEY_END: i32 = 63275
+pub const KEY_PAGE_UP: i32 = 63276
+pub const KEY_PAGE_DOWN: i32 = 63277
+pub const KEY_TAB: i32 = 9
+pub const KEY_ENTER: i32 = 13
+pub const KEY_ESCAPE: i32 = 27
+pub const KEY_SPACE: i32 = 32
+pub const KEY_BACKSPACE: i32 = 127
+/// Modifiers, to be put together with `|`.
+pub const CMD: u32 = 1
+pub const SHIFT: u32 = 2
+pub const OPT: u32 = 4
+pub const CTRL: u32 = 8
+/// Buttons of the mouse other than the left, put together with the modifiers.
+pub const RIGHT: u32 = 0x1_0000
+pub const MIDDLE: u32 = 0x2_0000
+
+pub fn Rig.open<S, Msg>(move s: S, w: f32, h: f32) -> Rig<S, Msg> {
+    let run: ui.app.Runner<u32, Msg> = ui.app.Runner.open_headless()
+    run.set_idle_wait_ms(0)
+    Rig { s: move s, run: move run, w, h }
+}
+
+/// One pass of the loop: takes events in and draws.
+pub fn Rig.turn<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>) needs { ui.WindowHost } {
+    r.run.wake_now()
+    let (w, h) = (r.w, r.h)
+    let _ = r.run.next(
+        mut r.s,
+        { _s, mut shell =>
+            shell.window_with(1, "Rig", ui.app.WindowSpec { kind: ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(w, h) }, theme: ui.tokens.Theme.Dark, capacity: 16384 })
+        },
+        { _id, s, mut v => s.draw(mut v) },
+        { mut s, move msg, mut cmds => s.on(msg, mut cmds) },
+    )
+}
+
+/// Delivers one event of the window and draws what follows from it.
+pub fn Rig.post<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.run.with_window(1) { mut window => let _ = window.post_event(kind, mods, a, b) }
+    for _ in 0..3u64 { r.turn() }
+}
+
+pub fn Rig.key<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, code: i32, mods: u32 = 0) needs { ui.WindowHost } {
+    r.post(ui.engine.EV_KEY, mods, code, 0)
+}
+
+pub fn Rig.text<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, text: str) needs { ui.WindowHost } {
+    let at: u64 = 0
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == 32 { r.key(KEY_SPACE) } else { r.post(ui.engine.EV_TEXT, 0, 0, c.c.to_i32()) }
+    }
+}
+
+priv fn sixteenths(at: f32) -> i32 { (at * 16.0).round().to_i32() }
+
+pub fn Rig.move_to<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, x: f32, y: f32, mods: u32 = 0) needs { ui.WindowHost } {
+    r.post(ui.engine.EV_MOVE, mods, sixteenths(x), sixteenths(y))
+}
+pub fn Rig.down<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, x: f32, y: f32, mods: u32 = 0) needs { ui.WindowHost } {
+    r.move_to(x, y)
+    r.post(ui.engine.EV_DOWN, mods, sixteenths(x), sixteenths(y))
+}
+pub fn Rig.up<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, x: f32, y: f32, mods: u32 = 0) needs { ui.WindowHost } {
+    r.post(ui.engine.EV_UP, mods, sixteenths(x), sixteenths(y))
+}
+pub fn Rig.click<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, x: f32, y: f32, mods: u32 = 0) needs { ui.WindowHost } {
+    r.down(x, y, mods)
+    r.up(x, y, mods)
+}
+pub fn Rig.drag<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, x: f32, y: f32, to_x: f32, to_y: f32, mods: u32 = 0) needs { ui.WindowHost } {
+    r.down(x, y, mods)
+    for i in 1..5u64 {
+        let t = i.to_f32() / 4.0
+        r.move_to(x + (to_x - x) * t, y + (to_y - y) * t, mods)
+    }
+    r.up(to_x, to_y, mods)
+}
+/// Turns the wheel: `dy` points down and `dx` to the right.
+pub fn Rig.wheel<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, x: f32, y: f32, dx: f32, dy: f32) needs { ui.WindowHost } {
+    r.move_to(x, y)
+    r.post(ui.engine.EV_SCROLL, 0x40_0000, sixteenths(-dx), sixteenths(-dy))
+}
+
+/// Does what `msg` does.
+pub fn Rig.send<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>, move msg: Msg) needs { ui.WindowHost } {
+    let _ = r.run.send(mut r.s, 1, move msg, { mut s, move msg, mut cmds => s.on(msg, mut cmds) })
+    r.run.invalidate_all()
+    for _ in 0..2u64 { r.turn() }
+}
+
+/// Where the element at `path`, as in `root/code`, was drawn.
+pub fn Rig.rect<S, Msg>(mut r: Rig<S, Msg>, path: str) -> Option<ui.Rect> {
+    let found: Option<ui.Rect> = .None
+    if r.run.find_slot(1) is .Some(at) {
+        if r.run.take_slot(at) is .Some(slot) {
+            found = slot.session.scene.rect_of(id_of(path))
+            r.run.restore_slot(at, move slot)
+        }
+    }
+    found
+}
+
+/// The window as it is drawn now, as a PNG at two pixels a point.
+pub fn Rig.png<S: ui.App<Msg> + std.Storable, Msg: std.Clone + std.Storable>(mut r: Rig<S, Msg>) -> Vec<u8> needs { ui.WindowHost } {
+    r.run.invalidate_all()
+    for _ in 0..2u64 { r.turn() }
+    let out: Vec<u8> = []
+    let _ = r.run.with_window(1) { mut window => out = png_of(window) }
+    out
+}
+
+pub fn Rig.close<S, Msg>(mut r: Rig<S, Msg>) needs { ui.WindowHost } { r.run.close() }
+
+/// The identity of the element at `path`, whose parts are the keys of the elements around it.
+/// A part `#3` is the fourth of repeated ones.
+pub fn id_of(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for part in std.text.split_views(path, "/") {
+        id = if part.starts_with("#") { id.index(std.text.parse_u64(part[1..]) ?? 0) } else { id.child(part) }
+    }
+    id
+}
