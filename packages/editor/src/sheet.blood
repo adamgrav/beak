@@ -1,0 +1,127 @@
+/// How a page of prose looks: which text is larger, bold or coloured, what is left out or shown as
+/// something else, and where there is room between the lines for something other than text. The app
+/// says so anew whenever the text or what is selected has changed.
+namespace editor
+
+/// What is different about some text. Of several over the same text the last one counts, for each
+/// thing by itself.
+@derive(Copy)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+    pub size: Option<f32> = .None
+    /// How high its line is. Otherwise that goes by the size.
+    pub line_h: Option<f32> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub mono: Option<bool> = .None
+    pub color: Option<ui.Color> = .None
+    /// A ground under the letters.
+    pub back: Option<ui.Color> = .None
+    pub underline: Option<ui.Color> = .None
+    pub strike: Option<bool> = .None
+}
+
+/// Text that is left out, or that shows as something else. Line breaks in it are gone as well.
+pub struct Hidden { pub from: u64, pub to: u64, pub shown: str = "" }
+
+/// How the line that starts at `at` is set.
+@derive(Copy)
+pub struct Set {
+    pub at: u64
+    /// How far in its first row is, and the rows it goes on in.
+    pub first_x: f32 = 0.0
+    pub wrap_x: f32 = 0.0
+    pub nowrap: bool = false
+    /// How high the line is if nothing shows in it.
+    pub empty_h: Option<f32> = .None
+}
+
+/// A ground under whole lines, or a bar at their left.
+@derive(Copy)
+pub struct Ground { pub from: u64, pub to: u64, pub color: Option<ui.Color> = .None, pub bar: Option<(f32, ui.Color)> = .None }
+
+/// Room for something other than text under the line with the place `at`, or above it.
+@derive(Copy)
+pub struct Room { pub at: u64, pub h: f32, pub above: bool = false }
+
+/// How text looks where nothing else is said.
+@derive(Copy, Eq)
+pub struct Base { pub size: f32 = 13.0, pub line_h: f32 = 20.0, pub color: ui.Color = kit.rgb(0xfafafa), pub mono: bool = false }
+
+pub struct Sheet {
+    pub base: Base = Base {}
+    pub spans: Vec<Span> = []
+    /// In the order of the text, none over another.
+    pub hidden: Vec<Hidden> = []
+    /// In the order of the text, like the grounds and rooms.
+    pub lines: Vec<Set> = []
+    pub grounds: Vec<Ground> = []
+    pub rooms: Vec<Room> = []
+}
+
+/// Moves everything along with changes of the text, until the app says how it looks now.
+fn Sheet.follow(mut s: Sheet, deltas: Vec<Delta>) {
+    for d in deltas {
+        for i in 0..s.spans.len() {
+            s.spans[i].from = d.moved(s.spans[i].from)
+            s.spans[i].to = std.num.max(d.moved(s.spans[i].to), s.spans[i].from)
+        }
+        for i in 0..s.hidden.len() {
+            s.hidden[i].from = d.moved(s.hidden[i].from)
+            s.hidden[i].to = std.num.max(d.moved(s.hidden[i].to), s.hidden[i].from)
+        }
+        for i in 0..s.lines.len() { s.lines[i].at = d.moved(s.lines[i].at) }
+        for i in 0..s.grounds.len() {
+            s.grounds[i].from = d.moved(s.grounds[i].from)
+            s.grounds[i].to = std.num.max(d.moved(s.grounds[i].to), s.grounds[i].from)
+        }
+        for i in 0..s.rooms.len() { s.rooms[i].at = d.moved(s.rooms[i].at) }
+    }
+}
+
+/// The look of some text once everything that is said about it is put together.
+@derive(Copy)
+struct Ink {
+    font: ui.Font
+    line_h: f32
+    color: ui.Color
+    back: Option<ui.Color> = .None
+    underline: Option<ui.Color> = .None
+    strike: bool = false
+}
+
+priv fn font_of(size: f32, bold: bool, italic: bool, mono: bool) -> ui.Font {
+    let face = if mono {
+        if bold && italic { kit.FACE_CODE_BOLD_ITALIC } else if bold { kit.FACE_CODE_BOLD } else if italic { kit.FACE_CODE_ITALIC } else { kit.FACE_CODE }
+    } else if italic { if bold { kit.FACE_BOLD_ITALIC } else { kit.FACE_ITALIC } } else if bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+    ui.Font.sized(size, face)
+}
+
+fn Base.ink(b: Base) -> Ink { Ink { font: font_of(b.size, false, false, b.mono), line_h: b.line_h, color: b.color } }
+
+/// The look under all of `which`, which are spans in the order that they were given.
+fn Sheet.ink(s: Sheet, which: [u32]) -> Ink {
+    let b = s.base
+    let l = b.ink()
+    let (size, bold, italic, mono) = (b.size, false, false, b.mono)
+    let line_h: Option<f32> = .None
+    for i in which {
+        let p = s.spans[i.to_u64()]
+        if p.size is .Some(v) {
+            size = v
+            line_h = .None
+        }
+        if p.line_h is .Some(v) { line_h = .Some(v) }
+        if p.bold is .Some(v) { bold = v }
+        if p.italic is .Some(v) { italic = v }
+        if p.mono is .Some(v) { mono = v }
+        if p.color is .Some(v) { l.color = v }
+        if p.back is .Some(v) { l.back = .Some(v) }
+        if p.underline is .Some(v) { l.underline = .Some(v) }
+        if p.strike is .Some(v) { l.strike = v }
+    }
+    l.font = font_of(size, bold, italic, mono)
+    l.line_h = line_h ?? size * b.line_h / b.size
+    l
+}

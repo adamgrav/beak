@@ -1,0 +1,169 @@
+/// Draws the rows of a page that show, and what is between them.
+namespace editor
+
+/// Draws the page in all the room that `show` was told of. `room` draws what goes into a room of
+/// the sheet, into a container that is as high as that. `caret` is whether the caret shows just
+/// now, from `blink`. `hint` stands where nothing has been typed.
+pub fn Page.draw<Msg>(p: Page, e: Edit, mut v: ui.View<Msg>, key: str, caret: bool, hint: str, room: |mut ui.View<Msg>, u64| -> (), send: |move ui.InputEvent| -> Msg) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(p.w), h: ui.Sizing.fixed(p.h), style: clip }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v => p.paint(e, mut v, caret, hint) }
+        for i in 0..p.sheet.rooms.len() {
+            let at = p.room(i)
+            if at.y >= p.h || at.y + at.h <= 0.0 || at.h <= 0.0 { continue }
+            let pad = ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 }
+            v.col("room $i", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                v.stack("in", ui.Box { w: ui.Sizing.fixed(at.w), h: ui.Sizing.fixed(at.h) }) { mut v => room(mut v, i) }
+            }
+        }
+        if p.frame.wraps { v.col("bar", ui.Box { w: .Fill, h: .Fill }) { mut v => p.scroll.bar(mut v) } }
+    }
+    v.describe(if e.locked { ui.READ_ONLY } else { 0 }, if e.text.is_empty() { "$hint" } else { spoken(e) })
+    v.on_input() { move ev => if p.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
+}
+
+priv fn Page.paint<Msg>(p: Page, e: Edit, mut v: ui.View<Msg>, caret: bool, hint: str) {
+    let (left, w) = p.column()
+    let left = left - p.scroll.x
+    let (first, end) = p.pieces_in_sight()
+    if first >= end { return }
+    let (from, to) = (p.pieces[first].from, p.pieces[end - 1].to)
+    for g in p.sheet.grounds {
+        if g.to < from || g.from > to { continue }
+        let (a, b) = (std.num.max(p.piece_of(g.from), first), std.num.min(p.piece_of(std.num.max(g.to, g.from + 1) - 1) + 1, end))
+        if a >= b { continue }
+        let y = p.top(a)
+        let h = p.top(b - 1) + p.pieces[b - 1].h - y
+        if g.color is .Some(c) { kit.fill(mut v, left, y, w, h, c) }
+        if g.bar is .Some((wide, c)) { kit.fill(mut v, left, y, wide, h, c) }
+    }
+    for i in first..end { p.paint_backs(mut v, i, left) }
+    let i = first_after(p.marks, from)
+    while i < p.marks.len() && p.marks[i].from <= to {
+        p.paint_range(mut v, p.marks[i].from, p.marks[i].to, p.marks[i].color, p.marks[i].ring, first, end, left, w, false)
+        i += 1
+    }
+    for s in e.carets().all {
+        if s.is_empty() || s.to() < from || s.from() > to { continue }
+        p.paint_range(mut v, s.from(), s.to(), kit.rgb(SELECTED), .None, first, end, left, w, true)
+    }
+    for i in first..end { p.paint_words(mut v, i, left) }
+    if e.text.is_empty() && p.composing.is_empty() && !hint.is_empty() {
+        let b = p.sheet.base
+        kit.put(mut v, hint, left, p.frame.top - p.scroll.y, w, b.line_h, kit.rgb(kit.FAINTER), b.ink().font)
+    }
+    if !p.focused || e.locked || !caret && p.held is .Nothing { return }
+    if p.held is .Moving { drop } {
+        let (x, y, h) = p.place(Caret.at(drop))
+        kit.fill(mut v, x, y, 1.5, h, kit.rgb(kit.TEXT))
+        return
+    }
+    for s in e.carets().all {
+        if s.focus < from || s.focus > to { continue }
+        let (x, y, h) = p.place(s)
+        kit.fill(mut v, x, y, 1.5, h, kit.rgb(kit.TEXT))
+    }
+}
+
+/// Where the first row of a paragraph is in the view.
+priv fn Page.top(p: Page, i: u64) -> f32 { p.frame.top + p.tops[i] + p.pieces[i].above - p.scroll.y }
+
+/// The rows of a paragraph that show.
+priv fn Page.rows_in_sight(p: Page, f: Flow, top: f32) -> (u64, u64) {
+    let (lo, hi) = (0u64, f.rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if top + f.rows[mid].y + f.rows[mid].h <= 0.0 { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < f.rows.len() && top + f.rows[end].y < p.h { end += 1 }
+    (lo, end)
+}
+
+/// How far under where it would be alone a word stands, to be in line with larger ones.
+priv fn drop_of(r: Row, ink: Ink) -> f32 { (r.size - ink.font.effective_pt()) * DROP }
+
+priv fn Page.paint_backs<Msg>(p: Page, mut v: ui.View<Msg>, i: u64, left: f32) {
+    let .Some(f) = p.pieces[i].flow else { return }
+    let top = p.top(i)
+    let (a, b) = p.rows_in_sight(f, top)
+    for n in a..b {
+        let r = f.rows[n]
+        // Words of the same ground beside each other are on one.
+        let open: Option<(f32, f32, ui.Color, f32)> = .None
+        for k in r.first..r.last {
+            let w = f.words[k]
+            let ink = f.inks[w.ink.to_u64()]
+            let .Some(back) = ink.back else { continue }
+            if open is .Some((x, end, c, high)) && c == back && (end - w.x).abs() < 0.1 { open = .Some((x, w.x + w.w, c, high)) } else {
+                if open is .Some((x, end, c, high)) { back_at(mut v, left + x, top + r.y, end - x, r.h, high, c) }
+                open = .Some((w.x, w.x + w.w, back, ink.font.effective_pt() * 1.5))
+            }
+        }
+        if open is .Some((x, end, c, high)) { back_at(mut v, left + x, top + r.y, end - x, r.h, high, c) }
+    }
+}
+priv fn back_at<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, row_h: f32, h: f32, c: ui.Color) {
+    let h = std.num.min(h, row_h)
+    kit.fill(mut v, x - 3.0, y + (row_h - h) / 2.0, w + 6.0, h, c, 4.0)
+}
+
+priv fn Page.paint_range<Msg>(p: Page, mut v: ui.View<Msg>, from: u64, to: u64, color: ui.Color, ring: Option<ui.Color>, first: u64, end: u64, left: f32, w: f32, breaks: bool) {
+    let a = std.num.max(p.piece_of(from), first)
+    let b = std.num.min(p.piece_of(to) + 1, end)
+    for i in a..b {
+        let k = p.pieces[i]
+        let .Some(f) = k.flow else { continue }
+        let lo = if from > k.from { f.shown_at(from) } else { 0 }
+        let hi = if to < k.to { f.shown_at(to) } else { f.shown.len() }
+        let top = p.top(i)
+        let (r0, r1) = p.rows_in_sight(f, top)
+        for n in r0..r1 {
+            let r = f.rows[n]
+            let (y, h) = (top + r.y, r.h)
+            let open: Option<(f32, f32)> = .None
+            for q in r.first..r.last {
+                let word = f.words[q]
+                if word.to <= lo || word.from >= hi { continue }
+                let x0 = f.inside(word, std.num.max(lo, word.from), p.ruler)
+                let x1 = f.inside(word, std.num.min(hi, word.to), p.ruler)
+                let (x0, x1) = if word.rtl { (word.x + word.w - x1, word.x + word.w - x0) } else { (word.x + x0, word.x + x1) }
+                if open is .Some((x, right)) && (right - x0).abs() < 0.1 { open = .Some((x, x1)) } else if open is .Some((x, right)) && (x - x1).abs() < 0.1 { open = .Some((x0, right)) } else {
+                    if open is .Some((x, right)) { range_at(mut v, left + x, y, right - x, h, color, ring) }
+                    open = .Some((x0, x1))
+                }
+            }
+            if open is .Some((x, right)) { range_at(mut v, left + x, y, right - x, h, color, ring) }
+            // The break after the last row is selected as well.
+            if breaks && n + 1 == f.rows.len() && to > k.to && from <= k.to {
+                let x = f.x_of(n, f.shown.len(), p.ruler)
+                kit.fill(mut v, left + x, y, std.num.min(p.sheet.base.size * 0.5, std.num.max(w - x, 0.0)), h, color)
+            }
+        }
+    }
+}
+priv fn range_at<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, ring: Option<ui.Color>) {
+    if w <= 0.0 { return }
+    let marks = ring is .Some(_)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius: if marks { 2.0 } else { 0.0 }, border_w: if marks { 1.0 } else { 0.0 }, border_color: ring ?? ui.Color.clear() })
+}
+
+priv fn Page.paint_words<Msg>(p: Page, mut v: ui.View<Msg>, i: u64, left: f32) {
+    let .Some(f) = p.pieces[i].flow else { return }
+    let top = p.top(i)
+    let (a, b) = p.rows_in_sight(f, top)
+    for n in a..b {
+        let r = f.rows[n]
+        for k in r.first..r.last {
+            let w = f.words[k]
+            let x = left + w.x
+            if x > p.w || x + w.w < 0.0 { continue }
+            let ink = f.inks[w.ink.to_u64()]
+            let y = top + r.y + drop_of(r, ink)
+            if !w.space { kit.put(mut v, f.shown[w.from..w.to], x, y, w.w * 2.0 + 20.0, r.h, ink.color, ink.font) }
+            let size = ink.font.effective_pt()
+            if ink.underline is .Some(c) { kit.fill(mut v, x, (y + r.h / 2.0 + size * 0.52).round(), w.w, 1.0, c) }
+            if ink.strike { kit.fill(mut v, x, (y + r.h / 2.0 + size * 0.08).round(), w.w, 1.0, ink.color) }
+        }
+    }
+}
