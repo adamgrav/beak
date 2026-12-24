@@ -1,0 +1,62 @@
+/// Where the app keeps things. Everything that is called by the app's name is named here.
+namespace repo
+
+/// The name of the app where the system and the user see it.
+pub const APP_NAME: str = "Beak Blood"
+pub const BUNDLE_ID: str = "io.github.adamgrav.BeakBlood"
+/// The folder of its settings in `~/.config`.
+pub const CONFIG_NAME: str = "beak-blood"
+
+/// Where this run keeps things.
+@derive(Eq, Show)
+pub struct Home {
+    /// What the app remembers by itself.
+    pub state: str
+    /// The file that the user writes settings in.
+    pub settings: str
+}
+
+/// Where the user's own things are, unless `BEAK_STATE` names a folder for everything, as it does
+/// for tests. Nothing without a home folder.
+pub fn Home.of(vars: Vec<str>) -> Option<Home> {
+    if var_in(vars, "BEAK_STATE") is .Some(told) {
+        return .Some(Home { settings: "$told/settings.json", state: told })
+    }
+    let home = var_in(vars, "HOME")?
+    let config = var_in(vars, "XDG_CONFIG_HOME") ?? ""
+    if !config.starts_with("/") { config = "$home/.config" }
+    .Some(Home {
+        state: "$home/Library/Application Support/$APP_NAME"
+        settings: "$config/$CONFIG_NAME/settings.json"
+    })
+}
+
+/// Milliseconds since 1970.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.num.max(t.ns / 1_000_000, 0).to_u64()
+}
+
+/// Makes the folder `dir`, for nobody but the user to read.
+priv fn make_private(dir: str) needs { std.sys.Fs } fails { Fault } {
+    if is_folder(dir) { return }
+    io(try std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/"))?
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+        // Another window may have been quicker.
+        e => if !is_folder(dir) { fail Fault.io(e) }
+    }
+}
+
+/// Writes what the app keeps to `path`, whole or not at all. With `surely`, it is on the disk itself
+/// afterwards.
+fn put_whole(path: str, bytes: [u8], surely: bool) needs { std.sys.Fs } fails { Fault } {
+    let new = "$path.new"
+    let file = io(try std.sys.Fs.open(new, .Truncate))?
+    let wrote = try {
+        std.sys.Fs.write_all(file, bytes)?
+        if surely { std.sys.Fs.sync(file, .Stable)? }
+    }
+    std.sys.Fs.close_quiet(move file)
+    io(move wrote)?
+    io(try std.sys.Fs.rename(new, path))?
+}
