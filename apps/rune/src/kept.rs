@@ -376,7 +376,7 @@ impl State {
             sidebar: Some((self.sidebar.width(), self.sidebar.is_open())),
             unified: self.diff.mode() == DiffMode::Unified,
             pages: self.pages.on,
-            message: self.source.message.text.clone(),
+            message: self.source.typed().to_owned(),
             active: tabs
                 .iter()
                 .position(|t| Some(&t.path) == current)

@@ -89,11 +89,20 @@ impl State {
     }
 
     fn done(&mut self, op: &Op, result: Result<(), String>) {
-        if let Op::Commit(message, _) = op {
+        if let Op::Commit(message, _) | Op::Amend(message, _) = op {
             self.source.committing = false;
-            // What was typed meanwhile is for the next one.
-            if result.is_ok() && self.source.message.text == *message {
-                self.source.message = rune::TextEdit::new("");
+            if result.is_ok() {
+                let amended = matches!(op, Op::Amend(..));
+                let before = self.source.amending.take_if(|_| amended);
+                // What was typed meanwhile is for the next one.
+                if self.source.message.text == *message {
+                    let typed = before.map_or(String::new(), |a| a.typed);
+                    self.source.message = rune::TextEdit::new(typed);
+                }
+                if amended {
+                    // It is no longer among the commits.
+                    self.close_commit();
+                }
             }
         }
         if *op == Op::FastForward {
@@ -110,6 +119,7 @@ impl State {
                 Op::Stage(_) => "Couldn\u{2019}t stage",
                 Op::Unstage(_) => "Couldn\u{2019}t unstage",
                 Op::Discard { .. } => "Couldn\u{2019}t discard",
+                Op::Amend(..) => "Couldn\u{2019}t change the commit",
                 Op::Commit(..) => "Couldn\u{2019}t commit",
                 Op::Index { staged: false, .. } => "Couldn\u{2019}t stage",
                 Op::Index { staged: true, .. } => "Couldn\u{2019}t unstage",

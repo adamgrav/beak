@@ -173,6 +173,41 @@ pub fn commit(root: &Path, message: &str) -> io::Result<()> {
     run(root, &["commit", "-q", "-F", "-"], message.as_bytes())
 }
 
+/// The last commit and its message, unless a remote has that commit already.
+pub fn last_commit(root: &Path) -> io::Result<(String, String)> {
+    let args = [
+        "for-each-ref",
+        "--contains=HEAD",
+        "--count=1",
+        "refs/remotes",
+    ];
+    if !output(root, &args)?.is_empty() {
+        return Err(io::Error::other(
+            "It is on a remote already, where others may have built on it.",
+        ));
+    }
+    let out = output(
+        root,
+        &["log", "-1", "--no-show-signature", "--format=%H%n%B"],
+    )?;
+    let out = String::from_utf8_lossy(&out);
+    let (id, message) = out.split_once('\n').unwrap_or((&out, ""));
+    Ok((id.to_owned(), message.trim_end().to_owned()))
+}
+
+/// Replaces the last commit, which has to be `id`, with one that has this message and what is
+/// staged as well.
+pub fn amend(root: &Path, id: &str, message: &str) -> io::Result<()> {
+    if last_commit(root)?.0 != id {
+        return Err(io::Error::other("There is a newer commit by now."));
+    }
+    run(
+        root,
+        &["commit", "--amend", "-q", "-F", "-"],
+        message.as_bytes(),
+    )
+}
+
 /// A branch, here or as last fetched from a remote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {
@@ -590,7 +625,20 @@ mod tests {
         assert_eq!(link(&one), Link::Remote("origin".to_owned()));
         publish(&one, "origin").unwrap();
         assert_eq!(link(&one), apart(0, 0));
+        assert!(last_commit(&one).is_err());
         save(&one, "b");
+        assert_eq!(link(&one), apart(1, 0));
+        let (id, message) = last_commit(&one).unwrap();
+        assert_eq!(message, "b");
+        fs::write(one.join("b"), "better\n").unwrap();
+        amend(&one, &id, "B\n\nbody\n").unwrap();
+        assert!(!snapshot(&one, Compare::Stages).unwrap().changes.is_empty());
+        assert!(amend(&one, &id, "again").is_err());
+        let (id, message) = last_commit(&one).unwrap();
+        assert_eq!(message, "B\n\nbody");
+        stage(&one, &["b".to_owned()]).unwrap();
+        amend(&one, &id, &message).unwrap();
+        assert!(snapshot(&one, Compare::Stages).unwrap().changes.is_empty());
         assert_eq!(link(&one), apart(1, 0));
         push(&one).unwrap();
         assert_eq!(link(&one), apart(0, 0));

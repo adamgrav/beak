@@ -32,6 +32,7 @@ enum Kind {
 pub struct Source {
     pub message: TextEdit,
     pub committing: bool,
+    pub amending: Option<Amending>,
     /// What is going on with the remote.
     pub syncing: Option<Sync>,
     tree: TreeModel<Node>,
@@ -42,11 +43,27 @@ pub struct Source {
     graph_open: bool,
 }
 
+/// The last commit, while its message is in the field to be changed.
+pub struct Amending {
+    id: String,
+    /// What was in the field before.
+    pub typed: String,
+}
+
+impl Source {
+    /// The message typed for the next commit.
+    pub fn typed(&self) -> &str {
+        let before = self.amending.as_ref().map(|a| &a.typed);
+        before.unwrap_or(&self.message.text)
+    }
+}
+
 impl Default for Source {
     fn default() -> Source {
         Source {
             message: TextEdit::new(""),
             committing: false,
+            amending: None,
             syncing: None,
             tree: TreeModel::new().key("changes"),
             folder: None,
@@ -158,7 +175,7 @@ impl State {
 
     pub fn run(&mut self, op: Op) {
         if let Some(worker) = &self.worker {
-            self.source.committing |= matches!(op, Op::Commit(..));
+            self.source.committing |= matches!(op, Op::Commit(..) | Op::Amend(..));
             self.running += 1;
             worker.run(op);
         }
@@ -199,12 +216,17 @@ impl State {
 
     fn can_commit(&self) -> bool {
         !self.source.message.text.trim().is_empty()
-            && !self.snapshot.changes.is_empty()
+            && (self.source.amending.is_some() || !self.snapshot.changes.is_empty())
             && !self.source.committing
     }
 
     pub fn commit(&mut self, tx: &mut Tx) {
         if !self.can_commit() {
+            return;
+        }
+        if let Some(amending) = &self.source.amending {
+            let message = self.source.message.text.clone();
+            self.run(Op::Amend(message, amending.id.clone()));
             return;
         }
         // Staging a file tells Git that its conflicts are resolved, so that is not done unasked.
@@ -223,6 +245,45 @@ impl State {
         let paths = self.unstaged_to_commit();
         let op = Op::Commit(self.source.message.text.clone(), paths.clone());
         self.leave(paths, Then::Run(op), tx);
+    }
+
+    /// Whether the last commit can be another yet, as far as is known.
+    fn can_amend(&self) -> bool {
+        let pushed = matches!(
+            self.snapshot.link,
+            Link::Upstream {
+                ahead: 0,
+                gone: false,
+                ..
+            }
+        );
+        !pushed && !self.graph.log.is_empty()
+    }
+
+    /// Puts the message of the last commit in the field, to change that commit.
+    pub fn start_amending(&mut self) {
+        if self.source.amending.is_some() || !self.edits.git {
+            return;
+        }
+        match repo::git::last_commit(&self.edits.root) {
+            Ok((id, message)) => {
+                let mut field = TextEdit::new(message);
+                field.focused = true;
+                let typed = std::mem::replace(&mut self.source.message, field);
+                let typed = typed.text.to_string();
+                self.source.amending = Some(Amending { id, typed });
+            }
+            Err(e) => {
+                let title = "Can\u{2019}t change the last commit";
+                self.edits.ask = Some(Ask::Notice(title, e.to_string()));
+            }
+        }
+    }
+
+    fn stop_amending(&mut self) {
+        if let Some(before) = self.source.amending.take() {
+            self.source.message = TextEdit::new(before.typed);
+        }
     }
 
     fn sync(&mut self, sync: Sync) {
@@ -345,8 +406,11 @@ fn message(s: &State, k: &Kit) -> El {
         .build(k)
         .fill(hex(BG));
     let staged = s.snapshot.changes.iter().filter(|c| c.staged).count();
+    let amending = s.source.amending.is_some();
     let label = match staged {
         _ if s.source.committing => "Committing\u{2026}".to_owned(),
+        0 if amending => "Change Message".to_owned(),
+        n if amending => format!("Amend with {n} Staged"),
         0 => "Commit All".to_owned(),
         n => format!("Commit {n} Staged"),
     };
@@ -379,6 +443,28 @@ fn message(s: &State, k: &Kit) -> El {
         .pb(8.0)
         .child(area)
         .child(button)
+        .children((amending || s.can_amend()).then(|| {
+            let label = if amending {
+                "Keep the last commit as it is"
+            } else {
+                "Amend the last commit"
+            };
+            row().child(
+                row()
+                    .key("amend")
+                    .role("button")
+                    .label(label)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State, _: &mut Tx| {
+                        if amending {
+                            s.stop_amending();
+                        } else {
+                            s.start_amending();
+                        }
+                    })
+                    .child(text(label).font(k.ty.small).color(hex(MUTED))),
+            )
+        }))
 }
 
 fn changes(s: &State, k: &Kit) -> El {

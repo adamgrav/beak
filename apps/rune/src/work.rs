@@ -53,6 +53,8 @@ pub enum Op {
     Branch(String),
     /// Stages the files first, if any.
     Commit(String, Vec<String>),
+    /// Gives the last commit this message, and what is staged as well, if it still is this one.
+    Amend(String, String),
     Replace(Replace),
     /// Writes files back as they were.
     Restore(Vec<Rewrite>),
@@ -67,6 +69,7 @@ impl Op {
             Op::Commit(message, paths) => {
                 repo::git::stage(root, paths).and_then(|()| repo::git::commit(root, message))
             }
+            Op::Amend(message, id) => repo::git::amend(root, id, message),
             Op::Index { path, from, to, .. } => repo::git::write_index(root, path, from, to),
             Op::Rewrite { path, from, to } => match repo::save(&root.join(path), Some(from), to) {
                 Ok(()) => Ok(()),

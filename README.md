@@ -183,6 +183,9 @@ are not committed come along; if they are in the way, nothing happens and Beak s
 Pictures (PNG, JPEG, GIF and WebP) show before and after next to each other, both at the same scale.
 Press one to enlarge it.
 
+Until the last commit is pushed, "Amend the last commit" puts its message in the field: what is staged
+then goes into that commit, and with nothing staged only the message changes.
+
 Point at a run of changed lines to stage, unstage or discard only that. This needs the file to be
 saved, and one that is new or deleted only goes as a whole.
 

@@ -32,7 +32,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 48] = [
+static COMMANDS: [Command; 49] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -175,6 +175,11 @@ static COMMANDS: [Command; 48] = [
         }
     }),
     command("Git", "Switch Branch\u{2026}", "", |s, _| s.choose_branch()),
+    command("Git", "Amend Last Commit\u{2026}", "", |s, tx| {
+        s.sidebar.set_open(true);
+        s.show(Screen::Changes, tx);
+        s.start_amending();
+    }),
     command("Git", "Fetch", "", |s, _| s.fetch()),
     command("Git", "Pull", "", |s, _| s.pull()),
     command("Git", "Push", "", |s, _| s.push()),
