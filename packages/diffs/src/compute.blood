@@ -1,0 +1,188 @@
+/// Finding the changes between two texts.
+namespace diffs
+
+/// How `diff` sees the lines around changes.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Unchanged lines to keep on each side of a change.
+    pub context: u32 = 4
+}
+
+/// The changes from `old` to `new`. A path is `None` where the file doesn't exist.
+pub fn diff(move old_path: Option<str>, move new_path: Option<str>, move old: str, move new: str, options: Options = Options {}) -> FileDiff {
+    let status: Status = match (old_path, new_path) {
+        (.None, _) => .Added
+        (_, .None) => .Deleted
+        (.Some(a), .Some(b)) => if a == b { .Modified } else { .Renamed }
+    }
+    let binary = has_nul(old) || has_nul(new)
+    let f = FileDiff {
+        old_path, new_path, status, binary
+        old: Text.new(if binary { "" } else { move old })
+        new: Text.new(if binary { "" } else { move new })
+        hunks: [], chunks: [], additions: 0, deletions: 0, words: []
+    }
+    if !binary { f.compute(options.context) }
+    f
+}
+
+/// A file with nothing to show but that it is there: one that isn't text, or too large to compare.
+pub fn without_lines(move old_path: Option<str>, move new_path: Option<str>) -> FileDiff {
+    let f = diff(move old_path, move new_path, "", "")
+    f.binary = true
+    f
+}
+
+priv fn has_nul(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.count_byte(0) > 0
+}
+
+/// A run of changes: lines `old..old_to` became `new..new_to`.
+@derive(Copy)
+priv struct Change { old: u32, old_to: u32, new: u32, new_to: u32 }
+
+/// Whether two lines are the same. A last line without a break differs from the same text with one.
+priv fn same_line(a: Text, i: u32, b: Text, j: u32, a_open: bool, b_open: bool) -> bool {
+    (a_open && i + 1 == a.len()) == (b_open && j + 1 == b.len()) && a.line(i) == b.line(j)
+}
+
+priv fn FileDiff.compute(mut f: FileDiff, context: u32) {
+    let (old_n, new_n) = (f.old.len(), f.new.len())
+    let (old_open, new_open) = (f.old.ends_open(), f.new.ends_open())
+    let from: u32 = 0
+    while from < old_n && from < new_n && same_line(f.old, from, f.new, from, old_open, new_open) { from += 1 }
+    if from == old_n && from == new_n { return }
+    let (old_to, new_to) = (old_n, new_n)
+    while old_to > from && new_to > from && same_line(f.old, old_to - 1, f.new, new_to - 1, old_open, new_open) {
+        old_to -= 1
+        new_to -= 1
+    }
+    let changes: Vec<Change> = []
+    if from == old_to || from == new_to {
+        changes.push(Change { old: from, old_to, new: from, new_to })
+    } else {
+        let (a, b) = number_lines(f.old, f.new, from, old_to, new_to)
+        let gone: Vec<bool> = Vec.filled(a.len(), false)
+        let come: Vec<bool> = Vec.filled(b.len(), false)
+        mark_changes(a, b, mut gone, mut come)
+        let (i, j): (u64, u64) = (0, 0)
+        while i < a.len() || j < b.len() {
+            if i < a.len() && j < b.len() && !gone[i] && !come[j] {
+                i += 1
+                j += 1
+                continue
+            }
+            let (old, new) = (from + i.to_u32(), from + j.to_u32())
+            while i < a.len() && gone[i] { i += 1 }
+            while j < b.len() && come[j] { j += 1 }
+            changes.push(Change { old, old_to: from + i.to_u32(), new, new_to: from + j.to_u32() })
+        }
+    }
+    f.add_hunks(changes, context)
+}
+
+/// Gives equal lines the same number, over both sides.
+///
+/// The hash depends on all of both texts, so nobody can prepare lines that collide.
+priv fn number_lines(old: Text, new: Text, from: u32, old_to: u32, new_to: u32) -> (Vec<u32>, Vec<u32>) {
+    let seed = std.hash.wyhash(new.text, std.hash.wyhash(old.text, 0))
+    let (old_n, new_n) = ((old_to - from).to_u64(), (new_to - from).to_u64())
+    let size: u64 = 16
+    while size < 2 * (old_n + new_n) { size = size * 2 }
+    // A slot holds the number of a line, and for it the hash and where the line is first.
+    let slots: Vec<u32> = Vec.filled(size, 0xffff_ffff)
+    let hashes: Vec<u64> = Vec.with_capacity(old_n)
+    let firsts: Vec<u32> = Vec.with_capacity(old_n)
+    let a = number_side(old, true, old, new, from, old_to, seed, mut slots, mut hashes, mut firsts)
+    let b = number_side(new, false, old, new, from, new_to, seed, mut slots, mut hashes, mut firsts)
+    (a, b)
+}
+
+priv const NEW_SIDE: u32 = 0x8000_0000
+
+priv fn number_side(text: Text, is_old: bool, old: Text, new: Text, from: u32, to: u32, seed: u64, mut slots: Vec<u32>, mut hashes: Vec<u64>, mut firsts: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((to - from).to_u64())
+    let mask = slots.len() - 1
+    let open = text.ends_open()
+    for n in from..to {
+        let line = text.line(n)
+        let last_open = open && n + 1 == text.len()
+        let hash = std.hash.wyhash(line, if last_open { ~seed } else { seed })
+        let slot = hash & mask
+        let id: u32 = loop {
+            let id = slots[slot]
+            if id == 0xffff_ffff {
+                id = hashes.len().to_u32()
+                slots[slot] = id
+                hashes.push(hash)
+                firsts.push(if is_old { n } else { n | NEW_SIDE })
+                break id
+            }
+            if hashes[id.to_u64()] == hash {
+                let first = firsts[id.to_u64()]
+                let there = if first & NEW_SIDE == 0 { old } else { new }
+                let k = first & ~NEW_SIDE
+                if (there.ends_open() && k + 1 == there.len()) == last_open && there.line(k) == line { break id }
+            }
+            slot = (slot + 1) & mask
+        }
+        out.push(id)
+    }
+    out
+}
+
+/// Puts changes that are close together in one hunk, with `context` lines around them.
+priv fn FileDiff.add_hunks(mut f: FileDiff, changes: [Change], context: u32) {
+    let scratch = word_scratch()
+    let k: u64 = 0
+    while k < changes.len {
+        let first = changes[k]
+        let lead = std.num.min(first.old, context)
+        let (old, new) = (first.old - lead, first.new - lead)
+        let from = f.chunks.len().to_u32()
+        let (i, j) = (old, new)
+        while k < changes.len {
+            let c = changes[k]
+            if i > old && c.old - i > 2 * context { break }
+            if c.old > i {
+                f.chunks.push(Chunk { old: i, old_n: c.old - i, new: j, new_n: c.old - i, changed: false, words: 0 })
+            }
+            f.add_changes(c, mut scratch)
+            i = c.old_to
+            j = c.new_to
+            k += 1
+            if k < changes.len && changes[k].old - i > 2 * context { break }
+        }
+        let tail = std.num.min(f.old.len() - i, context)
+        if tail > 0 { f.chunks.push(Chunk { old: i, old_n: tail, new: j, new_n: tail, changed: false, words: 0 }) }
+        f.hunks.push(Hunk { old, old_n: i + tail - old, new, new_n: j + tail - new, from, to: f.chunks.len().to_u32() })
+    }
+}
+
+/// Adds a run of changes, with its lines beside each other where they are most alike, and marks the
+/// words that changed.
+priv fn FileDiff.add_changes(mut f: FileDiff, c: Change, mut s: WordScratch) {
+    let (old_n, new_n) = (c.old_to - c.old, c.new_to - c.new)
+    f.deletions += old_n
+    f.additions += new_n
+    let skip = best_offset(f.old, f.new, c, mut s)
+    let pairs = std.num.min(old_n, new_n)
+    if skip == 0 {
+        f.add_chunk(c, mut s)
+        return
+    }
+    // The lines before the pairs, the pairs, and those after them.
+    let (a, b): (u32, u32) = if new_n > old_n { (0, skip) } else { (skip, 0) }
+    f.add_chunk(Change { old: c.old, old_to: c.old + a, new: c.new, new_to: c.new + b }, mut s)
+    f.add_chunk(Change { old: c.old + a, old_to: c.old + a + pairs, new: c.new + b, new_to: c.new + b + pairs }, mut s)
+    let rest = Change { old: c.old + a + pairs, old_to: c.old_to, new: c.new + b + pairs, new_to: c.new_to }
+    if rest.old < rest.old_to || rest.new < rest.new_to { f.add_chunk(rest, mut s) }
+}
+
+priv fn FileDiff.add_chunk(mut f: FileDiff, c: Change, mut s: WordScratch) {
+    let words = f.words.len().to_u32()
+    let chunk = Chunk { old: c.old, old_n: c.old_to - c.old, new: c.new, new_n: c.new_to - c.new, changed: true, words }
+    for k in 0..chunk.pairs() { f.words.push(diff_words(f.old.line(c.old + k), f.new.line(c.new + k), mut s)) }
+    f.chunks.push(chunk)
+}
