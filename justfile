@@ -73,6 +73,14 @@ app:
 dmg: app
     scripts/dmg/build.sh
 
+# Make the files of a release, which sends the app to Apple unless `how` is "rehearse"
+release how="": check app
+    scripts/release.sh {{ how }}
+
+# Publish the files that `just release` made, with the notes in docs/releases
+publish:
+    scripts/publish.sh
+
 # Install Beak.app, and the beak command in a folder on the PATH
 install bin="/usr/local/bin": app
     #!/bin/sh

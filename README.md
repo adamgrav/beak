@@ -25,7 +25,14 @@ There are no language servers, extensions or tools for merge conflicts, and only
 
 ## Installing
 
-On an Apple silicon Mac with [Nix](https://nixos.org) and [direnv](https://direnv.net):
+Beak needs a Mac with Apple silicon and macOS 14 or later. Download the disk image of the
+[latest release](https://github.com/adamgrav/beak/releases/latest), open it, and drag Beak to
+Applications. "Install beak Command" in the Beak menu adds the `beak` command, and "Check for Updates" gets
+later versions.
+
+### From source
+
+With [Nix](https://nixos.org) and [direnv](https://direnv.net):
 
 ```sh
 direnv allow
@@ -50,6 +57,8 @@ just check
 - `scripts/icons`: `just icons` copies the icons from Pierre's packages again. File types that Pierre has
   none for are in `crates/beak/src/icons/mod.rs`.
 - `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
+- `just release` makes the files of a release, `just publish` puts them on GitHub, and `docs/releases` has
+  the notes for them.
 - [Measurements](docs/measurements.md) of startup, memory and scrolling.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change.

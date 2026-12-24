@@ -1,10 +1,13 @@
 #!/bin/sh
-# Makes target/Beak-VERSION.dmg from target/Beak.app, and checks it as it would arrive.
+# Makes a disk image of an app, and checks it as it would arrive. Without arguments, it makes
+# target/Beak-VERSION.dmg of target/Beak.app.
+#
+#     build.sh [APP IMAGE]
 set -eu
 cd "$(dirname "$0")/../.."
-app=target/Beak.app
+app=${1:-target/Beak.app}
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
-image=target/Beak-$version.dmg
+image=${2:-target/Beak-$version.dmg}
 tools=$(nix build --no-link --print-out-paths .#dmg-tools)
 fonts=$(cargo metadata --locked --format-version 1 | "$tools/bin/python3" -c '
 import json, pathlib, sys
