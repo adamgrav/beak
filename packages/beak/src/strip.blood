@@ -1,0 +1,124 @@
+/// The row of tabs above the text, as it shows.
+namespace beak
+
+pub const TABS_H: f32 = 36.0
+priv const CLOSE_W: f32 = 20.0
+
+/// How a row of tabs is scrolled and what the mouse is at.
+pub struct Strip {
+    pub x: f32 = 0.0
+    /// The tab that shows is to be in sight.
+    pub follows: bool = true
+    pub over: Option<u64> = .None
+    pub over_close: bool = false
+    /// The tab that the button went down on, and where in the row.
+    pub held: Option<(u64, f32, f32)> = .None
+    pub dragging: bool = false
+}
+
+/// What the mouse did to a row of tabs. `x` and `y` are places in it, `at` is how far it was scrolled.
+pub enum TabEvent {
+    Down { tab: u64, x: f32, y: f32, clicks: u32 }
+    Close { tab: u64 }
+    Menu { tab: u64 }
+    /// Over a tab or none, and its close button.
+    Over { tab: Option<u64>, close: bool, x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Cancel
+    Leave
+    Wheel { to: f32 }
+}
+
+/// Where each tab starts and how wide it is.
+priv fn Window.spans(s: Window, p: Pane, mut v: ui.View<TabEvent>) -> Vec<(f32, f32)> {
+    let _ = s
+    let out: Vec<(f32, f32)> = []
+    let x: f32 = 0.0
+    for b in p.open {
+        let w = (12.0 + 16.0 + 6.0 + v.measure_text(name_of(b.path), tab_font(b)) + 6.0 + CLOSE_W + 8.0).ceil()
+        out.push((x, w))
+        x += w
+    }
+    out
+}
+
+priv fn tab_font(b: Buffer) -> ui.Font { if b.preview { ui.Font.sized(13.0, kit.FACE_ITALIC) } else { kit.face(13.0) } }
+
+/// How far the row is scrolled as it shows `w` wide.
+priv fn Strip.offset(t: Strip, spans: [(f32, f32)], active: u64, w: f32) -> f32 {
+    if spans.len == 0 { return 0.0 }
+    let (last, last_w) = spans[spans.len - 1]
+    let most = std.num.max(last + last_w - w, 0.0)
+    let x = std.num.clamp(t.x, 0.0, most)
+    if !t.follows || active >= spans.len { return x }
+    let (from, wide) = spans[active]
+    std.num.clamp(if from < x { from } else if from + wide > x + w { from + wide - w } else { x }, 0.0, most)
+}
+
+/// The tabs of `p`, `w` wide.
+pub fn Window.draw_tabs(s: Window, p: Pane, mut v: ui.View<TabEvent>, w: f32) {
+    let in_use = p.id == s.pane.id
+    let spans = s.spans(p, mut v)
+    let x = p.strip.offset(spans, p.active, w)
+    v.stack("tabs", ui.Box { w: .Fixed(w), h: .Fixed(TABS_H), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), clip_children: true }) }) { mut v =>
+        for i in 0..p.open.len() {
+            let b = p.open[i]
+            let (from, wide) = spans[i]
+            let left = from - x
+            if left + wide < 0.0 || left > w { continue }
+            let on = i == p.active
+            let over = p.strip.over == .Some(i)
+            if on || over { kit.fill(mut v, left, 0.0, wide, TABS_H, kit.rgb(if on { kit.BG } else { 0x1f1f1f })) }
+            let file = kit.icon_for(b.path)
+            kit.icon(mut v, file.icon, left + 12.0, 10.0, 16.0, kit.rgb(file.color))
+            let room = wide - 68.0
+            kit.put(mut v, name_of(b.path), left + 34.0, 0.0, room + 2.0, TABS_H, kit.rgb(if on && in_use { kit.TEXT } else { kit.MUTED }), tab_font(b))
+            let close = left + wide - 8.0 - CLOSE_W
+            if over && p.strip.over_close { kit.fill(mut v, close, 8.0, CLOSE_W, CLOSE_W, kit.rgb(kit.SEPARATOR), 5.0) }
+            if s.edits.is_unsaved(b.path) && !(over && p.strip.over_close) {
+                kit.fill(mut v, close + 6.0, 14.0, 8.0, 8.0, kit.rgb(kit.MODIFIED), 4.0)
+            } else {
+                kit.icon(mut v, .Close, close + 2.0, 10.0, 16.0, kit.rgb(kit.MUTED))
+            }
+        }
+        if s.spot is .Some(.Tab { side, at }) && side == p.id {
+            let edge = if at < spans.len() { spans[at].0 } else if spans.is_empty() { 0.0 } else { let (from, wide) = spans[spans.len() - 1]; from + wide - 2.0 }
+            kit.fill(mut v, edge - x, 0.0, 2.0, TABS_H, kit.rgb(kit.MODIFIED))
+        }
+    }
+    v.describe(0, if p.path() is .Some(path) { "Open files, ${shown(path)}" } else { "Open files" })
+    v.on_input() { move e =>
+        let at = tab_at(spans, e.x + x)
+        let close = at is .Some(i) && e.x + x >= spans[i].0 + spans[i].1 - 8.0 - CLOSE_W && e.x + x < spans[i].0 + spans[i].1 - 8.0 && e.y >= 8.0 && e.y < 28.0
+        match e.kind {
+            .Down { button, clicks } => {
+                let .Some(i) = at else { return .Take }
+                if button == .Right || e.mods.ctrl { return .Send(.Menu { tab: i }) }
+                if button == .Middle || close { return .Send(.Close { tab: i }) }
+                .Send(.Down { tab: i, x: e.x, y: e.y, clicks })
+            }
+            .Move => .Send(.Over { tab: at, close, x: e.x, y: e.y })
+            .Up { .. } => .Send(.Up { x: e.x, y: e.y })
+            .Cancel => .Send(.Cancel)
+            .Leave => .Send(.Leave)
+            .Wheel { dx, dy, .. } => .Send(.Wheel { to: x + if dx.abs() > dy.abs() { dx } else { dy } })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn tab_at(spans: [(f32, f32)], x: f32) -> Option<u64> {
+    for i in 0..spans.len {
+        let (from, wide) = spans[i]
+        if x >= from && x < from + wide { return .Some(i) }
+    }
+    .None
+}
+
+/// Where a tab goes that is dropped at `x` of the row, before the tab there or after it.
+pub fn Window.tab_place(s: Window, p: Pane, mut v: ui.View<TabEvent>, x: f32, w: f32) -> u64 {
+    let spans = s.spans(p, mut v)
+    let at = x + p.strip.offset(spans, p.active, w)
+    for i in 0..spans.len() { if at < spans[i].0 + spans[i].1 / 2.0 { return i } }
+    spans.len()
+}
