@@ -54,7 +54,7 @@ use repo::git::Branch;
 use repo::{Snapshot, Status};
 use rune::{
     App, AppHandle, AppSpec, Chrome, CloseResponse, Cursor, Cx, El, Latest, QuitResponse, Tx,
-    Waker, WindowSpec, col, icon, row, text,
+    Waker, col, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
@@ -301,6 +301,17 @@ impl State {
                 Then::Folder(folder) => self.change_folder(&folder, tx),
                 _ => {}
             }
+        }
+    }
+
+    /// Says goodbye, as the window is gone.
+    fn closed(&mut self) {
+        windows::closed(&self.key);
+        // Those that close as the app quits come back.
+        if !rune::quitting() {
+            self.keep_note();
+            self.close_small();
+            self.keep_no_more();
         }
     }
 
@@ -706,15 +717,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             s.moved(placement);
             false
         })
-        .on_close(|s, _| {
-            windows::closed(&s.key);
-            // Those that close as the app quits come back.
-            if !rune::quitting() {
-                s.keep_note();
-                s.close_small();
-                s.keep_no_more();
-            }
-        })
+        .on_close(|s, _| s.closed())
         .on_close_request(|s, tx| {
             s.close_window(tx);
             CloseResponse::Defer
@@ -751,7 +754,11 @@ fn open_as(folder: Option<PathBuf>, kept: impl FnOnce(&str) -> Option<Kept>) {
     let root = folder.clone().unwrap_or_default();
     let place = kept.as_ref().map(|k| k.place()).unwrap_or_default();
     windows::shows(&key, place, &root, std::sync::Arc::new(|| {}));
-    rune::open_window(WindowSpec::from_app(key.clone(), app(key, folder, kept)));
+    let app = app(key.clone(), folder, kept);
+    #[cfg(test)]
+    simulate::opened(key, app);
+    #[cfg(not(test))]
+    rune::open_window(rune::WindowSpec::from_app(key, app));
 }
 
 thread_local! {

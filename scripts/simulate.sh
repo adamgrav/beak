@@ -1,7 +1,8 @@
 #!/bin/sh
-# Has Tear use Beak at random, and check that no text is lost. All arguments go to `tear test`:
-#   --runs 400 --seed 41       other trials
-#   --replay TOKEN --twice     one that failed
+# Has Tear use Beak at random, and check that no text is lost. The arguments go to `tear test`,
+# after the name of a model if only one is to run:
+#   --runs 400 --seed 41              other trials
+#   windows --replay TOKEN --twice    one that failed
 set -eu
 cd "$(dirname "$0")/.."
 here=$PWD
@@ -23,5 +24,13 @@ exec "$BEAK_TESTS" --exact simulate::serve --ignored --nocapture --test-threads=
 END
 chmod +x "$scratch/host"
 cd "$scratch"
+# The first argument may name one of the models.
+case ${1-} in
+"" | -*) models="tabs windows" ;;
+*) models=$1 && shift ;;
+esac
 [ $# -gt 0 ] || set -- --runs 200
-HOME=$scratch TMPDIR=$scratch "$here/target/tear-cli/release/tear" test --host ./host --test tabs --masks stop "$@"
+for model in $models; do
+    HOME=$scratch TMPDIR=$scratch "$here/target/tear-cli/release/tear" \
+        test --host ./host --test "$model" --masks stop "$@"
+done
