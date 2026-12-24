@@ -120,11 +120,7 @@ impl State {
 
     /// The text of `file` before and after.
     fn versions(&self, file: usize) -> Option<(&str, &str)> {
-        let changes = match &self.commit {
-            Some(shown) => &shown.changes,
-            None => &self.snapshot.changes,
-        };
-        let c = changes.get(file).filter(|c| !c.binary)?;
+        let c = self.change(file).filter(|c| !c.binary)?;
         let draft = (self.is_live(file) && c.locked.is_none()).then(|| self.edits.draft(&c.path));
         Some((&c.old, draft.flatten().unwrap_or(&c.new)))
     }

@@ -1,6 +1,8 @@
 //! Whole files open for editing, and their tabs.
 use std::cell::Cell;
+use std::io;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 
 use rune::{Cursor, El, Key, TextEdit, Tx, col, icon, row, text};
@@ -10,7 +12,7 @@ use crate::edit::{Edits, Then, dot};
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, cells, gutter, icons, lang, live, markdown};
+use crate::{Screen, State, cells, gutter, icons, lang, live, markdown, pictures};
 
 pub const TABS_H: f32 = 36.0;
 
@@ -302,7 +304,7 @@ impl State {
         let at = match at {
             Some(i) => i,
             None => {
-                let (disk, locked) = match repo::read(&self.edits.root.join(path)) {
+                let (disk, locked) = match read(&self.edits.root, path) {
                     Ok(read) => read,
                     Err(e) => {
                         let message = format!("{path} can\u{2019}t be opened: {e}.");
@@ -456,6 +458,17 @@ fn tabs(s: &State, k: &Kit) -> El {
 }
 
 /// The open files, in as much room as given.
+/// The text of the file at `path`, and why it can't be edited if so. A picture has none.
+pub fn read(root: &Path, path: &str) -> io::Result<(String, Option<&'static str>)> {
+    let path = root.join(path);
+    match repo::read(&path) {
+        Err(_) if path.is_file() && repo::is_picture(&path.to_string_lossy()) => {
+            Ok((String::new(), Some("it is a picture")))
+        }
+        read => read,
+    }
+}
+
 pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     let Some(b) = s.buffers.current() else {
         return files::nothing_open(k);
@@ -485,6 +498,9 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     };
     let mut out = col().w_full().h_full().child(tabs(s, k));
     let mut height = height - TABS_H;
+    if repo::is_picture(&b.path) && b.edit.text.is_empty() {
+        return out.child(pictures::alone(s, &b.path, [width, height], k));
+    }
     if let Some(why) = b.locked {
         const NOTE_H: f32 = 28.0;
         height -= NOTE_H;

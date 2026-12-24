@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -53,6 +54,9 @@ pub struct Change {
     pub new: String,
     /// Either side is not UTF-8 text, so `old` and `new` are empty.
     pub binary: bool,
+    /// The files before and after, if they are pictures.
+    #[serde(skip)]
+    pub pictures: [Option<Arc<[u8]>>; 2],
     /// Why the file must not be edited, when saving it as text would lose something.
     #[serde(skip)]
     pub locked: Option<&'static str>,
@@ -269,6 +273,13 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
     })
 }
 
+/// Whether the name at `path` is that of a picture that isn't text.
+pub fn is_picture(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map_or("", |(_, e)| e);
+    let known = ["png", "jpg", "jpeg", "gif", "webp"];
+    known.iter().any(|k| extension.eq_ignore_ascii_case(k))
+}
+
 fn change(
     path: String,
     old_path: Option<String>,
@@ -276,6 +287,9 @@ fn change(
     old: Vec<u8>,
     new: Vec<u8>,
 ) -> Change {
+    let shows = is_picture(&path);
+    let picture = |b: &[u8]| (shows && !b.is_empty()).then(|| Arc::from(b));
+    let pictures = [picture(&old), picture(&new)];
     let (old, new, binary) = match (text(old), text(new)) {
         (Some(o), Some(n)) => (o, n, false),
         _ => (String::new(), String::new(), true),
@@ -295,6 +309,7 @@ fn change(
         old,
         new,
         binary,
+        pictures,
         locked,
     }
 }

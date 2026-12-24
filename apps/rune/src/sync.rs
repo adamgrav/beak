@@ -321,6 +321,7 @@ mod tests {
             old: String::new(),
             new: String::new(),
             binary: false,
+            pictures: [None, None],
             locked: None,
         };
         let got = statuses(&[

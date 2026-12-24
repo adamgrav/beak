@@ -12,7 +12,7 @@ use rune_kit::diff::{
 use crate::theme::{
     self, ADDED, BG, DELETED, EMPTY_GUTTER, FAINT, MODIFIED, MUTED, SEPARATOR, STRIPE, TEXT, hex,
 };
-use crate::{State, blocks, edit, icons, pages};
+use crate::{State, blocks, edit, icons, pages, pictures};
 
 const INSET: f32 = 8.0;
 const RADIUS: f32 = 6.0;
@@ -26,7 +26,8 @@ fn base(k: &Kit) -> DiffView<State> {
     DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).look(theme::look(k))
 }
 
-pub fn changes(s: &State, k: &Kit) -> El {
+/// The diffs, in a column of this width.
+pub fn changes(s: &State, width: f32, k: &Kit) -> El {
     let (header_kit, row_kit, find_kit) = (k.clone(), k.clone(), k.clone());
     base(k)
         .syntax_theme(theme::syntax(k))
@@ -46,6 +47,8 @@ pub fn changes(s: &State, k: &Kit) -> El {
                 let page = page.map(|p| DiffView::<State>::sticky_annotation(&s.diff, p));
                 col().w_full().child(el).children(page)
             }
+            DiffRowKind::FileNote => pictures::compared(s, meta.file, width, &row_kit)
+                .map_or(el, |p| DiffView::<State>::sticky_annotation(&s.diff, p)),
             _ => el,
         })
         .build(s, k)

@@ -159,6 +159,9 @@ stage, unstage or discard it. Click a commit to see what it changed, and again t
 Click the branch at the top to switch to another one or to make one, by typing its name. Changes that
 are not committed come along; if they are in the way, nothing happens and Beak says which files.
 
+Pictures (PNG, JPEG, GIF and WebP) show before and after next to each other, both at the same scale.
+Press one to enlarge it.
+
 Point at a run of changed lines to stage, unstage or discard only that. This needs the file to be
 saved, and one that is new or deleted only goes as a whole.
 

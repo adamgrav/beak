@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use rune::image::Image;
@@ -41,6 +42,8 @@ pub struct Images {
     read: RefCell<HashMap<PathBuf, (SystemTime, Image)>>,
     /// Those that were not decoded yet when they were first asked for.
     waiting: RefCell<Vec<Image>>,
+    /// Those in the diff, by what is in their files.
+    given: RefCell<Vec<(Arc<[u8]>, Image)>>,
 }
 
 impl Images {
@@ -56,7 +59,24 @@ impl Images {
         waiting.len() < before
     }
 
-    fn get(&self, path: &Path) -> Option<Image> {
+    /// The picture that a file with these bytes holds.
+    pub fn of(&self, bytes: &Arc<[u8]>) -> Option<Image> {
+        let mut given = self.given.borrow_mut();
+        if let Some((known, image)) = given.iter_mut().find(|g| g.0 == *bytes) {
+            // The other may be about to go.
+            known.clone_from(bytes);
+            return Some(image.clone());
+        }
+        given.retain(|(bytes, _)| Arc::strong_count(bytes) > 1);
+        let image = self.cache.borrow().as_ref()?.load(bytes.clone());
+        if !image.is_ready() {
+            self.waiting.borrow_mut().push(image.clone());
+        }
+        given.push((bytes.clone(), image.clone()));
+        Some(image)
+    }
+
+    pub fn get(&self, path: &Path) -> Option<Image> {
         const LIMIT: u64 = 64 << 20;
         let meta = std::fs::metadata(path).ok()?;
         let time = meta.modified().ok()?;

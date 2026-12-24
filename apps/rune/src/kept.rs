@@ -455,7 +455,7 @@ impl State {
     fn open_again(&mut self, tab: Tab) {
         let mut locked = None;
         if !self.edits.is_unsaved(&tab.path) {
-            let Ok((disk, why)) = repo::read(&self.edits.root.join(&tab.path)) else {
+            let Ok((disk, why)) = crate::buffers::read(&self.edits.root, &tab.path) else {
                 return;
             };
             self.edits.opened(&tab.path, &disk);

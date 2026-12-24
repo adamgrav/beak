@@ -19,6 +19,7 @@ mod live;
 mod markdown;
 mod pages;
 mod palette;
+mod pictures;
 mod prose;
 mod replace;
 mod search;
@@ -491,6 +492,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     });
     let (width, height) = cx.window_size();
     let panel_h = s.terminals.shown_height(height - BAR_H);
+    let side = RAIL_W + s.sidebar.shown_width();
     let main = match message {
         _ if s.is_blank() => start::view(s, &k),
         Some(m) => col()
@@ -499,7 +501,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .padding(48.0)
             .child(text(m).font(k.ty.ui).color(k.c.text_muted)),
         None if s.screen != Screen::Changes => {
-            let side = RAIL_W + s.sidebar.shown_width();
             buffers::editor(s, [width - side, height - BAR_H - panel_h], &k)
         }
         None => col()
@@ -512,7 +513,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(changes::changes(s, &k))
+                    .child(changes::changes(s, width - side, &k))
                     .children(find::bar(s, &k)),
             ),
     };
