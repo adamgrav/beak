@@ -97,6 +97,17 @@ impl State {
         Some((at, &blocks[at]))
     }
 
+    /// Every block with buttons: its file, and its place there.
+    #[cfg(test)]
+    pub fn blocks_shown(&self) -> Vec<(usize, usize)> {
+        let rows = (0..self.diff.row_count()).filter_map(|i| self.diff.row_meta(i));
+        let mut all: Vec<_> = rows
+            .filter_map(|meta| Some((meta.file, self.block_at(meta)?.0)))
+            .collect();
+        all.dedup();
+        all
+    }
+
     /// Stages the block, or unstages it if it is staged.
     pub fn stage_block(&mut self, file: usize, at: usize) {
         let (c, b) = (&self.snapshot.changes[file], &self.blocks[file][at]);

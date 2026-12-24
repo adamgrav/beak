@@ -1,5 +1,6 @@
 //! Tear uses whole windows without a screen, in ways that nobody would think of, and checks after
 //! every step that no text was lost. `just simulate` starts it.
+mod changes;
 mod tabs;
 mod windows;
 
@@ -99,7 +100,11 @@ fn serve() -> std::io::Result<()> {
         std::env::var_os("TEAR_CHANNEL_FDS").is_some(),
         "run just simulate"
     );
-    tear_host::serve_tests(vec![test::<tabs::Tabs>(), test::<windows::Windows>()])
+    tear_host::serve_tests(vec![
+        test::<tabs::Tabs>(),
+        test::<windows::Windows>(),
+        test::<changes::Changes>(),
+    ])
 }
 
 thread_local! {
@@ -113,8 +118,7 @@ pub fn opened(key: String, app: App<State>) {
 
 fn start(app: App<State>) -> Runtime<State> {
     let mut rt = app.headless_runtime((1200.0, 800.0), Env::new(true, 1.0));
-    // It would answer whenever it likes. The steps say when files changed.
-    rt.state.worker = None;
+    // The steps say when files changed.
     rt.state.loading = false;
     rt.frame(DT);
     rt
@@ -197,7 +201,7 @@ impl Files {
                 Button::Save => self.saved(i, false),
                 Button::Overwrite => self.saved(i, true),
                 Button::Discard | Button::DiscardMine => self.typed[i] = None,
-                Button::Cancel | Button::Ok => {}
+                Button::Cancel | Button::Ok | Button::Lose => {}
             }
         }
         self.follow();
@@ -244,6 +248,8 @@ pub enum Button {
     DiscardMine,
     Overwrite,
     Ok,
+    /// Of the question whether to lose changes.
+    Lose,
 }
 
 impl Button {
@@ -255,6 +261,7 @@ impl Button {
             Button::DiscardMine => "Discard mine",
             Button::Overwrite => "Overwrite",
             Button::Ok => "OK",
+            Button::Lose => "Discard",
         }
     }
 
@@ -277,6 +284,7 @@ fn asked(s: &State) -> Option<(Vec<String>, Vec<Button>)> {
             paths.clone(),
             vec![Button::DiscardMine, Button::Overwrite, Button::Cancel],
         ),
+        Ask::Discard(_) => (Vec::new(), vec![Button::Lose, Button::Cancel]),
         _ => (Vec::new(), vec![Button::Ok]),
     })
 }

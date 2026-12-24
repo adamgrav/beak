@@ -26,11 +26,14 @@ chmod +x "$scratch/host"
 cd "$scratch"
 # The first argument may name one of the models.
 case ${1-} in
-"" | -*) models="tabs windows" ;;
+"" | -*) models="tabs windows changes" ;;
 *) models=$1 && shift ;;
 esac
-[ $# -gt 0 ] || set -- --runs 200
 for model in $models; do
+    # Git makes that one slow.
+    [ "$model" = changes ] && runs=40 || runs=200
+    [ $# -gt 0 ] && runs= || runs="--runs $runs"
+    # shellcheck disable=SC2086
     HOME=$scratch TMPDIR=$scratch "$here/target/tear-cli/release/tear" \
-        test --host ./host --test "$model" --masks stop "$@"
+        test --host ./host --test "$model" --masks stop $runs "$@"
 done

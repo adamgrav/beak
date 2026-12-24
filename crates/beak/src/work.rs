@@ -137,6 +137,46 @@ pub struct Worker {
     waker: Waker,
     /// Stops watching when dropped.
     watcher: Option<Watcher>,
+    /// Works when it is told to, in place of a thread.
+    #[cfg(test)]
+    held: Option<Desk>,
+}
+
+#[cfg(test)]
+impl Worker {
+    pub fn hold(root: PathBuf) -> Worker {
+        let (asks, inbox) = channel();
+        let (outbox, answers) = channel();
+        let git_dirs = repo::git::dirs(&root).unwrap();
+        Worker {
+            asks,
+            answers,
+            outbox,
+            root: root.clone(),
+            waker: std::sync::Arc::new(|| {}),
+            watcher: None,
+            held: Some(Desk {
+                root,
+                git: true,
+                git_dirs,
+                inbox,
+            }),
+        }
+    }
+
+    /// Does what was asked for first, and returns it. Reads everything again in any case.
+    pub fn deliver(&self) -> Option<Op> {
+        let desk = self.held.as_ref().expect("it is held");
+        let op = match desk.inbox.try_recv() {
+            Ok(Ask::Run(op)) => Some(op),
+            _ => None,
+        };
+        let done = op.clone().map(|op| desk.run(op));
+        for answer in std::iter::once(desk.read()).chain(done) {
+            self.outbox.send(answer).unwrap();
+        }
+        op
+    }
 }
 
 impl Worker {
@@ -171,6 +211,8 @@ impl Worker {
             root,
             waker,
             watcher,
+            #[cfg(test)]
+            held: None,
         };
         worker.read();
         worker
