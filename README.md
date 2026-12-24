@@ -25,21 +25,21 @@ There are no language servers, extensions or tools for merge conflicts, and only
 
 ## Installing
 
-On an Apple silicon Mac with [Nix](https://nixos.org):
+On an Apple silicon Mac with [Nix](https://nixos.org) and [direnv](https://direnv.net):
 
 ```sh
-nix develop -c just install
+direnv allow
+just install
 beak .
 ```
 
 That puts `Beak.app` in `/Applications` and the `beak` command in `/usr/local/bin`; name another
 folder with `just install ~/bin`. The app is signed for your own computer only, unless
-`CODESIGN_IDENTITY` names a certificate.
+`CODESIGN_IDENTITY` names a certificate. Without direnv, run `nix develop` first.
 
 ## Developing
 
 ```sh
-nix develop
 just run ~/some/repo
 just check
 ```
