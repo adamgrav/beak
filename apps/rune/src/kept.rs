@@ -281,6 +281,11 @@ impl State {
         }
     }
 
+    /// Scrolls the open file to where it was, as soon as that is possible.
+    pub fn scroll_back(&mut self) {
+        self.keeper.returned = true;
+    }
+
     pub fn moved(&mut self, p: WindowPlacement) {
         if p.minimized {
             return;

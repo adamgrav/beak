@@ -99,6 +99,9 @@ impl State {
         if *op == Op::FastForward {
             self.source.syncing = None;
         }
+        if let (Op::Trash(paths), Ok(())) = (op, &result) {
+            self.drop_tabs(paths);
+        }
         if matches!(op, Op::Restore(_)) {
             self.start_search();
         }
@@ -111,6 +114,7 @@ impl State {
                 Op::Index { staged: false, .. } => "Couldn\u{2019}t stage",
                 Op::Index { staged: true, .. } => "Couldn\u{2019}t unstage",
                 Op::Rewrite { .. } => "Couldn\u{2019}t discard",
+                Op::Trash(_) => "Couldn\u{2019}t move to the Trash",
                 Op::Switch(..) => "Couldn\u{2019}t switch branches",
                 Op::Branch(_) => "Couldn\u{2019}t make the branch",
                 Op::FastForward => "Couldn\u{2019}t pull",
@@ -268,10 +272,14 @@ impl State {
             tree.select(&b.path);
         }
         let naming = self.naming();
+        let renaming = self.renaming();
         self.explorer = tree;
         self.paths = paths;
         if let Some((folder, name)) = naming {
             self.name_file(&folder, &name);
+        }
+        if let Some((id, name)) = renaming.filter(|(id, _)| self.explorer.contains(id)) {
+            self.explorer.begin_edit(&id, name);
         }
     }
 

@@ -7,6 +7,7 @@ mod changes;
 mod commands;
 mod diff_find;
 mod edit;
+mod entries;
 mod files;
 mod find;
 mod graph;
@@ -550,9 +551,9 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             }
         }),
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
-            s.poll_keeper(tx);
             let gliding = s.zoom.poll(now, tx);
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
+            s.poll_keeper(tx);
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }

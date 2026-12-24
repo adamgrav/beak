@@ -112,11 +112,8 @@ pub fn explorer(s: &State, k: &Kit) -> El {
             s.open(id, None, false, tx);
         }
     })
-    .on_menu(|s: &mut State, id, at, tx| {
-        let folder = s.folder_of(id);
-        s.tree_menu(folder, at, tx);
-    })
-    .on_background_menu(|s: &mut State, at, tx| s.tree_menu(String::new(), at, tx))
+    .on_menu(|s: &mut State, id, at, tx| s.tree_menu(id, at, tx))
+    .on_background_menu(|s: &mut State, at, tx| s.tree_menu("", at, tx))
     .on_rename(|s: &mut State, id, name, tx| s.named(id, name, tx))
     .on_rename_cancel(|s: &mut State, id, tx| s.named(id, "", tx))
     .on_open(|s: &mut State, id: &str, tx: &mut Tx| s.open(id, None, true, tx))

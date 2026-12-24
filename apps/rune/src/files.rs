@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
-use rune::{El, FileDialogOptions, PointerPress, PopupItem, PopupMenu, Tx, col, row, text};
+use rune::{El, FileDialogOptions, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, FileNode, Kit};
 
 use crate::buffers::Buffer;
@@ -15,7 +15,7 @@ use crate::{Screen, State};
 /// and nothing is ever written to the top of the disk, so no real file has such a path.
 const UNTITLED: &str = "/Untitled-";
 /// The name in the tree of a file that is still to be named.
-const UNNAMED: &str = "\0";
+pub const UNNAMED: &str = "\0";
 
 pub fn is_untitled(path: &str) -> bool {
     path.starts_with(UNTITLED)
@@ -40,19 +40,24 @@ pub fn path_in(root: &Path, target: &Path) -> String {
     inside.unwrap_or(&real).to_string_lossy().into_owned()
 }
 
-/// Makes an empty file called `name`, which may lead through new folders, and returns its path in
-/// `root`.
-fn make(root: &Path, folder: &str, name: &str) -> io::Result<String> {
+/// The path of what is called `name` in `folder`. The name may lead through more folders.
+pub fn path_of(folder: &str, name: &str) -> io::Result<String> {
     let name = name.trim();
     let plain = |c| matches!(c, Component::Normal(_));
-    if name.ends_with('/') || !Path::new(name).components().all(plain) {
+    if name.is_empty() || name.ends_with('/') || !Path::new(name).components().all(plain) {
         return Err(io::Error::other("this is not a name for a file"));
     }
-    let path = if folder.is_empty() {
+    Ok(if folder.is_empty() {
         name.to_owned()
     } else {
         format!("{folder}/{name}")
-    };
+    })
+}
+
+/// Makes an empty file called `name`, which may lead through new folders, and returns its path in
+/// `root`.
+fn make(root: &Path, folder: &str, name: &str) -> io::Result<String> {
+    let path = path_of(folder, name)?;
     let target = root.join(&path);
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
@@ -142,7 +147,7 @@ impl State {
         }
     }
 
-    fn notice(&mut self, title: &'static str, message: String) {
+    pub fn notice(&mut self, title: &'static str, message: String) {
         self.edits.ask = Some(Ask::Notice(title, message));
     }
 
@@ -222,7 +227,7 @@ impl State {
     }
 
     /// Lists the new file at `path` without waiting for the folder to be read again.
-    fn list_file(&mut self, path: &str) {
+    pub fn list_file(&mut self, path: &str) {
         if path.starts_with('/') {
             return;
         }
@@ -239,19 +244,6 @@ impl State {
             return id.to_owned();
         }
         id.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned()
-    }
-
-    /// What can be done in `folder`.
-    pub fn tree_menu(&mut self, folder: String, at: PointerPress, tx: &mut Tx) {
-        let menu = PopupMenu::new().item(PopupItem::new("new", "New File\u{2026}"));
-        tx.popup_menu(menu, at, move |s: &mut State, picked, tx| {
-            if picked == Some("new") {
-                s.name_file(&folder, "");
-                if let Some(id) = s.explorer.editing().map(str::to_owned) {
-                    s.explorer.reveal(&id, tx);
-                }
-            }
-        });
     }
 
     /// Adds a row to the tree for the name of a new file in `folder`.
@@ -284,7 +276,9 @@ impl State {
 
     /// Makes the file that was given a name in the row at `id`, or with no name, does not.
     pub fn named(&mut self, id: &str, name: &str, tx: &mut Tx) {
-        let folder = id.strip_suffix(UNNAMED).unwrap_or_default();
+        let Some(folder) = id.strip_suffix(UNNAMED) else {
+            return self.renamed(id, name, tx);
+        };
         let folder = folder.trim_end_matches('/').to_owned();
         // Takes the row for the name away.
         let paths = std::mem::take(&mut self.paths);

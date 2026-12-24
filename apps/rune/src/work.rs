@@ -43,6 +43,8 @@ pub enum Op {
         from: String,
         to: String,
     },
+    /// Moves files or folders to the Trash.
+    Trash(Vec<String>),
     /// Moves on to what was fetched.
     FastForward,
     /// Checks out this branch, which may only be on this remote.
@@ -73,6 +75,7 @@ impl Op {
             },
             Op::Switch(name, remote) => repo::git::switch(root, name, remote.as_deref()),
             Op::Branch(name) => repo::git::create_branch(root, name),
+            Op::Trash(paths) => repo::git::trash(root, paths),
             Op::FastForward => repo::git::fast_forward(root),
             Op::Restore(files) => return replace::restore(root, files),
             // Has more to say than whether it worked.

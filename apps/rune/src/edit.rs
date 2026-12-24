@@ -7,6 +7,7 @@ use rune::{Cursor, El, Icon, Tx, icon, row, text};
 use rune_kit::diff::{DiffEdit, DiffRowKind, FileStatus, Side};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 
+use crate::entries;
 use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
@@ -62,6 +63,15 @@ impl Edits {
 
     pub fn forget(&mut self, path: &str) {
         self.drafts.remove(path);
+    }
+
+    /// Follows a file or folder that is called `new` now.
+    pub fn moved(&mut self, old: &str, new: &str) {
+        let drafts = std::mem::take(&mut self.drafts);
+        let drafts = drafts.into_iter();
+        self.drafts = drafts
+            .map(|(p, d)| (entries::after_move(&p, old, new).unwrap_or(p), d))
+            .collect();
     }
 
     /// The unsaved text of the file at `path`.
@@ -450,6 +460,7 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 Then::CloseWindow => "Closing the window would lose your edits to:",
                 Then::Folder(_) => "Opening another folder would lose your edits to:",
                 Then::Quit => "Quitting would lose your edits to:",
+                Then::Run(Op::Trash(_)) => "In the Trash, your edits to these would be missing:",
                 Then::Run(Op::Switch(..)) => "Save or discard these before switching branches:",
                 Then::Run(_) => "The commit would not have your unsaved edits to:",
             };

@@ -95,7 +95,12 @@ pub fn write_index(root: &Path, path: &str, from: &str, to: &str) -> io::Result<
 /// `untracked` ones to the Trash.
 pub fn discard(root: &Path, tracked: &[String], untracked: &[String]) -> io::Result<()> {
     run_on(root, &["restore", "--worktree"], tracked)?;
-    if untracked.is_empty() {
+    trash(root, untracked)
+}
+
+/// Moves files and folders to the Trash.
+pub fn trash(root: &Path, paths: &[String]) -> io::Result<()> {
+    if paths.is_empty() {
         return Ok(());
     }
     let mut trash = if cfg!(target_os = "macos") {
@@ -106,7 +111,7 @@ pub fn discard(root: &Path, tracked: &[String], untracked: &[String]) -> io::Res
         gio
     };
     let out = trash
-        .args(untracked.iter().map(|p| root.join(p)))
+        .args(paths.iter().map(|p| root.join(p)))
         .stdin(Stdio::null())
         .output()?;
     if out.status.success() {

@@ -4,6 +4,7 @@ use rune_kit::diff::DiffMode;
 
 use crate::buffers::As;
 use crate::edit::{Ask, Then};
+use crate::entries::Entry;
 use crate::{Screen, State};
 
 struct Command {
@@ -31,7 +32,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 34] = [
+static COMMANDS: [Command; 40] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -56,6 +57,24 @@ static COMMANDS: [Command; 34] = [
     command("File", "Reload from Disk", "mod+r", |s, tx| {
         s.reload();
         s.focus_editor(tx);
+    }),
+    command("File", "Rename File\u{2026}", "", |s, tx| {
+        s.on_open_file(Entry::Rename, tx)
+    }),
+    command("File", "Duplicate File", "", |s, tx| {
+        s.on_open_file(Entry::Duplicate, tx)
+    }),
+    command("File", "Move File to Trash", "", |s, tx| {
+        s.on_open_file(Entry::Trash, tx)
+    }),
+    command("File", "Reveal in Finder", "", |s, tx| {
+        s.on_open_file(Entry::Reveal, tx)
+    }),
+    command("File", "Copy Path", "", |s, tx| {
+        s.on_open_file(Entry::Copy, tx)
+    }),
+    command("File", "Copy Relative Path", "", |s, tx| {
+        s.on_open_file(Entry::CopyRelative, tx)
     }),
     // Without an item of our own for these keys, macOS closes the window instead.
     command("File", "Close Tab", "mod+w", |s, tx| {

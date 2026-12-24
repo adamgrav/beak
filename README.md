@@ -62,6 +62,10 @@ just bench ~/some/repo
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
 
+Right-click a file or folder to rename, duplicate or move it to the Trash, to see it in the Finder or
+to copy its path. The command palette does the same for the open file. A new name such as
+`src/name.rs` moves it, and unsaved edits come along.
+
 One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.
 
