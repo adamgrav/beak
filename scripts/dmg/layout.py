@@ -22,6 +22,8 @@ action, *paths = sys.argv[1:]
 if action == "build":
     app, background, image = paths
     build_dmg(image, "Beak", settings={
+        # Compressed the most.
+        "format": "ULMO",
         "files": [app],
         "symlinks": {"Applications": "/Applications"},
         "background": background,
