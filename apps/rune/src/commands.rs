@@ -225,7 +225,7 @@ pub fn run(at: usize, s: &mut State, tx: &mut Tx) {
 }
 
 /// `keys` as menus show them.
-fn symbols(keys: &str) -> String {
+pub fn symbols(keys: &str) -> String {
     let part = |part: &str| match part {
         "ctrl" => "\u{2303}".to_owned(),
         "alt" => "\u{2325}".to_owned(),

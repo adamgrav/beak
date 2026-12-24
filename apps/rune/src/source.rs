@@ -439,8 +439,8 @@ fn message(s: &State, k: &Kit) -> El {
     col()
         .key("message")
         .w_full()
-        .gap(8.0)
-        .pb(8.0)
+        .gap(6.0)
+        .pb(6.0)
         .child(area)
         .child(button)
         .children((amending || s.can_amend()).then(|| {
@@ -452,6 +452,11 @@ fn message(s: &State, k: &Kit) -> El {
             row().child(
                 row()
                     .key("amend")
+                    .h(20.0)
+                    .px(6.0)
+                    .items_center()
+                    .radius(4.0)
+                    .hover(hex("#262626"))
                     .role("button")
                     .label(label)
                     .cursor(Cursor::Pointer)

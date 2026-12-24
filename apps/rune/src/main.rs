@@ -314,7 +314,7 @@ fn choice(
 
 /// The buttons down the left edge.
 fn rail(s: &State, k: &Kit) -> El {
-    let button = |screen: Screen, label: &'static str, glyph| {
+    let button = |screen: Screen, label: &'static str, keys, glyph| {
         let on = s.screen == screen && s.sidebar.is_open();
         let b = row()
             .key(label)
@@ -324,6 +324,7 @@ fn rail(s: &State, k: &Kit) -> El {
             .radius(6.0)
             .role("tab")
             .label(label)
+            .help(format!("{label}   {}", commands::symbols(keys)))
             .a11y_selected(s.screen == screen)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| s.go_to(screen, tx))
@@ -334,7 +335,7 @@ fn rail(s: &State, k: &Kit) -> El {
             b.hover(hex("#222222"))
         }
     };
-    let mut changes = button(Screen::Changes, "Changes", &icons::CHANGES);
+    let mut changes = button(Screen::Changes, "Changes", "ctrl+shift+g", &icons::CHANGES);
     if !s.statuses.is_empty() {
         let count = s.statuses.len();
         let mut font = k.ty.ui;
@@ -371,8 +372,13 @@ fn rail(s: &State, k: &Kit) -> El {
         .fill(hex(PANEL))
         .role("tablist")
         .label("Views")
-        .child(button(Screen::Files, "Files", &icons::FILES))
-        .child(button(Screen::Search, "Search", &icons::SEARCH))
+        .child(button(Screen::Files, "Files", "mod+shift+e", &icons::FILES))
+        .child(button(
+            Screen::Search,
+            "Search",
+            "mod+shift+f",
+            &icons::SEARCH,
+        ))
         .child(changes)
 }
 
@@ -458,7 +464,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(choice("Source", !s.pages.on, &k, show(false)))
                     .child(choice("Page", s.pages.on, &k, show(true)))
             }))
-            .child(modes(s, &k)),
+            .children((!s.diff.files().is_empty()).then(|| modes(s, &k))),
         (_, Some(b)) => bar
             .child(
                 text(files::shown(&b.path).to_owned())
@@ -504,7 +510,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .padding(48.0)
-            .child(text(m).font(k.ty.ui).color(k.c.text_muted)),
+            .center()
+            .child(text(m).font(k.ty.ui).color(k.c.text_muted).wrap()),
         None if s.screen != Screen::Changes => {
             buffers::editor(s, [width - side, height - BAR_H - panel_h], &k)
         }

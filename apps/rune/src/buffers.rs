@@ -484,7 +484,11 @@ fn tabs(s: &State, k: &Kit) -> El {
                     .color(hex(if on { TEXT } else { MUTED })),
             )
             .child(close);
-        bar = bar.child(if on { tab.fill(hex(BG)) } else { tab });
+        bar = bar.child(if on {
+            tab.fill(hex(BG))
+        } else {
+            tab.hover(hex("#1f1f1f"))
+        });
     }
     bar
 }

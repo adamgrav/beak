@@ -7,6 +7,7 @@ use rune::{El, FileDialogOptions, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, FileNode, Kit};
 
 use crate::buffers::Buffer;
+use crate::commands::symbols;
 use crate::edit::{Ask, Then};
 use crate::theme::{MUTED, hex};
 use crate::{Screen, State};
@@ -321,8 +322,29 @@ pub fn no_folder(k: &Kit) -> El {
 
 /// Stands in for the editor.
 pub fn nothing_open(k: &Kit) -> El {
-    let note = note("Choose a file to open it.", k);
-    col().w_full().h_full().center().child(note)
+    let hint = |(title, keys): (&'static str, String)| {
+        let line = |text_: String| text(text_).font(k.ty.ui).color(hex(MUTED));
+        row()
+            .w_full()
+            .h(26.0)
+            .items_center()
+            .child(line(title.to_owned()))
+            .child(row().grow(1.0))
+            .child(line(keys))
+    };
+    let hints = [
+        ("Go to File", "mod+p"),
+        ("Search in All Files", "mod+shift+f"),
+        ("Changes", "ctrl+shift+g"),
+        ("Terminal", "mod+j"),
+        ("All Commands", "mod+shift+p"),
+    ];
+    let hints = hints.map(|(title, keys)| hint((title, symbols(keys))));
+    col()
+        .w_full()
+        .h_full()
+        .center()
+        .child(col().w(240.0).children(hints))
 }
 
 #[cfg(test)]
