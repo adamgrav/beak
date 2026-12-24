@@ -1,9 +1,9 @@
-// Writes Pierre's file icons, and which file gets which, to apps/rune/src/icons/pierre.rs.
+// Writes Pierre's file icons, and which file gets which, to crates/beak/src/icons/pierre.rs.
 // Run it after updating @pierre/trees or @pierre/diffs: `just icons`.
 import { readFileSync, writeFileSync } from 'node:fs';
 
-const root = new URL('../', import.meta.url);
-const pkg = new URL('apps/tauri/node_modules/@pierre/', root);
+const root = new URL('../../', import.meta.url);
+const pkg = new URL('node_modules/@pierre/', import.meta.url);
 const read = (path) => readFileSync(new URL(path, pkg), 'utf8');
 
 const icons = read('trees/dist/builtInIcons.js');
@@ -59,8 +59,8 @@ const status = (id) => {
 const chevron = symbols(getBuiltInSpriteSheet('complete'), 'file-tree-icon-').find((s) => s.id === 'chevron');
 
 writeFileSync(
-  new URL('apps/rune/src/icons/pierre.rs', root),
-  `//! Pierre's icons, written by scripts/icons.mjs. See LICENSES.md beside this file.
+  new URL('crates/beak/src/icons/pierre.rs', root),
+  `//! Pierre's icons, written by scripts/icons. See LICENSES.md beside this file.
 use rune::Icon;
 
 /// Its artwork and its colour.

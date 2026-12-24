@@ -10,10 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use serde::Serialize;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Added,
     Modified,
@@ -41,38 +38,30 @@ pub enum Compare {
 }
 
 /// One changed file, with its text before and after.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub old_path: Option<String>,
     pub status: Status,
     /// `new` is what is staged, not what is in the working tree.
-    #[serde(skip)]
     pub staged: bool,
     pub old: String,
     pub new: String,
     /// Either side is not UTF-8 text, so `old` and `new` are empty.
     pub binary: bool,
     /// The files before and after, if they are pictures.
-    #[serde(skip)]
     pub pictures: [Option<Arc<[u8]>>; 2],
     /// Why the file must not be edited, when saving it as text would lose something.
-    #[serde(skip)]
     pub locked: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    #[serde(skip)]
     pub root: PathBuf,
     /// Whether `root` is a Git repository, or else any folder.
-    #[serde(skip)]
     pub git: bool,
     pub name: String,
     pub branch: String,
-    #[serde(skip)]
     pub link: Link,
     pub changes: Vec<Change>,
 }
@@ -106,20 +95,6 @@ pub fn dir_from_args() -> Option<PathBuf> {
     std::env::current_dir()
         .ok()
         .filter(|dir| dir != Path::new("/"))
-}
-
-/// Prints the time since `VIEWER_T0` (Unix milliseconds), for measuring startup.
-pub fn report_ready() {
-    let Some(t0) = std::env::var("VIEWER_T0")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-    else {
-        return;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    println!("ready {:.0}", now.as_secs_f64() * 1000.0 - t0);
 }
 
 fn git(root: &Path) -> Command {

@@ -2,38 +2,30 @@ default:
     @just --list
 
 # Open a repository in Beak
-rune repo=".":
+run repo=".":
     cargo run --release -p beak -- "{{ absolute_path(repo) }}"
 
-# Open a repository in the Tauri app
-tauri repo=".": web
-    cargo run --release -p viewer-tauri -- "{{ absolute_path(repo) }}"
-
-# Build the Tauri app's page
-web:
-    cd apps/tauri && ([ -d node_modules ] || npm ci) && npm run -s build
-
-check: web
+# Everything that has to pass before a commit
+check:
     cargo fmt --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
-    cd apps/tauri && npm run -s check
 
-# Compare startup and memory
-bench repo=".": web
+# Measure startup and memory
+bench repo=".":
     cargo build --release
     python3 scripts/bench.py "{{ absolute_path(repo) }}"
 
-# Rewrite the Rune app's copy of Pierre's icons
+# Copy Pierre's icons again, after changing their versions in scripts/icons
 icons:
-    node scripts/icons.mjs
+    cd scripts/icons && npm ci && node icons.mjs
     cargo fmt
 
 # Compile the macOS app icon from its Icon Composer source, which needs Xcode 26 or later
 app-icon:
     #!/bin/sh
     set -eu
-    assets=$PWD/apps/rune/assets
+    assets=$PWD/crates/beak/assets
     out=$PWD/target/app-icon
     rm -rf "$out"
     mkdir -p "$out"
@@ -53,10 +45,10 @@ app:
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/bin"
     cp target/release/beak "$app/Contents/MacOS/"
-    cp apps/rune/assets/Assets.car apps/rune/assets/Beak.icns "$app/Contents/Resources/"
-    cp apps/rune/bundle/beak "$app/Contents/Resources/bin/"
+    cp crates/beak/assets/Assets.car crates/beak/assets/Beak.icns "$app/Contents/Resources/"
+    cp crates/beak/bundle/beak "$app/Contents/Resources/bin/"
     version=$(cargo pkgid -p beak | sed 's/.*[#@]//')
-    sed "s/VERSION/$version/" apps/rune/bundle/Info.plist >"$app/Contents/Info.plist"
+    sed "s/VERSION/$version/" crates/beak/bundle/Info.plist >"$app/Contents/Info.plist"
     # Nix's compiler links to its own copy of this library, which other computers don't have.
     main=$app/Contents/MacOS/beak
     for lib in $(otool -L "$main" | awk '/\/nix\/store\/.*\/libiconv/ { print $1 }'); do

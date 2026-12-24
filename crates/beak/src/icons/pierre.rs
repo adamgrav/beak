@@ -1,4 +1,4 @@
-//! Pierre's icons, written by scripts/icons.mjs. See LICENSES.md beside this file.
+//! Pierre's icons, written by scripts/icons. See LICENSES.md beside this file.
 use rune::Icon;
 
 /// Its artwork and its colour.
