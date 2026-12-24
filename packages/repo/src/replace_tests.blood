@@ -1,0 +1,63 @@
+namespace repo
+
+test "says how much was replaced" {
+    assert amount(1, 1) == "1 result in 1 file"
+    assert amount(3, 0) == "3 results in 0 files"
+    let r = Rewrite { path: "a", old: "", new: "b" }
+    assert (Replaced { count: 2, saved: [r.clone()] }).summary() == "Replaced 2 in 1 file"
+    assert (Replaced { count: 3, saved: [r.clone()], drafts: [r.clone()] }).summary() == "Replaced 3 in 2 files"
+}
+
+test "names only the first of many" {
+    let lines: Vec<str> = []
+    assert some(lines) == .None
+    for i in 0..14 { lines.push("$i") }
+    assert some(lines) == .Some("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\nand 2 more")
+}
+
+fn at(line: u32, byte: u64) -> Place { Place { line, byte } }
+
+test "replaces in files and takes it back" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("replace")?
+        defer remove_folder(dir)
+        put("$dir/a", "one one\r\none\r\n")?
+        put("$dir/b", "one\n")?
+        put("$dir/mixed", "one\r\n\n")?
+        let replace = Replace {
+            query: Query { text: "one" }, with: "two"
+            files: [("a", [at(1, 4), at(2, 0)]), ("b", [at(1, 0)]), ("mixed", [at(1, 0)]), ("gone", [at(1, 0)])]
+        }
+        assert replace.hits() == 5
+        let (done, failed) = replace.run(dir)
+        assert done.count == 3
+        assert done.saved.len() == 2
+        assert text_at("$dir/a")? == "one two\r\ntwo\r\n"
+        assert text_at("$dir/b")? == "two\n"
+        assert text_at("$dir/mixed")? == "one\r\n\n"
+        let said = failed ?? ""
+        assert said.contains("mixed: it mixes")
+        assert said.contains("gone: ")
+
+        // A file that was edited afterwards keeps its edits.
+        put("$dir/b", "two!\n")?
+        assert why(try restore(dir, done.saved)) == "b: it changed in the meantime"
+        assert text_at("$dir/a")? == "one one\r\none\r\n"
+        assert text_at("$dir/b")? == "two!\n"
+    }
+}
+
+test "replaces in unsaved text only there" {
+    let replace = Replace {
+        query: Query { text: "a" }, with: "b"
+        files: [("x", [at(1, 0)]), ("y", [at(1, 0)]), ("z", [at(1, 0)])]
+    }
+    let drafts: Map<str, str> = Map.new()
+    drafts.insert("y", "aa")
+    drafts.insert("z", "moved on")
+    let done = replace.run_in_drafts(drafts)
+    assert done == Replaced { count: 1, drafts: [Rewrite { path: "y", old: "aa", new: "ba" }] }
+    assert replace.files.len() == 1
+    assert replace.files[0].0 == "x"
+}

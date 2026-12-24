@@ -1,0 +1,142 @@
+/// One window: the folder it shows, its open files, and what stands beside them.
+namespace beak
+
+@derive(Copy, Eq, Show)
+pub enum Screen {
+    Files
+    /// The open files as well, with a search of all files beside them.
+    Search
+    Changes
+}
+
+pub struct Window {
+    pub key: u32
+    pub kin: Kin
+    pub title: str = ""
+    pub summary: str = ""
+    pub error: Option<str> = .None
+    /// The changes were not read yet.
+    pub loading: bool = false
+    /// How many things the worker was asked to do and has not finished.
+    pub running: u64 = 0
+    /// What to do as soon as nothing is running: a file must not be left half replaced.
+    pub leaving: Option<Then> = .None
+    /// To close as soon as the small windows gave back what is not saved in them.
+    pub closing: bool = false
+    pub screen: Screen = .Files
+    /// Every file, for the Files screen, sorted.
+    pub paths: Vec<str> = []
+    pub explorer: widgets.Tree = widgets.Tree {}
+    /// The name being typed in it.
+    pub naming: Option<Naming> = .None
+    /// The repository as it was read last.
+    pub snapshot: repo.Snapshot = repo.Snapshot { root: "", git: false, name: "" }
+    /// How each file in it changed, its unsaved text included.
+    pub diffs: Vec<diffs.FileDiff> = []
+    /// What became of each changed file, sorted by path.
+    pub statuses: Vec<(str, repo.Status)> = []
+    pub log: Vec<repo.Commit> = []
+    /// What is being fetched or sent now.
+    pub syncing: Option<repo.Sync> = .None
+    /// The tabs that are in use: with the editor split, those of one side.
+    pub pane: Pane
+    /// The other side, if there is one.
+    pub beside: Vec<Pane> = []
+    /// Whether the side in use is the right one.
+    pub right: bool = false
+    /// The part of the width that the left side takes.
+    pub share: f32 = 0.5
+    /// Where the tab that is being dragged would go.
+    pub spot: Option<Spot> = .None
+    /// The files shown last, the latest first.
+    pub recent: Vec<str> = []
+    /// The tabs that were closed, the last one last.
+    pub closed: Vec<str> = []
+    pub edits: Edits
+    /// The diff no longer shows the files as they are.
+    pub stale: bool = false
+    /// Something was saved, which may have been the settings.
+    pub saved_settings: bool = false
+    pub sidebar: f32 = 300.0
+    pub sidebar_open: bool = true
+    pub tab_width: u64 = 4
+    /// The commit that the diff shows in place of the changes.
+    pub commit: Option<str> = .None
+    pub palette: Option<Palette> = .None
+    /// The search of all files offers to replace what it finds.
+    pub replacing: bool = false
+    pub terminal_focused: bool = false
+    pub outline: bool = false
+    pub blame: bool = false
+    /// The diff stands in two columns, and shows Markdown as pages.
+    pub split_diff: bool = false
+    pub pages: bool = false
+    /// How large it is, in points.
+    pub w: f32 = 1440.0
+    pub h: f32 = 900.0
+    /// The letters of code, and the window that measures them.
+    pub code: kit.Code = kit.Code {}
+    pub host: u64 = 0
+    /// What the mouse has hold of between two parts of the window.
+    pub grip: Option<Grip> = .None
+}
+
+/// Without a folder, the window starts empty.
+pub fn Window.load(key: u32, folder: Option<str>, mut tx: Tx) -> Window needs { Machine } {
+    let s = Window { key, kin: Kin { id: tx.number() }, pane: Pane { id: tx.number() }, edits: Edits {}, loading: folder is .Some(_) }
+    let .Some(folder) = folder else { return s }
+    try {
+        let (root, git) = repo.open(folder)?
+        s.title = repo.folder_name(root)
+        s.edits.git = git
+        s.list_files(repo.files(root, git)?)
+        s.edits.root = root
+    } catch { repo.Fault { text } => s.error = .Some(text) }
+    s
+}
+
+/// Shows `screen` with the sidebar, or hides the sidebar when it already does.
+pub fn Window.go_to(mut s: Window, screen: Screen, mut tx: Tx) needs { Machine } {
+    if s.screen == screen {
+        s.sidebar_open = !s.sidebar_open
+    } else if screen is .Search {
+        s.open_search(mut tx)
+    } else {
+        s.sidebar_open = true
+        s.show(screen, mut tx)
+    }
+}
+
+/// What the window is called in the menu and in Mission Control.
+pub fn Window.window_title(s: Window) -> str {
+    if !s.is_small() { return s.title.clone() }
+    let .Some(path) = s.pane.path() else { return s.title.clone() }
+    "${name_of(shown(path))} — ${s.title}"
+}
+
+/// Changes what stands beside the editor, or shows the diff in its place.
+pub fn Window.show(mut s: Window, screen: Screen, mut tx: Tx) needs { Machine } {
+    if s.screen == screen { return }
+    let before = std.mem.replace(mut s.screen, screen)
+    if screen is .Changes {
+        if s.stale { s.fill_diff() }
+        s.look()
+        return
+    }
+    if before is .Changes {
+        s.stop_diff_edit()
+        s.refresh()
+    }
+    s.look()
+    if screen is .Search { s.start_search(mut tx) }
+}
+
+/// Has the keyboard go to the open file or the diff.
+pub fn Window.focus_editor(mut s: Window, mut tx: Tx) {
+    if s.screen is .Changes {
+        tx.wish(.Focus { on: .Diff })
+    } else {
+        s.pane.focus()
+        tx.wish(.Focus { on: .Editor })
+    }
+}

@@ -1,0 +1,414 @@
+/// Files in their folders, as rows that open and close. A folder with nothing but one other folder
+/// in it shares a row with that.
+namespace widgets
+
+/// In the order in which they show when every folder is open, so what a folder holds comes right
+/// after it.
+priv struct Node {
+    /// Where its id is among those of all nodes, and where in that its name starts.
+    at: u32
+    len: u32
+    name: u32
+    parent: u32
+    /// One past the last node inside it.
+    end: u32
+    depth: u32
+    folder: bool
+    open: bool = false
+}
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// How high a row is, and the room above the first.
+pub const ROW_H: f32 = 24.0
+pub const TREE_TOP: f32 = 1.0
+
+pub struct Tree {
+    /// The ids of all nodes; a folder's is the start of that of a file in it.
+    ids: str = ""
+    nodes: Vec<Node> = []
+    /// The nodes that show.
+    rows: Vec<u32> = []
+    /// The row in use.
+    at: u32 = NONE
+    pub scroll: kit.Scroll = kit.Scroll {}
+    pub over: Option<u64> = .None
+    /// Whether the keyboard is here.
+    pub focused: bool = false
+    /// What was typed to find a row, and when.
+    typed: str = ""
+    typed_at: i64 = 0
+}
+
+/// What a key led to.
+@derive(Eq, Show)
+pub enum Moved {
+    Ignored
+    Handled
+    /// Another row is in use.
+    Chosen
+    /// The file is to be opened to stay.
+    Open
+}
+
+/// How long letters that are typed belong together, in milliseconds.
+priv const TYPED_FOR: i64 = 1000
+
+/// A tree of the files at `paths`, which are sorted by their bytes.
+pub fn Tree.new(paths: [str]) -> Tree {
+    let t = Tree {}
+    t.add(paths, 0, NONE, 0)
+    t.show()
+    t
+}
+
+/// A row that stands for itself, open, with the files at `paths` in it. Their ids start with
+/// `id` and a slash.
+pub fn Tree.add_group(mut t: Tree, id: str, paths: [str]) {
+    let me = t.nodes.len().to_u32()
+    let at = t.ids.len().to_u32()
+    t.ids.push(id)
+    t.nodes.push(Node { at, len: id.len().to_u32(), name: 0, parent: NONE, end: me + 1, depth: 0, folder: true, open: true })
+    let ids: Vec<str> = ["$id/$p" for p in paths]
+    t.add(ids.view_of(), id.len() + 1, me, 1)
+    t.nodes[me.to_u64()].end = t.nodes.len().to_u32()
+    t.show()
+}
+
+priv struct Part { from: u64, end: u64, name_end: u64, folder: bool }
+
+/// Adds the files at `paths`, which all share their first `skip` bytes, below `parent`.
+priv fn Tree.add(mut t: Tree, paths: [str], skip: u64, parent: u32, depth: u32) {
+    let parts: Vec<Part> = []
+    let i: u64 = 0
+    while i < paths.len {
+        let name_end = slash(paths[i], skip) ?? paths[i].len()
+        if name_end == paths[i].len() {
+            parts.push(Part { from: i, end: i + 1, name_end, folder: false })
+            i += 1
+            continue
+        }
+        let from = i
+        while i < paths.len && paths[i].len() > name_end && paths[i][skip..name_end + 1] == paths[from][skip..name_end + 1] { i += 1 }
+        parts.push(Part { from, end: i, name_end, folder: true })
+    }
+    parts.sort_by { a, b =>
+        if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+        by_name(paths[a.from][skip..a.name_end], paths[b.from][skip..b.name_end])
+    }
+    for p in parts {
+        let me = t.nodes.len().to_u32()
+        let first = paths[p.from]
+        if !p.folder {
+            t.nodes.push(Node { at: t.ids.len().to_u32(), len: first.len().to_u32(), name: skip.to_u32(), parent, end: me + 1, depth, folder: false })
+            t.ids.push(first)
+            continue
+        }
+        // Goes down as long as all that is in here is one folder.
+        let end = p.name_end
+        let last = paths[p.end - 1]
+        while true {
+            let next = slash(first, end + 1) ?? 0
+            if next == 0 || last.len() <= next || last[end..next + 1] != first[end..next + 1] { break }
+            end = next
+        }
+        t.nodes.push(Node { at: t.ids.len().to_u32(), len: end.to_u32(), name: skip.to_u32(), parent, end: me + 1, depth, folder: true })
+        t.ids.push(first[0..end])
+        t.add(paths[p.from..p.end], end + 1, me, depth + 1)
+        t.nodes[me.to_u64()].end = t.nodes.len().to_u32()
+    }
+}
+
+/// Notes which nodes show.
+priv fn Tree.show(mut t: Tree) {
+    t.rows.clear()
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        t.rows.push(i.to_u32())
+        let n = t.nodes[i]
+        i = if n.folder && !n.open { n.end.to_u64() } else { i + 1 }
+    }
+}
+
+pub fn Tree.len(t: Tree) -> u64 { t.rows.len() }
+pub fn Tree.is_empty(t: Tree) -> bool { t.nodes.is_empty() }
+
+fn Tree.id_of(t: Tree, n: u64) -> view str { let at = t.nodes[n].at.to_u64(); t.ids[at..at + t.nodes[n].len.to_u64()] }
+
+/// One row as it shows.
+pub struct Row { pub id: view str, pub name: view str, pub depth: u32, pub folder: bool, pub open: bool, pub used: bool }
+
+pub fn Tree.row(t: Tree, row: u64) -> Row from { t } {
+    let i = t.rows[row].to_u64()
+    let n = t.nodes[i]
+    let id = t.id_of(i)
+    Row { id, name: id[n.name.to_u64()..], depth: n.depth, folder: n.folder, open: n.open, used: t.at == t.rows[row] }
+}
+
+/// The node with this id.
+priv fn Tree.find(t: Tree, id: str) -> Option<u64> {
+    let (i, end) = (0u64, t.nodes.len())
+    while i < end {
+        let own = t.id_of(i)
+        if own == id { return .Some(i) }
+        let n = t.nodes[i]
+        // What it holds starts with its id.
+        if n.folder && id.len() > own.len && id.byte(own.len) == '/' && id[0..own.len] == own {
+            end = n.end.to_u64()
+            i += 1
+        } else {
+            i = n.end.to_u64()
+        }
+    }
+    .None
+}
+
+pub fn Tree.contains(t: Tree, id: str) -> bool { t.find(id) is .Some(_) }
+pub fn Tree.is_folder(t: Tree, id: str) -> bool { t.find(id) is .Some(i) && t.nodes[i].folder }
+pub fn Tree.is_open(t: Tree, id: str) -> bool { t.find(id) is .Some(i) && t.nodes[i].open }
+
+/// The row at which this is, if it shows.
+pub fn Tree.row_of(t: Tree, id: str) -> Option<u64> { t.place(t.find(id)?.to_u32()) }
+
+priv fn Tree.place(t: Tree, node: u32) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, t.rows.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if t.rows[mid] < node { low = mid + 1 } else { high = mid }
+    }
+    if low < t.rows.len() && t.rows[low] == node { .Some(low) } else { .None }
+}
+
+/// The id of the row in use.
+pub fn Tree.used(t: Tree) -> Option<view str> from { t } { if t.at == NONE { .None } else { .Some(t.id_of(t.at.to_u64())) } }
+pub fn Tree.used_row(t: Tree) -> Option<u64> { if t.at == NONE { .None } else { t.place(t.at) } }
+
+pub fn Tree.select(mut t: Tree, id: str) { if t.find(id) is .Some(i) { t.at = i.to_u32() } }
+pub fn Tree.select_none(mut t: Tree) { t.at = NONE }
+
+pub fn Tree.set_open(mut t: Tree, id: str, open: bool) { if t.find(id) is .Some(i) { t.set(i, open) } }
+
+priv fn Tree.set(mut t: Tree, i: u64, open: bool) {
+    if !t.nodes[i].folder || t.nodes[i].open == open { return }
+    t.nodes[i].open = open
+    t.show()
+}
+
+/// Opens the folders that this is in.
+pub fn Tree.expand_to(mut t: Tree, id: str) {
+    let .Some(i) = t.find(id) else { return }
+    let p = t.nodes[i].parent
+    let any = false
+    while p != NONE {
+        if !t.nodes[p.to_u64()].open { t.nodes[p.to_u64()].open = true; any = true }
+        p = t.nodes[p.to_u64()].parent
+    }
+    if any { t.show() }
+}
+
+/// Selects this and brings it into view. Says whether it is there.
+pub fn Tree.reveal(mut t: Tree, id: str) -> bool {
+    let .Some(i) = t.find(id) else { return false }
+    t.expand_to(id)
+    t.at = i.to_u32()
+    t.bring()
+    true
+}
+
+/// Scrolls as little as shows the row in use.
+priv fn Tree.bring(mut t: Tree) {
+    let .Some(row) = t.used_row() else { return }
+    let top = row.to_f32() * ROW_H + TREE_TOP
+    t.scroll.full_h = t.rows.len().to_f32() * ROW_H + 2.0 * TREE_TOP
+    if top < t.scroll.y { let _ = t.scroll.to(0.0, top) } else if top + ROW_H > t.scroll.y + t.scroll.h { let _ = t.scroll.to(0.0, top + ROW_H - t.scroll.h) }
+}
+
+/// Takes over which folders are open, what is in use and what shows from the tree before.
+pub fn Tree.keep(mut t: Tree, old: Tree) {
+    for i in 0..old.nodes.len() {
+        let n = old.nodes[i]
+        if n.folder { if t.find(old.id_of(i)) is .Some(j) { t.nodes[j].open = n.open } }
+    }
+    t.show()
+    t.scroll = old.scroll.clone()
+    t.focused = old.focused
+    if old.used() is .Some(id) { t.select(id) }
+}
+
+/// Puts a row for a file that is still to get a name last into `folder`, or at the end.
+pub fn Tree.insert(mut t: Tree, folder: str, id: str) {
+    let parent = if folder.is_empty() { NONE } else { match t.find(folder) { .Some(i) => i.to_u32(), .None => return } }
+    let at = if parent == NONE { t.nodes.len().to_u32() } else { t.nodes[parent.to_u64()].end }
+    for n in mut t.nodes {
+        if n.parent != NONE && n.parent >= at { n.parent += 1 }
+        if n.end > at { n.end += 1 }
+    }
+    let depth = if parent == NONE { 0 } else { t.nodes[parent.to_u64()].depth + 1 }
+    let up = parent
+    while up != NONE {
+        if t.nodes[up.to_u64()].end == at { t.nodes[up.to_u64()].end = at + 1 }
+        up = t.nodes[up.to_u64()].parent
+    }
+    if t.at != NONE && t.at >= at { t.at += 1 }
+    let new = Node { at: t.ids.len().to_u32(), len: id.len().to_u32(), name: id.len().to_u32(), parent, end: at + 1, depth, folder: false }
+    t.ids.push(id)
+    let _ = try t.nodes.insert(at.to_u64(), new)
+    t.show()
+}
+
+/// Uses the row, and opens or closes it if it is a folder.
+pub fn Tree.press(mut t: Tree, row: u64) {
+    if row >= t.rows.len() { return }
+    t.at = t.rows[row]
+    let i = t.at.to_u64()
+    t.set(i, !t.nodes[i].open)
+}
+
+/// Where a key without a letter goes.
+@derive(Copy, Eq, Show)
+pub enum Step { Up, Down, Left, Right, Home, End, PageUp, PageDown, Enter }
+
+pub fn Tree.key(mut t: Tree, step: Step) -> Moved {
+    if t.rows.is_empty() { return .Ignored }
+    let last = t.rows.len() - 1
+    let now = t.used_row()
+    let page = std.num.max((t.scroll.h / ROW_H).to_u64(), 2) - 1
+    let to: u64 = match step {
+        .Up => match now { .Some(r) => if r == 0 { 0 } else { r - 1 }, .None => last }
+        .Down => match now { .Some(r) => std.num.min(r + 1, last), .None => 0 }
+        .Home => 0
+        .End => last
+        .PageUp => { let r = now ?? 0; if r > page { r - page } else { 0 } }
+        .PageDown => std.num.min((now ?? 0) + page, last)
+        .Left | .Right | .Enter => {
+            let .Some(r) = now else { return .Ignored }
+            let i = t.at.to_u64()
+            let n = t.nodes[i]
+            match step {
+                .Enter => { if !n.folder { return .Open }; t.set(i, !n.open); return .Handled }
+                .Left => {
+                    if n.folder && n.open { t.set(i, false); return .Handled }
+                    if n.parent == NONE { return .Handled }
+                    t.place(n.parent) ?? r
+                }
+                _ => {
+                    if !n.folder { return .Handled }
+                    if !n.open { t.set(i, true); return .Handled }
+                    if n.end.to_u64() > i + 1 { r + 1 } else { r }
+                }
+            }
+        }
+    }
+    t.go(to)
+}
+
+priv fn Tree.go(mut t: Tree, row: u64) -> Moved {
+    let same = t.at == t.rows[row]
+    t.at = t.rows[row]
+    t.bring()
+    if same { .Handled } else { .Chosen }
+}
+
+/// Goes to the next row whose name starts with what was typed just now.
+pub fn Tree.type_letters(mut t: Tree, text: str, now: i64) -> Moved {
+    if text.is_empty() || t.rows.is_empty() { return .Ignored }
+    if now - t.typed_at > TYPED_FOR { t.typed = "" }
+    if t.typed.is_empty() && text == " " { return .Ignored }
+    t.typed_at = now
+    t.typed.push(std.text.lower(text))
+    // The same letter again and again goes through all that start with it.
+    let one = true
+    for b in 0..t.typed.len() { if t.typed.byte(b) != t.typed.byte(0) { one = false } }
+    let want = if one && t.typed.len() > 1 { t.typed[0..1].clone() } else { t.typed.clone() }
+    let from: u64 = (t.used_row() ?? 0) + if want.len() == 1 && t.used_row() is .Some(_) { 1 } else { 0 }
+    for i in 0..t.rows.len() {
+        let row = (from + i) % t.rows.len()
+        if std.text.lower(t.row(row).name).starts_with(want) { return t.go(row) }
+    }
+    .Handled
+}
+
+/// Where the next slash is from here on.
+priv fn slash(path: str, from: u64) -> Option<u64> {
+    let at = std.bytes.find_byte(path, std.num.min(from, path.len()), path.len(), '/')
+    if at < path.len() { .Some(at) } else { .None }
+}
+
+/// How two names are sorted: as people do, with `file2` before `file10`.
+pub fn by_name(a: str, b: str) -> std.Ordering {
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a.byte(i), b.byte(j))
+        if is_digit(x) && is_digit(y) {
+            // Compares the numbers, however long they are.
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let (from, other) = (i, j)
+            while i < a.len() && is_digit(a.byte(i)) { i += 1 }
+            while j < b.len() && is_digit(b.byte(j)) { j += 1 }
+            if i - from != j - other { return (i - from).cmp(j - other) }
+            let numbers = a[from..i].cmp(b[other..j])
+            if numbers != .Equal { return numbers }
+            continue
+        }
+        if x < 128 && y < 128 {
+            let order = rank_of(x).cmp(rank_of(y))
+            if order != .Equal { return order }
+            i += 1
+            j += 1
+            continue
+        }
+        let (c, n) = letter_at(a, i)
+        let (d, m) = letter_at(b, j)
+        let order = c.cmp(d)
+        if order != .Equal { return order }
+        i += n
+        j += m
+    }
+    let left = (a.len() - i).cmp(b.len() - j)
+    if left == .Equal { by_look(a, b) } else { left }
+}
+
+/// Which of two names comes first that have the same letters and numbers: that without marks on its
+/// letters, then that with small letters, then that with fewer zeros.
+priv fn by_look(a: str, b: str) -> std.Ordering {
+    let marks = marked(a).cmp(marked(b))
+    if marks != .Equal { return marks }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a.byte(i), b.byte(j))
+        if x == '0' && y != '0' { i += 1; continue }
+        if y == '0' && x != '0' { j += 1; continue }
+        // Small letters have the higher bytes.
+        if x != y { return y.cmp(x) }
+        i += 1
+        j += 1
+    }
+    if a.len() != b.len() { a.len().cmp(b.len()) } else { a.cmp(b) }
+}
+
+priv fn marked(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) >= 0xC0 { n += 1 } }
+    n
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Marks come first, in this order, then digits and letters, and then all others.
+priv const MARKS: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+priv fn rank_of(b: u8) -> u32 {
+    if is_digit(b) { return 100 + b.to_u32() }
+    if b >= 'a' && b <= 'z' { return 200 + b.to_u32() }
+    if b >= 'A' && b <= 'Z' { return 232 + b.to_u32() }
+    (std.bytes.find_byte_opt(MARKS, b) ?? 0).to_u32() + 2
+}
+
+/// The letter at `i`, without its marks and case, and how many bytes it takes.
+priv fn letter_at(text: str, i: u64) -> (u32, u64) {
+    if text.byte(i) < 128 { return (rank_of(text.byte(i)), 1) }
+    let d = std.text.decode_char(text, i)
+    let bare = plain(small(d.c))
+    (if bare < 128 { rank_of(bare.to_u8()) } else { 1000 + bare }, d.len)
+}

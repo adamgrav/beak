@@ -1,0 +1,139 @@
+/// What changed in a Git working tree.
+namespace repo
+
+/// What changes are measured between.
+@derive(Copy, Eq, Show)
+pub enum Compare {
+    /// The last commit and the working tree.
+    Head
+    /// The last commit and what is staged, then that and the working tree.
+    Stages
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub root: str
+    /// Whether `root` is a Git repository, or else any folder.
+    pub git: bool
+    pub name: str
+    pub branch: str = ""
+    pub link: Link = .None
+    pub changes: Vec<Change> = Vec.new()
+}
+
+/// The folder to open: the first argument, or the working directory. None if the app was started
+/// from the Finder, which gives neither.
+pub fn dir_from_args() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.arg(1) is .Some(first) && !first.starts_with("-") { return .Some(first.clone()) }
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return .None }
+    if here == "/" { .None } else { .Some(here) }
+}
+
+/// The repository containing `dir`, or `dir` itself outside of any, and whether it is one.
+pub fn open(dir: str) -> (str, bool) needs { Machine } fails { Fault } {
+    if top(dir)? is .Some(root) { return (root.clone(), true) }
+    let root = io(try std.sys.Fs.resolve(dir))?
+    let _ = io(try std.sys.Fs.stat(root))?
+    (root, false)
+}
+
+/// What a folder is called.
+pub fn folder_name(root: str) -> str { std.path.file_name(root) ?? root.clone() }
+
+/// One change before its texts are read.
+priv struct Side {
+    path: str
+    status: Status
+    staged: bool
+    old_path: Option<str>
+    /// Where Git has the text before, and after if that is staged.
+    old: Option<str>
+    new: Option<str>
+}
+
+/// The change of `e` with `status`, from what is at `from`: the last commit or, if empty, what is
+/// staged.
+priv fn side(e: Entry, status: Status, staged: bool, from: str) -> Side {
+    let old_path: Option<str> = if status is .Renamed { .Some((e.old_path ?? e.path).clone()) } else { .None }
+    let before = old_path ?? e.path
+    Side {
+        path: e.path.clone(), status, staged
+        old: if status is .Added | .Untracked { .None } else { .Some("$from:$before") }
+        new: if staged && !(status is .Deleted) { .Some(":${e.path}") } else { .None }
+        old_path
+    }
+}
+
+/// Every change in the repository containing `dir`, staged ones first, then sorted by path. A
+/// folder outside of any has none.
+pub fn snapshot(dir: str, compare: Compare) -> Snapshot needs { Machine } fails { Fault } {
+    let (root, git) = open(dir)?
+    if !git { return Snapshot { name: folder_name(root), root, git } }
+    let Head { branch, link, entries, .. } = status(root)?
+
+    let sides: Vec<Side> = Vec.new()
+    for e in entries {
+        match compare {
+            .Head => if e.status is .Some(status) { sides.push(side(e, status, false, "HEAD")) }
+            .Stages => {
+                if e.staged is .Some(status) { sides.push(side(e, status, true, "HEAD")) }
+                if e.unstaged is .Some(status) {
+                    sides.push(side(e, status, false, if status is .Conflicted { "HEAD" } else { "" }))
+                }
+            }
+        }
+    }
+    let wanted: Vec<str> = Vec.new()
+    for s in sides {
+        if s.old is .Some(name) { wanted.push(name.clone()) }
+        if s.new is .Some(name) { wanted.push(name.clone()) }
+    }
+    let blobs = Blobs.read(root, wanted)?
+
+    let changes: Vec<Change> = Vec.with_capacity(sides.len())
+    for s in sides {
+        let (new, regular) = if s.status is .Deleted {
+            (Vec.new<u8>(), false)
+        } else if s.staged {
+            (blobs.get(s.new).to_vec(), true)
+        } else {
+            worktree(std.path.join(root, s.path))?
+        }
+        let c = change(s.path.clone(), s.old_path.clone(), s.status, blobs.get(s.old), move new)
+        if s.staged {
+            c.staged = true
+            c.locked = .Some("it is staged")
+        } else if !regular {
+            c.locked = .Some("it is not a regular file")
+        }
+        changes.push(c)
+    }
+    changes.sort_by { a, b =>
+        if a.staged != b.staged { if a.staged { .Less } else { .Greater } } else { a.path.cmp(b.path) }
+    }
+    Snapshot { name: folder_name(root), root, git, branch, link, changes }
+}
+
+/// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
+/// file.
+priv fn worktree(path: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Fault } {
+    // It may be deleted between `git status` and now.
+    let .Some(stat) = look(path)? else { return (Vec.new(), false) }
+    match stat.kind {
+        .Symlink => (std.bytes.of_str(io(try std.sys.Fs.read_link(path))?), false)
+        .Dir => (Vec.new(), false)
+        _ => (io(try std.sys.Fs.read(path))?, true)
+    }
+}
+
+/// Whether the working tree holds what `change` says, as far as that is known.
+priv fn is_still(root: str, change: Change) -> bool needs { std.sys.Fs } fails { Fault } {
+    let path = std.path.join(root, change.path)
+    if change.status is .Deleted { return look(path)? is .None }
+    let (now, _) = worktree(path)?
+    if !change.binary { return std.bytes.eq(now.view_of(), change.new) }
+    match change.new_picture {
+        .Some(picture) => std.bytes.eq(now.view_of(), picture.view_of())
+        .None => true
+    }
+}

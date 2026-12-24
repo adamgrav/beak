@@ -1,0 +1,78 @@
+/// What goes into the next commit, and what is thrown away.
+namespace repo
+
+/// Runs Git with `args` on `paths`, or not at all if there are none.
+priv fn tell_on(root: str, args: [str], paths: Vec<str>) needs { std.sys.Process, Shell } fails { Fault } {
+    if paths.is_empty() { return }
+    let all = args.to_vec()
+    all.push("--pathspec-from-file=-")
+    all.push("--pathspec-file-nul")
+    tell(root, all, std.text.join(paths, "\0"))?
+}
+
+pub fn stage(root: str, paths: Vec<str>) needs { std.sys.Process, Shell } fails { Fault } {
+    tell_on(root, ["add", "-A"], paths)?
+}
+
+pub fn unstage(root: str, paths: Vec<str>) needs { std.sys.Process, Shell } fails { Fault } {
+    tell_on(root, ["reset", "-q"], paths)?
+}
+
+/// Stages `to` as the text of the file at `path`, whose staged text must still be `from`.
+pub fn write_index(root: str, path: str, from: str, to: str) needs { std.sys.Process, Shell } fails { Fault } {
+    let listed = lossy(answer(writing(root, ["ls-files", "-s", "-z", "--", path.clone()]), "")?)
+    // Its mode, id and stage, which is 0 without a conflict.
+    let end = std.bytes.find_byte(listed, 0, listed.len, '\t')
+    let info = std.text.split(listed[0..end].clone(), " ")
+    if info.len() != 3 || info[2] != "0" { fail Fault.changed_meanwhile() }
+    let staged = answer(writing(root, ["cat-file", "blob", info[1].clone()]), "")?
+    if !std.bytes.eq(staged.view_of(), from) { fail Fault.changed_meanwhile() }
+    let new = lossy(answer(writing(root, ["hash-object", "-w", "--stdin", "--path", path.clone()]), to)?)
+    tell(root, ["update-index", "--cacheinfo", "${info[0]},${std.text.trim(new)},$path"], "")?
+}
+
+/// Puts back what is staged, or else committed, in place of `tracked` files, and moves
+/// `untracked` ones to the Trash. Does nothing if one of `tracked` is no longer as it was read,
+/// as what is new in it would be lost unseen.
+pub fn discard(root: str, tracked: Vec<Change>, untracked: Vec<str>) needs { Machine, Trash } fails { Fault } {
+    let paths: Vec<str> = Vec.new()
+    for c in tracked {
+        if !is_still(root, c)? { fail Fault { text: "Something else has changed ${c.path} since it was shown." } }
+        paths.push(c.path.clone())
+    }
+    tell_on(root, ["restore", "--worktree"], paths)?
+    trash(root, untracked)?
+}
+
+/// Commits what is staged.
+pub fn commit(root: str, message: str) needs { std.sys.Process, Shell } fails { Fault } {
+    tell(root, ["commit", "-q", "-F", "-"], message)?
+}
+
+@derive(Eq, Show)
+pub struct LastCommit { pub id: str, pub message: str }
+
+/// The last commit and its message, unless a remote has that commit already.
+pub fn last_commit(root: str) -> LastCommit needs { std.sys.Process, Shell } fails { Fault } {
+    let on = output(root, ["for-each-ref", "--contains=HEAD", "--count=1", "refs/remotes"])?
+    if !on.is_empty() { fail Fault.new("It is on a remote already, where others may have built on it.") }
+    let out = lossy(output(root, ["log", "-1", "--no-show-signature", "--format=%H%n%B"])?)
+    match try std.text.split_once(out, "\n") {
+        .Ok(said) => LastCommit { id: said.before.clone(), message: std.text.trim_end(said.after) }
+        .Err(_) => LastCommit { id: out, message: "" }
+    }
+}
+
+/// Replaces the last commit, which has to be `id`, with one that has this message and what is
+/// staged as well.
+pub fn amend(root: str, id: str, message: str) needs { std.sys.Process, Shell } fails { Fault } {
+    if last_commit(root)?.id != id { fail Fault.new("There is a newer commit by now.") }
+    tell(root, ["commit", "--amend", "-q", "-F", "-"], message)?
+}
+
+/// Whether Git ignores all of `paths`, which are relative to `root`.
+pub fn ignores_all(root: str, paths: Vec<str>) -> bool needs { std.sys.Process, Shell } fails { Fault } {
+    // Git may refuse a path and stop reading; it has not ignored them all then.
+    let ran = run(reading(root, ["check-ignore", "-z", "--stdin"]), .Some(std.text.join(paths, "\0")))?
+    std.bytes.count_byte(ran.out.view_of(), 0) == paths.len()
+}

@@ -1,0 +1,175 @@
+/// How the tree shows, and what the mouse and the keys do to it.
+namespace widgets
+
+priv const INDENT: f32 = 18.0
+priv const PADDING: f32 = 8.0
+priv const GLYPH: f32 = 16.0
+priv const GAP: f32 = 5.0
+
+/// What a row shows besides its name.
+pub struct Look {
+    pub icon: Option<kit.FileIcon> = .None
+    /// Of the name.
+    pub color: Option<u32> = .None
+    /// A letter at the right end.
+    pub letter: Option<(str, u32)> = .None
+    /// A dot at the right end.
+    pub dot: Option<ui.Color> = .None
+    /// Stands in place of the name in the tree.
+    pub title: Option<str> = .None
+    /// Another colour while the row is not in use.
+    pub strong: bool = false
+}
+
+pub enum TreeEvent {
+    Down { x: f32, y: f32, right: bool, clicks: u32 }
+    Moved { x: f32, y: f32 }
+    Up
+    Left
+    Wheel { dy: f32 }
+    Key { step: Step }
+    Letters { text: str, at: i64 }
+    Focused { on: bool }
+}
+
+/// What the app is to do about it.
+@derive(Eq, Show)
+pub enum Picked {
+    Nothing
+    /// This row is in use now. It was chosen with the keys if `stepping`.
+    Chosen { id: str, stepping: bool }
+    /// To be opened to stay.
+    Open { id: str }
+    /// The menu of a row, or of the room below them when empty.
+    Menu { id: str }
+}
+
+pub fn Tree.fit(mut t: Tree, w: f32, h: f32) { t.scroll.fit(w, h, w, t.rows.len().to_f32() * ROW_H + 2.0 * TREE_TOP) }
+
+priv fn Tree.row_at(t: Tree, y: f32) -> Option<u64> {
+    let at = (y + t.scroll.y - TREE_TOP) / ROW_H
+    if at < 0.0 || at.to_u64() >= t.rows.len() { .None } else { .Some(at.to_u64()) }
+}
+
+pub fn Tree.handle(mut t: Tree, move e: TreeEvent) -> Picked {
+    match move e {
+        .Down { x, y, right, clicks } => {
+            if !right && t.scroll.grab(x, y) { return .Nothing }
+            let row = t.row_at(y)
+            if right { return .Menu { id: match row { .Some(r) => t.id_of(t.rows[r].to_u64()).to_owned(), .None => "" } } }
+            let .Some(r) = row else { return .Nothing }
+            let i = t.rows[r].to_u64()
+            let id = t.id_of(i).to_owned()
+            if clicks == 2 && !t.nodes[i].folder { return .Open { id } }
+            t.press(r)
+            return .Chosen { id, stepping: false }
+        }
+        .Moved { x, y } => {
+            if t.scroll.is_held() { t.scroll.drag(y); return .Nothing }
+            t.scroll.near = true
+            t.scroll.over = x >= t.scroll.w - kit.BAR_W
+            t.over = t.row_at(y)
+        }
+        .Up => t.scroll.release()
+        .Left => { t.over = .None; t.scroll.over = false; t.scroll.near = false }
+        .Wheel { dy } => { let _ = t.scroll.by(0.0, dy) }
+        .Key { step } => { let moved = t.key(step); return t.picked(moved) }
+        .Letters { text, at } => { let moved = t.type_letters(text, at); return t.picked(moved) }
+        .Focused { on } => t.focused = on
+    }
+    .Nothing
+}
+
+priv fn Tree.picked(t: Tree, moved: Moved) -> Picked {
+    let id = match t.used() { .Some(id) => id.to_owned(), .None => return .Nothing }
+    match moved { .Chosen => .Chosen { id, stepping: true }, .Open => .Open { id }, _ => .Nothing }
+}
+
+/// Where the name of a row starts, and how far it goes at most.
+pub fn Tree.name_box(t: Tree, row: u64) -> ui.Rect {
+    let x = PADDING + t.row(row).depth.to_f32() * INDENT + GLYPH + GAP
+    ui.Rect.new(x, row.to_f32() * ROW_H - t.scroll.y + TREE_TOP, t.scroll.w - x - PADDING, ROW_H)
+}
+
+/// Draws the rows that show, as `look` says. The row at `naming` leaves out its name, which is
+/// being typed.
+pub fn Tree.draw(t: Tree, mut v: ui.View<TreeEvent>, name: str, naming: Option<u64>, look: |Row| -> Look) {
+    let (w, h) = (t.scroll.w, t.scroll.h)
+    let font = kit.face(13.0)
+    v.stack("rows", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let (first, end) = t.scroll.rows(ROW_H, t.rows.len())
+        for i in first..end {
+            let r = t.row(i)
+            let l = look(r)
+            let y = i.to_f32() * ROW_H - t.scroll.y + TREE_TOP
+            if r.used {
+                kit.fill(mut v, 0.0, y, w, ROW_H, kit.mix(0x19283c, 0.6, kit.PANEL), 6.0)
+            } else if t.over == .Some(i) && naming != .Some(i) {
+                kit.fill(mut v, 0.0, y, w, ROW_H, kit.mix(0x19283c, 0.35, kit.PANEL), 6.0)
+            }
+            for level in 0..r.depth.to_u64() {
+                kit.fill(mut v, PADDING + level.to_f32() * INDENT + GLYPH / 2.0 - 0.5, y, 1.0, ROW_H, kit.mix(0xfafafa, 0.1, kit.PANEL))
+            }
+            let x = PADDING + r.depth.to_f32() * INDENT
+            let glyph_y = y + (ROW_H - GLYPH) / 2.0
+            let rest = if r.used { kit.TEXT } else { kit.MUTED }
+            if r.folder {
+                kit.icon(mut v, if r.open { .TreeChevron } else { .TreeChevronRight }, x, glyph_y, GLYPH, kit.rgb(rest))
+            } else if l.icon is .Some(f) {
+                kit.icon(mut v, f.icon, x, glyph_y, GLYPH, kit.rgb(f.color))
+            }
+            let right = w - PADDING
+            if l.letter is .Some((letter, color)) {
+                right -= GLYPH
+                let strong = kit.strong(13.0)
+                let wide = v.measure_text(letter, strong)
+                kit.put(mut v, letter, right + (GLYPH - wide) / 2.0, y, GLYPH, ROW_H, kit.rgb(color), strong)
+                right -= GAP
+            } else if l.dot is .Some(color) {
+                right -= GLYPH
+                kit.fill(mut v, right + 5.0, y + (ROW_H - 6.0) / 2.0, 6.0, 6.0, color, 3.0)
+                right -= GAP
+            }
+            if naming == .Some(i) { continue }
+            let from = x + GLYPH + GAP
+            let face = if l.strong { kit.strong(13.0) } else { font }
+            let text = kit.cut(mut v, l.title ?? r.name.to_owned(), right - from, face)
+            kit.put(mut v, text, from, y, right - from, ROW_H, kit.rgb(l.color ?? rest), face)
+        }
+        t.scroll.bar(mut v)
+    }
+    v.describe(0, name)
+    v.on_input() { move e => tree_input(move e) }
+}
+
+priv fn tree_input(move e: ui.InputEvent) -> ui.Reply<TreeEvent> {
+    let (x, y, mods) = (e.x, e.y, e.mods)
+    let at = (e.time_ns / 1_000_000).to_i64()
+    match move e.kind {
+        .Down { button, clicks } => .Send(.Down { x, y, right: button == .Right || mods.ctrl, clicks })
+        .Move => .Send(.Moved { x, y })
+        .Up { .. } | .Cancel => .Send(.Up)
+        .Leave => .Send(.Left)
+        .Wheel { dy, .. } => .Send(.Wheel { dy })
+        .Focus => .Send(.Focused { on: true })
+        .Blur => .Send(.Focused { on: false })
+        .Text { text } => .Send(.Letters { text, at })
+        .Key { key, .. } => {
+            if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+            match key {
+                .Up => .Send(.Key { step: .Up })
+                .Down => .Send(.Key { step: .Down })
+                .Left => .Send(.Key { step: .Left })
+                .Right => .Send(.Key { step: .Right })
+                .Home => .Send(.Key { step: .Home })
+                .End => .Send(.Key { step: .End })
+                .PageUp => .Send(.Key { step: .PageUp })
+                .PageDown => .Send(.Key { step: .PageDown })
+                .Enter => .Send(.Key { step: .Enter })
+                .Space => .Send(.Letters { text: " ", at })
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}

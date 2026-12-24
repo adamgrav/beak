@@ -1,0 +1,31 @@
+namespace repo
+
+test "reads what a shell sets" {
+    let vars = parse_vars("Welcome!\n\n--environment--\nA=1\0PWD=/x\0B=two\nlines=3\0\0")
+    assert vars == .Some([("A", "1"), ("B", "two\nlines=3")])
+    assert parse_vars("nothing") is .None
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let .Some(set) = ask("/bin/sh", Shell.own()) else { fail Fault.new("no variables") }
+        assert set.any { v => v.0 == "PATH" }
+        assert ask("/no/such/shell", Shell.own()) is .None
+    }
+}
+
+test "a login shell adds to the app's own variables" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("shell")?
+        defer remove_folder(dir)
+        // A shell that says how often it was asked.
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho hello\necho --environment--\nprintf 'A=new\\0C=3\\0TERM=x\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        provide { Shell.Login(["A=old", "B=2"], "$dir/shell") } {
+            assert Shell.full() == ["B=2", "A=new", "C=3"]
+            assert Shell.full().len() == 3
+            assert Shell.own() == ["A=old", "B=2"]
+        }
+        assert text_at("$dir/asked")? == "\n"
+        provide { Shell.Login(["A=old"], "/no/such/shell") } { assert Shell.full() == ["A=old"] }
+    }
+}

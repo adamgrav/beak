@@ -1,0 +1,136 @@
+/// Replacing what a search found, in files and in text that isn't saved.
+namespace repo
+
+/// Matches to replace, as a search listed them.
+@derive(Eq)
+pub struct Replace {
+    pub query: Query
+    pub with: str
+    /// Each file with where its matches start.
+    pub files: Vec<(str, Vec<Place>)>
+}
+
+/// A file before and after.
+@derive(Eq)
+pub struct Rewrite {
+    pub path: str
+    pub old: str
+    pub new: str
+}
+
+/// What replacing did, to say so and to take it back.
+@derive(Eq)
+pub struct Replaced {
+    pub count: u64 = 0
+    /// Files that were written.
+    pub saved: Vec<Rewrite> = []
+    /// Files with unsaved edits, which stay unsaved.
+    pub drafts: Vec<Rewrite> = []
+}
+
+pub fn Replaced.summary(r: Replaced) -> str {
+    let files = r.saved.len() + r.drafts.len()
+    "Replaced ${r.count} in $files file${plural(files)}"
+}
+
+/// "3 results in 1 file".
+pub fn amount(hits: u64, files: u64) -> str { "$hits result${plural(hits)} in $files file${plural(files)}" }
+
+priv fn plural(count: u64) -> str { if count == 1 { "" } else { "s" } }
+
+pub fn Replace.hits(r: Replace) -> u64 { r.files.fold(0u64) { n, f => n + f.1.len() } }
+
+/// One file with its matches replaced, and how many were.
+@derive(Eq)
+pub struct FileReplaced {
+    pub file: Rewrite
+    pub count: u64
+}
+
+/// Replaces in `old`, the text of the file at `i`. Nothing if that changes nothing.
+priv fn Replace.rewrite(r: Replace, matcher: Matcher, i: u64, move old: str) -> Option<FileReplaced> {
+    let (path, places) = r.files[i]
+    let made = matcher.replace(old, matcher.replacement(r.with), .Some(places.clone()))
+    if made.text == old { return .None }
+    let NewText { text, count } = move made
+    .Some(FileReplaced { file: Rewrite { path: path.clone(), old, new: text }, count })
+}
+
+/// Takes the files that have an unsaved text in `drafts` out, and replaces in those texts. The
+/// caller puts what [[Replaced.drafts]] then holds in their place.
+pub fn Replace.run_in_drafts(mut r: Replace, drafts: Map<str, str>) -> Replaced {
+    let out = Replaced {}
+    let matcher = r.query.matcher() ?? return out
+    for i in 0..r.files.len() {
+        let .Some(old) = drafts.get_view(r.files[i].0) else { continue }
+        if r.rewrite(matcher, i, old.to_owned()) is .Some(done) {
+            out.count += done.count
+            out.drafts.push(done.file.clone())
+        }
+    }
+    r.files.retain { f => !drafts.contains(f.0) }
+    out
+}
+
+/// Replaces in the files under `root`, and says which ones that failed for.
+pub fn Replace.run(r: Replace, root: str) -> (Replaced, Option<str>) needs { Machine, std.tasks.Tasks } {
+    let made = try r.query.matcher()
+    let matcher = match move made {
+        .Ok(m) => m
+        .Err(e) => return (Replaced {}, .Some(e.text))
+    }
+    let done = std.tasks.for_n_bounded(r.files.len(), AT_ONCE) { i => try r.run_one(root, matcher, i) }
+    let out = Replaced {}
+    let failed: Vec<str> = []
+    for i in 0..done.len() {
+        match done[i] {
+            .Ok(.Some(done)) => {
+                out.count += done.count
+                out.saved.push(done.file.clone())
+            }
+            .Ok(.None) => {}
+            .Err(e) => failed.push("${r.files[i].0}: ${e.text}")
+        }
+    }
+    (out, some(failed))
+}
+
+/// How many files are worked on at the same time: most of it is waiting for the disk.
+const AT_ONCE: u64 = 8
+
+priv fn Replace.run_one(r: Replace, root: str, matcher: Matcher, i: u64) -> Option<FileReplaced> needs { Machine } fails { Fault } {
+    let path = "$root/${r.files[i].0}"
+    let TextFile { text, locked } = read(path)?
+    if locked is .Some(why) { fail Fault.new(why) }
+    let .Some(done) = r.rewrite(matcher, i, move text) else { return .None }
+    save_over(path, done.file.old, done.file.new)?
+    .Some(done)
+}
+
+/// Writes `files` back as they were, unless they changed since.
+pub fn restore(root: str, files: Vec<Rewrite>) needs { Machine, std.tasks.Tasks } fails { Fault } {
+    let done = std.tasks.for_n_bounded(files.len(), AT_ONCE) { i =>
+        let f = files[i]
+        try save_over("$root/${f.path}", f.new, f.old)
+    }
+    let failed: Vec<str> = []
+    for i in 0..files.len() {
+        if done[i] is .Err(e) { failed.push("${files[i].path}: ${e.text}") }
+    }
+    if some(failed) is .Some(text) { fail Fault { text } }
+}
+
+priv fn save_over(path: str, expected: str, new: str) needs { Machine } fails { Fault } {
+    try { save(path, .Some(expected.clone()), new)? } catch {
+        SaveError.Changed => fail Fault.new("it changed in the meantime")
+        SaveError.Failed { why } => fail why
+    }
+}
+
+/// `lines` below each other, or the first of them when there are many. Nothing if there are none.
+pub fn some(lines: Vec<str>) -> Option<str> {
+    let most = 12u64
+    if lines.is_empty() { return .None }
+    if lines.len() <= most { return .Some(std.text.join(lines, "\n")) }
+    .Some("${std.text.join(lines.slice(0, most), "\n")}\nand ${lines.len() - most} more")
+}

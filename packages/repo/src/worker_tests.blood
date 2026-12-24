@@ -1,0 +1,110 @@
+namespace repo
+
+test "knows which of git's files matter" {
+    for yes in ["HEAD", "index", "refs/heads/main", "packed-refs", "worktrees/a/HEAD", "refs/remotes/origin/main"] {
+        assert state_of_git(yes)
+    }
+    for no in ["index.lock", "objects/ab/cdef", "logs/HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "refs/heads/main.lock"] {
+        assert !state_of_git(no)
+    }
+}
+
+test "tells what is in a folder" {
+    assert within("/a/b/c", "/a/b") == .Some("c")
+    assert within("/a/b", "/a/b") == .Some("")
+    assert within("/a/bc", "/a/b") == .None
+    assert within("/a", "/a/b") == .None
+    assert within("/a", "/") == .Some("a")
+}
+
+/// How long the text is that a change leaves, in place of a diff.
+@derive(Copy)
+struct Size { len: u64 }
+
+impl Diffed for Size {
+    fn of_change(c: Change) -> Size { Size { len: c.new.len } }
+}
+
+/// Waits for an answer that `done` accepts.
+fn await(w: Worker<Size>, wake: Wake, done: |Answer<Size>| -> bool) -> bool needs { WakePipe, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        wake.clear()
+        while w.answer() is .Some(answer) {
+            if done(answer) { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Whether this lists `path` as a file and as a change that is `staged` or not.
+fn has(answer: Answer<Size>, path: str, staged: bool) -> bool {
+    let .Fresh { fresh } = answer else { return false }
+    if fresh.diffs.len() != fresh.snapshot.changes.len() { return false }
+    fresh.files.contains(path) && fresh.snapshot.changes.any { c => c.path == path && c.staged == staged }
+}
+
+test "reads again when a file changes" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("worker")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", "out\n")?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let seen: Vec<bool> = []
+        scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let w = desks.open(dir, true, wake)
+            seen.push(await(w, wake) { a => has(a, ".gitignore", false) })
+            put("$dir/new", "x\n") ?? ()
+            seen.push(await(w, wake) { a => has(a, "new", false) })
+            put("$dir/out", "x\n") ?? ()
+            seen.push(await(w, wake) { a => a is .Touched })
+            w.run(.Stage { paths: ["new"] })
+            seen.push(await(w, wake) { a => has(a, "new", true) })
+            seen.push(await(w, wake) { a => a is .Done { failed: .None, .. } })
+            w.run(.Commit { message: "", paths: [] })
+            seen.push(await(w, wake) { a => a is .Done { failed: .Some(_), .. } })
+            w.sync(desks, .Fetch)
+            seen.push(await(w, wake) { a => a is .Synced { sync: .Fetch, .. } })
+            // Git's own command, as a user would run it in a terminal.
+            git_run(dir, ["reset", "-q"]) ?? ()
+            seen.push(await(w, wake) { a => has(a, "new", false) })
+            w.close()
+            desks.close()
+            serving.join_ok()
+        }
+        desks.release()
+        for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+    }
+}
+
+test "a held worker works when told to" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("held")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/a", "text\n")?
+        let wake = Wake.new()?
+        defer wake.close()
+        let w: Worker<Size> = Worker.hold(dir, true, wake)
+        defer w.close()
+        assert w.answer() is .None
+        let op = Op.Stage { paths: ["a"] }
+        w.run(op.clone())
+        assert w.answer() is .None
+        assert w.deliver() == .Some(op)
+        let first = w.answer() ?? fail Fault.new("nothing came")
+        assert has(first, "a", true)
+        assert w.answer() is .Some(.Done { failed: .None, .. })
+        assert w.answer() is .None
+        assert w.deliver() == .None
+        assert w.answer() is .Some(.Fresh { .. })
+    }
+}

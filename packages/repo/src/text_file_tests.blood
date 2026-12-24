@@ -1,0 +1,66 @@
+namespace repo
+
+test "saves only over the text it was given" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("save")?
+        defer remove_folder(dir)
+        let file = "$dir/run.sh"
+        put(file, "one\r\n")?
+        set_mode(file, "755")?
+
+        save(file, .Some("one\r\n"), "two\r\n")?
+        assert text_at(file)? == "two\r\n"
+        assert mode_of(file)? == 0o755
+
+        assert (try save(file, .Some("one\r\n"), "three\n")) is .Err(.Changed)
+        assert text_at(file)? == "two\r\n"
+        save(file, .None, "three\n")?
+        assert text_at(file)? == "three\n"
+
+        let link = "$dir/link"
+        std.sys.Fs.symlink("run.sh", link)?
+        assert read(link)? == TextFile { text: "three\n", locked: .Some("it is a symbolic link") }
+        assert read(file)? == TextFile { text: "three\n" }
+        assert (try read(dir)) == .Err(Fault.new("it is not a regular file"))
+        assert (try save(link, .None, "four\n")) is .Err(.Failed(_))
+        assert text_at(file)? == "three\n"
+        assert std.sys.Fs.stat(link)?.kind is .Symlink
+
+        set_mode(file, "444")?
+        assert (try save(file, .None, "five\n")) is .Err(.Failed(_))
+        // No temporary file is left.
+        assert std.sys.Fs.list(dir)?.len() == 2
+
+        assert (try save("$dir/gone", .Some(""), "x")) is .Err(.Changed)
+        save("$dir/gone", .None, "x")?
+        assert text_at("$dir/gone")? == "x"
+    }
+}
+
+test "saving keeps other attributes of the file" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("attributes")?
+        defer remove_folder(dir)
+        put("$dir/a", "old")?
+        let mark = std.sys.Command { args: ["-w", "beak.test", "kept", "$dir/a"], ..std.sys.command("/usr/bin/xattr") }
+        assert run(mark, .None)?.ok()
+        save("$dir/a", .Some("old"), "new")?
+        let ask = std.sys.Command { args: ["-p", "beak.test", "$dir/a"], ..std.sys.command("/usr/bin/xattr") }
+        let ran = run(ask, .None)?
+        assert lossy(move ran.out) == "kept\n"
+    }
+}
+
+test "finds mixed line breaks" {
+    for even in ["", "a", "a\nb", "a\n", "a\r\nb\r\n", "a\r\nb"] { assert uniform_breaks(even) }
+    for mixed in ["a\r\nb\n", "a\rb", "a\nb\r", "a\r\r\n"] { assert !uniform_breaks(mixed) }
+}
+
+test "says what the system says" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        assert (try read("/no/such/file")) == .Err(Fault.new("No such file or directory (os error 2)"))
+    }
+}

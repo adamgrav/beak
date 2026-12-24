@@ -1,0 +1,83 @@
+/// One changed file, as it is shown.
+namespace repo
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Added
+    Modified
+    Deleted
+    Renamed
+    Untracked
+    /// A merge left it for the user to settle.
+    Conflicted
+}
+
+/// Whether there is a file before and after, so that a part of the change makes sense alone.
+pub fn Status.is_edit(s: Status) -> bool { s is .Modified | .Renamed }
+
+/// One changed file, with its text before and after.
+@derive(Eq)
+pub struct Change {
+    pub path: str
+    pub old_path: Option<str> = .None
+    pub status: Status
+    /// `new` is what is staged, not what is in the working tree.
+    pub staged: bool = false
+    pub old: str
+    pub new: str
+    /// Either side is not UTF-8 text, so `old` and `new` are empty.
+    pub binary: bool = false
+    /// The files before and after, if they are pictures.
+    pub old_picture: Option<Vec<u8>> = .None
+    pub new_picture: Option<Vec<u8>> = .None
+    /// Why the file must not be edited, when saving it as text would lose something.
+    pub locked: Option<str> = .None
+}
+
+/// Whether the name at `path` is that of a picture that isn't text.
+pub fn is_picture(path: str) -> bool {
+    let ending = std.text.rsplit_once(path, ".") ?? return false
+    std.text.ascii_lower_str(ending.after) is "png" | "jpg" | "jpeg" | "gif" | "webp"
+}
+
+/// The change from `old` to `new`, not staged.
+priv fn change(move path: str, move old_path: Option<str>, status: Status, old: [u8], move new: Vec<u8>) -> Change {
+    let shows = is_picture(path)
+    let out = Change {
+        old_picture: if shows && old.len > 0 { .Some(old.to_vec()) } else { .None }
+        new_picture: if shows && !new.is_empty() { .Some(new.clone()) } else { .None }
+        path, old_path, status, old: "", new: ""
+    }
+    match (text_of(old), into_text(move new)) {
+        (.Some(before), .Some(after)) => {
+            if !uniform_breaks(after) { out.locked = .Some("it mixes different line endings") }
+            out.old = before
+            out.new = after
+        }
+        _ => {
+            out.binary = true
+            out.locked = .Some("it is not UTF-8 text")
+        }
+    }
+    out
+}
+
+/// `bytes`, if they are text.
+priv fn text_of(bytes: [u8]) -> Option<str> {
+    if bytes.find_byte_opt(0) is .Some(_) { return .None }
+    .Some(std.text.from_utf8_slice(bytes) ?? return .None)
+}
+
+priv fn into_text(move bytes: Vec<u8>) -> Option<str> {
+    if bytes.view_of().find_byte_opt(0) is .Some(_) { return .None }
+    .Some(bytes.into_str() ?? return .None)
+}
+
+/// Whether every line ends the same way. The editor writes one kind of line break, so saving a
+/// file that mixes them would change lines nobody touched.
+priv fn uniform_breaks(text: str) -> bool {
+    let returns = std.bytes.count_byte(text, '\r')
+    if returns == 0 { return true }
+    let both = std.text.count(text, "\r\n")
+    returns == both && std.bytes.count_byte(text, '\n') == both
+}

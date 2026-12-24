@@ -1,0 +1,128 @@
+/// Tabs that go from side to side and between windows, on real files in a folder that goes away.
+namespace beak
+
+fn folder(name: str, files: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/beak-$name-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all(root)
+    for f in files { let _ = try std.sys.Fs.write_atomic("$root/$f", f) }
+    std.sys.Fs.resolve(root) ?? root
+}
+
+priv fn window(key: u32, root: str, open: [str], mut tx: Tx) -> Window needs { Machine } {
+    let s = Window.load(key, .Some(root.clone()), mut tx)
+    for path in open { s.open(path, .None, true, mut tx) }
+    s
+}
+
+priv fn names(p: Pane) -> str {
+    let out = ""
+    for b in p.open { if !out.is_empty() { out.push(" ") }; out.push(b.path) }
+    out
+}
+
+test "a dropped tab replaces no preview" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("previews", ["a", "b", "c"])
+        let tx = Tx {}
+        let from = window(1, root, [], mut tx)
+        from.open("b", .None, false, mut tx)
+        let to = window(2, root, [], mut tx)
+        to.open("a", .None, false, mut tx)
+        let d = from.dragged(from.pane.id, "b")
+        let here = Target.In { side: to.pane.id, at: .None }
+        assert to.dropped(d, here, mut tx)
+        assert names(to.pane) == "a b"
+        assert to.pane.open[0].preview && !to.pane.open[1].preview
+        // The next preview still takes the place of the one before.
+        to.open("c", .None, false, mut tx)
+        assert names(to.pane) == "c b"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "tabs go from side to side and between windows" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("panes", ["a", "b", "c"])
+        let tx = Tx {}
+        let s = window(1, root, ["a", "b", "c"], mut tx)
+        let first = s.pane.id
+
+        // Along the row, to a side of its own, and to one that has it already.
+        s.send_tab("a", first, .In { side: first, at: .Some(3) }, false, mut tx)
+        assert names(s.pane) == "b c a"
+        s.send_tab("c", first, .Side { right: false }, false, mut tx)
+        assert names(s.pane) == "c"
+        assert !s.right && names(s.beside[0]) == "b a"
+        let second = s.pane.id
+        s.send_tab("a", first, .In { side: second, at: .None }, true, mut tx)
+        assert names(s.pane) == "c a"
+        s.send_tab("a", second, .In { side: first, at: .Some(0) }, false, mut tx)
+        assert names(s.pane) == "b a"
+        assert s.right
+
+        // What is typed shows on both sides.
+        s.send_tab("a", first, .In { side: second, at: .None }, true, mut tx)
+        let i = s.pane.active
+        s.pane.open[i].edit.insert("new ")
+        s.typed(mut tx)
+        let seen: u64 = 0
+        for b in s.pane.open { if b.path == "a" { assert b.edit.text.same("new a"); seen += 1 } }
+        for b in s.beside[0].open { if b.path == "a" { assert b.edit.text.same("new a"); seen += 1 } }
+        assert seen == 2
+
+        // The other window gets the unsaved text, unless it has its own.
+        let other = window(2, root, ["b"], mut tx)
+        let d = s.dragged(second, "a")
+        assert other.dropped(d, .Side { right: true }, mut tx)
+        assert names(other.pane) == "a"
+        assert (other.edits.draft("a") ?? "") == "new a"
+        assert !other.dropped(d, .Side { right: true }, mut tx)
+        assert other.edits.ask is .Some(_)
+
+        // This one gives it up on both sides, as the text is there now.
+        s.let_go("a")
+        assert !s.has("a") && !s.edits.is_unsaved("a")
+        s.use_pane(first)
+
+        // The last tab takes its side along.
+        s.close_here(["b"], mut tx)
+        assert s.beside.is_empty() && names(s.pane) == "c"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "picks the window that shows it or the last" {
+    let roots: Vec<str> = ["/a", "", "/a/b", "/c"]
+    assert pick(roots.view_of(), "/a/x", false) == .Some(0)
+    assert pick(roots.view_of(), "/a/b/x", false) == .Some(2)
+    assert pick(roots.view_of(), "/ab", false) == .Some(3)
+    assert pick(roots.view_of(), "/a", true) == .Some(0)
+    assert pick(roots.view_of(), "/a/x", true) == .Some(3)
+    let none: Vec<str> = []
+    assert pick(none.view_of(), "/a", true) is .None
+}
+
+test "keeps the line breaks of the file" {
+    for text in ["a\r\nb\r\n", "a\nb", ""] { assert Buffer.new(1, "a", text, .None, false).text() == text }
+    let b = Buffer.new(1, "a", "a\r\nb\r\n", .None, false)
+    b.edit.insert("x\n")
+    assert b.text().starts_with("x\r\na\r\n")
+    assert std.text.count(b.text(), "\n") == std.text.count(b.text(), "\r\n")
+}
+
+test "goes to a line" {
+    let b = Buffer.new(1, "a", "one\ntwo\nthree", .None, false)
+    for (line, at) in [(1u64, 0u64), (2, 4), (3, 8), (9, 13)] {
+        b.go_to_line(line)
+        assert b.edit.caret().focus == at
+    }
+}
+
+test "finds how a file indents" {
+    assert indent_of("a\n  b\n    c\n", 4) == (.Spaces { n: 2 })
+    assert indent_of("a\n\tb\n", 4) is .Tabs
+    assert indent_of("a\n", 4) == (.Spaces { n: 4 })
+    // The stars of a block comment are no indentation.
+    assert indent_of("/*\n * a\n */\n    b\n", 4) == (.Spaces { n: 4 })
+}

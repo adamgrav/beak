@@ -1,0 +1,50 @@
+/// Tells a loop that waits for a file descriptor that there is something to fetch.
+namespace repo
+
+pub shareable extern service WakePipe {
+    priv fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    // `...` marks a C variadic argument, which goes on the stack here.
+    priv fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 = "fcntl";
+    priv fn write(fd: i32, bytes: [u8]) -> i64 = "write";
+    priv fn read(fd: i32, mut bytes: [u8]) -> i64 = "read";
+    priv fn close(fd: i32) -> i32 = "close";
+}
+
+/// Can be copied to any thread. The window's loop watches `fd`.
+@derive(Copy)
+pub struct Wake {
+    /// Can be read from once there is something.
+    pub fd: i32
+    priv send: i32
+}
+
+const F_SETFD: i32 = 2
+const F_SETFL: i32 = 4
+const FD_CLOEXEC: i32 = 1
+const O_NONBLOCK: i32 = 4
+
+pub fn Wake.new() -> Wake needs { WakePipe } fails { Fault } {
+    let ends: [i32; 2] = [-1, -1]
+    if WakePipe.pipe(mut ends) != 0 { fail Fault.new("Cannot make a pipe") }
+    // Neither end may block, or go on to live in the programs that are run.
+    for fd in ends {
+        let ready = WakePipe.fcntl(fd, F_SETFL, O_NONBLOCK) == 0 && WakePipe.fcntl(fd, F_SETFD, FD_CLOEXEC) == 0
+        if !ready { fail Fault.new("Cannot prepare the pipe") }
+    }
+    Wake { fd: ends[0], send: ends[1] }
+}
+
+/// A pipe that is full wakes already, so a failure means nothing.
+pub fn Wake.wake(w: Wake) needs { WakePipe } { let _ = WakePipe.write(w.send, [1]) }
+
+/// Forgets what woke it so far. To be called before fetching what is there, so that nothing is missed.
+pub fn Wake.clear(w: Wake) needs { WakePipe } {
+    let bytes: [u8; 64] = [0; 64]
+    while WakePipe.read(w.fd, mut bytes) == 64 {}
+}
+
+/// To be called when nothing uses it any more.
+pub fn Wake.close(w: Wake) needs { WakePipe } {
+    let _ = WakePipe.close(w.fd)
+    let _ = WakePipe.close(w.send)
+}
