@@ -86,6 +86,7 @@ impl State {
         let mut open = self.beside.iter_mut().flat_map(|p| &mut p.open);
         if let Some(other) = open.find(|o| o.path == b.path) {
             other.set_text(&b.edit.text);
+            other.preview = false;
         }
     }
 
@@ -183,6 +184,7 @@ impl State {
         }
         let open = &mut self.buffers.open;
         let at = if let Some(there) = open.iter().position(|b| b.path == path) {
+            open[there].preview = false;
             there
         } else {
             let at = at.unwrap_or(self.buffers.active + 1).min(open.len());

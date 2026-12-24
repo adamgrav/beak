@@ -91,7 +91,7 @@ impl Buffer {
     }
 
     /// The text as the file holds it.
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         if self.crlf {
             self.edit.text.replace('\n', "\r\n")
         } else {
@@ -378,7 +378,8 @@ impl State {
         let text = self.edits.text(path).unwrap_or(&disk);
         let buffer = Buffer::new(path, text, locked, true);
         let open = &mut self.buffers.open;
-        if let Some(i) = open.iter().position(|b| replace && b.preview) {
+        let passing = |b: &Buffer| b.preview && !self.edits.is_unsaved(&b.path);
+        if let Some(i) = open.iter().position(|b| replace && passing(b)) {
             open[i] = buffer;
             return Some(i);
         }
@@ -438,8 +439,13 @@ impl State {
     pub fn typed(&mut self) {
         if let Some(b) = self.buffers.current_mut() {
             b.preview = false;
-            let text = b.text();
-            self.edits.changed(&b.path, text);
+            let (path, text) = (b.path.clone(), b.text());
+            let before = self.edits.is_unsaved(&path);
+            self.edits.changed(&path, text);
+            if before && !self.edits.is_unsaved(&path) {
+                // It is what the file held once. Something else may have written it since.
+                self.refresh();
+            }
             self.stale = true;
             self.peek = None;
             self.show_beside();
