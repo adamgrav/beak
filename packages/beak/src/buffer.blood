@@ -1,0 +1,110 @@
+/// One file open for editing, as its tab holds it.
+namespace beak
+
+pub struct Buffer {
+    /// What its elements are called after: the same file may be open twice.
+    pub id: u64
+    pub path: str
+    pub edit: editor.Edit
+    /// Whether what is typed goes here.
+    pub focused: bool = false
+    /// The line that shows first.
+    pub top: u64 = 0
+    /// The file ends its lines with CRLF; `edit` holds plain line feeds.
+    pub crlf: bool
+    /// Why the text can't be edited, if so.
+    pub locked: Option<str>
+    /// Opened with one click: the next file opened that way takes its place.
+    pub preview: bool
+    pub shown: As
+}
+
+/// How a file shows. All but Markdown shows as its source.
+@derive(Copy, Eq, Show)
+pub enum As {
+    Source
+    /// As it reads.
+    Page
+}
+
+pub fn Buffer.new(id: u64, path: str, text: str, locked: Option<str>, preview: bool, tab: u64 = 4) -> Buffer {
+    let edit = editor.Edit.new(text)
+    edit.indent = indent_of(text, tab)
+    edit.locked = locked is .Some(_)
+    Buffer {
+        id, path: path.clone(), edit, crlf: std.text.contains(text, "\r\n")
+        locked: locked.clone(), preview
+        shown: if is_markdown(path) { .Page } else { .Source }
+    }
+}
+
+/// The text as the file holds it.
+pub fn Buffer.text(b: Buffer) -> str {
+    let text = b.edit.text.all()
+    if b.crlf { std.text.replace(text, "\n", "\r\n") } else { text }
+}
+
+/// Lets it be typed in, unless it is a page that nobody has clicked in yet. That is to be read
+/// first.
+pub fn Buffer.focus(mut b: Buffer) {
+    let unread = b.shown is .Page && b.edit.range() == (0, 0) && b.edit.rev() == 0
+    b.focused = !unread || std.text.trim_view(b.edit.text.all()).is_empty()
+}
+
+/// Takes in `text`, as an edit that can be undone.
+pub fn Buffer.set_text(mut b: Buffer, text: str) { let _ = b.edit.replace_all(text) }
+
+/// The same file once more, to be open beside this.
+pub fn Buffer.again(b: Buffer, id: u64) -> Buffer {
+    let out = Buffer.new(id, b.path, b.text(), b.locked, false)
+    out.shown = b.shown
+    out.edit.set_caret(b.edit.caret().focus)
+    out
+}
+
+/// Where `line`, counted from 1, starts and ends.
+pub fn Buffer.line(b: Buffer, line: u64) -> (u64, u64) {
+    let text = b.edit.text
+    if line > text.lines() { return (text.len(), text.len()) }
+    let i = std.num.max(line, 1) - 1
+    (text.line_start(i), text.line_end(i))
+}
+
+pub fn Buffer.go_to_line(mut b: Buffer, line: u64) {
+    let (at, _) = b.line(line)
+    b.edit.set_caret(at)
+    // A few lines down from the top, for some context.
+    b.top = if line > 6 { line - 6 } else { 0 }
+}
+
+/// The last character boundary of `text` at or before `at`.
+pub fn floor(text: str, at: u64) -> u64 {
+    let out = std.num.min(at, text.len)
+    while out > 0 && out < text.len && std.text.byte(text, out) & 0xc0 == 0x80 { out -= 1 }
+    out
+}
+
+/// How `text` indents: by tabs when most indented lines do, else by its smallest step.
+priv fn indent_of(text: str, usual: u64) -> editor.Indent {
+    let (tabs, spaces, step): (u64, u64, u64) = (0, 0, 8)
+    let start: u64 = 0
+    while start < text.len {
+        let len = std.bytes.find_byte_opt(text[start..], '\n') ?? text.len - start
+        let line = text[start..start + len]
+        start += len + 1
+        let width: u64 = 0
+        while width < line.len && std.text.byte(line, width) == ' ' { width += 1 }
+        if line.starts_with("\t") {
+            tabs += 1
+        } else if width > 1 && width < line.len {
+            spaces += 1
+            step = std.num.min(step, width)
+        }
+    }
+    if tabs > spaces { .Tabs } else if spaces > 0 { .Spaces { n: step } } else { .Spaces { n: usual } }
+}
+
+pub fn is_markdown(path: str) -> bool {
+    let ending = std.text.rsplit_once(path, ".") ?? return false
+    std.text.ascii_lower_str(ending.after) is "md" | "markdown" | "mdown" | "mkd"
+}

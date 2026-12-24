@@ -1,0 +1,152 @@
+/// What can be done with a tab.
+namespace beak
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Close
+    CloseOthers
+    CloseRight
+    CloseSaved
+    CloseAll
+    /// The next file opened with one click doesn't take its place.
+    Keep
+    ShowInTree
+    /// Shows the file on the other side too.
+    Split
+    Move
+    Window
+    /// Returns all tabs to the window that this one belongs to.
+    Back
+    File { what: Deed }
+}
+
+priv struct Choice { act: Act, title: str, keys: str }
+
+/// The menu of a tab, in groups.
+priv fn tab_choices() -> Vec<Vec<Choice>> {
+    [
+        [
+            Choice { act: .Close, title: "Close", keys: "mod+w" }
+            Choice { act: .CloseOthers, title: "Close Others", keys: "mod+alt+t" }
+            Choice { act: .CloseRight, title: "Close to the Right", keys: "" }
+            Choice { act: .CloseSaved, title: "Close Saved", keys: "" }
+            Choice { act: .CloseAll, title: "Close All", keys: "" }
+        ]
+        [
+            Choice { act: .File { what: .Copy }, title: "Copy Path", keys: "mod+alt+c" }
+            Choice { act: .File { what: .CopyRelative }, title: "Copy Relative Path", keys: "mod+alt+shift+c" }
+        ]
+        [
+            Choice { act: .File { what: .Rename }, title: "Rename…", keys: "f2" }
+            Choice { act: .File { what: .Reveal }, title: "Reveal in Finder", keys: "mod+alt+r" }
+            Choice { act: .ShowInTree, title: "Show in File Tree", keys: "" }
+            Choice { act: .File { what: .History }, title: "File History", keys: "" }
+        ]
+        [Choice { act: .Keep, title: "Keep Open", keys: "" }]
+        [
+            Choice { act: .Split, title: "Split Right", keys: "mod+\\" }
+            Choice { act: .Move, title: "Move to the Other Side", keys: "" }
+            Choice { act: .Window, title: "Move to New Window", keys: "" }
+            Choice { act: .Back, title: "Move All Back to Main Window", keys: "" }
+        ]
+    ]
+}
+
+/// What the menu at the mouse is about.
+pub enum Subject {
+    Tab { path: str, acts: Vec<Option<Act>> }
+    /// A row of the tree, or the folder itself if that is empty.
+    Row { id: str, deeds: Vec<Option<Deed>> }
+}
+
+/// Closes a tab, asking first if it is unsaved.
+pub fn Window.close_tab(mut s: Window, path: str, mut tx: Tx) needs { Machine } { s.close_tabs([path.clone()], mut tx) }
+
+priv fn Window.close_tabs(mut s: Window, move paths: Vec<str>, mut tx: Tx) needs { Machine } {
+    // The other side keeps the text.
+    let lost = paths.filter { p => !s.beside.any({ b => b.has(p) }) }
+    s.leave(lost, .Close { paths }, mut tx)
+}
+
+/// The tabs that `act` on the one of `path` closes.
+priv fn Window.to_close(s: Window, act: Act, path: str) -> Vec<str> {
+    let at = s.pane.find(path) ?? 0
+    let out: Vec<str> = []
+    for i in 0..s.pane.open.len() {
+        let p = s.pane.open[i].path
+        let closes = match act {
+            .Close => i == at
+            .CloseOthers => i != at
+            .CloseRight => i > at
+            .CloseSaved => !s.edits.is_unsaved(p)
+            .CloseAll => true
+            _ => false
+        }
+        if closes { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Whether `act` would do anything to the tab of `path`.
+pub fn Window.can(s: Window, act: Act, path: str) -> bool {
+    match act {
+        .Keep => s.pane.open.any { b => b.path == path && b.preview }
+        .Split => true
+        // Alone, it has one already.
+        .Window => !s.is_small() || !s.beside.is_empty() || s.pane.open.len() > 1
+        .Move => !s.beside.is_empty() || s.pane.open.len() > 1
+        .ShowInTree | .File { what: .Rename } => s.lists(path)
+        .File { what: .History } => s.edits.git && s.lists(path)
+        .File { .. } => !is_untitled(path)
+        _ => !s.to_close(act, path).is_empty()
+    }
+}
+
+pub fn Window.tab_menu(mut s: Window, path: str, mut tx: Tx) {
+    let items: Vec<Entry> = []
+    let acts: Vec<Option<Act>> = []
+    for group in tab_choices() {
+        if !items.is_empty() { items.push(Entry { title: "", keys: "" }); acts.push(.None) }
+        for c in group {
+            if c.act is .Back && !s.is_small() { continue }
+            items.push(Entry { title: c.title.clone(), keys: c.keys.clone(), enabled: s.can(c.act, path) })
+            acts.push(.Some(c.act))
+        }
+    }
+    tx.wish(.Popup { subject: .Tab { path: path.clone(), acts }, items })
+}
+
+/// Does what was chosen from a menu at the mouse.
+pub fn Window.chosen(mut s: Window, subject: Subject, at: u64, mut tx: Tx) needs { Machine } {
+    match subject {
+        .Tab { path, acts } => if at < acts.len() && acts[at] is .Some(act) { s.on_tab(act, path, mut tx) }
+        .Row { id, deeds } => if at < deeds.len() && deeds[at] is .Some(deed) { s.on_deed(deed, id, mut tx) }
+    }
+}
+
+/// Does this with the tab that is open.
+pub fn Window.on_open_tab(mut s: Window, act: Act, mut tx: Tx) needs { Machine } {
+    if s.screen is .Changes { return }
+    if s.pane.path() is .Some(path) { s.on_tab(act, path, mut tx) }
+}
+
+pub fn Window.on_tab(mut s: Window, act: Act, path: str, mut tx: Tx) needs { Machine } {
+    if act is .ShowInTree && s.ask_owner(.Tab { act, path: path.clone() }, mut tx) { return }
+    match act {
+        .Back => s.return_tabs(mut tx)
+        .File { what } => s.on_file(what, path, mut tx)
+        .Keep => if s.pane.find(path) is .Some(i) { s.pane.open[i].preview = false }
+        .ShowInTree => {
+            s.sidebar_open = true
+            s.show(.Files, mut tx)
+            s.show_in_tree(path)
+        }
+        .Split | .Move => {
+            let to: Target = if s.beside.is_empty() { .Side { right: true } } else { .In { side: s.beside[0].id, at: .None } }
+            let from = s.pane.id
+            s.send_tab(path, from, to, act is .Split, mut tx)
+        }
+        .Window => s.tab_to_window(path, .None, mut tx)
+        _ => { let paths = s.to_close(act, path); s.close_tabs(move paths, mut tx) }
+    }
+}

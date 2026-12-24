@@ -1,0 +1,208 @@
+/// The text of every file that was opened for editing, wherever it is edited.
+namespace beak
+
+pub struct Edits {
+    /// Empty while no folder is open.
+    pub root: str = ""
+    /// Whether `root` is a Git repository.
+    pub git: bool = false
+    /// Sorted by path.
+    priv drafts: Vec<Draft> = []
+    pub ask: Option<Ask> = .None
+}
+
+priv struct Draft {
+    path: str
+    /// The text the file on disk is known to hold.
+    disk: str
+    /// The text that is not saved yet.
+    unsaved: Option<str> = .None
+}
+
+/// A dialog waiting for an answer.
+pub enum Ask {
+    /// Going on would lose the edits to these files.
+    Unsaved { paths: Vec<str>, then: Then }
+    /// These files changed on disk after they were loaded.
+    Changed { paths: Vec<str>, then: Then }
+    /// This would throw away changes for good.
+    Discard { op: repo.Op }
+    Replace { what: repo.Replace }
+    Notice { title: str, message: str }
+    /// How far updating has come.
+    Update
+}
+
+/// What to do once a question is settled.
+pub enum Then {
+    Stay
+    /// Close these tabs.
+    Close { paths: Vec<str> }
+    CloseWindow
+    Quit
+    /// Open this folder in place of the one that is.
+    Folder { path: str }
+    Run { op: repo.Op }
+}
+
+/// Whether going on this way gives up what the window shows.
+pub fn Then.leaves(t: Then) -> bool { t is .Quit | .CloseWindow | .Folder { .. } }
+
+/// The whole path of what is at `path` in `root`.
+pub fn whole(root: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { std.path.join(root, path) } }
+
+pub fn Edits.has_folder(e: Edits) -> bool { !e.root.is_empty() }
+
+/// Where the draft of `path` is, or would be.
+priv fn Edits.at(e: Edits, path: str) -> (u64, bool) {
+    let (low, high): (u64, u64) = (0, e.drafts.len())
+    while low < high {
+        let mid = (low + high) / 2
+        match e.drafts[mid].path.cmp(path) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return (mid, true)
+        }
+    }
+    (low, false)
+}
+
+pub fn Edits.forget(mut e: Edits, path: str) {
+    let (at, there) = e.at(path)
+    if there { let _ = e.drafts.try_remove(at) }
+}
+
+/// Follows a file or folder that is called `new` now.
+pub fn Edits.moved(mut e: Edits, old: str, new: str) {
+    for d in mut e.drafts { if after_move(d.path, old, new) is .Some(path) { d.path = path } }
+    e.drafts.sort_by { a, b => a.path.cmp(b.path) }
+    // One that was moved over another takes its place.
+    e.drafts.dedup_by { a, b => a.path == b.path }
+}
+
+/// The unsaved text of the file at `path`.
+pub fn Edits.draft(e: Edits, path: str) -> Option<view str> from { e } {
+    let (at, there) = e.at(path)
+    if !there { return .None }
+    match e.drafts[at].unsaved { .Some(text) => .Some(text[..]), .None => .None }
+}
+
+pub fn Edits.is_unsaved(e: Edits, path: str) -> bool {
+    let (at, there) = e.at(path)
+    there && e.drafts[at].unsaved is .Some(_)
+}
+
+pub fn Edits.unsaved(e: Edits) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in e.drafts { if d.unsaved is .Some(_) { out.push(d.path.clone()) } }
+    out
+}
+
+/// Whether `paths` are the files with unsaved text, which tells that without copying any.
+pub fn Edits.unsaved_are(e: Edits, paths: Vec<str>) -> bool {
+    let next: u64 = 0
+    for d in e.drafts {
+        if d.unsaved is .None { continue }
+        if next == paths.len() || paths[next] != d.path { return false }
+        next += 1
+    }
+    next == paths.len()
+}
+
+/// A file with unsaved text: its path, the text on disk that it goes back to, and its own.
+pub struct Kept { pub path: str, pub disk: str, pub text: str }
+
+pub fn Edits.drafts(e: Edits) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for d in e.drafts { if d.unsaved is .Some(text) { out.push(Kept { path: d.path.clone(), disk: d.disk.clone(), text: text.clone() }) } }
+    out
+}
+
+/// The text that the file at `path` is known to hold on disk.
+pub fn Edits.disk(e: Edits, path: str) -> Option<view str> from { e } {
+    let (at, there) = e.at(path)
+    if there { .Some(e.drafts[at].disk[..]) } else { .None }
+}
+
+/// The text a file has here, saved or not.
+pub fn Edits.text(e: Edits, path: str) -> Option<view str> from { e } {
+    let (at, there) = e.at(path)
+    if !there { return .None }
+    match e.drafts[at].unsaved { .Some(text) => .Some(text[..]), .None => .Some(e.drafts[at].disk[..]) }
+}
+
+/// Takes in the files as they are on disk now, keeping what is unsaved.
+pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) {
+    for c in snapshot.changes {
+        if c.staged { continue }
+        // Something else wrote the same text.
+        let (at, there) = e.at(c.path)
+        if there && e.drafts[at].unsaved is .Some(text) && text == c.new {
+            e.drafts[at].disk = c.new.clone()
+            e.drafts[at].unsaved = .None
+        }
+    }
+    e.drafts.retain { d => d.unsaved is .Some(_) }
+}
+
+/// Notes the text on disk of a file about to be edited.
+pub fn Edits.opened(mut e: Edits, path: str, text: str) {
+    let (at, there) = e.at(path)
+    if there {
+        if e.drafts[at].unsaved is .Some(_) || e.drafts[at].disk == text { return }
+        e.drafts[at].disk = text.clone()
+        return
+    }
+    let _ = try e.drafts.insert(at, Draft { path: path.clone(), disk: text.clone() })
+}
+
+pub fn Edits.changed(mut e: Edits, path: str, move text: str) {
+    let (at, there) = e.at(path)
+    if there { e.drafts[at].unsaved = if text == e.drafts[at].disk { .None } else { .Some(text) } }
+}
+
+pub fn Edits.refuse(mut e: Edits, path: str, why: str) {
+    e.ask = .Some(.Notice { title: "Can’t edit this file", message: "$path is read-only here because $why." })
+}
+
+/// `paths`, one on each line, or the first of them when there are many.
+pub fn some(paths: Vec<str>) -> str {
+    let most: u64 = 12
+    let out = ""
+    for i in 0..std.num.min(paths.len(), most) {
+        if i > 0 { out.push("\n") }
+        out.push(shown(paths[i]))
+    }
+    if paths.len() > most { out.push("\nand ${paths.len() - most} more") }
+    out
+}
+
+/// What became of saving some files.
+pub struct Saved {
+    pub any: bool = false
+    /// These were written by something else meanwhile.
+    pub changed: Vec<str> = []
+    /// What went wrong, one on each line.
+    pub failed: str = ""
+}
+
+/// Writes those of `paths` that are unsaved. With `over`, replaces files that changed on disk too.
+pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { repo.Machine } {
+    let out = Saved {}
+    for path in paths {
+        let (at, there) = e.at(path)
+        if !there { continue }
+        let .Some(text) = std.mem.take(mut e.drafts[at].unsaved) else { continue }
+        let expected: Option<str> = if over { .None } else { .Some(e.drafts[at].disk.clone()) }
+        let kept = try { repo.save(whole(e.root, path), expected, text)?; true } catch {
+            repo.SaveError.Changed => { out.changed.push(path.clone()); false }
+            repo.SaveError.Failed { why } => {
+                if !out.failed.is_empty() { out.failed.push("\n") }
+                out.failed.push("$path: ${why.text}")
+                false
+            }
+        }
+        if kept { e.drafts[at].disk = text; out.any = true } else { e.drafts[at].unsaved = .Some(text) }
+    }
+    out
+}
