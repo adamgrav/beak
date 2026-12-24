@@ -69,6 +69,10 @@ app:
     fi
     /usr/bin/codesign "$@" "$app"
 
+# Build the disk image that people download, as target/Beak-VERSION.dmg
+dmg: app
+    scripts/dmg/build.sh
+
 # Install Beak.app, and the beak command in a folder on the PATH
 install bin="/usr/local/bin": app
     #!/bin/sh
