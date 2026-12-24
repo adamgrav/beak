@@ -5,7 +5,7 @@ use rune_kit::diff::DiffMode;
 use crate::buffers::As;
 use crate::edit::{Ask, Then};
 use crate::entries::Entry;
-use crate::{Screen, State};
+use crate::{Screen, State, settings};
 
 struct Command {
     menu: &'static str,
@@ -32,7 +32,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 40] = [
+static COMMANDS: [Command; 48] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -88,6 +88,13 @@ static COMMANDS: [Command; 40] = [
             _ => s.close_window(tx),
         }
     }),
+    command(
+        "File",
+        "Reopen Closed Tab",
+        "mod+shift+t",
+        State::reopen_tab,
+    ),
+    command("File", "Settings\u{2026}", "mod+,", State::open_settings),
     command("File", "Close Window", "mod+shift+w", State::close_window),
     command("Edit", "Find", "mod+f", State::open_find),
     command("Edit", "Find Next", "mod+g", |s, tx| s.find_next(true, tx)),
@@ -102,6 +109,12 @@ static COMMANDS: [Command; 40] = [
     command("Edit", "Go to Line\u{2026}", "ctrl+g", |s, _| {
         s.open_palette(":");
     }),
+    command(
+        "Edit",
+        "Comment or Uncomment Lines",
+        "mod+/",
+        State::toggle_comment,
+    ),
     command("Edit", "Next Change", "alt+f5", |s, tx| {
         s.step_change(true, tx);
     }),
@@ -127,6 +140,19 @@ static COMMANDS: [Command; 40] = [
             let page = shown == Some(As::Page);
             s.show_as(if page { As::Source } else { As::Page }, tx);
         }
+    }),
+    command("View", "Next Tab", "ctrl+tab", |s, tx| s.step_tab(true, tx)),
+    command("View", "Previous Tab", "ctrl+shift+tab", |s, tx| {
+        s.step_tab(false, tx)
+    }),
+    command("View", "Zoom In", "mod+=", |_, _| {
+        settings::set_zoom(Some(true))
+    }),
+    command("View", "Zoom Out", "mod+-", |_, _| {
+        settings::set_zoom(Some(false))
+    }),
+    command("View", "Actual Size", "mod+0", |_, _| {
+        settings::set_zoom(None)
     }),
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {
         s.sidebar.toggle();

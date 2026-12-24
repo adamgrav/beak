@@ -16,7 +16,7 @@ use rune_kit::Kit;
 
 use crate::edit::Ask;
 use crate::theme::{BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{State, icons};
+use crate::{State, icons, settings};
 use keys::Mouse;
 use session::{Session, Size};
 
@@ -74,8 +74,8 @@ impl Terminals {
 
 /// The cell at `x`, `y`, and which half of it.
 fn cell(x: f32, y: f32, size: Size) -> (usize, usize, Side) {
-    let column = ((x - PAD) / screen::CELL_W).max(0.0);
-    let line = (y.max(0.0) / screen::LINE_H) as usize;
+    let column = ((x - PAD) / settings::char_w()).max(0.0);
+    let line = (y.max(0.0) / settings::cell_h()) as usize;
     let side = if column.fract() < 0.5 {
         Side::Left
     } else {
@@ -277,7 +277,7 @@ impl State {
 
     fn terminal_wheel(&mut self, ev: &WheelEvent) {
         let t = &mut self.terminals;
-        t.wheel += ev.dy / screen::LINE_H;
+        t.wheel += ev.dy / settings::cell_h();
         let lines = t.wheel.trunc();
         t.wheel -= lines;
         let lines = lines as i32;
@@ -478,8 +478,8 @@ pub fn panel(s: &State, height: f32, k: &Kit) -> El {
         })
         .on_layout(|s: &mut State, [_, _, w, h]| {
             let size = Size {
-                columns: (((w - 2.0 * PAD) / screen::CELL_W) as usize).max(2),
-                lines: ((h / screen::LINE_H) as usize).max(1),
+                columns: (((w - 2.0 * PAD) / settings::char_w()) as usize).max(2),
+                lines: ((h / settings::cell_h()) as usize).max(1),
             };
             s.size_terminals(size);
         });

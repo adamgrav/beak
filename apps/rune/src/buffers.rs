@@ -12,7 +12,7 @@ use crate::edit::{Edits, Then, dot};
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, cells, gutter, icons, lang, live, markdown, pictures};
+use crate::{Screen, State, cells, gutter, icons, lang, live, markdown, pictures, settings};
 
 pub const TABS_H: f32 = 36.0;
 
@@ -114,16 +114,16 @@ impl Buffer {
         // A few lines down from the top, for some context.
         let above = line.saturating_sub(6) as f32;
         self.scroll
-            .set_scroll_offset([0.0, above * theme::CODE_LINE_H]);
+            .set_scroll_offset([0.0, above * settings::line_h()]);
     }
 
     /// Scrolls to `range` if it is out of sight in a `view` this wide and high.
     pub fn reveal(&self, range: Range<usize>, view: [f32; 2], tx: &mut Tx) {
         let before = &self.edit.text[..range.start];
-        let y = before.matches('\n').count() as f32 * theme::CODE_LINE_H;
+        let y = before.matches('\n').count() as f32 * settings::line_h();
         let [_, top] = self.scroll.scroll_offset();
         // The find bar may cover the first lines.
-        let margin = 2.0 * theme::CODE_LINE_H;
+        let margin = 2.0 * settings::line_h();
         if (y < top + margin && top > 0.0) || y + margin > top + view[1] {
             let y = (y - view[1] / 2.0).max(0.0);
             tx.scroll_to_instant(self.scroll_key(), 0.0, y);
@@ -135,7 +135,7 @@ impl Buffer {
                 .sum::<f32>()
         };
         let line = before.rfind('\n').map_or(0, |i| i + 1);
-        let to = columns(&self.edit.text[line..range.end]) * theme::CODE_CHAR_W;
+        let to = columns(&self.edit.text[line..range.end]) * settings::char_w();
         // As far to the left as shows it.
         let x = if to + 80.0 > view[0] {
             to + 160.0 - view[0]
@@ -178,7 +178,7 @@ fn indent(text: &str) -> IndentStyle {
     } else if spaces > 0 {
         IndentStyle::Spaces(step.min(8))
     } else {
-        IndentStyle::Spaces(4)
+        IndentStyle::Spaces(settings::tab_width())
     }
 }
 
@@ -188,6 +188,8 @@ pub struct Buffers {
     pub active: usize,
     /// The files shown last, the latest first.
     pub recent: Vec<String>,
+    /// The tabs that were closed, the last one last.
+    closed: Vec<String>,
     pub marks: Marks,
     /// How much of a file shows, as last drawn.
     pub view: Cell<[f32; 2]>,
@@ -259,6 +261,10 @@ impl Buffers {
             return;
         };
         self.open.remove(i);
+        if !is_untitled(path) {
+            self.closed.retain(|p| p != path);
+            self.closed.push(path.to_owned());
+        }
         let active = if i < self.active || self.active == self.open.len() {
             self.active.saturating_sub(1)
         } else {
@@ -382,6 +388,32 @@ impl State {
                 self.start_search();
             }
         }
+    }
+
+    /// Opens the tab again that was closed last, of those whose file is still there.
+    pub fn reopen_tab(&mut self, tx: &mut Tx) {
+        while let Some(path) = self.buffers.closed.pop() {
+            if !self.buffers.has(&path) && self.edits.root.join(&path).is_file() {
+                self.open(&path, None, true, tx);
+                return;
+            }
+        }
+    }
+
+    /// Goes to the tab beside the open one, and from the last to the first.
+    pub fn step_tab(&mut self, forward: bool, tx: &mut Tx) {
+        let count = self.buffers.open.len();
+        if self.screen == Screen::Changes {
+            self.show(Screen::Files, tx);
+        } else if count > 1 {
+            let step = if forward { 1 } else { count - 1 };
+            self.buffers
+                .activate((self.buffers.active + step) % count, tx);
+        }
+        if let Some(path) = self.buffers.current().map(|b| b.path.clone()) {
+            self.explorer.reveal(&path, tx);
+        }
+        self.focus_editor(tx);
     }
 
     /// Closes a tab, asking first if it is unsaved.

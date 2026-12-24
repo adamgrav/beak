@@ -11,10 +11,8 @@ use rune_kit::{Button, ButtonVariant, GutterEvent, GutterLineFill, GutterPhase, 
 use crate::blocks::{self, Block};
 use crate::buffers::{As, Buffer};
 use crate::table::difference;
-use crate::theme::{
-    self, ADDED, CODE_LINE_H, DELETED, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex,
-};
-use crate::{Screen, State, icons, lang};
+use crate::theme::{self, ADDED, DELETED, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::{Screen, State, icons, lang, settings};
 
 /// How many of the old lines show without scrolling.
 const MOST: usize = 12;
@@ -247,7 +245,7 @@ pub fn peek(s: &State, b: &Buffer, height: f32, k: &Kit) -> Option<El> {
                 .on_press(|s: &mut State, _: &mut Tx| s.peek = None)
                 .child(icon(&icons::CLOSE, 16.0).color(hex(MUTED))),
         );
-    let shown = old.len().min(MOST) as f32 * CODE_LINE_H;
+    let shown = old.len().min(MOST) as f32 * settings::line_h();
     let lines = (!old.is_empty()).then(|| {
         col()
             .key("old")
@@ -264,7 +262,7 @@ pub fn peek(s: &State, b: &Buffer, height: f32, k: &Kit) -> Option<El> {
             )
     });
     let high = 36.0 + if old.is_empty() { 0.0 } else { shown + 12.0 };
-    let below = marked(block).end as f32 * CODE_LINE_H - b.scroll.scroll_offset()[1];
+    let below = marked(block).end as f32 * settings::line_h() - b.scroll.scroll_offset()[1];
     // Below the block if there is room for it, or else at the bottom.
     let top = below.min(height - high - 12.0).max(0.0);
     Some(

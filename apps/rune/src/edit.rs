@@ -290,6 +290,9 @@ impl State {
         } else {
             self.go_on(then, tx);
         }
+        if saved && self.edits.ask.is_none() {
+            self.read_settings();
+        }
     }
 
     /// Goes on with `then`, asking first if that would lose edits to any of `paths`.

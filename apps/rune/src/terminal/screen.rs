@@ -7,11 +7,8 @@ use rune::{Color, El, Span, col, rich, row, text};
 use rune_kit::Kit;
 
 use super::session::Session;
-use crate::theme::{self, CODE_CHAR_W, PANEL, hex};
-
-/// Low enough that lines drawn with characters meet.
-pub const LINE_H: f32 = 17.0;
-pub const CELL_W: f32 = CODE_CHAR_W;
+use crate::settings;
+use crate::theme::{self, PANEL, hex};
 
 const FOREGROUND: &str = "#bcbcbc";
 /// Those of `pierre-dark`, but for the bright black: there it is the background, and shells write
@@ -145,12 +142,12 @@ fn draw_run(run: &Run, y: f32, k: &Kit) -> Option<El> {
         }
     }
     let mut font = theme::code_font(k);
-    font.line_height = LINE_H;
+    font.line_height = settings::cell_h();
     let mut el = rich(content.to_owned(), spans)
         .font(font)
         .color(first.color)
         .nowrap()
-        .absolute(run.column as f32 * CELL_W, y);
+        .absolute(run.column as f32 * settings::char_w(), y);
     if !strikes.is_empty() {
         el = el.strikes(strikes);
     }
@@ -227,16 +224,16 @@ pub fn draw(session: &Session, focused: bool, preedit: &str, k: &Kit) -> El {
     drop(term);
 
     let mut out = col()
-        .w(session.size.columns as f32 * CELL_W)
-        .h(session.size.lines as f32 * LINE_H);
+        .w(session.size.columns as f32 * settings::char_w())
+        .h(session.size.lines as f32 * settings::cell_h());
     for (i, line) in lines.iter().enumerate() {
-        let y = i as f32 * LINE_H;
+        let y = i as f32 * settings::cell_h();
         for (from, to, color) in &line.fills {
             out = out.child(
                 row()
-                    .absolute(*from as f32 * CELL_W, y)
-                    .w((to - from) as f32 * CELL_W)
-                    .h(LINE_H)
+                    .absolute(*from as f32 * settings::char_w(), y)
+                    .w((to - from) as f32 * settings::char_w())
+                    .h(settings::cell_h())
                     .fill(*color),
             );
         }
@@ -246,14 +243,17 @@ pub fn draw(session: &Session, focused: bool, preedit: &str, k: &Kit) -> El {
     }
     let line = cursor.line.0 + scrolled;
     if (0..session.size.lines as i32).contains(&line) {
-        let (x, y) = (cursor.column.0 as f32 * CELL_W, line as f32 * LINE_H);
-        let width = cursor_width as f32 * CELL_W;
+        let (x, y) = (
+            cursor.column.0 as f32 * settings::char_w(),
+            line as f32 * settings::cell_h(),
+        );
+        let width = cursor_width as f32 * settings::char_w();
         let color = hex(FOREGROUND);
         let caret = match shape {
             CursorShape::Beam => row().w(1.5).fill(color),
             CursorShape::Underline => row().w(width).child(
                 row()
-                    .absolute(0.0, LINE_H - 2.0)
+                    .absolute(0.0, settings::cell_h() - 2.0)
                     .w(width)
                     .h(2.0)
                     .fill(color),
@@ -261,14 +261,14 @@ pub fn draw(session: &Session, focused: bool, preedit: &str, k: &Kit) -> El {
             CursorShape::HollowBlock => row().w(width).border(1.0, color),
             CursorShape::Block | CursorShape::Hidden => row().w(width),
         };
-        let mut caret = caret.key("caret").absolute(x, y).h(LINE_H);
+        let mut caret = caret.key("caret").absolute(x, y).h(settings::cell_h());
         if focused {
             caret = caret.ime_cursor();
         }
         out = out.child(caret);
         if !preedit.is_empty() {
             let mut font = theme::code_font(k);
-            font.line_height = LINE_H;
+            font.line_height = settings::cell_h();
             out = out.child(
                 text(preedit.to_owned())
                     .font(font)

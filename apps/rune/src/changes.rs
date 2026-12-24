@@ -12,12 +12,11 @@ use rune_kit::diff::{
 use crate::theme::{
     self, ADDED, BG, DELETED, EMPTY_GUTTER, FAINT, MODIFIED, MUTED, SEPARATOR, STRIPE, TEXT, hex,
 };
-use crate::{State, blocks, edit, icons, pages, pictures};
+use crate::{State, blocks, edit, icons, pages, pictures, settings};
 
 const INSET: f32 = 8.0;
 const RADIUS: f32 = 6.0;
 const LINE: f32 = 2.0;
-const LINE_H: f32 = theme::CODE_LINE_H;
 const BAR_H: f32 = 32.0;
 /// How many lines a press on a fold bar opens, as Rune's own does.
 const STEP: u32 = 20;
@@ -291,7 +290,7 @@ fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
         .absolute(0.0, 0.0)
         .sticky_left(0.0)
         .w_full()
-        .h(LINE_H)
+        .h(settings::line_h())
         .a11y_hidden();
     let over = if split {
         let half = |side: Side| {
@@ -342,7 +341,7 @@ fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
 /// Diagonal stripes 8 points apart, which carry on from one line to the next.
 fn stripes(index: usize) -> El {
     const PITCH: f32 = 8.0;
-    let phase = (index as f32 * LINE_H) % PITCH;
+    let phase = (index as f32 * settings::line_h()) % PITCH;
     canvas_with(move |[w, h], _| {
         // A stripe is one point thick, so this wide along the row's edge.
         let thick = std::f32::consts::SQRT_2;

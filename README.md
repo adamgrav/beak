@@ -58,6 +58,11 @@ just bench ~/some/repo
 | Cmd-J, Cmd-Shift-J | Show or hide the terminal, open another one |
 | Cmd-S, Cmd-Shift-S, Cmd-Option-S | Save the file being edited, under another name, or all of them |
 | Cmd-W, Cmd-Shift-W | Close the tab, the window |
+| Cmd-Shift-T | Open the tab again that was closed last |
+| Ctrl-Tab, Ctrl-Shift-Tab | Next tab, previous one |
+| Cmd-/ | Comment or uncomment lines |
+| Cmd-Plus, Cmd-Minus, Cmd-0 | Show everything larger, smaller, at its usual size |
+| Cmd-, | Settings |
 | Cmd-Enter | Commit, in the message box |
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
@@ -114,6 +119,22 @@ find one: repositories that lie beside those you opened are found as well, and s
 as `~/notes`. Return opens it, and Cmd-Return opens it in a new window.
 
 The list is in `~/Library/Application Support/Beak/folders`.
+
+## Settings
+
+Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
+
+```json
+{
+  "font": "JetBrains Mono",
+  "size": 13,
+  "tabWidth": 4
+}
+```
+
+`font` and `size` are for code and the terminal; an empty `font` is the usual one. `tabWidth` is how
+many spaces Tab inserts in a file that doesn't show its own indentation. Tab characters always look
+four wide, a limit in Rune.
 
 ## Quitting
 

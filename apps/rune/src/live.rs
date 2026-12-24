@@ -19,12 +19,14 @@ use crate::buffers::Buffer;
 use crate::cells::{self, Place};
 use crate::files::shown;
 use crate::markdown::{self, BOX, OUTLINE, QUOTE, WIDTH, front_matter, without_html};
-use crate::theme::{self, BG, CODE_CHAR_W, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{As, State};
 
 const CODE_BG: &str = "#262626";
 const PAD: f32 = 12.0;
 const SIZE: f32 = 14.0;
+/// How wide a character is before the text of a list item.
+const CHAR_W: f32 = 7.8;
 const LINE_H: f32 = 23.0;
 /// How far each list is set in, up to its text.
 const INDENT: f32 = 32.0;
@@ -720,7 +722,7 @@ impl Reader<'_> {
         let task = task.map(|t| t.range.clone()).find(|t| t.start == end);
         let tasked = task.is_some();
         let tall = 13.0 * (LINE_H + ITEM_GAP) / LINE_H;
-        let char_w = CODE_CHAR_W / 13.0;
+        let char_w = CHAR_W / 13.0;
         let mut width = char_w * (13.0 * (m.end - m.at - 1) as f32 + tall);
         self.style(&(at..end), |s| s.mono().size(13.0).color(hex(MUTED)));
         if let Some(task) = task {

@@ -5,6 +5,7 @@ mod buffers;
 mod cells;
 mod changes;
 mod commands;
+mod comment;
 mod diff_find;
 mod edit;
 mod entries;
@@ -23,6 +24,7 @@ mod pictures;
 mod prose;
 mod replace;
 mod search;
+mod settings;
 mod sidebar;
 mod source;
 mod start;
@@ -426,12 +428,15 @@ fn branch(s: &State, k: &Kit) -> Option<El> {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit();
+    let zoom = settings::zoom();
+    cx.zoom(zoom);
     s.keep_soon();
     let bar = row()
         .key("bar")
         .w_full()
         .h(BAR_H)
-        .pl(84.0)
+        // Past the buttons of the window, which stay as large as they are.
+        .pl(84.0 / zoom.min(1.0))
         .pr(10.0)
         .gap(10.0)
         .items_center()
@@ -547,6 +552,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
         on_key: Some(commands::on_key),
         setup: Some(|s: &mut State, waker| {
             s.start(waker);
+            s.read_settings();
             for found in OTHERS.take() {
                 open_as(found.kept.folder(), Some(found));
             }

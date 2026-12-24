@@ -1,9 +1,11 @@
 //! `pierre-dark`, as Rune's kit, diff and syntax colours.
 use rune::Color;
-use rune::tok::{Family, TextStyle};
+use rune::tok::TextStyle;
 use rune_kit::Kit;
 use rune_kit::diff::DiffLook;
 use rune_kit::syntax::{Syntax, SyntaxTheme};
+
+use crate::settings;
 
 pub const BG: &str = "#0a0a0a";
 pub const PANEL: &str = "#171717";
@@ -17,9 +19,6 @@ pub const SEPARATOR: &str = "#2b2b2b";
 pub const RENAMED: &str = "#ffd452";
 pub const EMPTY_GUTTER: &str = "#141414";
 pub const STRIPE: &str = "#1d1d1d";
-
-pub const CODE_LINE_H: f32 = 20.0;
-pub const CODE_CHAR_W: f32 = 7.8;
 
 pub fn hex(s: &str) -> Color {
     rune::hex(s).expect("a valid colour")
@@ -48,12 +47,7 @@ pub fn strong(k: &Kit) -> TextStyle {
 }
 
 pub fn code_font(k: &Kit) -> TextStyle {
-    TextStyle {
-        size: 13.0,
-        line_height: CODE_LINE_H,
-        family: Family::Mono,
-        ..k.ty.ui
-    }
+    settings::code_font(k.ty.ui)
 }
 
 /// The colours `@pierre/diffs` mixes from `pierre-dark`, worked out in Lab as its CSS does.
