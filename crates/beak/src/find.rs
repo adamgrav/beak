@@ -340,6 +340,7 @@ pub fn expander(open: bool, toggle: fn(&mut State)) -> El {
 fn replace_row(s: &State, k: &Kit) -> El {
     let any = !s.buffers.marks.hits.is_empty();
     let field = TextInput::new(&s.find.with)
+        .caret_blink(s.caret.blinks())
         .label("Replace with")
         .placeholder("Replace")
         .width(None)

@@ -1079,7 +1079,7 @@ pub fn view(s: &State, p: &Buffers, b: &Buffer, height: f32, k: &Kit) -> El {
     });
     // Rune goes through all that the field has with each thing it is given, so what takes longest,
     // the spans, is last.
-    let area = text_input(&b.edit, style);
+    let area = text_input(&b.edit, style).caret_blink(s.caret.blinks());
     let rooms = page.rooms.iter().filter(|r| !covered(r.at.max(1) - 1));
     let area = rooms.fold(area, |area, room| {
         let line = room.rule.then(|| {

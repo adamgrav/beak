@@ -499,6 +499,7 @@ fn result(s: &State, i: usize, k: &Kit) -> El {
 /// The field for the replacement.
 fn with(s: &State, k: &Kit) -> El {
     TextInput::new(&s.search.with)
+        .caret_blink(s.caret.blinks())
         .label("Replace with")
         .placeholder("Replace")
         .width(None)
@@ -521,6 +522,7 @@ fn with(s: &State, k: &Kit) -> El {
 pub fn sidebar(s: &State, k: &Kit) -> El {
     let search = &s.search;
     let field = TextInput::new(&search.field.edit)
+        .caret_blink(s.caret.blinks())
         .label("Search all files")
         .placeholder("Search")
         .width(None)

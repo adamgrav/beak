@@ -482,6 +482,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     let start = &s.start_page;
     let note = |s: &'static str| text(s).font(k.ty.small).color(hex(MUTED));
     let field = TextInput::new(&start.field)
+        .caret_blink(s.caret.blinks())
         .label("Find a folder")
         .placeholder("Find a folder, or type a path")
         .width(None)

@@ -1,8 +1,57 @@
-//! Typing in several places at once.
-use rune::{Caret, Chord, KeyEvent, TextEdit, Tx};
+//! Where one types: in several places at once, and how that shows.
+use std::time::{Duration, Instant};
+
+use rune::{Caret, Chord, KeyEvent, TextEdit, Tx, WindowEvent};
 
 use crate::buffers::As;
 use crate::{Screen, State};
+
+/// How long the caret goes on blinking after the last key or click. Once nothing is drawn for a
+/// second, macOS takes back about 100 MB that it holds for drawing.
+const BLINKS: Duration = Duration::from_secs(10);
+
+/// Whether the caret has stopped blinking.
+pub struct Rest {
+    used: Instant,
+    rests: bool,
+}
+
+impl Default for Rest {
+    fn default() -> Rest {
+        Rest {
+            used: Instant::now(),
+            rests: false,
+        }
+    }
+}
+
+impl Rest {
+    pub fn saw(&mut self, ev: &WindowEvent) {
+        let used = match ev {
+            WindowEvent::Key(key) => key.pressed,
+            WindowEvent::PointerButton { pressed, .. } => *pressed,
+            WindowEvent::Focused(on) => *on,
+            WindowEvent::Ime(_) => true,
+            _ => false,
+        };
+        if used {
+            self.used = Instant::now();
+        }
+    }
+
+    /// Says whether that changed.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let left = BLINKS.saturating_sub(self.used.elapsed());
+        if !left.is_zero() {
+            tx.wake_after(left);
+        }
+        std::mem::replace(&mut self.rests, left.is_zero()) != left.is_zero()
+    }
+
+    pub fn blinks(&self) -> bool {
+        !self.rests
+    }
+}
 
 /// Where another caret goes.
 #[derive(Clone, Copy, PartialEq)]

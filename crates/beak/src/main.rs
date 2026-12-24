@@ -161,6 +161,7 @@ struct State {
     /// The blocks of each file of the diff.
     blocks: Vec<Vec<blocks::Block>>,
     diff: DiffState,
+    caret: carets::Rest,
     colors: Rc<Colors>,
     edits: Edits,
     sidebar: PaneState,
@@ -228,6 +229,7 @@ impl State {
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
+            caret: carets::Rest::default(),
             colors: Rc::new(Colors::new(Rc::default())),
             edits: Edits::default(),
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
@@ -666,7 +668,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             let any = any | s.poll_updates(tx);
             s.stepping = false;
             s.poll_keeper(tx);
-            let any = any | s.poll_blame();
+            let any = any | s.poll_blame() | s.caret.poll(tx);
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }
@@ -716,6 +718,10 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             }
         })
         .on_key_capture(|s, ev, tx| s.tree_key(ev, tx) || s.caret_key(ev, tx))
+        .on_window_event(|s, ev, _| {
+            s.caret.saw(ev);
+            false
+        })
         .on_open_files(State::open_from_outside)
         .on_placement(|s, placement, _| {
             s.moved(placement);

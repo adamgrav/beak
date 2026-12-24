@@ -463,7 +463,7 @@ const DRAFT: &str = "draft";
 /// A note under its lines, or the field to write one in.
 pub fn under(s: &State, a: &Annotation, k: &Kit) -> El {
     let inside = match &s.review.draft {
-        Some(d) if a.id == DRAFT => composer(d, k),
+        Some(d) if a.id == DRAFT => composer(d, s.caret.blinks(), k),
         _ => {
             let mut notes = s.review.notes.iter();
             match notes.find(|n| a.id == n.id.to_string()) {
@@ -493,9 +493,10 @@ pub fn under(s: &State, a: &Annotation, k: &Kit) -> El {
     }
 }
 
-fn composer(d: &Draft, k: &Kit) -> Vec<El> {
+fn composer(d: &Draft, blinks: bool, k: &Kit) -> Vec<El> {
     let there = !d.note.text.is_empty();
     let area = TextArea::new(&d.edit)
+        .caret_blink(blinks)
         .label("Note")
         .placeholder("What should change here?")
         .width(None)

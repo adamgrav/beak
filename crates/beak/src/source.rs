@@ -413,6 +413,7 @@ fn actions(n: &Node) -> El {
 fn message(s: &State, k: &Kit) -> El {
     let branch = &s.snapshot.branch;
     let area = TextArea::new(&s.source.message)
+        .caret_blink(s.caret.blinks())
         .label("Commit message")
         .placeholder(format!("Message for {branch}"))
         .width(None)

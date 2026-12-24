@@ -508,6 +508,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
     // Only made when it shows: a long text takes a while.
     let code = || {
         CodeEditor::new(&b.edit)
+            .caret_blink(s.caret.blinks())
             .label(shown(&b.path).to_owned())
             .language_opt(lang::of(&b.path, &b.edit.text).map(str::to_owned))
             .syntax_theme(theme::syntax(k))

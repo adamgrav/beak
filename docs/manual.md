@@ -231,6 +231,9 @@ Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
 with many weights only regular and semibold are used. `tabWidth` is how many spaces Tab inserts in a
 file that doesn't show its own indentation. Tab characters always look four wide, a limit in Rune.
 
+In most fields the caret stops blinking ten seconds after the last key or click, which lets macOS take
+back memory. The find bar and text edited within the diff take a minute.
+
 ## Quitting and closing
 
 Quitting asks nothing: the next start brings back the windows, their tabs, how far they were scrolled

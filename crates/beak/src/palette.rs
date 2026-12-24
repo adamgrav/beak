@@ -470,6 +470,7 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
         ("Open file", hint)
     };
     let field = TextInput::new(&p.edit)
+        .caret_blink(s.caret.blinks())
         .label(label)
         .placeholder(hint)
         .width(None)

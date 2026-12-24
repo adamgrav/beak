@@ -115,7 +115,7 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
                 ..k.ty.ui
             };
             let inside = match active {
-                Some(e) => field(b.id, e, font, table.align(c), k),
+                Some(e) => field(b.id, e, s.caret.blinks(), font, table.align(c), k),
                 None if source.is_empty() => row().h(font.line_height),
                 None => {
                     let source = format!("{}\n\n{}", alone(&source), shown.names);
@@ -200,8 +200,9 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
     Some(row().key(shown.key.to_owned()).w_full().child(around))
 }
 
-fn field(id: u32, e: &Editing, font: TextStyle, align: Align, k: &Kit) -> El {
+fn field(id: u32, e: &Editing, blinks: bool, font: TextStyle, align: Align, k: &Kit) -> El {
     let area = text_input(&e.edit, font)
+        .caret_blink(blinks)
         .key("cell")
         .label("Cell")
         .color(hex(TEXT))
