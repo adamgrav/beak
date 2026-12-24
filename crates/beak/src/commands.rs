@@ -320,6 +320,13 @@ pub fn run(at: usize, s: &mut State, tx: &mut Tx) {
     COMMANDS[at].run(s, tx);
 }
 
+/// Runs what the menu calls `title`.
+#[cfg(test)]
+pub fn choose(title: &str, s: &mut State, tx: &mut Tx) {
+    let at = COMMANDS.iter().position(|c| c.title == title);
+    run(at.expect("there is such a command"), s, tx);
+}
+
 /// Runs what was asked for in another window.
 pub fn run_for_other(at: usize, s: &mut State, tx: &mut Tx) {
     // Whoever asks from there wants to see it, not to hide it.

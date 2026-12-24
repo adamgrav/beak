@@ -32,6 +32,8 @@ mod review;
 mod search;
 mod settings;
 mod sidebar;
+#[cfg(test)]
+mod simulate;
 mod source;
 mod start;
 mod sync;

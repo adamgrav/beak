@@ -14,6 +14,10 @@ check:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+# Use Beak at random, looking for text that gets lost
+simulate *args:
+    scripts/simulate.sh {{ args }}
+
 # Measure startup and memory
 bench repo=".":
     cargo build --release

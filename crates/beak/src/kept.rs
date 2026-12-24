@@ -471,7 +471,7 @@ impl State {
         }
     }
 
-    fn as_kept(&self) -> Kept {
+    pub fn as_kept(&self) -> Kept {
         let (tabs, active) = tabs_of(&self.buffers);
         let beside = self.beside.as_ref().map(|p| {
             let (tabs, active) = tabs_of(p);
