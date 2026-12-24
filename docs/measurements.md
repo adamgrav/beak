@@ -1,5 +1,25 @@
 # Measurements
 
+Release builds of what comes after 0.1.1, 24 December 2026, on an M3 Pro with a window of 1440×900.
+Memory is what it settles at, with SF Mono; JetBrains Mono with its icons adds about 12 MB.
+
+| | 0.1.1 | Now |
+| --- | ---: | ---: |
+| Memory, 4 files | 106 MB | 67 MB |
+| Memory, 200 files, 106,000 lines | 195 MB | 125 MB |
+| First frame, either | 150 ms | 150 ms |
+| The program | 46.5 MB | 32.9 MB |
+| Disk image | 24.2 MB | 14.0 MB |
+
+- The column for 0.1.1 is from a Mac with JetBrains Mono, of which it loaded all 16 styles: 39 MB.
+- About 100 MB more is in use while anything is drawn, and for a second after: macOS sets it aside for
+  every app that draws with Metal. A blinking caret kept it there. It now stops after ten seconds.
+- Of the 67 MB, 40 are the two pictures of the window that Metal swaps. An empty window takes 18.
+- `Beak.app/Contents/MacOS/beak FOLDER` shows the opening screen, as macOS gives an app its folders in
+  another way. Measure the app with `open -a Beak FOLDER`, or run `target/release/beak FOLDER`.
+
+## Earlier
+
 Release builds, 23 December 2026. Medians of three or four launches.
 
 | | 4 files | 200 files, 106,000 lines |
