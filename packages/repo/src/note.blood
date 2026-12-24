@@ -1,0 +1,236 @@
+/// Notes on lines of the diff, to hand to whoever is to change them.
+///
+/// They are kept for each repository, outside of it. A note follows its lines as the files change, and
+/// says so when they are not there any more.
+namespace repo
+
+/// How many lines around those of a note help to find them again.
+const AROUND: u64 = 3
+/// How many lines of code go along with a note.
+const QUOTED: u64 = 20
+
+/// A note. All of its fields are what the file with the notes holds, by these names.
+@derive(Eq, Show, std.Json)
+pub struct Note {
+    /// When it was begun, in milliseconds since 1970.
+    pub id: u64 = 0
+    pub path: str = ""
+    /// Whether it is on lines that the change took away.
+    pub old: bool = false
+    /// Whether it was put on what is staged.
+    pub staged: bool = false
+    /// The commit it is on, and the subject of that, or none for what is not committed.
+    pub commit: Option<Pair<str, str>> = .None
+    /// The first and last line, counted from 1.
+    pub lines: Pair<u32, u32> = nowhere()
+    /// Those lines, and the ones around them.
+    pub code: Vec<str> = []
+    pub before: Vec<str> = []
+    pub after: Vec<str> = []
+    pub text: str = ""
+    pub copied: bool = false
+    /// The lines are no longer there as they were.
+    pub outdated: bool = false
+}
+
+fn nowhere() -> Pair<u32, u32> { pair(0, 0) }
+
+/// A note that was being written, to go on with later.
+@derive(Eq, Show, std.Json)
+pub struct Writing {
+    pub note: Note = Note.blank()
+    pub text: str = ""
+}
+
+fn Note.blank() -> Note { Note {} }
+
+/// Where it is, for people to read.
+pub fn Note.place(n: Note) -> str {
+    let (a, b) = (n.lines.a, n.lines.b)
+    if a == b { "${n.path}:$a" } else { "${n.path}:$a-$b" }
+}
+
+/// Puts `n` on its [[Note.lines]] of `text`. Says whether these are there.
+pub fn Note.put_on(mut n: Note, text: str) -> bool {
+    let all = std.text.lines_views(text)
+    let (from, to) = (n.lines.a.to_u64(), n.lines.b.to_u64())
+    if from == 0 || from > to || to > all.len() { return false }
+    n.take_in(all, from - 1, to + 1 - from)
+    true
+}
+
+/// Finds its lines in `text`, which is what the file holds now.
+pub fn Note.find(mut n: Note, text: str) {
+    let all = std.text.lines_views(text)
+    let count = n.code.len()
+    let here = std.num.max(n.lines.a.to_u64(), 1) - 1
+    let (found, best, familiar, far) = (0u64, 0u64, 0u64, 0u64)
+    for at in 0..std.num.max(all.len() + 1, count) - count {
+        if !n.is_at(all, at) { continue }
+        let near = n.around(all, at)
+        let away = if at > here { at - here } else { here - at }
+        found += 1
+        // The place that looks most like the one it was at, or else the nearest.
+        if found == 1 || near > familiar || (near == familiar && away < far) {
+            best = at
+            familiar = near
+            far = away
+        }
+    }
+    // A lone brace is everywhere, so without anything familiar around it is another one.
+    let telling = found == 1 && n.has_words()
+    let alone = n.before.is_empty() && n.after.is_empty()
+    n.outdated = found == 0 || !(telling || alone || familiar > 0)
+    if n.outdated { return }
+    n.lines = pair(best.to_u32() + 1, (best + count).to_u32())
+    n.take_in(all, best, count)
+}
+
+priv fn Note.is_at(n: Note, all: Vec<view str>, at: u64) -> bool {
+    for i in 0..n.code.len() { if all[at + i] != n.code[i] { return false } }
+    true
+}
+
+/// How many of the lines around are as they were, going away from the note.
+priv fn Note.around(n: Note, all: Vec<view str>, at: u64) -> u64 {
+    let (above, below, next) = (0u64, 0u64, at + n.code.len())
+    let before = n.before.len()
+    while above < before && above < at && all[at - 1 - above] == n.before[before - 1 - above] { above += 1 }
+    while below < n.after.len() && next + below < all.len() && all[next + below] == n.after[below] { below += 1 }
+    above + below
+}
+
+/// Whether its code has more than three letters or digits.
+priv fn Note.has_words(n: Note) -> bool {
+    let count = 0u64
+    for line in n.code { for c in line.chars() { if is_alphanumeric(c) { count += 1 } } }
+    count > 3
+}
+
+priv fn Note.take_in(mut n: Note, all: Vec<view str>, at: u64, count: u64) {
+    n.code = own(all, at, at + count)
+    n.before = own(all, std.num.max(at, AROUND) - AROUND, at)
+    n.after = own(all, at + count, std.num.min(at + count + AROUND, all.len()))
+}
+
+priv fn own(all: Vec<view str>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(to - from)
+    for i in from..to { out.push(all[i].to_owned()) }
+    out
+}
+
+/// Has the notes on what was `old`, a file or folder, go by its `new` name. Says whether there were any.
+pub fn move_notes(mut notes: Vec<Note>, old: str, new: str) -> bool {
+    let any = false
+    for i in 0..notes.len() {
+        if notes[i].commit is .Some(_) { continue }
+        let .Some(rest) = within(notes[i].path, old) else { continue }
+        notes[i].path = if rest.is_empty() { new.clone() } else { "$new/$rest" }
+        any = true
+    }
+    any
+}
+
+/// Puts `note` with this `text` among `notes`, or changes the one that it was before. Without a text,
+/// a new one is dropped and one that is there stays as it is.
+pub fn keep_note(mut notes: Vec<Note>, note: Note, text: str) {
+    let text = text.trim()
+    if text.is_empty() { return }
+    if notes.find_index({ n => n.id == note.id }) is .Some(i) {
+        if notes[i].text != text {
+            notes[i].text = text
+            notes[i].copied = false
+        }
+        return
+    }
+    notes.push(Note { text, ..note.clone() })
+    notes.sort_by { a, b =>
+        let by_path = a.path.cmp(b.path)
+        let by_first = a.lines.a.cmp(b.lines.a)
+        if !(by_path is .Equal) { by_path } else if !(by_first is .Equal) { by_first } else { a.lines.b.cmp(b.lines.b) }
+    }
+}
+
+/// Those to copy: what was not copied yet, or else all.
+pub fn notes_to_copy(notes: Vec<Note>) -> Vec<Note> {
+    let new = notes.filter { n => !n.copied }
+    if new.is_empty() { notes.clone() } else { new }
+}
+
+/// The notes as one message. `lang` gives the language of the file at a path, as Markdown calls it.
+pub fn notes_message(notes: Vec<Note>, title: str, lang: |str| -> str) -> str {
+    let out = "Review notes on the changes in $title:\n"
+    let number = 0u64
+    for n in notes {
+        number += 1
+        out.push("\n$number. ${n.place()}")
+        if n.old {
+            let what = if n.code.len() > 1 { "removed lines" } else { "a removed line" }
+            out.push(" ($what, numbered as before the change)")
+        }
+        if n.commit is .Some(about) {
+            let id = about.a
+            out.push(" in commit ${id[0..std.num.min(id.len, 10)]}, \u{201c}${about.b}\u{201d}")
+        }
+        if n.outdated { out.push(" (the code has changed since, and was then:)") }
+        // A fence has to be longer than any in the code.
+        let longest = 2u64
+        for line in n.code { longest = std.num.max(longest, ticks(line)) }
+        let fence = "`".repeat(longest + 1)
+        out.push("\n\n$fence${lang(n.path)}\n")
+        for i in 0..std.num.min(n.code.len(), QUOTED) {
+            out.push(n.code[i])
+            out.push("\n")
+        }
+        if n.code.len() > QUOTED { out.push("\u{2026} ${n.code.len() - QUOTED} more lines\n") }
+        out.push("$fence\n\n${n.text.trim()}\n")
+    }
+    out
+}
+
+/// How many backticks `line` begins with.
+priv fn ticks(line: str) -> u64 {
+    let inner = std.text.trim_start_view(line)
+    let count = 0u64
+    while count < inner.len && inner.byte(count) == '`' { count += 1 }
+    count
+}
+
+/// Where the notes on the repository at `root` are kept.
+pub fn notes_file(state: str, root: str) -> str {
+    // The same from one version to the next.
+    let name = ""
+    name.push_hex_u64(fnv1a(root), 16)
+    "$state/notes/$name.json"
+}
+
+@overflow(wrap)
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let hash = 0xcbf2_9ce4_8422_2325u64
+    for b in bytes { hash = (hash ^ b.to_u64()) * 0x0100_0000_01b3u64 }
+    hash
+}
+
+/// The notes in `file`: none if it isn't there. Fails if they can't be read, so that they are not
+/// written over.
+pub fn read_notes(file: str) -> Vec<Note> needs { std.sys.Fs } fails { Fault } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Vec.new()
+        std.sys.IoError { path, kind } => fail Fault.io(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Fault.new("it is not UTF-8 text")
+    }
+    std.json.decode<Vec<Note>>(text) ?? fail Fault.new("the notes make no sense")
+}
+
+/// Keeps `notes` in `file`, which goes when there are none.
+pub fn write_notes(file: str, notes: Vec<Note>) needs { std.sys.Fs } fails { Fault } {
+    if notes.is_empty() {
+        try { std.sys.Fs.remove(file)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {}
+            e => fail Fault.io(e)
+        }
+        return
+    }
+    make_private(std.path.parent(file) ?? "/")?
+    put_whole(file, std.json.encode(notes), false)?
+}
