@@ -160,7 +160,7 @@ impl State {
             self.edits.refuse(f.path(), why);
             return;
         }
-        if !self.diff.can_edit(file) {
+        if !self.diff.can_edit(file) || self.go_elsewhere(f.path(), Some(line)) {
             return;
         }
         if let Some(text) = f.text(Side::New) {
@@ -205,7 +205,7 @@ impl State {
         let path = self.diff.files()[file].path().to_owned();
         match event {
             DiffEdit::Started => {
-                if !self.is_live(file) {
+                if !self.is_live(file) || self.go_elsewhere(&path, None) {
                     self.diff.cancel_edit();
                 } else if let Some(why) = self.snapshot.changes[file].locked {
                     self.edits.refuse(&path, why);

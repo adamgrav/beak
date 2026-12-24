@@ -10,6 +10,7 @@ use crate::buffers::Buffer;
 use crate::commands::symbols;
 use crate::edit::{Ask, Then};
 use crate::theme::{MUTED, hex};
+use crate::windows::Note;
 use crate::{Screen, State};
 
 /// What the path of a file that was never saved starts with. Paths in the open folder are relative
@@ -73,10 +74,15 @@ fn make(root: &Path, folder: &str, name: &str) -> io::Result<String> {
 }
 
 impl State {
+    /// What a file is called that has no name yet.
+    pub fn free_name(&self) -> String {
+        let mut names = (1..).map(|n| format!("{UNTITLED}{n}"));
+        names.find(|p| !self.has(p)).expect("no end")
+    }
+
     /// Opens a tab for a file that has no name yet.
     pub fn new_tab(&mut self, tx: &mut Tx) {
-        let mut names = (1..).map(|n| format!("{UNTITLED}{n}"));
-        let path = names.find(|p| !self.has(p)).expect("no end");
+        let path = self.free_name();
         if self.screen == Screen::Changes {
             self.show(Screen::Files, tx);
         }
@@ -93,6 +99,8 @@ impl State {
         let mut options = FileDialogOptions::new().allow_directories(true);
         options.directory = self.edits.has_folder().then(|| self.edits.root.clone());
         tx.open_file(options, |s: &mut State, answer, tx| match answer {
+            // A folder is not for a small window.
+            Ok(Some(path)) if path.is_dir() && s.ask_owner(Note::Open(path.clone())) => {}
             Ok(Some(path)) if path.is_dir() => {
                 let unsaved = s.edits.unsaved().map(str::to_owned).collect();
                 s.leave(unsaved, Then::Folder(path), tx);
@@ -134,11 +142,6 @@ impl State {
             self.start(waker);
         }
         self.focus_editor(tx);
-    }
-
-    pub fn close_window(&mut self, tx: &mut Tx) {
-        let unsaved = self.edits.unsaved().map(str::to_owned).collect();
-        self.leave(unsaved, Then::CloseWindow, tx);
     }
 
     /// Nothing says when a file outside the folder changes, so that is looked up now and then.

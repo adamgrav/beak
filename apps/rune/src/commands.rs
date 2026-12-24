@@ -7,6 +7,7 @@ use crate::carets::More;
 use crate::edit::{Ask, Then};
 use crate::entries::Entry;
 use crate::tabs::Act;
+use crate::windows::Note;
 use crate::{Screen, State, settings};
 
 struct Command {
@@ -34,12 +35,26 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 65] = [
+/// Those that a small window leaves to the one it belongs to.
+const FOR_OWNER: [&str; 8] = [
+    "Duplicate Window",
+    "Replace in All Files",
+    "Search",
+    "Files",
+    "Changes",
+    TERMINAL,
+    "New Terminal",
+    "Amend Last Commit\u{2026}",
+];
+const TERMINAL: &str = "Terminal";
+
+static COMMANDS: [Command; 67] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
         crate::open_window(None);
     }),
+    command("File", "Duplicate Window", "", |s, _| s.duplicate()),
     command("File", "Open\u{2026}", "mod+o", State::choose_what_to_open),
     command(
         "File",
@@ -183,6 +198,11 @@ static COMMANDS: [Command; 65] = [
     command("View", "Move Tab to a New Window", "", |s, tx| {
         s.on_open_tab(Act::Window, tx);
     }),
+    command("View", "Move Tabs Back to Main Window", "", |s, _| {
+        if s.is_small() {
+            s.return_tabs();
+        }
+    }),
     command("View", "Left Side of Split", "mod+1", |s, tx| {
         s.use_side(false, tx);
     }),
@@ -201,7 +221,7 @@ static COMMANDS: [Command; 65] = [
     command("View", "Show or Hide Sidebar", "mod+b", |s, _| {
         s.sidebar.toggle();
     }),
-    command("View", "Terminal", "mod+j", State::toggle_terminal),
+    command("View", TERMINAL, "mod+j", State::toggle_terminal),
     command("View", "New Terminal", "mod+shift+j", State::new_terminal),
     command("View", "Unified or Split Diff", "", |s, _| {
         let split = s.diff.mode() == DiffMode::Split;
@@ -252,6 +272,12 @@ impl Command {
                 return;
             }
         }
+        if FOR_OWNER.contains(&self.title)
+            && let Some(at) = COMMANDS.iter().position(|c| c.title == self.title)
+            && s.ask_owner(Note::Run(at))
+        {
+            return;
+        }
         (self.run)(s, tx);
     }
 }
@@ -272,6 +298,15 @@ pub fn listed() -> impl Iterator<Item = (usize, String, String)> {
 
 pub fn run(at: usize, s: &mut State, tx: &mut Tx) {
     COMMANDS[at].run(s, tx);
+}
+
+/// Runs what was asked for in another window.
+pub fn run_for_other(at: usize, s: &mut State, tx: &mut Tx) {
+    // Whoever asks from there wants to see it, not to hide it.
+    if COMMANDS[at].title == TERMINAL {
+        s.terminals.focused = false;
+    }
+    run(at, s, tx);
 }
 
 /// `keys` as menus show them.
@@ -343,6 +378,17 @@ mod tests {
         assert_eq!(symbols("mod+shift+p"), "\u{21e7}\u{2318}P");
         assert_eq!(symbols("alt+f5"), "\u{2325}F5");
         assert_eq!(symbols(""), "");
+    }
+
+    #[test]
+    fn small_windows_leave_what_there_is() {
+        for title in FOR_OWNER {
+            assert_eq!(
+                COMMANDS.iter().filter(|c| c.title == title).count(),
+                1,
+                "{title}"
+            );
+        }
     }
 
     #[test]

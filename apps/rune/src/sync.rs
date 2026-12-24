@@ -8,6 +8,7 @@ use rune_kit::FileTree;
 use crate::edit::Ask;
 use crate::graph::Graph;
 use crate::lang::Colors;
+use crate::windows::Note;
 use crate::work::{Answer, Fresh, Op, Sync, Worker, diff};
 use crate::{Screen, State, windows};
 
@@ -30,7 +31,7 @@ impl State {
     /// Opens the folder, and starts reading what changed in it.
     pub fn start(&mut self, waker: rune::Waker) {
         self.waker = Some(waker.clone());
-        windows::shows(&self.key, &self.edits.root, waker.clone());
+        windows::shows(&self.key, self.place, &self.edits.root, waker.clone());
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
         self.branches.set_waker(waker.clone());
@@ -116,6 +117,7 @@ impl State {
         }
         if let (Op::Trash(paths), Ok(())) = (op, &result) {
             self.drop_tabs(paths);
+            self.tell_family(Note::Gone(paths.clone()));
         }
         if matches!(op, Op::Restore(_)) {
             self.start_search();

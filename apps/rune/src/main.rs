@@ -155,6 +155,11 @@ struct State {
     keeper: kept::Keeper,
     /// What this window is called among all.
     key: String,
+    place: windows::Place,
+    /// To close as soon as the small windows gave back what is not saved in them.
+    closing: bool,
+    /// The arrow keys are going through the tree.
+    stepping: bool,
 }
 
 impl State {
@@ -211,6 +216,9 @@ impl State {
             start_page: Start::default(),
             keeper: kept::Keeper::default(),
             key,
+            place: windows::Place::new(),
+            closing: false,
+            stepping: false,
         };
         s.diff.set_mode(DiffMode::Split);
         let Some(folder) = folder else {
@@ -243,6 +251,19 @@ impl State {
             self.sidebar.set_open(true);
             self.show(screen, tx);
         }
+    }
+
+    /// What the window is called in the menu and in Mission Control.
+    fn window_title(&self) -> String {
+        let open = self.buffers.current().filter(|_| self.is_small());
+        open.map_or_else(
+            || self.title.clone(),
+            |b| {
+                let path = files::shown(&b.path);
+                let name = path.rsplit('/').next().unwrap_or(path);
+                format!("{name} \u{2014} {}", self.title)
+            },
+        )
     }
 
     /// Gives up what the window shows once nothing is running, unless that has led to a question.
@@ -412,7 +433,7 @@ fn rail(s: &State, k: &Kit) -> El {
 
 /// What is below the title bar: `main`, with the sidebar beside it unless there is nothing yet.
 fn body(s: &State, main: El, k: &Kit) -> El {
-    if s.is_blank() {
+    if s.is_blank() || s.is_small() {
         return main;
     }
     let body = SplitView::new(main)
@@ -482,7 +503,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .color(k.c.text_base),
         )
         .children(branch(s, &k))
-        .child(text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted))
+        .children(s.is_small().then(|| {
+            let label = "Move Back to Main Window".to_owned();
+            source::action(label, &icons::UNDO, State::return_tabs)
+        }))
+        .children(
+            (!s.is_small()).then(|| text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted)),
+        )
         .child(row().grow(1.0));
     let bar = match (s.screen, s.buffers.current()) {
         (Screen::Changes, _) => bar
@@ -532,7 +559,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     });
     let (width, height) = cx.window_size();
     let panel_h = s.terminals.shown_height(height - BAR_H);
-    let side = RAIL_W + s.sidebar.shown_width();
+    let side = if s.is_small() {
+        0.0
+    } else {
+        RAIL_W + s.sidebar.shown_width()
+    };
     let main = match message {
         _ if s.is_blank() => start::view(s, &k),
         Some(m) => col()
@@ -595,15 +626,17 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
         }),
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
             let gliding = s.zoom.poll(now, tx);
-            let any = gliding | s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
+            let any = gliding | s.poll() | s.poll_terminals(tx) | s.poll_windows(tx);
+            s.stepping = false;
             s.poll_keeper(tx);
             let any = any | s.poll_blame();
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }
-            if s.titled != s.title {
-                s.titled.clone_from(&s.title);
-                tx.set_title(s.title.clone());
+            let title = s.window_title();
+            if s.titled != title {
+                s.titled.clone_from(&title);
+                tx.set_title(title);
             }
             any
         }),
@@ -649,6 +682,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             windows::closed(&s.key);
             // Those that close as the app quits come back.
             if !rune::quitting() {
+                s.close_small();
                 s.keep_no_more();
             }
         })
@@ -684,10 +718,10 @@ fn open_as(folder: Option<PathBuf>, kept: impl FnOnce(&str) -> Option<Kept>) {
     OPENED.set(n);
     let key = format!("window-{n}");
     let kept = kept(&key);
-    if let Some(root) = &folder {
-        // What is to open meanwhile may be for this one.
-        windows::shows(&key, root, std::sync::Arc::new(|| {}));
-    }
+    // What is to open meanwhile may be for this one.
+    let root = folder.clone().unwrap_or_default();
+    let place = kept.as_ref().map(|k| k.place()).unwrap_or_default();
+    windows::shows(&key, place, &root, std::sync::Arc::new(|| {}));
     rune::open_window(WindowSpec::from_app(key.clone(), app(key, folder, kept)));
 }
 
@@ -710,15 +744,16 @@ fn main() {
     };
     let (mut found, lost): (Vec<_>, Vec<_>) = kept::begin().into_iter().partition(Found::is_useful);
     lost.into_iter().for_each(Found::forget);
+    kept::sort(&mut found);
     let first = match &folder {
         Some(folder) => {
             let root = repo::open(folder).map(|(root, _)| root).ok();
             found
                 .iter()
-                .position(|f| Some(&f.kept.root) == root.as_ref())
+                .position(|f| Some(&f.kept.root) == root.as_ref() && !f.kept.is_small())
         }
         // The one used last.
-        None => found.len().checked_sub(1),
+        None => found.iter().rposition(|f| !f.kept.is_small()),
     };
     let first = first.map(|i| found.remove(i).claim("main"));
     OTHERS.set(found);

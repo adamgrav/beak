@@ -4,12 +4,14 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use rune::{Chord, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
+use rune::{Chord, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
 
 use crate::edit::Then;
 use crate::files::{UNNAMED, is_untitled, path_of};
+use crate::tabs::Act;
+use crate::windows::Note;
 use crate::work::Op;
-use crate::{Screen, State, panes};
+use crate::{Screen, State};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Entry {
@@ -163,6 +165,7 @@ impl State {
     /// The keys of the tree that it would otherwise do something else with, or nothing.
     pub fn tree_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let is = |keys: &str| keys.parse::<Chord>().is_ok_and(|keys| keys.matches(ev));
+        self.stepping = matches!(ev.key, Key::Up | Key::Down);
         let entry = if is("enter") {
             Entry::Rename
         } else if is("mod+backspace") {
@@ -199,8 +202,11 @@ impl State {
         let Some(path) = Some(path.to_owned()).filter(|p| !is_untitled(p)) else {
             return;
         };
-        // Those need its place in the tree.
-        if matches!(entry, Entry::Rename) && !self.explorer.contains(&path) {
+        // That needs its place in the tree.
+        if entry == Entry::Rename && self.ask_owner(Note::Tab(Act::File(entry), path.clone())) {
+            return;
+        }
+        if entry == Entry::Rename && !self.explorer.contains(&path) {
             return;
         }
         if entry == Entry::Rename {
@@ -292,13 +298,8 @@ impl State {
         let mut paths: Vec<String> = paths.iter().map(moved).collect();
         paths.sort_unstable();
         if new != old {
-            self.edits.moved(old, &new);
-            for b in panes::all(&mut self.buffers, &mut self.beside) {
-                b.path = moved(&b.path);
-            }
-            for p in &mut self.buffers.recent {
-                *p = moved(p);
-            }
+            self.follow_move(old, &new);
+            self.tell_family(Note::Moved(old.to_owned(), new.clone()));
             self.after_save();
         }
         self.list_files(paths);

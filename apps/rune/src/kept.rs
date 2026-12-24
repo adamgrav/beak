@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buffers::{As, Buffer, Buffers, floor, next_id};
 use crate::files::is_untitled;
+use crate::windows::Place;
 use crate::{Screen, State, start};
 
 /// How long after something happened the window is kept as it is then.
@@ -29,6 +30,9 @@ const AFTER: Duration = Duration::from_millis(700);
 pub struct Kept {
     /// Empty when no folder was open.
     pub root: PathBuf,
+    /// What the window is called from one run to the next, and the one it belongs to if it is small.
+    id: u64,
+    owner: Option<u64>,
     /// When the window was used last, in milliseconds since 1970.
     used: u64,
     frame: Option<Frame>,
@@ -112,6 +116,17 @@ impl Kept {
         (!self.root.as_os_str().is_empty()).then(|| self.root.clone())
     }
 
+    pub fn is_small(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub fn place(&self) -> Place {
+        Place {
+            id: self.id,
+            owner: self.owner,
+        }
+    }
+
     pub fn placement(&self) -> Option<WindowPlacement> {
         let f = self.frame.filter(|f| f.content_size.0 > 0)?;
         Some(WindowPlacement {
@@ -140,7 +155,7 @@ fn own(key: &str) -> Option<PathBuf> {
     OWN.get().map(|(dir, _)| dir.join(format!("{key}.json")))
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |d| d.as_millis() as u64)
 }
@@ -241,6 +256,17 @@ impl Found {
     }
 }
 
+/// Puts the small windows after the ones that they belong to. Without that one, they are no longer
+/// small.
+pub fn sort(found: &mut [Found]) {
+    let full = |f: &&Found| !f.kept.is_small();
+    let full: Vec<u64> = found.iter().filter(full).map(|f| f.kept.id).collect();
+    for f in &mut *found {
+        f.kept.owner = f.kept.owner.filter(|id| full.contains(id));
+    }
+    found.sort_by_key(|f| f.kept.is_small());
+}
+
 enum Job {
     Write(PathBuf, Box<Kept>, Sender<bool>),
     Remove(PathBuf),
@@ -292,7 +318,26 @@ pub struct Keeper {
 }
 
 impl State {
-    /// A window with nothing but the open file `b`, at this point of the screen if given.
+    /// Another window with the same files open, a little below this one.
+    pub fn duplicate(&self) {
+        let mut kept = self.as_kept();
+        (kept.id, kept.used) = (0, now());
+        (kept.drafts, kept.message) = (Vec::new(), String::new());
+        let beside = kept.beside.iter_mut().map(|b| &mut b.tabs);
+        for tabs in std::iter::once(&mut kept.tabs).chain(beside) {
+            tabs.retain(|t| !is_untitled(&t.path));
+        }
+        if let Some(f) = &mut kept.frame {
+            let by = (f.scale * 30.0) as i32;
+            for (x, y) in [&mut f.position, &mut f.content_position] {
+                (*x, *y) = (*x + by, *y + by);
+            }
+            (f.maximized, f.full_screen) = (false, false);
+        }
+        crate::open_as(kept.folder(), |_| Some(kept));
+    }
+
+    /// A small window with nothing but the open file `b`, at this point of the screen if given.
     pub fn window_of(&self, b: &Buffer, at: Option<(i32, i32)>) -> Kept {
         let frame = self.keeper.frame.map(|f| {
             let (mut dx, mut dy) = (f.scale as i32 * 30, f.scale as i32 * 30);
@@ -318,6 +363,7 @@ impl State {
         let drafts = self.edits.drafts().filter(|(path, ..)| *path == b.path);
         Kept {
             root: self.edits.root.clone(),
+            owner: Some(self.place.family()),
             used: now(),
             frame,
             sidebar: Some((self.sidebar.width(), false)),
@@ -431,6 +477,8 @@ impl State {
         });
         Kept {
             root: self.edits.root.clone(),
+            id: self.place.id,
+            owner: self.place.owner,
             used: self.keeper.used,
             frame: self.keeper.frame,
             screen: match self.screen {
@@ -466,6 +514,10 @@ impl State {
             self.error = None;
             self.loading = false;
             self.start_page.focus();
+        }
+        self.place.owner = kept.owner;
+        if kept.id != 0 {
+            self.place.id = kept.id;
         }
         self.keeper.used = kept.used;
         self.keeper.frame = kept.frame;

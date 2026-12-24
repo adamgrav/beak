@@ -83,8 +83,14 @@ to copy its path. The command palette does the same for the open file. A new nam
 `src/name.rs` moves it, and unsaved edits come along. Right-click a tab to close it or others, too.
 
 Drag a tab along the row to put it elsewhere, onto the left or right half of the editor to split it,
-or out of the window to give it one of its own. Another window takes it as well, with its unsaved
-text. A file that is open on both sides has the same text in both. There are at most two sides.
+or out of the window to give it a small one of its own. Another window takes it as well, with its
+unsaved text. A file that is open on both sides has the same text in both. There are at most two sides.
+
+A small window has only tabs and belongs to the window they came from. The arrow beside the branch moves
+them back. A file is open in one of these windows only, so opening it in another one goes to where it is.
+Search, changes and the terminal are in the main window, where their keys lead. Closing that closes its
+small windows too, after asking once about all that is not saved. "Duplicate Window" makes a second full
+one.
 
 One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.

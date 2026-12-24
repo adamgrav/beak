@@ -8,6 +8,7 @@ use crate::entries::{Entry, item};
 use crate::files::{is_untitled, shown};
 use crate::panes::{self, Target};
 use crate::theme::{BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::windows::Note;
 use crate::{Screen, State, icons};
 
 pub const HEIGHT: f32 = 36.0;
@@ -26,6 +27,8 @@ pub enum Act {
     Split,
     Move,
     Window,
+    /// Returns all tabs to the window that this one belongs to.
+    Back,
     File(Entry),
 }
 
@@ -68,6 +71,7 @@ const MENU: [&[(Act, &str, &str, &str)]; 5] = [
         (Act::Split, "split", "Split Right", "mod+\\"),
         (Act::Move, "move", "Move to the Other Side", ""),
         (Act::Window, "window", "Move to New Window", ""),
+        (Act::Back, "back", "Move All Back to Main Window", ""),
     ],
 ];
 
@@ -107,7 +111,9 @@ impl State {
                 let mut open = self.buffers.open.iter();
                 open.any(|b| b.path == path && b.preview)
             }
-            Act::Split | Act::Window => true,
+            Act::Split => true,
+            // Alone, it has one already.
+            Act::Window => !self.is_small() || self.beside.is_some() || self.buffers.open.len() > 1,
             Act::Move => self.beside.is_some() || self.buffers.open.len() > 1,
             Act::ShowInTree | Act::File(Entry::Rename) => self.explorer.contains(path),
             Act::File(Entry::History) => self.edits.git && self.explorer.contains(path),
@@ -123,6 +129,9 @@ impl State {
                 menu = menu.separator();
             }
             for (act, key, title, keys) in *group {
+                if *act == Act::Back && !self.is_small() {
+                    continue;
+                }
                 menu = menu.item(item(key, title, keys).enabled(self.can(*act, path)));
             }
         }
@@ -143,8 +152,12 @@ impl State {
         }
     }
 
-    fn on_tab(&mut self, act: Act, path: &str, tx: &mut Tx) {
+    pub fn on_tab(&mut self, act: Act, path: &str, tx: &mut Tx) {
+        if act == Act::ShowInTree && self.ask_owner(Note::Tab(act, path.to_owned())) {
+            return;
+        }
         match act {
+            Act::Back => self.return_tabs(),
             Act::File(entry) => self.on_file(entry, path, tx),
             Act::Keep => {
                 let mut open = self.buffers.open.iter_mut();

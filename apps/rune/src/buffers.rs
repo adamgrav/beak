@@ -350,7 +350,16 @@ impl Buffers {
 impl State {
     /// Opens the file at `path`, at `line` if given. Without `keep`, the next file opened that
     /// way takes its place, unless it was edited.
+    ///
+    /// If it is open in another window that belongs together with this one, goes there.
     pub fn open(&mut self, path: &str, line: Option<u32>, keep: bool, tx: &mut Tx) {
+        if self.has(path) || !self.go_elsewhere(path, line) {
+            self.open_in_window(path, line, keep, tx);
+        }
+    }
+
+    /// The same, whatever other windows have open.
+    pub fn open_in_window(&mut self, path: &str, line: Option<u32>, keep: bool, tx: &mut Tx) {
         let at = self.buffers.open.iter().position(|b| b.path == path);
         let at = match at {
             Some(i) => i,

@@ -108,7 +108,9 @@ pub fn explorer(s: &State, k: &Kit) -> El {
         }
     })
     .on_select(|s: &mut State, id: &str, tx: &mut Tx| {
-        if s.explorer.get(id).is_some_and(|n| !n.dir) {
+        // Going past a file with the arrow keys brings no other window to the front.
+        let past = s.stepping && s.is_elsewhere(id);
+        if s.explorer.get(id).is_some_and(|n| !n.dir) && !past {
             s.open(id, None, false, tx);
         }
     })

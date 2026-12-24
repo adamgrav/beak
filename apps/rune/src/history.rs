@@ -4,11 +4,14 @@ use rune::{Cursor, El, Latest, Tx, icon, row, text};
 use rune_kit::Kit;
 
 use crate::buffers::{Buffer, Buffers};
+use crate::entries::Entry;
 use crate::graph::{Graph, ago};
 use crate::sidebar::{GAP, PADDING, ROW_H};
 use crate::source::action;
 use crate::table::difference;
+use crate::tabs::Act;
 use crate::theme::{MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::windows::Note;
 use crate::{Screen, State, icons};
 
 /// How many commits of a file show.
@@ -87,7 +90,8 @@ impl State {
 
     /// Lists the commits that changed the file at `path`, and shows the last one.
     pub fn open_history(&mut self, path: &str, tx: &mut Tx) {
-        if !self.edits.git {
+        let there = Note::Tab(Act::File(Entry::History), path.to_owned());
+        if !self.edits.git || self.ask_owner(there) {
             return;
         }
         self.sidebar.set_open(true);
@@ -171,7 +175,10 @@ impl State {
     }
 
     /// Shows the commit that a line is from.
-    fn go_to_commit(&mut self, id: &str, tx: &mut Tx) {
+    pub fn go_to_commit(&mut self, id: &str, tx: &mut Tx) {
+        if self.ask_owner(Note::Commit(id.to_owned())) {
+            return;
+        }
         self.history_request.cancel();
         self.history = None;
         self.show(Screen::Changes, tx);

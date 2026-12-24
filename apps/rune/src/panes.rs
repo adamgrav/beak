@@ -214,7 +214,7 @@ impl State {
         }
     }
 
-    /// Moves the tab of `path` to a window of its own, at this point of the screen if given.
+    /// Moves the tab of `path` to a small window of its own, at this point of the screen if given.
     pub fn tab_to_window(&mut self, path: &str, at: Option<(i32, i32)>, tx: &mut Tx) {
         let mut open = self.buffers.open.iter();
         let Some(b) = open.find(|b| b.path == path) else {
@@ -269,7 +269,7 @@ impl State {
         }
         let empty = self.buffers.open.is_empty();
         if !is_untitled(&path) {
-            self.open(&path, None, true, tx);
+            self.open_in_window(&path, None, true, tx);
         }
         if self.has(&path) {
             TAKEN.set(true);
