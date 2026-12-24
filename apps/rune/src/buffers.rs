@@ -14,7 +14,7 @@ use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::table::difference;
 use crate::theme::{self, MUTED, hex};
-use crate::{Screen, State, cells, gutter, lang, live, markdown, pictures, settings};
+use crate::{Screen, State, cells, gutter, history, lang, live, markdown, pictures, settings};
 
 pub struct Buffer {
     /// What its elements are called after: the same file may be open twice.
@@ -520,6 +520,10 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
             ),
         );
     }
+    let blame = history::blame_bar(s, p, b, k);
+    if blame.is_some() {
+        height -= history::BAR_H;
+    }
     const GUTTER_W: f32 = 60.0;
     p.view.set([width - GUTTER_W, height]);
     out.child(
@@ -548,6 +552,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
             )
             .children(in_use.then(|| find::bar(s, k)).flatten()),
     )
+    .children(blame)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Source control: the message, the staged and other changes, and the commits below them.
 use std::collections::BTreeSet;
 
+use repo::git::Commit;
 use repo::{Change, Link, Status};
 use rune::{Anim, Color, Cursor, El, Icon, Key, Span, TextEdit, Tx, col, icon, rich, row, text};
 use rune_kit::diff::FileDiff;
@@ -11,7 +12,7 @@ use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::work::{Op, Sync, diffs};
-use crate::{State, graph, icons};
+use crate::{State, graph, history, icons};
 
 /// A row of the tree of changes.
 struct Node {
@@ -40,7 +41,7 @@ pub struct Source {
     folder: Option<String>,
     /// The part of the height that the commits don't take.
     share: f32,
-    graph_open: bool,
+    pub graph_open: bool,
 }
 
 /// The last commit, while its message is in the field to be changed.
@@ -316,15 +317,32 @@ impl State {
 
     /// Shows what a commit changed, or the working tree again if it is shown already.
     pub fn show_commit(&mut self, id: &str, _: &mut Tx) {
-        if self.commit.as_ref().is_some_and(|c| c.id == id) {
+        if self.commit.as_ref().is_some_and(|c| c.about.id == id) {
             self.close_commit();
             return;
         }
+        let path = self.history.as_ref().and_then(|h| h.path_at(id));
+        self.ask_for_commit(id, path.map(str::to_owned));
+    }
+
+    /// Has the diff show what a commit changed, or only what it did to the file at `path`.
+    pub fn ask_for_commit(&mut self, id: &str, path: Option<String>) {
         let root = self.edits.root.clone();
         self.commit_request.request(id.to_owned(), move |id| {
-            let changes = repo::git::commit_changes(&root, &id).map_err(|e| e.to_string())?;
+            let said = |e: std::io::Error| e.to_string();
+            let about = repo::git::find_commit(&root, &id).map_err(said)?;
+            let mut changes = repo::git::commit_changes(&root, &id).map_err(said)?;
+            let all = changes.len();
+            if let Some(path) = &path {
+                changes.retain(|c| c.path == *path);
+            }
             let diffs = diffs(&changes);
-            Ok(Shown { id, changes, diffs })
+            Ok(Shown {
+                about,
+                more: all - changes.len(),
+                changes,
+                diffs,
+            })
         });
     }
 
@@ -338,12 +356,14 @@ impl State {
 
 /// A commit shown in place of the changes.
 pub struct Shown {
-    pub id: String,
+    pub about: Commit,
+    /// How many other files it changed.
+    pub more: usize,
     pub changes: Vec<Change>,
     pub diffs: Vec<FileDiff>,
 }
 
-fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {
+pub fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {
     row()
         .key(label.clone())
         .min_w(20.0)
@@ -634,6 +654,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
             .child(row().w_full().h(1.0).fill(hex(SEPARATOR)))
             .child(title);
     }
+    let title = history::title(s, k).unwrap_or(title);
     let commits = col()
         .w_full()
         .h_full()
@@ -653,11 +674,10 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
 /// What is above the diff while it shows a commit.
 pub fn commit_bar(s: &State, k: &Kit) -> Option<El> {
     let shown = s.commit.as_ref()?;
-    let found = s.graph.commit(&shown.id);
-    let (subject, author) = found.map_or(("", ""), |c| (&c.subject, &c.author));
+    let (subject, author) = (&shown.about.subject, &shown.about.author);
     let count = shown.changes.len();
     let files = if count == 1 { "file" } else { "files" };
-    let id = &shown.id[..10.min(shown.id.len())];
+    let id = &shown.about.id[..10.min(shown.about.id.len())];
     let bar = row()
         .key("commit")
         .w_full()
@@ -680,6 +700,15 @@ pub fn commit_bar(s: &State, k: &Kit) -> Option<El> {
                 .color(hex(MUTED))
                 .shrink_by(0.0),
         )
+        .children((shown.more > 0).then(|| {
+            let id = shown.about.id.clone();
+            let label = match shown.more {
+                1 => "Show 1 more file".to_owned(),
+                n => format!("Show {n} more files"),
+            };
+            history::link("more", label, k)
+                .on_press(move |s: &mut State, _: &mut Tx| s.ask_for_commit(&id, None))
+        }))
         .child(row().grow(1.0))
         .child(action(
             "Back to changes".into(),

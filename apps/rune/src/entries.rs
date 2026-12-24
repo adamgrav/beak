@@ -20,6 +20,7 @@ pub enum Entry {
     Reveal,
     Copy,
     CopyRelative,
+    History,
 }
 
 /// The menu of a row, in groups.
@@ -39,6 +40,7 @@ const MENU: [&[(Entry, &str, &str, &str)]; 3] = [
             "Copy Relative Path",
             "mod+alt+shift+c",
         ),
+        (Entry::History, "history", "File History", ""),
     ],
 ];
 
@@ -135,6 +137,7 @@ impl State {
                 let fits = match entry {
                     Entry::New | Entry::Reveal | Entry::Copy => true,
                     Entry::Duplicate => !dir && !id.is_empty(),
+                    Entry::History => !dir && !id.is_empty() && self.edits.git,
                     _ => !id.is_empty(),
                 };
                 if fits {
@@ -178,7 +181,9 @@ impl State {
     /// Does this with the row the keyboard is on in the tree, or else with the open file.
     pub fn on_open_file(&mut self, entry: Entry, tx: &mut Tx) {
         if let Some(id) = self.row_in_use(tx) {
-            if entry != Entry::Duplicate || self.explorer.get(&id).is_some_and(|n| !n.dir) {
+            if !matches!(entry, Entry::Duplicate | Entry::History)
+                || self.explorer.get(&id).is_some_and(|n| !n.dir)
+            {
                 self.on_entry(entry, &id, tx);
             }
             return;
@@ -249,6 +254,7 @@ impl State {
             }
             Entry::Copy => tx.copy(whole.to_string_lossy().trim_end_matches('/')),
             Entry::CopyRelative => tx.copy(id),
+            Entry::History => self.open_history(id, tx),
         }
     }
 

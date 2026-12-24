@@ -34,6 +34,8 @@ impl State {
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
         self.branches.set_waker(waker.clone());
+        self.history_request.set_waker(waker.clone());
+        self.blame.request.set_waker(waker.clone());
         self.images.start(waker.clone());
         if self.error.is_none() && self.edits.has_folder() {
             let root = self.edits.root.clone();
@@ -72,6 +74,10 @@ impl State {
         if let Some(branches) = self.branches.take() {
             any = true;
             self.list_branches(branches);
+        }
+        if let Some(history) = self.history_request.take() {
+            any = true;
+            self.show_history(history);
         }
         if let Some(shown) = self.commit_request.take() {
             any = true;
@@ -181,6 +187,7 @@ impl State {
         self.compare_open();
         if log != self.graph.log {
             self.graph = Graph::new(log);
+            self.read_history_again();
         }
         if changed {
             self.diffs = diffs;
@@ -216,7 +223,7 @@ impl State {
             Some(shown) => (&shown.changes, shown.diffs.clone()),
             None => (&self.snapshot.changes, self.diffs.clone()),
         };
-        let of = self.commit.as_ref().map(|c| c.id.clone());
+        let of = self.commit.as_ref().map(|c| c.about.id.clone());
         if of.is_none() {
             for (c, d) in changes.iter().zip(&mut diffs) {
                 if let (false, None, Some(text)) = (c.staged, c.locked, self.edits.draft(&c.path)) {

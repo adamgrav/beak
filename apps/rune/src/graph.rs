@@ -107,8 +107,14 @@ impl Graph {
         }
     }
 
-    pub fn commit(&self, id: &str) -> Option<&Commit> {
-        self.log.iter().find(|c| c.id == id)
+    /// For commits that are some out of a longer line.
+    pub fn in_line(mut log: Vec<Commit>) -> Graph {
+        let next: Vec<_> = log.iter().skip(1).map(|c| c.id.clone()).collect();
+        let mut next = next.into_iter();
+        for c in &mut log {
+            c.parents = next.next().into_iter().collect();
+        }
+        Graph::new(log)
     }
 }
 
@@ -198,8 +204,12 @@ pub fn ago(seconds: i64) -> String {
 }
 
 fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
-    let c = &s.graph.log[i];
-    let on = s.commit.as_ref().is_some_and(|shown| shown.id == c.id);
+    let graph = s.commits();
+    let c = &graph.log[i];
+    let on = s
+        .commit
+        .as_ref()
+        .is_some_and(|shown| shown.about.id == c.id);
     let id = c.id.clone();
     let head = c.refs.iter().any(|r| r.kind == RefKind::Head);
     let mut out = row()
@@ -221,7 +231,7 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
             &c.id[..10.min(c.id.len())]
         ))
         .on_press(move |s: &mut State, tx: &mut Tx| s.show_commit(&id, tx))
-        .child(draw(&s.graph.places[i], head))
+        .child(draw(&graph.places[i], head))
         .child(
             text(c.subject.clone())
                 .font(k.ty.ui)
@@ -276,12 +286,13 @@ pub fn view(s: &State, k: &Kit) -> El {
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
-            s.graph.log.len(),
+            s.commits().log.len(),
             ROW_H,
-            |s: &State, i| s.graph.log[i].id.as_str().into(),
+            |s: &State, i| s.commits().log[i].id.as_str().into(),
             move |s: &State, i| commit(s, i, now, &kit),
         );
     col()
+        // The same for a file's history: Rune's painting fails a check if the key changes.
         .key("graph")
         .w_full()
         .grow(1.0)

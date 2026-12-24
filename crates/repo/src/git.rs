@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Blobs, Change, Link, Status, change, env, git, output};
+use crate::{Blobs, Change, Link, Status, change, env, git, output, output_of};
 
 /// Runs Git with `input`, and fails with what it says if it fails.
 fn run(root: &Path, args: &[&str], input: &[u8]) -> io::Result<()> {
@@ -324,13 +324,14 @@ pub fn log(root: &Path, limit: usize) -> io::Result<Vec<Commit>> {
         return Ok(Vec::new());
     }
     let count = format!("--max-count={limit}");
+    let format = format!("--format={FORMAT}");
     let mut args = vec![
         "log",
         "--topo-order",
         "-z",
         "--decorate=full",
         "--no-show-signature",
-        "--format=%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s",
+        &format,
         &count,
         "HEAD",
     ];
@@ -341,6 +342,115 @@ pub fn log(root: &Path, limit: usize) -> io::Result<Vec<Commit>> {
     let out = output(root, &args)?;
     let out = String::from_utf8_lossy(&out);
     Ok(out.split('\0').filter_map(parse_commit).collect())
+}
+
+/// How a commit is asked for, so that `parse_commit` can read it.
+const FORMAT: &str = "%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s";
+
+/// The commit `id`.
+pub fn find_commit(root: &Path, id: &str) -> io::Result<Commit> {
+    let format = format!("--format={FORMAT}");
+    let args = [
+        "log",
+        "-1",
+        "--decorate=full",
+        "--no-show-signature",
+        &format,
+        id,
+        "--",
+    ];
+    let out = output(root, &args)?;
+    let line = String::from_utf8_lossy(&out);
+    parse_commit(line.trim_end_matches('\n')).ok_or_else(|| io::Error::other("no such commit"))
+}
+
+/// The last commits that changed the file at `path`, each with what it was called then.
+pub fn file_log(root: &Path, path: &str, limit: usize) -> io::Result<Vec<(Commit, String)>> {
+    if output(root, &["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+        return Ok(Vec::new());
+    }
+    let count = format!("--max-count={limit}");
+    let format = format!("--format=%x1e{FORMAT}%x1f");
+    let args = [
+        "log",
+        "--follow",
+        "-M",
+        "-z",
+        "--name-status",
+        "--decorate=full",
+        "--no-show-signature",
+        "--no-ext-diff",
+        &format,
+        &count,
+        "HEAD",
+        "--",
+        path,
+    ];
+    let out = output_of(&mut command(root, &args))?;
+    let out = String::from_utf8_lossy(&out);
+    let entry = |text: &str| {
+        // After the subject comes what became of the file, then its names, the latest last.
+        let (commit, names) = text.rsplit_once('\x1f')?;
+        let names = names.trim_matches(['\0', '\n']);
+        let name = names.rsplit('\0').next().filter(|n| !n.is_empty());
+        Some((parse_commit(commit)?, name.unwrap_or(path).to_owned()))
+    };
+    Ok(out.split('\x1e').filter_map(entry).collect())
+}
+
+/// Which commit each line of a file is from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blame {
+    /// The text as it was on disk.
+    pub text: String,
+    /// For each line, its place in `commits`, or none if it is not committed yet.
+    pub lines: Vec<Option<usize>>,
+    /// Without their parents and refs.
+    pub commits: Vec<Commit>,
+}
+
+/// Finds which commit each line of the file at `path` is from.
+pub fn blame(root: &Path, path: &str) -> io::Result<Blame> {
+    let args = ["blame", "--porcelain", "--", path];
+    let out = output_of(&mut command(root, &args))?;
+    Ok(parse_blame(&String::from_utf8_lossy(&out)))
+}
+
+fn parse_blame(out: &str) -> Blame {
+    let mut blame = Blame::default();
+    let mut known = std::collections::HashMap::new();
+    let mut now = None;
+    for line in out.split_inclusive('\n') {
+        // The text of the line itself, after which the next one begins.
+        if let Some(text) = line.strip_prefix('\t') {
+            blame.text.push_str(text);
+            blame.lines.push(now.take());
+            continue;
+        }
+        let line = line.trim_end_matches('\n');
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        let commit = now.and_then(|i: usize| blame.commits.get_mut(i));
+        match (key, commit) {
+            ("author", Some(c)) => value.clone_into(&mut c.author),
+            ("author-time", Some(c)) => c.time = value.parse().unwrap_or_default(),
+            ("summary", Some(c)) => value.clone_into(&mut c.subject),
+            (id, None) if id.len() >= 40 && !id.bytes().all(|b| b == b'0') => {
+                now = Some(*known.entry(id.to_owned()).or_insert_with(|| {
+                    blame.commits.push(Commit {
+                        id: id.to_owned(),
+                        parents: Vec::new(),
+                        refs: Vec::new(),
+                        author: String::new(),
+                        time: 0,
+                        subject: String::new(),
+                    });
+                    blame.commits.len() - 1
+                }));
+            }
+            _ => {}
+        }
+    }
+    blame
 }
 
 fn parse_commit(line: &str) -> Option<Commit> {
@@ -481,6 +591,52 @@ mod tests {
         n: &str,
     ) -> (String, bool, Status, String, String) {
         (p.into(), staged, s, o.into(), n.into())
+    }
+
+    #[test]
+    fn follows_a_file_through_its_history() {
+        let dir = std::env::temp_dir().join(format!("repo-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git_run(&dir, &["init", "-q", "-b", "trunk"]);
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git_run(&dir, &["config", key, value]);
+        }
+        assert!(file_log(&dir, "a", 9).unwrap().is_empty());
+        let save = |name: &str, text: &str, message: &str| {
+            fs::write(dir.join(name), text).unwrap();
+            git_run(&dir, &["add", "-A"]);
+            git_run(&dir, &["commit", "-qm", message]);
+        };
+        save("a [1]", "one\ntwo\nthree\n", "First");
+        save("other", "x\n", "Other");
+        fs::remove_file(dir.join("a [1]")).unwrap();
+        save("b \u{e9}", "one\ntwo\nthree\n", "Moved");
+        save("b \u{e9}", "one\n2\nthree\n", "Second");
+
+        let log = file_log(&dir, "b \u{e9}", 9).unwrap();
+        let log: Vec<_> = log.iter().map(|(c, n)| (&*c.subject, &**n)).collect();
+        let b = "b \u{e9}";
+        assert_eq!(log, [("Second", b), ("Moved", b), ("First", "a [1]")]);
+
+        fs::write(dir.join(b), "one\n2\nthree\nnew").unwrap();
+        let blame = blame(&dir, b).unwrap();
+        assert_eq!(blame.text.trim_end(), "one\n2\nthree\nnew");
+        let from = blame
+            .lines
+            .iter()
+            .map(|l| l.map(|i| &*blame.commits[i].subject));
+        let from: Vec<_> = from.collect();
+        assert_eq!(from, [Some("First"), Some("Second"), Some("First"), None]);
+        let id = &blame.commits[0].id;
+        assert_eq!(find_commit(&dir, id).unwrap().subject, "First");
+        assert!(super::blame(&dir, "none").is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -72,6 +72,7 @@ just bench ~/some/repo
 | Cmd-/ | Comment or uncomment lines |
 | Cmd-Plus, Cmd-Minus, Cmd-0 | Show everything larger, smaller, at its usual size |
 | Cmd-, | Settings |
+| Cmd-Option-B | Show or hide who last changed the line with the caret |
 | Cmd-Enter | Commit, in the message box |
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
@@ -189,6 +190,13 @@ There are pages to try in [examples/markdown](examples/markdown).
 
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
 stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
+
+"File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
+that file, also from before it was renamed. Each shows what it did to that file, and a button shows the
+rest of the commit. The cross beside the title goes back to all commits.
+
+"Show or Hide Blame" adds a line below the open file with who last changed the line with the caret, when,
+and in which commit. Click the commit to see it.
 
 Click the branch at the top to switch to another one or to make one, by typing its name. Changes that
 are not committed come along; if they are in the way, nothing happens and Beak says which files.

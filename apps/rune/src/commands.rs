@@ -34,7 +34,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 61] = [
+static COMMANDS: [Command; 63] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -217,6 +217,12 @@ static COMMANDS: [Command; 61] = [
         s.sidebar.set_open(true);
         s.show(Screen::Changes, tx);
         s.start_amending();
+    }),
+    command("Git", "File History", "", |s, tx| {
+        s.on_open_file(Entry::History, tx);
+    }),
+    command("Git", "Show or Hide Blame", "mod+alt+b", |s, _| {
+        s.blame.on = !s.blame.on;
     }),
     command("Git", "Fetch", "", |s, _| s.fetch()),
     command("Git", "Pull", "", |s, _| s.pull()),

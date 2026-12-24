@@ -61,6 +61,7 @@ const MENU: [&[(Act, &str, &str, &str)]; 5] = [
             "mod+alt+r",
         ),
         (Act::ShowInTree, "tree", "Show in File Tree", ""),
+        (Act::File(Entry::History), "history", "File History", ""),
     ],
     &[(Act::Keep, "keep", "Keep Open", "")],
     &[
@@ -109,6 +110,7 @@ impl State {
             Act::Split | Act::Window => true,
             Act::Move => self.beside.is_some() || self.buffers.open.len() > 1,
             Act::ShowInTree | Act::File(Entry::Rename) => self.explorer.contains(path),
+            Act::File(Entry::History) => self.edits.git && self.explorer.contains(path),
             Act::File(_) => !is_untitled(path),
             _ => !self.to_close(act, path).is_empty(),
         }

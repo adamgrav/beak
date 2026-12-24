@@ -36,6 +36,7 @@ pub struct Kept {
     sidebar: Option<(f32, bool)>,
     unified: bool,
     pages: bool,
+    blame: bool,
     /// The commit message being written.
     message: String,
     tabs: Vec<Tab>,
@@ -440,6 +441,7 @@ impl State {
             sidebar: Some((self.sidebar.width(), self.sidebar.is_open())),
             unified: self.diff.mode() == DiffMode::Unified,
             pages: self.pages.on,
+            blame: self.blame.on,
             message: self.source.typed().to_owned(),
             active,
             tabs,
@@ -478,6 +480,7 @@ impl State {
             self.diff.set_mode(DiffMode::Unified);
         }
         self.pages.on = kept.pages;
+        self.blame.on = kept.blame;
         self.source.message = rune::TextEdit::new(kept.message);
         for d in &kept.drafts {
             let real = !is_untitled(&d.path);

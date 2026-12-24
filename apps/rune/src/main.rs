@@ -14,6 +14,7 @@ mod files;
 mod find;
 mod graph;
 mod gutter;
+mod history;
 mod icons;
 mod kept;
 mod lang;
@@ -128,6 +129,10 @@ struct State {
     diffs: Vec<FileDiff>,
     source: Source,
     graph: Graph,
+    /// The commits of one file, in place of all.
+    history: Option<history::History>,
+    history_request: Latest<Result<history::History, String>>,
+    blame: history::Blames,
     /// The commit that the diff shows in place of the changes.
     commit: Option<Shown>,
     commit_request: Latest<Result<Shown, String>>,
@@ -185,6 +190,9 @@ impl State {
             diffs: Vec::new(),
             source: Source::default(),
             graph: Graph::default(),
+            history: None,
+            history_request: Latest::default(),
+            blame: history::Blames::default(),
             commit: None,
             commit_request: Latest::default(),
             branches: Latest::default(),
@@ -584,6 +592,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             let gliding = s.zoom.poll(now, tx);
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.open_passed_on(tx);
             s.poll_keeper(tx);
+            let any = any | s.poll_blame();
             if any && let Some(then) = s.leaving.take() {
                 s.give_up(then, tx);
             }
