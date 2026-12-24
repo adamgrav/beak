@@ -175,10 +175,12 @@ impl State {
         tx.save_file(options, move |s: &mut State, answer, tx| match answer {
             Ok(Some(target)) => match s.write_as(&path, &target, tx) {
                 Ok(new) => {
-                    let then = match then {
-                        Then::Close(old) if old == path => Then::Close(new),
-                        then => then,
-                    };
+                    let mut then = then;
+                    if let Then::Close(paths) = &mut then
+                        && let Some(old) = paths.iter_mut().find(|p| **p == path)
+                    {
+                        *old = new;
+                    }
                     s.save(rest, false, then, tx);
                 }
                 Err(e) => {

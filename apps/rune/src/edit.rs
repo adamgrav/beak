@@ -48,7 +48,8 @@ pub enum Ask {
 #[derive(Clone)]
 pub enum Then {
     Stay,
-    Close(String),
+    /// Close these tabs.
+    Close(Vec<String>),
     CloseWindow,
     Quit,
     /// Open this folder in place of the one that is.
@@ -326,7 +327,7 @@ impl State {
         self.edits.ask = None;
         match then {
             Then::Stay => {}
-            Then::Close(path) => self.buffers.close(&path, tx),
+            Then::Close(paths) => paths.iter().for_each(|p| self.buffers.close(p, tx)),
             Then::Quit | Then::CloseWindow | Then::Folder(_) => self.give_up(then, tx),
             Then::Run(op) => {
                 if let Op::Discard { tracked, untracked } = &op {

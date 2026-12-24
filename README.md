@@ -58,8 +58,13 @@ just bench ~/some/repo
 | Cmd-J, Cmd-Shift-J | Show or hide the terminal, open another one |
 | Cmd-S, Cmd-Shift-S, Cmd-Option-S | Save the file being edited, under another name, or all of them |
 | Cmd-W, Cmd-Shift-W | Close the tab, the window |
+| Cmd-Option-T | Close the other tabs |
 | Cmd-Shift-T | Open the tab again that was closed last |
 | Ctrl-Tab, Ctrl-Shift-Tab | Next tab, previous one |
+| F2, or Return in the file tree | Rename |
+| Cmd-Delete in the file tree | Move to the Trash |
+| Cmd-Option-C, Cmd-Option-Shift-C | Copy the path of the file, or that in the folder |
+| Cmd-Option-R | Reveal in the Finder |
 | Cmd-/ | Comment or uncomment lines |
 | Cmd-Plus, Cmd-Minus, Cmd-0 | Show everything larger, smaller, at its usual size |
 | Cmd-, | Settings |
@@ -69,7 +74,7 @@ just bench ~/some/repo
 
 Right-click a file or folder to rename, duplicate or move it to the Trash, to see it in the Finder or
 to copy its path. The command palette does the same for the open file. A new name such as
-`src/name.rs` moves it, and unsaved edits come along.
+`src/name.rs` moves it, and unsaved edits come along. Right-click a tab to close it or others, too.
 
 One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.

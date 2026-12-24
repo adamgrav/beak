@@ -269,7 +269,7 @@ impl State {
     /// Lists the files again, leaving open folders open.
     pub fn list_files(&mut self, paths: Vec<String>) {
         let mut tree = FileTree::new()
-            .key("explorer")
+            .key(crate::entries::TREE)
             .build(paths.iter().map(|p| (p, ())));
         let mut folders: Vec<&str> = self.explorer.children(None).collect();
         while let Some(id) = folders.pop() {

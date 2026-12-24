@@ -5,6 +5,7 @@ use rune_kit::diff::DiffMode;
 use crate::buffers::As;
 use crate::edit::{Ask, Then};
 use crate::entries::Entry;
+use crate::tabs::Act;
 use crate::{Screen, State, settings};
 
 struct Command {
@@ -32,7 +33,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 49] = [
+static COMMANDS: [Command; 52] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -58,7 +59,7 @@ static COMMANDS: [Command; 49] = [
         s.reload();
         s.focus_editor(tx);
     }),
-    command("File", "Rename File\u{2026}", "", |s, tx| {
+    command("File", "Rename\u{2026}", "f2", |s, tx| {
         s.on_open_file(Entry::Rename, tx)
     }),
     command("File", "Duplicate File", "", |s, tx| {
@@ -67,13 +68,13 @@ static COMMANDS: [Command; 49] = [
     command("File", "Move File to Trash", "", |s, tx| {
         s.on_open_file(Entry::Trash, tx)
     }),
-    command("File", "Reveal in Finder", "", |s, tx| {
+    command("File", "Reveal in Finder", "mod+alt+r", |s, tx| {
         s.on_open_file(Entry::Reveal, tx)
     }),
-    command("File", "Copy Path", "", |s, tx| {
+    command("File", "Copy Path", "mod+alt+c", |s, tx| {
         s.on_open_file(Entry::Copy, tx)
     }),
-    command("File", "Copy Relative Path", "", |s, tx| {
+    command("File", "Copy Relative Path", "mod+alt+shift+c", |s, tx| {
         s.on_open_file(Entry::CopyRelative, tx)
     }),
     // Without an item of our own for these keys, macOS closes the window instead.
@@ -87,6 +88,15 @@ static COMMANDS: [Command; 49] = [
             Some(path) if s.screen != Screen::Changes => s.close_tab(path, tx),
             _ => s.close_window(tx),
         }
+    }),
+    command("File", "Close Other Tabs", "mod+alt+t", |s, tx| {
+        s.on_open_tab(Act::CloseOthers, tx);
+    }),
+    command("File", "Close Saved Tabs", "", |s, tx| {
+        s.on_open_tab(Act::CloseSaved, tx);
+    }),
+    command("File", "Close All Tabs", "", |s, tx| {
+        s.on_open_tab(Act::CloseAll, tx);
     }),
     command(
         "File",
@@ -231,6 +241,8 @@ pub fn symbols(keys: &str) -> String {
         "alt" => "\u{2325}".to_owned(),
         "shift" => "\u{21e7}".to_owned(),
         "mod" => "\u{2318}".to_owned(),
+        "enter" => "\u{21a9}".to_owned(),
+        "backspace" => "\u{232b}".to_owned(),
         key => key.to_uppercase(),
     };
     let mut parts: Vec<&str> = keys.split('+').collect();

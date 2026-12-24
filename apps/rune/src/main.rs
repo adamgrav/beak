@@ -30,6 +30,7 @@ mod source;
 mod start;
 mod sync;
 mod table;
+mod tabs;
 mod terminal;
 mod theme;
 mod windows;
@@ -609,6 +610,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
                 s.refresh_start();
             }
         })
+        .on_key_capture(State::tree_key)
         .on_open_files(State::open_from_outside)
         .on_placement(|s, placement, _| {
             s.moved(placement);

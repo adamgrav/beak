@@ -5,16 +5,14 @@ use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
-use rune::{Cursor, El, Key, TextEdit, Tx, col, icon, row, text};
+use rune::{El, Key, TextEdit, Tx, col, row, text};
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 
-use crate::edit::{Edits, Then, dot};
+use crate::edit::Edits;
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
-use crate::theme::{self, BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, cells, gutter, icons, lang, live, markdown, pictures, settings};
-
-pub const TABS_H: f32 = 36.0;
+use crate::theme::{self, MUTED, hex};
+use crate::{Screen, State, cells, gutter, lang, live, markdown, pictures, settings, tabs};
 
 pub struct Buffer {
     pub path: String,
@@ -415,85 +413,8 @@ impl State {
         }
         self.focus_editor(tx);
     }
-
-    /// Closes a tab, asking first if it is unsaved.
-    pub fn close_tab(&mut self, path: String, tx: &mut Tx) {
-        self.leave(vec![path.clone()], Then::Close(path), tx);
-    }
 }
 
-fn tabs(s: &State, k: &Kit) -> El {
-    let mut bar = row()
-        .key("tabs")
-        .w_full()
-        .h(TABS_H)
-        .fill(hex(PANEL))
-        .scroll_x()
-        .role("tablist")
-        .label("Open files");
-    for (i, b) in s.buffers.open.iter().enumerate() {
-        let on = i == s.buffers.active;
-        let name = b.path.rsplit('/').next().unwrap_or(&b.path);
-        let (glyph, color) = icons::for_path(&b.path);
-        let mut font = k.ty.ui;
-        font.italic = b.preview;
-        let path = b.path.clone();
-        let unsaved = s.edits.is_unsaved(&b.path);
-        let close = row()
-            .key("close")
-            .w(20.0)
-            .h(20.0)
-            .center()
-            .radius(5.0)
-            .hover(hex(SEPARATOR))
-            .cursor(Cursor::Pointer)
-            .label(format!("Close {name}"))
-            .on_press(move |s: &mut State, tx: &mut Tx| s.close_tab(path.clone(), tx))
-            .child(if unsaved {
-                dot()
-            } else {
-                icon(&icons::CLOSE, 16.0).color(hex(MUTED))
-            });
-        let path = b.path.clone();
-        let tab = row()
-            .key(b.path.clone())
-            .h(TABS_H)
-            .shrink_by(0.0)
-            .pl(12.0)
-            .pr(8.0)
-            .gap(6.0)
-            .items_center()
-            .role("tab")
-            .label(shown(&b.path).to_owned())
-            .a11y_selected(on)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.buffers.activate(i, tx);
-                s.buffers.focus();
-                s.explorer.reveal(&path, tx);
-            })
-            .on_double_press(move |s: &mut State, _: &mut Tx| {
-                if let Some(b) = s.buffers.open.get_mut(i) {
-                    b.preview = false;
-                }
-            })
-            .child(icon(glyph, 16.0).color(color))
-            .child(
-                text(name.to_owned())
-                    .font(font)
-                    .color(hex(if on { TEXT } else { MUTED })),
-            )
-            .child(close);
-        bar = bar.child(if on {
-            tab.fill(hex(BG))
-        } else {
-            tab.hover(hex("#1f1f1f"))
-        });
-    }
-    bar
-}
-
-/// The open files, in as much room as given.
 /// The text of the file at `path`, and why it can't be edited if so. A picture has none.
 pub fn read(root: &Path, path: &str) -> io::Result<(String, Option<&'static str>)> {
     let path = root.join(path);
@@ -505,6 +426,7 @@ pub fn read(root: &Path, path: &str) -> io::Result<(String, Option<&'static str>
     }
 }
 
+/// The open files, in as much room as given.
 pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
     let Some(b) = s.buffers.current() else {
         return files::nothing_open(k);
@@ -532,8 +454,8 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
             .on_change(|s: &mut State, _: &mut Tx| s.typed())
     };
-    let mut out = col().w_full().h_full().child(tabs(s, k));
-    let mut height = height - TABS_H;
+    let mut out = col().w_full().h_full().child(tabs::view(s, k));
+    let mut height = height - tabs::HEIGHT;
     if repo::is_picture(&b.path) && b.edit.text.is_empty() {
         return out.child(pictures::alone(s, &b.path, [width, height], k));
     }

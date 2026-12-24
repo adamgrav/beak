@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use rune::{PointerPress, PopupItem, PopupMenu, Tx};
+use rune::{Chord, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
 
 use crate::edit::Then;
 use crate::files::{UNNAMED, is_untitled, path_of};
@@ -23,19 +23,36 @@ pub enum Entry {
 }
 
 /// The menu of a row, in groups.
-const MENU: [&[(Entry, &str, &str)]; 3] = [
-    &[(Entry::New, "new", "New File\u{2026}")],
+const MENU: [&[(Entry, &str, &str, &str)]; 3] = [
+    &[(Entry::New, "new", "New File\u{2026}", "")],
     &[
-        (Entry::Rename, "rename", "Rename\u{2026}"),
-        (Entry::Duplicate, "duplicate", "Duplicate"),
-        (Entry::Trash, "trash", "Move to Trash"),
+        (Entry::Rename, "rename", "Rename\u{2026}", "enter"),
+        (Entry::Duplicate, "duplicate", "Duplicate", ""),
+        (Entry::Trash, "trash", "Move to Trash", "mod+backspace"),
     ],
     &[
-        (Entry::Reveal, "reveal", "Reveal in Finder"),
-        (Entry::Copy, "copy", "Copy Path"),
-        (Entry::CopyRelative, "copy-relative", "Copy Relative Path"),
+        (Entry::Reveal, "reveal", "Reveal in Finder", "mod+alt+r"),
+        (Entry::Copy, "copy", "Copy Path", "mod+alt+c"),
+        (
+            Entry::CopyRelative,
+            "copy-relative",
+            "Copy Relative Path",
+            "mod+alt+shift+c",
+        ),
     ],
 ];
+
+/// The key of the tree in the window.
+pub const TREE: &str = "explorer";
+
+/// An item of a menu, with the keys that do the same.
+pub fn item(key: &str, title: &str, keys: &str) -> PopupItem {
+    let item = PopupItem::new(key, title);
+    match keys.parse() {
+        Ok(keys) => item.key_equivalent(keys),
+        Err(_) => item,
+    }
+}
 
 /// Where the file at `path` is once `old`, which it is or is in, is called `new`.
 pub fn after_move(path: &str, old: &str, new: &str) -> Option<String> {
@@ -114,30 +131,67 @@ impl State {
             if i > 0 {
                 menu = menu.separator();
             }
-            for (entry, key, title) in *group {
+            for (entry, key, title, keys) in *group {
                 let fits = match entry {
                     Entry::New | Entry::Reveal | Entry::Copy => true,
                     Entry::Duplicate => !dir && !id.is_empty(),
                     _ => !id.is_empty(),
                 };
                 if fits {
-                    menu = menu.item(PopupItem::new(*key, *title));
+                    menu = menu.item(item(key, title, keys));
                 }
             }
         }
         let id = id.to_owned();
         tx.popup_menu(menu, at, move |s: &mut State, picked, tx| {
             let mut all = MENU.iter().copied().flatten();
-            if let Some((entry, ..)) = all.find(|(_, key, _)| picked == Some(*key)) {
+            if let Some((entry, ..)) = all.find(|(_, key, ..)| picked == Some(*key)) {
                 s.on_entry(*entry, &id, tx);
             }
         });
     }
 
-    /// Does this with the open file.
+    /// The row that the keyboard is on, while it is in the tree and no name is being typed.
+    fn row_in_use(&self, tx: &Tx) -> Option<String> {
+        let id = self.explorer.cursor().filter(|_| tx.focus_within(TREE))?;
+        self.explorer.editing().is_none().then(|| id.to_owned())
+    }
+
+    /// The keys of the tree that it would otherwise do something else with, or nothing.
+    pub fn tree_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let is = |keys: &str| keys.parse::<Chord>().is_ok_and(|keys| keys.matches(ev));
+        let entry = if is("enter") {
+            Entry::Rename
+        } else if is("mod+backspace") {
+            Entry::Trash
+        } else {
+            return false;
+        };
+        let row = self.row_in_use(tx).filter(|_| self.edits.ask.is_none());
+        let Some(id) = row else {
+            return false;
+        };
+        self.on_entry(entry, &id, tx);
+        true
+    }
+
+    /// Does this with the row the keyboard is on in the tree, or else with the open file.
     pub fn on_open_file(&mut self, entry: Entry, tx: &mut Tx) {
+        if let Some(id) = self.row_in_use(tx) {
+            if entry != Entry::Duplicate || self.explorer.get(&id).is_some_and(|n| !n.dir) {
+                self.on_entry(entry, &id, tx);
+            }
+            return;
+        }
         let open = self.buffers.current().map(|b| b.path.clone());
-        let Some(path) = open.filter(|p| !is_untitled(p)) else {
+        if let Some(path) = open {
+            self.on_file(entry, &path, tx);
+        }
+    }
+
+    /// Does this with the file at `path`, which is open.
+    pub fn on_file(&mut self, entry: Entry, path: &str, tx: &mut Tx) {
+        let Some(path) = Some(path.to_owned()).filter(|p| !is_untitled(p)) else {
             return;
         };
         // Those need its place in the tree.
