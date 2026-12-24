@@ -1,0 +1,438 @@
+/// Breaks one paragraph into rows of words and finds places in it. A paragraph is a line, or
+/// several whose breaks are left out.
+namespace editor
+
+/// Where what shows comes from. If it isn't the text's own, it stands for `from..to` as a whole.
+@derive(Copy)
+struct Part { from: u64, to: u64, at: u64, end: u64, own: bool }
+
+/// A word, or the spaces between two, of one look.
+@derive(Copy)
+struct Word {
+    from: u64
+    to: u64
+    x: f32
+    w: f32
+    ink: u32
+    space: bool
+    rtl: bool
+    /// Whether a row can start with it.
+    breaks: bool
+}
+
+@derive(Copy)
+struct Row { first: u64, last: u64, from: u64, to: u64, y: f32, h: f32, x: f32, size: f32 }
+
+struct Flow {
+    /// Where in the text it starts.
+    start: u64
+    /// What shows, without what is left out.
+    shown: str
+    parts: Vec<Part>
+    words: Vec<Word>
+    rows: Vec<Row>
+    inks: Vec<Ink>
+    h: f32
+    wide: f32
+    /// Some widths were guessed.
+    rough: bool
+}
+
+/// No word is longer than this, so that a very long one doesn't have to be measured again as a
+/// whole with every letter.
+priv const LONGEST: u64 = 48
+/// How far under its middle a line of text stands, by its size.
+const DROP: f32 = 0.36
+
+/// The parts of `from..to`. `hidden` are those of the page and `next` the first that may matter.
+priv fn parts_of(t: Text, from: u64, to: u64, hidden: Vec<Hidden>, next: u64, composing: str, caret: u64) -> (str, Vec<Part>) {
+    let shown = ""
+    let parts: Vec<Part> = []
+    let at = from
+    let i = next
+    let typing = !composing.is_empty() && caret >= from && caret <= to
+    loop {
+        while i < hidden.len() && hidden[i].to <= at { i += 1 }
+        let stop = if i < hidden.len() && hidden[i].from < to { std.num.max(hidden[i].from, at) } else { to }
+        if typing && caret >= at && caret <= stop {
+            own(t, mut shown, mut parts, at, caret)
+            let n = shown.len()
+            shown.push(composing)
+            parts.push(Part { from: caret, to: caret, at: n, end: shown.len(), own: false })
+            own(t, mut shown, mut parts, caret, stop)
+        } else { own(t, mut shown, mut parts, at, stop) }
+        if stop >= to { return (move shown, move parts) }
+        let n = shown.len()
+        shown.push(hidden[i].shown)
+        let end = std.num.min(hidden[i].to, to)
+        parts.push(Part { from: stop, to: end, at: n, end: shown.len(), own: false })
+        at = end
+        i += 1
+        if at >= to { return (move shown, move parts) }
+    }
+}
+
+priv fn own(t: Text, mut shown: str, mut parts: Vec<Part>, from: u64, to: u64) {
+    if from >= to { return }
+    let n = shown.len()
+    let s = t.slice(from, to)
+    // A break that nothing says to leave out can't be here, but must not be drawn.
+    shown.push(s)
+    parts.push(Part { from, to, at: n, end: shown.len(), own: true })
+}
+
+/// Whether a row can start after this character.
+priv fn ends_word(c: u32) -> bool { c == 45 || c == 0x2010 || c == 0x2013 || c == 0x2014 || c == 0x200b || is_wide(c) }
+
+/// Lays `from..to` out in `room` points. `which` are the spans that touch it, in the order given.
+fn lay(t: Text, from: u64, to: u64, s: Sheet, which: [u32], next: u64, set: Set, room: Option<f32>, mut ruler: Ruler, composing: str, caret: u64) -> Flow {
+    let (shown, parts) = parts_of(t, from, to, s.hidden, next, composing, caret)
+    let waits = ruler.waits()
+    let f = Flow { start: from, shown: move shown, parts: move parts, words: [], rows: [], inks: [], h: 0.0, wide: 0.0, rough: false }
+    f.split(s, which, composing.is_empty(), from)
+    f.measure(mut ruler)
+    f.fill_rows(set, if set.nowrap { .None } else { room }, mut ruler)
+    if f.shown.is_empty() {
+        let ink = if set.empty_h is .Some(h) { Ink { line_h: h, ..s.base.ink() } } else { s.ink(which) }
+        f.inks.push(ink)
+        f.rows.push(Row { first: 0, last: 0, from: 0, to: 0, y: 0.0, h: ink.line_h, x: set.first_x, size: ink.font.effective_pt() })
+        f.h = ink.line_h
+    }
+    f.rough = ruler.waits() > waits
+    f
+}
+
+/// The same text is at another place now.
+fn Flow.shift(mut f: Flow, was: u64, now: u64) {
+    f.start = now
+    for i in 0..f.parts.len() {
+        f.parts[i].from = f.parts[i].from - was + now
+        f.parts[i].to = f.parts[i].to - was + now
+    }
+}
+
+/// Cuts what shows into words, each with its look.
+priv fn Flow.split(mut f: Flow, s: Sheet, which: [u32], composed: bool, start: u64) {
+    // Where a look may change, in the text.
+    let cuts: Vec<u64> = []
+    for i in which {
+        cuts.push(s.spans[i.to_u64()].from)
+        cuts.push(s.spans[i.to_u64()].to)
+    }
+    cuts.sort()
+    // The spans by their start, to be opened as they come.
+    let order: Vec<(u64, u32)> = [(s.spans[i.to_u64()].from, i) for i in which]
+    order.sort()
+    let opened: u64 = 0
+    let open: Vec<u32> = []
+    let cut: u64 = 0
+    let wrap = true
+    for n in 0..f.parts.len() {
+        let p = f.parts[n]
+        let at = p.from
+        loop {
+            while cut < cuts.len() && cuts[cut] <= at { cut += 1 }
+            let stop = if p.own && cut < cuts.len() { std.num.min(cuts[cut], p.to) } else { p.to }
+            // Never within a character, whatever was asked for.
+            while p.own && stop < p.to && is_inner(f.shown, p.at + (stop - p.from)) { stop += 1 }
+            if p.at < p.end {
+                while opened < order.len() && order[opened].0 <= at {
+                    put_in_order(mut open, order[opened].1)
+                    opened += 1
+                }
+                open.retain() { i => s.spans[i.to_u64()].to > at }
+                let ink = s.ink(open)
+                if !composed && !p.own && p.from == p.to { ink.underline = .Some(ink.color) }
+                f.inks.push(ink)
+                let ink = (f.inks.len() - 1).to_u32()
+                if p.own { wrap = f.cut_words(p.at + (at - p.from), p.at + (stop - p.from), ink, wrap) } else { wrap = f.cut_words(p.at, p.end, ink, wrap) }
+            }
+            at = stop
+            if at >= p.to { break }
+        }
+    }
+}
+
+priv fn is_inner(s: str, at: u64) -> bool { s.byte(at) >= 128 && s.byte(at) < 192 }
+
+priv fn put_in_order(mut open: Vec<u32>, i: u32) {
+    let at = open.len()
+    open.push(i)
+    while at > 0 && open[at - 1] > i {
+        open.swap(at - 1, at)
+        at -= 1
+    }
+}
+
+/// Adds the words between two places. `wrap` says whether a row can start with the first of them,
+/// and what comes back whether it can after the last.
+priv fn Flow.cut_words(mut f: Flow, from: u64, to: u64, ink: u32, wrap: bool) -> bool {
+    let i = from
+    let breaks = wrap
+    while i < to {
+        let start = i
+        let b: [u8] = f.shown
+        if b[i] == 32 || b[i] == 9 {
+            while i < to && (b[i] == 32 || b[i] == 9) { i += 1 }
+            f.words.push(Word { from: start, to: i, x: 0.0, w: 0.0, ink, space: true, rtl: false, breaks: false })
+            breaks = true
+            continue
+        }
+        let rtl = false
+        let after = false
+        while i < to && b[i] != 32 && b[i] != 9 && i - start < LONGEST {
+            let c: u32 = b[i].to_u32()
+            if c >= 128 { c = std.text.scalar_at(f.shown, i) }
+            if i > start && is_wide(c) {
+                after = true
+                break
+            }
+            if is_rtl(c) { rtl = true }
+            i = if c < 128 && (i + 1 == to || b[i + 1] < 128) { i + 1 } else { std.num.min(std.text.next_grapheme(f.shown, i), to) }
+            if ends_word(c) {
+                after = true
+                break
+            }
+        }
+        f.words.push(Word { from: start, to: i, x: 0.0, w: 0.0, ink, space: false, rtl, breaks })
+        breaks = after
+    }
+    breaks
+}
+
+priv fn Flow.measure(mut f: Flow, mut ruler: Ruler) {
+    for n in 0..f.words.len() {
+        let w = f.words[n]
+        let font = f.inks[w.ink.to_u64()].font
+        if w.space {
+            let one = ruler.width(" ", font)
+            let b: [u8] = f.shown
+            let many: u64 = 0
+            for i in w.from..w.to { many += if b[i] == 9 { TAB } else { 1 } }
+            f.words[n].w = one * many.to_f32()
+            continue
+        }
+        f.words[n].w = ruler.width(f.shown[w.from..w.to], font)
+        // Its letters as well, for the places between them.
+        let i = w.from
+        while i < w.to {
+            let next = std.num.min(std.text.next_grapheme(f.shown, i), w.to)
+            let _ = ruler.width(f.shown[i..next], font)
+            i = next
+        }
+    }
+}
+
+priv fn Flow.fill_rows(mut f: Flow, set: Set, room: Option<f32>, mut ruler: Ruler) {
+    if f.words.is_empty() { return }
+    let first: u64 = 0
+    let x = set.first_x
+    let start = x
+    let i: u64 = 0
+    while i < f.words.len() {
+        // All that has to stay together with this word.
+        let end = i + 1
+        let w = f.words[i].w
+        if !f.words[i].space {
+            while end < f.words.len() && !f.words[end].space && !f.words[end].breaks {
+                w += f.words[end].w
+                end += 1
+            }
+        }
+        if room is .Some(most) && !f.words[i].space && x + w > most + 0.01 {
+            if x > start && f.words[i].breaks {
+                f.end_row(first, i, start)
+                first = i
+                start = set.wrap_x
+                x = start
+                continue
+            }
+            // Too long for a row of its own, so it is broken anywhere.
+            let j = i
+            while j < end {
+                if x + f.words[j].w > most + 0.01 {
+                    let fits = f.fits(f.words[j], most - x, x <= start, ruler)
+                    if fits > f.words[j].from && fits < f.words[j].to {
+                        let word = f.words[j]
+                        let w = f.inside(word, fits, ruler)
+                        f.words.insert(j + 1, Word { from: fits, w: word.w - w, breaks: false, ..word }) catch { std.NotFound => {} }
+                        f.words[j].to = fits
+                        f.words[j].w = w
+                        x += w
+                        j += 1
+                        end += 1
+                    }
+                    if j > first && j < f.words.len() && (x > start || fits > f.words[j].from) {
+                        f.end_row(first, j, start)
+                        first = j
+                        start = set.wrap_x
+                        x = start
+                        continue
+                    }
+                }
+                x += f.words[j].w
+                j += 1
+            }
+            i = end
+            continue
+        }
+        for j in i..end { x += f.words[j].w }
+        i = end
+    }
+    f.end_row(first, f.words.len(), start)
+}
+
+/// How far into a word `room` points go, and at least one letter if nothing is before it.
+priv fn Flow.fits(f: Flow, w: Word, room: f32, alone: bool, ruler: Ruler) -> u64 {
+    let i = w.from
+    while i < w.to {
+        let next = std.num.min(std.text.next_grapheme(f.shown, i), w.to)
+        if f.inside(w, next, ruler) > room + 0.01 && !(alone && i == w.from) { return i }
+        i = next
+    }
+    w.to
+}
+
+/// Ends a row before the word `last`, and puts its words in their places.
+priv fn Flow.end_row(mut f: Flow, first: u64, last: u64, start: f32) {
+    let h: f32 = 0.0
+    let size: f32 = 0.0
+    let x = start
+    let any_rtl = false
+    for i in first..last {
+        let ink = f.inks[f.words[i].ink.to_u64()]
+        h = std.num.max(h, ink.line_h)
+        size = std.num.max(size, ink.font.effective_pt())
+        f.words[i].x = x
+        x += f.words[i].w
+        any_rtl = any_rtl || f.words[i].rtl
+    }
+    f.wide = std.num.max(f.wide, x)
+    if any_rtl { f.turn(first, last) }
+    f.rows.push(Row { first, last, from: f.words[first].from, to: f.words[last - 1].to, y: f.h, h, x: start, size })
+    f.h += h
+}
+
+/// Has words that are written from right to left follow each other that way, with the spaces
+/// between them.
+priv fn Flow.turn(mut f: Flow, first: u64, last: u64) {
+    let i = first
+    while i < last {
+        if !f.words[i].rtl {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        for j in i + 1..last {
+            if f.words[j].rtl { end = j + 1 } else if !f.words[j].space { break }
+        }
+        let x = f.words[end - 1].x + f.words[end - 1].w
+        for j in i..end {
+            x -= f.words[j].w
+            f.words[j].x = x
+            f.words[j].rtl = true
+        }
+        i = end
+    }
+}
+
+/// How wide the letters of a word are up to `at`.
+fn Flow.inside(f: Flow, w: Word, at: u64, ruler: Ruler) -> f32 {
+    if at <= w.from { return 0.0 }
+    if at >= w.to { return w.w }
+    if w.space { return w.w * (at - w.from).to_f32() / (w.to - w.from).to_f32() }
+    let font = f.inks[w.ink.to_u64()].font
+    let before: f32 = 0.0
+    let all: f32 = 0.0
+    let i = w.from
+    while i < w.to {
+        let next = std.num.min(std.text.next_grapheme(f.shown, i), w.to)
+        let one = ruler.known(f.shown[i..next], font)
+        if i < at { before += one }
+        all += one
+        i = next
+    }
+    // Letters side by side are not as wide as each by itself.
+    if all > 0.0 { before / all * w.w } else { 0.0 }
+}
+
+/// The row that a place of what shows is in. `upper` takes the end of a row over the start of
+/// the next.
+fn Flow.row_of(f: Flow, at: u64, upper: bool) -> u64 {
+    let (lo, hi) = (0u64, f.rows.len() - 1)
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if f.rows[mid].from < at || f.rows[mid].from == at && !upper { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// How far to the right a place in a row is.
+fn Flow.x_of(f: Flow, row: u64, at: u64, ruler: Ruler) -> f32 {
+    let r = f.rows[row]
+    if r.first == r.last { return r.x }
+    let (lo, hi) = (r.first, r.last - 1)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.words[mid].to <= at { lo = mid + 1 } else { hi = mid }
+    }
+    let w = f.words[lo]
+    let part = f.inside(w, at, ruler)
+    if w.rtl { w.x + w.w - part } else { w.x + part }
+}
+
+/// The place in a row nearest to `x`, and the start of the character there.
+fn Flow.at_x(f: Flow, row: u64, x: f32, ruler: Ruler) -> (u64, u64) {
+    let r = f.rows[row]
+    if r.first == r.last { return (r.from, r.from) }
+    let best = r.first
+    let far = std.f32.MAX
+    for i in r.first..r.last {
+        let w = f.words[i]
+        let d = if x < w.x { w.x - x } else if x > w.x + w.w { x - w.x - w.w } else { 0.0 }
+        if d < far {
+            far = d
+            best = i
+        }
+    }
+    let w = f.words[best]
+    let goal = if w.rtl { w.x + w.w - x } else { x - w.x }
+    let i = w.from
+    while i < w.to {
+        let next = std.num.min(std.text.next_grapheme(f.shown, i), w.to)
+        let (a, b) = (f.inside(w, i, ruler), f.inside(w, next, ruler))
+        if goal < b || next == w.to { return (if goal < (a + b) / 2.0 { i } else { next }, i) }
+        i = next
+    }
+    (w.to, w.to)
+}
+
+/// Where a place of the text is in what shows.
+fn Flow.shown_at(f: Flow, at: u64) -> u64 {
+    if f.parts.is_empty() { return 0 }
+    let (lo, hi) = (0u64, f.parts.len() - 1)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.parts[mid].to <= at { lo = mid + 1 } else { hi = mid }
+    }
+    // What an input method has stands at the caret, which is before it.
+    while lo > 0 && f.parts[lo].from == f.parts[lo].to && f.parts[lo].from == at { lo -= 1 }
+    let p = f.parts[lo]
+    if at >= p.to { p.end } else if p.own && at > p.from { p.at + (at - p.from) } else { p.at }
+}
+
+/// The place of the text that a place of what shows stands for. Beside something left out, that is
+/// on the side of the text's own letters, and of those before it rather than after.
+fn Flow.text_at(f: Flow, at: u64) -> u64 {
+    if f.parts.is_empty() { return 0 }
+    for p in f.parts {
+        if p.own && at >= p.at && at <= p.end { return p.from + (at - p.at) }
+        if p.at > at { break }
+    }
+    let last = f.parts[0].from
+    for p in f.parts {
+        if at < p.end { return if at - p.at < p.end - at { p.from } else { p.to } }
+        last = p.to
+    }
+    last
+}

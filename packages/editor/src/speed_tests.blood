@@ -1,0 +1,68 @@
+/// How long whole frames take. These say nothing unless the environment names a file for the
+/// numbers in `EDITOR_SPEED`, and are only of use with `--release`.
+namespace editor.tests
+
+fn time(mut out: str, name: str, many: u64, once: |u64| -> ()) needs { std.sys.Clock } {
+    let all: Vec<u64> = []
+    for i in 0..many {
+        let from = std.sys.Clock.now()
+        once(i)
+        all.push(std.sys.Clock.now() - from)
+    }
+    all.sort()
+    out.push("$name: median ${all[many / 2].to_f64() / 1e6} ms, slowest of twenty ${all[many * 19 / 20].to_f64() / 1e6} ms\n")
+}
+
+/// One event and the frame that comes of it.
+fn one(mut r: kit.Rig<Desk, ui.InputEvent>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.run.with_window(1) { mut window => let _ = window.post_event(kind, mods, a, b) }
+    r.turn()
+}
+
+test "speed of frames" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let .Some(file) = std.sys.Env.var("EDITOR_SPEED") else { return }
+        let out = ""
+        let text = editor.sample(200_000)
+        let r = desk(text, 1440.0, 900.0)
+        r.click(300.0, 300.0)
+        time(mut out, "a frame of code, scrolling", 200) { _i => one(mut r, ui.engine.EV_SCROLL, 0x40_0000, 0, -37 * 16) }
+        r.s.e.set_caret(0)
+        time(mut out, "a character at the start of 200,000 lines, event and frame", 200) { _i => one(mut r, ui.engine.EV_TEXT, 0, 0, 120) }
+        r.s.e.set_caret(text.len / 2)
+        time(mut out, "a character in the middle, event and frame", 200) { _i => one(mut r, ui.engine.EV_TEXT, 0, 0, 120) }
+        time(mut out, "a frame where nothing changed", 200) { _i => r.turn() }
+        assert r.s.c.scroll.y > 1000.0 && r.s.e.text.len() >= text.len + 398
+        r.close()
+        let r = desk("a\n${std.text.repeat("0123456789 abc, ", 6250)}\nb", 1440.0, 900.0)
+        r.s.e.set_caret(50_000)
+        r.s.c.reveal(r.s.e)
+        r.click(300.0, 38.0)
+        time(mut out, "a character in a line of 100,000, event and frame", 200) { _i => one(mut r, ui.engine.EV_TEXT, 0, 0, 120) }
+        time(mut out, "scrolling along it", 200) { _i => one(mut r, ui.engine.EV_SCROLL, 0x40_0000, -11 * 16, 0) }
+        assert r.s.c.scroll.x > 1000.0 && r.s.e.text.len() > 100_100
+        r.close()
+
+        let words = std.text.repeat("Some words of a paragraph with a **bold** one in it, and more of them until it is long enough.\n\n", 2500)
+        let e = editor.Edit.new(words, .Page)
+        let p = editor.Page { frame: editor.Frame { pad_x: 40.0, top: 28.0, bottom: 80.0, most_w: .Some(760.0) } }
+        time(mut out, "a page of 5,000 lines with 7,500 looks, laid out", 100) { _i => p.show(e, looks(e), 1440.0, 900.0) }
+        e.set_caret(words.len / 2)
+        p.reveal(e)
+        let ev = ui.InputEvent { kind: .Text { text: "x" }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+        time(mut out, "a character typed into it", 100) { _i => { let _ = p.handle(mut e, ev) } }
+        std.sys.Fs.write(file, std.bytes.of_str(out))?
+    }
+}
+
+fn looks(e: editor.Edit) -> editor.Sheet {
+    let s = editor.Sheet {}
+    let from: u64 = 0
+    while e.text.find("**bold**", from) is .Some(i) {
+        s.hidden.push(editor.Hidden { from: i, to: i + 2 })
+        s.hidden.push(editor.Hidden { from: i + 6, to: i + 8 })
+        s.spans.push(editor.Span { from: i, to: i + 8, bold: .Some(true) })
+        from = i + 8
+    }
+    s
+}
