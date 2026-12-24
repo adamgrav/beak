@@ -1,71 +1,62 @@
+/// Where Beak starts.
 namespace beak
 
-pub enum Msg { Hot { id: u32 }, Down { right: bool, x: f32, y: f32 }, Up { right: bool }, Tick, Close }
-pub struct State { pub log: Vec<str> = [], pub ticks: u32 = 0 }
-
-fn draw(_id: u32, s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(kit.rgb(0x0a0a0a)) })
-    v.col("root", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
-        v.text("t", "Beak ${s.ticks}", v.style(ui.Style { color: .Some(kit.rgb(0xfafafa)) }))
-        for id in [5u32, 7, mac.PLACED, mac.OPEN_FILES] { v.key(.Hotkey { id }, ui.Mods {}, .Hot { id }) }
+/// The loop of the interface, until the last window is closed.
+fn interface(mut w: World, mut benches: Benches) needs { Around, kit.Fonts } {
+    let r = ui.app.Runner.open<u32, Msg>()
+    defer r.close()
+    kit.load_icons(mut r)
+    let _ = r.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    let _ = r.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Regular", 2)
+    benches.follow(w.app)
+    while r.next(
+        mut w,
+        { w, mut sh => w.shell(mut sh) },
+        { win, w, mut v => w.draw(win, mut v) },
+        { mut w, move msg, mut cmds => w.update(mut benches, move msg, mut cmds) },
+    ) {
+        if w.dress(mut r) { r.invalidate_all() }
+        w.play(mut r)
     }
-    v.on_input() { move e =>
-        match e.kind {
-            .Down { button, .. } => .Send(.Down { right: button == .Right, x: e.x, y: e.y })
-            .Up { button, .. } => .Send(.Up { right: button == .Right })
-            _ => .Pass
+}
+
+fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>) needs { Around, kit.Fonts, repo.Office } {
+    scope {
+        let work = fork { repo.serve(jobs) }
+        interface(mut w, mut benches)
+        benches.stop()
+        std.tasks.Task.join_ok(move work)
+    }
+}
+
+/// The folder to open, or the file to open with the folder it is in.
+fn asked_for() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.is_empty() { return .None }
+    let path = args[0].clone()
+    if path.starts_with("-") { return .None }
+    .Some(path)
+}
+
+pub fn start(move script: Script) needs { Around, kit.Fonts, repo.Office, std.sys.Env, std.sys.Stdio } {
+    mac.prepare()
+    let w = World { app: App.new(repo.now_ms()), script }
+    let _ = w.app.open(asked_for(), .None)
+    let made = try Benches.new()
+    match move made {
+        .Ok(benches) => {
+            w.wake = benches.wake.fd
+            let jobs = benches.desks.jobs
+            staffed(mut w, mut benches, jobs)
+            benches.release()
         }
+        .Err(why) => std.sys.Stdio.eprintln("Beak can't start: ${why.text}")
     }
-}
-
-fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match msg {
-        .Hot { id } => s.log.push("hot $id")
-        .Down { right, x, y } => s.log.push("down $right $x $y")
-        .Up { right } => s.log.push("up $right")
-        .Tick => { s.ticks += 1 }
-        .Close => s.log.push("close")
-    }
-}
-
-fn shell(_s: State, mut sh: ui.app.Shell<u32, Msg>) {
-    sh.window_with(1u32, "Beak", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(800.0, 500.0) } })
-    sh.on_close(.Close)
-    sh.every("tick", std.time.millis(100), .Tick)
-}
-
-fn menus() needs { mac.Mac } {
-    mac.menu_bar("Beak", ["File", "Help"], [mac.Item { title: "Check…", id: 7, key: "", menu: "" }, mac.Item { title: "New", id: 5, key: "t", mods: mac.CMD, menu: "File" }])
-}
-
-fn check() needs { ui.WindowHost, mac.Mac, std.sys.Stdio } {
-        mac.prepare()
-        let r = ui.app.Runner.open<u32, Msg>()
-        let s = State {}
-        let step: u32 = 0
-        while r.next(mut s, { s, mut sh => shell(s, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
-            if s.ticks <= step { continue }
-            step = s.ticks
-            let host = r.window_handle(1u32)
-            match step {
-                1 => {
-                    menus()
-                    mac.dress(host)
-                    std.sys.Stdio.eprintln("lights ${mac.close_button(host)} place ${mac.placement(host)}")
-                }
-                2 => { mac.press(host, 1, true, 200.0, 100.0); mac.press(host, 1, false, 200.0, 100.0) }
-                3 => { mac.press(host, 0, true, 300.0, 15.0); mac.press(host, 0, false, 300.0, 15.0) }
-                4 => std.sys.Stdio.eprintln("chosen ${mac.choose(5)} ${mac.choose(7)}")
-                5 => mac.place(host, mac.Placement { frame: mac.Rect { x: 120.0, y: 90.0, w: 700.0, h: 420.0 }, scale: 2.0 })
-                6 => std.sys.Stdio.eprintln("lights ${mac.close_button(host)} place ${mac.placement(host)}")
-                7 => { for l in s.log { std.sys.Stdio.eprintln(l) }; r.request_quit() }
-                _ => {}
-            }
-        }
-        r.close()
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, mac.Mac } { check() }
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, kit.Fonts, repo.WakePipe, repo.Foundation, repo.FileCalls, std.os.Libc, std.tasks.PoolTasks } {
+        provide { ui.desktop.Host.Live, repo.Trash.Finder, repo.Shell.Fixed(repo.own_vars()) } { start(Script {}) }
+    }
     0
 }

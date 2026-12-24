@@ -1,0 +1,154 @@
+/// The app as it runs: its windows on the screen, and what they ask of macOS and of the repository's
+/// workers.
+namespace beak
+
+/// Something that happened in the window `win`.
+pub struct Msg { pub win: u32, pub act: Happened }
+
+pub enum Happened {
+    Did { what: What }
+    /// A menu was used, or macOS has something to tell.
+    Hot { id: u32 }
+    Resized { info: ui.WindowInfo }
+    Close
+    Quit
+    /// A worker has something.
+    News
+    Blink
+    /// A button is held at the edge of a text, which goes on scrolling.
+    Roll
+    /// The next line of a [[Script]] is due.
+    Script
+}
+
+/// What is chosen from a menu at the mouse is numbered from here.
+priv const CHOICE: u32 = 1000
+/// How long until a text goes on scrolling, in milliseconds.
+priv const ROLL_MS: u64 = 16
+
+pub struct World {
+    pub app: App
+    /// The time as of the last thing that happened.
+    pub now: u64 = 0
+    /// What the open menu at the mouse is about.
+    subject: Option<(u32, Subject)> = .None
+    /// The windows that were set up, and what measures text for them.
+    pub ready: Vec<(u32, u64)> = []
+    /// In thousandths.
+    pub zoom: u64 = 1000
+    zoomed: u64 = 1000
+    code: kit.Code = kit.Code {}
+    rolls: bool = false
+    pub wake: i32 = -1
+    pub script: Script = Script {}
+}
+
+/// The size of a new window.
+priv const FIRST_W: f32 = 1440.0
+priv const FIRST_H: f32 = 900.0
+
+pub fn World.shell(w: World, mut sh: ui.app.Shell<u32, Msg>) {
+    for s in w.app.windows {
+        let win = s.key
+        sh.window_with(win, s.window_title(), ui.app.WindowSpec {
+            kind: .Standard { initial_size: if s.is_small() { ui.app.Size.new(1000.0, 800.0) } else { ui.app.Size.new(FIRST_W, FIRST_H) }, min: .Some(ui.app.Size.new(480.0, 320.0)) }
+            capacity: 16384
+        })
+        sh.on_change { info => Msg { win, act: .Resized { info } } }
+        sh.on_close(Msg { win, act: .Close })
+    }
+    sh.on_quit(Msg { win: w.front(), act: .Quit })
+    if w.wake >= 0 { sh.fd(w.wake, Msg { win: 0, act: .News }) }
+    if w.blinks() is .Some(at) { sh.at("blink", at, Msg { win: 0, act: .Blink }) }
+    if w.script.due() is .Some(at) { sh.at("script", at, Msg { win: 0, act: .Script }) }
+    if w.rolls { sh.at("roll", w.now + ROLL_MS * 1_000_000, Msg { win: w.front(), act: .Roll }) }
+}
+
+/// The window used last.
+pub fn World.front(w: World) -> u32 { if w.app.windows.is_empty() { 0 } else { w.app.windows[w.app.windows.len() - 1].key } }
+
+/// When the caret comes or goes next.
+priv fn World.blinks(w: World) -> Option<u64> {
+    let at = w.app.at(w.front())?
+    let b = w.app.windows[at].pane.current()?
+    if !b.view.focused { return .None }
+    let wait = b.view.blink.wait(w.now)?
+    .Some(w.now + wait.ns.to_u64())
+}
+
+pub fn World.draw(w: World, win: u32, mut v: ui.View<Msg>) {
+    let .Some(at) = w.app.at(win) else { return }
+    let s = w.app.windows[at]
+    let caret = match s.pane.current() { .Some(b) => b.view.blink.is_shown(w.now), .None => true }
+    v.scope("app", |move what: What| -> Msg { Msg { win, act: .Did { what } } }, |mut v| { s.draw(mut v, caret) })
+    // What the menus and macOS send comes as keys.
+    for i in 0..COMMANDS.len() { v.key(.Hotkey { id: i.to_u32() + 1 }, ui.Mods {}, Msg { win, act: .Hot { id: i.to_u32() + 1 } }) }
+    if w.subject is .Some((_, subject)) {
+        for i in 0..subject.len() { v.key(.Hotkey { id: CHOICE + i.to_u32() }, ui.Mods {}, Msg { win, act: .Hot { id: CHOICE + i.to_u32() } }) }
+    }
+    for id in [mac.OPEN_FILES, mac.PLACED] { v.key(.Hotkey { id }, ui.Mods {}, Msg { win, act: .Hot { id } }) }
+    // The menus take only those with Command.
+    for i in 0..COMMANDS.len() {
+        if chord(COMMANDS[i].keys) is .Some((key, mods)) && !mods.cmd { v.key(key, mods, Msg { win, act: .Hot { id: i.to_u32() + 1 } }) }
+    }
+}
+
+priv fn Subject.len(s: Subject) -> u64 { match s { .Tab { acts, .. } => acts.len(), .Row { deeds, .. } => deeds.len() } }
+
+/// Keys as written in the list of commands.
+pub fn chord(keys: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    if keys.is_empty() { return .None }
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in keys.split_views("+") {
+        match part {
+            "mod" => mods.cmd = true
+            "ctrl" => mods.ctrl = true
+            "alt" => mods.opt = true
+            "shift" => mods.shift = true
+            "up" => key = .Some(.Up)
+            "down" => key = .Some(.Down)
+            "enter" => key = .Some(.Enter)
+            "tab" => key = .Some(.Tab)
+            "backspace" => key = .Some(.Backspace)
+            _ => {
+                let function = if part.len > 1 && part.starts_with("f") { std.text.parse_u64(part[1..]) ?? 0 } else { 0 }
+                key = .Some(if function > 0 { .F { n: function.to_u8() } } else { .Char { ch: std.text.byte(part, 0).to_u32() } })
+            }
+        }
+    }
+    .Some((key?, mods))
+}
+
+/// The same for a menu of macOS.
+fn menu_keys(keys: str) -> (str, u64) {
+    let (key, mods) = ("", 0u64)
+    for part in keys.split_views("+") {
+        match part {
+            "mod" => mods = mods | mac.CMD
+            "ctrl" => mods = mods | mac.CTRL
+            "alt" => mods = mods | mac.OPT
+            "shift" => mods = mods | mac.SHIFT
+            "up" => key = "\u{f700}"
+            "down" => key = "\u{f701}"
+            "enter" => key = "\r"
+            "tab" => key = "\t"
+            "backspace" => key = "\u{8}"
+            "f2" => key = "\u{f705}"
+            "f5" => key = "\u{f708}"
+            _ => key = part.to_owned()
+        }
+    }
+    (key, mods)
+}
+
+pub fn put_menus() needs { mac.Mac } {
+    let keys: Vec<(str, u64)> = []
+    for c in COMMANDS { keys.push(menu_keys(c.keys)) }
+    let items: Vec<mac.Item> = []
+    for i in 0..COMMANDS.len() {
+        let c = COMMANDS[i]
+        items.push(mac.Item { title: c.title.clone(), id: i.to_u32() + 1, key: keys[i].0.clone(), mods: keys[i].1, menu: c.menu.clone() })
+    }
+    mac.menu_bar("Beak", ["File", "Edit", "View", "Git", "Help"], items)
+}
