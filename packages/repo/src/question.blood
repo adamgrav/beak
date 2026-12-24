@@ -21,9 +21,14 @@ pub enum Question {
     Blame { root: str, path: str }
     /// How these folders are, and what other repositories there are beside them, but not in `home`.
     Folders { folders: Vec<str>, home: Option<str> }
+    /// Whether there is a new version of the app.
+    CheckUpdate { site: Site }
+    /// To get it ready.
+    LoadUpdate { site: Site, offer: Offer }
 }
 
-/// What came of a [[Question]]. To [[Question.Folders]] there are several, to others there is one.
+/// What came of a [[Question]]. To [[Question.Folders]] and [[Question.LoadUpdate]] there are several,
+/// to others there is one.
 pub enum Reply<D> {
     Found { found: Found }
     Branches { branches: Vec<Branch> }
@@ -35,6 +40,7 @@ pub enum Reply<D> {
     Seen { folder: str, glance: Option<Glance> }
     /// Repositories beside the folders that were asked about.
     Nearby { folders: Vec<str> }
+    Update { step: UpdateStep }
     Failed { why: str }
 }
 
@@ -95,7 +101,7 @@ const LOOKS: u64 = 4
 
 fn Question.work<D: Diffed + std.Portable + std.Storable>(
     q: Question, out: Asker<D>,
-) needs { Machine, WakePipe, std.tasks.Tasks } {
+) needs { Machine, WakePipe, std.sys.Clock, std.tasks.Tasks } {
     if q is .Folders { folders, home } {
         let replies = out.replies
         let stop = out.stop
@@ -107,6 +113,15 @@ fn Question.work<D: Diffed + std.Portable + std.Storable>(
             }
         }
         out.send(.Nearby { folders: beside(folders, home) })
+        return
+    }
+    if q is .CheckUpdate { site } {
+        out.send(.Update { step: try { .Checked(check_update(site, out.stop)?) } catch { Fault { text } => .Failed(text) } })
+        return
+    }
+    if q is .LoadUpdate { site, offer } {
+        let done = try stage_update(site, offer, out.stop) { percent => out.send(.Update { step: .Loading(percent) }) }
+        out.send(.Update { step: if done is .Err(e) { .Failed(e.text.clone()) } else { .Ready } })
         return
     }
     out.send(try { q.answer(out.stop)? } catch { Fault { text } => .Failed { why: text } })
@@ -136,6 +151,6 @@ priv fn Question.answer<D: Diffed + std.Portable + std.Storable>(
         }
         .History { root, path } => .History { history: History.read(root, path)? }
         .Blame { root, path } => .Blame { blame: blame(root, path)? }
-        .Folders { .. } => .Nearby { folders: [] }
+        .Folders { .. } | .CheckUpdate { .. } | .LoadUpdate { .. } => .Nearby { folders: [] }
     }
 }
