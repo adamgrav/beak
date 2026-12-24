@@ -1,0 +1,64 @@
+/// What the app has with it beside itself, and its command for the terminal.
+namespace repo
+
+/// Where the command is put.
+pub const COMMAND_LINK: str = "/usr/local/bin/beak"
+/// Where it is in the app's [[resources]].
+pub const COMMAND: str = "bin/beak"
+
+/// The folder with what comes with the app, if the program at `exe` is in one.
+pub fn resources(exe: str) -> Option<str> {
+    let dir = std.path.parent(exe) ?? ""
+    if !dir.ends_with("/Contents/MacOS") { return .None }
+    .Some("${std.path.parent(dir) ?? ""}/Resources")
+}
+
+/// What stands in the way of a link.
+@derive(Copy, Eq, Show)
+priv enum There {
+    Nothing
+    /// Another copy of the app put it there.
+    Other
+    Installed
+    /// It belongs to something else.
+    Foreign
+}
+
+priv fn there(link: str, target: str) -> There needs { std.sys.Fs } {
+    match move (try std.sys.Fs.read_link(link)) {
+        .Ok(to) => if to == target { .Installed } else if to.ends_with("/$APP_FOLDER/Contents/Resources/$COMMAND") { .Other } else { .Foreign }
+        .Err(e) => if e.kind is .NotFound { .Nothing } else { .Foreign }
+    }
+}
+
+/// Whether the app is where it can stay: not on its disk image, nor in the place that macOS runs a
+/// downloaded app from until it is moved.
+priv fn stays(app: str) -> bool { !app.starts_with("/Volumes/") && !app.contains("/AppTranslocation/") }
+
+/// Links the command that is at `target` to `link`. Asks for a password if it takes one. Says what
+/// to do with it. Fails without a word if the user changed their mind.
+pub fn install_command(target: str, link: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    if !stays(target) { fail Fault.new("Move Beak to the Applications folder and open it there first.") }
+    let done = "Type beak and a file or folder in a terminal to open it here. It is at $link."
+    match there(link, target) {
+        .Installed => return done
+        .Foreign => fail Fault.new("There is something else at $link already.")
+        .Other => {
+            // If this isn't allowed, neither is what follows.
+            let _ = try std.sys.Fs.remove(link)
+        }
+        .Nothing => {}
+    }
+    if (try std.sys.Fs.symlink(target, link)) is .Ok(_) { return done }
+    // The folder is missing on a new Mac, and belongs to the system.
+    let asked = run(std.sys.Command { args: [
+        "-e", "on run argv"
+        "-e", "do shell script \"mkdir -p /usr/local/bin && ln -sfn \" & quoted form of item 1 of argv & \" \" & quoted form of item 2 of argv with prompt \"Beak wants to install its command.\" with administrator privileges"
+        "-e", "end run"
+        target.clone(), link.clone()
+    ], ..std.sys.command("/usr/bin/osascript") }, .None)?
+    if asked.ok() { return done }
+    let said = lossy(asked.err.clone())
+    // The user pressed Cancel.
+    fail Fault { text: if said.contains("(-128)") { "" } else { said.trim() } }
+}

@@ -1,0 +1,135 @@
+/// How far an update is, for the windows to show.
+namespace repo
+
+@derive(Eq, Show)
+pub enum Phase {
+    Idle
+    Checking
+    /// There is nothing newer.
+    Current
+    Available
+    /// How much of it is there, in percent.
+    Loading(u64)
+    Ready
+    /// Programs that run in terminals would end.
+    Busy(Vec<str>)
+    /// All windows are asked whether they can close.
+    Restarting
+    /// The new version has to be installed by hand, for this reason.
+    ByHand(str)
+    Failed(str)
+}
+
+/// The update of the app. There is one of these, for all windows.
+@derive(Eq)
+pub struct Updates {
+    pub phase: Phase = .Idle
+    /// The new version, once one was found.
+    pub offer: Option<Offer> = .None
+    /// Nobody asked for the check that runs, so nobody wants to hear that it failed.
+    pub quiet: bool = false
+}
+
+/// Whether to look for a new version when the user asks what there is.
+pub fn Updates.wants_check(u: Updates) -> bool {
+    match u.phase {
+        .Idle | .Current | .ByHand(_) | .Failed(_) => true
+        _ => false
+    }
+}
+
+/// Whether to look for one by itself, if it is time to.
+pub fn Updates.may_check_daily(u: Updates) -> bool {
+    match u.phase {
+        .Idle | .Current | .Failed(_) => true
+        _ => false
+    }
+}
+
+/// A check has begun: ask [[Question.CheckUpdate]].
+pub fn Updates.check(mut u: Updates, quiet: bool) {
+    u.quiet = quiet
+    u.offer = .None
+    u.phase = .Checking
+}
+
+/// Takes in how far it is.
+pub fn Updates.take(mut u: Updates, step: UpdateStep) {
+    u.phase = match step {
+        .Checked(.Current) => .Current
+        .Checked(.Newer(offer)) => {
+            u.offer = .Some(offer.clone())
+            .Available
+        }
+        .Checked(.ByHand(why)) => if u.quiet { .Idle } else { .ByHand(why.clone()) }
+        .Loading(percent) => .Loading(percent)
+        .Ready => .Ready
+        .Failed(why) => if u.quiet { .Idle } else { .Failed(why.clone()) }
+    }
+}
+
+/// The user wants to restart while programs run in terminals. Whether to go on, which takes being
+/// told about them once.
+pub fn Updates.restart(mut u: Updates, running: Vec<str>) -> bool {
+    if !running.is_empty() && !(u.phase is .Busy(_)) {
+        u.phase = .Busy(running.clone())
+        return false
+    }
+    u.phase = .Restarting
+    true
+}
+
+/// What the title bar says while there is something to do, for whoever has not asked.
+pub fn Updates.label(u: Updates) -> Option<str> {
+    let version = if u.offer is .Some(o) { o.version.clone() } else { "" }
+    match u.phase {
+        .Available => .Some("Beak $version is available")
+        .Loading(percent) => .Some("Beak $version: $percent%")
+        .Ready | .Busy(_) => .Some("Restart to update")
+        _ => .None
+    }
+}
+
+/// What a question about an update leads to.
+@derive(Eq, Show)
+pub enum UpdateStep {
+    Checked(Verdict)
+    /// How much of the new version is there, in percent.
+    Loading(u64)
+    Ready
+    Failed(str)
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000
+
+/// The file that says when the app last looked by itself. It is there only if that is turned on.
+priv fn daily_file(home: Home) -> str { "${home.state}/daily-check" }
+
+priv fn last_daily(home: Home) -> Option<u64> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(daily_file(home))
+    if text is .None { return .None }
+    let at: Option<u64> = try std.num.parse_u64((text ?? "").trim())
+    .Some(at ?? 0)
+}
+
+/// Whether the app looks for new versions by itself.
+pub fn is_daily(home: Home) -> bool needs { std.sys.Fs } { last_daily(home) is .Some(_) }
+
+/// Turns that on, as if it had looked just now, or off.
+pub fn set_daily(home: Home, on: bool) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if on { note_daily(home)? } else if is_daily(home) { io(try std.sys.Fs.remove(daily_file(home)))? }
+}
+
+priv fn note_daily(home: Home) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    make_private(home.state)?
+    put_whole(daily_file(home), std.bytes.of_str("${now_ms()}"), false)?
+}
+
+/// Whether it is time to look. Counts as having looked.
+pub fn take_daily(home: Home) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(last) = last_daily(home) else { return false }
+    is_due(last, now_ms()) && (try note_daily(home)) is .Ok(_)
+}
+
+/// Whether a day went by since `last`. A clock that was set back does not stop it for long.
+priv fn is_due(last: u64, now: u64) -> bool { std.num.max(last, now) - std.num.min(last, now) >= DAY }

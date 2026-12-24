@@ -1,0 +1,264 @@
+/// Tests of updates, with releases in a folder and apps that nobody signed.
+namespace repo
+
+fn secret_of(fill: u8) -> std.crypto.Secret<[u8; 32]> {
+    let seed: [u8; 32] = [fill; 32]
+    std.crypto.Secret.from_mut(mut seed)
+}
+
+fn public_of(fill: u8) -> [u8; 32] {
+    let secret = secret_of(fill)
+    defer secret.wipe()
+    secret.ed25519_public()
+}
+
+const ARCHIVE: str = "not much of an app"
+
+/// The `latest.json` of a release with [[ARCHIVE]], signed with the key that `fill` makes.
+fn manifest_of(fill: u8, version: str, sequence: u64) -> str fails { Fault } {
+    let sha256 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(ARCHIVE)))
+    let url = "$RELEASES/download/v$version/${release_archive(version)}"
+    let o = Offer { version: version.clone(), sequence, url, size: ARCHIVE.len(), sha256 }
+    let message = signed_message(o)?
+    let secret = secret_of(fill)
+    let signature = std.enc.base64_str(secret.ed25519_sign_bytes(message), .Standard)
+    secret.wipe()
+    "{\"schema\":1,\"app\":\"$RELEASE_APP\",\"artifact\":\"desktop\",\"channel\":\"stable\",\"sequence\":$sequence,\"release\":{\"version\":\"$version\",\"rollout_percent\":100,\"targets\":{\"$UPDATE_TARGET\":{\"url\":\"${o.url}\",\"size\":${o.size},\"sha256\":\"${o.sha256}\",\"signature\":\"$signature\"}}}}"
+}
+
+fn put_release(dir: str, fill: u8, version: str, sequence: u64) needs { std.sys.Fs } fails { Fault } {
+    put("$dir/feed/latest.json", manifest_of(fill, version, sequence)?)?
+    put("$dir/feed/${release_archive(version)}", ARCHIVE)?
+}
+
+/// A copy of the app of version 0.1.0 in `dir`, which knows the key that 7 makes.
+fn put_app(dir: str) -> Site needs { std.sys.Fs } fails { Fault } {
+    let app = "$dir/$APP_FOLDER"
+    put("$app/Contents/Info.plist", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$BUNDLE_ID</string><key>CFBundleShortVersionString</key><string>0.1.0</string></dict></plist>")?
+    put("$app/$APP_PROGRAM", "old")?
+    Site {
+        exe: "$app/$APP_PROGRAM", version: "0.1.0", dir: "$dir/Updates", key: std.enc.hex_32(public_of(7))
+        fetch: Fetch.folder("$dir/feed"), notarized: false
+    }
+}
+
+/// What a check finds that takes the app for signed.
+fn checked(site: Site) -> Result<Verdict, Fault> needs { Machine, std.sys.Clock } {
+    let stop = Stop.new()
+    defer stop.release()
+    try find_update(site, app_of(site.exe) ?? "", stop)
+}
+
+test "takes only newer releases signed with the key" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("releases")?
+        defer remove_folder(dir)
+        let site = put_app(dir)?
+        put_release(dir, 7, "0.1.0", 1)?
+        assert checked(site) == .Ok(.Current)
+        put_release(dir, 9, "0.2.0", 2)?
+        assert why(checked(site)) == NOT_SIGNED
+        let good = manifest_of(7, "0.2.0", 2)?
+        for (from, to, said) in [
+            ("github.com", "example.org", NOT_A_RELEASE), ("\"0.2.0\"", "\"0.3.0\"", NOT_A_RELEASE)
+            ("0.2.0", "0.3.0", NOT_SIGNED), ("\"size\":18", "\"size\":19", NOT_SIGNED)
+            ("\"sequence\":2", "\"sequence\":3", NOT_SIGNED), (RELEASE_APP, "beak", NOT_A_RELEASE)
+            ("\"stable\"", "\"beta\"", NOT_A_RELEASE), ("\"schema\":1", "\"schema\":2", NOT_A_RELEASE)
+            ("\"size\":18", "\"size\":999999999999", NOT_A_RELEASE), ("\"release\"", "\"other\"", NOT_A_RELEASE)
+            ("\"signature\"", "\"patches\":[{}],\"signature\"", NOT_A_RELEASE), ("{\"schema\"", "\"schema\"", NOT_A_RELEASE)
+        ] {
+            assert good.contains(from)
+            put("$dir/feed/latest.json", good.replace(from, to))?
+            assert why(checked(site)) == said
+        }
+        put_release(dir, 7, "0.2.0", 2)?
+        assert checked(site) is .Ok(.Newer(o)) && o.version == "0.2.0"
+        // Not the one before, nor another with the same number.
+        put_release(dir, 7, "0.1.5", 1)?
+        assert why(checked(site)).starts_with("This release is older")
+        put_release(dir, 7, "0.2.1", 2)?
+        assert why(checked(site)).starts_with("This release was replaced")
+        // Without what is remembered, it is not known what is old.
+        put("${site.dir}/state.json", "{")?
+        assert why(checked(site)).starts_with("Cannot read")
+    }
+}
+
+test "gives a release to some copies first" {
+    let half = manifest_of(7, "0.2.0", 2)?.replace("\"rollout_percent\":100", "\"rollout_percent\":50")
+    let key = public_of(7)
+    for (text, bucket, gets) in [(half.clone(), 49u64, true), (half.clone(), 50, false), (half.replace("\"targets\"", "\"required\":true,\"targets\""), 50, true)] {
+        let memory = FeedMemory { bucket: .Some(bucket) }
+        assert (judge(std.bytes.of_str(text), "0.1.0", key, "", mut memory)? is .Some(_)) == gets
+    }
+}
+
+test "leaves the app alone when the download is wrong" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("download")?
+        defer remove_folder(dir)
+        let site = put_app(dir)?
+        let stop = Stop.new()
+        defer stop.release()
+        put_release(dir, 7, "0.2.0", 2)?
+        // The last one is what was signed, but no archive.
+        for (zip, expected) in [("not much", NOT_SIGNED), ("Not much of an app", NOT_SIGNED), ("not much of an app, or more", NOT_SIGNED), (ARCHIVE, "")] {
+            put("$dir/feed/${release_archive("0.2.0")}", zip)?
+            let .Ok(.Newer(offer)) = checked(site) else { fail Fault.new("nothing newer") }
+            let heard = 0u64
+            let refused = why(try stage_update(site, offer, stop) { percent => heard = percent })
+            assert !refused.is_empty()
+            if !expected.is_empty() { assert refused == expected }
+            if zip == ARCHIVE { assert heard == 100 }
+            assert (try install_update(site, offer)) is .Err(_)
+            assert text_at(site.exe)? == "old"
+            assert io(try std.sys.Fs.list(site.dir))?.map { e => e.name.clone() } == ["state.json"]
+        }
+        // Nobody signed this copy, so it is not one that replaces itself.
+        assert check_update(site, stop)? == .ByHand(BUILT_HERE)
+        assert (try std.sys.Fs.remove("$dir/feed/latest.json")) is .Ok(_)
+        assert checked(site) is .Err(_)
+    }
+}
+
+test "says when the app cannot be replaced" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("place")?
+        defer remove_folder(dir)
+        let site = put_app("$dir/AppTranslocation/d")?
+        put_release("$dir/AppTranslocation/d", 7, "0.2.0", 2)?
+        assert checked(site) == .Ok(.ByHand(NO_PLACE))
+        let bare = Site { exe: "/usr/bin/true", ..site }
+        let stop = Stop.new()
+        defer stop.release()
+        assert check_update(bare, stop)? == .ByHand(BUILT_HERE)
+    }
+}
+
+test "a version that shows no window is taken back" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("swap")?
+        defer remove_folder(dir)
+        for (kind, body, works) in [("works", ": > \"$$BEAK_READY\"", true), ("ends", "exit 3", false), ("hangs", "exec /bin/sleep 30", false)] {
+            let (app, new) = ("$dir/$kind/Old.app", "$dir/$kind/ready/unpacked/New.app")
+            put("$app/$APP_PROGRAM", "old")?
+            put("$new/$APP_PROGRAM", "#!/bin/sh\n$body\n")?
+            set_mode("$new/$APP_PROGRAM", "755")?
+            let done = try swap_and_start(app, new, "$dir/$kind/first-frame", if kind == "hangs" { SECOND / 3 } else { 10 * SECOND })
+            assert (done is .Ok(_)) == works
+            assert (text_at("$app/$APP_PROGRAM")? != "old") == works
+            assert (text_at("$new/$APP_PROGRAM")? == "old") == works
+            assert !is_there("$dir/$kind/first-frame")
+        }
+    }
+}
+
+test "hands over only what was staged" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("handover")?
+        defer remove_folder(dir)
+        let h = Handover { wait: 77, app: "/A/$APP_FOLDER", new: "/U/ready-1-0/unpacked/$APP_FOLDER", version: "0.1.0", sha256: "x" }
+        let args = h.args()
+        assert is_handover(args)
+        assert !is_handover([])
+        assert !is_handover(["file"])
+        assert Handover.parse(args) == .Some(h.clone())
+        for i in 0..args.len() {
+            let less = args.clone()
+            less[i] = ""
+            assert Handover.parse(less) is .None
+        }
+        let itself = args.clone()
+        itself[1] = "1"
+        assert Handover.parse(itself) is .None
+        // Started by hand, with nothing staged: refused before anything happens.
+        assert replace_app(args, put_app(dir)?) == 2
+        assert text_at("$dir/$APP_FOLDER/$APP_PROGRAM")? == "old"
+    }
+}
+
+test "removes what was interrupted" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("sweep")?
+        defer remove_folder(dir)
+        let (kept, app) = ("$dir/Updates", "$dir/apps/$APP_FOLDER")
+        let own = std.sys.Process.pid()
+        for path in ["$kept/ready-99999999-0", "$kept/ready-$own-0", "$kept/other-99999999-0", "$dir/apps/ready-99999999-0", "$dir/apps/.$APP_FOLDER.previous-99999999-0", app.clone()] { put("$path/x", "")? }
+        sweep(kept, app)
+        assert !is_there("$kept/ready-99999999-0")
+        assert is_there("$kept/ready-$own-0")
+        assert is_there("$kept/other-99999999-0")
+        assert is_there("$dir/apps/ready-99999999-0")
+        assert !is_there("$dir/apps/.$APP_FOLDER.previous-99999999-0")
+        assert is_there(app)
+    }
+}
+
+test "tells a failed update once, and that it started" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("told")?
+        defer remove_folder(dir)
+        let site = put_app(dir)?
+        assert failed_update(site) is .None
+        put("${site.dir}/failed", "No.")?
+        assert failed_update(site) == .Some("No.")
+        assert failed_update(site) is .None
+        say_started(["BEAK_READY=$dir/other"])
+        say_started(["BEAK_READY=$dir/first-frame"])
+        assert !is_there("$dir/other")
+        assert is_there("$dir/first-frame")
+    }
+}
+
+test "looks once a day if that is turned on" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("daily")?
+        defer remove_folder(dir)
+        let home = Home { state: "$dir/state", settings: "" }
+        assert !is_daily(home) && !take_daily(home)
+        set_daily(home, false)?
+        set_daily(home, true)?
+        assert is_daily(home) && !take_daily(home)
+        put("$dir/state/daily-check", "5")?
+        assert take_daily(home)
+        assert !take_daily(home)
+        set_daily(home, false)?
+        assert !is_daily(home)
+    }
+    assert !is_due(DAY, DAY + 1)
+    assert is_due(DAY, 2 * DAY) && is_due(9 * DAY, DAY)
+    assert parse_key(UPDATE_KEY) is .Some(_)
+    assert parse_key("12") is .None
+}
+
+test "shows how far an update is" {
+    let u = Updates {}
+    let offer = Offer { version: "0.2.0", sequence: 2, url: "", size: 1, sha256: "" }
+    assert u.wants_check() && u.label() is .None
+    u.check(true)
+    assert !u.wants_check()
+    u.take(.Failed("no network"))
+    assert u.phase == .Idle
+    u.check(false)
+    u.take(.Failed("no network"))
+    assert u.phase == .Failed("no network")
+    u.check(false)
+    u.take(.Checked(.Newer(offer)))
+    assert u.label() == .Some("Beak 0.2.0 is available")
+    u.take(.Loading(40))
+    assert u.label() == .Some("Beak 0.2.0: 40%")
+    u.take(.Ready)
+    assert !u.restart(["vim"])
+    assert u.phase == .Busy(["vim"])
+    assert u.label() == .Some("Restart to update")
+    assert u.restart(["vim"])
+    assert u.phase == .Restarting
+}
