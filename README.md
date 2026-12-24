@@ -50,6 +50,8 @@ just check
   none for are in `crates/beak/src/icons/mod.rs`.
 - [Measurements](docs/measurements.md) of startup, memory and scrolling.
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change.
+
 ## Licence
 
 MIT. Icons taken from Pierre keep their own terms: see `crates/beak/src/icons/LICENSES.md`.
