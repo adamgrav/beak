@@ -49,7 +49,7 @@ impl State {
             any = true;
             match answer {
                 Answer::Fresh(fresh) => self.take_in(fresh),
-                Answer::Touched => self.buffers.refresh(&mut self.edits),
+                Answer::Touched => self.refresh(),
                 Answer::Failed(e) => {
                     self.loading = false;
                     self.error = Some(e);
@@ -157,7 +157,7 @@ impl State {
 
     /// Reads the files again, though nothing says that they changed.
     pub fn reload(&mut self) {
-        self.buffers.refresh(&mut self.edits);
+        self.refresh();
         if let Some(worker) = &self.worker {
             worker.read();
         }
@@ -177,7 +177,7 @@ impl State {
         let listed = files != self.paths;
         self.snapshot = snapshot;
         self.edits.loaded(&self.snapshot);
-        self.buffers.refresh(&mut self.edits);
+        self.refresh();
         self.compare_open();
         if log != self.graph.log {
             self.graph = Graph::new(log);
@@ -260,7 +260,7 @@ impl State {
         for path in lost {
             let mut changes = self.snapshot.changes.iter();
             let shown = changes.any(|c| !c.staged && c.path == path);
-            if !shown && !self.buffers.has(&path) {
+            if !shown && !self.has(&path) {
                 self.buffers.adopt(&path, &self.edits);
             }
         }

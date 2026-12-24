@@ -12,7 +12,7 @@ use crate::blocks::{self, Block};
 use crate::buffers::{As, Buffer};
 use crate::table::difference;
 use crate::theme::{self, ADDED, DELETED, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, icons, lang, settings};
+use crate::{Screen, State, icons, lang, panes, settings};
 
 /// How many of the old lines show without scrolling.
 const MOST: usize = 12;
@@ -31,6 +31,13 @@ impl Since {
         if self.base != base {
             self.base = base;
             self.found.take();
+        }
+    }
+
+    pub fn again(&self) -> Since {
+        Since {
+            base: self.base.clone(),
+            found: RefCell::default(),
         }
     }
 
@@ -107,7 +114,7 @@ pub struct Peek {
 impl State {
     /// Notes what the open files are to be compared with.
     pub fn compare_open(&mut self) {
-        for b in &mut self.buffers.open {
+        for b in panes::all(&mut self.buffers, &mut self.beside) {
             let mut changes = self.snapshot.changes.iter();
             let base = match changes.find(|c| !c.staged && c.path == b.path) {
                 Some(c) if c.status.is_edit() && !c.binary => Some(&*c.old),

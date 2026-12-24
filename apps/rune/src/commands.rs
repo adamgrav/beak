@@ -33,7 +33,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 52] = [
+static COMMANDS: [Command; 57] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -154,6 +154,21 @@ static COMMANDS: [Command; 52] = [
     command("View", "Next Tab", "ctrl+tab", |s, tx| s.step_tab(true, tx)),
     command("View", "Previous Tab", "ctrl+shift+tab", |s, tx| {
         s.step_tab(false, tx)
+    }),
+    command("View", "Split Editor", "mod+\\", |s, tx| {
+        s.on_open_tab(Act::Split, tx);
+    }),
+    command("View", "Move Tab to the Other Side", "", |s, tx| {
+        s.on_open_tab(Act::Move, tx);
+    }),
+    command("View", "Move Tab to a New Window", "", |s, tx| {
+        s.on_open_tab(Act::Window, tx);
+    }),
+    command("View", "Left Side of Split", "mod+1", |s, tx| {
+        s.use_side(false, tx);
+    }),
+    command("View", "Right Side of Split", "mod+2", |s, tx| {
+        s.use_side(true, tx);
     }),
     command("View", "Zoom In", "mod+=", |_, _| {
         settings::set_zoom(Some(true))

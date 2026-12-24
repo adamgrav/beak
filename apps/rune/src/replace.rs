@@ -231,7 +231,7 @@ impl State {
     /// Shows unsaved text that was not changed by typing.
     fn edited_elsewhere(&mut self) {
         self.stale = true;
-        self.buffers.refresh(&mut self.edits);
+        self.refresh();
     }
 }
 

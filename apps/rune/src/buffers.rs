@@ -4,6 +4,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rune::{El, Key, TextEdit, Tx, col, row, text};
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
@@ -11,10 +12,13 @@ use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 use crate::edit::Edits;
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
+use crate::table::difference;
 use crate::theme::{self, MUTED, hex};
-use crate::{Screen, State, cells, gutter, lang, live, markdown, pictures, settings, tabs};
+use crate::{Screen, State, cells, gutter, lang, live, markdown, pictures, settings};
 
 pub struct Buffer {
+    /// What its elements are called after: the same file may be open twice.
+    pub id: u32,
     pub path: String,
     pub edit: TextEdit,
     /// The file ends its lines with CRLF; `edit` holds plain line feeds.
@@ -34,6 +38,12 @@ pub struct Buffer {
     pub live_scroll: Rc<Cell<f32>>,
 }
 
+/// A number that nothing had yet.
+pub fn next_id() -> u32 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// How a file shows. All but Markdown shows as its source.
 #[derive(Clone, Copy, PartialEq)]
 pub enum As {
@@ -47,6 +57,7 @@ impl Buffer {
         let mut edit = TextEdit::new(text.replace("\r\n", "\n"));
         edit.set_caret(0);
         Buffer {
+            id: next_id(),
             path: path.to_owned(),
             edit,
             crlf: text.contains("\r\n"),
@@ -92,9 +103,32 @@ impl Buffer {
             return;
         }
         let caret = self.edit.focus;
-        self.edit.set_selection(0, self.edit.text.len());
-        self.edit.insert(&text);
+        let (range, with) = difference(&self.edit.text, &text);
+        // Past what differs, it stays with the text around it.
+        let caret = if caret >= range.end {
+            caret - range.len() + with.len()
+        } else {
+            caret
+        };
+        self.edit.set_selection(range.start, range.end);
+        self.edit.insert(with);
         self.edit.set_caret(floor(&text, caret));
+    }
+
+    /// The same file once more, to be open beside this.
+    pub fn again(&self) -> Buffer {
+        let mut b = Buffer::new(&self.path, &self.text(), self.locked, false);
+        b.shown = self.shown;
+        b.edit.set_caret(self.edit.focus);
+        b.scroll.set_scroll_offset(self.scroll.scroll_offset());
+        b.live_scroll.set(self.live_scroll.get());
+        b.since = self.since.again();
+        b
+    }
+
+    /// The key of the editor.
+    pub fn key(&self) -> String {
+        format!("editor-{}", self.id)
     }
 
     /// Where `line`, counted from 1, starts and ends.
@@ -146,7 +180,7 @@ impl Buffer {
 
     /// The editor's viewport, inside the box Rune puts around it for the scroll bar.
     pub fn scroll_key(&self) -> String {
-        format!("{}/scroll-scroll-area/scroll", self.path)
+        format!("{}/scroll-scroll-area/scroll", self.key())
     }
 }
 
@@ -180,14 +214,16 @@ fn indent(text: &str) -> IndentStyle {
     }
 }
 
+/// A row of tabs, and the file that shows.
 #[derive(Default)]
 pub struct Buffers {
+    pub id: u32,
     pub open: Vec<Buffer>,
     pub active: usize,
     /// The files shown last, the latest first.
     pub recent: Vec<String>,
     /// The tabs that were closed, the last one last.
-    closed: Vec<String>,
+    pub closed: Vec<String>,
     pub marks: Marks,
     /// How much of a file shows, as last drawn.
     pub view: Cell<[f32; 2]>,
@@ -245,13 +281,22 @@ impl Buffers {
         };
         match b.shown {
             As::Page => {
-                tx.scroll_to_instant(live::scroll_key(&b.path), 0.0, b.live_scroll.get());
+                tx.scroll_to_instant(live::scroll_key(b.id), 0.0, b.live_scroll.get());
             }
             As::Source => {
                 let [x, y] = b.scroll.scroll_offset();
                 tx.scroll_to_instant(b.scroll_key(), x, y);
             }
         }
+    }
+
+    /// Takes the tab at `i` out, to put it elsewhere.
+    pub fn take(&mut self, i: usize) -> Buffer {
+        let b = self.open.remove(i);
+        if i < self.active || self.active == self.open.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        b
     }
 
     pub fn close(&mut self, path: &str, tx: &mut Tx) {
@@ -381,6 +426,7 @@ impl State {
             self.edits.changed(&b.path, text);
             self.stale = true;
             self.peek = None;
+            self.show_beside();
             self.buffers.mark();
             if self.screen == Screen::Search {
                 self.start_search();
@@ -426,11 +472,14 @@ pub fn read(root: &Path, path: &str) -> io::Result<(String, Option<&'static str>
     }
 }
 
-/// The open files, in as much room as given.
-pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
-    let Some(b) = s.buffers.current() else {
+/// The open file of `p`, in as much room as given.
+pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
+    let Some(b) = p.current() else {
         return files::nothing_open(k);
     };
+    let id = b.id;
+    // What there is one of goes with the one that is in use.
+    let in_use = p.id == s.buffers.id;
     // Only made when it shows: a long text takes a while.
     let code = || {
         CodeEditor::new(&b.edit)
@@ -443,19 +492,19 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             .indent(b.indent)
             .read_only(b.locked.is_some())
             .layout_handle(&b.scroll)
-            .text_highlights(s.buffers.marks.highlights(b.edit.range(), k))
-            .cache_key(&b.path)
+            .text_highlights(p.marks.highlights(b.edit.range(), k))
+            .cache_key(b.key())
             .gutter_line_fills(gutter::fills(b))
             // Without this, the key would leave the text as well.
             .on_key(|s: &mut State, ev, _: &mut Tx| {
                 ev.key == Key::Escape && s.peek.take().is_some()
             })
             .on_gutter_press(|s: &mut State, ev, _: &mut Tx| s.press_mark(ev))
-            .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
+            .on_edit_opt(move |s: &mut State| s.buffer_mut(id).map(|b| &mut b.edit))
             .on_change(|s: &mut State, _: &mut Tx| s.typed())
     };
-    let mut out = col().w_full().h_full().child(tabs::view(s, k));
-    let mut height = height - tabs::HEIGHT;
+    let mut out = col().w_full().h_full();
+    let mut height = height;
     if repo::is_picture(&b.path) && b.edit.text.is_empty() {
         return out.child(pictures::alone(s, &b.path, [width, height], k));
     }
@@ -471,15 +520,15 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
         );
     }
     const GUTTER_W: f32 = 60.0;
-    s.buffers.view.set([width - GUTTER_W, height]);
+    p.view.set([width - GUTTER_W, height]);
     out.child(
         col()
             .key("page")
             .w_full()
             .child(match b.shown {
-                As::Page => live::view(s, b, height, k),
+                As::Page => live::view(s, p, b, height, k),
                 As::Source => {
-                    let code = code().height(height).build(k).key(b.path.clone());
+                    let code = code().height(height).build(k).key(b.key());
                     if s.peek.is_some() {
                         // It would stay behind where it is.
                         code.on_wheel(|s: &mut State, _, _: &mut Tx| {
@@ -492,11 +541,11 @@ pub fn editor(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
                 }
             })
             .children(
-                (b.shown == As::Source)
+                (in_use && b.shown == As::Source)
                     .then(|| gutter::peek(s, b, height, k))
                     .flatten(),
             )
-            .children(find::bar(s, k)),
+            .children(in_use.then(|| find::bar(s, k)).flatten()),
     )
 }
 

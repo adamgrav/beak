@@ -20,6 +20,7 @@ mod live;
 mod markdown;
 mod pages;
 mod palette;
+mod panes;
 mod pictures;
 mod prose;
 mod replace;
@@ -97,7 +98,16 @@ struct State {
     explorer: TreeModel<FileNode<()>>,
     paths: Vec<String>,
     statuses: Rc<BTreeMap<String, Status>>,
+    /// The tabs that are in use: with the editor split, those of one side.
     buffers: Buffers,
+    /// The other side.
+    beside: Option<Buffers>,
+    /// Whether the side in use is the right one.
+    right: bool,
+    /// The part of the width that the left side takes.
+    share: f32,
+    /// Where the tab that is being dragged would go.
+    spot: Option<panes::Spot>,
     copies: markdown::Copies,
     /// The Markdown files of the diff as they read.
     pages: pages::Pages,
@@ -156,6 +166,10 @@ impl State {
             paths: Vec::new(),
             statuses: Rc::default(),
             buffers: Buffers::default(),
+            beside: None,
+            right: false,
+            share: 0.5,
+            spot: None,
             copies: markdown::Copies::default(),
             pages: pages::Pages::default(),
             enlarged: None,
@@ -259,7 +273,7 @@ impl State {
         }
         if before == Screen::Changes {
             self.diff.stop_edit();
-            self.buffers.refresh(&mut self.edits);
+            self.refresh();
             self.buffers.restore_scroll(tx);
         }
         self.look();
@@ -514,7 +528,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .center()
             .child(text(m).font(k.ty.ui).color(k.c.text_muted).wrap()),
         None if s.screen != Screen::Changes => {
-            buffers::editor(s, [width - side, height - BAR_H - panel_h], &k)
+            panes::view(s, [width - side, height - BAR_H - panel_h], &k)
         }
         None => col()
             .w_full()
@@ -562,7 +576,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             s.start(waker);
             s.read_settings();
             for found in OTHERS.take() {
-                open_as(found.kept.folder(), Some(found));
+                open_as(found.kept.folder(), |key| Some(found.claim(key)));
             }
         }),
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
@@ -645,16 +659,16 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
 }
 
 fn open_window(folder: Option<PathBuf>) {
-    open_as(folder, None);
+    open_as(folder, |_| None);
 }
 
-/// Opens another window, as `found` was if given.
-fn open_as(folder: Option<PathBuf>, found: Option<Found>) {
+/// Opens another window, as `kept` says when told what it is called.
+fn open_as(folder: Option<PathBuf>, kept: impl FnOnce(&str) -> Option<Kept>) {
     thread_local!(static OPENED: Cell<usize> = const { Cell::new(0) });
     let n = OPENED.get() + 1;
     OPENED.set(n);
     let key = format!("window-{n}");
-    let kept = found.map(|f| f.claim(&key));
+    let kept = kept(&key);
     if let Some(root) = &folder {
         // What is to open meanwhile may be for this one.
         windows::shows(&key, root, std::sync::Arc::new(|| {}));

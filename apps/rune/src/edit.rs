@@ -314,7 +314,7 @@ impl State {
             self.edits.drafts.remove(path);
         }
         if !matches!(then, Then::Quit | Then::CloseWindow | Then::Folder(_)) {
-            self.buffers.refresh(&mut self.edits);
+            self.refresh();
             if self.commit.is_none() {
                 self.fill_diff();
             }
@@ -327,7 +327,7 @@ impl State {
         self.edits.ask = None;
         match then {
             Then::Stay => {}
-            Then::Close(paths) => paths.iter().for_each(|p| self.buffers.close(p, tx)),
+            Then::Close(paths) => self.close_here(&paths, tx),
             Then::Quit | Then::CloseWindow | Then::Folder(_) => self.give_up(then, tx),
             Then::Run(op) => {
                 if let Op::Discard { tracked, untracked } = &op {

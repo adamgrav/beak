@@ -115,7 +115,7 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
                 ..k.ty.ui
             };
             let inside = match active {
-                Some(e) => field(e, font, table.align(c), k),
+                Some(e) => field(b.id, e, font, table.align(c), k),
                 None if source.is_empty() => row().h(font.line_height),
                 None => {
                     let source = format!("{}\n\n{}", alone(&source), shown.names);
@@ -200,7 +200,7 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
     Some(row().key(shown.key.to_owned()).w_full().child(around))
 }
 
-fn field(e: &Editing, font: TextStyle, align: Align, k: &Kit) -> El {
+fn field(id: u32, e: &Editing, font: TextStyle, align: Align, k: &Kit) -> El {
     let area = text_input(&e.edit, font)
         .key("cell")
         .label("Cell")
@@ -224,8 +224,8 @@ fn field(e: &Editing, font: TextStyle, align: Align, k: &Kit) -> El {
     } else {
         area
     };
-    let area = area.on_edit_opt(|s: &mut State| {
-        let cell = s.buffers.current_mut()?.cell.as_mut()?;
+    let area = area.on_edit_opt(move |s: &mut State| {
+        let cell = s.buffer_mut(id)?.cell.as_mut()?;
         Some(&mut cell.edit)
     });
     TextField::wrap(area)

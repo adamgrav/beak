@@ -607,7 +607,7 @@ impl State {
         if let Some((at, _)) = headings.into_iter().find(|(_, name)| name == slug) {
             b.edit.set_caret(at);
             b.edit.focused = false;
-            live::scroll_to_caret(&b.path, tx);
+            live::scroll_to_caret(b.id, tx);
         }
     }
 

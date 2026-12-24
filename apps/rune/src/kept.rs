@@ -16,7 +16,7 @@ use rune::{Tx, WindowPlacement};
 use rune_kit::diff::DiffMode;
 use serde::{Deserialize, Serialize};
 
-use crate::buffers::{As, Buffer, floor};
+use crate::buffers::{As, Buffer, Buffers, floor, next_id};
 use crate::files::is_untitled;
 use crate::{Screen, State, start};
 
@@ -40,7 +40,20 @@ pub struct Kept {
     message: String,
     tabs: Vec<Tab>,
     active: usize,
+    /// The other side of a split editor.
+    beside: Option<Side>,
     drafts: Vec<Draft>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct Side {
+    tabs: Vec<Tab>,
+    active: usize,
+    /// Whether this is the right one.
+    right: bool,
+    /// The part of the width that the left one takes.
+    share: f32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -62,6 +75,16 @@ struct Draft {
     path: String,
     disk: String,
     text: String,
+}
+
+impl Draft {
+    fn of((path, disk, text): (&str, &str, &str)) -> Draft {
+        Draft {
+            path: path.to_owned(),
+            disk: disk.to_owned(),
+            text: text.to_owned(),
+        }
+    }
 }
 
 /// Where a window stood, in physical pixels.
@@ -267,6 +290,41 @@ pub struct Keeper {
 }
 
 impl State {
+    /// A window with nothing but the open file `b`, at this point of the screen if given.
+    pub fn window_of(&self, b: &Buffer, at: Option<(i32, i32)>) -> Kept {
+        let frame = self.keeper.frame.map(|f| {
+            let (mut dx, mut dy) = (f.scale as i32 * 30, f.scale as i32 * 30);
+            if let Some((x, y)) = at {
+                // The tab is a little right of the corner, below the title.
+                dx = x - f.position.0 - (f.scale * 110.0) as i32;
+                dy = y - f.position.1 - (f.scale * 58.0) as i32;
+            }
+            let most = |points: f64| (f.scale * points) as u32;
+            Frame {
+                position: (f.position.0 + dx, f.position.1 + dy),
+                content_position: (f.content_position.0 + dx, f.content_position.1 + dy),
+                content_size: (
+                    f.content_size.0.min(most(1000.0)),
+                    f.content_size.1.min(most(800.0)),
+                ),
+                maximized: false,
+                full_screen: false,
+                display: None,
+                ..f
+            }
+        });
+        let drafts = self.edits.drafts().filter(|(path, ..)| *path == b.path);
+        Kept {
+            root: self.edits.root.clone(),
+            used: now(),
+            frame,
+            sidebar: Some((self.sidebar.width(), false)),
+            tabs: vec![Tab::of(b)],
+            drafts: drafts.map(Draft::of).collect(),
+            ..Kept::default()
+        }
+    }
+
     /// Sees to it that the window is kept as it is a little from now.
     pub fn keep_soon(&self) {
         if self.keeper.since.get().is_none()
@@ -359,10 +417,16 @@ impl State {
     }
 
     fn as_kept(&self) -> Kept {
-        let empty = |b: &&Buffer| is_untitled(&b.path) && b.edit.text.is_empty();
-        let open = self.buffers.open.iter().filter(|b| !empty(b));
-        let tabs: Vec<Tab> = open.map(Tab::of).collect();
-        let current = self.buffers.current().map(|b| &b.path);
+        let (tabs, active) = tabs_of(&self.buffers);
+        let beside = self.beside.as_ref().map(|p| {
+            let (tabs, active) = tabs_of(p);
+            Side {
+                tabs,
+                active,
+                right: !self.right,
+                share: self.share,
+            }
+        });
         Kept {
             root: self.edits.root.clone(),
             used: self.keeper.used,
@@ -377,20 +441,10 @@ impl State {
             unified: self.diff.mode() == DiffMode::Unified,
             pages: self.pages.on,
             message: self.source.typed().to_owned(),
-            active: tabs
-                .iter()
-                .position(|t| Some(&t.path) == current)
-                .unwrap_or(0),
+            active,
             tabs,
-            drafts: self
-                .edits
-                .drafts()
-                .map(|(path, disk, text)| Draft {
-                    path: path.to_owned(),
-                    disk: disk.to_owned(),
-                    text: text.to_owned(),
-                })
-                .collect(),
+            beside: beside.filter(|b| !b.tabs.is_empty()),
+            drafts: self.edits.drafts().map(Draft::of).collect(),
         }
     }
 
@@ -401,7 +455,9 @@ impl State {
             let whole = |path: &mut String| {
                 *path = kept.root.join(&*path).to_string_lossy().into_owned();
             };
-            kept.tabs.iter_mut().for_each(|t| whole(&mut t.path));
+            let beside = kept.beside.iter_mut().flat_map(|b| &mut b.tabs);
+            let tabs = kept.tabs.iter_mut().chain(beside);
+            tabs.for_each(|t| whole(&mut t.path));
             kept.drafts.iter_mut().for_each(|d| whole(&mut d.path));
             self.error = None;
             self.loading = false;
@@ -431,39 +487,50 @@ impl State {
             if disk.flatten().is_none_or(|(now, _)| now != d.text) {
                 self.edits.changed(&d.path, d.text.clone());
             }
-            if !kept.tabs.iter().any(|t| t.path == d.path) && !self.edits.has_folder() {
+            let beside = kept.beside.iter().flat_map(|b| &b.tabs);
+            if !kept.tabs.iter().chain(beside).any(|t| t.path == d.path) && !self.edits.has_folder()
+            {
                 kept.tabs.push(Tab {
                     path: d.path.clone(),
                     ..Tab::default()
                 });
             }
         }
-        let current = kept.tabs.get(kept.active).map(|t| t.path.clone());
-        for tab in kept.tabs {
-            self.open_again(tab);
+        (self.buffers.open, self.buffers.active) = self.open_again(kept.tabs, kept.active);
+        if let Some(side) = kept.beside {
+            let (open, active) = self.open_again(side.tabs, side.active);
+            self.beside = Some(Buffers {
+                id: next_id(),
+                open,
+                active,
+                ..Buffers::default()
+            });
+            self.right = !side.right;
+            self.share = side.share;
+            self.settle();
         }
-        let open = &mut self.buffers.open;
-        let active = open.iter().position(|b| Some(&b.path) == current.as_ref());
-        self.buffers.active = active.unwrap_or(0);
         self.buffers.focus();
         // The diff is to show the unsaved text too.
         self.stale = true;
         self.keeper.returned = true;
     }
 
-    /// Opens a file as it was, if it is still there.
-    fn open_again(&mut self, tab: Tab) {
+    /// The files as they were, of those still there, and which one shows.
+    fn open_again(&mut self, tabs: Vec<Tab>, active: usize) -> (Vec<Buffer>, usize) {
+        let current = tabs.get(active).map(|t| t.path.clone());
+        let open: Vec<_> = tabs.into_iter().filter_map(|t| self.again(t)).collect();
+        let active = open.iter().position(|b| Some(&b.path) == current.as_ref());
+        (open, active.unwrap_or(0))
+    }
+
+    fn again(&mut self, tab: Tab) -> Option<Buffer> {
         let mut locked = None;
         if !self.edits.is_unsaved(&tab.path) {
-            let Ok((disk, why)) = crate::buffers::read(&self.edits.root, &tab.path) else {
-                return;
-            };
+            let (disk, why) = crate::buffers::read(&self.edits.root, &tab.path).ok()?;
             self.edits.opened(&tab.path, &disk);
             locked = why;
         }
-        let Some(text) = self.edits.text(&tab.path) else {
-            return;
-        };
+        let text = self.edits.text(&tab.path)?;
         let mut b = Buffer::new(&tab.path, text, locked, tab.preview);
         if tab.source {
             b.shown = As::Source;
@@ -471,8 +538,17 @@ impl State {
         b.edit.set_caret(floor(&b.edit.text, tab.caret));
         b.scroll.set_scroll_offset(tab.scroll);
         b.live_scroll.set(tab.page_scroll);
-        self.buffers.open.push(b);
+        Some(b)
     }
+}
+
+/// The tabs of `p` that are worth keeping, and which one shows.
+fn tabs_of(p: &Buffers) -> (Vec<Tab>, usize) {
+    let empty = |b: &&Buffer| is_untitled(&b.path) && b.edit.text.is_empty();
+    let tabs: Vec<_> = p.open.iter().filter(|b| !empty(b)).map(Tab::of).collect();
+    let current = p.current().map(|b| &b.path);
+    let active = tabs.iter().position(|t| Some(&t.path) == current);
+    (tabs, active.unwrap_or(0))
 }
 
 impl Tab {

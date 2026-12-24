@@ -2,9 +2,11 @@
 use rune::{Cursor, El, PointerPress, PopupMenu, Tx, icon, row, text};
 use rune_kit::Kit;
 
+use crate::buffers::Buffers;
 use crate::edit::{Then, dot};
 use crate::entries::{Entry, item};
 use crate::files::{is_untitled, shown};
+use crate::panes::{self, Target};
 use crate::theme::{BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{Screen, State, icons};
 
@@ -20,11 +22,15 @@ pub enum Act {
     /// The next file opened with one click doesn't take its place.
     Keep,
     ShowInTree,
+    /// Shows the file on the other side too.
+    Split,
+    Move,
+    Window,
     File(Entry),
 }
 
 /// The menu of a tab, in groups.
-const MENU: [&[(Act, &str, &str, &str)]; 4] = [
+const MENU: [&[(Act, &str, &str, &str)]; 5] = [
     &[
         (Act::Close, "close", "Close", "mod+w"),
         (
@@ -57,6 +63,11 @@ const MENU: [&[(Act, &str, &str, &str)]; 4] = [
         (Act::ShowInTree, "tree", "Show in File Tree", ""),
     ],
     &[(Act::Keep, "keep", "Keep Open", "")],
+    &[
+        (Act::Split, "split", "Split Right", "mod+\\"),
+        (Act::Move, "move", "Move to the Other Side", ""),
+        (Act::Window, "window", "Move to New Window", ""),
+    ],
 ];
 
 impl State {
@@ -66,7 +77,10 @@ impl State {
     }
 
     fn close_tabs(&mut self, paths: Vec<String>, tx: &mut Tx) {
-        self.leave(paths.clone(), Then::Close(paths), tx);
+        // The other side keeps the text.
+        let last = |p: &&String| !self.beside.as_ref().is_some_and(|b| b.has(p));
+        let lost = paths.iter().filter(last).cloned().collect();
+        self.leave(lost, Then::Close(paths), tx);
     }
 
     /// The tabs that `act` on the one of `path` closes.
@@ -92,6 +106,8 @@ impl State {
                 let mut open = self.buffers.open.iter();
                 open.any(|b| b.path == path && b.preview)
             }
+            Act::Split | Act::Window => true,
+            Act::Move => self.beside.is_some() || self.buffers.open.len() > 1,
             Act::ShowInTree | Act::File(Entry::Rename) => self.explorer.contains(path),
             Act::File(_) => !is_untitled(path),
             _ => !self.to_close(act, path).is_empty(),
@@ -141,12 +157,22 @@ impl State {
                 self.explorer.select(path);
                 self.explorer.reveal(path, tx);
             }
+            Act::Split | Act::Move => {
+                let to = match &self.beside {
+                    Some(b) => Target::In(b.id, None),
+                    None => Target::Side(true),
+                };
+                self.send_tab(path, self.buffers.id, to, act == Act::Split, tx);
+            }
+            Act::Window => self.tab_to_window(path, None, tx),
             _ => self.close_tabs(self.to_close(act, path), tx),
         }
     }
 }
 
-pub fn view(s: &State, k: &Kit) -> El {
+/// The tabs of `p`.
+pub fn view(s: &State, p: &Buffers, k: &Kit) -> El {
+    let in_use = p.id == s.buffers.id;
     let mut bar = row()
         .key("tabs")
         .w_full()
@@ -155,8 +181,8 @@ pub fn view(s: &State, k: &Kit) -> El {
         .scroll_x()
         .role("tablist")
         .label("Open files");
-    for (i, b) in s.buffers.open.iter().enumerate() {
-        let on = i == s.buffers.active;
+    for (i, b) in p.open.iter().enumerate() {
+        let on = i == p.active;
         let name = b.path.rsplit('/').next().unwrap_or(&b.path);
         let (glyph, color) = icons::for_path(&b.path);
         let mut font = k.ty.ui;
@@ -180,7 +206,7 @@ pub fn view(s: &State, k: &Kit) -> El {
             });
         let path = b.path.clone();
         let tab = row()
-            .key(b.path.clone())
+            .key(format!("tab-{}", b.id))
             .h(HEIGHT)
             .shrink_by(0.0)
             .pl(12.0)
@@ -206,17 +232,18 @@ pub fn view(s: &State, k: &Kit) -> El {
                 }
             })
             .child(icon(glyph, 16.0).color(color))
-            .child(
-                text(name.to_owned())
-                    .font(font)
-                    .color(hex(if on { TEXT } else { MUTED })),
-            )
+            .child(text(name.to_owned()).font(font).color(hex(if on && in_use {
+                TEXT
+            } else {
+                MUTED
+            })))
             .child(close);
+        let tab = panes::draggable(s, p, i, tab);
         bar = bar.child(if on {
             tab.fill(hex(BG))
         } else {
             tab.hover(hex("#1f1f1f"))
         });
     }
-    bar
+    panes::end_of_tabs(s, p, bar)
 }

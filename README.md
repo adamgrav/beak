@@ -65,6 +65,8 @@ just bench ~/some/repo
 | Cmd-Delete in the file tree | Move to the Trash |
 | Cmd-Option-C, Cmd-Option-Shift-C | Copy the path of the file, or that in the folder |
 | Cmd-Option-R | Reveal in the Finder |
+| Cmd-\ | Show the file on both sides of a split editor |
+| Cmd-1, Cmd-2 | Left side, right side |
 | Cmd-/ | Comment or uncomment lines |
 | Cmd-Plus, Cmd-Minus, Cmd-0 | Show everything larger, smaller, at its usual size |
 | Cmd-, | Settings |
@@ -75,6 +77,10 @@ just bench ~/some/repo
 Right-click a file or folder to rename, duplicate or move it to the Trash, to see it in the Finder or
 to copy its path. The command palette does the same for the open file. A new name such as
 `src/name.rs` moves it, and unsaved edits come along. Right-click a tab to close it or others, too.
+
+Drag a tab along the row to put it elsewhere, onto the left or right half of the editor to split it,
+or out of the window to give it one of its own. Another window takes it as well, with its unsaved
+text. A file that is open on both sides has the same text in both. There are at most two sides.
 
 One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.

@@ -76,7 +76,7 @@ impl State {
     /// Opens a tab for a file that has no name yet.
     pub fn new_tab(&mut self, tx: &mut Tx) {
         let mut names = (1..).map(|n| format!("{UNTITLED}{n}"));
-        let path = names.find(|p| !self.buffers.has(p)).expect("no end");
+        let path = names.find(|p| !self.has(p)).expect("no end");
         if self.screen == Screen::Changes {
             self.show(Screen::Files, tx);
         }
@@ -143,8 +143,12 @@ impl State {
 
     /// Nothing says when a file outside the folder changes, so that is looked up now and then.
     pub fn look_outside(&mut self) {
-        if self.buffers.open.iter().any(|b| b.path.starts_with('/')) {
-            self.buffers.refresh(&mut self.edits);
+        if self
+            .panes()
+            .flat_map(|p| &p.open)
+            .any(|b| b.path.starts_with('/'))
+        {
+            self.refresh();
         }
     }
 
@@ -154,6 +158,7 @@ impl State {
 
     /// Asks where to save the open file at `path`. Then saves `rest` and goes on with `then`.
     pub fn save_as(&mut self, path: String, rest: Vec<String>, then: Then, tx: &mut Tx) {
+        self.use_pane_of(&path);
         if let Some(at) = self.buffers.open.iter().position(|b| b.path == path) {
             // So that it can be seen which one is meant.
             self.buffers.activate(at, tx);
@@ -214,6 +219,16 @@ impl State {
         if new != path {
             // Its text was just replaced.
             self.buffers.open.retain(|b| b.path != new);
+            if let Some(beside) = &mut self.beside {
+                beside.open.retain(|b| b.path != new);
+                beside.active = beside.active.min(beside.open.len().saturating_sub(1));
+            }
+        }
+        for b in self.beside.iter_mut().flat_map(|p| &mut p.open) {
+            if b.path == path {
+                b.path.clone_from(&new);
+                b.locked = None;
+            }
         }
         let at = self.buffers.open.iter().position(|b| b.path == path);
         if let Some(at) = at {
@@ -223,6 +238,7 @@ impl State {
             self.buffers.activate(at, tx);
             self.buffers.focus();
         }
+        self.settle();
         self.list_file(&new);
         self.after_save();
         self.explorer.reveal(&new, tx);

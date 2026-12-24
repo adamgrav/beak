@@ -15,7 +15,7 @@ use rune_kit::headless::TextField;
 use rune_kit::syntax::Highlighter;
 use rune_markdown::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
-use crate::buffers::Buffer;
+use crate::buffers::{Buffer, Buffers};
 use crate::cells::{self, Place};
 use crate::files::shown;
 use crate::markdown::{self, BOX, OUTLINE, QUOTE, WIDTH, front_matter, without_html};
@@ -979,8 +979,9 @@ impl Page {
 
 type Shown = (Range<usize>, &'static str);
 
-pub fn scroll_key(path: &str) -> String {
-    format!("live {path}")
+/// The key of the page of the open file `id`.
+pub fn scroll_key(id: u32) -> String {
+    format!("page-{id}")
 }
 
 fn match_key(i: usize) -> String {
@@ -991,9 +992,9 @@ fn match_key(i: usize) -> String {
 const PLACE: &str = "place";
 
 /// Has the line with the caret at the top of the page, once that is laid out.
-pub fn scroll_to_caret(path: &str, tx: &mut Tx) {
+pub fn scroll_to_caret(id: u32, tx: &mut Tx) {
     const ABOVE: f32 = 20.0;
-    let key = scroll_key(path);
+    let key = scroll_key(id);
     tx.read_highlights_after_layout(key.clone(), [PLACE], move |_: &mut State, at, tx| {
         if let Some(Some(place)) = at.highlights.first() {
             let to = at.scroll_offset[1] + place.viewport_rect[1] - ABOVE;
@@ -1002,15 +1003,17 @@ pub fn scroll_to_caret(path: &str, tx: &mut Tx) {
     });
 }
 
-/// Scrolls to match `i` of the search in the file at `path`, if it is out of sight.
-pub fn reveal(path: &str, i: usize, tx: &mut Tx) {
-    tx.scroll_center_highlight_unless_visible_in(scroll_key(path), "text", match_key(i));
+/// Scrolls to match `i` of the search in the open file `id`, if it is out of sight.
+pub fn reveal(id: u32, i: usize, tx: &mut Tx) {
+    tx.scroll_center_highlight_unless_visible_in(scroll_key(id), "text", match_key(i));
 }
 
-pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
+pub fn view(s: &State, p: &Buffers, b: &Buffer, height: f32, k: &Kit) -> El {
     let page = b.live.page(&b.edit.text, k);
     // Without the caret in it, the page reads as it would elsewhere. A match may be in a mark.
-    let selected = (b.edit.focused || s.find.open).then(|| b.edit.range());
+    let id = b.id;
+    let finding = s.find.open && p.id == s.buffers.id;
+    let selected = (b.edit.focused || finding).then(|| b.edit.range());
     let (mut gone, shown_as) = page.hidden(selected);
     let source_shows = |d: &Drawn| selected.is_some_and(|s| d.touches(s));
     let covered = |at: usize| {
@@ -1023,7 +1026,7 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
             .filter(|d| !source_shows(d))
             .map(|d| d.hidden(&b.edit.text)),
     );
-    let found = s.buffers.marks.found(b.edit.range()).enumerate();
+    let found = p.marks.found(b.edit.range()).enumerate();
     let found = found.map(|(i, (hit, on))| k.find_highlight(hit, on).key(match_key(i)));
     let spot = |at: usize, key: String| {
         let end = b.edit.text[at..]
@@ -1100,7 +1103,7 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
     let drawn = drawn.filter(|(_, d)| d.stays || !source_shows(d));
     let area = drawn.fold(area, |area, (i, d)| {
         let source = format!("{}\n\n{}", &b.edit.text[d.range.clone()], page.names);
-        let key = format!("drawn-{i}");
+        let key = format!("drawn-{id}-{i}");
         let (under, range, into) = (key.clone(), d.range.clone(), d.into);
         let known = b.live.heights.borrow().get(&source).copied();
         let start = d.range.start;
@@ -1173,9 +1176,9 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         .conceal(gone)
         .replace_ranges(shown_as)
         .spans(spans)
-        .on_edit_opt(|s: &mut State| s.buffers.current_mut().map(|b| &mut b.edit))
+        .on_edit_opt(move |s: &mut State| s.buffer_mut(id).map(|b| &mut b.edit))
         .on_input_press(State::press_page)
-        .on_hover_offset(State::hover_page);
+        .on_hover_offset(move |s: &mut State, at, tx: &mut Tx| s.hover_page(id, at, tx));
     let area = if b.live.over.get() {
         area.cursor(Cursor::Pointer)
     } else {
@@ -1189,7 +1192,7 @@ pub fn view(s: &State, b: &Buffer, height: f32, k: &Kit) -> El {
         .build();
     let scroll = b.live_scroll.clone();
     col()
-        .key(scroll_key(&b.path))
+        .key(scroll_key(id))
         .w_full()
         .h(height)
         .scroll(ScrollSpec {
@@ -1387,8 +1390,8 @@ impl State {
         }
     }
 
-    fn hover_page(&mut self, at: Option<usize>, tx: &mut Tx) {
-        let Some(b) = self.buffers.current() else {
+    fn hover_page(&mut self, id: u32, at: Option<usize>, tx: &mut Tx) {
+        let Some(b) = self.buffer_mut(id) else {
             return;
         };
         let page = b.live.page(&b.edit.text, &theme::kit());

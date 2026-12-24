@@ -88,7 +88,7 @@ impl Buffers {
             b.edit.set_selection(hit.start, hit.end);
             match (b.shown, self.marks.current(b.edit.range())) {
                 (As::Source, _) => b.reveal(hit, self.view.get(), tx),
-                (As::Page, Some(i)) => live::reveal(&b.path, i, tx),
+                (As::Page, Some(i)) => live::reveal(b.id, i, tx),
                 (_, None) => {}
             }
         }

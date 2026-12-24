@@ -9,7 +9,7 @@ use rune::{Chord, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
 use crate::edit::Then;
 use crate::files::{UNNAMED, is_untitled, path_of};
 use crate::work::Op;
-use crate::{Screen, State};
+use crate::{Screen, State, panes};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Entry {
@@ -287,7 +287,7 @@ impl State {
         paths.sort_unstable();
         if new != old {
             self.edits.moved(old, &new);
-            for b in &mut self.buffers.open {
+            for b in panes::all(&mut self.buffers, &mut self.beside) {
                 b.path = moved(&b.path);
             }
             for p in &mut self.buffers.recent {
@@ -304,13 +304,13 @@ impl State {
     /// Closes the tabs of files that are at or in `paths`, and no longer there.
     pub fn drop_tabs(&mut self, paths: &[String]) {
         let gone = |p: &str| paths.iter().any(|g| after_move(p, g, "").is_some());
-        let current = self.buffers.current().map(|b| b.path.clone());
         self.buffers.recent.retain(|p| !gone(p));
-        self.buffers.open.retain(|b| !gone(&b.path));
-        let open = &self.buffers.open;
-        let at = open.iter().position(|b| Some(&b.path) == current.as_ref());
-        let last = open.len().saturating_sub(1);
-        self.buffers.active = at.unwrap_or(self.buffers.active.min(last));
+        for pane in std::iter::once(&mut self.buffers).chain(&mut self.beside) {
+            while let Some(i) = pane.open.iter().position(|b| gone(&b.path)) {
+                pane.take(i);
+            }
+        }
+        self.settle();
         self.scroll_back();
     }
 }
