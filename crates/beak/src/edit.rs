@@ -279,6 +279,7 @@ impl State {
             }
         }
         if saved {
+            self.stale = true;
             self.after_save();
         }
         if !failed.is_empty() {
@@ -351,14 +352,7 @@ impl State {
                     self.give_up(then, tx);
                 }
             }
-            Then::Run(op) => {
-                if let Op::Discard { tracked, untracked } = &op {
-                    for path in tracked.iter().chain(untracked) {
-                        self.edits.drafts.remove(path);
-                    }
-                }
-                self.run(op);
-            }
+            Then::Run(op) => self.run(op),
         }
     }
 }
@@ -639,18 +633,20 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
         }
         Ask::Discard(op) => {
             let mut message = Vec::new();
-            let (tracked, untracked): (&[_], &[_]) = match op {
-                Op::Discard { tracked, untracked } => (tracked, untracked),
+            let (tracked, untracked): (Vec<_>, &[_]) = match op {
+                Op::Discard {
+                    tracked, untracked, ..
+                } => (tracked.iter().map(|c| c.path.clone()).collect(), untracked),
                 Op::Rewrite { path, .. } => {
                     message.push(format!("This change to {path} is lost for good."));
-                    (&[], &[])
+                    (Vec::new(), &[])
                 }
                 _ => return layer,
             };
             if !tracked.is_empty() {
                 message.push(format!(
                     "The changes to these are lost for good:\n{}",
-                    some(tracked)
+                    some(&tracked)
                 ));
             }
             if !untracked.is_empty() {

@@ -92,9 +92,19 @@ pub fn write_index(root: &Path, path: &str, from: &str, to: &str) -> io::Result<
 }
 
 /// Puts back what is staged, or else committed, in place of `tracked` files, and moves
-/// `untracked` ones to the Trash.
-pub fn discard(root: &Path, tracked: &[String], untracked: &[String]) -> io::Result<()> {
-    run_on(root, &["restore", "--worktree"], tracked)?;
+/// `untracked` ones to the Trash. Does nothing if one of `tracked` is no longer as it was read,
+/// as what is new in it would be lost unseen.
+pub fn discard(root: &Path, tracked: &[Change], untracked: &[String]) -> io::Result<()> {
+    for change in tracked {
+        if !crate::is_still(root, change)? {
+            return Err(io::Error::other(format!(
+                "Something else has changed {} since it was shown.",
+                change.path
+            )));
+        }
+    }
+    let paths: Vec<_> = tracked.iter().map(|c| c.path.clone()).collect();
+    run_on(root, &["restore", "--worktree"], &paths)?;
     trash(root, untracked)
 }
 
@@ -593,6 +603,15 @@ mod tests {
         (p.into(), staged, s, o.into(), n.into())
     }
 
+    /// The changes of files that Git knows, without what is staged.
+    fn unstaged(dir: &Path) -> Vec<Change> {
+        let mut changes = crate::snapshot(dir, crate::Compare::Stages)
+            .unwrap()
+            .changes;
+        changes.retain(|c| !c.staged && c.status != Status::Untracked);
+        changes
+    }
+
     #[test]
     fn follows_a_file_through_its_history() {
         let dir = std::env::temp_dir().join(format!("repo-history-{}", std::process::id()));
@@ -693,7 +712,7 @@ mod tests {
         write("a [1]", "in the way\n");
         let e = switch(&dir, "trunk", None).unwrap_err().to_string();
         assert!(e.ends_with("first:\na [1]"), "{e}");
-        discard(&dir, &paths(&["a [1]"]), &[]).unwrap();
+        discard(&dir, &unstaged(&dir), &[]).unwrap();
         switch(&dir, "trunk", None).unwrap();
         let all = branches(&dir).unwrap();
         let mut all: Vec<_> = all.iter().map(|b| (&*b.name, b.current)).collect();
@@ -712,7 +731,10 @@ mod tests {
                 row("a [1]", false, Status::Modified, "two\n", "three\n"),
             ]
         );
-        discard(&dir, &paths(&["a [1]"]), &[]).unwrap();
+        let before = unstaged(&dir);
+        write("a [1]", "four\n");
+        assert!(discard(&dir, &before, &[]).is_err());
+        discard(&dir, &unstaged(&dir), &[]).unwrap();
         assert_eq!(fs::read_to_string(dir.join("a [1]")).unwrap(), "two\n");
         commit(&dir, "Second").unwrap();
 

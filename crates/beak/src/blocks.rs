@@ -77,7 +77,9 @@ impl State {
     /// The block that the line `meta` of the diff is in, if it can be staged by itself.
     fn block_at(&self, meta: DiffRowMeta) -> Option<(usize, &Block)> {
         let change = self.snapshot.changes.get(meta.file)?;
+        // Until the files are read again, the blocks may be of a newer text than the change.
         if self.commit.is_some()
+            || self.stale
             || !change.status.is_edit()
             || change.binary
             || (!change.staged && self.edits.is_unsaved(&change.path))
@@ -96,7 +98,7 @@ impl State {
     }
 
     /// Stages the block, or unstages it if it is staged.
-    fn stage_block(&mut self, file: usize, at: usize) {
+    pub fn stage_block(&mut self, file: usize, at: usize) {
         let (c, b) = (&self.snapshot.changes[file], &self.blocks[file][at]);
         let (from, to) = if c.staged {
             (&c.new, swap(&c.new, b.new.clone(), &c.old, b.old.clone()))
@@ -111,7 +113,7 @@ impl State {
         });
     }
 
-    fn ask_to_discard_block(&mut self, file: usize, at: usize) {
+    pub fn ask_to_discard_block(&mut self, file: usize, at: usize) {
         let (c, b) = (&self.snapshot.changes[file], &self.blocks[file][at]);
         let op = Op::Rewrite {
             path: c.path.clone(),

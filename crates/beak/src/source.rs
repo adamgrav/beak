@@ -182,7 +182,7 @@ impl State {
         }
     }
 
-    fn stage(&mut self, staged: bool, path: &str) {
+    pub fn stage(&mut self, staged: bool, path: &str) {
         let changes = self.changes_in(staged, path);
         let paths = changes.flat_map(|c| [Some(&c.path), c.old_path.as_ref()]);
         let paths = paths.flatten().cloned().collect();
@@ -193,13 +193,15 @@ impl State {
         });
     }
 
-    fn ask_to_discard(&mut self, path: &str) {
+    pub fn ask_to_discard(&mut self, path: &str) {
         let (untracked, tracked): (Vec<_>, Vec<_>) = self
             .changes_in(false, path)
             .partition(|c| c.status == Status::Untracked);
         let paths = |changes: Vec<&Change>| changes.iter().map(|c| c.path.clone()).collect();
+        let unsaved = |c: &Change| Some((c.path.clone(), self.edits.draft(&c.path)?.to_owned()));
         let op = Op::Discard {
-            tracked: paths(tracked),
+            unsaved: self.changes_in(false, path).filter_map(unsaved).collect(),
+            tracked: tracked.into_iter().cloned().collect(),
             untracked: paths(untracked),
         };
         self.edits.ask = Some(Ask::Discard(op));

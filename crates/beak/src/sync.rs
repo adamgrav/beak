@@ -39,7 +39,8 @@ impl State {
         self.history_request.set_waker(waker.clone());
         self.blame.request.set_waker(waker.clone());
         self.images.start(waker.clone());
-        if self.error.is_none() && self.edits.has_folder() {
+        // Models bring their own, or do without.
+        if !cfg!(test) && self.error.is_none() && self.edits.has_folder() {
             let root = self.edits.root.clone();
             self.worker = Some(Worker::start(root, self.edits.git, waker));
         }
@@ -123,6 +124,19 @@ impl State {
         if let (Op::Trash(paths), Ok(())) = (op, &result) {
             self.drop_tabs(paths);
             self.tell_family(Note::Gone(paths.clone()));
+        }
+        if let (Op::Discard { unsaved, .. }, Ok(())) = (op, &result) {
+            for (path, text) in unsaved {
+                // What was typed after the question stays.
+                if self.edits.draft(path) == Some(text) {
+                    self.edits.forget(path);
+                }
+            }
+            self.refresh();
+            self.compare_open();
+            if self.commit.is_none() {
+                self.fill_diff();
+            }
         }
         if matches!(op, Op::Restore(_)) {
             self.start_search();

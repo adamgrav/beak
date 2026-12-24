@@ -26,8 +26,11 @@ pub enum Op {
     Stage(Vec<String>),
     Unstage(Vec<String>),
     Discard {
-        tracked: Vec<String>,
+        /// As they were shown.
+        tracked: Vec<Change>,
         untracked: Vec<String>,
+        /// The text of these that was not saved when it was asked whether to discard them.
+        unsaved: Vec<(String, String)>,
     },
     /// Stages `to` as the text of a file, if `from` still is.
     Index {
@@ -65,7 +68,9 @@ impl Op {
         let done = match self {
             Op::Stage(paths) => repo::git::stage(root, paths),
             Op::Unstage(paths) => repo::git::unstage(root, paths),
-            Op::Discard { tracked, untracked } => repo::git::discard(root, tracked, untracked),
+            Op::Discard {
+                tracked, untracked, ..
+            } => repo::git::discard(root, tracked, untracked),
             Op::Commit(message, paths) => {
                 repo::git::stage(root, paths).and_then(|()| repo::git::commit(root, message))
             }
@@ -242,13 +247,7 @@ impl Desk {
             match ask {
                 Ask::Read => {}
                 Ask::Run(op) => {
-                    let done = if let Op::Replace(replace) = &op {
-                        let (replaced, result) = replace.run(&self.root);
-                        Answer::Replaced(replaced, result)
-                    } else {
-                        let result = op.run(&self.root);
-                        Answer::Done(op, result)
-                    };
+                    let done = self.run(op);
                     // The new state first, so that no one sees the old one as the outcome.
                     if !answer(self.read()) || !answer(done) {
                         return;
@@ -297,6 +296,16 @@ impl Desk {
             if next.is_none() {
                 next = self.inbox.recv().ok();
             }
+        }
+    }
+
+    fn run(&self, op: Op) -> Answer {
+        if let Op::Replace(replace) = &op {
+            let (replaced, result) = replace.run(&self.root);
+            Answer::Replaced(replaced, result)
+        } else {
+            let result = op.run(&self.root);
+            Answer::Done(op, result)
         }
     }
 

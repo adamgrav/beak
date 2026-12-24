@@ -499,6 +499,20 @@ pub fn save(path: &Path, expected: Option<&str>, new: &str) -> Result<(), SaveEr
     })
 }
 
+/// Whether the working tree holds what `change` says, as far as that is known.
+fn is_still(root: &Path, change: &Change) -> io::Result<bool> {
+    let path = root.join(&change.path);
+    if change.status == Status::Deleted {
+        return Ok(fs::symlink_metadata(&path).is_err());
+    }
+    let (now, _) = worktree(&path)?;
+    Ok(match &change.pictures[1] {
+        _ if !change.binary => now == change.new.as_bytes(),
+        Some(picture) => now == **picture,
+        None => true,
+    })
+}
+
 /// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
 /// file.
 fn worktree(path: &Path) -> io::Result<(Vec<u8>, bool)> {
