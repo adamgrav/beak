@@ -3,6 +3,7 @@ use rune::{Chord, Key, KeyEvent, MenuItem, Tx};
 use rune_kit::diff::DiffMode;
 
 use crate::buffers::As;
+use crate::carets::More;
 use crate::edit::{Ask, Then};
 use crate::entries::Entry;
 use crate::tabs::Act;
@@ -33,7 +34,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 57] = [
+static COMMANDS: [Command; 61] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -125,6 +126,18 @@ static COMMANDS: [Command; 57] = [
         "mod+/",
         State::toggle_comment,
     ),
+    command("Edit", "Select Next Occurrence", "mod+d", |s, tx| {
+        s.add_carets(More::Next, tx);
+    }),
+    command("Edit", "Select All Occurrences", "mod+shift+l", |s, tx| {
+        s.add_carets(More::All, tx);
+    }),
+    command("Edit", "Add Caret Above", "mod+alt+up", |s, tx| {
+        s.add_carets(More::Above, tx);
+    }),
+    command("Edit", "Add Caret Below", "mod+alt+down", |s, tx| {
+        s.add_carets(More::Below, tx);
+    }),
     command("Edit", "Next Change", "alt+f5", |s, tx| {
         s.step_change(true, tx);
     }),
@@ -256,6 +269,8 @@ pub fn symbols(keys: &str) -> String {
         "alt" => "\u{2325}".to_owned(),
         "shift" => "\u{21e7}".to_owned(),
         "mod" => "\u{2318}".to_owned(),
+        "up" => "\u{2191}".to_owned(),
+        "down" => "\u{2193}".to_owned(),
         "enter" => "\u{21a9}".to_owned(),
         "backspace" => "\u{232b}".to_owned(),
         key => key.to_uppercase(),

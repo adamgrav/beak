@@ -67,6 +67,8 @@ just bench ~/some/repo
 | Cmd-Option-R | Reveal in the Finder |
 | Cmd-\ | Show the file on both sides of a split editor |
 | Cmd-1, Cmd-2 | Left side, right side |
+| Cmd-D, Cmd-Shift-L | Select the next place with the same text, or all of them |
+| Cmd-Option-Up, Cmd-Option-Down, Option-click | Another caret above, below, or where you click |
 | Cmd-/ | Comment or uncomment lines |
 | Cmd-Plus, Cmd-Minus, Cmd-0 | Show everything larger, smaller, at its usual size |
 | Cmd-, | Settings |

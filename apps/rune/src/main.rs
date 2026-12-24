@@ -2,6 +2,7 @@
 //! dark palette.
 mod blocks;
 mod buffers;
+mod carets;
 mod cells;
 mod changes;
 mod commands;
@@ -624,7 +625,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
                 s.refresh_start();
             }
         })
-        .on_key_capture(State::tree_key)
+        .on_key_capture(|s, ev, tx| s.tree_key(ev, tx) || s.caret_key(ev, tx))
         .on_open_files(State::open_from_outside)
         .on_placement(|s, placement, _| {
             s.moved(placement);

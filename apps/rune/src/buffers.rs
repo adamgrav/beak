@@ -6,7 +6,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune::{El, Key, TextEdit, Tx, col, row, text};
+use rune::{El, Key, MultiCaretClick, TextEdit, Tx, col, row, text};
 use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
 
 use crate::edit::Edits;
@@ -491,6 +491,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
             .scroll_bar(true)
             .indent(b.indent)
             .read_only(b.locked.is_some())
+            .multi_caret_click(MultiCaretClick::Alt)
             .layout_handle(&b.scroll)
             .text_highlights(p.marks.highlights(b.edit.range(), k))
             .cache_key(b.key())

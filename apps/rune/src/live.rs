@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use rune::{
-    Color, Cursor, El, InputPress, Key, KeyEvent, LineFill, LineLayout, ScrollSpec, Span, TextEdit,
-    TextHighlight, TextStyle, Tx, col, row, text_input,
+    Color, Cursor, El, InputPress, Key, KeyEvent, LineFill, LineLayout, MultiCaretClick,
+    ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, row, text_input,
 };
 use rune_kit::Kit;
 use rune_kit::headless::TextField;
@@ -1163,6 +1163,7 @@ pub fn view(s: &State, p: &Buffers, b: &Buffer, height: f32, k: &Kit) -> El {
         .w_full()
         .wrap_anywhere()
         .return_inserts_newline(true)
+        .multi_caret_click(MultiCaretClick::Alt)
         .line_home_end(true)
         .line_layouts(page.lines.clone())
         .line_fills(
@@ -1370,7 +1371,8 @@ impl State {
             return false;
         };
         let page = b.live.page(&b.edit.text, &theme::kit());
-        let Some(at) = press.glyph_offset().filter(|_| !press.mods().shift) else {
+        let m = press.mods();
+        let Some(at) = press.glyph_offset().filter(|_| !m.shift && !m.alt) else {
             return false;
         };
         let caret = b.edit.focused.then(|| b.edit.range());
@@ -1449,7 +1451,7 @@ impl State {
         let went = b.live.went.take();
         let typed = !Rc::ptr_eq(&b.live.moved_in.replace(page.clone()), &page);
         let (at, to) = b.edit.range();
-        if typed || at != to {
+        if typed || at != to || b.edit.has_extra_carets() {
             return;
         }
         let key = went.as_ref().map(|ev| &ev.key);
@@ -1476,7 +1478,10 @@ impl State {
             return false;
         }
         let m = ev.mods;
-        if ev.key == Key::Escape && !self.find.open {
+        let several = |b: &Buffer| b.edit.has_extra_carets();
+        let several = self.buffers.current().is_some_and(several);
+        // Escape leaves one caret first.
+        if ev.key == Key::Escape && !self.find.open && !several {
             self.buffers.blur();
             return true;
         }
@@ -1489,6 +1494,10 @@ impl State {
         let Some(b) = self.buffers.current_mut().filter(|b| b.locked.is_none()) else {
             return false;
         };
+        // What follows is for one caret.
+        if b.edit.has_extra_carets() {
+            return false;
+        }
         if m.ctrl || m.alt || m.cmd {
             return false;
         }

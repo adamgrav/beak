@@ -1,7 +1,8 @@
 //! Makes lines into comments, and back.
-use rune::{TextEdit, Tx};
+use rune::{Caret, TextEdit, Tx};
 
 use crate::buffers::As;
+use crate::table::difference;
 use crate::{Screen, State, lang};
 
 /// What a comment starts with in `lang`, and ends with unless the line ends it.
@@ -99,6 +100,42 @@ fn toggle(edit: &mut TextEdit, (open, close): (&str, &str)) {
     edit.set_selection(a, b);
 }
 
+/// The same for the lines of every caret.
+fn toggle_at_all(edit: &mut TextEdit, marks: (&str, &str)) {
+    if !edit.has_extra_carets() {
+        return toggle(edit, marks);
+    }
+    let mut carets = edit.carets();
+    carets.sort_by_key(|c| c.range());
+    let mut text = edit.text.to_string();
+    let mut after: Vec<(usize, usize)> = Vec::new();
+    // Where the lines start that are done. From the end, so that the others stay where they are.
+    let mut done = usize::MAX;
+    for (a, b) in carets.iter().rev().map(|c| c.range()) {
+        let end = text[b..].find('\n').map_or(text.len(), |i| b + i);
+        if end >= done {
+            continue;
+        }
+        let mut one = TextEdit::new(text.as_str());
+        one.set_selection(a, b);
+        toggle(&mut one, marks);
+        for (a, b) in &mut after {
+            *a = *a + one.text.len() - text.len();
+            *b = *b + one.text.len() - text.len();
+        }
+        after.push(one.range());
+        done = text[..a].rfind('\n').map_or(0, |i| i + 1);
+        text = one.text.to_string();
+    }
+    let (range, with) = difference(&edit.text, &text);
+    edit.set_selection(range.start, range.end);
+    edit.insert(with);
+    let mut after = after.into_iter().map(|(a, b)| Caret::selection(a, b));
+    if let Some(first) = after.next() {
+        edit.set_carets(first, after);
+    }
+}
+
 impl State {
     pub fn toggle_comment(&mut self, _: &mut Tx) {
         let Some(b) = self.buffers.current_mut() else {
@@ -110,7 +147,7 @@ impl State {
         let Some(marks) = lang::of(&b.path, &b.edit.text).and_then(marks) else {
             return;
         };
-        toggle(&mut b.edit, marks);
+        toggle_at_all(&mut b.edit, marks);
         self.typed();
     }
 }
@@ -142,6 +179,21 @@ mod tests {
         assert_eq!(toggled("", (0, 0), ("#", "")), ("# ".into(), (2, 2)));
         // The line after the selection is left alone.
         assert_eq!(toggled("a\nb", (0, 2), ("#", "")).0, "# a\nb");
+    }
+
+    #[test]
+    fn makes_comments_at_every_caret() {
+        let mut edit = TextEdit::new("a\nb\nc\n");
+        edit.set_carets(Caret::caret(0), [Caret::caret(1), Caret::caret(4)]);
+        toggle_at_all(&mut edit, ("//", ""));
+        assert_eq!(edit.text.as_str(), "// a\nb\n// c\n");
+        let mut at: Vec<_> = edit.carets().iter().map(|c| c.range()).collect();
+        at.sort_unstable();
+        assert_eq!(at, [(4, 4), (10, 10)]);
+        toggle_at_all(&mut edit, ("//", ""));
+        assert_eq!(edit.text.as_str(), "a\nb\nc\n");
+        edit.undo();
+        assert_eq!(edit.text.as_str(), "// a\nb\n// c\n");
     }
 
     #[test]
