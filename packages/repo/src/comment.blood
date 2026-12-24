@@ -1,0 +1,154 @@
+/// Makes lines into comments, and back.
+namespace repo
+
+/// What a comment starts with, and ends with unless the line ends it.
+@derive(Eq, Show)
+pub struct Marks {
+    pub open: str
+    pub close: str = ""
+}
+
+/// How comments are marked in the language `lang`, if it has any.
+pub fn Marks.of(lang: str) -> Option<Marks> {
+    let open = match lang {
+        "rust" | "javascript" | "typescript" | "tsx" | "jsx" | "c" | "cpp" | "go" | "java"
+        | "kotlin" | "swift" | "scala" | "csharp" | "dart" | "zig" | "php" | "groovy" | "json"
+        | "jsonc" | "json5" | "scss" | "less" | "proto" | "protobuf" | "wgsl" | "glsl"
+        | "solidity" | "objc" | "objective-c" | "blood" => "//"
+        "python" | "ruby" | "bash" | "shell" | "toml" | "yaml" | "just" | "makefile"
+        | "dockerfile" | "perl" | "nix" | "r" | "elixir" | "ini" | "codeowners" | "dotenv"
+        | "nginx" | "fish" | "nushell" | "awk" | "julia" | "hcl" | "terraform" | "graphql"
+        | "powershell" | "cmake" => "#"
+        "sql" | "lua" | "haskell" | "elm" => "--"
+        "clojure" | "lisp" | "scheme" | "elisp" => ";"
+        "latex" | "tex" | "erlang" => "%"
+        "vim" => "\""
+        "css" => return .Some(Marks { open: "/*", close: "*/" })
+        "html" | "xml" | "markdown" | "svelte" | "vue" => return .Some(Marks { open: "<!--", close: "-->" })
+        _ => return .None
+    }
+    .Some(Marks { open })
+}
+
+/// What to do to a text: put `with` in place of `range`, as one step.
+@derive(Eq, Show)
+pub struct Toggled {
+    pub range: Span
+    pub with: str
+    /// What is selected afterwards, from the start of the text to its end. The caret that others were
+    /// added to is best the last one.
+    pub carets: Vec<Span>
+}
+
+/// Turns the lines of `text` that are selected into comments, or back if they all are. That goes for
+/// the lines of each of `carets` by themselves. None if there are no carets.
+pub fn toggle_comments(text: str, carets: Vec<Span>, marks: Marks) -> Option<Toggled> {
+    let all = carets.clone()
+    all.sort_by { a, b => if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) } }
+    let done: Vec<Toggled> = []
+    // From the end: of carets in the same lines, the last one counts.
+    let limit = std.u64.MAX
+    for i in 0..all.len() {
+        let c = all[all.len() - 1 - i]
+        if line_end(text, c.end) >= limit { continue }
+        done.push(toggle(text, c, marks))
+        limit = line_start(text, c.start)
+    }
+    if done.is_empty() { return .None }
+    done.reverse()
+    let (first, last) = (done[0].range.start, done[done.len() - 1].range.end)
+    let (with, at, after): (str, u64, Vec<Span>) = ("", first, [])
+    for one in done {
+        with.push(text[at..one.range.start])
+        let c = one.carets[0]
+        let here = first + with.len
+        after.push(Span { start: here + c.start - one.range.start, end: here + c.end - one.range.start })
+        with.push(one.with)
+        at = one.range.end
+    }
+    .Some(Toggled { range: Span { start: first, end: last }, with, carets: after })
+}
+
+/// A line that is changed: where it starts in the text and ends, and how far it is indented.
+@derive(Copy)
+priv struct CodeLine {
+    start: u64
+    end: u64
+    indent: u64
+}
+
+/// Where in the text how much goes, and what comes in its place.
+priv struct Edit {
+    at: u64
+    gone: u64
+    with: str
+    /// This ends a comment, so it stays behind a caret that is there.
+    ends: bool = false
+}
+
+/// Does it for one caret. The new caret is counted as if only this had changed.
+priv fn toggle(text: str, caret: Span, marks: Marks) -> Toggled {
+    let open: view str = marks.open
+    let close: view str = marks.close
+    let (a, b) = (caret.start, caret.end)
+    let start = line_start(text, a)
+    // Of a line that the selection only just reaches, nothing is selected.
+    let last = if b > a && text.byte(b - 1) == '\n' { b - 1 } else { b }
+    let end = line_end(text, last)
+
+    let lines: Vec<CodeLine> = []
+    let at = start
+    while at <= end {
+        let line = text[at..line_end(text, at)]
+        // A lone empty line is made a comment to type in.
+        if !std.text.trim_start_view(line).is_empty() || start + line.len == end {
+            lines.push(CodeLine { start: at, end: at + line.len, indent: line.len - std.text.trim_start_view(line).len })
+        }
+        at += line.len + 1
+    }
+    let comments = lines.all { l =>
+        let line = std.text.trim_end_view(text[l.start + l.indent..l.end])
+        line.len >= open.len + close.len && line.starts_with(open) && line.ends_with(close)
+    }
+    let edits: Vec<Edit> = []
+    if comments {
+        for l in lines {
+            let from = l.start + l.indent
+            let inner = from + open.len
+            if inner < l.end && text.byte(inner) == ' ' { inner += 1 }
+            edits.push(Edit { at: from, gone: inner - from, with: "" })
+            if close.is_empty() { continue }
+            let to = l.start + l.indent + std.text.trim_end_view(text[l.start + l.indent..l.end]).len
+            let gone = close.len
+            if to - gone > inner && text.byte(to - gone - 1) == ' ' { gone += 1 }
+            edits.push(Edit { at: to - gone, gone, with: "" })
+        }
+    } else {
+        let indent = std.u64.MAX
+        for l in lines { indent = std.num.min(indent, l.indent) }
+        for l in lines {
+            edits.push(Edit { at: l.start + indent, gone: 0, with: "$open " })
+            if !close.is_empty() { edits.push(Edit { at: l.end, gone: 0, with: " $close", ends: true }) }
+        }
+    }
+    let (with, from) = ("", start)
+    for e in edits {
+        with.push(text[from..e.at])
+        with.push(e.with)
+        from = e.at + e.gone
+    }
+    with.push(text[from..end])
+    let moved = Span { start: after_edits(edits, a), end: after_edits(edits, b) }
+    Toggled { range: Span { start, end }, with, carets: [moved] }
+}
+
+/// Where the byte `i` of the text is after `edits`.
+priv fn after_edits(edits: Vec<Edit>, i: u64) -> u64 {
+    let (more, less) = (0u64, 0u64)
+    for e in edits {
+        if e.at > i { break }
+        if !(e.ends && e.at == i) { more += e.with.len }
+        less += std.num.min(e.gone, i - e.at)
+    }
+    i + more - less
+}

@@ -1,0 +1,89 @@
+namespace repo
+
+fn log_of(commits: Vec<(str, str)>) -> Vec<Commit> {
+    let out: Vec<Commit> = []
+    for (id, parents) in commits {
+        out.push(Commit { id: id.clone(), parents: if parents.is_empty() { [] } else { parents.split(" ") } })
+    }
+    out
+}
+
+fn row_text(row: GraphRow) -> str {
+    let out = "${row.lane}:"
+    for l in row.lines {
+        let part = match l.half { .Top => "top", .Bottom => "bottom", .Whole => "whole" }
+        out.push(" ${l.from}-${l.to} $part")
+    }
+    out
+}
+
+test "a merge opens a lane until the branches meet" {
+    let got = Graph.new(log_of([("m", "a b"), ("b", "r"), ("a", "r"), ("r", "")]))
+    assert got.rows.map(row_text) == [
+        "0: 0-0 bottom 0-1 bottom",
+        "1: 0-0 whole 1-1 top 1-1 bottom",
+        "0: 0-0 top 1-1 whole 0-0 bottom",
+        "0: 0-0 top 1-0 top",
+    ]
+}
+
+test "a line of commits stays in its lane" {
+    let got = Graph.in_line(log_of([("c", "x y"), ("b", ""), ("a", "z")]))
+    assert got.rows.all { r => r.lane == 0 }
+    assert got.log[0].parents == ["b"]
+    assert got.log[2].parents.is_empty()
+}
+
+test "says how long ago" {
+    let words: Vec<str> = []
+    for seconds in [-5i64, 59, 60, 7_200, 90_000, 700_000, 40_000_000] { words.push(ago(seconds)) }
+    assert words == ["now", "now", "1m", "2h", "1d", "1w", "1y"]
+}
+
+fn differs(from: str, to: str) -> str {
+    let (at, with) = difference(from, to)
+    "${at.start}-${at.end} $with"
+}
+
+test "finds what differs" {
+    assert differs("abc", "abxc") == "2-2 x"
+    assert differs("aa", "aaa") == "2-2 a"
+    assert differs("a\u{e9}b", "a\u{e8}b") == "1-3 \u{e8}"
+    // The first byte differs, the last one doesn't.
+    assert differs("\u{e9}", "\u{129}") == "0-2 \u{129}"
+    assert differs("a", "a") == "1-1 "
+}
+
+test "finds the line of a text before it was edited" {
+    let then = "a\nb\nc\nd\n"
+    let now = "a\nB\nx\nc\nd\n"
+    assert line_before(then, now, 0) == .Some(0)
+    assert line_before(then, now, 2) is .None
+    assert line_before(then, now, 4) is .None
+    assert line_before(then, now, 6) == .Some(2)
+    assert line_before(then, now, 9) == .Some(3)
+    assert line_before(then, then, 3) == .Some(1)
+}
+
+test "reads the history of a file" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("history")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/old", "one\ntwo\nthree\n")?
+        put("$dir/other", "x")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "first"])?
+        put("$dir/other", "y")?
+        git_run(dir, ["commit", "-qam", "not this"])?
+        git_run(dir, ["mv", "old", "new"])?
+        git_run(dir, ["commit", "-qm", "renamed"])?
+        let h = History.read(dir, "new")?
+        assert h.graph.log.map { c => c.subject.clone() } == ["renamed", "first"]
+        assert h.names == ["new", "old"]
+        assert h.graph.log[0].parents == [h.graph.log[1].id.clone()]
+        assert h.path_at(h.graph.log[1].id) == .Some("old")
+        assert h.path_at("0") is .None
+    }
+}
