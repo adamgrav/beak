@@ -1,0 +1,182 @@
+/// What `git status` says.
+namespace repo
+
+/// Where the branch that is checked out goes when it is pushed.
+@derive(Eq, Show)
+pub enum Link {
+    /// Nowhere: there is no remote, no branch or no commit.
+    None
+    /// It follows no other branch yet, but could be published to this remote.
+    Remote { name: str }
+    Upstream {
+        name: str
+        /// How many commits only this side has.
+        ahead: u64
+        /// How many only the other side had when it was last fetched.
+        behind: u64
+        /// The branch that this one follows is not there.
+        gone: bool
+    }
+}
+
+@derive(Eq, Show)
+struct Entry {
+    path: str
+    old_path: Option<str>
+    /// From the last commit to the working tree, which may be the same.
+    status: Option<Status>
+    /// From the last commit to what is staged.
+    staged: Option<Status>
+    /// From what is staged to the working tree.
+    unstaged: Option<Status>
+}
+
+struct Head {
+    branch: str
+    link: Link
+    /// Whether there is a branch with a commit.
+    can_publish: bool
+    entries: Vec<Entry>
+}
+
+priv fn status(root: str) -> Head needs { std.sys.Process, Shell } fails { Fault } {
+    let command = reading(root, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])
+    // Git may have to run a filter, such as that of LFS, to tell whether a file changed.
+    command.env = .Some(Shell.full())
+    let head = parse_status(lossy(output_of(command)?))
+    if head.link is .None && head.can_publish {
+        let remotes = std.text.lines(lossy(output(root, ["remote"])?))
+        if remotes.contains("origin") {
+            head.link = .Remote { name: "origin" }
+        } else if remotes.len() > 0 {
+            head.link = .Remote { name: remotes[0].clone() }
+        }
+    }
+    head
+}
+
+priv fn parse_status(out: str) -> Head {
+    let head = Head { branch: "", link: .None, can_publish: true, entries: Vec.new() }
+    let fields = out.split_views("\0")
+    let i: u64 = 0
+    while i < fields.len() {
+        let field = fields[i]
+        i += 1
+        if field.starts_with("# ") {
+            parse_header(mut head, field)
+            continue
+        }
+        // Fields before the path in porcelain v2: 7 for ordinary, 8 renamed, 9 unmerged.
+        if field.starts_with("1 ") {
+            let (staged, unstaged) = (part(field, 2), part(field, 3))
+            let status: Option<Status> = match (staged, unstaged) {
+                // Added, then deleted: there is nothing to compare.
+                (.Some(.Added), .Some(.Deleted)) => .None
+                (.Some(.Added), _) | (.None, .Some(.Added)) => .Some(.Added)
+                (.Some(.Deleted), _) | (_, .Some(.Deleted)) => .Some(.Deleted)
+                _ => .Some(.Modified)
+            }
+            head.entries.push(Entry { path: after_words(field, 8), old_path: .None, status, staged, unstaged })
+        } else if field.starts_with("2 ") {
+            let old = if i < fields.len() { fields[i].to_owned() } else { "" }
+            i += 1
+            head.entries.push(Entry {
+                path: after_words(field, 9)
+                old_path: .Some(old)
+                status: .Some(.Renamed)
+                staged: part(field, 2)
+                unstaged: part(field, 3)
+            })
+        } else if field.starts_with("u ") {
+            head.entries.push(Entry {
+                path: after_words(field, 10), old_path: .None
+                status: .Some(.Modified), staged: .None, unstaged: .Some(.Conflicted)
+            })
+        } else if field.starts_with("? ") {
+            head.entries.push(Entry {
+                path: after_words(field, 1), old_path: .None
+                status: .Some(.Untracked), staged: .None, unstaged: .Some(.Untracked)
+            })
+        }
+    }
+    head
+}
+
+priv fn parse_header(mut head: Head, line: str) {
+    if line == "# branch.oid (initial)" {
+        head.can_publish = false
+    } else if line.starts_with("# branch.head ") {
+        head.branch = after_words(line, 2)
+        if head.branch == "(detached)" { head.can_publish = false }
+    } else if line.starts_with("# branch.upstream ") {
+        head.link = .Upstream { name: after_words(line, 2), ahead: 0, behind: 0, gone: true }
+    } else if line.starts_with("# branch.ab ") {
+        if head.link is .Upstream { name, .. } {
+            head.link = .Upstream { name: name.clone(), ahead: count(line, 2), behind: count(line, 3), gone: false }
+        }
+    }
+}
+
+/// The number in the word of `line` after the first `words` ones, without its sign.
+priv fn count(line: str, words: u64) -> u64 {
+    let rest = after_words(line, words)
+    let end = std.bytes.find_byte(rest, 0, rest.len, ' ')
+    if end == 0 { 0 } else { number(rest[1..end]) }
+}
+
+/// What the letter at `at` says of one stage.
+priv fn part(field: str, at: u64) -> Option<Status> {
+    if at >= field.len { return .None }
+    match field.byte(at) {
+        '.' => .None
+        'A' => .Some(.Added)
+        'D' => .Some(.Deleted)
+        'R' => .Some(.Renamed)
+        _ => .Some(.Modified)
+    }
+}
+
+/// What follows the first `words` words of `text`, each before one space, or nothing.
+priv fn after_words(text: str, words: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..words {
+        at = std.bytes.find_byte(text, at, text.len, ' ')
+        if at == text.len { return "" }
+        at += 1
+    }
+    text[at..].clone()
+}
+
+/// How a folder is, in short.
+@derive(Eq, Show)
+pub struct Glance {
+    /// The branch, or none outside a repository or on no branch.
+    pub branch: Option<str> = .None
+    /// How many files are not as committed.
+    pub changes: u64 = 0
+    /// How many commits were not pushed.
+    pub ahead: u64 = 0
+}
+
+priv fn parse_glance(out: str) -> Glance {
+    let glance = Glance {}
+    for line in out.lines_views() {
+        if line.starts_with("# branch.head ") {
+            let branch = after_words(line, 2)
+            glance.branch = if branch == "(detached)" { .None } else { .Some(branch) }
+        } else if line.starts_with("# branch.ab +") {
+            glance.ahead = count(line, 2)
+        } else if !line.starts_with("#") {
+            glance.changes += 1
+        }
+    }
+    glance
+}
+
+/// Looks at `dir` without reading its changes.
+pub fn glance(dir: str) -> Glance needs { std.sys.Process, Shell } fails { Fault } {
+    if top(dir)? is .None { return Glance {} }
+    let command = reading(dir, ["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
+    command.env = .Some(Shell.full())
+    parse_glance(lossy(output_of(command)?))
+}

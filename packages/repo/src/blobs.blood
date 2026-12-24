@@ -1,0 +1,52 @@
+/// The contents of files in Git's store.
+namespace repo
+
+/// By name: `HEAD:path`, or `:path` for what is staged.
+struct Blobs {
+    out: Vec<u8>
+    /// Where each is in `out`.
+    places: std.Map<str, (u64, u64)>
+}
+
+/// The contents called `name`, or nothing.
+pub fn Blobs.get(b: Blobs, of: Option<str>) -> [u8] {
+    let .Some(name) = of else { return b.out.view_range(0, 0) }
+    let (from, to) = b.places.get_cloned(name) ?? (0, 0)
+    b.out.view_range(from, to)
+}
+
+/// Reads them all through one Git process. Those that don't exist read as empty.
+pub fn Blobs.read(root: str, names: Vec<str>) -> Blobs needs { std.sys.Process, Shell } fails { Fault } {
+    let blobs = Blobs { out: Vec.new(), places: std.Map.new() }
+    if names.is_empty() { return blobs }
+    let request: Vec<u8> = Vec.new()
+    for name in names {
+        request.push_str(name)
+        request.push(0)
+    }
+    let ran = run(reading(root, ["cat-file", "--batch", "-z"]), .Some(request.view_of()))?
+    if ran.unfed is .Some(why) { fail why.clone() }
+    let out = ran.out.view_of()
+    let at: u64 = 0
+    for name in names {
+        // What is missing is answered by its name, which may hold a line break.
+        let missing = "$name missing\n"
+        if out[at..].starts_with(missing) {
+            at += missing.len
+            continue
+        }
+        let end = std.bytes.find_byte(out, at, out.len, '\n')
+        if end == out.len { break }
+        let header = std.text.from_utf8_lossy(out[at..end])
+        at = end + 1
+        let words = std.text.split_views(header, " ")
+        let size = std.text.parse_u64(words[words.len() - 1]) ?? out.len
+        if size >= out.len - at { fail Fault { text: "Git answered $header" } }
+        if words.len() > 1 && words[words.len() - 2] == "blob" {
+            blobs.places.insert(name.clone(), (at, at + size))
+        }
+        at += size + 1
+    }
+    blobs.out = ran.out
+    blobs
+}

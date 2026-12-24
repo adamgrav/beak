@@ -1,0 +1,63 @@
+/// Runs other programs.
+namespace repo
+
+/// How a program ended, and all it wrote.
+struct Ran {
+    exit: std.sys.Exit
+    out: Vec<u8>
+    err: Vec<u8>
+    /// Why it did not take all of its input, if so.
+    unfed: Option<Fault>
+}
+
+pub fn Ran.ok(r: Ran) -> bool { r.exit is .Code { code: 0 } }
+
+/// Runs `command` to its end, with `input` to read, or nothing at all.
+priv fn run(command: std.sys.Command, input: Option<[u8]>) -> Ran needs { std.sys.Process } fails { Fault } {
+    let options = std.sys.SpawnOptions {
+        stdin: if input is .Some(_) { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Capture
+        own_group: false
+        reset_sigpipe: true
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch { e => fail Fault.io(e) }
+    let ran = try {
+        let unfed: Option<Fault> = .None
+        if input is .Some(bytes) {
+            // What the program says is taken in meanwhile, so neither waits for the other.
+            try { child.write_all(bytes)? } catch { e => unfed = .Some(Fault.io(e)) }
+            child.close_stdin()
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while child.read_stdout_some(mut out)? > 0 {}
+        let err: std.bytes.Bytes = std.bytes.Bytes.new()
+        while child.read_stderr_some(mut err)? > 0 {}
+        (out.into_vec(), err.into_vec(), move unfed)
+    }
+    match move ran {
+        .Ok((out, err, unfed)) => {
+            let exit = try { child.close_exit()? } catch { e => fail Fault.io(e) }
+            Ran { exit, out, err, unfed }
+        }
+        .Err(e) => {
+            child.abort()
+            fail Fault.io(e)
+        }
+    }
+}
+
+/// `bytes` as text, with a sign in place of what is none.
+priv fn lossy(move bytes: Vec<u8>) -> str { std.bytes.Bytes.from_vec(move bytes).into_str_lossy() }
+
+/// `entries`, each `NAME=value`, with `name` set to `value`.
+priv fn with_var(move entries: Vec<str>, name: str, value: str) -> Vec<str> {
+    entries.retain { e => !names(e, name) }
+    entries.push("$name=$value")
+    entries
+}
+
+/// Whether `entry` sets the variable `name`.
+priv fn names(entry: str, name: str) -> bool {
+    entry.len > name.len && entry.starts_with(name) && entry.byte(name.len) == '='
+}
