@@ -296,7 +296,7 @@ impl State {
             self.go_on(then, tx);
         }
         if saved && self.edits.ask.is_none() {
-            self.read_settings();
+            self.read_settings(tx);
         }
     }
 

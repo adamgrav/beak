@@ -11,6 +11,8 @@ use crate::State;
 use crate::start::state_dir;
 
 const USUAL: &str = "{\n  \"font\": \"\",\n  \"size\": 13,\n  \"tabWidth\": 4\n}\n";
+const SANS: &str = ".SF NS";
+const MONO: &str = "ui-monospace";
 const ZOOMS: [f32; 9] = [0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -53,20 +55,23 @@ impl Settings {
 /// The settings as code is drawn with them.
 #[derive(Clone, Copy)]
 struct Code {
-    family: Family,
+    /// The families of `Family::Mono`, the first that is there.
+    mono: &'static str,
     size: f32,
-    /// How wide a character is.
-    width: Option<f32>,
+    /// How wide a character is, and with which fonts.
+    width: Option<(u64, f32)>,
     tab_width: usize,
 }
 
 // Windows are all drawn on one thread.
 thread_local! {
     static CODE: Cell<Code> = const {
-        Cell::new(Code { family: Family::Mono, size: 13.0, width: None, tab_width: 4 })
+        Cell::new(Code { mono: MONO, size: 13.0, width: None, tab_width: 4 })
     };
     /// What the file said when it was last read.
     static READ: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What was wrong with it at the start, when no window could tell yet.
+    static WRONG: RefCell<Option<String>> = const { RefCell::new(None) };
     static ZOOM: Cell<Option<f32>> = const { Cell::new(None) };
 }
 
@@ -75,7 +80,7 @@ pub fn code_font(base: TextStyle) -> TextStyle {
     TextStyle {
         size: code.size,
         line_height: line_h(),
-        family: code.family,
+        family: Family::Mono,
         ..base
     }
 }
@@ -92,17 +97,19 @@ pub fn cell_h() -> f32 {
 
 /// How wide a character of code is.
 pub fn char_w() -> f32 {
-    let mut code = CODE.get();
-    *code.width.get_or_insert_with(|| {
-        let font = code_font(TextStyle::new(code.size, 400.0));
-        let width = rune::text::measure(&"0".repeat(100), &[], font, None).0 / 100.0;
-        let width = if width > 1.0 { width } else { code.size * 0.6 };
-        CODE.set(Code {
-            width: Some(width),
-            ..code
-        });
-        width
-    })
+    let code = CODE.get();
+    let fonts = rune::text::font_epoch();
+    if let Some((_, width)) = code.width.filter(|(with, _)| *with == fonts) {
+        return width;
+    }
+    let font = code_font(TextStyle::new(code.size, 400.0));
+    let width = rune::text::measure(&"0".repeat(100), &[], font, None).0 / 100.0;
+    let width = if width > 1.0 { width } else { code.size * 0.6 };
+    CODE.set(Code {
+        width: Some((rune::text::font_epoch(), width)),
+        ..code
+    });
+    width
 }
 
 pub fn tab_width() -> usize {
@@ -137,20 +144,32 @@ pub fn read() -> Result<(), String> {
     READ.set(Some(text));
     let set = set.map_err(|e| format!("{}: {e}", file.display()))?;
     let name = set.font.replace(['"', ',', '\\'], "");
-    let family = if name.trim().is_empty() {
-        Family::Mono
+    let before = CODE.get().mono;
+    let mono = if name.trim().is_empty() {
+        MONO
     } else {
-        // The others are for when it is not installed.
-        let list = format!("\"{}\", Menlo, \"DejaVu Sans Mono\"", name.trim());
-        Family::try_intern(&list).unwrap_or(Family::Mono)
+        let loaded = crate::fonts::load(name.trim());
+        let name = loaded.as_deref().unwrap_or(name.trim());
+        // The other is for when it is not installed.
+        let list = format!("\"{name}\", {MONO}");
+        // Rune wants the ones to start with for good. There are few.
+        if list == before { before } else { list.leak() }
     };
     CODE.set(Code {
-        family,
+        mono,
         size: set.size,
         width: None,
         tab_width: set.tab_width,
     });
     Ok(())
+}
+
+/// The families of the app, for text and for code.
+pub fn families() -> (&'static str, &'static str) {
+    if let Err(e) = read() {
+        WRONG.set(Some(e));
+    }
+    (SANS, CODE.get().mono)
 }
 
 fn zoom_file() -> Option<PathBuf> {
@@ -188,10 +207,22 @@ pub fn set_zoom(larger: Option<bool>) {
 }
 
 impl State {
-    pub fn read_settings(&mut self) {
+    pub fn read_settings(&mut self, tx: &mut Tx) {
         if let Err(e) = read() {
-            self.notice("Couldn\u{2019}t read the settings", e);
+            self.wrong_settings(e);
         }
+        tx.set_font_families(SANS, CODE.get().mono);
+    }
+
+    /// Tells what was wrong with the settings at the start.
+    pub fn tell_wrong_settings(&mut self) {
+        if let Some(e) = WRONG.take() {
+            self.wrong_settings(e);
+        }
+    }
+
+    fn wrong_settings(&mut self, e: String) {
+        self.notice("Couldn\u{2019}t read the settings", e);
     }
 
     /// Opens the file with the settings, which is made if there is none.

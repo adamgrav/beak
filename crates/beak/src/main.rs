@@ -12,6 +12,7 @@ mod edit;
 mod entries;
 mod files;
 mod find;
+mod fonts;
 mod graph;
 mod gutter;
 mod history;
@@ -650,7 +651,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
         on_key: Some(commands::on_key),
         setup: Some(|s: &mut State, waker| {
             s.start(waker);
-            s.read_settings();
+            s.tell_wrong_settings();
             for found in OTHERS.take() {
                 open_as(found.kept.folder(), |key| Some(found.claim(key)));
             }
@@ -673,7 +674,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             }
             any
         }),
-        families: (".SF NS", "JetBrainsMono Nerd Font, ui-monospace"),
+        families: settings::families(),
         ..AppSpec::without_init("Beak", (1440.0, 900.0), view)
     };
     let chrome = Chrome {

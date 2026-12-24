@@ -227,9 +227,9 @@ Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
 }
 ```
 
-`font` and `size` are for code and the terminal; an empty `font` is the usual one. `tabWidth` is how
-many spaces Tab inserts in a file that doesn't show its own indentation. Tab characters always look
-four wide, a limit in Rune.
+`font` and `size` are for code and the terminal; an empty `font` is the usual one, SF Mono. Of a font
+with many weights only regular and semibold are used. `tabWidth` is how many spaces Tab inserts in a
+file that doesn't show its own indentation. Tab characters always look four wide, a limit in Rune.
 
 ## Quitting and closing
 
