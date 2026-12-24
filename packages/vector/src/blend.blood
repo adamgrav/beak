@@ -1,0 +1,152 @@
+/// Putting colour on pixels. All of it works on premultiplied colours, packed as they lie in memory: red in the lowest
+/// byte and alpha in the highest.
+namespace vector
+
+priv const LOW: u32 = 0x00ff_00ff
+priv const HALF: u32 = 0x0080_0080
+
+/// All four parts of a pixel times `by` / 255, rounded.
+@inline(always)
+@overflow(wrap)
+pub fn scale_pixel(px: u32, by: u32) -> u32 {
+    let rb = (px & LOW) * by + HALF
+    let ga = ((px >> 8) & LOW) * by + HALF
+    rb = ((rb + ((rb >> 8) & LOW)) >> 8) & LOW
+    ga = (ga + ((ga >> 8) & LOW)) & 0xff00_ff00
+    rb | ga
+}
+
+/// `top` over `below`.
+@inline(always)
+@overflow(wrap)
+pub fn over(below: u32, top: u32) -> u32 { top + scale_pixel(below, 255 - (top >> 24)) }
+
+/// `0xRRGGBBAA` with straight alpha, as a pixel.
+@overflow(wrap)
+pub fn pixel_of(color: u32) -> u32 {
+    let a = color & 255
+    let px = (color >> 24) | (((color >> 16) & 255) << 8) | (((color >> 8) & 255) << 16)
+    (scale_pixel(px, a) & 0x00ff_ffff) | (a << 24)
+}
+
+/// `0xRRGGBBAA` with its alpha times `by`, which goes from 0 to 1.
+pub fn fade(color: u32, by: f32) -> u32 {
+    let a = std.f32.clamp(if std.f32.is_nan(by) { 0.0 } else { by }, 0.0, 1.0) * (color & 255).to_f32()
+    (color & 0xffff_ff00) | (a + 0.5).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scale_eight(px: simd<u32, 8>, by: simd<u32, 8>) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(LOW)
+    let half = std.simd.u32x8.splat(HALF)
+    let rb = (px & low) * by + half
+    let ga = ((px >> 8u32) & low) * by + half
+    let r = ((rb + ((rb >> 8u32) & low)) >> 8u32) & low
+    let g = (ga + ((ga >> 8u32) & low)) & std.simd.u32x8.splat(0xff00_ff00)
+    r | g
+}
+
+/// Lays one colour over the pixels from `from` to `to`, counted in pixels.
+@inline
+@overflow(wrap)
+pub fn lay(mut pixels: [u8], from: u64, to: u64, color: u32) {
+    let clear = 255 - (color >> 24)
+    let i = from * 4
+    let end = to * 4
+    if end > pixels.len() || i > end { return }
+    if end - i >= 32 {
+        let top = std.simd.u32x8.splat(color)
+        if clear == 0 {
+            while end - i >= 32 { std.simd.u32x8.store(top, mut pixels, i); i += 32 }
+        } else {
+            let by = std.simd.u32x8.splat(clear)
+            while end - i >= 32 {
+                std.simd.u32x8.store(top + scale_eight(std.simd.u32x8.load(pixels, i), by), mut pixels, i)
+                i += 32
+            }
+        }
+    }
+    while i < end {
+        std.bytes.store_u32_le_slice(mut pixels, i, color + scale_pixel(std.bytes.load_u32_le(pixels, i), clear))
+        i += 4
+    }
+}
+
+/// Lays a row of colours, one for each pixel, over the pixels from `from` on, each times `alpha` / 255.
+@inline
+@overflow(wrap)
+pub fn lay_row(mut pixels: [u8], from: u64, colors: [u32], alpha: u32) {
+    let n = colors.len()
+    if from * 4 + n * 4 > pixels.len() { return }
+    let i: u64 = 0
+    let full = std.simd.u32x8.splat(255)
+    let by = std.simd.u32x8.splat(alpha)
+    while n - i >= 8 {
+        let top = std.simd.u32x8.load_slice(colors, i)
+        if alpha != 255 { top = scale_eight(top, by) }
+        let below = std.simd.u32x8.load(pixels, (from + i) * 4)
+        std.simd.u32x8.store(top + scale_eight(below, full - (top >> 24u32)), mut pixels, (from + i) * 4)
+        i += 8
+    }
+    while i < n {
+        let at = (from + i) * 4
+        let top = if alpha == 255 { colors[i] } else { scale_pixel(colors[i], alpha) }
+        if top != 0 { std.bytes.store_u32_le_slice(mut pixels, at, over(std.bytes.load_u32_le(pixels, at), top)) }
+        i += 1
+    }
+}
+
+/// 255 / a with 16 bits behind the point, for every alpha.
+priv fn unpremultiply_table() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    for a in 1..256 { t[a] = ((255 * 65536 + a - 1) / a).to_u32() }
+    t
+}
+priv const UNPREMULTIPLY: [u32; 256] = unpremultiply_table()
+
+/// A premultiplied pixel with straight alpha.
+@inline
+@overflow(wrap)
+pub fn straight(px: u32) -> u32 {
+    let a = px >> 24
+    if a == 255 || px == 0 { return px }
+    let s = UNPREMULTIPLY[a.to_u64()]
+    let r = std.num.min(((px & 255) * s + 32768) >> 16, 255)
+    let g = std.num.min((((px >> 8) & 255) * s + 32768) >> 16, 255)
+    let b = std.num.min((((px >> 16) & 255) * s + 32768) >> 16, 255)
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+/// Turns premultiplied pixels into ones with straight alpha.
+@overflow(wrap)
+pub fn make_straight(mut pixels: [u8]) {
+    let n = pixels.len() / 4 * 4
+    let i: u64 = 0
+    let top = std.simd.u32x8.splat(0xff00_0000)
+    while i < n {
+        if n - i >= 32 {
+            let v = std.simd.u32x8.load(pixels, i)
+            // Most of a picture is either empty or solid.
+            if (v == std.simd.u32x8.splat(0)).bitmask() | ((v & top) == top).bitmask() == 0xff { i += 32; continue }
+        }
+        let end = std.num.min(i + 32, n)
+        while i < end {
+            std.bytes.store_u32_le_slice(mut pixels, i, straight(std.bytes.load_u32_le(pixels, i)))
+            i += 4
+        }
+    }
+}
+
+/// Turns pixels with straight alpha into premultiplied ones.
+@overflow(wrap)
+pub fn make_premultiplied(mut pixels: [u8]) {
+    let n = pixels.len() / 4 * 4
+    let i: u64 = 0
+    while i < n {
+        let px = std.bytes.load_u32_le(pixels, i)
+        let a = px >> 24
+        if a != 255 { std.bytes.store_u32_le_slice(mut pixels, i, (scale_pixel(px, a) & 0x00ff_ffff) | (a << 24)) }
+        i += 4
+    }
+}

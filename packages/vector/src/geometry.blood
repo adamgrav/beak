@@ -1,0 +1,130 @@
+/// Points and the affine maps between spaces.
+namespace vector
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f32, pub y: f32 }
+
+pub fn Point.at(x: f32, y: f32) -> Point { Point { x, y } }
+
+pub fn Point.is_finite(p: Point) -> bool { std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+
+/// An affine map as SVG writes it: `x' = a x + c y + e`, `y' = b x + d y + f`.
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+}
+
+pub fn Matrix.identity() -> Matrix { Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+
+pub fn Matrix.translate(x: f32, y: f32) -> Matrix { Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y } }
+
+pub fn Matrix.scale(x: f32, y: f32) -> Matrix { Matrix { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 } }
+
+/// Turns by `angle` radians, clockwise on a screen, where y grows downwards.
+pub fn Matrix.rotate(angle: f32) -> Matrix {
+    let (s, c) = std.f32.sin_cos(angle)
+    Matrix { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 }
+}
+
+/// The map that applies `first` and then `m`, so that `parent.times(child)` nests a space in another.
+pub fn Matrix.times(m: Matrix, first: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * first.a + m.c * first.b
+        b: m.b * first.a + m.d * first.b
+        c: m.a * first.c + m.c * first.d
+        d: m.b * first.c + m.d * first.d
+        e: m.a * first.e + m.c * first.f + m.e
+        f: m.b * first.e + m.d * first.f + m.f
+    }
+}
+
+@inline
+pub fn Matrix.apply(m: Matrix, p: Point) -> Point {
+    Point { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f }
+}
+
+pub fn Matrix.determinant(m: Matrix) -> f64 {
+    m.a.to_f64() * m.d.to_f64() - m.b.to_f64() * m.c.to_f64()
+}
+
+/// The way back, or nothing where the map flattens the plane.
+pub fn Matrix.inverse(m: Matrix) -> Option<Matrix> {
+    let det = m.determinant()
+    if !std.f64.is_finite(det) || det == 0.0 { return .None }
+    let (a, b, c, d) = (m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64())
+    let (e, f) = (m.e.to_f64(), m.f.to_f64())
+    let back = Matrix {
+        a: (d / det).to_f32()
+        b: (-b / det).to_f32()
+        c: (-c / det).to_f32()
+        d: (a / det).to_f32()
+        e: ((c * f - d * e) / det).to_f32()
+        f: ((b * e - a * f) / det).to_f32()
+    }
+    if back.is_finite() { .Some(back) } else { .None }
+}
+
+pub fn Matrix.is_finite(m: Matrix) -> bool {
+    std.f32.is_finite(m.a) && std.f32.is_finite(m.b) && std.f32.is_finite(m.c) &&
+        std.f32.is_finite(m.d) && std.f32.is_finite(m.e) && std.f32.is_finite(m.f)
+}
+
+/// The most that the map stretches any length: what decides how finely a curve has to be cut.
+pub fn Matrix.stretch(m: Matrix) -> f32 {
+    let (a, b, c, d) = (m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64())
+    let sum = a * a + b * b + c * c + d * d
+    let det = a * d - b * c
+    let rest = std.f64.max(sum * sum - 4.0 * det * det, 0.0)
+    std.f64.sqrt((sum + std.f64.sqrt(rest)) * 0.5).to_f32()
+}
+
+/// A rectangle by its edges. `x1` and `y1` are the far ones.
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+pub fn Bounds.width(b: Bounds) -> f32 { b.x1 - b.x0 }
+pub fn Bounds.height(b: Bounds) -> f32 { b.y1 - b.y0 }
+
+pub fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        x0: std.f32.min(a.x0, b.x0)
+        y0: std.f32.min(a.y0, b.y0)
+        x1: std.f32.max(a.x1, b.x1)
+        y1: std.f32.max(a.y1, b.y1)
+    }
+}
+
+/// The part that both share, or nothing.
+pub fn Bounds.intersect(a: Bounds, b: Bounds) -> Option<Bounds> {
+    let both = Bounds {
+        x0: std.f32.max(a.x0, b.x0)
+        y0: std.f32.max(a.y0, b.y0)
+        x1: std.f32.min(a.x1, b.x1)
+        y1: std.f32.min(a.y1, b.y1)
+    }
+    if both.x0 < both.x1 && both.y0 < both.y1 { .Some(both) } else { .None }
+}
+
+/// Grown by `by` on every side.
+pub fn Bounds.grown(b: Bounds, by: f32) -> Bounds {
+    Bounds { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }
+}
+
+/// The upright rectangle around `b` once it has been mapped.
+pub fn Matrix.apply_bounds(m: Matrix, b: Bounds) -> Bounds {
+    let p = m.apply(Point.at(b.x0, b.y0))
+    let q = m.apply(Point.at(b.x1, b.y0))
+    let r = m.apply(Point.at(b.x1, b.y1))
+    let s = m.apply(Point.at(b.x0, b.y1))
+    Bounds {
+        x0: std.f32.min(std.f32.min(p.x, q.x), std.f32.min(r.x, s.x))
+        y0: std.f32.min(std.f32.min(p.y, q.y), std.f32.min(r.y, s.y))
+        x1: std.f32.max(std.f32.max(p.x, q.x), std.f32.max(r.x, s.x))
+        y1: std.f32.max(std.f32.max(p.y, q.y), std.f32.max(r.y, s.y))
+    }
+}

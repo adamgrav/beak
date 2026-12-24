@@ -1,0 +1,186 @@
+namespace vector.tests
+
+/// The alpha of every pixel in a small picture, row by row.
+priv fn alphas(c: vector.Canvas) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..c.pixels.len() / 4 { out.push(c.pixels[i * 4 + 3].to_u32()) }
+    out
+}
+
+priv fn filled(w: u32, h: u32, p: vector.Path, rule: vector.Rule) -> vector.Canvas {
+    let c = vector.Canvas.new(w, h)
+    c.fill(p, vector.Matrix.identity(), 0x000000ff, rule)
+    c
+}
+
+priv fn stroked(w: u32, h: u32, p: vector.Path, how: vector.Stroke) -> vector.Canvas {
+    let c = vector.Canvas.new(w, h)
+    c.stroke(p, vector.Matrix.identity(), how, 0x000000ff)
+    c
+}
+
+/// All coverage together, in pixels.
+priv fn area(c: vector.Canvas) -> f64 {
+    let sum: u64 = 0
+    for a in alphas(c) { sum += a.to_u64() }
+    sum.to_f64() / 255.0
+}
+
+priv fn near(a: f64, b: f64, by: f64) -> bool {
+    if std.f64.abs(a - b) <= by { return true }
+    dbg(a)
+    dbg(b)
+    false
+}
+
+test "a square between pixels covers their exact shares" {
+    let p = vector.Path.new()
+    p.rect(0.5, 0.5, 2.0, 1.0)
+    assert alphas(filled(4, 3, p, .NonZero)) == [64, 128, 64, 0, 64, 128, 64, 0, 0, 0, 0, 0]
+}
+
+test "a triangle covers the area under its long side" {
+    let p = vector.Path.new()
+    p.move_to(0.0, 0.0)
+    p.line_to(4.0, 2.0)
+    p.line_to(0.0, 2.0)
+    p.close()
+    // The side rises by half a pixel in each column.
+    assert alphas(filled(5, 2, p, .NonZero)) == [191, 64, 0, 0, 0, 255, 255, 191, 64, 0]
+    assert alphas(filled(5, 2, p, .EvenOdd)) == [191, 64, 0, 0, 0, 255, 255, 191, 64, 0]
+}
+
+test "the rule decides what a shape inside a shape is" {
+    let same = vector.Path.new()
+    same.rect(0.0, 0.0, 5.0, 1.0)
+    same.rect(1.0, 0.0, 2.0, 1.0)
+    assert alphas(filled(5, 1, same, .NonZero)) == [255, 255, 255, 255, 255]
+    assert alphas(filled(5, 1, same, .EvenOdd)) == [255, 0, 0, 255, 255]
+    let against = vector.Path.new()
+    against.rect(0.0, 0.0, 5.0, 1.0)
+    against.move_to(1.0, 0.0)
+    against.line_to(1.0, 1.0)
+    against.line_to(3.0, 1.0)
+    against.line_to(3.0, 0.0)
+    assert alphas(filled(5, 1, against, .NonZero)) == [255, 0, 0, 255, 255]
+}
+
+test "what lies beyond the picture is cut off and still counts" {
+    let p = vector.Path.new()
+    p.rect(-1.0e9, -1.0e9, 2.0e9, 2.0e9)
+    assert alphas(filled(3, 2, p, .NonZero)) == [255, 255, 255, 255, 255, 255]
+    let left = vector.Path.new()
+    left.rect(-50.0, 0.0, 51.5, 1.0)
+    assert alphas(filled(3, 2, left, .NonZero)) == [255, 128, 0, 0, 0, 0]
+    // A diamond much larger than the picture, whose side passes through its middle.
+    let far = vector.Path.new()
+    far.move_to(2.0, -1000.0)
+    far.line_to(1002.0, 0.0)
+    far.line_to(2.0, 1000.0)
+    far.line_to(2.0, -1000.0)
+    assert alphas(filled(4, 1, far, .NonZero)) == [0, 0, 255, 255]
+}
+
+test "numbers that are none draw nothing and break nothing" {
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    for bad in [nan, inf, -inf, 3.0e38f32, -3.0e38f32] {
+        let p = vector.Path.new()
+        p.move_to(1.0, 1.0)
+        p.line_to(bad, 2.0)
+        p.cubic_to(bad, bad, 3.0, bad, 1.0, 3.0)
+        p.quad_to(1.0, bad, bad, 1.0)
+        p.arc_to(bad, 1.0, 0.5, true, false, 2.0, 2.0)
+        p.arc_to(1.0, 1.0, bad, true, false, 2.0, 3.0)
+        p.arc(bad, 1.0, 2.0, 0.0, bad)
+        p.close()
+        let c = vector.Canvas.new(8, 8)
+        c.fill(p, vector.Matrix.identity(), 0xff0000ff, .NonZero)
+        c.stroke(p, vector.Matrix.identity(), vector.Stroke.of(2.0), 0xff0000ff)
+        c.stroke(p, vector.Matrix.identity(), vector.Stroke { width: 1.0, dashes: [1.0, bad], offset: bad }, 0xff0000ff)
+        c.stroke(p, vector.Matrix.scale(bad, 1.0), vector.Stroke.of(bad), 0xff0000ff)
+        c.fill(p, vector.Matrix.scale(bad, bad), 0xff0000ff, .EvenOdd)
+    }
+    let p = vector.Path.new()
+    p.rect(0.0, 0.0, nan, 5.0)
+    assert area(filled(8, 8, p, .NonZero)) == 0.0
+}
+
+test "a circle has its area" {
+    let p = vector.Path.new()
+    p.circle(50.3, 49.8, 40.0)
+    let round = std.f64.PI * 1600.0
+    assert near(area(filled(100, 100, p, .NonZero)), round, 2.0)
+    assert near(area(filled(100, 100, p, .EvenOdd)), round, 2.0)
+    let q = vector.Path.new()
+    q.arc(50.0, 50.0, 40.0, 0.0, std.f32.PI)
+    assert near(area(filled(100, 100, q, .NonZero)), round / 2.0, 2.0)
+    let r = vector.Path.new()
+    r.round_rect(10.0, 10.0, 60.0, 40.0, 10.0)
+    assert near(area(filled(100, 100, r, .NonZero)), 2400.0 - 400.0 + std.f64.PI * 100.0, 1.0)
+}
+
+/// Whether a point lies within a polygon, by its winding.
+priv fn winding(corners: Vec<vector.Point>, x: f32, y: f32) -> i64 {
+    let n = corners.len()
+    let sum: i64 = 0
+    for i in 0..n {
+        let p = corners[i]
+        let q = corners[(i + 1) % n]
+        if (p.y <= y) != (q.y <= y) {
+            let at = p.x + (y - p.y) / (q.y - p.y) * (q.x - p.x)
+            if at < x { sum += if p.y < q.y { 1 } else { -1 } }
+        }
+    }
+    sum
+}
+
+test "random triangles cover what counting points says" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n: u64 = 3
+    for _ in 0..12 {
+        let corners: Vec<vector.Point> = []
+        for _ in 0..n {
+            let x = (t.pick(2000)).to_f32() / 100.0 - 4.0
+            let y = (t.pick(2000)).to_f32() / 100.0 - 4.0
+            corners.push(vector.Point.at(x, y))
+        }
+        let p = vector.Path.new()
+        p.move_to(corners[0].x, corners[0].y)
+        for i in 1..n { p.line_to(corners[i].x, corners[i].y) }
+        let got = alphas(filled(12, 12, p, .NonZero))
+        for y in 0..12u64 {
+            for x in 0..12u64 {
+                let hits: u64 = 0
+                for i in 0..16u64 {
+                    for j in 0..16u64 {
+                        let px = x.to_f32() + (j.to_f32() + 0.5) / 16.0
+                        let py = y.to_f32() + (i.to_f32() + 0.5) / 16.0
+                        if winding(corners, px, py) != 0 { hits += 1 }
+                    }
+                }
+                let want = hits.to_f64() / 256.0
+                assert near(got[y * 12 + x].to_f64() / 255.0, want, 0.075)
+            }
+        }
+    }
+}
+
+test "a raster can be used again after a shape was left half read" {
+    let r = vector.Raster.new()
+    let p = vector.Path.new()
+    p.rect(0.0, 0.0, 4.0, 4.0)
+    r.start(4, 4, .NonZero)
+    r.fill(p, vector.Matrix.identity())
+    assert r.next_row()
+    r.start(8, 2, .NonZero)
+    assert !r.next_row()
+    let q = vector.Path.new()
+    q.rect(1.0, 1.0, 6.0, 1.0)
+    r.start(8, 2, .NonZero)
+    r.fill(q, vector.Matrix.identity())
+    assert r.next_row()
+    assert r.y == 1
+    assert r.runs == [vector.Run { x: 1, len: 6, alpha: 255 }]
+    assert !r.next_row()
+}
