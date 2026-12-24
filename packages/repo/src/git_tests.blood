@@ -1,0 +1,292 @@
+namespace repo
+
+fn new_repo(dir: str) needs { std.sys.Process, Shell } fails { Fault } {
+    git_run(dir, ["init", "-q", "-b", "trunk"])?
+}
+
+/// Commits a file with this text.
+fn save_as(dir: str, name: str, text: str, message: str) needs { Machine } fails { Fault } {
+    put("$dir/$name", text)?
+    git_run(dir, ["add", "-A"])?
+    git_run(dir, ["commit", "-qm", message.clone()])?
+}
+
+/// Each change in one line: path, stage, status and both texts.
+fn shown(dir: str) -> Vec<str> needs { Machine } fails { Fault } {
+    let out: Vec<str> = Vec.new()
+    for c in snapshot(dir, .Stages)?.changes {
+        let stage = if c.staged { "staged" } else { "here" }
+        out.push("${c.path}|$stage|${c.status}|${c.old}|${c.new}")
+    }
+    out
+}
+
+/// The changes of files that Git knows, without what is staged.
+fn unstaged(dir: str) -> Vec<Change> needs { Machine } fails { Fault } {
+    let changes = snapshot(dir, .Stages)?.changes
+    changes.retain { c => !c.staged && !(c.status is .Untracked) }
+    changes
+}
+
+fn list_of(items: Vec<str>) -> str { std.text.join(items, "\n--\n") }
+
+fn words_of<T>(items: Vec<T>, show: |T| -> str) -> str {
+    let out = ""
+    for x in items {
+        if !out.is_empty() { out.push(", ") }
+        out.push(show(x))
+    }
+    out
+}
+
+test "follows a file through its history" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("history")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        assert file_log(dir, "a", 9)?.is_empty()
+        save_as(dir, "a [1]", "one\ntwo\nthree\n", "First")?
+        save_as(dir, "other", "x\n", "Other")?
+        std.sys.Fs.remove("$dir/a [1]")?
+        save_as(dir, "b é", "one\ntwo\nthree\n", "Moved")?
+        save_as(dir, "b é", "one\n2\nthree\n", "Second")?
+
+        let log = file_log(dir, "b é", 9)?
+        assert words_of(log) { c => "${c.commit.subject}: ${c.name}" } == "Second: b é, Moved: b é, First: a [1]"
+
+        put("$dir/b é", "one\n2\nthree\nnew")?
+        let b = blame(dir, "b é")?
+        assert std.text.trim_end(b.text) == "one\n2\nthree\nnew"
+        assert words_of(b.lines) { l => if l is .Some(i) { b.commits[i.to_u64()].subject.clone() } else { "none" } } == "First, Second, First, none"
+        assert find_commit(dir, b.commits[0].id)?.subject == "First"
+        assert b.commits[0].author == "t" && b.commits[0].time > 0
+        assert (try find_commit(dir, "nothing")) is .Err(_)
+        assert (try blame(dir, "none")) is .Err(_)
+    }
+}
+
+test "stages commits and discards" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let base = provide { Rig, Shell.Fixed(vars.clone()) } { temp_folder("git")? }
+    provide { Rig, Shell.Fixed(move vars), Trash.Folder("$base/trash") } {
+        let dir = "$base/a"
+        defer remove_folder(base)
+        std.sys.Fs.make_dir_all(dir)?
+        new_repo(dir)?
+        assert log(dir, 9)?.is_empty()
+
+        // Before the first commit.
+        put("$dir/a [1]", "one\n")?
+        put("$dir/a 1", "other\n")?
+        stage(dir, ["a [1]"])?
+        let untracked = "a 1|here|Status.Untracked||other\n"
+        assert list_of(shown(dir)?) == list_of(["a [1]|staged|Status.Added||one\n", untracked.clone()])
+        unstage(dir, ["a [1]"])?
+        assert !shown(dir)?.any { c => c.contains("|staged|") }
+        stage(dir, ["a [1]"])?
+        commit(dir, "First\n\n# not a comment\n")?
+        assert (try commit(dir, "nothing")) is .Err(_)
+
+        // A part of a change.
+        put("$dir/a [1]", "0\none\n2\n")?
+        write_index(dir, "a [1]", "one\n", "one\n2\n")?
+        assert why(try write_index(dir, "a [1]", "one\n", "lost\n")) == Fault.changed_meanwhile().text
+        assert why(try write_index(dir, "a 1", "other\n", "")) == Fault.changed_meanwhile().text
+        assert list_of(shown(dir)?) == list_of([
+            "a [1]|staged|Status.Modified|one\n|one\n2\n", untracked.clone(),
+            "a [1]|here|Status.Modified|one\n2\n|0\none\n2\n",
+        ])
+        write_index(dir, "a [1]", "one\n2\n", "one\n")?
+
+        // Another branch, with a change that it doesn't mind.
+        put("$dir/a [1]", "one!\n")?
+        create_branch(dir, "side/way")?
+        assert (try create_branch(dir, "no way")) is .Err(_)
+        stage(dir, ["a [1]"])?
+        commit(dir, "Aside")?
+        put("$dir/a [1]", "in the way\n")?
+        assert why(try switch(dir, "trunk", .None)) == "The other branch has different versions of files that you changed. Commit or discard your changes to these first:\na [1]"
+        discard(dir, unstaged(dir)?, [])?
+        switch(dir, "trunk", .None)?
+        let all = branches(dir)?
+        all.sort_by { a, b => a.name.cmp(b.name) }
+        assert words_of(all) { b => "${b.name} ${b.current}" } == "side/way false, trunk true"
+
+        // Staged, then changed again.
+        put("$dir/a [1]", "two\n")?
+        stage(dir, ["a [1]"])?
+        put("$dir/a [1]", "three\n")?
+        assert list_of(shown(dir)?) == list_of([
+            "a [1]|staged|Status.Modified|one\n|two\n", untracked.clone(),
+            "a [1]|here|Status.Modified|two\n|three\n",
+        ])
+        let before = unstaged(dir)?
+        put("$dir/a [1]", "four\n")?
+        assert why(try discard(dir, before, ["a 1"])) == "Something else has changed a [1] since it was shown."
+        assert is_there("$dir/a 1")
+        discard(dir, unstaged(dir)?, ["a 1"])?
+        assert text_at("$dir/a [1]")? == "two\n"
+        assert !is_there("$dir/a 1")
+        assert text_at("$base/trash/a 1")? == "other\n"
+        commit(dir, "Second")?
+
+        git_run(dir, ["mv", "a [1]", "b"])?
+        assert list_of(shown(dir)?) == "b|staged|Status.Renamed|two\n|two\n"
+        unstage(dir, ["a [1]", "b"])?
+        assert !shown(dir)?.any { c => c.contains("|staged|") }
+        stage(dir, ["a [1]", "b"])?
+        commit(dir, "Third")?
+        git_run(dir, ["tag", "v1"])?
+
+        let log = log(dir, 9)?
+        assert words_of(log) { c => c.subject.clone() } == "Third, Second, First"
+        assert log[0].parents == [log[1].id.clone()]
+        assert log[0].refs == [Ref { kind: .Head, name: "trunk" }, Ref { kind: .Tag, name: "v1" }]
+        let third = commit_changes(dir, log[0].id)?
+        assert third[0].old_path == .Some("a [1]") && third[0].path == "b"
+        let second = commit_changes(dir, log[1].id)?
+        assert second[0].old == "one\n" && second[0].new == "two\n"
+        assert second[0].locked == .Some("it is part of a commit")
+        let first = commit_changes(dir, log[2].id)?
+        assert first[0].status is .Added && first[0].new == "one\n"
+
+        put("$dir/.gitignore", "out\n")?
+        assert ignores_all(dir, ["out", "out/a"])?
+        assert !ignores_all(dir, ["out", "b"])?
+        assert git_dirs(dir)? == ["$dir/.git"]
+    }
+}
+
+test "publishes pushes and pulls" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("remote")?
+        defer remove_folder(base)
+        git_run(base, ["init", "-q", "--bare", "-b", "trunk", "remote"])?
+        let (one, two) = ("$base/one", "$base/two")
+        for dir in [one.clone(), two.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+            new_repo(dir)?
+        }
+
+        git_run(one, ["remote", "add", "origin", "../remote"])?
+        assert link(one)? is .None
+        save_new(one, "a")?
+        assert link(one)? == .Remote { name: "origin" }
+        publish(one, "origin")?
+        assert link(one)? == apart(0, 0)
+        assert why(try last_commit(one)) == "It is on a remote already, where others may have built on it."
+        save_new(one, "b")?
+        assert link(one)? == apart(1, 0)
+        let last = last_commit(one)?
+        assert last.message == "b"
+        put("$one/b", "better\n")?
+        amend(one, last.id, "B\n\nbody\n")?
+        assert !snapshot(one, .Stages)?.changes.is_empty()
+        assert why(try amend(one, last.id, "again")) == "There is a newer commit by now."
+        last = last_commit(one)?
+        assert last.message == "B\n\nbody"
+        stage(one, ["b"])?
+        amend(one, last.id, last.message)?
+        assert snapshot(one, .Stages)?.changes.is_empty()
+        assert link(one)? == apart(1, 0)
+        push(one)?
+        assert link(one)? == apart(0, 0)
+
+        git_run(two, ["remote", "add", "origin", "../remote"])?
+        fetch(two)?
+        git_run(two, ["reset", "-q", "--hard", "origin/trunk~1"])?
+        git_run(two, ["branch", "-q", "-u", "origin/trunk"])?
+        assert link(two)? == apart(0, 1)
+        fast_forward(two)?
+        assert is_there("$two/b")
+        save_new(two, "c")?
+        push(two)?
+        // Only on the remote, then checked out to follow it.
+        git_run(two, ["push", "-q", "origin", "HEAD:refs/heads/far/away"])?
+
+        save_new(one, "d")?
+        assert (try push(one)) is .Err(_)
+        fetch(one)?
+        assert link(one)? == apart(1, 1)
+        let .Err(refused) = try fast_forward(one) else { fail Fault.new("went ahead") }
+        assert refused.text == "trunk and origin/trunk both have commits that the other lacks. In a terminal, “git pull --rebase” puts yours after the others, and “git pull --no-rebase” merges them."
+        assert link(one)? == apart(1, 1)
+
+        let far = branches(one)?
+        far.retain { b => b.remote is .Some(_) }
+        assert words_of(far) { b => b.name.clone() } == "far/away"
+        switch(one, "far/away", .Some("origin"))?
+        assert link(one)? == .Upstream { name: "origin/far/away", ahead: 0, behind: 0, gone: false }
+
+        git_run(one, ["checkout", "-q", "--detach"])?
+        assert link(one)? is .None
+    }
+}
+
+fn save_new(dir: str, name: str) needs { Machine } fails { Fault } {
+    put("$dir/$name", "text\n")?
+    stage(dir, [name.clone()])?
+    commit(dir, name)?
+}
+
+fn link(dir: str) -> Link needs { Machine } fails { Fault } {
+    let Snapshot { link, .. } = snapshot(dir, .Stages)?
+    link
+}
+
+fn apart(ahead: u64, behind: u64) -> Link { .Upstream { name: "origin/trunk", ahead, behind, gone: false } }
+
+test "shows both sides of a conflict" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("conflict")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        save_as(dir, "a", "base\n", "base")?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        save_as(dir, "a", "side\n", "side")?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        save_as(dir, "a", "trunk\n", "trunk")?
+        assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 1
+        assert !changes[0].staged && changes[0].status is .Conflicted
+        assert changes[0].old == "trunk\n"
+        assert changes[0].new.contains("<<<<<<<")
+    }
+}
+
+test "reads names with line breaks and what is not there" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("names")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        save_as(dir, "a\nb", "first\n", "one")?
+        let blobs = Blobs.read(dir, ["HEAD:no\nsuch", "HEAD:a\nb", "HEAD:"])?
+        assert blobs.get(.Some("HEAD:no\nsuch")).len == 0
+        assert std.bytes.eq(blobs.get(.Some("HEAD:a\nb")), "first\n")
+        // A folder is no text.
+        assert blobs.get(.Some("HEAD:")).len == 0
+        put("$dir/a\nb", "second\n")?
+        assert list_of(shown(dir)?) == "a\nb|here|Status.Modified|first\n|second\n"
+    }
+}
+
+test "what a hook says is what went wrong" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("hook")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put("$dir/.git/hooks/pre-commit", "#!/bin/sh\necho no\necho never >&2\nexit 1\n")?
+        set_mode("$dir/.git/hooks/pre-commit", "755")?
+        put("$dir/a", "a")?
+        stage(dir, ["a"])?
+        assert why(try commit(dir, "a")) == "no\nnever"
+        put("$dir/.git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")?
+        assert why(try commit(dir, "a")) == "Git failed with exit status: 1"
+    }
+}
