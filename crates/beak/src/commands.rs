@@ -50,7 +50,7 @@ const FOR_OWNER: [&str; 9] = [
 ];
 const TERMINAL: &str = "Terminal";
 
-static COMMANDS: [Command; 71] = [
+static COMMANDS: [Command; 72] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -268,6 +268,7 @@ static COMMANDS: [Command; 71] = [
     command("Git", "Fetch", "", |s, _| s.fetch()),
     command("Git", "Pull", "", |s, _| s.pull()),
     command("Git", "Push", "", |s, _| s.push()),
+    command("", "Check for Updates\u{2026}", "", |s, _| s.show_updates()),
     command("", "Install beak Command\u{2026}", "", |s, _| {
         s.install_command();
     }),

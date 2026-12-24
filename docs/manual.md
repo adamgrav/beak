@@ -9,6 +9,7 @@
 - [Terminal](#terminal)
 - [Settings](#settings)
 - [Quitting and closing](#quitting-and-closing)
+- [Updating](#updating)
 
 ## Opening files and folders
 
@@ -239,3 +240,15 @@ does ask, as that is for good. Terminals don't come back.
 - This is kept in `~/Library/Application Support/Beak/windows`, unsaved text included, readable only
   by you.
 - If a file changed on disk meanwhile, saving asks which text to keep.
+
+## Updating
+
+"Check for Updates" in the Beak menu asks GitHub for the last release. If there is a newer one, you
+choose when to download it and when to restart. Windows and unsaved text come back, but programs in
+terminals end, so Beak asks first if any are running.
+
+Beak looks by itself only if you tick "Look for updates once a day" there. It then says in the title
+bar that there is a new version, and nothing more.
+
+An update has to be signed by Beak's developer, or it is not used. A copy that you built yourself does
+not replace itself: pull and run `just install` again.

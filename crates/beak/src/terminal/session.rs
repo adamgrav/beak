@@ -1,5 +1,6 @@
 //! A shell and the screen it draws on, by way of Alacritty's terminal.
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -78,6 +79,47 @@ pub struct Session {
     input: EventLoopSender,
     events: Receiver<Event>,
     drawn: Arc<AtomicBool>,
+    shell: u32,
+}
+
+// Windows are all on one thread.
+thread_local! {
+    /// The shells that run, in all windows.
+    static SHELLS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The programs that shells wait for, in all windows.
+pub fn running() -> Vec<String> {
+    let shells = SHELLS.with_borrow(Vec::clone);
+    if shells.is_empty() {
+        return Vec::new();
+    }
+    let mut ps = Command::new("/bin/ps");
+    let out = ps.args(["-axo", "pid=,pgid=,tpgid=,comm="]).output();
+    out.map_or_else(
+        |_| Vec::new(),
+        |out| in_front(&String::from_utf8_lossy(&out.stdout), &shells),
+    )
+}
+
+/// The names of the programs that have the terminals of `shells`, by what `ps` lists.
+fn in_front(listed: &str, shells: &[u32]) -> Vec<String> {
+    let all: Vec<(u32, i64, i64, &str)> = listed.lines().filter_map(parse_process).collect();
+    let of = |shell: &u32| {
+        let (.., group, front, _) = *all.iter().find(|p| p.0 == *shell)?;
+        let found = all.iter().find(|p| i64::from(p.0) == front)?;
+        let name = found.3.rsplit('/').next()?;
+        (front != group).then(|| name.trim_start_matches('-').to_owned())
+    };
+    shells.iter().filter_map(of).collect()
+}
+
+fn parse_process(line: &str) -> Option<(u32, i64, i64, &str)> {
+    let (pid, rest) = line.trim().split_once(' ')?;
+    let (group, rest) = rest.trim_start().split_once(' ')?;
+    let (front, name) = rest.trim_start().split_once(' ')?;
+    let numbers = (pid.parse().ok()?, group.parse().ok()?, front.parse().ok()?);
+    Some((numbers.0, numbers.1, numbers.2, name.trim()))
 }
 
 /// The user's shell. In a Nix development shell, `SHELL` is a bash made for running builds.
@@ -134,11 +176,13 @@ impl Session {
             env,
         };
         let pty = tty::new(&options, size.window(), 0)?;
+        let shell_id = pty.child().id();
         let term = Term::new(Config::default(), &size, listener.clone());
         let term = Arc::new(FairMutex::new(term));
         let thread = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let input = thread.channel();
         thread.spawn();
+        SHELLS.with_borrow_mut(|all| all.push(shell_id));
         let name = shell.rsplit('/').next().unwrap_or(shell);
         Ok(Session {
             term,
@@ -147,6 +191,7 @@ impl Session {
             input,
             events,
             drawn,
+            shell: shell_id,
         })
     }
 
@@ -191,6 +236,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // The list is gone already when the app ends.
+        let _ = SHELLS.try_with(|all| all.borrow_mut().retain(|id| *id != self.shell));
         // The thread hangs up on the shell as it ends.
         let _ = self.input.send(Msg::Shutdown);
     }
@@ -253,7 +300,11 @@ mod tests {
             ps.unwrap().status.success()
         };
         assert!(runs());
+        assert_eq!(running(), Vec::<String>::new());
+        s.send(&b"sleep 60\r"[..]);
+        assert!(until(|| running() == ["sleep"]));
         drop(s);
+        assert_eq!(running(), Vec::<String>::new());
         assert!(until(|| !runs()));
 
         let s = start().unwrap();

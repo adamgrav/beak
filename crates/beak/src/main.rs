@@ -39,10 +39,11 @@ mod table;
 mod tabs;
 mod terminal;
 mod theme;
+mod update;
 mod windows;
 mod work;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -50,8 +51,8 @@ use std::rc::Rc;
 use repo::git::Branch;
 use repo::{Snapshot, Status};
 use rune::{
-    App, AppSpec, Chrome, CloseResponse, Cursor, Cx, El, Latest, QuitResponse, Tx, Waker,
-    WindowSpec, col, icon, row, text,
+    App, AppHandle, AppSpec, Chrome, CloseResponse, Cursor, Cx, El, Latest, QuitResponse, Tx,
+    Waker, WindowSpec, col, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
@@ -146,6 +147,10 @@ struct State {
     branches: Latest<Result<Vec<Branch>, String>>,
     /// How putting the command in its place went.
     installing: Latest<Result<String, String>>,
+    /// Reaches the app from outside of its events.
+    handle: Rc<OnceCell<AppHandle<State>>>,
+    /// The last change in updating that this window shows.
+    updates_seen: u64,
     /// Which commit, side and path each file of the diff is of.
     shown: Vec<(Option<String>, bool, String)>,
     /// The blocks of each file of the diff.
@@ -212,6 +217,8 @@ impl State {
             commit_request: Latest::default(),
             branches: Latest::default(),
             installing: Latest::default(),
+            handle: Rc::default(),
+            updates_seen: 0,
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
@@ -520,7 +527,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(
             (!s.is_small()).then(|| text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted)),
         )
-        .child(row().grow(1.0));
+        .child(row().grow(1.0))
+        .children(update::button(&k).filter(|_| !s.is_small()));
     let bar = match (s.screen, s.buffers.current()) {
         (Screen::Changes, _) => bar
             .children(s.has_pages().then(|| {
@@ -633,10 +641,12 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             for found in OTHERS.take() {
                 open_as(found.kept.folder(), |key| Some(found.claim(key)));
             }
+            s.tell_failed_update();
         }),
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
             let gliding = s.zoom.poll(now, tx);
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.poll_windows(tx);
+            let any = any | s.poll_updates(tx);
             s.stepping = false;
             s.poll_keeper(tx);
             let any = any | s.poll_blame();
@@ -659,13 +669,17 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
         drag_regions: true,
     };
     let placement = kept.as_ref().and_then(Kept::placement);
+    let handle = Rc::new(OnceCell::new());
+    let own = handle.clone();
     let app = App::new_with(spec, move || {
         let mut s = State::load(key.clone(), folder.as_deref());
+        s.handle = own.clone();
         if let Some(kept) = kept.clone() {
             s.bring_back(kept);
         }
         s
     });
+    let _ = handle.set(app.handle());
     let app = match placement {
         Some(placement) => app.window_placement(placement),
         None => app,
@@ -681,6 +695,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
                 s.look_outside();
                 s.read_notes();
                 s.refresh_start();
+                s.check_daily();
             }
         })
         .on_key_capture(|s, ev, tx| s.tree_key(ev, tx) || s.caret_key(ev, tx))
@@ -743,6 +758,7 @@ thread_local! {
 }
 
 fn main() {
+    update::replace_if_asked();
     let exe = std::env::current_exe().unwrap_or_default();
     let folder = if exe
         .parent()

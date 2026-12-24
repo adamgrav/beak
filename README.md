@@ -46,6 +46,7 @@ just check
 
 - `crates/beak`: the app.
 - `crates/repo`: reading Git repositories, and saving files.
+- `crates/update-sign`: signs releases for the updater.
 - `scripts/icons`: `just icons` copies the icons from Pierre's packages again. File types that Pierre has
   none for are in `crates/beak/src/icons/mod.rs`.
 - `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
