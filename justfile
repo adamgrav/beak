@@ -1,3 +1,6 @@
+# Keeps the name of whoever builds Beak out of it, which the paths of the libraries would tell.
+export CARGO_ENCODED_RUSTFLAGS := "--remap-path-prefix=" + env("HOME") + "=~"
+
 default:
     @just --list
 
