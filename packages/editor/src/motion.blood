@@ -1,0 +1,161 @@
+/// Where the keys take a caret, from character to character, word to word and line to line.
+namespace editor
+
+/// How the lines of a text are shown, which decides where up, down and the ends of a line are and
+/// which places a caret can't be at.
+pub trait Shown {
+    /// The place in the line above or below and how far to the right it wants to be, or none
+    /// beyond the first and the last.
+    fn beside(mut s: Self, t: Text, c: Caret, down: bool) -> Option<Caret>
+    /// The start or the end of the line as it is shown.
+    fn edge(mut s: Self, t: Text, c: Caret, end: bool) -> Caret
+    /// The place nearest to `at` in the direction of travel that is not within something hidden.
+    fn clear(mut s: Self, t: Text, at: u64, forward: bool) -> u64
+}
+
+/// How wide a tab is in code, at most, in characters.
+pub const TAB: u64 = 4
+
+/// Every line as it is, in characters of one width.
+@derive(Copy)
+pub struct Plain {}
+
+/// In which column byte `at` of a line is.
+pub fn column_of(s: str, at: u64) -> u64 {
+    if std.text.is_ascii(s[..at]) && !s[..at].contains("\t") { return at }
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < at {
+        let (w, next) = cell_at(s, i, col)
+        col += w
+        i = next
+    }
+    col
+}
+
+/// How many columns the character at `i` takes when it starts in `col`, and where the next one is.
+pub fn cell_at(s: str, i: u64, col: u64) -> (u64, u64) requires i < s.len {
+    let b = s.byte(i)
+    if b == 9 { return (TAB - col % TAB, i + 1) }
+    if b < 128 && (i + 1 == s.len || s.byte(i + 1) < 128) { return (1, i + 1) }
+    let next = std.text.next_grapheme(s, i)
+    (std.num.max(std.text.str_width_range(s, i, next), 1), next)
+}
+
+/// The place in a line nearest to a column, which may be within one.
+pub fn at_column(s: str, col: f32) -> u64 {
+    if col <= 0.0 { return 0 }
+    if std.text.is_ascii(s) && !s.contains("\t") { return std.num.min(col.round().to_u64(), s.len) }
+    let i: u64 = 0
+    let now: u64 = 0
+    while i < s.len {
+        let (w, next) = cell_at(s, i, now)
+        if col < now.to_f32() + w.to_f32() / 2.0 { return i }
+        now += w
+        i = next
+    }
+    s.len
+}
+
+impl Shown for Plain {
+    fn beside(mut s: Plain, t: Text, c: Caret, down: bool) -> Option<Caret> {
+        let line = t.line_of(c.focus)
+        let start = t.line_start(line)
+        let goal = c.goal ?? column_of(t.line(line), c.focus - start).to_f32()
+        if (if down { line + 1 >= t.lines() } else { line == 0 }) { return .None }
+        let to = if down { line + 1 } else { line - 1 }
+        let at = t.line_start(to) + at_column(t.line(to), goal)
+        .Some(Caret { goal: .Some(goal), ..Caret.at(at) })
+    }
+    fn edge(mut s: Plain, t: Text, c: Caret, end: bool) -> Caret {
+        let line = t.line_of(c.focus)
+        Caret.at(if end { t.line_end(line) } else { t.line_start(line) })
+    }
+    fn clear(mut s: Plain, t: Text, at: u64, forward: bool) -> u64 { at }
+}
+
+/// The place one character on.
+pub fn Text.next(t: Text, at: u64) -> u64 {
+    if at >= t.len() { return at }
+    let line = t.line_of(at)
+    let start = t.line_start(line)
+    let s = t.line(line)
+    if at - start >= s.len { return at + 1 }
+    start + std.text.next_grapheme(s, at - start)
+}
+
+pub fn Text.before(t: Text, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let line = t.line_of(at)
+    let start = t.line_start(line)
+    if at == start { return at - 1 }
+    start + std.text.prev_grapheme(t.line(line), at - start)
+}
+
+/// What Backspace takes: a mark that joins the letter before it goes alone, an emoji as a whole.
+fn Text.back(t: Text, at: u64) -> u64 {
+    let from = t.before(at)
+    if at - from <= 1 { return from }
+    let s = t.slice(from, at)
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 0xfe0f || c == 0x20e3 || c == 0x200d || c >= 0x1f3fb && c <= 0x1f3ff || c >= 0x1f1e6 && c <= 0x1f1ff || c >= 0xe0020 && c <= 0xe007f { return from }
+        last = i
+        i += d.len
+    }
+    from + last
+}
+
+/// The start of the word before `at`, in a line above if there is none before it in its own.
+pub fn Text.word_before(t: Text, at: u64) -> u64 {
+    let line = t.line_of(at)
+    let from = at - t.line_start(line)
+    while from == 0 {
+        if line == 0 { return 0 }
+        line -= 1
+        from = t.line(line).len
+    }
+    t.line_start(line) + word_before(t.line(line), from)
+}
+
+/// The end of the word after `at`, in a line below if there is none after it in its own.
+pub fn Text.word_after(t: Text, at: u64) -> u64 {
+    let line = t.line_of(at)
+    let from = at - t.line_start(line)
+    while line < t.lines() {
+        if word_after(t.line(line), from) is .Some(to) { return t.line_start(line) + to }
+        line += 1
+        from = 0
+    }
+    t.len()
+}
+
+/// The start of the paragraph, which is a line, or of the one above if `at` is there already, or
+/// the end of it or the one below.
+fn Text.paragraph(t: Text, at: u64, down: bool) -> u64 {
+    let line = t.line_of(at)
+    let to = if down { t.line_end(line) } else { t.line_start(line) }
+    if to != at { return to }
+    if down { if line + 1 < t.lines() { t.line_end(line + 1) } else { to } } else if line > 0 { t.line_start(line - 1) } else { to }
+}
+
+/// What a press takes hold of.
+@derive(Eq, Show, Copy)
+pub enum Unit { Char, Word, Line }
+
+/// The character's place, the word or the line with its break that is at `at`.
+pub fn Text.unit(t: Text, at: u64, unit: Unit) -> (u64, u64) {
+    let line = t.line_of(at)
+    let start = t.line_start(line)
+    match unit {
+        .Char => (at, at)
+        .Word => {
+            let (a, b) = run_under(t.line(line), at - start)
+            (start + a, start + b)
+        }
+        .Line => (start, if line + 1 < t.lines() { t.line_start(line + 1) } else { t.len() })
+    }
+}

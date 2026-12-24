@@ -1,0 +1,172 @@
+/// Where words begin and end, as the word keys of macOS see them: letters, digits and `_` stay
+/// together, an apostrophe joins letters and a point joins digits, and other marks in a row are a
+/// word of their own. Chinese and Japanese have no spaces to go by, so a word there is a run of one
+/// script.
+namespace editor
+
+@derive(Eq, Show, Copy)
+pub enum Run {
+    Word
+    Punct
+    Space
+    /// A stand-in for something that is not text, always alone.
+    Atom
+}
+
+/// What stands in for an atom in text that words are looked up in.
+priv const ATOM: str = "\u{fffc}"
+
+priv const SPACE: u8 = 0
+priv const PUNCT: u8 = 1
+priv const LETTER: u8 = 2
+priv const DIGIT: u8 = 3
+priv const LOW_LINE: u8 = 4
+priv const HAN: u8 = 5
+priv const HIRAGANA: u8 = 6
+priv const KATAKANA: u8 = 7
+priv const SOUTH_EAST: u8 = 8
+priv const LONE: u8 = 9
+
+/// How far back a word is looked for when there is no space. Beyond it a word may be cut.
+priv const REACH: u64 = 4096
+
+priv fn sort_of(c: u32) -> u8 {
+    if c < 128 {
+        let b = c.to_u8()
+        return if std.text.is_ascii_alpha(b) { LETTER } else if std.text.is_ascii_digit(b) { DIGIT } else if b == 95 { LOW_LINE } else if b == 32 || b >= 9 && b <= 13 { SPACE } else { PUNCT }
+    }
+    if c >= 0x3040 && c <= 0x309f { return HIRAGANA }
+    if c >= 0x30a0 && c <= 0x30ff && c != 0x30fb || c >= 0x31f0 && c <= 0x31ff || c >= 0xff66 && c <= 0xff9d { return KATAKANA }
+    if c >= 0x3400 && c <= 0x4dbf || c >= 0x4e00 && c <= 0x9fff || c >= 0xf900 && c <= 0xfaff || c >= 0x20000 && c <= 0x3ffff || c == 0x3005 || c == 0x3007 { return HAN }
+    if c >= 0x0e00 && c <= 0x0eff || c >= 0x1000 && c <= 0x109f || c >= 0x1780 && c <= 0x17ff { return SOUTH_EAST }
+    if c == 0x203f || c == 0x2040 || c == 0xff3f { return LOW_LINE }
+    if c == 0xfffc { return LONE }
+    let .Some(c) = std.text.Char.check(c) else { return PUNCT }
+    if std.text.is_whitespace(c) { return SPACE }
+    if std.text.is_alphabetic(c) { return LETTER }
+    if std.text.is_alphanumeric(c) { return DIGIT }
+    PUNCT
+}
+
+/// What the character at `at` is, and where the next one starts.
+priv fn next_sort(s: str, at: u64) -> (u8, u64) {
+    let b = s.byte(at)
+    // A plain character followed by another one needs no look at what may join it.
+    if b < 128 && (at + 1 == s.len || s.byte(at + 1) < 128) { return (sort_of(b.to_u32()), at + 1) }
+    (sort_of(std.text.scalar_at(s, at)), std.text.next_grapheme(s, at))
+}
+
+priv fn joins(a: u8, b: u8) -> bool { a == b && a >= HAN && a <= SOUTH_EAST || a >= LETTER && a <= LOW_LINE && b >= LETTER && b <= LOW_LINE }
+
+/// Whether `c` keeps a word together when it stands between two of the sort `around`.
+priv fn is_inside(c: u32, around: u8) -> bool {
+    if c == 39 || c == 0x2018 || c == 0x2019 { return around == LETTER || around == DIGIT }
+    if around == LETTER { return c == 0xb7 || c == 0x387 || c == 0x2027 || c == 0x5f4 }
+    around == DIGIT && (c == 44 || c == 46 || c == 59 || c == 0x2024 || c == 0x66c || c == 0xff0c || c == 0xff0e)
+}
+
+/// The run that starts at `at` in a line: what it is and where it ends.
+pub fn run_at(s: str, at: u64) -> (Run, u64) requires at < s.len {
+    let (first, to) = next_sort(s, at)
+    if first == LONE { return (.Atom, to) }
+    let was = first
+    while to < s.len {
+        let (sort, next) = next_sort(s, to)
+        if first == SPACE || first == PUNCT {
+            if sort != first { break }
+        } else if !joins(was, sort) {
+            if sort != PUNCT || next >= s.len || !is_inside(std.text.scalar_at(s, to), was) { break }
+            let (after, end) = next_sort(s, next)
+            if after != was { break }
+            next = end
+            sort = after
+        }
+        was = sort
+        to = next
+    }
+    (if first == SPACE { .Space } else if first == PUNCT { .Punct } else { .Word }, to)
+}
+
+/// A place at or before `at` where a run surely starts.
+priv fn sure_start(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let least = if at > REACH { at - REACH } else { 0 }
+    let p = at
+    while p > least && b[p - 1] != 32 && b[p - 1] != 9 { p -= 1 }
+    s.floor_char_boundary(p)
+}
+
+/// The start of the word before `at` in a line, past the spaces between. The start of the line if
+/// there is only space.
+pub fn word_before(s: str, at: u64) -> u64 {
+    let end = at
+    while end > 0 {
+        let p = std.text.char_start_before(s, end)
+        if sort_of(std.text.scalar_at(s, p)) != SPACE { break }
+        end = p
+    }
+    if end == 0 { return 0 }
+    let p = sure_start(s, end)
+    loop {
+        let (_, to) = run_at(s, p)
+        if to >= end { break p }
+        p = to
+    }
+}
+
+/// The end of the word after `at` in a line, past the spaces between. None if there is only space.
+pub fn word_after(s: str, at: u64) -> Option<u64> {
+    if at >= s.len { return .None }
+    let p = sure_start(s, at)
+    loop {
+        let (run, to) = run_at(s, p)
+        if to > at && run != .Space { break .Some(to) }
+        if to >= s.len { break .None }
+        p = to
+    }
+}
+
+/// The word that a caret at `at` in a line is in or touches, or else the run of marks or spaces
+/// that it is in.
+pub fn word_around(s: str, at: u64) -> (u64, u64) {
+    if s.len == 0 { return (0, 0) }
+    let p = sure_start(s, at)
+    let touched: Option<(u64, u64)> = .None
+    // Spaces before the caret were jumped over as a sure start, so what they are is looked up.
+    if p == at && at > 0 {
+        let from = std.text.char_start_before(s, at)
+        while from > 0 {
+            let q = std.text.char_start_before(s, from)
+            if sort_of(std.text.scalar_at(s, q)) != SPACE { break }
+            from = q
+        }
+        if at >= s.len { return (from, at) }
+        if sort_of(std.text.scalar_at(s, at)) == SPACE {
+            let (_, to) = run_at(s, at)
+            return (from, to)
+        }
+    }
+    loop {
+        let (run, to) = run_at(s, p)
+        if to > at {
+            if run == .Word { break (p, to) }
+            break touched ?? (p, to)
+        }
+        if to == at {
+            if run == .Word { touched = .Some((p, to)) }
+            if to >= s.len { break (p, to) }
+        }
+        p = to
+    }
+}
+
+/// What a double click at `at` in a line takes: the word, the marks or the spaces under it, and at
+/// the line's end the last of them.
+pub fn run_under(s: str, at: u64) -> (u64, u64) {
+    if s.len == 0 { return (0, 0) }
+    let i = if at >= s.len { std.text.char_start_before(s, s.len) } else { at }
+    let (from, to) = word_around(s, i)
+    if to > i { return (from, to) }
+    let (_, end) = run_at(s, i)
+    (i, end)
+}
