@@ -1,0 +1,83 @@
+/// Which removed line sits beside which added one: in order, unless a run with more lines on one
+/// side is more alike when shifted.
+namespace diffs
+
+/// Runs that need more comparisons than this pair in order.
+priv const MOST_COMPARISONS: u64 = 4096
+/// How much more alike, for each pair, a shifted run must be.
+priv const LEAST_GAIN: f64 = 0.5
+
+/// How many lines of the longer side come before the pairs.
+priv fn best_offset(old: Text, new: Text, c: Change, mut s: WordScratch) -> u32 {
+    let (old_n, new_n) = ((c.old_to - c.old).to_u64(), (c.new_to - c.new).to_u64())
+    let pairs = std.num.min(old_n, new_n)
+    let surplus = std.num.max(old_n, new_n) - pairs
+    if pairs == 0 || surplus == 0 || pairs * (surplus + 1) > MOST_COMPARISONS { return 0 }
+    s.stripped.clear()
+    s.spans.clear()
+    for n in c.old..c.old_to { strip_line(mut s, old.line(n)) }
+    for n in c.new..c.new_to { strip_line(mut s, new.line(n)) }
+    let most = pairs.to_f64()
+    let sum: f64 = 0.0
+    for k in 0..pairs { sum += likeness(s, k, old_n + k) }
+    let best = sum + most * LEAST_GAIN
+    let found: u64 = 0
+    for offset in 1..surplus + 1 {
+        if best >= most { break }
+        let (a, b): (u64, u64) = if new_n > old_n { (0, offset) } else { (offset, 0) }
+        let score: f64 = 0.0
+        let k: u64 = 0
+        while k < pairs {
+            score += likeness(s, k + a, old_n + k + b)
+            k += 1
+            // The rest can't make up for it. The allowance is for rounding.
+            if k < pairs && score + (pairs - k).to_f64() * (1.0 + 1e-12) <= best { break }
+        }
+        if k == pairs && score > best {
+            best = score
+            found = offset
+        }
+    }
+    found.to_u32()
+}
+
+/// Keeps a line without its spaces, in UTF-16.
+priv fn strip_line(mut s: WordScratch, line: str) {
+    let from = s.stripped.len().to_u32()
+    let bytes: [u8] = line
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b < 0x80 {
+            i += 1
+            if !is_space(b.to_u32()) { s.stripped.push(b.to_u16()) }
+            continue
+        }
+        let c = std.text.decode_char(line, i)
+        i += c.len
+        let u: u32 = c.c
+        if is_space(u) { continue }
+        if u < 0x1_0000 {
+            s.stripped.push(u.to_u16())
+        } else {
+            s.stripped.push((0xd800 + ((u - 0x1_0000) >> 10)).to_u16())
+            s.stripped.push((0xdc00 + ((u - 0x1_0000) & 0x3ff)).to_u16())
+        }
+    }
+    s.spans.push((from, s.stripped.len().to_u32()))
+}
+
+/// How alike two of the stripped lines are, from 0 to 1: how much of the longer one their equal
+/// starts and ends cover.
+priv fn likeness(s: WordScratch, i: u64, j: u64) -> f64 {
+    let (p, q) = (s.spans[i], s.spans[j])
+    let units: [u16] = s.stripped
+    let (a, b) = (units[p.0.to_u64()..p.1.to_u64()], units[q.0.to_u64()..q.1.to_u64()])
+    let (most, least) = (std.num.max(a.len, b.len), std.num.min(a.len, b.len))
+    if least == 0 { return if most == 0 { 1.0 } else { 0.0 } }
+    let same: u64 = 0
+    while same < least && a[same] == b[same] { same += 1 }
+    let end: u64 = 0
+    while same + end < least && a[a.len - 1 - end] == b[b.len - 1 - end] { end += 1 }
+    (same + end).to_f64() / most.to_f64()
+}
