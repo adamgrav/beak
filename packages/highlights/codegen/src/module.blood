@@ -1,0 +1,242 @@
+/// Reads a WebAssembly module: what the translation needs of it, in one pass.
+///
+/// Only what Highlights uses is supported: `i32`, `i64` and `v128` values, one memory, one table,
+/// active data and element segments, and functions with at most one result. Anything else fails,
+/// so a new Highlights that needs more says so.
+namespace codegen
+
+/// Something in the module that the translation doesn't know, and the byte where it is.
+@derive(Show)
+pub struct Unsupported { pub what: str, pub at: u64 }
+
+@derive(Copy, Eq)
+pub enum Ty { I32, I64, V128 }
+
+pub fn Ty.blood(t: Ty) -> str {
+    match t {
+        .I32 => "u32"
+        .I64 => "u64"
+        .V128 => "simd<u8, 16>"
+    }
+}
+
+/// What a local starts as.
+pub fn Ty.zero(t: Ty) -> str {
+    match t {
+        .I32 | .I64 => "0"
+        .V128 => "std.simd.u8x16.splat(0)"
+    }
+}
+
+@derive(Eq)
+pub struct Signature { pub params: Vec<Ty>, pub result: Option<Ty> }
+
+pub struct Import { pub name: str, pub signature: u64 }
+@derive(Copy)
+pub struct Global { pub ty: Ty, pub start: i64 }
+
+/// A function that the module gives a name, or a global variable that never changes.
+pub struct Export { pub name: str, pub index: u64, pub is_function: bool }
+
+/// Bytes of the module that belong at `at` of its memory.
+@derive(Copy)
+pub struct Data { pub at: u64, pub from: u64, pub to: u64 }
+
+/// A function's code: its locals' declarations and its instructions.
+@derive(Copy)
+pub struct Code { pub from: u64, pub to: u64 }
+
+pub struct Module {
+    pub bytes: Vec<u8>
+    pub signatures: Vec<Signature>
+    pub imports: Vec<Import>
+    /// The signature of each function defined here.
+    pub functions: Vec<u64>
+    pub globals: Vec<Global>
+    pub exports: Vec<Export>
+    pub table: Vec<Option<u64>>
+    /// The 64 KiB pages that the memory starts with.
+    pub pages: u64
+    pub data: Vec<Data>
+    pub code: Vec<Code>
+}
+
+pub fn Module.signature_of(m: Module, function: u64) -> view Signature {
+    let own = m.imports.len()
+    if function < own { m.signatures[m.imports[function].signature] } else { m.signatures[m.functions[function - own]] }
+}
+
+/// Reads on from `at` in the module's bytes.
+@derive(Copy)
+pub struct Reader { pub at: u64 }
+
+pub fn Reader.byte(mut r: Reader, d: [u8]) -> u8 fails { Unsupported } {
+    if r.at >= d.len() { fail Unsupported { what: "the module ends early", at: r.at } }
+    let b = d[r.at]
+    r.at += 1
+    b
+}
+
+/// An unsigned LEB128 number.
+pub fn Reader.count(mut r: Reader, d: [u8]) -> u64 fails { Unsupported } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let b = r.byte(d)?
+        value |= (b & 0x7f).to_u64() << shift
+        if b < 0x80 { return value }
+        shift += 7
+    }
+    fail Unsupported { what: "a number of more than 64 bits", at: r.at }
+}
+
+/// A signed LEB128 number.
+@overflow(wrap)
+pub fn Reader.signed(mut r: Reader, d: [u8]) -> i64 fails { Unsupported } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let b = r.byte(d)?
+        value |= (b & 0x7f).to_u64() << shift
+        shift += 7
+        if b < 0x80 {
+            if b & 0x40 != 0 && shift < 64 { value |= 0u64 - (1u64 << shift) }
+            return value.to_i64()
+        }
+    }
+    fail Unsupported { what: "a number of more than 64 bits", at: r.at }
+}
+
+priv fn Reader.name(mut r: Reader, d: [u8]) -> str fails { Unsupported } {
+    let n = r.count(d)?
+    let from = r.at
+    r.at += n
+    if r.at > d.len() { fail Unsupported { what: "the module ends early", at: from } }
+    std.text.from_utf8_lossy(d[from..r.at])
+}
+
+pub fn Reader.ty(mut r: Reader, d: [u8]) -> Ty fails { Unsupported } {
+    let at = r.at
+    match r.byte(d)? {
+        0x7f => .I32
+        0x7e => .I64
+        0x7b => .V128
+        b => fail Unsupported { what: "value type $b", at }
+    }
+}
+
+/// A constant initialiser: one `const` instruction and `end`.
+priv fn Reader.constant(mut r: Reader, d: [u8]) -> i64 fails { Unsupported } {
+    let at = r.at
+    let op = r.byte(d)?
+    if op != 0x41 && op != 0x42 { fail Unsupported { what: "initialiser $op", at } }
+    let value = r.signed(d)?
+    if r.byte(d)? != 0x0b { fail Unsupported { what: "a longer initialiser", at } }
+    value
+}
+
+pub fn Module.read(move bytes: Vec<u8>) -> Module fails { Unsupported } {
+    let m = Module {
+        bytes: move bytes,
+        signatures: []
+        imports: []
+        functions: []
+        globals: []
+        exports: []
+        table: []
+        pages: 0
+        data: []
+        code: []
+    }
+    if !m.bytes.view_of().starts_with(b"\x00asm\x01\x00\x00\x00") { fail Unsupported { what: "not a WebAssembly 1 module", at: 0 } }
+    let r = Reader { at: 8 }
+    while r.at < m.bytes.len() {
+        let id = r.byte(m.bytes)?
+        let size = r.count(m.bytes)?
+        let end = r.at + size
+        if end > m.bytes.len() { fail Unsupported { what: "the module ends early", at: r.at } }
+        read_section(mut m, mut r, id)?
+        // Custom sections are for tools.
+        if id == 0 { r.at = end }
+        if r.at != end { fail Unsupported { what: "section $id has more than was read", at: r.at } }
+    }
+    m
+}
+
+priv fn read_section(mut m: Module, mut r: Reader, id: u8) fails { Unsupported } {
+    // Custom, and the number of data segments, which their own section repeats.
+    if id == 0 { return }
+    let n = r.count(m.bytes)?
+    if id == 12 { return }
+    for _ in 0..n {
+        let at = r.at
+        match id {
+            1 => {
+                if r.byte(m.bytes)? != 0x60 { fail Unsupported { what: "a type that isn't a function", at } }
+                let params: Vec<Ty> = []
+                for _ in 0..r.count(m.bytes)? { params.push(r.ty(m.bytes)?) }
+                let results = r.count(m.bytes)?
+                if results > 1 { fail Unsupported { what: "more than one result", at } }
+                let result: Option<Ty> = if results == 1 { .Some(r.ty(m.bytes)?) } else { .None }
+                m.signatures.push(Signature { params: move params, result })
+            }
+            2 => {
+                let _ = r.name(m.bytes)?
+                let name = r.name(m.bytes)?
+                if r.byte(m.bytes)? != 0 { fail Unsupported { what: "import $name", at } }
+                let signature = r.count(m.bytes)?
+                m.imports.push(Import { name: move name, signature })
+            }
+            3 => {
+                let signature = r.count(m.bytes)?
+                m.functions.push(signature)
+            }
+            4 => {
+                let _ = r.byte(m.bytes)?
+                skip_limits(mut r, m.bytes)?
+            }
+            5 => { m.pages = skip_limits(mut r, m.bytes)? }
+            6 => {
+                let ty = r.ty(m.bytes)?
+                let _ = r.byte(m.bytes)?
+                let start = r.constant(m.bytes)?
+                m.globals.push(Global { ty, start })
+            }
+            7 => {
+                let name = r.name(m.bytes)?
+                let kind = r.byte(m.bytes)?
+                let index = r.count(m.bytes)?
+                if kind == 0 || kind == 3 { m.exports.push(Export { name: move name, index, is_function: kind == 0 }) }
+            }
+            9 => {
+                if r.count(m.bytes)? != 0 { fail Unsupported { what: "an element segment that isn't active", at } }
+                let first = r.constant(m.bytes)?.to_u64()
+                for i in 0..r.count(m.bytes)? {
+                    let f = r.count(m.bytes)?
+                    while m.table.len() <= first + i { m.table.push(.None) }
+                    m.table[first + i] = .Some(f)
+                }
+            }
+            10 => {
+                let size = r.count(m.bytes)?
+                m.code.push(Code { from: r.at, to: r.at + size })
+                r.at += size
+            }
+            11 => {
+                if r.count(m.bytes)? != 0 { fail Unsupported { what: "a data segment that isn't active", at } }
+                let to = r.constant(m.bytes)?.to_u64()
+                let size = r.count(m.bytes)?
+                m.data.push(Data { at: to, from: r.at, to: r.at + size })
+                r.at += size
+            }
+            _ => { fail Unsupported { what: "section $id", at } }
+        }
+    }
+}
+
+priv fn skip_limits(mut r: Reader, d: [u8]) -> u64 fails { Unsupported } {
+    let has_most = r.byte(d)? & 1 != 0
+    let least = r.count(d)?
+    if has_most { let _ = r.count(d)? }
+    least
+}

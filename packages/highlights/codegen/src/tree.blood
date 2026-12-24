@@ -1,0 +1,85 @@
+/// A function as a tree of statements, between the module's instructions and Blood.
+namespace codegen
+
+/// A jump goes to a label: the end of the block of that number, or the start of the loop.
+/// The function itself has no label, as leaving it is a `Return`.
+pub enum Stmt {
+    /// A line of Blood that runs on to the next.
+    Line { text: str }
+    /// Gives a value a name, or a new value to a name that is there.
+    Let { name: str, ty: str, value: str }
+    Set { name: str, value: str }
+    Block { label: u64, body: Vec<Stmt> }
+    /// Runs once unless something jumps to its label.
+    Loop { label: u64, body: Vec<Stmt> }
+    If { cond: str, then: Vec<Stmt>, other: Vec<Stmt> }
+    Jump { label: u64 }
+    /// `arms[i]` runs for the value `i`, `rest` for any above.
+    Switch { on: str, arms: Vec<u64>, targets: Vec<Vec<Stmt>> }
+    Return { value: str }
+}
+
+/// Whether control can get past the end of `body`, other than by a jump.
+pub fn runs_on(body: Vec<Stmt>) -> bool {
+    if body.is_empty() { return true }
+    match body[body.len() - 1] {
+        .Line(_) | .Let { .. } | .Set { .. } => true
+        .Jump(_) | .Return(_) => false
+        .If { then, other, .. } => runs_on(then) || runs_on(other)
+        .Switch { targets, .. } => targets.any({ t => runs_on(t) })
+        .Block { label, body: inner } => runs_on(inner) || jumps_to(inner, label)
+        .Loop { body: inner, .. } => runs_on(inner)
+    }
+}
+
+/// Whether anything in `body` jumps to `label`.
+pub fn jumps_to(body: Vec<Stmt>, label: u64) -> bool {
+    for s in body {
+        let found = match s {
+            .Line(_) | .Let { .. } | .Set { .. } | .Return(_) => false
+            .Jump(l) => l == label
+            .If { then, other, .. } => jumps_to(then, label) || jumps_to(other, label)
+            .Switch { targets, .. } => targets.any({ t => jumps_to(t, label) })
+            .Block { body: inner, .. } | .Loop { body: inner, .. } => jumps_to(inner, label)
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Whether anything in `body` jumps to `label` from where just running on wouldn't get there,
+/// if running past the end of `body` does.
+pub fn needs_jump(body: Vec<Stmt>, label: u64, ends_there: bool) -> bool {
+    for i in 0..body.len() {
+        let last = ends_there && i + 1 == body.len()
+        let found = match body[i] {
+            .Line(_) | .Let { .. } | .Set { .. } | .Return(_) => false
+            .Jump(l) => l == label && !last
+            .If { then, other, .. } => needs_jump(then, label, last) || needs_jump(other, label, last)
+            .Switch { targets, .. } => targets.any({ t => needs_jump(t, label, last) })
+            .Block { body: inner, .. } => needs_jump(inner, label, last)
+            // Running past the end of a loop's body is what leaves it.
+            .Loop { body: inner, .. } => needs_jump(inner, label, last)
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Whether control gets past the end of `body` once jumps to any of `ends` lead there too.
+pub fn gets_out(body: Vec<Stmt>, ends: Vec<u64>) -> bool {
+    if body.is_empty() { return true }
+    match body[body.len() - 1] {
+        .Line(_) | .Let { .. } | .Set { .. } => true
+        .Return(_) => false
+        .Jump(label) => ends.contains(label)
+        .If { then, other, .. } => gets_out(then, ends) || gets_out(other, ends)
+        .Switch { targets, .. } => targets.any({ t => gets_out(t, ends) })
+        .Block { label, body: inner } => {
+            let all = ends.clone()
+            all.push(label)
+            gets_out(inner, all) || all.any({ e => jumps_to(inner, e) })
+        }
+        .Loop { body: inner, .. } => gets_out(inner, ends) || ends.any({ e => jumps_to(inner, e) })
+    }
+}
