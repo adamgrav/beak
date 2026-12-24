@@ -89,8 +89,9 @@ impl State {
         if let Some(shown) = self.commit_request.take() {
             any = true;
             match shown {
-                Ok(shown) => {
+                Ok((shown, diffs)) => {
                     self.commit = Some(shown);
+                    self.commit_diffs = Rc::new(diffs);
                     self.fill_diff();
                 }
                 Err(e) => {
@@ -211,7 +212,7 @@ impl State {
             self.read_history_again();
         }
         if changed {
-            self.diffs = diffs;
+            self.diffs = Rc::new(diffs);
             self.statuses = Rc::new(statuses(&self.snapshot.changes));
             self.source.list(&self.snapshot.changes);
         }
@@ -241,14 +242,15 @@ impl State {
         let folded: BTreeSet<_> = folded.map(|(_, (_, key))| key.clone()).collect();
 
         let (changes, mut diffs) = match &self.commit {
-            Some(shown) => (&shown.changes, shown.diffs.clone()),
+            Some(shown) => (&shown.changes, self.commit_diffs.clone()),
             None => (&self.snapshot.changes, self.diffs.clone()),
         };
         let of = self.commit.as_ref().map(|c| c.about.id.clone());
         if of.is_none() {
-            for (c, d) in changes.iter().zip(&mut diffs) {
+            for (i, c) in changes.iter().enumerate() {
                 if let (false, None, Some(text)) = (c.staged, c.locked, self.edits.draft(&c.path)) {
-                    *d = diff(c, Some(text));
+                    // The first one copies them all.
+                    Rc::make_mut(&mut diffs)[i] = diff(c, Some(text));
                 }
             }
         }
@@ -256,9 +258,9 @@ impl State {
             .iter()
             .map(|c| (of.clone(), c.staged, c.path.clone()))
             .collect();
-        self.colors = Rc::new(Colors::new(&diffs));
+        self.colors = Rc::new(Colors::new(diffs.clone()));
         self.blocks = diffs.iter().map(crate::blocks::of).collect();
-        self.diff.set_files(diffs);
+        self.diff.set_shared_files(diffs);
         self.diff.set_highlight_provider(self.colors.clone());
         for (i, key) in self.shown.iter().enumerate() {
             if folded.contains(key) {

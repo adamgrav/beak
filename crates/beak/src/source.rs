@@ -1,10 +1,10 @@
 //! Source control: the message, the staged and other changes, and the commits below them.
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use repo::git::Commit;
 use repo::{Change, Link, Status};
 use rune::{Anim, Color, Cursor, El, Icon, Key, Span, TextEdit, Tx, col, icon, rich, row, text};
-use rune_kit::diff::FileDiff;
 use rune_kit::{FileNode, FileTree, Kit, SplitPane, TextArea};
 use rune_kit::{Tree, TreeItem, TreeModel, TreeRow};
 
@@ -339,18 +339,19 @@ impl State {
                 changes.retain(|c| c.path == *path);
             }
             let diffs = diffs(&changes);
-            Ok(Shown {
+            let shown = Shown {
                 about,
                 more: all - changes.len(),
                 changes,
-                diffs,
-            })
+            };
+            Ok((shown, diffs))
         });
     }
 
     pub fn close_commit(&mut self) {
         self.commit_request.cancel();
         if self.commit.take().is_some() {
+            self.commit_diffs = Rc::default();
             self.fill_diff();
         }
     }
@@ -362,7 +363,6 @@ pub struct Shown {
     /// How many other files it changed.
     pub more: usize,
     pub changes: Vec<Change>,
-    pub diffs: Vec<FileDiff>,
 }
 
 pub fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {

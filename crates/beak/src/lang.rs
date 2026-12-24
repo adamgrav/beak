@@ -1,5 +1,6 @@
 //! Which language a file is in, and its colours in the diff.
 use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 
 use rune_kit::diff::{DiffHighlightProvider, FileDiff, LineRef, ProvidedHighlights, Side};
 use rune_kit::syntax::{Highlight, Highlighter, SyntaxSession, lang_for_path};
@@ -105,11 +106,13 @@ const PROGRAMS: [(&str, &str); 17] = [
 
 /// The colours of the files in the diff, each read whole, so that a string or comment that
 /// begins in a folded part has its colour in the lines below as well.
-pub struct Colors(Vec<File>);
+pub struct Colors {
+    diffs: Rc<Vec<FileDiff>>,
+    files: Vec<File>,
+}
 
 struct File {
     lang: Option<&'static str>,
-    diff: FileDiff,
     old: OnceCell<Vec<Line>>,
     new: OnceCell<Vec<Line>>,
     edited: RefCell<Option<Edited>>,
@@ -138,14 +141,14 @@ fn of_line(lines: &[Line], text: &str, n: u32, line: &str) -> Option<Vec<Highlig
 }
 
 impl File {
-    fn colors(&self, at: LineRef, line: &str) -> Option<Vec<Highlight>> {
+    fn colors(&self, diff: &FileDiff, at: LineRef, line: &str) -> Option<Vec<Highlight>> {
         let lang = self.lang?;
         if at.side == Side::New
             && let Some(e) = &*self.edited.borrow()
         {
             return of_line(&e.lines, &e.text, at.line, line);
         }
-        let text = self.diff.text(at.side)?;
+        let text = diff.text(at.side)?;
         let side = match at.side {
             Side::Old => &self.old,
             Side::New => &self.new,
@@ -171,24 +174,24 @@ fn lines(lang: &'static str, text: &str) -> Vec<Line> {
 }
 
 impl Colors {
-    pub fn new(diffs: &[FileDiff]) -> Colors {
+    pub fn new(diffs: Rc<Vec<FileDiff>>) -> Colors {
         let file = |diff: &FileDiff| {
             let text = |side| diff.text(side).filter(|t| !t.is_empty());
             let text = text(Side::New).or(text(Side::Old)).unwrap_or_default();
             File {
                 lang: of(diff.path(), text),
-                diff: diff.clone(),
                 old: OnceCell::new(),
                 new: OnceCell::new(),
                 edited: RefCell::new(None),
             }
         };
-        Colors(diffs.iter().map(file).collect())
+        let files = diffs.iter().map(file).collect();
+        Colors { diffs, files }
     }
 
     /// Takes in an edit of a file's new side.
     pub fn edited(&self, file: usize, text: String) {
-        if let Some(f) = self.0.get(file) {
+        if let Some(f) = self.files.get(file) {
             let revision = f.edited.borrow().as_ref().map_or(0, |e| e.revision) + 1;
             let lines = f.lang.map_or_else(Vec::new, |lang| lines(lang, &text));
             f.edited.replace(Some(Edited {
@@ -202,16 +205,16 @@ impl Colors {
 
 impl DiffHighlightProvider for Colors {
     fn line_version(&self, file: usize, at: LineRef) -> u64 {
-        match (self.0.get(file), at.side) {
+        match (self.files.get(file), at.side) {
             (Some(f), Side::New) => f.edited.borrow().as_ref().map_or(0, |e| e.revision),
             _ => 0,
         }
     }
 
     fn line_highlights(&self, file: usize, at: LineRef, line: &str) -> ProvidedHighlights {
-        let file = self.0.get(file);
-        let runs = file.and_then(|f| {
-            f.colors(at, line).or_else(|| {
+        let of = self.files.get(file).zip(self.diffs.get(file));
+        let runs = of.and_then(|(f, diff)| {
+            f.colors(diff, at, line).or_else(|| {
                 let alone = Highlighter::builtin().highlight(Some(f.lang?), line);
                 Some(alone.to_vec())
             })
@@ -267,7 +270,7 @@ mod tests {
     #[test]
     fn colours_a_line_by_what_comes_before_it() {
         let text = "/* one\ntwo */\nfn a() {}\n";
-        let colors = Colors::new(&[FileDiff::from_texts("a.rs", "", text)]);
+        let colors = Colors::new(Rc::new(vec![FileDiff::from_texts("a.rs", "", text)]));
         let at = |line| LineRef::new(Side::New, line);
         let of = |line, text: &str| colors.line_highlights(0, at(line), text).runs;
         assert_eq!(of(2, "two */").len(), 1);

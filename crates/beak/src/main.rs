@@ -133,7 +133,7 @@ struct State {
     stale: bool,
     snapshot: Snapshot,
     /// The diff of each change in `snapshot`, without unsaved text.
-    diffs: Vec<FileDiff>,
+    diffs: Rc<Vec<FileDiff>>,
     source: Source,
     graph: Graph,
     /// The commits of one file, in place of all.
@@ -145,7 +145,9 @@ struct State {
     review: review::Review,
     /// The commit that the diff shows in place of the changes.
     commit: Option<Shown>,
-    commit_request: Latest<Result<Shown, String>>,
+    /// The diff of each of its changes.
+    commit_diffs: Rc<Vec<FileDiff>>,
+    commit_request: Latest<Result<(Shown, Vec<FileDiff>), String>>,
     /// The branches to choose from.
     branches: Latest<Result<Vec<Branch>, String>>,
     /// How putting the command in its place went.
@@ -208,7 +210,7 @@ impl State {
             palette: None,
             stale: false,
             snapshot: Snapshot::default(),
-            diffs: Vec::new(),
+            diffs: Rc::default(),
             source: Source::default(),
             graph: Graph::default(),
             history: None,
@@ -217,6 +219,7 @@ impl State {
             outline: false,
             review: review::Review::default(),
             commit: None,
+            commit_diffs: Rc::default(),
             commit_request: Latest::default(),
             branches: Latest::default(),
             installing: Latest::default(),
@@ -225,7 +228,7 @@ impl State {
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
-            colors: Rc::new(Colors::new(&[])),
+            colors: Rc::new(Colors::new(Rc::default())),
             edits: Edits::default(),
             sidebar: PaneState::new(300.0).range(160.0, 600.0),
             terminals: Terminals::default(),
