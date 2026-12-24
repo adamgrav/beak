@@ -1,0 +1,126 @@
+/// Presses and drags in a text: placing the caret, selecting by characters, words and lines, more
+/// carets with Option, and moving what is selected to another place.
+namespace editor
+
+/// What the button that is down does.
+enum Held {
+    Nothing
+    /// Selects from what was pressed. The carets that were there before stay with Option.
+    Selecting { unit: Unit, from: u64, to: u64, others: Vec<Caret> }
+    /// Holds what is selected, which moves once the pointer has gone some way.
+    Holding { x: f32, y: f32 }
+    Moving { drop: u64 }
+}
+
+/// So far the pointer goes before what is selected moves.
+priv const SLACK: f32 = 4.0
+
+/// A press at a place in the text. `under` is the character that the pointer is on.
+fn Edit.press(mut e: Edit, at: u64, under: u64, x: f32, y: f32, clicks: u32, mods: ui.Mods) -> Held {
+    if mods.shift {
+        let anchor = e.caret().anchor
+        e.select(anchor, at)
+        return .Selecting { unit: .Char, from: anchor, to: anchor, others: [] }
+    }
+    let adds = mods.opt && !mods.cmd && !mods.ctrl && e.style != .Line
+    if !adds && clicks == 1 {
+        for c in e.carets.all { if !c.is_empty() && at >= c.from() && under >= c.from() && under < c.to() { return .Holding { x, y } } }
+    }
+    let unit: Unit = if clicks <= 1 { .Char } else if clicks == 2 { .Word } else { .Line }
+    let (from, to) = e.text.unit(if unit == .Char { at } else { under }, unit)
+    if !adds {
+        e.select(from, to)
+        return .Selecting { unit, from, to, others: [] }
+    }
+    let others = e.carets.all.clone()
+    if clicks == 1 && others.len() > 1 {
+        for i in 0..others.len() {
+            if others[i].is_empty() && others[i].focus == at {
+                // A click on a caret takes it away.
+                let main = e.carets.main
+                for j in i + 1..others.len() { others.swap(j - 1, j) }
+                others.truncate(others.len() - 1)
+                let last = others.len() - 1
+                e.set_carets(Carets { all: move others, main: if main == i { last } else if main > i { main - 1 } else { main } })
+                return .Nothing
+            }
+        }
+    }
+    e.select_beside(Caret.over(from, to), others)
+    .Selecting { unit, from, to, others: move others }
+}
+
+priv fn Edit.select_beside(mut e: Edit, c: Caret, others: Vec<Caret>) {
+    let all = others.clone()
+    all.push(c)
+    let main = all.len() - 1
+    e.set_carets(Carets { all: move all, main })
+}
+
+/// The pointer has come to a place while the button is down.
+fn Edit.drag(mut e: Edit, mut held: Held, at: u64, under: u64, x: f32, y: f32) {
+    match held {
+        .Nothing => {}
+        .Selecting { unit, from, to, others } => {
+            let (a, b) = e.text.unit(if unit == .Char { at } else { under }, unit)
+            let c = if a < from { Caret.over(to, a) } else { Caret.over(from, std.num.max(b, to)) }
+            if others.is_empty() { e.set_carets(Carets { all: [c] }) } else { e.select_beside(c, others) }
+        }
+        .Holding { x: from_x, y: from_y } => { if !e.locked && ((x - from_x).abs() > SLACK || (y - from_y).abs() > SLACK) { held = .Moving { drop: at } } }
+        .Moving { drop: _ } => held = .Moving { drop: at }
+    }
+}
+
+/// The button was let go. What was only held becomes a click, and what was moved goes where the
+/// pointer is, as a copy with Option.
+fn Edit.release(mut e: Edit, move held: Held, at: u64, mods: ui.Mods) {
+    match move held {
+        .Holding { x: _, y: _ } => e.set_caret(at)
+        .Moving { drop } => e.move_selected(drop, mods.opt)
+        _ => {}
+    }
+}
+
+/// Moves what the main caret selects to another place, or a copy of it, and selects it there.
+pub fn Edit.move_selected(mut e: Edit, to: u64, copy: bool) {
+    let (a, b) = e.range()
+    if e.locked || a == b || to >= a && to <= b { return }
+    let what = e.text.slice(a, b)
+    let many = b - a
+    if copy {
+        e.change([Change { from: to, to, with: move what }], .Some(Carets { all: [Caret.over(to, to + many)] }))
+    } else if to < a {
+        e.change([Change { from: to, to, with: move what }, Change { from: a, to: b, with: "" }], .Some(Carets { all: [Caret.over(to, to + many)] }))
+    } else {
+        e.change([Change { from: a, to: b, with: "" }, Change { from: to, to, with: move what }], .Some(Carets { all: [Caret.over(to - many, to)] }))
+    }
+}
+
+/// How many points a view scrolls in `seconds` while a selection is dragged `past` its edge.
+fn drift(past: f32, seconds: f32) -> f32 {
+    if past == 0.0 { return 0.0 }
+    let speed = std.num.clamp(std.num.max(past.abs(), 8.0) * 10.0, 0.0, 4000.0)
+    if past < 0.0 { -speed * seconds } else { speed * seconds }
+}
+
+/// How far outside `0..=most` a place is.
+fn past(at: f32, most: f32) -> f32 { if at <= 1.0 { std.num.min(at, -1.0) } else if at >= most - 1.0 { std.num.max(at - most, 1.0) } else { 0.0 } }
+
+/// When the caret shows. It blinks, and stops doing so ten seconds after the last key or click:
+/// once nothing is drawn for a second, macOS takes back about 100 MB that it holds for drawing.
+@derive(Copy)
+pub struct Blink { used_ns: u64 = 0 }
+
+priv const HALF: u64 = 500_000_000
+priv const REST: u64 = 10_000_000_000
+
+pub fn Blink.touch(mut b: Blink, now_ns: u64) { b.used_ns = now_ns }
+pub fn Blink.is_shown(b: Blink, now_ns: u64) -> bool {
+    let past = now_ns.saturating_sub(b.used_ns)
+    past >= REST || past / HALF % 2 == 0
+}
+/// How long until that changes, or none once it rests.
+pub fn Blink.wait(b: Blink, now_ns: u64) -> Option<std.time.Duration> {
+    let past = now_ns.saturating_sub(b.used_ns)
+    if past >= REST { .None } else { .Some(std.time.nanos(HALF - past % HALF)) }
+}

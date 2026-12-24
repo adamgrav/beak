@@ -1,0 +1,161 @@
+namespace editor.tests
+
+/// A window with one text in it, as the app has it.
+struct Desk { e: editor.Edit, c: editor.Code, tints: Vec<kit.Tint> = [], w: f32, h: f32, pressed: Option<u64> = .None, again: bool = false, copied: str = "", left: u64 = 0 }
+
+fn Desk.of(s: Desk, line: u64) -> [kit.Tint] { s.tints.view_of()[..if line == 0 { s.tints.len() } else { 0 }] }
+
+impl ui.App<ui.InputEvent> for Desk {
+    fn draw(s: Desk, mut v: ui.View<ui.InputEvent>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            s.c.draw(s.e, mut v, "code", true, { i => s.of(i) }, { move ev => ev })
+        }
+    }
+    fn on(mut s: Desk, ev: ui.InputEvent, mut _cmds: ui.Cmds<ui.InputEvent>) {
+        let out = s.c.handle(mut s.e, ev)
+        if out.pressed is .Some(line) { s.pressed = .Some(line) }
+        s.again = out.again
+        if out.did.leave { s.left += 1 }
+        if out.did.copy is .Some(text) { s.copied = "$text" }
+    }
+}
+
+fn desk(text: str, w: f32, h: f32) -> kit.Rig<Desk, ui.InputEvent> needs { ui.WindowHost } {
+    let s = Desk { e: editor.Edit.new(text), c: editor.Code {}, w, h }
+    s.c.fit(s.e, w, h)
+    let r: kit.Rig<Desk, ui.InputEvent> = kit.Rig.open(move s, w, h)
+    let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    r.turn()
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    r.s.c.grid.ruler.follow(host)
+    r.s.c.grid.code = kit.Code.of(13.0, ui.WindowHost.measure_text(host, "0", 13.0, kit.FACE_CODE.to_u64(), "0"[..0]), 4)
+    r.s.c.fit(r.s.e, w, h)
+    r.s.c.settle()
+    r.turn()
+    r
+}
+
+/// Writes a picture where the environment asks for one, to be looked at.
+fn picture(mut r: kit.Rig<Desk, ui.InputEvent>, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let .Some(folder) = std.sys.Env.var("EDITOR_PICTURES") else { return }
+    std.sys.Fs.write("$folder/$name.png", r.png()) catch { std.sys.IoError { .. } => {} }
+}
+
+test "code is typed, pressed and dragged in a window" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = desk("fn main() {\n    let a = 1;\n\tlet wide = \"漢字 e\u{301} 👍🏽 שלום עולם مرحبا\";\n}\n", 520.0, 200.0)
+        r.s.tints = [kit.Tint { at: 0, len: 2, kind: .Keyword }, kit.Tint { at: 3, len: 4, kind: .Function }]
+        let w = r.s.c.grid.code.char_w
+        let x = r.s.c.gutter(r.s.e) + 10.0
+        assert w > 7.0 && w < 9.0
+        r.click(x + w * 2.1, 18.0)
+        assert r.s.e.range() == (2, 2) && r.s.c.focused
+        r.text("é x")
+        assert r.s.e.text.line(0) == "fné x main() {"
+        r.key(kit.KEY_ENTER)
+        assert r.s.e.text.lines() == 6
+        r.key(122, kit.CMD)
+        r.key(122, kit.CMD)
+        assert r.s.e.text.line(0) == "fn main() {" && r.s.e.range() == (2, 2)
+        r.drag(x + w * 4.0, 38.0, x + w * 3.0, 18.0)
+        assert r.s.e.range() == (3, 16)
+        r.click(x + w * 1.0, 78.0, kit.OPT)
+        assert r.s.e.carets().all.len() == 2
+        r.key(kit.KEY_ESCAPE)
+        assert !r.s.e.has_more_carets() && r.s.left == 0
+        r.click(10.0, 38.0)
+        assert r.s.e.range() == (12, 27)
+        r.click(x + w * 11.0, 18.0)
+        picture(mut r, "code")
+        r.close()
+    }
+}
+
+test "only what shows is drawn, wherever that is" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let text = "${std.text.repeat("some line of code\n", 5000)}${std.text.repeat("0123456789", 10000)}\nlast"
+        let r = desk(text, 600.0, 300.0)
+        r.click(2.0 + r.s.c.gutter(r.s.e), 18.0)
+        r.wheel(200.0, 100.0, 0.0, 400.0)
+        assert r.s.c.scroll.y == 400.0 && r.s.c.lines(r.s.e) == (19, 35)
+        r.key(kit.KEY_PAGE_DOWN)
+        assert r.s.c.scroll.y == 680.0 && r.s.e.range() == (0, 0)
+        r.s.e.set_caret(90000 + 50000)
+        r.s.c.reveal(r.s.e)
+        assert r.s.c.lines(r.s.e).1 == 5001 && r.s.c.scroll.x > 380000.0
+        r.key(kit.KEY_RIGHT, kit.CMD)
+        assert r.s.e.range() == (190000, 190000)
+        let (x, _) = r.s.c.place(r.s.e, 190000)
+        assert x > 300.0 && x < 600.0
+        r.text("é")
+        r.click(x - r.s.c.grid.code.char_w * 3.0 + 1.0, 290.0)
+        assert r.s.e.text.line(5000).len() == 100002
+        picture(mut r, "long")
+        r.key(kit.KEY_UP, kit.CMD)
+        assert r.s.c.scroll.x == 0.0 && r.s.c.scroll.y == 0.0
+        r.s.c.reveal_range(r.s.e, 45000, 45004)
+        assert r.s.c.lines(r.s.e).0 < 2500 && r.s.c.lines(r.s.e).1 > 2500
+        r.close()
+    }
+}
+
+test "a drag past the edge goes on scrolling" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = desk(std.text.repeat("some line\n", 200), 300.0, 200.0)
+        r.down(100.0, 50.0)
+        r.move_to(100.0, 240.0)
+        assert r.s.again && r.s.c.tick(mut r.s.e, 0.1)
+        let y = r.s.c.scroll.y
+        assert y > 20.0
+        for _ in 0..200u64 { let _ = r.s.c.tick(mut r.s.e, 0.1) }
+        assert !r.s.c.tick(mut r.s.e, 0.1) && r.s.e.range().1 == 2000
+        r.up(100.0, 240.0)
+        assert !r.s.c.tick(mut r.s.e, 0.1)
+        r.close()
+    }
+}
+
+test "what is selected can be dragged elsewhere" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = desk("one two three", 400.0, 100.0)
+        let w = r.s.c.grid.code.char_w
+        let x = r.s.c.gutter(r.s.e) + 10.0
+        r.s.e.select(0, 4)
+        r.drag(x + w, 18.0, x + w * 8.0, 18.0)
+        assert r.s.e.text.same("two one three") && r.s.e.range() == (4, 8)
+        r.down(x + w * 5.0, 18.0)
+        r.move_to(x + w, 18.0)
+        r.move_to(x, 18.0, kit.OPT)
+        r.up(x, 18.0, kit.OPT)
+        assert r.s.e.text.same("one two one three") && r.s.e.range() == (0, 4)
+        r.s.e.select(4, 7)
+        r.click(x + w * 6.0, 18.0)
+        assert r.s.e.range() == (6, 6)
+        r.s.e.locked = true
+        r.text("x")
+        assert r.s.e.text.len() == 17
+        r.close()
+    }
+}
+
+test "marks, what stands beside lines, and an input method" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = desk("let one = 1;\nlet two = 2;\nlet one = 3;\n", 400.0, 120.0)
+        r.s.c.beside = [editor.Beside { first: 1, last: 1, look: .Bar { color: kit.MODIFIED } }, editor.Beside { first: 2, last: 2, look: .Dot { color: kit.DELETED } }]
+        r.s.c.marks = [editor.Mark { from: 4, to: 7, color: kit.rgb(0x4a3a10) }, editor.Mark { from: 30, to: 33, color: kit.rgb(0x6a5010), ring: .Some(kit.rgb(kit.RENAMED)) }]
+        r.click(5.0, 38.0)
+        assert r.s.pressed == .Some(1) && r.s.e.range() == (0, 0)
+        r.click(5.0, 18.0)
+        assert r.s.pressed == .Some(1) && r.s.e.range() == (0, 13)
+        r.s.e.set_caret(4)
+        let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+        let _ = r.s.c.handle(mut r.s.e, ev)
+        let _ = r.s.c.handle(mut r.s.e, ui.InputEvent { kind: .Composing { text: "にほ", caret: 6 }, ..ev })
+        assert r.s.c.is_composing() && r.s.e.rev() == 0
+        picture(mut r, "marks")
+        let _ = r.s.c.handle(mut r.s.e, ui.InputEvent { kind: .Text { text: "日本" }, ..ev })
+        assert !r.s.c.is_composing() && r.s.e.text.line(0) == "let 日本one = 1;"
+        r.close()
+    }
+}
