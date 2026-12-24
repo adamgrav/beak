@@ -1035,7 +1035,12 @@ pub fn view(s: &State, p: &Buffers, b: &Buffer, height: f32, k: &Kit) -> El {
             .map_or(at, |c| at + c.len_utf8());
         TextHighlight::new(at..end, hex(TEXT).alpha(0.0)).key(key)
     };
-    let caret = spot(b.edit.range().0, PLACE.to_owned());
+    // What is hidden has no place, so that of a heading's marks is where its words start.
+    let mut place = b.edit.range().0;
+    while let Some(hidden) = gone.iter().find(|r| r.contains(&place)) {
+        place = hidden.end;
+    }
+    let caret = spot(place, PLACE.to_owned());
     // No line is lower than this, not even one that is there to set two blocks apart. The spans
     // give the others their height.
     let least = if b.edit.text.trim().is_empty() {

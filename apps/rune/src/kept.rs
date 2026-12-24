@@ -37,6 +37,7 @@ pub struct Kept {
     unified: bool,
     pages: bool,
     blame: bool,
+    outline: bool,
     /// The commit message being written.
     message: String,
     tabs: Vec<Tab>,
@@ -442,6 +443,7 @@ impl State {
             unified: self.diff.mode() == DiffMode::Unified,
             pages: self.pages.on,
             blame: self.blame.on,
+            outline: self.outline,
             message: self.source.typed().to_owned(),
             active,
             tabs,
@@ -481,6 +483,7 @@ impl State {
         }
         self.pages.on = kept.pages;
         self.blame.on = kept.blame;
+        self.outline = kept.outline;
         self.source.message = rune::TextEdit::new(kept.message);
         for d in &kept.drafts {
             let real = !is_untitled(&d.path);

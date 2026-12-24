@@ -188,32 +188,84 @@ fn slug(text: &str) -> String {
     out
 }
 
-/// Where each heading starts, and the name that links to it use.
-fn headings(text: &str) -> Vec<(usize, String)> {
-    let mut out: Vec<(usize, String)> = Vec::new();
+pub struct Heading {
+    /// Where it starts.
+    pub at: usize,
+    /// From 1 to 6.
+    pub level: usize,
+    pub title: String,
+    /// The name that links to it use.
+    slug: String,
+}
+
+/// What `text` reads as without the marks for bold, code and links.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut code = false;
+    let mut chars = text.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => code = !code,
+            _ if code => out.push(c),
+            '\\' => out.extend(chars.next()),
+            ']' if chars.peek() == Some(&'(') => _ = chars.by_ref().find(|c| *c == ')'),
+            '[' | ']' | '*' => {}
+            '!' if chars.peek() == Some(&'[') => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The headings in `text`.
+pub fn headings(text: &str) -> Vec<Heading> {
+    let mut out: Vec<Heading> = Vec::new();
     let mut seen = HashMap::new();
-    let mut add = |at, title: &str| {
+    let mut add = |at, level, title: &str| {
         let slug = slug(title);
         let n = seen.entry(slug.clone()).or_insert(0);
-        let key = if *n == 0 { slug } else { format!("{slug}-{n}") };
+        let slug = if *n == 0 { slug } else { format!("{slug}-{n}") };
         *n += 1;
-        out.push((at, key));
+        out.push(Heading {
+            at,
+            level,
+            title: plain(title),
+            slug,
+        });
     };
+    // What a file says about itself at its top is no text.
+    let front = text.strip_prefix("---\n").and_then(|rest| {
+        let end = rest.find("\n---\n")?;
+        Some("---\n".len() + end + "\n---\n".len())
+    });
+    let from = front.unwrap_or(0);
     let mut last: Option<(usize, &str)> = None;
-    for (at, line) in prose_lines(text) {
+    for (at, line) in prose_lines(&text[from..]) {
+        let at = from + at;
         let bare = line.trim();
+        // Further in, it is code.
+        let in_code = line.starts_with("    ") || line.starts_with('\t');
         let level = bare.len() - bare.trim_start_matches('#').len();
         let title = &bare[level..];
-        if (1..=6).contains(&level) && (title.is_empty() || title.starts_with([' ', '\t'])) {
-            add(at, title.trim_end_matches('#'));
+        let ends = title.is_empty() || title.starts_with([' ', '\t']);
+        if (1..=6).contains(&level) && ends && !in_code {
+            add(at, level, title.trim_end_matches('#'));
             last = None;
             continue;
         }
-        let under = !bare.is_empty() && ["=", "-"].iter().any(|c| bare.replace(c, "").is_empty());
-        if let Some((at, title)) = last.filter(|_| under) {
-            add(at, title);
+        let line_of = |c| !bare.is_empty() && bare.chars().all(|x| x == c);
+        let under = if line_of('=') {
+            Some(1)
+        } else {
+            line_of('-').then_some(2)
+        };
+        if let (Some((at, title)), Some(level)) = (last, under) {
+            add(at, level, title);
         }
-        last = (!bare.is_empty() && !under).then_some((at, bare));
+        // A line under a list, a quote or a table makes no heading.
+        let other = ["- ", "* ", "+ ", ">", "|"];
+        let other = in_code || other.iter().any(|mark| bare.starts_with(mark));
+        last = (!bare.is_empty() && under.is_none() && !other).then_some((at, bare));
     }
     out
 }
@@ -604,8 +656,8 @@ impl State {
             return;
         };
         let headings = headings(&b.edit.text);
-        if let Some((at, _)) = headings.into_iter().find(|(_, name)| name == slug) {
-            b.edit.set_caret(at);
+        if let Some(heading) = headings.into_iter().find(|h| h.slug == slug) {
+            b.edit.set_caret(heading.at);
             b.edit.focused = false;
             live::scroll_to_caret(b.id, tx);
         }
@@ -674,9 +726,18 @@ mod tests {
     fn names_headings_as_github_does() {
         let text = "# The `code` & [link](to/x)\n```\n# not one\n```\nTitle\n---\n## Same\n## Same ##\n#no\n";
         let got = headings(text);
-        let keys: Vec<_> = got.iter().map(|h| h.1.as_str()).collect();
+        let keys: Vec<_> = got.iter().map(|h| h.slug.as_str()).collect();
         assert_eq!(keys, ["the-code--link", "title", "same", "same-1"]);
-        assert!(text[got[1].0..].starts_with("Title"));
+        assert!(text[got[1].at..].starts_with("Title"));
+        assert_eq!(
+            (got[0].title.as_str(), got[0].level),
+            ("The code & link", 1)
+        );
+        assert_eq!(got[1].level, 2);
+        let text = "---\ntitle: x\n---\n- a\n---\n    # code\n\nA **b** `*c*` \\*\n===\n";
+        let got = headings(text);
+        let got: Vec<_> = got.iter().map(|h| (h.title.as_str(), h.level)).collect();
+        assert_eq!(got, [("A b *c* *", 1)]);
     }
 
     #[test]

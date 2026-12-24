@@ -77,6 +77,11 @@ pub static OPEN: Icon = own(
     "open",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M9.5 2.75h3.75V6.5M13 3 7.75 8.25M6.75 3.75H4.5A1.75 1.75 0 0 0 2.75 5.5v6a1.75 1.75 0 0 0 1.75 1.75h6a1.75 1.75 0 0 0 1.75-1.75V9.25"/>"#,
 );
+/// Lines, the lower ones further in.
+pub static OUTLINE: Icon = own(
+    "outline",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M2.75 4h10.5M5.75 8h7.5M5.75 12h7.5"/>"#,
+);
 /// Two sheets of paper.
 pub static FILES: Icon = own(
     "files",

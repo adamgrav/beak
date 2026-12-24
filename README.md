@@ -46,7 +46,7 @@ just bench ~/some/repo
 | Cmd-Shift-N | New window |
 | Cmd-O | Open a file or folder in this window |
 | Cmd-Shift-O | Open a folder in a new window |
-| Cmd-P | Go to a file by part of its name; `name:12` goes to a line |
+| Cmd-P | Go to a file by part of its name; `name:12` goes to a line, `@` lists headings |
 | Cmd-Shift-P | Any command by its name |
 | Ctrl-G | Go to a line |
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file or the diff, next, previous |
@@ -72,6 +72,7 @@ just bench ~/some/repo
 | Cmd-/ | Comment or uncomment lines |
 | Cmd-Plus, Cmd-Minus, Cmd-0 | Show everything larger, smaller, at its usual size |
 | Cmd-, | Settings |
+| Cmd-Option-O | Show or hide the outline of a Markdown file |
 | Cmd-Option-B | Show or hide who last changed the line with the caret |
 | Cmd-Enter | Commit, in the message box |
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
@@ -178,6 +179,9 @@ Images, Mermaid diagrams and HTML are drawn, and show their source while the car
 lists, quotes and paragraphs that contain them or a table. In a file too long for typing to keep up
 they always show it. Click an image to see it large. Code blocks have a button that copies them; in
 a long file, only those near the caret do.
+
+The button left of Source and Page lists the headings beside the text, if there is room. Click one to go
+there; the one that the caret is under stands out. Or type `@` and part of a heading after Cmd-P.
 
 There are pages to try in [examples/markdown](examples/markdown).
 

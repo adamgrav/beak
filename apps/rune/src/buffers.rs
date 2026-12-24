@@ -14,7 +14,9 @@ use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::table::difference;
 use crate::theme::{self, MUTED, hex};
-use crate::{Screen, State, cells, gutter, history, lang, live, markdown, pictures, settings};
+use crate::{
+    Screen, State, cells, gutter, history, lang, live, markdown, outline, pictures, settings,
+};
 
 pub struct Buffer {
     /// What its elements are called after: the same file may be open twice.
@@ -477,6 +479,8 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
     let Some(b) = p.current() else {
         return files::nothing_open(k);
     };
+    let list = outline::view(s, b, width, k);
+    let width = width - list.as_ref().map_or(0.0, |_| outline::WIDTH);
     let id = b.id;
     // What there is one of goes with the one that is in use.
     let in_use = p.id == s.buffers.id;
@@ -505,13 +509,14 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
             .on_change(|s: &mut State, _: &mut Tx| s.typed())
     };
     let mut out = col().w_full().h_full();
-    let mut height = height;
+    let (mut height, mut top) = (height, 0.0);
     if repo::is_picture(&b.path) && b.edit.text.is_empty() {
         return out.child(pictures::alone(s, &b.path, [width, height], k));
     }
     if let Some(why) = b.locked {
         const NOTE_H: f32 = 28.0;
         height -= NOTE_H;
+        top = NOTE_H;
         out = out.child(
             row().h(NOTE_H).px(16.0).items_center().child(
                 text(format!("Read-only, because {why}."))
@@ -526,33 +531,36 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
     }
     const GUTTER_W: f32 = 60.0;
     p.view.set([width - GUTTER_W, height]);
-    out.child(
-        col()
-            .key("page")
-            .w_full()
-            .child(match b.shown {
-                As::Page => live::view(s, p, b, height, k),
-                As::Source => {
-                    let code = code().height(height).build(k).key(b.key());
-                    if s.peek.is_some() {
-                        // It would stay behind where it is.
-                        code.on_wheel(|s: &mut State, _, _: &mut Tx| {
-                            s.peek = None;
-                            false
-                        })
-                    } else {
-                        code
+    let out = out
+        .child(
+            col()
+                .key("page")
+                .w(width)
+                .child(match b.shown {
+                    As::Page => live::view(s, p, b, height, k),
+                    As::Source => {
+                        let code = code().height(height).build(k).key(b.key());
+                        if s.peek.is_some() {
+                            // It would stay behind where it is.
+                            code.on_wheel(|s: &mut State, _, _: &mut Tx| {
+                                s.peek = None;
+                                false
+                            })
+                        } else {
+                            code
+                        }
                     }
-                }
-            })
-            .children(
-                (in_use && b.shown == As::Source)
-                    .then(|| gutter::peek(s, b, height, k))
-                    .flatten(),
-            )
-            .children(in_use.then(|| find::bar(s, k)).flatten()),
-    )
-    .children(blame)
+                })
+                .children(
+                    (in_use && b.shown == As::Source)
+                        .then(|| gutter::peek(s, b, height, k))
+                        .flatten(),
+                )
+                .children(in_use.then(|| find::bar(s, k)).flatten()),
+        )
+        .children(blame);
+    // Laid over the side, as a click soon after the file opens is lost if it is put in a row.
+    out.children(list.map(|list| list.absolute(width, top).h(height)))
 }
 
 #[cfg(test)]

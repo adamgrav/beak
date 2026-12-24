@@ -10,6 +10,7 @@ use rune_kit::{Kit, TextInput};
 
 use crate::edit::{Ask, Then};
 use crate::graph::ago;
+use crate::markdown::{headings, is_markdown};
 use crate::theme::{MODIFIED, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::Op;
 use crate::{State, commands, icons};
@@ -48,6 +49,8 @@ enum What {
     Command(usize),
     Branch(Branch),
     NewBranch,
+    /// Where in the open file the heading is.
+    Heading(usize),
 }
 
 impl Palette {
@@ -57,12 +60,18 @@ impl Palette {
         typed.filter(|_| self.branches.is_none())
     }
 
+    /// What was typed after the `@` that asks for the headings of the open file.
+    fn heading(&self) -> Option<&str> {
+        let typed = self.edit.text.strip_prefix('@');
+        typed.filter(|_| self.branches.is_none())
+    }
+
     pub fn is_of_commands(&self) -> bool {
         self.command().is_some()
     }
 
     pub fn is_of_files(&self) -> bool {
-        self.branches.is_none() && !self.is_of_commands()
+        self.branches.is_none() && !self.is_of_commands() && self.heading().is_none()
     }
 }
 
@@ -249,6 +258,35 @@ impl State {
             p.rows = rows.collect();
             return;
         }
+        if let Some(typed) = p.heading() {
+            let typed = typed.to_owned();
+            let open = self.buffers.current().filter(|b| is_markdown(&b.path));
+            let all = open.map(|b| headings(&b.edit.text)).unwrap_or_default();
+            // Some may have the same name, so they are told apart by where they are.
+            let some = !typed.trim().is_empty();
+            let mut left = all;
+            let names: Vec<_> = left.iter().map(|h| (h.title.clone(), ())).collect();
+            let found: Vec<Match> = if some {
+                let found = among(names, &typed, &mut p.matcher).into_iter();
+                found.map(|(name, ())| name).collect()
+            } else {
+                let whole = |(path, ())| Match {
+                    path,
+                    marks: Vec::new(),
+                };
+                names.into_iter().map(whole).collect()
+            };
+            let rows = found.into_iter().filter_map(|name| {
+                let i = left.iter().position(|h| h.title == name.path)?;
+                Some(Row {
+                    what: What::Heading(left.remove(i).at),
+                    name,
+                    note: String::new(),
+                })
+            });
+            p.rows = rows.collect();
+            return;
+        }
         let (name, line) = split_line(&p.edit.text);
         let files = if name.trim().is_empty() {
             if line.is_some() || p.edit.text.starts_with(':') {
@@ -310,6 +348,13 @@ impl State {
                     self.leave(unsaved, Then::Run(op), tx);
                 }
             }
+            What::Heading(at) => {
+                let at = *at;
+                self.close_palette(tx);
+                if let Some(id) = self.buffers.current().map(|b| b.id) {
+                    self.go_to_place(id, at, tx);
+                }
+            }
             What::NewBranch => {
                 self.close_palette(tx);
                 self.run(Op::Branch(name));
@@ -358,6 +403,7 @@ fn choice_key(r: &Row) -> String {
         What::Command(_) => "command ",
         What::Branch(b) => b.remote.as_deref().unwrap_or("branch "),
         What::NewBranch => "new ",
+        What::Heading(at) => return format!("heading {at}"),
     };
     format!("{of}{}", r.name.path)
 }
@@ -372,7 +418,7 @@ fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
             let (glyph, color) = icons::for_path(&m.path);
             Some(icon(glyph, 16.0).color(color))
         }
-        What::Command(_) => None,
+        What::Command(_) | What::Heading(_) => None,
         What::Branch(_) => Some(icon(&icons::CHANGES, 16.0).color(hex(MUTED))),
         What::NewBranch => Some(icon(&icons::PLUS, 16.0).color(hex(MUTED))),
     };
@@ -419,7 +465,8 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
             "Type part of a branch\u{2019}s name, or a new one",
         )
     } else {
-        let hint = "Type part of a file\u{2019}s name, :12 to go to a line, or > for commands";
+        let hint =
+            "Type part of a file\u{2019}s name, :12 for a line, @ for headings, or > for commands";
         ("Open file", hint)
     };
     let field = TextInput::new(&p.edit)
@@ -453,6 +500,7 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
         let open = s.buffers.current().is_some();
         let note = match line {
             _ if p.is_of_commands() => "No commands match.".to_owned(),
+            _ if p.heading().is_some() => "No headings match.".to_owned(),
             _ if p.branches.is_some() => "There are no branches yet.".to_owned(),
             _ if !name.trim().is_empty() => "No files match.".to_owned(),
             _ if !open => "Open a file first to go to a line in it.".to_owned(),

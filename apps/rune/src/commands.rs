@@ -34,7 +34,7 @@ const fn command(
 const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
-static COMMANDS: [Command; 63] = [
+static COMMANDS: [Command; 65] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -163,6 +163,12 @@ static COMMANDS: [Command; 63] = [
             let page = shown == Some(As::Page);
             s.show_as(if page { As::Source } else { As::Page }, tx);
         }
+    }),
+    command("View", "Show or Hide Outline", "mod+alt+o", |s, _| {
+        s.outline = !s.outline;
+    }),
+    command("View", "Go to Heading\u{2026}", "", |s, _| {
+        s.open_palette("@");
     }),
     command("View", "Next Tab", "ctrl+tab", |s, tx| s.step_tab(true, tx)),
     command("View", "Previous Tab", "ctrl+shift+tab", |s, tx| {

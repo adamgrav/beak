@@ -20,6 +20,7 @@ mod kept;
 mod lang;
 mod live;
 mod markdown;
+mod outline;
 mod pages;
 mod palette;
 mod panes;
@@ -133,6 +134,8 @@ struct State {
     history: Option<history::History>,
     history_request: Latest<Result<history::History, String>>,
     blame: history::Blames,
+    /// Whether the headings of Markdown files are listed beside them.
+    outline: bool,
     /// The commit that the diff shows in place of the changes.
     commit: Option<Shown>,
     commit_request: Latest<Result<Shown, String>>,
@@ -193,6 +196,7 @@ impl State {
             history: None,
             history_request: Latest::default(),
             blame: history::Blames::default(),
+            outline: false,
             commit: None,
             commit_request: Latest::default(),
             branches: Latest::default(),
@@ -497,6 +501,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .truncate_head()
                     .shrink(),
             )
+            .children(is_markdown(&b.path).then(|| outline::button(s)))
             .children(is_markdown(&b.path).then(|| {
                 let show = |as_| move |s: &mut State, tx: &mut Tx| s.show_as(as_, tx);
                 switch("Markdown")
