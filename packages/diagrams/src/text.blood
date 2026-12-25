@@ -1,0 +1,148 @@
+/// Small helpers for text that sees white space as Unicode does.
+namespace diagrams
+
+priv fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// How many bytes of white space stand at `at`: 0 when something else does.
+fn space_at(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b < 128 { return if is_space(b) { 1 } else { 0 } }
+    let c = s.decode_char(at)
+    if std.text.is_whitespace(c.c) { c.len } else { 0 }
+}
+
+fn trim_start(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len {
+        let n = space_at(s, at)
+        if n == 0 { break }
+        at = at + n
+    }
+    s[at..s.len]
+}
+
+fn trim_end(s: str) -> view str {
+    let at = s.len
+    while at > 0 {
+        let from = s.char_start_before(at)
+        if space_at(s, from) == 0 { break }
+        at = from
+    }
+    s[0..at]
+}
+
+fn trim(s: str) -> view str { trim_start(trim_end(s)) }
+
+/// The two sides of a cut.
+struct Cut { before: view str, after: view str }
+
+/// Around the first `mark`.
+fn cut(s: str, mark: str) -> Option<Cut> {
+    match s.find_sub_in(0, s.len, mark) {
+        .Some(at) => .Some(Cut { before: s[0..at], after: s[at + mark.len..s.len] })
+        .None => .None
+    }
+}
+
+/// Around the last `mark`.
+fn cut_last(s: str, mark: str) -> Option<Cut> {
+    let at = s.rfind(mark) catch { _ => return .None }
+    .Some(Cut { before: s[0..at], after: s[at + mark.len..s.len] })
+}
+
+/// Around the first white space.
+fn cut_space(s: str) -> Option<Cut> {
+    let at: u64 = 0
+    while at < s.len {
+        let n = space_at(s, at)
+        if n > 0 { return .Some(Cut { before: s[0..at], after: s[at + n..s.len] }) }
+        at = at + s.decode_char(at).len
+    }
+    .None
+}
+
+/// `s` without `prefix`.
+fn after(s: str, prefix: str) -> Option<view str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len..s.len]) } else { .None }
+}
+
+/// `s` without `suffix`.
+fn before(s: str, suffix: str) -> Option<view str> {
+    if s.ends_with(suffix) { .Some(s[0..s.len - suffix.len]) } else { .None }
+}
+
+/// `s` without the `open` it starts with and the `close` it ends with.
+fn within(s: str, open: str, close: str) -> Option<view str> {
+    if s.len >= open.len + close.len && s.starts_with(open) && s.ends_with(close) {
+        .Some(s[open.len..s.len - close.len])
+    } else {
+        .None
+    }
+}
+
+/// The words of `s`.
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (at, from): (u64, u64) = (0, 0)
+    while at < s.len {
+        let n = space_at(s, at)
+        if n > 0 {
+            if at > from { out.push(s[from..at].clone()) }
+            at = at + n
+            from = at
+        } else {
+            at = at + s.decode_char(at).len
+        }
+    }
+    if at > from { out.push(s[from..at].clone()) }
+    out
+}
+
+/// What lies between commas, trimmed, without the empty ones.
+fn listed(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from <= s.len {
+        let to = s.find_sub_in(from, s.len, ",") ?? s.len
+        let t = trim(s[from..to])
+        if t.len > 0 { out.push(t.to_owned()) }
+        from = to + 1
+    }
+    out
+}
+
+/// A decimal number that is finite: `1`, `-.5`, `2.`, `1e3`.
+fn number(s: str) -> Option<f32> {
+    let b: [u8] = s
+    // Words such as `nan` and `inf` are no numbers here.
+    for i in 0..b.len {
+        let c = b[i]
+        if !(std.text.is_ascii_digit(c) || c == 43 || c == 45 || c == 46 || c == 101 || c == 69) { return .None }
+    }
+    let v = std.num.parse_f32(s) catch { _ => return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// [[number]] in double precision.
+fn number64(s: str) -> Option<f64> {
+    let b: [u8] = s
+    for i in 0..b.len {
+        let c = b[i]
+        if !(std.text.is_ascii_digit(c) || c == 43 || c == 45 || c == 46 || c == 101 || c == 69) { return .None }
+    }
+    let v = std.num.parse_f64(s) catch { _ => return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// Appends `v` with at most `decimals` of them, without trailing zeros or a sign on zero.
+fn push_number(mut out: str, v: f64, decimals: u8) {
+    let text: str = ""
+    text.push_f64_ties_even(v, decimals)
+    if text.contains(".") {
+        let n = text.len
+        while n > 0 && text.byte(n - 1) == 48 { n = n - 1 }
+        if n > 0 && text.byte(n - 1) == 46 { n = n - 1 }
+        text = text[0..n].clone()
+    }
+    out.push(if text == "-0" { "0" } else { text })
+}
