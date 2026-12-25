@@ -20,14 +20,20 @@ priv fn read_svg(source: [u8], mut budget: Budget) -> Source fails { Refused } {
 /// stands in the middle of the room that is left. Any thread may do this.
 pub fn draw_svg(source: [u8], w: u32, h: u32) -> Picture needs { CoreText } fails { Refused } {
     let o = Maker.new()
-    let made = try o.draw_picture(source, w, h)
+    let s = read_svg(source, mut o.budget)?
+    let .Some(frame) = s.doc.frame() else { fail refused(NO_SIZE) }
+    draw_source(move o, s, frame, w, h)?
+}
+
+priv const NO_SIZE: str = "This is no picture in SVG, or one without a size"
+
+priv fn draw_source(move o: Maker, s: Source, frame: Frame, w: u32, h: u32) -> Picture needs { CoreText } fails { Refused } {
+    let made = try o.draw_picture(s, frame, w, h)
     o.fonts.close()
     match move made { .Ok(p) => p, .Err(e) => { fail e } }
 }
 
-priv fn Maker.draw_picture(mut o: Maker, source: [u8], w: u32, h: u32) -> Picture needs { CoreText } fails { Refused } {
-    let s = read_svg(source, mut o.budget)?
-    let .Some(frame) = s.doc.frame() else { fail refused("The picture has no size") }
+priv fn Maker.draw_picture(mut o: Maker, s: Source, frame: Frame, w: u32, h: u32) -> Picture needs { CoreText } fails { Refused } {
     if w == 0 || h == 0 { fail refused("The picture has no size") }
     o.budget.take_layer(w, h)?
     let at = frame.into(Size { w: w.to_f32(), h: h.to_f32() })
@@ -53,10 +59,13 @@ priv const MOST_SHOWN: f32 = 4096.0
 /// Draws a file at its own size, or as much smaller as it takes to be no wider than `room`. Both are in points, and
 /// `scale` says how many pixels one has.
 pub fn draw_svg_for(source: [u8], room: f32, scale: f32) -> Shown needs { CoreText } fails { Refused } {
-    let .Some(own) = svg_size(source) else { fail refused("This is no picture in SVG") }
+    let o = Maker.new()
+    let s = read_svg(source, mut o.budget)?
+    let .Some(frame) = s.doc.frame() else { fail refused(NO_SIZE) }
+    let own = frame.size
     let k = if room > 0.0 { (room / own.w).min(1.0) } else { 1.0 }
     let size = SvgSize { w: own.w * k, h: own.h * k }
     let by = scale.max(0.01).min(MOST_SHOWN / size.w.max(size.h))
     let (w, h) = ((size.w * by).round().max(1.0), (size.h * by).round().max(1.0))
-    Shown { picture: draw_svg(source, w.to_u32(), h.to_u32())?, size }
+    Shown { picture: draw_source(move o, s, frame, w.to_u32(), h.to_u32())?, size }
 }

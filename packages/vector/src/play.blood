@@ -26,9 +26,9 @@ priv fn middles(from: f32, to: f32, n: u32) -> (u64, u64) {
 }
 
 /// What is needed again and again while drawing.
-struct Tools { raster: Raster, stroker: Stroker, line: Vec<u32>, path: Path }
+struct Tools { raster: Raster, stroker: Stroker, line: Vec<u32>, path: Path, painted: u64 }
 
-fn Tools.new() -> Tools { Tools { raster: Raster.new(), stroker: Stroker.new(), line: [], path: Path.new() } }
+fn Tools.new() -> Tools { Tools { raster: Raster.new(), stroker: Stroker.new(), line: [], path: Path.new(), painted: 0 } }
 
 /// A layer whose contents are being drawn: what lies below it, and what it is.
 priv struct Below { surface: Surface, layer: u32 }
@@ -290,6 +290,7 @@ priv fn draw_line(scene: Scene, it: Drawing, mut on: Surface, mut tools: Tools, 
 
 /// Lays an ink over what the raster covers.
 priv fn lay_ink(scene: Scene, ink: Ink, opacity: f32, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    budget.take_paint(std.mem.replace(mut tools.painted, 0))?
     match ink {
         .None => {}
         .Flat(c) => { on.lay_color(mut tools, pixel_of(fade(c, opacity))) }
@@ -311,12 +312,27 @@ priv fn lay_ink(scene: Scene, ink: Ink, opacity: f32, mut on: Surface, mut tools
     }
 }
 
+/// A pixel of a gradient or a picture takes about this many times as long as one of a plain colour.
+priv const SHADE_COST: u64 = 8
+
+/// Counts what the row that the raster is at takes.
+@inline
+priv fn Tools.count_row(mut t: Tools, cost: u64) {
+    let n = t.raster.runs.len()
+    if n == 0 { return }
+    let (a, b) = (t.raster.runs[0], t.raster.runs[n - 1])
+    t.painted += (b.x + b.len - a.x).to_u64() * cost
+}
+
 /// Lays a colour over what the raster covers.
 fn Surface.lay_color(mut s: Surface, mut tools: Tools, color: u32) {
     if color == 0 { return }
     let w = s.w.to_u64()
     let pixels = s.pixels.view_of_mut()
-    while tools.raster.next_row() { lay_runs(mut pixels, tools.raster.y.to_u64() * w, tools.raster.runs, color) }
+    while tools.raster.next_row() {
+        tools.count_row(1)
+        lay_runs(mut pixels, tools.raster.y.to_u64() * w, tools.raster.runs, color)
+    }
 }
 
 /// Lays a gradient over what the raster covers.
@@ -336,6 +352,7 @@ priv fn Surface.lay_rows(mut s: Surface, mut tools: Tools, opacity: u32, colors:
     let pixels = s.pixels.view_of_mut()
     if tools.line.len() < w { tools.line = Vec.filled(w, 0) }
     while tools.raster.next_row() {
+        tools.count_row(SHADE_COST)
         let row = tools.raster.y.to_u64() * w
         let i: u64 = 0
         let n = tools.raster.runs.len()
