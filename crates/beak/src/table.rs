@@ -241,12 +241,26 @@ impl Table {
 
 /// What differs between two texts: where in `from`, and what is there in `to`.
 pub fn difference<'a>(from: &str, to: &'a str) -> (Range<usize>, &'a str) {
-    let pairs = from.char_indices().zip(to.chars());
-    let start = pairs.take_while(|((_, a), b)| a == b).last();
-    let start = start.map_or(0, |((i, a), _)| i + a.len_utf8());
-    let ends = from[start..].chars().rev().zip(to[start..].chars().rev());
-    let same = ends.take_while(|(a, b)| a == b);
-    let same: usize = same.map(|(a, _)| a.len_utf8()).sum();
+    // It runs for each letter that is typed, so many bytes at a time.
+    const BLOCK: usize = 64;
+    let (a, b) = (from.as_bytes(), to.as_bytes());
+    let blocks = a.as_chunks::<BLOCK>().0.iter().zip(b.as_chunks().0);
+    let mut start = blocks.take_while(|(a, b)| a == b).count() * BLOCK;
+    let bytes = a[start..].iter().zip(&b[start..]);
+    start += bytes.take_while(|(a, b)| a == b).count();
+    while !from.is_char_boundary(start) {
+        start -= 1;
+    }
+    let (a, b) = (&a[start..], &b[start..]);
+    let (ends, others) = (a.as_rchunks::<BLOCK>().1, b.as_rchunks().1);
+    let blocks = ends.iter().rev().zip(others.iter().rev());
+    let mut same = blocks.take_while(|(a, b)| a == b).count() * BLOCK;
+    let rest = (&a[..a.len() - same], &b[..b.len() - same]);
+    let bytes = rest.0.iter().rev().zip(rest.1.iter().rev());
+    same += bytes.take_while(|(a, b)| a == b).count();
+    while !from.is_char_boundary(from.len() - same) {
+        same -= 1;
+    }
     (start..from.len() - same, &to[start..to.len() - same])
 }
 
@@ -358,5 +372,56 @@ mod tests {
         assert_eq!(difference("aa", "aaa"), (2..2, "a"));
         assert_eq!(difference("a\u{e9}b", "a\u{e8}b"), (1..3, "\u{e8}"));
         assert_eq!(difference("a", "a"), (1..1, ""));
+    }
+
+    #[test]
+    fn finds_what_differs_as_letter_by_letter() {
+        let slow = |from: &str, to: &str| {
+            let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+                let same = a.zip(b).take_while(|(a, b)| a == b);
+                same.map(|(a, _)| a.len_utf8()).sum::<usize>()
+            };
+            let start = same(&mut from.chars(), &mut to.chars());
+            let ends = (&from[start..], &to[start..]);
+            let end = same(&mut ends.0.chars().rev(), &mut ends.1.chars().rev());
+            (
+                start..from.len() - end,
+                to[start..to.len() - end].to_owned(),
+            )
+        };
+        // Letters that share their first or last bytes, and few of them, so that much is the same.
+        let letters = [
+            'a',
+            '\n',
+            '\u{e9}',
+            '\u{e8}',
+            '\u{129}',
+            '\u{1f600}',
+            '\u{1f640}',
+        ];
+        let mut seed = 1u64;
+        let mut next = move |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        };
+        for _ in 0..3000 {
+            let count = next(200);
+            let kinds = 1 + next(letters.len());
+            let from: Vec<char> = (0..count).map(|_| letters[next(kinds)]).collect();
+            let mut to = from.clone();
+            for _ in 0..next(3) {
+                let at = next(to.len() + 1);
+                let gone = next(4).min(to.len() - at);
+                let new: Vec<char> = (0..next(4)).map(|_| letters[next(7)]).collect();
+                to.splice(at..at + gone, new);
+            }
+            let (from, to): (String, String) = (from.iter().collect(), to.iter().collect());
+            let (range, with) = difference(&from, &to);
+            assert_eq!(
+                (range, with.to_owned()),
+                slow(&from, &to),
+                "{from:?} {to:?}"
+            );
+        }
     }
 }
