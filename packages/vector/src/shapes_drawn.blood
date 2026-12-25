@@ -1,0 +1,196 @@
+/// Shapes with their insides, outlines and markers.
+namespace vector
+
+/// Draws `path`. Gradients and the like lie in `box`, or where that is none, in the box around the path.
+fn Maker.draw_shape(
+    mut o: Maker, s: Source, move path: Path, set: Setting, style: Style, local: Local, box: Option<Bounds>
+) needs { CoreText } fails { Refused } {
+    if !style.visible { return }
+    let markers = !(style.marker_start.is_empty() && style.marker_mid.is_empty() && style.marker_end.is_empty())
+    let places: Vec<Mark> = if markers { marks_of(path) } else { [] }
+    if path.extent() is .Some(own) {
+        let around = box ?? own
+        let fill = o.make_ink(s, style.fill, around, set)?
+        let line: Ink = if style.stroke_width > 0.0 { o.make_ink(s, style.stroke, around, set)? } else { .None }
+        if !(fill is .None) || !(line is .None) {
+            let reach = own
+            if !(line is .None) {
+                // Miters reach the farthest, and square caps with the root of two.
+                let far = if style.join is .Miter { style.miter.max(1.4142135) } else { 1.4142135 }
+                let by = style.stroke_width * far * 0.5
+                if local.fixed_stroke { by /= set.at.stretch().max(1.0e-6) }
+                reach = own.grown(by)
+            }
+            o.note(set.at, own, reach)
+            let how = Stroke {
+                width: style.stroke_width, cap: style.cap, join: style.join, miter: style.miter
+                dashes: dashes_of(s.doc, style, set.view), offset: style.dash_offset
+            }
+            o.scene.drawings.push(Drawing {
+                path: move path, at: set.at, fill, fill_opacity: style.fill_opacity, rule: style.fill_rule, line
+                line_opacity: style.stroke_opacity, how, fixed: local.fixed_stroke, line_first: style.stroke_first, crisp: style.crisp
+            })
+            o.scene.ops.push(.Shape((o.scene.drawings.len() - 1).to_u32()))
+        }
+    }
+    let n = places.len()
+    for i in 0..n {
+        let name = if i == 0 { style.marker_start } else if i + 1 == n { style.marker_end } else { style.marker_mid }
+        if !name.is_empty() { o.draw_marker(s, name, places[i], i == 0, set, style)? }
+    }
+}
+
+/// A corner of a path that a marker may stand on, and which way the path goes there, in radians.
+@derive(Copy)
+struct Mark { at: Point, angle: f32 }
+
+/// A corner with the directions in which the path comes and goes.
+@derive(Copy)
+priv struct Turn { at: Point, come: Point, go: Point }
+
+priv fn minus(a: Point, b: Point) -> Point { Point.at(a.x - b.x, a.y - b.y) }
+
+priv fn is_apart(a: Point, b: Point) -> bool {
+    let (x, y) = ((a.x - b.x).to_f64(), (a.y - b.y).to_f64())
+    x * x + y * y > 1.0e-10
+}
+
+/// The way from `a` to the first of the points that is not at the same place.
+priv fn way_to(a: Point, b: Point, c: Point, d: Point) -> Point {
+    if is_apart(a, b) { return minus(b, a) }
+    if is_apart(a, c) { minus(c, a) } else { minus(d, a) }
+}
+
+fn marks_of(p: Path) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let turns: Vec<Turn> = []
+    let none = Point.at(0.0, 0.0)
+    let (start, at) = (none, none)
+    let next: u64 = 0
+    let closed = false
+    for step in p.steps {
+        let (go, come, to): (Point, Point, Point) = match step {
+            .Move => {
+                finish_marks(turns, closed, mut out)
+                turns.clear()
+                closed = false
+                start = p.points[next]
+                (none, none, start)
+            }
+            .Line => { let q = p.points[next]; (minus(q, at), minus(q, at), q) }
+            .Quad => {
+                let (c, q) = (p.points[next], p.points[next + 1])
+                let back = way_to(q, c, at, at)
+                (way_to(at, c, q, q), Point.at(-back.x, -back.y), q)
+            }
+            .Cubic => {
+                let (a, b, q) = (p.points[next], p.points[next + 1], p.points[next + 2])
+                let back = way_to(q, b, a, at)
+                (way_to(at, a, b, q), Point.at(-back.x, -back.y), q)
+            }
+            .Close => {
+                closed = true
+                if !is_apart(start, at) { at = start; continue }
+                (minus(start, at), minus(start, at), start)
+            }
+        }
+        next += match step { .Move | .Line => 1, .Quad => 2, .Cubic => 3, .Close => 0 }
+        let n = turns.len()
+        if n > 0 && !(step is .Move) { turns[n - 1].go = go }
+        turns.push(Turn { at: to, come, go: none })
+        at = to
+    }
+    finish_marks(turns, closed, mut out)
+    out
+}
+
+priv fn finish_marks(turns: Vec<Turn>, closed: bool, mut out: Vec<Mark>) {
+    let n = turns.len()
+    for i in 0..n {
+        let t = turns[i]
+        let angle = if i == 0 {
+            angle_of(t.go)
+        } else if i + 1 < n {
+            angle_between(t.come, t.go)
+        } else if closed && length(turns[0].go) > 1.0e-5 {
+            angle_between(t.come, turns[0].go)
+        } else {
+            angle_of(t.come)
+        }
+        out.push(Mark { at: t.at, angle })
+    }
+}
+
+priv fn length(p: Point) -> f64 { std.f64.sqrt(p.x.to_f64() * p.x.to_f64() + p.y.to_f64() * p.y.to_f64()) }
+
+priv fn angle_of(p: Point) -> f32 {
+    let l = length(p)
+    if !l.is_finite() || l <= 1.0e-6 { 0.0 } else { std.f32.atan2(p.y, p.x) }
+}
+
+/// The angle halfway between two directions.
+priv fn angle_between(a: Point, b: Point) -> f32 {
+    let (la, lb) = (length(a), length(b))
+    if !la.is_finite() || la <= 1.0e-6 { return angle_of(b) }
+    if !lb.is_finite() || lb <= 1.0e-6 { return angle_of(a) }
+    let x = a.x.to_f64() / la + b.x.to_f64() / lb
+    let y = a.y.to_f64() / la + b.y.to_f64() / lb
+    if x * x + y * y <= 1.0e-10 { angle_of(b) } else { std.f64.atan2(y, x).to_f32() }
+}
+
+/// How a marker is turned: as the path goes, or by an angle in radians.
+@derive(Copy)
+priv enum Turned { Along, Away, By(f32) }
+
+priv fn turned_of(s: str) -> Turned {
+    let t = std.text.trim_view(s)
+    if t == "auto" { return .Along }
+    if t == "auto-start-reverse" { return .Away }
+    let at: u64 = 0
+    let .Some(n) = next_number(t, mut at) else { return .By(0.0) }
+    let by: f32 = match std.text.trim_view(t[at..t.len]) {
+        "" | "deg" => std.f32.PI / 180.0
+        "grad" => std.f32.PI / 200.0
+        "rad" => 1.0
+        "turn" => std.f32.TAU
+        _ => 0.0
+    }
+    .By(n * by)
+}
+
+priv fn Maker.draw_marker(
+    mut o: Maker, s: Source, name: Span, mark: Mark, first: bool, set: Setting, style: Style
+) needs { CoreText } fails { Refused } {
+    let d = s.doc
+    let id = s.find_tag(name, .Marker)
+    if id == NONE { return }
+    o.budget.take_reference(1)?
+    let em = style.size
+    let size = Size { w: d.length(id, "markerWidth", set.view.w, em, 3.0), h: d.length(id, "markerHeight", set.view.h, em, 3.0) }
+    let user = std.text.trim_view(d.attr(id, "markerUnits") ?? "") == "userSpaceOnUse"
+    let scale = if user { 1.0 } else { style.stroke_width }
+    if !is_frame(0.0, 0.0, size.w, size.h) || !(scale > 0.0) || !scale.is_finite() { return }
+    let angle = match turned_of(d.attr(id, "orient") ?? "0") {
+        .Along => mark.angle
+        .Away => if first { mark.angle + std.f32.PI } else { mark.angle }
+        .By(a) => a
+    }
+    let inner = Setting { at: Matrix.identity(), view: size, style: Style { color: style.color }, above: Local {}, depth: 1 }
+    fit_view(d, id, size, mut inner)
+    // The point of the marker that lies on the path, which its `viewBox` moves too.
+    let on = inner.at.apply(Point.at(d.length(id, "refX", inner.view.w, em, 0.0), d.length(id, "refY", inner.view.h, em, 0.0)))
+    let frame = set.at.times(Matrix.translate(mark.at.x, mark.at.y)).times(Matrix.rotate(if angle.is_finite() { angle } else { 0.0 }))
+        .times(Matrix.scale(scale, scale)).times(Matrix.translate(-on.x, -on.y))
+    inner.at = frame.times(inner.at)
+    if !inner.at.is_finite() || !frame.is_finite() || !o.enter(s, id)? { return }
+    let spills = std.text.trim_view(d.attr(id, "overflow") ?? "") == "visible"
+    if spills {
+        o.draw_children(s, id, inner)?
+    } else {
+        let box = Bounds { x0: 0.0, y0: 0.0, x1: size.w, y1: size.h }
+        o.push_layer(frame, size, inner.style, Local {}, .Some(Crop { box, at: frame }))
+        o.draw_children(s, id, inner)?
+        o.pop_layer(s)?
+    }
+    o.leave()
+}

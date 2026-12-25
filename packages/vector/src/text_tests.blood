@@ -1,0 +1,115 @@
+namespace vector.tests
+
+fn about(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+fn menlo(size: f32) -> vector.Font { vector.Font { family: "Menlo, monospace", size } }
+
+test "text is as wide as its letters" {
+    provide { vector.CoreText } {
+        let f = vector.Fonts.new()
+        let one = f.measure("a", menlo(20.0))
+        assert one.width > 10.0 && one.width < 14.0
+        assert about(f.measure("aaaaaaaaaa", menlo(20.0)).width, one.width * 10.0, 0.01)
+        assert about(f.measure("a", menlo(40.0)).width, one.width * 2.0, 0.01)
+        assert one.ascent > one.descent && one.descent > 0.0
+        let none = f.measure("", menlo(20.0))
+        assert none.width == 0.0
+        assert none.ascent == one.ascent
+        f.close()
+    }
+}
+
+test "spacing is added behind every letter, and measuring agrees with setting" {
+    provide { vector.CoreText } {
+        let f = vector.Fonts.new()
+        let plain = f.measure("word", menlo(20.0)).width
+        let wide = menlo(20.0)
+        wide.spacing = 3.0
+        assert about(f.measure("word", wide).width, plain + 12.0, 0.01)
+        for text in ["word", "Größe 中文", "a😀b", " x "] {
+            let set = f.set(text, wide, 1.0)
+            assert about(set.size.width, f.measure(text, wide).width, 0.01)
+        }
+        f.close()
+    }
+}
+
+test "bold and other families are other fonts" {
+    provide { vector.CoreText } {
+        let f = vector.Fonts.new()
+        let bold = vector.Font { family: "Helvetica", size: 40.0, weight: 700 }
+        let plain = vector.Font { family: "Helvetica", size: 40.0 }
+        assert f.measure("illness", bold).width > f.measure("illness", plain).width
+        // Names that there are none of are passed over, down to the face of the system.
+        assert f.measure("illness", vector.Font { family: "No Such Font, 'Helvetica'", size: 40.0 }) == f.measure("illness", plain)
+        assert f.measure("illness", vector.Font { family: "No Such Font", size: 40.0 }).width > 0.0
+        assert f.measure("illness", vector.Font { size: 40.0 }) != f.measure("illness", plain)
+        f.close()
+    }
+}
+
+test "letters stand on their line, and coloured ones are pictures" {
+    provide { vector.CoreText } {
+        let f = vector.Fonts.new()
+        let set = f.set("H", menlo(100.0), 1.0)
+        let .Some(b) = set.path.extent() else { assert false; return }
+        assert about(b.y1, 0.0, 0.5)
+        assert b.y0 < -60.0 && b.y0 > -90.0
+        assert set.letters == 1
+        let smile = f.set("😀", menlo(40.0), 2.0)
+        assert smile.path.is_empty()
+        assert smile.colored.len() == 1
+        assert smile.colored[0].w > 60
+        assert f.set("a b", menlo(0.0), 1.0).letters == 0
+        assert f.set("a b", menlo(0.0 / 0.0), 1.0).letters == 0
+        f.close()
+    }
+}
+
+test "more fonts than are kept can be used" {
+    provide { vector.CoreText } {
+        let f = vector.Fonts.new()
+        let first = f.measure("abc", menlo(10.0))
+        for i in 0u32..100u32 { assert f.measure("abc", menlo(11.0 + i.to_f32())).width > first.width }
+        assert f.measure("abc", menlo(10.0)) == first
+        f.close()
+    }
+}
+
+test "a canvas draws text, gradients and other canvases" {
+    provide { vector.CoreText } {
+        let f = vector.Fonts.new()
+        let c = vector.Canvas.new(60, 40)
+        c.clear(0xffffffff)
+        let size = c.text(mut f, "■■■", vector.Font { family: "Menlo", size: 30.0 }, 0.0, 30.0, vector.Matrix.identity(), 0xff0000ff)
+        assert size.width > 40.0
+        assert c.at(9, 20) == 0xff0000ff
+        assert c.at(9, 38) == 0xffffffff
+
+        let g = vector.Gradient {
+            way: .Line { x0: 0.0, y0: 0.0, x1: 60.0, y1: 0.0 }
+            spread: .Pad
+            stops: [vector.Stop { at: 0.0, color: 0x000000ff }, vector.Stop { at: 1.0, color: 0xffffffff }]
+        }
+        let all = vector.Path.new()
+        all.rect(0.0, 0.0, 60.0, 40.0)
+        let d = vector.Canvas.new(60, 40)
+        d.fill_with(all, vector.Matrix.identity(), g, .NonZero)
+        assert d.at(1, 5) >> 24 < 12
+        assert d.at(58, 5) >> 24 > 243
+        let middle = d.at(30, 5) >> 24
+        assert middle > 122 && middle < 134
+
+        // The half that is kept lies over the other canvas.
+        let half = vector.Path.new()
+        half.rect(0.0, 0.0, 30.0, 40.0)
+        d.cut(half, vector.Matrix.identity(), .NonZero)
+        assert d.at(31, 5) == 0
+        c.clear(0x0000ffff)
+        c.draw(d, 10, 0, 1.0)
+        assert c.at(5, 5) == 0x0000ffff
+        assert c.at(11, 5) >> 8 & 255 < 12
+        assert c.at(45, 5) == 0x0000ffff
+        f.close()
+    }
+}

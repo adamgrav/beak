@@ -1,0 +1,199 @@
+/// Outlines: lines and curves, in the order in which a pen would draw them.
+namespace vector
+
+/// What the pen does next. Each step takes its points from the path's list: none, one, two or three.
+@derive(Copy, Eq, Show)
+pub enum Step { Move, Line, Quad, Cubic, Close }
+
+/// Which parts of a shape that crosses itself are inside.
+@derive(Copy, Eq, Show)
+pub enum Rule { NonZero, EvenOdd }
+
+pub struct Path {
+    pub steps: Vec<Step>
+    pub points: Vec<Point>
+    /// Where the current figure began, which is where the pen returns to when it closes.
+    priv start: Point
+    /// Whether the pen is down, so that a line can follow.
+    priv open: bool
+}
+
+pub fn Path.new() -> Path {
+    Path { steps: [], points: [], start: Point.at(0.0, 0.0), open: false }
+}
+
+pub fn Path.clear(mut p: Path) {
+    p.steps.clear()
+    p.points.clear()
+    p.start = Point.at(0.0, 0.0)
+    p.open = false
+}
+
+pub fn Path.is_empty(p: Path) -> bool { p.steps.is_empty() }
+
+/// Where the pen is.
+pub fn Path.pen(p: Path) -> Point {
+    if p.open && p.points.len() > 0 { p.points[p.points.len() - 1] } else { p.start }
+}
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) {
+    let to = Point.at(x, y)
+    // Two moves in a row: only the last one counts.
+    if p.open && p.steps.len() > 0 && p.steps[p.steps.len() - 1] == .Move {
+        p.points[p.points.len() - 1] = to
+    } else {
+        p.steps.push(.Move)
+        p.points.push(to)
+    }
+    p.start = to
+    p.open = true
+}
+
+/// After a figure was closed, or before any began, the next one starts where the pen is.
+priv fn lower_pen(mut p: Path) {
+    if !p.open { p.move_to(p.start.x, p.start.y) }
+}
+
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) {
+    lower_pen(mut p)
+    p.steps.push(.Line)
+    p.points.push(Point.at(x, y))
+}
+
+pub fn Path.quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) {
+    lower_pen(mut p)
+    p.steps.push(.Quad)
+    p.points.push(Point.at(cx, cy))
+    p.points.push(Point.at(x, y))
+}
+
+pub fn Path.cubic_to(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    lower_pen(mut p)
+    p.steps.push(.Cubic)
+    p.points.push(Point.at(ax, ay))
+    p.points.push(Point.at(bx, by))
+    p.points.push(Point.at(x, y))
+}
+
+pub fn Path.close(mut p: Path) {
+    if !p.open { return }
+    p.steps.push(.Close)
+    p.open = false
+}
+
+/// Adds everything that `more` holds, mapped by `at`.
+pub fn Path.append(mut p: Path, more: Path, at: Matrix) {
+    p.steps.append_copy(more.steps)
+    p.points.reserve(more.points.len())
+    for q in more.points { p.points.push(at.apply(q)) }
+    p.start = at.apply(more.start)
+    p.open = more.open
+}
+
+/// The points of `p` under `at`.
+pub fn Path.transform(mut p: Path, at: Matrix) {
+    for q in mut p.points { q = at.apply(q) }
+    p.start = at.apply(p.start)
+}
+
+/// The smallest upright rectangle around the drawn outline: left, top, right, bottom. Curves count as far as
+/// they really reach, not to their control points. Moves that nothing follows don't count.
+pub fn Path.bounds(p: Path) -> Option<(f32, f32, f32, f32)> {
+    let .Some(b) = p.extent() else { return .None }
+    .Some((b.x0, b.y0, b.x1, b.y1))
+}
+
+pub fn Path.extent(p: Path) -> Option<Bounds> {
+    let reach = Reach { any: false, box: Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+    let at = Point.at(0.0, 0.0)
+    let start = at
+    let next: u64 = 0
+    for step in p.steps {
+        match step {
+            .Move => {
+                at = p.points[next]
+                start = at
+                next += 1
+            }
+            .Line => {
+                reach.take(at)
+                at = p.points[next]
+                reach.take(at)
+                next += 1
+            }
+            .Quad => {
+                let c = p.points[next]
+                let to = p.points[next + 1]
+                // The same curve with one degree more.
+                let a = Point.at(at.x + (c.x - at.x) * 2.0 / 3.0, at.y + (c.y - at.y) * 2.0 / 3.0)
+                let b = Point.at(to.x + (c.x - to.x) * 2.0 / 3.0, to.y + (c.y - to.y) * 2.0 / 3.0)
+                reach.take_cubic(at, a, b, to)
+                at = to
+                next += 2
+            }
+            .Cubic => {
+                reach.take_cubic(at, p.points[next], p.points[next + 1], p.points[next + 2])
+                at = p.points[next + 2]
+                next += 3
+            }
+            .Close => { at = start }
+        }
+    }
+    if reach.any { .Some(reach.box) } else { .None }
+}
+
+/// How far the points seen so far reach.
+@derive(Copy)
+priv struct Reach { any: bool, box: Bounds }
+
+priv fn Reach.take(mut r: Reach, p: Point) {
+    if !p.is_finite() { return }
+    let here = Bounds { x0: p.x, y0: p.y, x1: p.x, y1: p.y }
+    r.box = if r.any { r.box.union(here) } else { here }
+    r.any = true
+}
+
+priv fn Reach.take_cubic(mut r: Reach, p: Point, a: Point, b: Point, q: Point) {
+    r.take(p)
+    r.take(q)
+    // A curve whose control points lie within what is known adds nothing.
+    if r.any && r.box.x0 <= a.x && a.x <= r.box.x1 && r.box.x0 <= b.x && b.x <= r.box.x1 &&
+        r.box.y0 <= a.y && a.y <= r.box.y1 && r.box.y0 <= b.y && b.y <= r.box.y1 { return }
+    r.take_turns(p, a, b, q, turns(p.x, a.x, b.x, q.x))
+    r.take_turns(p, a, b, q, turns(p.y, a.y, b.y, q.y))
+}
+
+priv fn Reach.take_turns(mut r: Reach, p: Point, a: Point, b: Point, q: Point, at: (f32, f32)) {
+    if at.0 > 0.0 && at.0 < 1.0 { r.take(cubic_at(p, a, b, q, at.0)) }
+    if at.1 > 0.0 && at.1 < 1.0 { r.take(cubic_at(p, a, b, q, at.1)) }
+}
+
+/// Where one coordinate of a cubic curve turns round: up to two places, or -1.
+priv fn turns(p0: f32, p1: f32, p2: f32, p3: f32) -> (f32, f32) {
+    let (w, x, y, z) = (p0.to_f64(), p1.to_f64(), p2.to_f64(), p3.to_f64())
+    let a = z - 3.0 * y + 3.0 * x - w
+    let b = w - 2.0 * x + y
+    let c = x - w
+    if std.f64.abs(a) < 1.0e-9 {
+        if std.f64.abs(b) < 1.0e-9 { return (-1.0, -1.0) }
+        return ((-c / (2.0 * b)).to_f32(), -1.0)
+    }
+    let disc = b * b - a * c
+    if !(disc >= 0.0) { return (-1.0, -1.0) }
+    let root = std.f64.sqrt(disc)
+    (((-b - root) / a).to_f32(), ((-b + root) / a).to_f32())
+}
+
+@inline
+pub fn cubic_at(p: Point, a: Point, b: Point, q: Point, t: f32) -> Point {
+    let s = 1.0 - t
+    let (w0, w1, w2, w3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+    Point { x: w0 * p.x + w1 * a.x + w2 * b.x + w3 * q.x, y: w0 * p.y + w1 * a.y + w2 * b.y + w3 * q.y }
+}
+
+@inline
+pub fn quad_at(p: Point, c: Point, q: Point, t: f32) -> Point {
+    let s = 1.0 - t
+    let (w0, w1, w2) = (s * s, 2.0 * s * t, t * t)
+    Point { x: w0 * p.x + w1 * c.x + w2 * q.x, y: w0 * p.y + w1 * c.y + w2 * q.y }
+}

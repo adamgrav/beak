@@ -1,0 +1,125 @@
+/// The shapes that have names: rectangles, circles, ellipses and arcs.
+namespace vector
+
+/// How far the control points of a quarter circle stand from its ends, for a radius of 1.
+priv const QUARTER: f32 = 0.5522847
+
+pub fn Path.rect(mut p: Path, x: f32, y: f32, w: f32, h: f32) {
+    p.move_to(x, y)
+    p.line_to(x + w, y)
+    p.line_to(x + w, y + h)
+    p.line_to(x, y + h)
+    p.close()
+}
+
+/// A rectangle with corners of radius `r`, which is cut down to half of the shorter side.
+pub fn Path.round_rect(mut p: Path, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    p.round_rect_xy(x, y, w, h, r, r)
+}
+
+/// As `round_rect`, with corners that are parts of an ellipse.
+pub fn Path.round_rect_xy(mut p: Path, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) {
+    let ax = std.f32.min(rx, w * 0.5)
+    let ay = std.f32.min(ry, h * 0.5)
+    if !(ax > 0.0) || !(ay > 0.0) { p.rect(x, y, w, h); return }
+    let kx = ax * (1.0 - QUARTER)
+    let ky = ay * (1.0 - QUARTER)
+    let (right, bottom) = (x + w, y + h)
+    p.move_to(x + ax, y)
+    p.line_to(right - ax, y)
+    p.cubic_to(right - kx, y, right, y + ky, right, y + ay)
+    p.line_to(right, bottom - ay)
+    p.cubic_to(right, bottom - ky, right - kx, bottom, right - ax, bottom)
+    p.line_to(x + ax, bottom)
+    p.cubic_to(x + kx, bottom, x, bottom - ky, x, bottom - ay)
+    p.line_to(x, y + ay)
+    p.cubic_to(x, y + ky, x + kx, y, x + ax, y)
+    p.close()
+}
+
+pub fn Path.circle(mut p: Path, cx: f32, cy: f32, r: f32) { p.ellipse(cx, cy, r, r) }
+
+pub fn Path.ellipse(mut p: Path, cx: f32, cy: f32, rx: f32, ry: f32) {
+    let kx = rx * QUARTER
+    let ky = ry * QUARTER
+    p.move_to(cx + rx, cy)
+    p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    p.close()
+}
+
+/// Part of a circle, from the angle `from` to the angle `to`, both in radians and clockwise on a screen when
+/// `to` is the greater. A line joins it to a figure that is already open.
+pub fn Path.arc(mut p: Path, cx: f32, cy: f32, r: f32, from: f32, to: f32) {
+    let turn = std.f32.clamp(to - from, -std.f32.TAU, std.f32.TAU)
+    let (s, c) = std.f32.sin_cos(from)
+    if p.open { p.line_to(cx + r * c, cy + r * s) } else { p.move_to(cx + r * c, cy + r * s) }
+    p.turn(Matrix { a: r, b: 0.0, c: 0.0, d: r, e: cx, f: cy }, from, turn)
+}
+
+/// Follows the unit circle, seen through `at`, by `sweep` radians. The pen stands at its start.
+priv fn Path.turn(mut p: Path, at: Matrix, from: f32, sweep: f32) {
+    if !std.f32.is_finite(sweep) || sweep == 0.0 { return }
+    let parts = std.f32.ceil(std.f32.abs(sweep) / (std.f32.HALF_PI + 0.0001))
+    let step = sweep / parts
+    let k = 4.0 / 3.0 * std.f32.tan(step * 0.25)
+    let (s, c) = std.f32.sin_cos(from)
+    for i in 1..=parts.to_u64() {
+        let (t, d) = std.f32.sin_cos(from + step * i.to_f32())
+        let a = at.apply(Point.at(c - k * s, s + k * c))
+        let b = at.apply(Point.at(d + k * t, t - k * d))
+        let q = at.apply(Point.at(d, t))
+        p.cubic_to(a.x, a.y, b.x, b.y, q.x, q.y)
+        s = t
+        c = d
+    }
+}
+
+/// An arc as SVG writes it: to a point, along an ellipse with these radii, turned by `angle` radians. Of the
+/// four that fit, `large` and `clockwise` choose one. Radii that are too short are stretched until they reach.
+pub fn Path.arc_to(mut p: Path, rx: f32, ry: f32, angle: f32, large: bool, clockwise: bool, x: f32, y: f32) {
+    let from = p.pen()
+    if from.x == x && from.y == y { return }
+    let a = std.f64.abs(rx.to_f64())
+    let b = std.f64.abs(ry.to_f64())
+    if !(a > 0.0) || !(b > 0.0) || !std.f64.is_finite(a) || !std.f64.is_finite(b) { p.line_to(x, y); return }
+    let (s32, c32) = std.f32.sin_cos(angle)
+    let (s, c) = (s32.to_f64(), c32.to_f64())
+    let hx = (from.x.to_f64() - x.to_f64()) * 0.5
+    let hy = (from.y.to_f64() - y.to_f64()) * 0.5
+    // Half of the way, seen along the axes of the ellipse and with it as the unit circle.
+    let u = (c * hx + s * hy) / a
+    let v = (c * hy - s * hx) / b
+    let long = u * u + v * v
+    if !std.f64.is_finite(long) { p.line_to(x, y); return }
+    if long > 1.0 {
+        let grow = std.f64.sqrt(long)
+        a *= grow
+        b *= grow
+        u /= grow
+        v /= grow
+        long = 1.0
+    }
+    let far = if long > 0.0 { std.f64.sqrt(std.f64.max(1.0 - long, 0.0) / long) } else { 0.0 }
+    if large == clockwise { far = -far }
+    let mx = far * v
+    let my = -far * u
+    let start = std.f64.atan2(v - my, u - mx)
+    let sweep = std.f64.atan2(-v - my, -u - mx) - start
+    if clockwise && sweep < 0.0 { sweep += std.f64.TAU }
+    if !clockwise && sweep > 0.0 { sweep -= std.f64.TAU }
+    let at = Matrix {
+        a: (a * c).to_f32()
+        b: (a * s).to_f32()
+        c: (-b * s).to_f32()
+        d: (b * c).to_f32()
+        e: (from.x.to_f64() + x.to_f64()) .to_f32() * 0.5 + (a * c * mx - b * s * my).to_f32()
+        f: (from.y.to_f64() + y.to_f64()).to_f32() * 0.5 + (a * s * mx + b * c * my).to_f32()
+    }
+    p.turn(at, start.to_f32(), sweep.to_f32())
+    // End exactly where it was asked to, whatever the rounding.
+    let last = p.points.len() - 1
+    p.points[last] = Point.at(x, y)
+}

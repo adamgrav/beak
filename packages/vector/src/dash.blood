@@ -1,0 +1,88 @@
+/// Lines with gaps.
+namespace vector
+
+/// The length of the whole pattern, or 0 where there is none: no dashes, only empty ones, or one that makes no sense.
+priv fn dash_total(how: Stroke) -> f32 {
+    let sum: f32 = 0.0
+    for d in how.dashes {
+        if !(d >= 0.0) || !std.f32.is_finite(d) { return 0.0 }
+        sum += d
+    }
+    if !std.f32.is_finite(sum) || !std.f32.is_finite(how.offset) { return 0.0 }
+    // An odd pattern is run through twice, with dashes and gaps changing places.
+    if how.dashes.len() % 2 == 1 { sum * 2.0 } else { sum }
+}
+
+/// Draws the collected figure dash by dash. In a closed one, a dash that reaches the end goes on into the first.
+fn Stroker.draw_dashes(mut s: Stroker, mut r: Raster, how: Stroke, closed: bool) {
+    let line = std.mem.take(mut s.knots)
+    let dash = std.mem.take(mut s.dash)
+    let n = line.len()
+    let count = how.dashes.len()
+    let total = dash_total(how)
+    let lines = if closed { n } else { n - 1 }
+    let whole: f32 = 0.0
+    for i in 0..lines { whole += direction(line[i].at, line[if i + 1 == n { 0 } else { i + 1 }].at).2 }
+    if !(whole / total * count.to_f32() < MAX_DASHES) {
+        s.draw_line(mut r, line, closed, 1.0, 0.0)
+        s.knots = move line
+        s.dash = move dash
+        return
+    }
+    // Where in the pattern the line begins, and how much of that dash or gap is left.
+    let index: u64 = 0
+    let left = std.f32.rem_euclid(how.offset, total)
+    while left >= how.dashes[index % count] && index < count * 2 {
+        left -= how.dashes[index % count]
+        index += 1
+    }
+    left = how.dashes[index % count] - left
+    let on = index % 2 == 0
+    let first: Vec<Knot> = []
+    let in_first = closed && on
+    dash.clear()
+    if on { dash.push(Knot { at: line[0].at, smooth: false }) }
+    for i in 0..lines {
+        let p = line[i].at
+        let to = line[if i + 1 == n { 0 } else { i + 1 }]
+        let (x, y, long) = direction(p, to.at)
+        let gone: f32 = 0.0
+        while left < long - gone {
+            gone += left
+            let q = Point.at(p.x + x * gone, p.y + y * gone)
+            if on {
+                if dash[dash.len() - 1].at != q { dash.push(Knot { at: q, smooth: false }) }
+                if in_first {
+                    first = std.mem.take(mut dash)
+                    in_first = false
+                } else {
+                    s.draw_line(mut r, dash, false, x, y)
+                }
+                dash.clear()
+            } else {
+                dash.push(Knot { at: q, smooth: false })
+            }
+            on = !on
+            index += 1
+            left = how.dashes[index % count]
+        }
+        left -= long - gone
+        if on && dash[dash.len() - 1].at != to.at { dash.push(to) }
+    }
+    if on && in_first {
+        // One dash all the way round.
+        s.draw_line(mut r, line, true, 1.0, 0.0)
+    } else {
+        if on && !first.is_empty() {
+            // The corner at which the figure began lies within the dash.
+            if dash.len() > 0 { dash[dash.len() - 1] = line[0] }
+            for i in 1..first.len() { dash.push(first[i]) }
+            first.clear()
+        }
+        if on { s.draw_line(mut r, dash, false, 1.0, 0.0) }
+        if !first.is_empty() { s.draw_line(mut r, first, false, 1.0, 0.0) }
+    }
+    dash.clear()
+    s.knots = move line
+    s.dash = move dash
+}

@@ -1,0 +1,319 @@
+/// Text in SVG files: which letters there are, and where each of them stands.
+namespace vector
+
+/// Letters that stand one behind the other and look the same.
+priv struct Words {
+    from: u64
+    to: u64
+    style: Style
+    /// Where they begin. What is missing goes on where the ones before have ended.
+    x: Option<f32>
+    y: Option<f32>
+    dx: f32
+    dy: f32
+    /// How wide they are to be, if the file says so.
+    width: Option<f32>
+}
+
+/// The places that an element lists for its letters.
+priv struct Places { x: Vec<f32>, y: Vec<f32>, dx: Vec<f32>, dy: Vec<f32>, used: u64 }
+
+priv fn Places.len(p: Places) -> u64 {
+    std.num.max(std.num.max(p.x.len(), p.y.len()), std.num.max(p.dx.len(), p.dy.len()))
+}
+
+/// An element whose children are being gone through.
+@derive(Copy)
+priv struct Opened { next: u32, style: Style, places: bool, width: Option<f32> }
+
+priv struct Reading {
+    text: str
+    words: Vec<Words>
+    places: Vec<Places>
+    /// Whether anything but white space has come, and whether the last was white space.
+    begun: bool
+    spaced: bool
+    /// The next letter starts words of its own.
+    fresh: bool
+}
+
+/// The numbers of a list of coordinates.
+priv fn Doc.places_of(d: Doc, id: u32, name: str, whole: f32, em: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let v = d.attr(id, name) ?? ""
+    let b: [u8] = v
+    let at: u64 = 0
+    while at < b.len {
+        while at < b.len && (is_space(b[at]) || b[at] == 44) { at += 1 }
+        let from = at
+        while at < b.len && !is_space(b[at]) && b[at] != 44 { at += 1 }
+        if at == from { break }
+        let .Some(l) = length_of(v[from..at]) else { break }
+        out.push(l.px(whole, em))
+    }
+    out
+}
+
+priv fn Reading.open(mut r: Reading, d: Doc, id: u32, view: Size, em: f32) -> bool {
+    let p = Places {
+        x: d.places_of(id, "x", view.w, em), y: d.places_of(id, "y", view.h, em)
+        dx: d.places_of(id, "dx", view.w, em), dy: d.places_of(id, "dy", view.h, em), used: 0
+    }
+    if p.len() == 0 { return false }
+    r.places.push(move p)
+    true
+}
+
+/// Adds text, with white space treated as the style asks.
+priv fn Reading.add(mut r: Reading, text: str, style: Style, width: Option<f32>) {
+    r.fresh = true
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        let n = std.num.min(letter_size(c), b.len - i)
+        if is_space(c) {
+            if !style.keep_space && (r.spaced || !r.begun) { i += 1; continue }
+            r.spaced = true
+            r.put(" ", style, width)
+        } else {
+            r.spaced = false
+            r.put(text[i..i + n], style, width)
+        }
+        r.begun = true
+        i += n
+    }
+}
+
+/// How many bytes a letter has that begins with `c`.
+priv fn letter_size(c: u8) -> u64 { if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+
+/// Whether the letter only changes the one before it, so that nothing may come between them.
+priv fn joins(letter: str) -> bool {
+    let b: [u8] = letter
+    // Combining marks, the joiner, variation selectors and skin tones.
+    if b.len == 2 { return (b[0] == 0xcc) || (b[0] == 0xcd && b[1] < 0xb0) }
+    if b.len == 3 { return b[0] == 0xe2 && b[1] == 0x80 && b[2] == 0x8d || b[0] == 0xef && b[1] == 0xb8 && b[2] <= 0x8f }
+    b.len == 4 && b[0] == 0xf0 && b[1] == 0x9f && b[2] == 0x8f && b[3] >= 0xbb
+}
+
+priv fn Reading.put(mut r: Reading, letter: str, style: Style, width: Option<f32>) {
+    let (x, y): (Option<f32>, Option<f32>) = (.None, .None)
+    let (dx, dy): (f32, f32) = (0.0, 0.0)
+    let moved = false
+    if !r.places.is_empty() && !joins(letter) {
+        // The innermost element that has a place for this letter decides.
+        let (has_dx, has_dy) = (false, false)
+        let i = r.places.len()
+        while i > 0 {
+            i -= 1
+            let at = r.places[i].used
+            if at < r.places[i].x.len() && x is .None { x = .Some(r.places[i].x[at]); moved = true }
+            if at < r.places[i].y.len() && y is .None { y = .Some(r.places[i].y[at]); moved = true }
+            if at < r.places[i].dx.len() && !has_dx { dx = r.places[i].dx[at]; has_dx = true; moved = true }
+            if at < r.places[i].dy.len() && !has_dy { dy = r.places[i].dy[at]; has_dy = true; moved = true }
+            r.places[i].used += 1
+        }
+    }
+    let from = r.text.len
+    r.text.push(letter)
+    if r.fresh || moved {
+        r.words.push(Words { from, to: from + letter.len, style, x, y, dx, dy, width })
+        r.fresh = false
+    } else {
+        let last = r.words.len() - 1
+        r.words[last].to += letter.len
+    }
+}
+
+priv fn is_gap(b: [u8], at: u64) -> bool { b[at] == 32 }
+
+/// Reads all the text inside of `id`.
+priv fn Maker.read_text(mut o: Maker, s: Source, id: u32, around: Vec<u32>, style: Style, view: Size) -> Reading fails { Refused } {
+    let d = s.doc
+    let r = Reading { text: "", words: [], places: [], begun: false, spaced: false, fresh: true }
+    let chain = around.clone()
+    let foreign = d.node(id).tag is .ForeignObject
+    let stack: Vec<Opened> = []
+    let first = Opened { next: d.node(id).first, style, places: false, width: .None }
+    if !foreign {
+        first.places = r.open(d, id, view, style.size)
+        first.width = d.wanted_width(id, view, style.size)
+    }
+    stack.push(first)
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let here = stack[top]
+        if here.next == NONE {
+            stack.truncate(top)
+            if here.places { r.places.truncate(r.places.len() - 1) }
+            if top > 0 { chain.truncate(chain.len() - 1) }
+            continue
+        }
+        let node = here.next
+        stack[top].next = d.node(node).next
+        if d.is_text(node) {
+            let words = d.of(d.node(node).name)
+            o.budget.take_text(words.len)?
+            r.add(words, here.style, here.width)
+            continue
+        }
+        let tag = d.node(node).tag
+        if foreign {
+            // Another language is written there. Its words are all that is known.
+            if d.node(node).space == .Svg || d.of(d.node(node).name) == "style" || d.of(d.node(node).name) == "script" { continue }
+            chain.push(node)
+            stack.push(Opened { next: d.node(node).first, style: here.style, places: false, width: .None })
+            continue
+        }
+        if d.node(node).space != .Svg || !(tag is .Tspan || tag is .Tref || tag is .A || tag is .TextPath) { continue }
+        o.budget.take_nodes(1)?
+        chain.push(node)
+        s.sheet.resolve(d, chain, mut o.matching, mut o.budget, mut o.props)?
+        let own = here.style
+        let local = own.apply(d, o.props, Local {}, view)
+        if d.attr_span(node, .Xml, "space") is .Some(v) { own.keep_space = d.of(v) == "preserve" }
+        if local.hidden { chain.truncate(chain.len() - 1); continue }
+        let places = r.open(d, node, view, own.size)
+        let width: Option<f32> = match d.wanted_width(node, view, own.size) { .Some(w) => .Some(w), .None => here.width }
+        let next = d.node(node).first
+        if tag is .Tref {
+            let to = s.target(node)
+            if to != NONE {
+                let words = ""
+                if !d.words(to, MOST_TREF_BYTES, mut words) { fail refused("The picture has too much text") }
+                o.budget.take_tref(words.len)?
+                r.add(words, own, .None)
+            }
+            next = NONE
+        }
+        stack.push(Opened { next, style: own, places, width })
+    }
+    // White space at the very end is not shown.
+    while r.words.len() > 0 {
+        let last = r.words.len() - 1
+        let w = r.words[last]
+        if w.style.keep_space { break }
+        while w.to > w.from && is_gap(r.text, w.to - 1) { w.to -= 1 }
+        r.words[last].to = w.to
+        if w.to > w.from { break }
+        r.words.truncate(last)
+    }
+    r
+}
+
+priv fn Doc.wanted_width(d: Doc, id: u32, view: Size, em: f32) -> Option<f32> {
+    let .Some(v) = d.attr(id, "textLength") else { return .None }
+    let w = match length_of(v) { .Some(l) => l.px(view.w, em), .None => 0.0 }
+    if w > 0.0 && w.is_finite() { .Some(w) } else { .None }
+}
+
+/// Words that have been set, and where they stand.
+priv struct Laid { set: SetText, style: Style, x: f32, y: f32 }
+
+priv fn Doc.font_of(d: Doc, style: Style) -> Font {
+    // Without a name it is what browsers take.
+    let names = d.of(style.family)
+    Font {
+        family: if names.is_empty() { "Times" } else { names.to_owned() }, size: style.size, weight: style.weight
+        italic: style.italic, spacing: style.spacing
+    }
+}
+
+/// Moves the words from `from` on, so that together they stand as their anchor says.
+priv fn anchor(mut laid: Vec<Laid>, from: u64, how: Anchor, wide: f32) {
+    let by = match how { .Start => 0.0, .Middle => wide * -0.5, .End => -wide }
+    if by == 0.0 { return }
+    for i in from..laid.len() { laid[i].x += by }
+}
+
+/// Sets the text of an element. `detail` is how many pixels a unit is.
+priv fn Maker.lay_text(
+    mut o: Maker, s: Source, id: u32, chain: Vec<u32>, style: Style, view: Size, detail: f32
+) -> Vec<Laid> needs { CoreText } fails { Refused } {
+    let r = o.read_text(s, id, chain, style, view)?
+    let out: Vec<Laid> = []
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    if s.doc.node(id).tag is .ForeignObject {
+        x = s.doc.length(id, "x", view.w, style.size, 0.0)
+        y = s.doc.length(id, "y", view.h, style.size, 0.0) + style.size
+    }
+    // Words with a place of their own begin a piece that is anchored for itself.
+    let (piece, start): (u64, f32) = (0, x)
+    let how: Anchor = .Start
+    for i in 0..r.words.len() {
+        let w = r.words[i]
+        if i == 0 || w.x is .Some(_) || w.y is .Some(_) {
+            anchor(mut out, piece, how, x - start)
+            if w.x is .Some(v) { x = v }
+            if w.y is .Some(v) { y = v }
+            piece = out.len()
+            how = w.style.anchor
+            // What it is moved by is not part of its width.
+            start = x + w.dx
+        }
+        x += w.dx
+        y += w.dy
+        let font = s.doc.font_of(w.style)
+        let words = r.text[w.from..w.to].clone()
+        if o.fonts.looked_up > MOST_FONT_LOOKUPS { fail refused("The picture has too many fonts") }
+        let set = o.fonts.set(words, font, detail)
+        if w.width is .Some(wide) {
+            // The room is shared out between the letters.
+            if set.letters > 1 && (i + 1 == r.words.len() || r.words[i + 1].width is .None) && (i == 0 || r.words[i - 1].width is .None) {
+                font.spacing += (wide - set.size.width) / (set.letters - 1).to_f32()
+                set = o.fonts.set(words, font, detail)
+                set.size.width = wide
+            }
+        }
+        let size = set.size
+        let down = match w.style.baseline {
+            .Letters => 0.0
+            .Middle => (size.ascent - size.descent) * 0.5
+            .Hanging => size.ascent * 0.8
+            .Top => size.ascent
+            .Bottom => -size.descent
+            .Mathematical => w.style.size * 0.35
+        }
+        if (x + y + down).is_finite() { out.push(Laid { set: move set, style: w.style, x, y: y + down }) }
+        x += size.width
+    }
+    anchor(mut out, piece, how, x - start)
+    out
+}
+
+/// Draws a `text`, or the words of a `foreignObject`.
+fn Maker.draw_text(
+    mut o: Maker, s: Source, id: u32, chain: Vec<u32>, set: Setting, local: Local
+) needs { CoreText } fails { Refused } {
+    let laid = o.lay_text(s, id, chain, set.style, set.view, set.at.stretch())?
+    let box: Option<Bounds> = .None
+    for l in laid {
+        let own = Bounds { x0: l.x, y0: l.y - l.set.size.ascent, x1: l.x + l.set.size.width, y1: l.y + l.set.size.descent }
+        box = match box { .Some(b) => .Some(b.union(own)), .None => .Some(own) }
+    }
+    for l in laid {
+        let style = l.style
+        if !style.visible { continue }
+        style.fill_rule = .NonZero
+        style.marker_start = Span {}
+        style.marker_mid = Span {}
+        style.marker_end = Span {}
+        if !l.set.path.is_empty() {
+            let path = Path.new()
+            path.append(l.set.path, Matrix.translate(l.x, l.y))
+            o.draw_shape(s, move path, set, style, local, box)?
+        }
+        for g in l.set.colored {
+            let place = Bounds { x0: g.box.x0 + l.x, y0: g.box.y0 + l.y, x1: g.box.x1 + l.x, y1: g.box.y1 + l.y }
+            o.draw_pixels(set.at, place, g.w, g.h, g.pixels.clone())?
+        }
+    }
+}
+
+/// Adds the outlines of a text, for a clip.
+fn Maker.outline_text(
+    mut o: Maker, s: Source, id: u32, chain: Vec<u32>, style: Style, view: Size, mut out: Path
+) needs { CoreText } fails { Refused } {
+    for l in o.lay_text(s, id, chain, style, view, 0.0)? { out.append(l.set.path, Matrix.translate(l.x, l.y)) }
+}

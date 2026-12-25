@@ -1,0 +1,395 @@
+/// Drawing a scene.
+namespace vector
+
+/// Pixels that are drawn on, premultiplied. They stand at (`x`, `y`) in the picture.
+struct Surface { x: i32, y: i32, w: u32, h: u32, pixels: Vec<u8> }
+
+fn Surface.new(x: i32, y: i32, w: u32, h: u32) -> Surface {
+    Surface { x, y, w, h, pixels: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+}
+
+/// The columns and rows whose middles lie within `b`: left, top, right, bottom, counted within the surface.
+fn Surface.inside(s: Surface, b: Option<Bounds>) -> (u64, u64, u64, u64) {
+    let .Some(b) = b else { return (0, 0, s.w.to_u64(), s.h.to_u64()) }
+    let (x0, x1) = middles(b.x0 - s.x.to_f32(), b.x1 - s.x.to_f32(), s.w)
+    let (y0, y1) = middles(b.y0 - s.y.to_f32(), b.y1 - s.y.to_f32(), s.h)
+    (x0, y0, x1, y1)
+}
+
+priv fn middles(from: f32, to: f32, n: u32) -> (u64, u64) {
+    let whole = n.to_f32()
+    // What is no number is nothing.
+    if !(from < to) { return (0, 0) }
+    let a = std.f32.ceil(from - 0.5).max(0.0).min(whole).to_u64()
+    let b = std.f32.ceil(to - 0.5).max(0.0).min(whole).to_u64()
+    (a, std.num.max(a, b))
+}
+
+/// What is needed again and again while drawing.
+struct Tools { raster: Raster, stroker: Stroker, line: Vec<u32>, path: Path, painted: u64 }
+
+fn Tools.new() -> Tools { Tools { raster: Raster.new(), stroker: Stroker.new(), line: [], path: Path.new(), painted: 0 } }
+
+/// A layer whose contents are being drawn: what lies below it, and what it is.
+priv struct Below { surface: Surface, layer: u32 }
+
+/// Draws the steps of `part` onto `on`.
+fn play(scene: Scene, part: Steps, move on: Surface, mut tools: Tools, mut budget: Budget) -> Surface fails { Refused } {
+    let top = move on
+    let below: Vec<Below> = []
+    let i = part.from.to_u64()
+    let end = part.to.to_u64()
+    while i < end {
+        let op = scene.ops[i]
+        i += 1
+        match op {
+            .Jump(to) => { i = to.to_u64() }
+            .Shape(n) => { draw(scene, scene.drawings[n.to_u64()], mut top, mut tools, mut budget)? }
+            .Image(n) => { draw_placed(scene.images[n.to_u64()], mut top, mut tools) }
+            .Push(n) => {
+                let layer = scene.layers[n.to_u64()]
+                let .Some(next) = room_for(scene, layer, top, mut budget)? else { i = layer.end.to_u64(); continue }
+                let held = move top
+                top = move next
+                below.push(Below { surface: move held, layer: n })
+            }
+            .Pop => {
+                let .Ok(held) = try below.pop() else { continue }
+                let Below { surface, layer } = move held
+                let l = scene.layers[layer.to_u64()]
+                finish(scene, l, mut top, mut tools, mut budget)?
+                let under = move surface
+                under.put(top, top.x, top.y, l.opacity, l.blend)
+                budget.give_back(top.w, top.h)
+                top = move under
+            }
+        }
+    }
+    top
+}
+
+/// A clear surface for a layer above `on`, as large as it has to be. None if nothing of it can be seen.
+priv fn room_for(scene: Scene, l: Layer, on: Surface, mut budget: Budget) -> Option<Surface> fails { Refused } {
+    let .Some(reach) = l.reach else { return .None }
+    if l.opacity <= 0.0 { return .None }
+    let seen = Bounds { x0: on.x.to_f32(), y0: on.y.to_f32(), x1: on.x.to_f32() + on.w.to_f32(), y1: on.y.to_f32() + on.h.to_f32() }
+    if l.effect is .Some(n) {
+        // What lies outside may still be carried in.
+        seen = seen.grown(scene.effects[n.to_u64()].carries().min(2048.0))
+    }
+    let .Some(b) = reach.intersect(seen) else { return .None }
+    let (x0, y0) = (std.f32.floor(b.x0), std.f32.floor(b.y0))
+    let (w, h) = ((std.f32.ceil(b.x1) - x0).to_u32(), (std.f32.ceil(b.y1) - y0).to_u32())
+    budget.take_layer(w, h)?
+    .Some(Surface.new(x0.to_i32(), y0.to_i32(), w, h))
+}
+
+/// How far, in pixels, the steps together can carry anything.
+priv fn Effect.carries(e: Effect) -> f32 {
+    let far: f32 = 0.0
+    for s in e.steps {
+        far += match s.work {
+            .Blur { x, y, .. } => (x * e.sx).max(y * e.sy) * 3.0 + 1.0
+            .Shadow { dx, dy, x, y, .. } => (dx * e.sx).abs().max((dy * e.sy).abs()) + (x * e.sx).max(y * e.sy) * 3.0 + 1.0
+            .Move { dx, dy, .. } => (dx * e.sx).abs().max((dy * e.sy).abs()) + 1.0
+            _ => 0.0
+        }
+    }
+    far
+}
+
+/// Lays `more` over the surface, with its corner at (`x`, `y`) in the picture.
+fn Surface.put(mut s: Surface, more: Surface, x: i32, y: i32, opacity: f32, how: Blend) {
+    let alpha = fade(255, opacity)
+    let x0 = std.num.max(x, s.x).to_i64()
+    let x1 = std.num.min(x.to_i64() + more.w.to_i64(), s.x.to_i64() + s.w.to_i64())
+    let y0 = std.num.max(y, s.y).to_i64()
+    let y1 = std.num.min(y.to_i64() + more.h.to_i64(), s.y.to_i64() + s.h.to_i64())
+    if x0 >= x1 || alpha == 0 { return }
+    let n = (x1 - x0).to_u64()
+    let from = more.pixels.view_of()
+    let to = s.pixels.view_of_mut()
+    for row in y0..y1 {
+        let a = ((row - y.to_i64()) * more.w.to_i64() + x0 - x.to_i64()).to_u64() * 4
+        let b = ((row - s.y.to_i64()) * s.w.to_i64() + x0 - s.x.to_i64()).to_u64()
+        if how == .Normal {
+            lay_pixels(mut to, b, from[a..a + n * 4], alpha)
+            continue
+        }
+        for i in 0..n {
+            let px = std.bytes.load_u32_le(from, a + i * 4)
+            if px == 0 { continue }
+            let at = (b + i) * 4
+            std.bytes.store_u32_le_slice(mut to, at, blend_pixel(std.bytes.load_u32_le(to, at), scale_pixel(px, alpha), how))
+        }
+    }
+}
+
+/// Everything that happens to a layer once it is drawn.
+priv fn finish(scene: Scene, l: Layer, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    if l.crop is .Some(c) {
+        tools.path.clear()
+        tools.path.rect(c.box.x0, c.box.y0, c.box.width(), c.box.height())
+        tools.raster.start(on.w, on.h, .NonZero)
+        tools.raster.fill(tools.path, on.place(c.at))
+        on.keep_covered(mut tools.raster)
+    }
+    if l.effect is .Some(n) { scene.effects[n.to_u64()].run(scene, mut on, mut tools, mut budget)? }
+    if l.clip is .Some(n) { cut(scene, n, mut on, mut tools, mut budget)? }
+    let next = l.mask
+    while next is .Some(n) {
+        let m = scene.masks[n.to_u64()]
+        budget.take_layer(on.w, on.h)?
+        let drawn = play(scene, m.part, Surface.new(on.x, on.y, on.w, on.h), mut tools, mut budget)?
+        on.veil(drawn, m)
+        budget.give_back(on.w, on.h)
+        next = m.also
+    }
+}
+
+/// `at`, for shapes that are drawn on this surface.
+fn Surface.place(s: Surface, at: Matrix) -> Matrix { Matrix.translate(-s.x.to_f32(), -s.y.to_f32()).times(at) }
+
+/// Clears what the raster does not cover.
+fn Surface.keep_covered(mut s: Surface, mut r: Raster) {
+    let w = s.w.to_u64()
+    let pixels = s.pixels.view_of_mut()
+    let done: u64 = 0
+    while r.next_row() {
+        let row = r.y.to_u64() * w
+        wipe(mut pixels, done * 4, row * 4)
+        let x = row
+        for run in r.runs {
+            let from = row + run.x.to_u64()
+            let to = from + run.len.to_u64()
+            wipe(mut pixels, x * 4, from * 4)
+            if run.alpha < 255 {
+                for i in from..to { std.bytes.store_u32_le_slice(mut pixels, i * 4, scale_pixel(std.bytes.load_u32_le(pixels, i * 4), run.alpha)) }
+            }
+            x = to
+        }
+        wipe(mut pixels, x * 4, (row + w) * 4)
+        done = row + w
+    }
+    wipe(mut pixels, done * 4, pixels.len)
+}
+
+/// Cuts a surface down to what a clip lets be seen.
+priv fn cut(scene: Scene, n: u32, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    let c = scene.clips[n.to_u64()]
+    if c.shapes.len() == 1 && c.shapes[0].clip is .None {
+        // What is left of the pixels takes no plane of its own.
+        let shape = c.shapes[0]
+        tools.raster.start(on.w, on.h, shape.rule)
+        tools.raster.fill(shape.path, on.place(shape.at))
+        on.keep_covered(mut tools.raster)
+    } else {
+        let cover = clip_cover(scene, c, on, mut tools, mut budget)?
+        let pixels = on.pixels.view_of_mut()
+        for i in 0..cover.len() {
+            if cover[i] == 255 { continue }
+            std.bytes.store_u32_le_slice(mut pixels, i * 4, scale_pixel(std.bytes.load_u32_le(pixels, i * 4), cover[i].to_u32()))
+        }
+        budget.give_back(on.w, on.h)
+    }
+    if c.also is .Some(more) { cut(scene, more, mut on, mut tools, mut budget)? }
+}
+
+/// How much of every pixel the shapes of a clip cover together. The caller gives the room for it back.
+priv fn clip_cover(scene: Scene, c: Clip, on: Surface, mut tools: Tools, mut budget: Budget) -> Vec<u8> fails { Refused } {
+    budget.take_layer(on.w, on.h)?
+    let w = on.w.to_u64()
+    let out = Vec.zeroed_u8(w * on.h.to_u64())
+    for shape in c.shapes {
+        let within: Vec<u8> = []
+        if shape.clip is .Some(n) {
+            let inner = scene.clips[n.to_u64()]
+            within = clip_cover(scene, inner, on, mut tools, mut budget)?
+            let next = inner.also
+            while next is .Some(n) {
+                let more = clip_cover(scene, scene.clips[n.to_u64()], on, mut tools, mut budget)?
+                for i in 0..within.len() { within[i] = times_byte(within[i], more[i]) }
+                budget.give_back(on.w, on.h)
+                next = scene.clips[n.to_u64()].also
+            }
+        }
+        tools.raster.start(on.w, on.h, shape.rule)
+        tools.raster.fill(shape.path, on.place(shape.at))
+        while tools.raster.next_row() {
+            let row = tools.raster.y.to_u64() * w
+            for run in tools.raster.runs {
+                for i in row + run.x.to_u64()..row + (run.x + run.len).to_u64() {
+                    let v = if within.is_empty() { run.alpha.to_u8() } else { times_byte(run.alpha.to_u8(), within[i]) }
+                    if v > out[i] { out[i] = v }
+                }
+            }
+        }
+        if shape.clip is .Some(_) { budget.give_back(on.w, on.h) }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn times_byte(a: u8, b: u8) -> u8 {
+    let v = a.to_u32() * b.to_u32() + 128
+    ((v + (v >> 8)) >> 8).to_u8()
+}
+
+/// Lets as much of every pixel through as `m`, drawn on `by`, says.
+@overflow(wrap)
+priv fn Surface.veil(mut s: Surface, by: Surface, m: Mask) {
+    let (x0, y0, x1, y1) = s.inside(.Some(m.area))
+    let w = s.w.to_u64()
+    let from = by.pixels.view_of()
+    let to = s.pixels.view_of_mut()
+    for y in 0..s.h.to_u64() {
+        let row = y * w * 4
+        if y < y0 || y >= y1 { wipe(mut to, row, row + w * 4); continue }
+        wipe(mut to, row, row + x0 * 4)
+        wipe(mut to, row + x1 * 4, row + w * 4)
+        for x in x0..x1 {
+            let at = row + x * 4
+            let px = std.bytes.load_u32_le(to, at)
+            if px == 0 { continue }
+            let q = std.bytes.load_u32_le(from, at)
+            let part = if m.alpha { q >> 24 } else {
+                // How bright it is, in 255ths of 255.
+                let sum = 54 * (q & 255) + 183 * ((q >> 8) & 255) + 18 * ((q >> 16) & 255) + 128
+                (sum + (sum >> 8)) >> 8
+            }
+            std.bytes.store_u32_le_slice(mut to, at, scale_pixel(px, part))
+        }
+    }
+}
+
+priv fn draw(scene: Scene, it: Drawing, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    if it.line_first { draw_line(scene, it, mut on, mut tools, mut budget)? }
+    if !(it.fill is .None) {
+        tools.raster.start(on.w, on.h, it.rule)
+        tools.raster.crisp = it.crisp
+        tools.raster.fill(it.path, on.place(it.at))
+        lay_ink(scene, it.fill, it.fill_opacity, mut on, mut tools, mut budget)?
+    }
+    if !it.line_first { draw_line(scene, it, mut on, mut tools, mut budget)? }
+}
+
+priv fn draw_line(scene: Scene, it: Drawing, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    if it.line is .None { return }
+    tools.raster.start(on.w, on.h, .NonZero)
+    tools.raster.crisp = it.crisp
+    let at = on.place(it.at)
+    if it.fixed {
+        let path = Path.new()
+        path.append(it.path, at)
+        tools.raster.stroke(mut tools.stroker, path, Matrix.identity(), it.how)
+    } else {
+        tools.raster.stroke(mut tools.stroker, it.path, at, it.how)
+    }
+    lay_ink(scene, it.line, it.line_opacity, mut on, mut tools, mut budget)?
+}
+
+/// Lays an ink over what the raster covers.
+priv fn lay_ink(scene: Scene, ink: Ink, opacity: f32, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    budget.take_paint(std.mem.replace(mut tools.painted, 0))?
+    match ink {
+        .None => {}
+        .Flat(c) => { on.lay_color(mut tools, pixel_of(fade(c, opacity))) }
+        .Shade { shade, table } => {
+            if opacity >= 1.0 { on.lay_shade(mut tools, shade, scene.tables[table.to_u64()].colors); return }
+            let colors = [scale_pixel(c, fade(255, opacity)) for c in scene.tables[table.to_u64()].colors]
+            on.lay_shade(mut tools, shade, colors)
+        }
+        .Tile(n) => {
+            let t = scene.tiles[n.to_u64()]
+            budget.take_layer(t.w, t.h)?
+            // The raster holds the shape, so the tile is drawn with tools of its own.
+            let others = Tools.new()
+            let made = play(scene, t.part, Surface.new(0, 0, t.w, t.h), mut others, mut budget)?
+            let s = Sampler { to: t.to, w: t.w, h: t.h, repeats: true }
+            on.lay_texels(mut tools, s, made.pixels, fade(255, opacity))
+            budget.give_back(t.w, t.h)
+        }
+    }
+}
+
+/// A pixel of a gradient or a picture takes about this many times as long as one of a plain colour.
+priv const SHADE_COST: u64 = 8
+
+/// Counts what the row that the raster is at takes.
+@inline
+priv fn Tools.count_row(mut t: Tools, cost: u64) {
+    let n = t.raster.runs.len()
+    if n == 0 { return }
+    let (a, b) = (t.raster.runs[0], t.raster.runs[n - 1])
+    t.painted += (b.x + b.len - a.x).to_u64() * cost
+}
+
+/// Lays a colour over what the raster covers.
+fn Surface.lay_color(mut s: Surface, mut tools: Tools, color: u32) {
+    if color == 0 { return }
+    let w = s.w.to_u64()
+    let pixels = s.pixels.view_of_mut()
+    while tools.raster.next_row() {
+        tools.count_row(1)
+        lay_runs(mut pixels, tools.raster.y.to_u64() * w, tools.raster.runs, color)
+    }
+}
+
+/// Lays a gradient over what the raster covers.
+fn Surface.lay_shade(mut s: Surface, mut tools: Tools, shade: Shade, table: [u32]) {
+    s.lay_rows(mut tools, 255) { x, y, mut out, n => shade.row(table, x, y, mut out, n) }
+}
+
+/// Lays a picture over what the raster covers.
+fn Surface.lay_texels(mut s: Surface, mut tools: Tools, from: Sampler, texels: [u8], opacity: u32) {
+    s.lay_rows(mut tools, opacity) { x, y, mut out, n => from.row(texels, x, y, mut out, n) }
+}
+
+/// Goes through the rows that the raster covers. `colors` works out the pixels from a place to the right.
+priv fn Surface.lay_rows(mut s: Surface, mut tools: Tools, opacity: u32, colors: |i32, i32, mut [u32], u64| -> ()) {
+    if opacity == 0 { return }
+    let w = s.w.to_u64()
+    let pixels = s.pixels.view_of_mut()
+    if tools.line.len() < w { tools.line = Vec.filled(w, 0) }
+    while tools.raster.next_row() {
+        tools.count_row(SHADE_COST)
+        let row = tools.raster.y.to_u64() * w
+        let i: u64 = 0
+        let n = tools.raster.runs.len()
+        while i < n {
+            // Runs that touch are worked out in one go.
+            let from = tools.raster.runs[i].x.to_u64()
+            let to = from
+            let j = i
+            while j < n && tools.raster.runs[j].x.to_u64() == to { to += tools.raster.runs[j].len.to_u64(); j += 1 }
+            colors(s.x + from.to_i32(), s.y + tools.raster.y.to_i32(), mut tools.line.view_of_mut(), to - from)
+            for k in i..j {
+                let run = tools.raster.runs[k]
+                let at = run.x.to_u64()
+                let alpha = if opacity == 255 { run.alpha } else { times_byte(run.alpha.to_u8(), opacity.to_u8()).to_u32() }
+                lay_row(mut pixels, row + at, tools.line.view_of()[at - from..at - from + run.len.to_u64()], alpha)
+            }
+            i = j
+        }
+    }
+}
+
+priv fn draw_placed(it: Placed, mut on: Surface, mut tools: Tools) {
+    tools.path.clear()
+    tools.path.rect(it.box.x0, it.box.y0, it.box.width(), it.box.height())
+    tools.raster.start(on.w, on.h, .NonZero)
+    tools.raster.fill(tools.path, on.place(it.at))
+    // One that is drawn much smaller than it is would otherwise show only some of its pixels.
+    let s = Sampler { to: it.to, w: it.w, h: it.h, repeats: false }
+    let made: Vec<u8> = []
+    let small = false
+    while s.to.stretch() >= 2.0 && (s.w > 1 || s.h > 1) {
+        let (next, w, h) = halved(if small { made.view_of() } else { it.pixels.view_of() }, s.w, s.h)
+        s.to = Matrix.scale(w.to_f32() / s.w.to_f32(), h.to_f32() / s.h.to_f32()).times(s.to)
+        s.w = w
+        s.h = h
+        made = next
+        small = true
+    }
+    on.lay_texels(mut tools, s, if small { made.view_of() } else { it.pixels.view_of() }, 255)
+}

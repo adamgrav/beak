@@ -1,0 +1,412 @@
+/// Filters: what is done to the pixels of a layer before it is laid down.
+namespace vector
+
+/// What a step works on.
+@derive(Copy, Eq)
+enum From {
+    /// The layer as it was drawn, or how opaque it is alone.
+    Layer
+    Alpha
+    /// What an earlier step made.
+    Step(u32)
+}
+
+@derive(Copy)
+enum Compose {
+    Over, In, Out, Atop, Xor, Lighter
+    Sum { both: f32, first: f32, second: f32, more: f32 }
+}
+
+enum Work {
+    Blur { from: From, x: f32, y: f32 }
+    Shadow { from: From, dx: f32, dy: f32, x: f32, y: f32, color: u32 }
+    Move { from: From, dx: f32, dy: f32 }
+    Flood(u32)
+    Recolor { from: From, by: [f32; 20] }
+    /// One table for every channel, as [[Doc.curves]] reads them.
+    Curve { from: From, tables: Vec<u8> }
+    Blend { top: From, below: From, how: Blend }
+    Compose { first: From, second: From, how: Compose }
+    Merge(Vec<From>)
+    Draw(Steps)
+}
+
+struct EffectStep {
+    work: Work
+    /// Colours are mixed as light, rather than as they are stored.
+    linear: bool
+    /// The last step that needs what this one makes.
+    last_use: u32
+}
+
+struct Effect {
+    steps: Vec<EffectStep>
+    /// Where it may draw, in pixels. None is as far as the steps carry it.
+    area: Option<Bounds>
+    /// How many pixels one unit of its numbers is.
+    sx: f32
+    sy: f32
+}
+
+priv const MOST_STEPS: u64 = 256
+
+/// How far the layer has to reach for the effect on `drawn`.
+fn Effect.reach_of(e: Effect, drawn: Option<Bounds>) -> Option<Bounds> {
+    if e.area is .Some(a) { return match drawn { .Some(d) => .Some(d.union(a)), .None => .Some(a) } }
+    let .Some(d) = drawn else { return .None }
+    let out = d
+    for s in e.steps {
+        match s.work {
+            .Blur { x, y, .. } => { out = grown_by(out, x * e.sx * 3.0, y * e.sy * 3.0) }
+            .Shadow { dx, dy, x, y, .. } => {
+                let (mx, my) = (dx * e.sx, dy * e.sy)
+                let moved = Bounds { x0: out.x0 + mx, y0: out.y0 + my, x1: out.x1 + mx, y1: out.y1 + my }
+                out = out.union(grown_by(moved, x * e.sx * 3.0, y * e.sy * 3.0))
+            }
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+priv fn grown_by(b: Bounds, x: f32, y: f32) -> Bounds {
+    Bounds { x0: b.x0 - x - 1.0, y0: b.y0 - y - 1.0, x1: b.x1 + x + 1.0, y1: b.y1 + y + 1.0 }
+}
+
+/// Reads a `filter`: the name of an element, or a list of functions.
+fn Maker.make_effect(mut o: Maker, s: Source, value: Span, on: OpenLayer) -> Option<u32> needs { CoreText } fails { Refused } {
+    let d = s.doc
+    let sx = std.f32.sqrt(on.at.a * on.at.a + on.at.b * on.at.b)
+    let sy = std.f32.sqrt(on.at.c * on.at.c + on.at.d * on.at.d)
+    let e = Effect { steps: [], area: .None, sx, sy }
+    if link_of(d, value) is .Some(link) {
+        let id = s.find_tag(link.id, .Filter)
+        if id == NONE { return .None }
+        o.budget.take_reference(1)?
+        if !o.enter(s, id)? { return .None }
+        o.read_filter(s, id, on, mut e)?
+        o.leave()
+    } else {
+        read_functions(d.of(value), on.color, mut o.budget, mut e)?
+    }
+    if e.steps.is_empty() { return .None }
+    e.find_last_uses()
+    o.scene.effects.push(e)
+    .Some((o.scene.effects.len() - 1).to_u32())
+}
+
+priv fn Effect.find_last_uses(mut e: Effect) {
+    for i in 0..e.steps.len() {
+        let used: Vec<From> = match e.steps[i].work {
+            .Blur { from, .. } | .Shadow { from, .. } | .Move { from, .. } | .Recolor { from, .. } | .Curve { from, .. } => [from]
+            .Blend { top, below, .. } => [top, below]
+            .Compose { first, second, .. } => [first, second]
+            .Merge(all) => all.clone()
+            .Flood(_) | .Draw(_) => []
+        }
+        for u in used { if u is .Step(n) { e.steps[n.to_u64()].last_use = i.to_u32() } }
+    }
+}
+
+/// The names that steps gave to what they made, for the ones behind them.
+@derive(Copy)
+priv struct Result { name: Span, step: u32 }
+
+priv fn from_of(d: Doc, id: u32, name: str, results: Vec<Result>, made: u64) -> From {
+    let before: From = if made == 0 { .Layer } else { .Step((made - 1).to_u32()) }
+    let .Some(v) = d.attr_span(id, .Svg, name) else { return before }
+    match d.of(d.trim(v)) {
+        "" => before
+        "SourceGraphic" => .Layer
+        "SourceAlpha" => .Alpha
+        word => {
+            let i = results.len()
+            while i > 0 {
+                i -= 1
+                if d.of(results[i].name) == word { return .Step(results[i].step) }
+            }
+            before
+        }
+    }
+}
+
+fn Doc.number_of(d: Doc, id: u32, name: str, or: f32) -> f32 {
+    match d.attr(id, name) { .Some(v) => whole_number(v) ?? or, .None => or }
+}
+
+/// The two numbers of a `stdDeviation`.
+priv fn deviation_of(d: Doc, id: u32, or: f32) -> (f32, f32) {
+    let v = d.attr(id, "stdDeviation") ?? ""
+    let at: u64 = 0
+    let x = next_number(v, mut at) ?? or
+    let y = next_number(v, mut at) ?? x
+    (x.max(0.0), y.max(0.0))
+}
+
+priv fn Maker.read_filter(mut o: Maker, s: Source, id: u32, on: OpenLayer, mut e: Effect) needs { CoreText } fails { Refused } {
+    let d = s.doc
+    let f: Tag = .Filter
+    let line = s.line_of(id)?
+    let box = on.box ?? Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let in_box = s.in_box(line, f, f, "filterUnits", true)
+    let least = Length { value: -0.1, unit: .Percent }
+    let most = Length { value: 1.2, unit: .Percent }
+    let area = region_of(
+        s.first_length(line, f, "x") ?? least, s.first_length(line, f, "y") ?? least
+        s.first_length(line, f, "width") ?? most, s.first_length(line, f, "height") ?? most
+        box, in_box, on.view, on.size
+    )
+    if area is .Some(a) { e.area = .Some(on.at.apply_bounds(a)) }
+    if s.in_box(line, f, f, "primitiveUnits", false) && on.box is .Some(_) {
+        e.sx *= box.width()
+        e.sy *= box.height()
+    }
+    let holder = NONE
+    for n in line { if holder == NONE && d.node(n).tag == f && d.has_elements(n) { holder = n } }
+    if holder == NONE { return }
+    let light = match s.first_attr(line, f, f, "color-interpolation-filters") { .Some(v) => !is_srgb(d.of(v)), .None => true }
+    let chain = d.chain(holder)
+    let results: Vec<Result> = []
+    let next = d.node(holder).first
+    let entries: u64 = 0
+    while next != NONE {
+        let step = next
+        next = d.node(step).next
+        if d.node(step).space != .Svg || !(d.of(d.node(step).name)).starts_with("fe") { continue }
+        entries += 1
+        if entries > MOST_STEPS { fail refused("A filter of the picture has too many steps") }
+        o.budget.take_nodes(1)?
+        o.budget.take_reference(1)?
+        chain.push(step)
+        s.sheet.resolve(d, chain, mut o.matching, mut o.budget, mut o.props)?
+        chain.truncate(chain.len() - 1)
+        let linear = match o.props.get(.ColorInterpolationFilters) { .Some(v) => !is_srgb(d.of(v)), .None => light }
+        let .Some(work) = o.read_step(s, step, on, area, results, e.steps.len(), mut entries)? else { continue }
+        if d.attr_span(step, .Svg, "result") is .Some(v) {
+            let name = d.trim(v)
+            if !name.is_empty() { results.push(Result { name, step: e.steps.len().to_u32() }) }
+        }
+        e.steps.push(EffectStep { work: move work, linear, last_use: 0 })
+    }
+}
+
+priv fn is_srgb(s: str) -> bool { std.text.eq_ignore_ascii_case(std.text.trim_view(s), "sRGB") }
+
+priv fn Maker.flood_color(o: Maker, d: Doc, current: u32) -> u32 {
+    let color: u32 = match o.props.get(.FloodColor) { .Some(v) => color_of(d.of(v), current) ?? 0xff, .None => 0xff }
+    let opacity: f32 = match o.props.get(.FloodOpacity) { .Some(v) => opacity_of(d.of(v)) ?? 1.0, .None => 1.0 }
+    fade(color, opacity)
+}
+
+priv fn Maker.read_step(
+    mut o: Maker, s: Source, id: u32, on: OpenLayer, area: Option<Bounds>, results: Vec<Result>, made: u64, mut entries: u64
+) -> Option<Work> needs { CoreText } fails { Refused } {
+    let d = s.doc
+    let from = from_of(d, id, "in", results, made)
+    match d.of(d.node(id).name) {
+        "feGaussianBlur" => {
+            let (x, y) = deviation_of(d, id, 0.0)
+            .Some(.Blur { from, x, y })
+        }
+        "feDropShadow" => {
+            let (x, y) = deviation_of(d, id, 2.0)
+            .Some(.Shadow { from, dx: d.number_of(id, "dx", 2.0), dy: d.number_of(id, "dy", 2.0), x, y, color: o.flood_color(d, on.color) })
+        }
+        "feOffset" => .Some(.Move { from, dx: d.number_of(id, "dx", 0.0), dy: d.number_of(id, "dy", 0.0) })
+        "feFlood" => .Some(.Flood(o.flood_color(d, on.color)))
+        "feColorMatrix" => .Some(.Recolor { from, by: colors_by(d, id) })
+        "feComponentTransfer" => .Some(.Curve { from, tables: d.curves(id) })
+        "feBlend" => .Some(.Blend { top: from, below: from_of(d, id, "in2", results, made), how: blend_of(std.text.trim_view(d.attr(id, "mode") ?? "")) })
+        "feComposite" => {
+            let how: Compose = match std.text.trim_view(d.attr(id, "operator") ?? "") {
+                "in" => .In
+                "out" => .Out
+                "atop" => .Atop
+                "xor" => .Xor
+                "lighter" => .Lighter
+                "arithmetic" => .Sum {
+                    both: d.number_of(id, "k1", 0.0), first: d.number_of(id, "k2", 0.0)
+                    second: d.number_of(id, "k3", 0.0), more: d.number_of(id, "k4", 0.0)
+                }
+                _ => .Over
+            }
+            .Some(.Compose { first: from, second: from_of(d, id, "in2", results, made), how })
+        }
+        "feMerge" => {
+            let all: Vec<From> = []
+            let at = d.node(id).first
+            while at != NONE {
+                if !d.is_text(at) && d.of(d.node(at).name) == "feMergeNode" {
+                    entries += 1
+                    if entries > MOST_STEPS { fail refused("A filter of the picture has too many steps") }
+                    o.budget.take_nodes(1)?
+                    all.push(from_of(d, at, "in", results, made))
+                }
+                at = d.node(at).next
+            }
+            .Some(.Merge(move all))
+        }
+        "feImage" => .Some(.Draw(o.draw_for_step(s, id, on, area)?))
+        _ => .None
+    }
+}
+
+/// The picture that an `feImage` brings in: an element of the file, or one that the file holds.
+priv fn Maker.draw_for_step(mut o: Maker, s: Source, id: u32, on: OpenLayer, area: Option<Bounds>) -> Steps needs { CoreText } fails { Refused } {
+    let d = s.doc
+    let begun = o.begin_part()
+    let set = Setting { at: on.at, view: on.view, style: Style { color: on.color }, above: Local {}, depth: 1 }
+    let to = s.target(id)
+    if to != NONE {
+        o.budget.take_reference(1)?
+        if o.enter(s, to)? {
+            o.draw_used(s, to, set)?
+            o.leave()
+        }
+    } else if d.href(id) is .Some(url) {
+        let frame = area ?? Bounds { x0: 0.0, y0: 0.0, x1: on.view.w, y1: on.view.h }
+        let x = d.length(id, "x", on.view.w, on.size, frame.x0)
+        let y = d.length(id, "y", on.view.h, on.size, frame.y0)
+        let w = d.length(id, "width", on.view.w, on.size, frame.width())
+        let h = d.length(id, "height", on.view.h, on.size, frame.height())
+        let fit = match d.attr(id, "preserveAspectRatio") { .Some(p) => fit_of(p), .None => Fit {} }
+        if is_frame(x, y, w, h) { o.draw_held(s, d.of(url), set, x, y, Size { w, h }, fit)? }
+    }
+    o.end_part(begun)
+}
+
+priv fn same_colors() -> [f32; 20] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+}
+
+/// How bright red, green and blue look.
+priv const RED: f32 = 0.213
+priv const GREEN: f32 = 0.715
+priv const BLUE: f32 = 0.072
+
+fn saturated(by: f32) -> [f32; 20] {
+    let rest = 1.0 - by
+    [
+        RED * rest + by, GREEN * rest, BLUE * rest, 0.0, 0.0
+        RED * rest, GREEN * rest + by, BLUE * rest, 0.0, 0.0
+        RED * rest, GREEN * rest, BLUE * rest + by, 0.0, 0.0
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+}
+
+/// Turns the hue by an angle in degrees.
+fn turned_hue(by: f32) -> [f32; 20] {
+    let (s, c) = std.f32.sin_cos(by * std.f32.PI / 180.0)
+    [
+        RED + c * 0.787 - s * RED, GREEN - c * GREEN - s * GREEN, BLUE - c * BLUE + s * 0.928, 0.0, 0.0
+        RED - c * RED + s * 0.143, GREEN + c * 0.285 + s * 0.140, BLUE - c * BLUE - s * 0.283, 0.0, 0.0
+        RED - c * RED - s * 0.787, GREEN - c * GREEN + s * GREEN, BLUE + c * 0.928 + s * BLUE, 0.0, 0.0
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+}
+
+priv fn colors_by(d: Doc, id: u32) -> [f32; 20] {
+    let values = d.attr(id, "values") ?? ""
+    let at: u64 = 0
+    match std.text.trim_view(d.attr(id, "type") ?? "") {
+        "saturate" => saturated(next_number(values, mut at) ?? 1.0)
+        "hueRotate" => turned_hue(next_number(values, mut at) ?? 0.0)
+        "luminanceToAlpha" => {
+            let m: [f32; 20] = [0.0; 20]
+            m[15] = 0.2126
+            m[16] = 0.7152
+            m[17] = 0.0722
+            m
+        }
+        _ => {
+            let m: [f32; 20] = [0.0; 20]
+            for i in 0u64..20u64 {
+                let .Some(v) = next_number(values, mut at) else { return same_colors() }
+                m[i] = v
+            }
+            m
+        }
+    }
+}
+
+/// Reads `blur(2px) drop-shadow(1px 1px 2px red)` and the like. Functions that are not known do nothing.
+priv fn read_functions(value: str, current: u32, mut budget: Budget, mut e: Effect) fails { Refused } {
+    let b: [u8] = value
+    let i: u64 = 0
+    while true {
+        let open = std.bytes.find_byte(b, i, b.len, 40)
+        if open >= b.len { return }
+        let end = open + 1
+        let depth: u64 = 1
+        while end < b.len {
+            if b[end] == 40 { depth += 1 }
+            if b[end] == 41 { depth -= 1 }
+            if depth == 0 { break }
+            end += 1
+        }
+        if end >= b.len { return }
+        budget.take_reference(1)?
+        if e.steps.len() >= MOST_STEPS { fail refused("A filter of the picture has too many steps") }
+        let n = e.steps.len()
+        let from: From = if n == 0 { .Layer } else { .Step((n - 1).to_u32()) }
+        if function_of(cut_of(value, trimmed(b, i, open)), cut_of(value, trimmed(b, open + 1, end)), from, current) is .Some(work) {
+            e.steps.push(EffectStep { work: move work, linear: false, last_use: 0 })
+        }
+        i = end + 1
+    }
+}
+
+priv fn function_of(name: str, inside: str, from: From, current: u32) -> Option<Work> {
+    let low = std.text.ascii_lower_str(name)
+    match low {
+        "blur" => {
+            let r = match length_of(inside) { .Some(l) => l.px(0.0, 12.0).max(0.0), .None => 0.0 }
+            .Some(.Blur { from, x: r, y: r })
+        }
+        "opacity" => {
+            let by = same_colors()
+            by[18] = opacity_of(inside) ?? 1.0
+            .Some(.Recolor { from, by })
+        }
+        "grayscale" => .Some(.Recolor { from, by: saturated(1.0 - (opacity_of(inside) ?? 1.0)) })
+        "saturate" => .Some(.Recolor { from, by: saturated(amount_of(inside)) })
+        "brightness" => {
+            let v = amount_of(inside)
+            let by = same_colors()
+            by[0] = v
+            by[6] = v
+            by[12] = v
+            .Some(.Recolor { from, by })
+        }
+        "drop-shadow" => .Some(shadow_of(inside, from, current))
+        _ => .None
+    }
+}
+
+/// A number or a percentage that may be more than 1.
+priv fn amount_of(s: str) -> f32 {
+    match length_of(s) { .Some(l) => if l.unit is .Number || l.unit is .Percent { l.value.max(0.0) } else { 1.0 }, .None => 1.0 }
+}
+
+priv fn shadow_of(inside: str, from: From, current: u32) -> Work {
+    let b: [u8] = inside
+    let sizes: Vec<f32> = []
+    let color = current
+    let i = skip_space(b, 0)
+    while i < b.len {
+        // A colour may hold white space between its brackets.
+        let start = i
+        let depth: u64 = 0
+        while i < b.len && (depth > 0 || !is_space(b[i])) {
+            if b[i] == 40 { depth += 1 }
+            if b[i] == 41 && depth > 0 { depth -= 1 }
+            i += 1
+        }
+        let word = inside[start..i]
+        if length_of(word) is .Some(l) { sizes.push(l.px(0.0, 12.0)) } else if color_of(word, current) is .Some(c) { color = c }
+        i = skip_space(b, i)
+    }
+    while sizes.len() < 3 { sizes.push(0.0) }
+    let r = sizes[2].max(0.0)
+    .Shadow { from, dx: sizes[0], dy: sizes[1], x: r, y: r, color }
+}
