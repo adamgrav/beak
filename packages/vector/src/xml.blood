@@ -1,0 +1,126 @@
+/// The tree of an SVG file.
+namespace vector
+
+/// Why a picture could not be made.
+pub struct Refused { pub why: str }
+
+fn refused(why: str) -> Refused { Refused { why: why.clone() } }
+
+/// A piece of the text that a document keeps.
+@derive(Copy, Eq)
+struct Span { from: u32 = 0, to: u32 = 0 }
+
+fn Span.is_empty(s: Span) -> bool { s.to <= s.from }
+
+/// No node.
+const NONE: u32 = 0xffff_ffff
+
+/// What a name with a prefix belongs to.
+@derive(Copy, Eq)
+enum Space { Svg, Xlink, Xml, Other }
+
+/// A node: an element, or text when `tag` says so.
+@derive(Copy)
+struct Node {
+    tag: Tag
+    space: Space
+    /// The name of an element, or the characters of a text.
+    name: Span
+    attrs: u32
+    attrs_end: u32
+    parent: u32
+    first: u32 = NONE
+    last: u32 = NONE
+    next: u32 = NONE
+    prev: u32 = NONE
+}
+
+@derive(Copy)
+struct Attr {
+    space: Space
+    name: Span
+    value: Span
+    /// The property it sets, when it presents one.
+    prop: Option<Prop>
+}
+
+/// A document without its comments and declarations. Nodes come in the order they stand in.
+struct Doc {
+    /// The source, and behind it everything that was made from it: text without entities, style sheets, words.
+    text: str
+    nodes: Vec<Node>
+    attrs: Vec<Attr>
+    root: u32
+}
+
+@inline
+fn Doc.of(d: Doc, s: Span) -> view str { d.text[s.from.to_u64()..s.to.to_u64()] }
+
+@inline
+fn Doc.node(d: Doc, id: u32) -> Node { d.nodes[id.to_u64()] }
+
+@inline
+fn Doc.is_text(d: Doc, id: u32) -> bool { d.nodes[id.to_u64()].tag is .Characters }
+
+/// The attribute `name` that has no prefix.
+fn Doc.attr(d: Doc, id: u32, name: str) -> Option<view str> {
+    match d.attr_span(id, .Svg, name) { .Some(s) => .Some(d.of(s)), .None => .None }
+}
+
+fn Doc.attr_span(d: Doc, id: u32, space: Space, name: str) -> Option<Span> {
+    let node = d.nodes[id.to_u64()]
+    for i in node.attrs.to_u64()..node.attrs_end.to_u64() {
+        let a = d.attrs[i]
+        if a.space == space && d.of(a.name) == name { return .Some(a.value) }
+    }
+    .None
+}
+
+/// Where an element points, with or without the prefix that this once needed.
+fn Doc.href(d: Doc, id: u32) -> Option<Span> {
+    let plain = d.attr_span(id, .Svg, "href")
+    if plain is .Some(_) { return plain }
+    d.attr_span(id, .Xlink, "href")
+}
+
+/// Appends the characters of everything below `id` to `out`, unless they are more than `limit`.
+fn Doc.words(d: Doc, id: u32, limit: u64, mut out: str) -> bool {
+    let start = out.len
+    let at = d.node(id).first
+    while at != NONE {
+        let n = d.node(at)
+        if n.tag is .Characters {
+            let more = d.of(n.name)
+            if out.len - start + more.len > limit { return false }
+            out.push(more)
+        }
+        at = d.after(at, id, true)
+    }
+    true
+}
+
+/// The node that follows `at` within `top`, going into `at` when `into`.
+fn Doc.after(d: Doc, at: u32, top: u32, into: bool) -> u32 {
+    let n = d.node(at)
+    if into && n.first != NONE { return n.first }
+    let i = at
+    while i != top && i != NONE {
+        let here = d.node(i)
+        if here.next != NONE { return here.next }
+        i = here.parent
+    }
+    NONE
+}
+
+/// The element before or after `id` among its siblings.
+fn Doc.prev_element(d: Doc, id: u32) -> u32 {
+    let i = d.node(id).prev
+    while i != NONE && d.is_text(i) { i = d.node(i).prev }
+    i
+}
+
+fn Doc.next_element(d: Doc, id: u32) -> u32 {
+    let i = d.node(id).next
+    while i != NONE && d.is_text(i) { i = d.node(i).next }
+    i
+}
