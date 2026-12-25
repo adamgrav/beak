@@ -1,0 +1,160 @@
+/// Pictures inside of a file. Only those that the file holds itself, as `data:` addresses, are shown; nothing is ever
+/// fetched or opened.
+namespace vector
+
+/// What an address holds.
+priv struct Held { svg: bool, bytes: Vec<u8> }
+
+priv fn held_in(url: str) -> Option<Held> fails { Refused } {
+    held_at(url, skip_space(url, 0))?
+}
+
+priv fn held_at(t: str, start: u64) -> Option<Held> fails { Refused } {
+    if t.len < start + 5 || !std.text.eq_ignore_ascii_case(t[start..start + 5], "data:") { return .None }
+    let comma = std.bytes.find_byte(t, start + 5, t.len, 44)
+    if comma >= t.len { return .None }
+    let base64 = false
+    let svg = false
+    let raster = false
+    let first = true
+    let from = start + 5
+    while from <= comma {
+        let end = std.bytes.find_byte(t, from, comma, 59)
+        let word = lower_word(t, trimmed(t, from, end))
+        if word == "base64" { base64 = true } else if first {
+            svg = word == "image/svg+xml"
+            // Without a kind it may be one of the others, which show what they are by themselves.
+            raster = word == "" || word == "text/plain" || word == "image/png" || word == "image/jpeg" || word == "image/jpg"
+                || word == "image/gif" || word == "image/webp"
+        }
+        first = false
+        from = end + 1
+    }
+    if !svg && !raster { return .None }
+    let most = if svg { MOST_INNER_BYTES } else { MOST_BYTES }
+    if t.len - comma > most * 4 { fail refused("A picture inside of the picture is too large") }
+    let bytes = if base64 { from_base64(t[comma + 1..t.len]) } else { from_percent(t[comma + 1..t.len]) }
+    if bytes.len() > most { fail refused("A picture inside of the picture is too large") }
+    .Some(Held { svg, bytes })
+}
+
+priv fn lower_word(t: str, s: Span) -> str {
+    let word = cut_of(t, s).to_owned()
+    std.text.ascii_lower_str(word)
+}
+
+/// Reads base64 in either of its alphabets, with white space anywhere. Empty if it is anything else.
+priv fn from_base64(s: str) -> Vec<u8> {
+    let clean: Vec<u8> = Vec.with_capacity(s.len)
+    let b: [u8] = s
+    for c in b {
+        if is_space(c) { continue }
+        clean.push(if c == 45 { 43 } else if c == 95 { 47 } else { c })
+    }
+    std.enc.base64_decode_vec_with(clean.view_of(), .StandardNoPad, .Lenient) catch { _ => return [] }
+}
+
+priv fn from_percent(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 37 && i + 2 < b.len && digit_of(b[i + 1]) < 16 && digit_of(b[i + 2]) < 16 {
+            out.push(digit_of(b[i + 1]) * 16 + digit_of(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// Decodes a raster picture. None if it cannot be read, in which case the rest of the file is still worth showing.
+priv fn Maker.decode(mut o: Maker, bytes: [u8]) -> Option<image.Image> fails { Refused } {
+    let caps = image.Caps.default()
+    let .Some(head) = image.probe(bytes, caps) else { return .None }
+    match head.format { .Png | .Jpeg | .Gif | .Webp => {}, _ => { return .None } }
+    o.budget.take_layer(head.w, head.h)?
+    let made = image.decode(bytes, caps) catch { _ => return .None }
+    make_premultiplied(mut made.pixels.view_of_mut())
+    .Some(made)
+}
+
+/// What an address stands for, laid out at its own size.
+fn Maker.draw_image(mut o: Maker, s: Source, id: u32, set: Setting) fails { Refused } {
+    let d = s.doc
+    let .Some(url) = d.href(id) else { return }
+    let em = set.style.size
+    let (x, y) = (d.length(id, "x", set.view.w, em, 0.0), d.length(id, "y", set.view.h, em, 0.0))
+    let (w, h) = (d.length(id, "width", set.view.w, em, -1.0), d.length(id, "height", set.view.h, em, -1.0))
+    let fit = match d.attr(id, "preserveAspectRatio") { .Some(p) => fit_of(p), .None => Fit {} }
+    if w == 0.0 || h == 0.0 { return }
+    o.draw_held(s, d.of(url), set, x, y, Size { w, h }, fit)?
+}
+
+/// Draws what the address `url` holds into the frame at (`x`, `y`). A side of `size` below 0 is as long as the
+/// picture says.
+fn Maker.draw_held(
+    mut o: Maker, s: Source, url: str, set: Setting, x: f32, y: f32, size: Size, fit: Fit
+) fails { Refused } {
+    let .Some(held) = held_in(url)? else { return }
+    if held.svg { o.draw_inner(s, held.bytes.view_of(), set, x, y, size, fit)?; return }
+    let .Some(made) = o.decode(held.bytes.view_of())? else { return }
+    let own = Size { w: made.w.to_f32(), h: made.h.to_f32() }
+    let frame = whole_size(size, own)
+    if !is_frame(x, y, frame.w, frame.h) { return }
+    let place = View { x: 0.0, y: 0.0, w: own.w, h: own.h }.into_frame(x, y, frame, fit)
+    let .Some(to) = set.at.times(place).inverse() else { return }
+    // It may leave some of its frame free, or be cut off by it.
+    let whole = place.apply_bounds(Bounds { x0: 0.0, y0: 0.0, x1: own.w, y1: own.h })
+    let .Some(box) = whole.intersect(Bounds { x0: x, y0: y, x1: x + frame.w, y1: y + frame.h }) else { return }
+    o.note(set.at, box, box)
+    let (w, h) = (made.w, made.h)
+    o.scene.images.push(Placed { pixels: made.pixels, w, h, box, at: set.at, to })
+    o.scene.ops.push(.Image((o.scene.images.len() - 1).to_u32()))
+}
+
+/// The sides that are given, and the others in the shape of `own`.
+priv fn whole_size(given: Size, own: Size) -> Size {
+    if given.w < 0.0 && given.h < 0.0 { return own }
+    if given.w < 0.0 { return Size { w: given.h * own.w / own.h, h: given.h } }
+    if given.h < 0.0 { return Size { w: given.w, h: given.w * own.h / own.w } }
+    given
+}
+
+priv fn Maker.draw_inner(
+    mut o: Maker, s: Source, bytes: [u8], set: Setting, x: f32, y: f32, size: Size, fit: Fit
+) fails { Refused } {
+    if s.inside >= MOST_INNER_DEPTH { return }
+    o.budget.take_inner()?
+    let text = text_of(bytes, MOST_INNER_BYTES)?
+    let file = o.files
+    o.files += 1
+    let inner = Source.read(text, MOST_INNER_BYTES, MOST_INNER_NESTING, file, s.inside + 1, mut o.budget)?
+    let .Some(own) = inner.doc.frame() else { return }
+    let frame = whole_size(size, own.size)
+    if !is_frame(x, y, frame.w, frame.h) { return }
+    let place = View { x: 0.0, y: 0.0, w: own.size.w, h: own.size.h }.into_frame(x, y, frame, fit)
+    let at = set.at.times(place).times(own.into(own.size))
+    if !at.is_finite() || !o.enter(inner, inner.doc.root)? { return }
+    let box = Bounds { x0: x, y0: y, x1: x + frame.w, y1: y + frame.h }
+    o.push_layer(set.at, set.view, set.style, Local {}, .Some(Crop { box, at: set.at }))
+    o.draw_file(inner, at, own.space(), 0xff)?
+    o.pop_layer(inner)?
+    o.leave()
+}
+
+/// The text of a file, which may be packed with gzip.
+fn text_of(bytes: [u8], most: u64) -> str fails { Refused } {
+    if bytes.len >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let plain = std.compress.gzip.decompress(bytes, most) catch { _ => fail refused("The picture is packed in a way that cannot be read") }
+        return plain_text(plain.view_of())?
+    }
+    plain_text(bytes)?
+}
+
+priv fn plain_text(bytes: [u8]) -> str fails { Refused } {
+    if bytes.len > MOST_BYTES { fail refused("The picture is too large") }
+    std.text.from_utf8_slice(bytes) catch { _ => fail refused("The picture is not in UTF-8") }
+}

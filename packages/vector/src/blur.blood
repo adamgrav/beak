@@ -1,0 +1,101 @@
+/// Blurring: three passes of a running mean, which come so close to a bell curve that no eye tells them apart.
+namespace vector
+
+/// The widest mean. Beyond that a picture is one colour anyway.
+priv const WIDEST: u64 = 512
+
+/// How many pixels the mean of each pass takes in for a deviation of `by` pixels.
+priv fn width_of(by: f32, whole: u64) -> u64 {
+    if !(by > 0.0) || whole <= 1 { return 1 }
+    // 3 * sqrt(2 * pi) / 4
+    let d = std.f32.floor((by * 1.8799712 + 0.5).min(WIDEST.to_f32()))
+    if d <= 1.0 { return 1 }
+    std.num.min(d.to_u64(), whole * 2)
+}
+
+/// Blurs premultiplied pixels in place.
+fn blur(mut pixels: Vec<u8>, w: u32, h: u32, across: f32, down: f32) {
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    let dx = width_of(across, wide)
+    let dy = width_of(down, high)
+    if dx <= 1 && dy <= 1 { return }
+    // Rows are blurred and turned into columns, so that both ways run along memory.
+    let turned = Vec.zeroed_u8(pixels.len())
+    if dx > 1 {
+        blur_rows(mut pixels.view_of_mut(), wide, high, dx)
+    }
+    if dy > 1 {
+        turn(pixels.view_of(), wide, high, mut turned.view_of_mut())
+        blur_rows(mut turned.view_of_mut(), high, wide, dy)
+        turn(turned.view_of(), high, wide, mut pixels.view_of_mut())
+    }
+}
+
+/// Swaps rows and columns, a few at a time to stay within what the caches hold.
+@overflow(wrap)
+priv fn turn(from: [u8], w: u64, h: u64, mut to: [u8]) {
+    let y: u64 = 0
+    while y < h {
+        let bottom = std.num.min(y + 16, h)
+        for x in 0..w {
+            for j in y..bottom {
+                std.bytes.store_u32_le_slice(mut to, (x * h + j) * 4, std.bytes.load_u32_le(from, (j * w + x) * 4))
+            }
+        }
+        y = bottom
+    }
+}
+
+priv fn blur_rows(mut pixels: [u8], w: u64, h: u64, d: u64) {
+    let half = d / 2
+    // An even width leans to one side in the first pass, back in the second, and is one wider in the third.
+    let (a, b, c): ((u64, u64), (u64, u64), (u64, u64)) = if d % 2 == 1 {
+        ((half, half), (half, half), (half, half))
+    } else {
+        ((half, half - 1), (half - 1, half), (half, half))
+    }
+    let one: Vec<u32> = Vec.filled(w, 0)
+    let two: Vec<u32> = Vec.filled(w, 0)
+    for y in 0..h {
+        let from = y * w * 4
+        let any: u32 = 0
+        for x in 0..w {
+            let px = std.bytes.load_u32_le(pixels, from + x * 4)
+            one[x] = px
+            any |= px
+        }
+        if any == 0 { continue }
+        mean(one.view_of(), mut two.view_of_mut(), a.0, a.1)
+        mean(two.view_of(), mut one.view_of_mut(), b.0, b.1)
+        mean(one.view_of(), mut two.view_of_mut(), c.0, c.1)
+        for x in 0..w { std.bytes.store_u32_le_slice(mut pixels, from + x * 4, two[x]) }
+    }
+}
+
+/// Sets every pixel to the mean of itself, the `left` before it and the `right` after it. Beyond the ends all is clear.
+@overflow(wrap)
+priv fn mean(from: [u32], mut to: [u32], left: u64, right: u64) {
+    let n = from.len
+    let k = left + right + 1
+    // Rounded up, it divides every sum that can come up exactly.
+    let by = ((1u64 << 32) + k - 1) / k
+    let half = k / 2
+    // Two sums share a number, as they are far from reaching into each other: red and blue, green and alpha.
+    let (rb, ga): (u64, u64) = (0, 0)
+    for i in 0..std.num.min(right, n) { rb += spread(from[i]); ga += spread(from[i] >> 8) }
+    for x in 0..n {
+        if x + right < n { let p = from[x + right]; rb += spread(p); ga += spread(p >> 8) }
+        if x > left { let p = from[x - left - 1]; rb -= spread(p); ga -= spread(p >> 8) }
+        if (rb | ga) == 0 { to[x] = 0; continue }
+        let r = (((rb & 0xffff_ffff) + half) * by) >> 32
+        let b = (((rb >> 32) + half) * by) >> 32
+        let g = (((ga & 0xffff_ffff) + half) * by) >> 32
+        let a = (((ga >> 32) + half) * by) >> 32
+        to[x] = (r | (g << 8) | (b << 16) | (a << 24)).to_u32()
+    }
+}
+
+/// The first and the third byte, each in half of a number.
+@inline(always)
+@overflow(wrap)
+priv fn spread(p: u32) -> u64 { (p & 255).to_u64() | (((p >> 16) & 255).to_u64() << 32) }

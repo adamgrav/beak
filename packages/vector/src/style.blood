@@ -1,0 +1,279 @@
+/// What an element looks like, once everything that is set for it has been taken into account.
+namespace vector
+
+@derive(Copy, Eq)
+enum Anchor { Start, Middle, End }
+
+/// Which line through the letters lies on the point that a text is drawn at.
+@derive(Copy, Eq)
+enum Baseline { Letters, Middle, Hanging, Top, Bottom, Mathematical }
+
+/// The part that children take over from their parent.
+@derive(Copy)
+struct Style {
+    color: u32
+    fill: Paint = .Color(0xff)
+    fill_opacity: f32 = 1.0
+    fill_rule: Rule = .NonZero
+    /// The same for a shape that is part of a clip.
+    clip_rule: Rule = .NonZero
+    stroke: Paint = .None
+    stroke_opacity: f32 = 1.0
+    stroke_width: f32 = 1.0
+    cap: Cap = .Butt
+    join: Join = .Miter
+    miter: f32 = 4.0
+    /// The list as it is written. Few shapes have one, so it is read when a line is drawn.
+    dashes: Span = Span {}
+    dash_offset: f32 = 0.0
+    visible: bool = true
+    stroke_first: bool = false
+    crisp: bool = false
+    /// The names of markers.
+    marker_start: Span = Span {}
+    marker_mid: Span = Span {}
+    marker_end: Span = Span {}
+    family: Span = Span {}
+    size: f32 = 12.0
+    weight: u32 = 400
+    italic: bool = false
+    anchor: Anchor = .Start
+    baseline: Baseline = .Letters
+    spacing: f32 = 0.0
+    keep_space: bool = false
+}
+
+/// The part that belongs to the element alone.
+@derive(Copy)
+struct Local {
+    opacity: f32 = 1.0
+    blend: Blend = .Normal
+    hidden: bool = false
+    /// The outline keeps its width however large it is drawn.
+    fixed_stroke: bool = false
+    /// Names, and the whole of `filter`.
+    clip: Span = Span {}
+    mask: Span = Span {}
+    filter: Span = Span {}
+}
+
+/// Whether the element has to be drawn on its own before it is laid over what is there.
+fn Local.is_apart(l: Local) -> bool {
+    l.opacity < 1.0 || l.blend != .Normal || !l.clip.is_empty() || !l.mask.is_empty() || !l.filter.is_empty()
+}
+
+/// The span without white space around it.
+fn Doc.trim(d: Doc, s: Span) -> Span { trimmed(d.text, s.from.to_u64(), s.to.to_u64()) }
+
+/// Whether `s` is `word`, in any case.
+priv fn Doc.says(d: Doc, s: Span, word: str) -> bool { std.text.eq_ignore_ascii_case(d.of(s), word) }
+
+/// Takes on what is set in `props`. `above` belongs to the parent, for `inherit`, and `view` is what percents count from.
+fn Style.apply(mut s: Style, d: Doc, props: Props, above: Local, view: Size) -> Local {
+    let own = Local {}
+    if !props.any() { return own }
+    // The size of the font and the colour come first, since others depend on them.
+    if props.get(.FontSize) is .Some(v) { s.set_size(d, d.trim(v)) }
+    if props.get(.Color) is .Some(v) { s.set_color(d, d.trim(v)) }
+    if props.get(.Fill) is .Some(v) { s.fill = paint_or(d, d.trim(v), s.color, s.fill, .Color(0xff)) }
+    if props.get(.FillOpacity) is .Some(v) { s.fill_opacity = opacity_or(d, d.trim(v), s.fill_opacity) }
+    if props.get(.FillRule) is .Some(v) { s.fill_rule = rule_or(d, d.trim(v), s.fill_rule) }
+    if props.get(.ClipRule) is .Some(v) { s.clip_rule = rule_or(d, d.trim(v), s.clip_rule) }
+    if props.get(.Stroke) is .Some(v) { s.stroke = paint_or(d, d.trim(v), s.color, s.stroke, .None) }
+    if props.get(.StrokeOpacity) is .Some(v) { s.stroke_opacity = opacity_or(d, d.trim(v), s.stroke_opacity) }
+    if props.get(.StrokeWidth) is .Some(v) {
+        let w = length_or(d, d.trim(v), diagonal(view), s.size, s.stroke_width, 1.0)
+        if w >= 0.0 { s.stroke_width = w }
+    }
+    if props.get(.StrokeLinecap) is .Some(v) {
+        match d.of(d.trim(v)) {
+            "round" => { s.cap = .Round }
+            "square" => { s.cap = .Square }
+            "butt" | "initial" => { s.cap = .Butt }
+            _ => {}
+        }
+    }
+    if props.get(.StrokeLinejoin) is .Some(v) {
+        match d.of(d.trim(v)) {
+            "round" => { s.join = .Round }
+            "bevel" => { s.join = .Bevel }
+            "miter" | "miter-clip" | "arcs" | "initial" => { s.join = .Miter }
+            _ => {}
+        }
+    }
+    if props.get(.StrokeMiterlimit) is .Some(v) {
+        let t = d.trim(v)
+        if d.says(t, "initial") { s.miter = 4.0 }
+        if whole_number(d.of(t)) is .Some(n) { if n >= 1.0 { s.miter = n } }
+    }
+    if props.get(.StrokeDasharray) is .Some(v) {
+        let t = d.trim(v)
+        if d.says(t, "none") || d.says(t, "initial") { s.dashes = Span {} } else if !d.says(t, "inherit") { s.dashes = t }
+    }
+    if props.get(.StrokeDashoffset) is .Some(v) {
+        s.dash_offset = length_or(d, d.trim(v), diagonal(view), s.size, s.dash_offset, 0.0)
+    }
+    if props.get(.Visibility) is .Some(v) {
+        let t = d.trim(v)
+        if d.says(t, "hidden") || d.says(t, "collapse") { s.visible = false }
+        if d.says(t, "visible") || d.says(t, "initial") { s.visible = true }
+    }
+    if props.get(.PaintOrder) is .Some(v) { if !d.says(d.trim(v), "inherit") { s.stroke_first = starts_with_stroke(d.of(v)) } }
+    if props.get(.ShapeRendering) is .Some(v) {
+        let t = d.trim(v)
+        if !d.says(t, "inherit") { s.crisp = d.says(t, "crispEdges") || d.says(t, "optimizeSpeed") }
+    }
+    if props.get(.Marker) is .Some(v) {
+        let name = marker_or(d, d.trim(v), s.marker_start)
+        // Together they are inherited, or all the same.
+        if !d.says(d.trim(v), "inherit") { s.marker_start = name; s.marker_mid = name; s.marker_end = name }
+    }
+    if props.get(.MarkerStart) is .Some(v) { s.marker_start = marker_or(d, d.trim(v), s.marker_start) }
+    if props.get(.MarkerMid) is .Some(v) { s.marker_mid = marker_or(d, d.trim(v), s.marker_mid) }
+    if props.get(.MarkerEnd) is .Some(v) { s.marker_end = marker_or(d, d.trim(v), s.marker_end) }
+    s.apply_text(d, props)
+    apply_local(d, props, above, mut own)
+    own
+}
+
+priv fn Style.set_size(mut s: Style, d: Doc, t: Span) {
+    if d.says(t, "initial") { s.size = 12.0; return }
+    let .Some(l) = length_of(d.of(t)) else { return }
+    let size = l.px(s.size, s.size)
+    if size.is_finite() && size > 0.0 { s.size = size }
+}
+
+priv fn Style.set_color(mut s: Style, d: Doc, t: Span) {
+    if d.says(t, "initial") { s.color = 0xff; return }
+    if color_of(d.of(t), s.color) is .Some(c) { s.color = c }
+}
+
+priv fn paint_or(d: Doc, t: Span, current: u32, before: Paint, initial: Paint) -> Paint {
+    if d.says(t, "inherit") { return before }
+    if d.says(t, "initial") { return initial }
+    paint_of(d, t, current) ?? before
+}
+
+priv fn opacity_or(d: Doc, t: Span, before: f32) -> f32 {
+    if d.says(t, "initial") { return 1.0 }
+    opacity_of(d.of(t)) ?? before
+}
+
+priv fn rule_or(d: Doc, t: Span, before: Rule) -> Rule {
+    match d.of(t) {
+        "evenodd" => .EvenOdd
+        "nonzero" | "initial" => .NonZero
+        _ => before
+    }
+}
+
+priv fn length_or(d: Doc, t: Span, whole: f32, em: f32, before: f32, initial: f32) -> f32 {
+    if d.says(t, "initial") { return initial }
+    let .Some(l) = length_of(d.of(t)) else { return before }
+    let v = l.px(whole, em)
+    if v.is_finite() { v } else { before }
+}
+
+priv fn marker_or(d: Doc, t: Span, before: Span) -> Span {
+    if link_of(d, t) is .Some(l) { return l.id }
+    if d.says(t, "none") || d.says(t, "initial") { Span {} } else { before }
+}
+
+/// Whether `paint-order` puts the outline below the inside.
+priv fn starts_with_stroke(s: str) -> bool {
+    for w in std.text.words_views(s) {
+        if w == "stroke" { return true }
+        if w == "fill" || w == "normal" || w == "initial" { return false }
+    }
+    false
+}
+
+priv fn Style.apply_text(mut s: Style, d: Doc, props: Props) {
+    if props.get(.FontFamily) is .Some(v) {
+        let t = d.trim(v)
+        if d.says(t, "initial") { s.family = Span {} } else if !d.says(t, "inherit") { s.family = t }
+    }
+    if props.get(.FontWeight) is .Some(v) {
+        let t = d.trim(v)
+        match d.of(t) {
+            "bold" | "bolder" => { s.weight = 700 }
+            "normal" | "initial" => { s.weight = 400 }
+            "lighter" => { s.weight = 300 }
+            _ => { if whole_number(d.of(t)) is .Some(n) { s.weight = n.max(100.0).min(900.0).to_u32() } }
+        }
+    }
+    if props.get(.FontStyle) is .Some(v) {
+        let t = d.trim(v)
+        if !d.says(t, "inherit") { s.italic = d.says(t, "italic") || d.of(t).starts_with("oblique") }
+    }
+    if props.get(.TextAnchor) is .Some(v) {
+        match d.of(d.trim(v)) {
+            "start" | "initial" => { s.anchor = .Start }
+            "middle" => { s.anchor = .Middle }
+            "end" => { s.anchor = .End }
+            _ => {}
+        }
+    }
+    if props.get(.DominantBaseline) is .Some(v) {
+        match d.of(d.trim(v)) {
+            "inherit" => {}
+            "middle" | "central" => { s.baseline = .Middle }
+            "hanging" => { s.baseline = .Hanging }
+            "text-before-edge" | "text-top" => { s.baseline = .Top }
+            "text-after-edge" | "ideographic" | "text-bottom" => { s.baseline = .Bottom }
+            "mathematical" => { s.baseline = .Mathematical }
+            _ => { s.baseline = .Letters }
+        }
+    }
+    if props.get(.LetterSpacing) is .Some(v) {
+        let t = d.trim(v)
+        s.spacing = if d.says(t, "normal") { 0.0 } else { length_or(d, t, 0.0, s.size, s.spacing, 0.0) }
+    }
+}
+
+priv fn apply_local(d: Doc, props: Props, above: Local, mut own: Local) {
+    if props.get(.Opacity) is .Some(v) {
+        let t = d.trim(v)
+        own.opacity = if d.says(t, "inherit") { above.opacity } else { opacity_of(d.of(t)) ?? 1.0 }
+    }
+    if props.get(.Display) is .Some(v) { own.hidden = d.says(d.trim(v), "none") }
+    if props.get(.MixBlendMode) is .Some(v) {
+        let t = d.trim(v)
+        own.blend = if d.says(t, "inherit") { above.blend } else { blend_of(d.of(t)) }
+    }
+    if props.get(.VectorEffect) is .Some(v) {
+        let t = d.trim(v)
+        own.fixed_stroke = if d.says(t, "inherit") { above.fixed_stroke } else { d.says(t, "non-scaling-stroke") }
+    }
+    if props.get(.ClipPath) is .Some(v) { own.clip = link_or(d, d.trim(v), above.clip) }
+    if props.get(.Mask) is .Some(v) { own.mask = link_or(d, d.trim(v), above.mask) }
+    if props.get(.Filter) is .Some(v) {
+        let t = d.trim(v)
+        own.filter = if d.says(t, "inherit") { above.filter } else if d.says(t, "none") { Span {} } else { t }
+    }
+}
+
+priv fn link_or(d: Doc, t: Span, above: Span) -> Span {
+    if d.says(t, "inherit") { return above }
+    match link_of(d, t) { .Some(l) => l.id, .None => Span {} }
+}
+
+/// The lengths of dashes and gaps, or none when they make no pattern.
+fn dashes_of(d: Doc, s: Style, view: Size) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if s.dashes.is_empty() { return out }
+    let b: [u8] = d.of(s.dashes)
+    let i = skip_commas(b, 0)
+    let any = false
+    while i < b.len && out.len() < 256 {
+        let from = i
+        while i < b.len && !is_space(b[i]) && b[i] != 44 { i += 1 }
+        let .Some(l) = length_of(d.of(s.dashes)[from..i]) else { return [] }
+        let v = l.px(diagonal(view), s.size)
+        if !v.is_finite() || v < 0.0 { return [] }
+        any = any || v > 0.0
+        out.push(v)
+        i = skip_commas(b, i)
+    }
+    if any { out } else { [] }
+}

@@ -73,6 +73,20 @@ pub fn lay(mut pixels: [u8], from: u64, to: u64, color: u32) {
     }
 }
 
+/// Lays one colour over the runs of a row that begins at the pixel `row`.
+@inline
+fn lay_runs(mut pixels: [u8], row: u64, runs: Vec<Run>, color: u32) {
+    for run in runs {
+        let from = row + run.x.to_u64()
+        let top = if run.alpha == 255 { color } else { scale_pixel(color, run.alpha) }
+        if run.len == 1 {
+            std.bytes.store_u32_le_slice(mut pixels, from * 4, over(std.bytes.load_u32_le(pixels, from * 4), top))
+        } else {
+            lay(mut pixels, from, from + run.len.to_u64(), top)
+        }
+    }
+}
+
 /// Lays a row of colours, one for each pixel, over the pixels from `from` on, each times `alpha` / 255.
 @inline
 @overflow(wrap)
@@ -95,6 +109,36 @@ pub fn lay_row(mut pixels: [u8], from: u64, colors: [u32], alpha: u32) {
         if top != 0 { std.bytes.store_u32_le_slice(mut pixels, at, over(std.bytes.load_u32_le(pixels, at), top)) }
         i += 1
     }
+}
+
+/// Lays the pixels `more` over those from `from` on, each times `alpha` / 255.
+@overflow(wrap)
+fn lay_pixels(mut pixels: [u8], from: u64, more: [u8], alpha: u32) {
+    let n = more.len / 4 * 4
+    let at = from * 4
+    if at + n > pixels.len() { return }
+    let i: u64 = 0
+    let full = std.simd.u32x8.splat(255)
+    let by = std.simd.u32x8.splat(alpha)
+    while n - i >= 32 {
+        let top = std.simd.u32x8.load(more, i)
+        if alpha != 255 { top = scale_eight(top, by) }
+        let below = std.simd.u32x8.load(pixels, at + i)
+        std.simd.u32x8.store(top + scale_eight(below, full - (top >> 24u32)), mut pixels, at + i)
+        i += 32
+    }
+    while i < n {
+        let top = scale_pixel(std.bytes.load_u32_le(more, i), alpha)
+        std.bytes.store_u32_le_slice(mut pixels, at + i, over(std.bytes.load_u32_le(pixels, at + i), top))
+        i += 4
+    }
+}
+
+/// Clears the bytes from `from` to `to`, which begin and end with whole pixels.
+fn wipe(mut pixels: [u8], from: u64, to: u64) {
+    let i = from
+    while i + 32 <= to { std.simd.u32x8.store(std.simd.u32x8.splat(0), mut pixels, i); i += 32 }
+    while i < to { std.bytes.store_u32_le_slice(mut pixels, i, 0); i += 4 }
 }
 
 /// 255 / a with 16 bits behind the point, for every alpha.

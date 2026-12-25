@@ -1,0 +1,117 @@
+/// Building a scene: what all parts of it share while the elements are gone through.
+namespace vector
+
+/// A layer whose contents are being gone through.
+@derive(Copy)
+struct OpenLayer {
+    layer: u32
+    at: Matrix
+    back: Option<Matrix>
+    view: Size
+    size: f32
+    color: u32
+    local: Local
+    /// How far what was drawn reaches, in pixels.
+    reach: Option<Bounds>
+    /// The box around the shapes in the layer's own space, without their outlines.
+    box: Option<Bounds>
+}
+
+@derive(Copy, Eq)
+struct Busy { file: u32, node: u32 }
+
+struct Maker {
+    scene: Scene
+    budget: Budget
+    /// The masks, patterns and the like that are being gone through, so that none can use itself.
+    busy: Vec<Busy>
+    open: Vec<OpenLayer>
+    /// The layers from here on belong to the part that is being made.
+    floor: u64
+    matching: Matching
+    props: Props
+    files: u32
+}
+
+fn Maker.new() -> Maker {
+    Maker {
+        scene: Scene.new(), budget: Budget {}, busy: [], open: [], floor: 0, matching: Matching.new(), props: Props.none(), files: 1
+    }
+}
+
+/// Starts on something that may be used from anywhere. False if that is what is being gone through already.
+fn Maker.enter(mut o: Maker, s: Source, node: u32) -> bool fails { Refused } {
+    let here = Busy { file: s.file, node }
+    if o.busy.contains(here) { return false }
+    if o.busy.len() >= DEEPEST_RESOURCE { fail refused("The picture has references nested too deeply") }
+    o.busy.push(here)
+    true
+}
+
+fn Maker.leave(mut o: Maker) { let _ = o.busy.pop() catch { _ => return } }
+
+/// Steps of their own: a mask or a tile. What they reach is of no matter to the layers around.
+fn Maker.begin_part(mut o: Maker) -> (u32, u64) {
+    let floor = o.floor
+    o.floor = o.open.len()
+    (o.scene.begin_part(), floor)
+}
+
+fn Maker.end_part(mut o: Maker, begun: (u32, u64)) -> Steps {
+    o.floor = begun.1
+    o.scene.end_part(begun.0)
+}
+
+priv fn join(a: Option<Bounds>, b: Bounds) -> Option<Bounds> {
+    if !(b.x0 + b.y0 + b.x1 + b.y1).is_finite() { return a }
+    match a { .Some(c) => .Some(c.union(b)), .None => .Some(b) }
+}
+
+/// Notes that something was drawn: `box` is its shape, and `drawn` how far it reaches, both in the space of `at`.
+fn Maker.note(mut o: Maker, at: Matrix, box: Bounds, drawn: Bounds) {
+    let n = o.open.len()
+    if n <= o.floor { return }
+    let top = o.open[n - 1]
+    o.open[n - 1].reach = join(top.reach, at.apply_bounds(drawn))
+    if top.back is .Some(back) { o.open[n - 1].box = join(top.box, back.times(at).apply_bounds(box)) }
+}
+
+/// Begins a layer. What is known only at its end is added there.
+fn Maker.push_layer(mut o: Maker, at: Matrix, view: Size, style: Style, local: Local, crop: Option<Crop>) {
+    let layer = o.scene.layers.len().to_u32()
+    o.scene.layers.push(Layer {
+        opacity: local.opacity, blend: local.blend, crop, clip: .None, mask: .None, effect: .None, reach: .None, end: 0
+    })
+    o.scene.ops.push(.Push(layer))
+    o.open.push(OpenLayer {
+        layer, at, back: at.inverse(), view, size: style.size, color: style.color, local, reach: .None, box: .None
+    })
+}
+
+/// Ends the innermost layer, now that it is known what it holds.
+fn Maker.pop_layer(mut o: Maker, s: Source) fails { Refused } {
+    let .Ok(top) = try o.open.pop() else { return }
+    let i = top.layer.to_u64()
+    o.scene.ops.push(.Pop)
+    let end = o.scene.ops.len().to_u32()
+    let reach = top.reach
+    if o.scene.layers[i].crop is .Some(c) {
+        if reach is .Some(r) { reach = r.intersect(c.at.apply_bounds(c.box)) }
+    }
+    let l = top.local
+    if !l.clip.is_empty() { let c = o.make_clip(s, l.clip, top.at, top.box, top.view, top.size)?; o.scene.layers[i].clip = c }
+    if !l.filter.is_empty() {
+        let e = o.make_effect(s, l.filter, top)?
+        o.scene.layers[i].effect = e
+        if e is .Some(e) { reach = o.scene.effects[e.to_u64()].reach_of(reach) }
+    }
+    if !l.mask.is_empty() { let m = o.make_mask(s, l.mask, top)?; o.scene.layers[i].mask = m }
+    o.scene.layers[i].reach = reach
+    // The parts of a mask or an effect stand behind the layer, and are jumped over from there.
+    o.scene.layers[i].end = end
+    let n = o.open.len()
+    if n <= o.floor { return }
+    let outer = o.open[n - 1]
+    if reach is .Some(r) { o.open[n - 1].reach = join(outer.reach, r) }
+    if top.box is .Some(b) { if outer.back is .Some(back) { o.open[n - 1].box = join(outer.box, back.times(top.at).apply_bounds(b)) } }
+}

@@ -1,0 +1,176 @@
+/// A file that has been read, and how its elements find each other.
+namespace vector
+
+@derive(Copy)
+priv struct Name { of: Span, node: u32 }
+
+struct Source {
+    doc: Doc
+    sheet: Sheet
+    /// All ids, sorted. Of two that are equal the later one counts, and stands behind.
+    priv names: Vec<Name>
+    /// Tells the files of a picture apart.
+    file: u32
+    /// How many pictures this one is inside of.
+    inside: u64
+    most_depth: u64
+}
+
+fn Source.read(text: str, most_bytes: u64, most_depth: u64, file: u32, inside: u64, mut budget: Budget) -> Source fails { Refused } {
+    let doc = read_doc(text, most_bytes, most_depth, mut budget)?
+    let sheet = read_sheet(mut doc)?
+    let names: Vec<Name> = []
+    for i in 0..doc.nodes.len() {
+        let id = i.to_u32()
+        let n = doc.node(id)
+        if n.space != .Svg || n.tag is .Characters || n.tag is .Unknown { continue }
+        let .Some(v) = doc.attr_span(id, .Svg, "id") else { continue }
+        let of = doc.trim(v)
+        if !of.is_empty() { names.push(Name { of, node: id }) }
+    }
+    names.sort_by { a, b =>
+        match doc.of(a.of).cmp(doc.of(b.of)) {
+            .Equal => a.node.cmp(b.node)
+            o => o
+        }
+    }
+    Source { doc, sheet, names, file, inside, most_depth }
+}
+
+/// The element with the id `name`, or `NONE`.
+fn Source.find(s: Source, name: str) -> u32 {
+    // The last one that is not greater.
+    let (from, to): (u64, u64) = (0, s.names.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if s.doc.of(s.names[mid].of) <= name { from = mid + 1 } else { to = mid }
+    }
+    if from > 0 && s.doc.of(s.names[from - 1].of) == name { s.names[from - 1].node } else { NONE }
+}
+
+/// The element that `name` means if it is a `tag`, or `NONE`.
+fn Source.find_tag(s: Source, name: Span, tag: Tag) -> u32 {
+    let id = s.find(s.doc.of(name))
+    if id != NONE && s.doc.node(id).tag == tag { id } else { NONE }
+}
+
+/// The element of this file that `id` points to, or `NONE`.
+fn Source.target(s: Source, id: u32) -> u32 {
+    let .Some(v) = s.doc.href(id) else { return NONE }
+    let t = s.doc.trim(v)
+    if t.to - t.from < 2 || !s.doc.of(t).starts_with("#") { return NONE }
+    s.find(s.doc.of(Span { from: t.from + 1, to: t.to }))
+}
+
+/// `id` and all that it takes over from: what it points to, and so on.
+fn Source.line_of(s: Source, id: u32) -> Vec<u32> fails { Refused } {
+    let out: Vec<u32> = [id]
+    let at = s.target(id)
+    while at != NONE && !out.contains(at) {
+        if out.len() >= LONGEST_CHAIN { fail refused("The picture has too many references in a row") }
+        out.push(at)
+        at = s.target(at)
+    }
+    out
+}
+
+/// The first value of `name` among those of `line` that are a `tag`.
+fn Source.first_attr(s: Source, line: Vec<u32>, tag: Tag, or: Tag, name: str) -> Option<Span> {
+    for id in line {
+        let t = s.doc.node(id).tag
+        if t != tag && t != or { continue }
+        let v = s.doc.attr_span(id, .Svg, name)
+        if v is .Some(_) { return v }
+    }
+    .None
+}
+
+fn Source.first_length(s: Source, line: Vec<u32>, tag: Tag, name: str) -> Option<Length> {
+    for id in line {
+        if s.doc.node(id).tag != tag { continue }
+        if s.doc.attr(id, name) is .Some(v) {
+            let l = length_of(v)
+            if l is .Some(_) { return l }
+        }
+    }
+    .None
+}
+
+/// The matrix in the attribute `name`.
+fn Source.first_matrix(s: Source, line: Vec<u32>, tag: Tag, or: Tag, name: str) -> Matrix {
+    match s.first_attr(line, tag, or, name) { .Some(v) => read_transform(s.doc.of(v)), .None => Matrix.identity() }
+}
+
+/// Whether lengths are parts of a bounding box. `or` holds where nothing is said.
+fn Source.in_box(s: Source, line: Vec<u32>, tag: Tag, other: Tag, name: str, or: bool) -> bool {
+    let .Some(v) = s.first_attr(line, tag, other, name) else { return or }
+    match s.doc.of(s.doc.trim(v)) {
+        "userSpaceOnUse" => false
+        "objectBoundingBox" => true
+        _ => or
+    }
+}
+
+/// Whether `id` has an element in it.
+fn Doc.has_elements(d: Doc, id: u32) -> bool {
+    let at = d.node(id).last
+    at != NONE && (!d.is_text(at) || d.node(at).prev != NONE)
+}
+
+/// From the root down to `id`.
+fn Doc.chain(d: Doc, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = id
+    while at != NONE {
+        out.push(at)
+        at = d.node(at).parent
+    }
+    out.reverse()
+    out
+}
+
+/// How a picture sees its own space: its size, and the frame that is stretched to it.
+struct Frame { size: Size, view: Option<View>, fit: Fit }
+
+/// The size of the root element. Where a side is missing, the `viewBox` tells it.
+fn Doc.frame(d: Doc) -> Option<Frame> {
+    let id = d.root
+    let view: Option<View> = match d.attr(id, "viewBox") { .Some(v) => view_of(v), .None => .None }
+    let whole = match view { .Some(v) => Size { w: v.w, h: v.h }, .None => Size { w: 100.0, h: 100.0 } }
+    let w = d.side(id, "width", whole.w)
+    let h = d.side(id, "height", whole.h)
+    let size = Size { w: w ?? whole.w, h: h ?? whole.h }
+    if view is .Some(v) {
+        if w is .Some(a) { if h is .None { size.h = a * v.h / v.w } }
+        if h is .Some(b) { if w is .None { size.w = b * v.w / v.h } }
+    }
+    if !is_frame(0.0, 0.0, size.w, size.h) { return .None }
+    let fit = match d.attr(id, "preserveAspectRatio") { .Some(v) => fit_of(v), .None => Fit {} }
+    .Some(Frame { size, view, fit })
+}
+
+priv fn Doc.side(d: Doc, id: u32, name: str, whole: f32) -> Option<f32> {
+    let .Some(v) = d.attr(id, name) else { return .None }
+    match length_of(v) { .Some(l) => .Some(l.px(whole, 12.0)), .None => .None }
+}
+
+/// Maps the space of the drawing to the frame at (0, 0) of `size`.
+fn Frame.into(f: Frame, size: Size) -> Matrix {
+    let stretched = Matrix.scale(size.w / f.size.w, size.h / f.size.h)
+    // A size that is only rounded to whole pixels leaves no bare edge.
+    let high = size.w * f.size.h / f.size.w
+    let wide = size.h * f.size.w / f.size.h
+    if (high - size.h).abs() < 1.0 || (wide - size.w).abs() < 1.0 {
+        let .Some(v) = f.view else { return stretched }
+        return stretched.times(v.into_frame(0.0, 0.0, f.size, f.fit))
+    }
+    match f.view {
+        .Some(v) => v.into_frame(0.0, 0.0, size, f.fit)
+        .None => stretched
+    }
+}
+
+/// What percents inside of the picture are parts of.
+fn Frame.space(f: Frame) -> Size {
+    match f.view { .Some(v) => Size { w: v.w, h: v.h }, .None => f.size }
+}

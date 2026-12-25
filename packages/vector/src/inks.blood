@@ -1,0 +1,161 @@
+/// What shapes are filled with: colours, gradients and patterns.
+namespace vector
+
+priv const TABLE_BYTES: u64 = 4096
+
+/// Works out `paint` for a shape with the bounding box `box`.
+fn Maker.make_ink(mut o: Maker, s: Source, paint: Paint, box: Bounds, set: Setting) -> Ink fails { Refused } {
+    match paint {
+        .None => .None
+        .Color(c) => .Flat(c)
+        .Link { id, or } => {
+            let node = s.find(s.doc.of(id))
+            let instead: Ink = match or { .Some(c) => .Flat(c), .None => .None }
+            if node == NONE { return instead }
+            let ink: Option<Ink> = match s.doc.node(node).tag {
+                .LinearGradient | .RadialGradient => o.make_shade(s, node, box, set)?
+                .Pattern => o.make_tile(s, node, box, set)?
+                _ => .None
+            }
+            ink ?? instead
+        }
+    }
+}
+
+/// The map from parts of `box` to where they are.
+fn Bounds.unit(b: Bounds) -> Matrix { Matrix { a: b.width(), b: 0.0, c: 0.0, d: b.height(), e: b.x0, f: b.y0 } }
+
+priv fn Maker.make_shade(mut o: Maker, s: Source, node: u32, box: Bounds, set: Setting) -> Option<Ink> fails { Refused } {
+    let line = s.line_of(node)?
+    let .Some(table) = o.find_table(s, line, set.style.color)? else { return .None }
+    let last = o.scene.tables[table.to_u64()].last
+    let (l, r): (Tag, Tag) = (.LinearGradient, .RadialGradient)
+    let in_box = s.in_box(line, l, r, "gradientUnits", true)
+    // A box without an area has no inside for the colours to be in.
+    if in_box && !is_frame(box.x0, box.y0, box.width(), box.height()) { return .Some(.None) }
+    let spread: Spread = match s.first_attr(line, l, r, "spreadMethod") {
+        .Some(v) => match s.doc.of(s.doc.trim(v)) { "reflect" => .Reflect, "repeat" => .Repeat, _ => .Pad }
+        .None => .Pad
+    }
+    let whole = if in_box { Size { w: 1.0, h: 1.0 } } else { set.view }
+    let across = diagonal(whole)
+    let way: Way = if s.doc.node(node).tag is .LinearGradient {
+        .Line {
+            x0: way_length(s, line, l, "x1", whole.w, 0.0), y0: way_length(s, line, l, "y1", whole.h, 0.0)
+            x1: way_length(s, line, l, "x2", whole.w, 1.0), y1: way_length(s, line, l, "y2", whole.h, 0.0)
+        }
+    } else {
+        let (cx, cy) = (way_length(s, line, r, "cx", whole.w, 0.5), way_length(s, line, r, "cy", whole.h, 0.5))
+        .Circle {
+            cx, cy, r: way_length(s, line, r, "r", across, 0.5)
+            fx: match s.first_length(line, r, "fx") { .Some(v) => v.px(whole.w, 12.0), .None => cx }
+            fy: match s.first_length(line, r, "fy") { .Some(v) => v.px(whole.h, 12.0), .None => cy }
+            fr: way_length(s, line, r, "fr", across, 0.0)
+        }
+    }
+    let own = s.first_matrix(line, l, r, "gradientTransform")
+    let at = set.at.times(if in_box { box.unit().times(own) } else { own })
+    .Some(.Shade { shade: Shade.of(way, spread, at, last), table })
+}
+
+/// `or` is the part of `whole` that holds where nothing is said.
+priv fn way_length(s: Source, line: Vec<u32>, tag: Tag, name: str, whole: f32, or: f32) -> f32 {
+    match s.first_length(line, tag, name) { .Some(l) => l.px(whole, 12.0), .None => or * whole }
+}
+
+/// The colours of the first gradient in `line` that has any.
+priv fn Maker.find_table(mut o: Maker, s: Source, line: Vec<u32>, current: u32) -> Option<u32> fails { Refused } {
+    for node in line {
+        let tag = s.doc.node(node).tag
+        if tag != .LinearGradient && tag != .RadialGradient { continue }
+        // Most often it is one of the last that were made.
+        let n = o.scene.tables.len()
+        for back in 1..=std.num.min(n, 32) {
+            let t = o.scene.tables[n - back]
+            if t.file == s.file && t.node == node && t.current == current { return .Some((n - back).to_u32()) }
+        }
+        let stops = o.read_stops(s, node, current)?
+        if stops.is_empty() { continue }
+        o.budget.take_bytes(TABLE_BYTES)?
+        let last = pixel_of(stops[stops.len() - 1].color)
+        o.scene.tables.push(Table { file: s.file, node, current, colors: color_table(stops), last })
+        return .Some(n.to_u32())
+    }
+    .None
+}
+
+priv fn Maker.read_stops(mut o: Maker, s: Source, gradient: u32, current: u32) -> Vec<Stop> fails { Refused } {
+    let d = s.doc
+    let out: Vec<Stop> = []
+    let chain = d.chain(gradient)
+    let at = d.node(gradient).first
+    let before: f32 = 0.0
+    while at != NONE {
+        let id = at
+        at = d.node(at).next
+        if d.node(id).tag != .Stop { continue }
+        o.budget.take_nodes(1)?
+        chain.push(id)
+        s.sheet.resolve(d, chain, mut o.matching, mut o.budget, mut o.props)?
+        chain.truncate(chain.len() - 1)
+        let place = opacity_of(d.attr(id, "offset") ?? "0") ?? 0.0
+        // None stands before the one that is written before it.
+        before = before.max(place)
+        let color: u32 = match o.props.get(.StopColor) { .Some(v) => color_of(d.of(v), current) ?? 0xff, .None => 0xff }
+        let opacity: f32 = match o.props.get(.StopOpacity) { .Some(v) => opacity_of(d.of(v)) ?? 1.0, .None => 1.0 }
+        out.push(Stop { at: before, color: fade(color, opacity) })
+    }
+    out
+}
+
+priv fn Maker.make_tile(mut o: Maker, s: Source, node: u32, box: Bounds, set: Setting) -> Option<Ink> fails { Refused } {
+    o.budget.take_reference(1)?
+    let d = s.doc
+    let p: Tag = .Pattern
+    let line = s.line_of(node)?
+    let .Some(w) = s.first_length(line, p, "width") else { return .None }
+    let .Some(h) = s.first_length(line, p, "height") else { return .None }
+    let inside = NONE
+    for id in line { if inside == NONE && d.node(id).tag == p && d.has_elements(id) { inside = id } }
+    if inside == NONE { return .None }
+    let em = set.style.size
+    let zero = Length { value: 0.0, unit: .Px }
+    let x = s.first_length(line, p, "x") ?? zero
+    let y = s.first_length(line, p, "y") ?? zero
+    let in_box = s.in_box(line, p, p, "patternUnits", true)
+    let (bw, bh) = (box.width(), box.height())
+    if in_box && !is_frame(box.x0, box.y0, bw, bh) { return .None }
+    let frame = if in_box {
+        (box.x0 + x.part(bw, em), box.y0 + y.part(bh, em), w.part(bw, em), h.part(bh, em))
+    } else {
+        (x.px(set.view.w, em), y.px(set.view.h, em), w.px(set.view.w, em), h.px(set.view.h, em))
+    }
+    if !is_frame(frame.0, frame.1, frame.2, frame.3) { return .None }
+
+    let at = set.at.times(s.first_matrix(line, p, p, "patternTransform"))
+    let wide = (frame.2 * std.f32.sqrt(at.a * at.a + at.b * at.b)).round()
+    let high = (frame.3 * std.f32.sqrt(at.c * at.c + at.d * at.d)).round()
+    let .Some(back) = at.inverse() else { return .Some(.None) }
+    if !(wide <= 8192.0 && high <= 8192.0) { fail refused("A pattern of the picture is too large") }
+    // Too small to be seen.
+    if wide < 1.0 || high < 1.0 { return .Some(.None) }
+
+    let size = Size { w: frame.2, h: frame.3 }
+    let content = Matrix.scale(wide / size.w, high / size.h)
+    let view: Option<View> = match s.first_attr(line, p, p, "viewBox") { .Some(v) => view_of(d.of(v)), .None => .None }
+    if view is .Some(v) {
+        let fit = match s.first_attr(line, p, p, "preserveAspectRatio") { .Some(f) => fit_of(d.of(f)), .None => Fit {} }
+        content = content.times(v.into_frame(0.0, 0.0, size, fit))
+    } else if s.in_box(line, p, p, "patternContentUnits", false) {
+        content = content.times(Matrix.scale(bw, bh))
+    }
+    if !o.enter(s, node)? { return .None }
+    let begun = o.begin_part()
+    let style = Style { color: set.style.color }
+    o.draw_children(s, inside, Setting { at: content, view: size, style, above: Local {}, depth: 1 })?
+    let part = o.end_part(begun)
+    o.leave()
+    let to = Matrix.scale(wide / size.w, high / size.h).times(Matrix.translate(-frame.0, -frame.1)).times(back)
+    o.scene.tiles.push(Tile { part, w: wide.to_u32(), h: high.to_u32(), to })
+    .Some(.Tile((o.scene.tiles.len() - 1).to_u32()))
+}

@@ -1,0 +1,118 @@
+/// What hides parts of a picture: clips and masks.
+namespace vector
+
+/// Looks up the clip `name` for something at `at` with the bounding box `box`. None if there is no such clip, which
+/// then hides nothing.
+fn Maker.make_clip(
+    mut o: Maker, s: Source, name: Span, at: Matrix, box: Option<Bounds>, view: Size, em: f32
+) -> Option<u32> fails { Refused } {
+    let d = s.doc
+    let id = s.find_tag(name, .ClipPath)
+    if id == NONE { return .None }
+    o.budget.take_reference(1)?
+    if !o.enter(s, id)? { return .None }
+    let chain = d.chain(id)
+    s.sheet.resolve(d, chain, mut o.matching, mut o.budget, mut o.props)?
+    let own = Style { color: 0xff, size: em }
+    let local = own.apply(d, o.props, Local {}, view)
+    let base = at.times(read_transform(d.attr(id, "transform") ?? ""))
+    if s.in_box([id], .ClipPath, .ClipPath, "clipPathUnits", false) { base = base.times((box ?? Bounds { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }).unit()) }
+    let shapes: Vec<ClipShape> = []
+    let next = d.node(id).first
+    while next != NONE {
+        let child = next
+        next = d.node(child).next
+        if d.node(child).space != .Svg || !is_drawn(d.node(child).tag) { continue }
+        o.add_clip_shape(s, child, chain, base, own, view, mut shapes)?
+    }
+    let also: Option<u32> = if local.clip.is_empty() { .None } else { o.make_clip(s, local.clip, at, box, view, em)? }
+    o.leave()
+    o.scene.clips.push(Clip { shapes, also })
+    .Some((o.scene.clips.len() - 1).to_u32())
+}
+
+/// Adds the shape that `id` is, or that it uses.
+priv fn Maker.add_clip_shape(
+    mut o: Maker, s: Source, id: u32, around: Vec<u32>, base: Matrix, above: Style, view: Size, mut shapes: Vec<ClipShape>
+) fails { Refused } {
+    let d = s.doc
+    let node = id
+    let at = base
+    let style = above
+    let chain = around.clone()
+    for _ in 0..LONGEST_CHAIN {
+        o.budget.take_nodes(1)?
+        if chain.contains(node) { return }
+        chain.push(node)
+        s.sheet.resolve(d, chain, mut o.matching, mut o.budget, mut o.props)?
+        let local = style.apply(d, o.props, Local {}, view)
+        if local.hidden { return }
+        if d.attr(node, "transform") is .Some(t) { at = at.times(read_transform(t)) }
+        if d.node(node).tag is .Use {
+            at = at.times(Matrix.translate(d.length(node, "x", view.w, style.size, 0.0), d.length(node, "y", view.h, style.size, 0.0)))
+            node = s.target(node)
+            if node == NONE { return }
+            continue
+        }
+        if !style.visible { return }
+        let path = Path.new()
+        if d.node(node).tag is .Text {
+            o.outline_text(s, node, chain, style, view, mut path)?
+        } else if !draw_outline(d, node, view, style.size, mut path) { return }
+        let clip: Option<u32> = if local.clip.is_empty() { .None } else { o.make_clip(s, local.clip, at, path.extent(), view, style.size)? }
+        shapes.push(ClipShape { path: move path, at, rule: style.clip_rule, clip })
+        return
+    }
+}
+
+/// Looks up the mask `name` for the layer `on`.
+fn Maker.make_mask(mut o: Maker, s: Source, name: Span, on: OpenLayer) -> Option<u32> fails { Refused } {
+    let d = s.doc
+    let id = s.find_tag(name, .Mask)
+    if id == NONE { return .None }
+    o.budget.take_reference(1)?
+    if !o.enter(s, id)? { return .None }
+    s.sheet.resolve(d, d.chain(id), mut o.matching, mut o.budget, mut o.props)?
+    let alpha = match o.props.get(.MaskType) { .Some(v) => std.text.eq_ignore_ascii_case(d.of(d.trim(v)), "alpha"), .None => false }
+    let next: Option<Link> = match o.props.get(.Mask) { .Some(v) => link_of(d, d.trim(v)), .None => .None }
+
+    let line: Vec<u32> = [id]
+    let area = Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let box = on.box ?? area
+    let in_box = s.in_box(line, .Mask, .Mask, "maskUnits", true)
+    let frame = d.region(id, box, in_box, on.view, on.size)
+    if frame is .Some(f) { if !in_box || on.box is .Some(_) { area = on.at.apply_bounds(f) } }
+    let at = if s.in_box(line, .Mask, .Mask, "maskContentUnits", false) && on.box is .Some(_) { on.at.times(box.unit()) } else { on.at }
+    let begun = o.begin_part()
+    o.draw_children(s, id, Setting { at, view: on.view, style: Style { color: on.color }, above: Local {}, depth: 1 })?
+    let part = o.end_part(begun)
+    let also: Option<u32> = match next { .Some(l) => o.make_mask(s, l.id, on)?, .None => .None }
+    o.leave()
+    o.scene.masks.push(Mask { part, alpha, area, also })
+    .Some((o.scene.masks.len() - 1).to_u32())
+}
+
+/// The rectangle that `x`, `y`, `width` and `height` of a mask or a filter make, which is a little larger than what it
+/// belongs to where nothing is said.
+fn Doc.region(d: Doc, id: u32, box: Bounds, in_box: bool, view: Size, em: f32) -> Option<Bounds> {
+    let .Some(x) = d.region_length(id, "x", -0.1) else { return .None }
+    let .Some(y) = d.region_length(id, "y", -0.1) else { return .None }
+    let .Some(w) = d.region_length(id, "width", 1.2) else { return .None }
+    let .Some(h) = d.region_length(id, "height", 1.2) else { return .None }
+    region_of(x, y, w, h, box, in_box, view, em)
+}
+
+priv fn Doc.region_length(d: Doc, id: u32, name: str, or: f32) -> Option<Length> {
+    match d.attr(id, name) { .Some(v) => length_of(v), .None => .Some(Length { value: or, unit: .Percent }) }
+}
+
+fn region_of(x: Length, y: Length, w: Length, h: Length, box: Bounds, in_box: bool, view: Size, em: f32) -> Option<Bounds> {
+    let f = if in_box {
+        let (bw, bh) = (box.width(), box.height())
+        (box.x0 + x.part(bw, em), box.y0 + y.part(bh, em), w.part(bw, em), h.part(bh, em))
+    } else {
+        (x.px(view.w, em), y.px(view.h, em), w.px(view.w, em), h.px(view.h, em))
+    }
+    if !is_frame(f.0, f.1, f.2, f.3) { return .None }
+    .Some(Bounds { x0: f.0, y0: f.1, x1: f.0 + f.2, y1: f.1 + f.3 })
+}
