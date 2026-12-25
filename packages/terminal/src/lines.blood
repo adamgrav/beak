@@ -5,7 +5,6 @@ namespace terminal
 @derive(Eq, Show, Copy)
 pub struct Look {
     pub color: u32 = FOREGROUND
-    pub faint: bool = false
     pub bold: bool = false
     pub italic: bool = false
     pub underline: bool = false
@@ -142,7 +141,7 @@ priv fn Line.read(mut l: Line, s: vt.Screen, line: u64, selected: Option<Range>,
     let before: u64 = ~0
     let look = Look {}
     let back: u32 = kit.PANEL
-    let hidden = false
+    let (faint, hidden) = (false, false)
     for column in 0..cells.len {
         let raw = cells[column]
         let cell = vt.Cell.from_raw(raw)
@@ -153,10 +152,12 @@ priv fn Line.read(mut l: Line, s: vt.Screen, line: u64, selected: Option<Range>,
         }
         if style != before {
             before = style
-            let (of, behind, unseen) = looks(vt.resolve_cell_style(cell, page.styles.get(cell.style_id())))
+            let resolved = vt.resolve_cell_style(cell, page.styles.get(cell.style_id()))
+            let (of, behind) = looks(resolved)
             look = of
             back = behind
-            hidden = unseen
+            faint = resolved.has_attr(vt.ATTR_DIM)
+            hidden = resolved.has_attr(vt.ATTR_HIDDEN)
         }
         if raw == 0 && back == kit.PANEL && !(column >= from && column < to) && covered != .Some(column) {
             l.broken = true
@@ -166,14 +167,13 @@ priv fn Line.read(mut l: Line, s: vt.Screen, line: u64, selected: Option<Range>,
         let width: u32 = if cell.width_bits() == vt.WIDE_PRIMARY { 2 } else { 1 }
         let (drawn, behind) = (look, back)
         if column >= from && column < to { behind = SELECTED }
+        if faint { drawn.color = blend(look.color, behind) }
         if covered == .Some(column) {
             drawn.color = kit.PANEL
-            drawn.faint = false
             behind = FOREGROUND
         }
         if hidden {
             drawn.color = behind
-            drawn.faint = false
         }
         let at = column.to_u32()
         if behind != kit.PANEL { l.fill(at, width, behind) }
@@ -188,19 +188,18 @@ priv fn Line.read(mut l: Line, s: vt.Screen, line: u64, selected: Option<Range>,
     l.trim()
 }
 
-/// How a style is drawn: its look, the colour behind it, and whether its text is hidden.
-priv fn looks(style: vt.Style) -> (Look, u32, bool) {
+/// How a style is drawn: its look, and the colour behind it.
+priv fn looks(style: vt.Style) -> (Look, u32) {
     let bold = style.has_attr(vt.ATTR_BOLD)
     let fore = resolve(style.fg, if bold { numbered(BRIGHT_WHITE) } else { FOREGROUND })
     let back = resolve(style.bg, kit.PANEL)
     if style.has_attr(vt.ATTR_REVERSE) { std.mem.swap(mut fore, mut back) }
     let look = Look {
         color: fore
-        faint: style.has_attr(vt.ATTR_DIM)
         bold
         italic: style.has_attr(vt.ATTR_ITALIC)
         underline: !(style.underline is .None)
         strike: style.has_attr(vt.ATTR_STRIKE)
     }
-    (look, back, style.has_attr(vt.ATTR_HIDDEN))
+    (look, back)
 }

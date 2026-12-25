@@ -1,0 +1,168 @@
+/// What the mouse and the keys do to the panel.
+namespace terminal
+
+pub enum Event {
+    /// On the screen of the terminal.
+    Screen { e: ui.InputEvent }
+    Use { at: u64 }
+    Close { at: u64 }
+    Add
+    Hide
+    /// Over the cross of a tab, or none.
+    Over { cross: Option<u64> }
+    ScrollTabs { to: f32 }
+    /// The top edge was taken hold of, moved and let go, by the height in the window.
+    Grab { y: f32 }
+    Pull { y: f32 }
+    LetGo
+}
+
+pub fn Panel.handle(mut p: Panel, move e: Event) {
+    match move e {
+        .Screen { e } => p.on_screen(e)
+        .Use { at } => { p.use_tab(at); p.asks.push(.Focus) }
+        .Close { at } => p.close(at)
+        .Add => p.add()
+        .Hide => p.hide()
+        .Over { cross } => p.over = cross
+        .ScrollTabs { to } => { p.tabs_x = to; p.follows = false }
+        .Grab { y } => p.grip = .Some((y, p.height()))
+        .Pull { y } => if p.grip is .Some((from, was)) {
+            p.height = std.num.max(was - (y - from), LEAST_H)
+            let (w, room, code) = (p.w, p.room, p.code)
+            p.fit(w, room, code)
+        }
+        .LetGo => p.grip = .None
+    }
+}
+
+/// The cell at `x`, `y` of the screen, and whether it is its right half.
+fn Panel.cell(p: Panel, x: f32, y: f32) -> (u64, u64, bool) {
+    let size = p.list[p.active].screen.size
+    let column = std.num.max((x - PAD) / p.code.char_w, 0.0)
+    let line = std.num.min((std.num.max(y, 0.0) / line_h(p.code)).to_u64(), size.lines - 1)
+    let last = size.columns - 1
+    if column.to_u64() > last { return (last, line, true) }
+    (column.to_u64(), line, column - column.floor() >= 0.5)
+}
+
+/// Whether an event is for the terminal. The rest is left to the app, such as its own shortcuts.
+fn Panel.wants(p: Panel, e: ui.InputEvent) -> bool {
+    if p.active >= p.list.len() { return e.kind is .Focus | .Blur }
+    match e.kind {
+        .Down { button, clicks: _ } => button == .Left
+        .Move => p.held
+        .Key { key, repeat: _ } => {
+            if !p.preedit.is_empty() { return true }
+            if own(key, e.mods) { return true }
+            encode(key, e.mods, p.list[p.active].screen.modes()) is .Some(_)
+        }
+        .Up { button: _ } | .Cancel | .Wheel { dx: _, dy: _, precise: _ } | .Text { text: _ } | .Composing { text: _, caret: _ } | .Focus | .Blur => true
+        _ => false
+    }
+}
+
+/// Whether the panel does something by itself for this key.
+priv fn own(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char { ch } => mods.cmd && !mods.shift && !mods.opt && !mods.ctrl && (ch == 'c' || ch == 'v' || ch == 'a' || ch == 'k')
+        .PageUp | .PageDown => mods.shift && !mods.cmd
+        _ => false
+    }
+}
+
+priv fn Panel.on_screen(mut p: Panel, e: ui.InputEvent) {
+    match e.kind {
+        .Focus => { p.focused = true; return }
+        .Blur => { p.focused = false; p.preedit.clear(); return }
+        _ => {}
+    }
+    if p.active >= p.list.len() { return }
+    match e.kind {
+        .Down { button: _, clicks } => { p.held = true; p.press(e, clicks) }
+        .Move => if p.held { p.drag(e) }
+        .Up { button: _ } => if std.mem.replace(mut p.held, false) { p.let_go(e) }
+        .Cancel => p.held = false
+        .Wheel { dx: _, dy, precise: _ } => p.turn(e, dy)
+        .Key { key, repeat: _ } => if p.preedit.is_empty() { p.key(key, e.mods) }
+        .Text { text } => { p.preedit.clear(); p.typed(text) }
+        .Composing { text, caret: _ } => p.preedit = text.clone()
+        _ => {}
+    }
+}
+
+priv fn Panel.key(mut p: Panel, key: ui.KeyIn, mods: ui.Mods) {
+    let at = p.active
+    if own(key, mods) {
+        match key {
+            .PageUp => p.list[at].screen.scroll_page(true)
+            .PageDown => p.list[at].screen.scroll_page(false)
+            .Char { ch } => {
+                if ch == 'c' {
+                    // With nothing selected, there is nothing that anyone else should copy.
+                    let text = p.list[at].screen.selected()
+                    if !text.is_empty() { p.asks.push(.Copy { text }) }
+                } else if ch == 'v' {
+                    p.asks.push(.Paste)
+                } else if ch == 'a' {
+                    p.list[at].screen.select_all()
+                } else {
+                    p.list[at].screen.forget()
+                    // The shell draws its prompt again at the top.
+                    p.typed("\x0c")
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if encode(key, mods, p.list[at].screen.modes()) is .Some(bytes) { p.typed(bytes) }
+}
+
+/// Tells the program about the mouse, if it wants to know. Shift selects also then.
+priv fn Panel.told(mut p: Panel, what: Mouse, e: ui.InputEvent) -> bool {
+    let modes = p.list[p.active].screen.modes()
+    if !wants_mouse(modes) || e.mods.shift { return false }
+    let (column, line, _) = p.cell(e.x, e.y)
+    if mouse(what, column, line, modes) is .Some(bytes) { p.send(bytes) }
+    true
+}
+
+priv fn Panel.edge(p: Panel, e: ui.InputEvent) -> Edge {
+    let (column, line, right) = p.cell(e.x, e.y)
+    Edge { at: p.list[p.active].screen.place(column, line), right }
+}
+
+priv fn Panel.press(mut p: Panel, e: ui.InputEvent, clicks: u32) {
+    if p.told(.Press, e) { return }
+    let edge = p.edge(e)
+    p.list[p.active].screen.select(if clicks == 2 { .Words } else if clicks == 3 { .Lines } else { .Characters }, edge)
+}
+
+priv fn Panel.drag(mut p: Panel, e: ui.InputEvent) {
+    if p.told(.Drag, e) { return }
+    // Past an edge, there is more to select.
+    if e.y < 0.0 { p.list[p.active].screen.scroll(1) } else if e.y > e.rect.h { p.list[p.active].screen.scroll(-1) }
+    let edge = p.edge(e)
+    p.list[p.active].screen.extend(edge)
+}
+
+priv fn Panel.let_go(mut p: Panel, e: ui.InputEvent) { if !p.told(.Release, e) { p.list[p.active].screen.settle() } }
+
+/// The wheel was turned, down if `dy` is more than nothing.
+priv fn Panel.turn(mut p: Panel, e: ui.InputEvent, dy: f32) {
+    p.wheel -= dy / line_h(p.code)
+    let lines = p.wheel.trunc()
+    p.wheel -= lines
+    if lines == 0.0 { return }
+    let up = lines > 0.0
+    let modes = p.list[p.active].screen.modes()
+    let (column, line, _) = p.cell(e.x, e.y)
+    let one = mouse(if up { .WheelUp } else { .WheelDown }, column, line, modes)
+    // Pagers and the like have nothing to scroll back to, but move with the arrows.
+    if one is .None && modes.screen is .Alternate && modes.alt_scroll { one = encode(if up { .Up } else { .Down }, ui.Mods {}, modes) }
+    match one {
+        .Some(bytes) => p.send(bytes.repeat(lines.abs().to_u64()))
+        .None => p.list[p.active].screen.scroll(lines.to_i64())
+    }
+}

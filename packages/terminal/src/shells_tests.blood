@@ -1,0 +1,93 @@
+namespace terminal.tests
+
+/// All that real shells need, and what the app gives them.
+priv bundle Real = { terminal.Office, std.sys.Clock, std.sys.Process }
+
+const SECOND: u64 = 1000000000
+
+fn plain_vars() -> Vec<str> { ["PATH=/usr/bin:/bin", "HOME=/", "PS1=> ", "LANG=en_US.UTF-8"] }
+
+/// Goes on until `done`, but not for long.
+fn until(mut s: terminal.Shells, mut p: terminal.Panel, mut asked: Vec<terminal.Ask>, done: |terminal.Panel, terminal.Shells| -> bool) -> bool needs { Real } {
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        s.heard()
+        s.bring(1, mut p, std.sys.Clock.now())
+        for a in move s.carry(1, mut p, "/usr") { asked.push(move a) }
+        if done(p, s) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// What follows the last `pid=` that has a number.
+fn pid_in(text: str) -> Option<str> {
+    let found: Option<str> = .None
+    for part in text.split("pid=") {
+        let .Some(end) = std.bytes.find_byte_opt(part, '=') else { continue }
+        let number: Option<u64> = try std.text.parse_u64(part[0..end])
+        if number is .Some(_) { found = .Some(part[0..end].clone()) }
+    }
+    found
+}
+
+fn runs_still(pid: str) -> bool needs { std.sys.Process } {
+    match terminal.printed("/bin/ps", ["-p", pid.clone(), "-o", "pid="]) { .Some(out) => !out.trim().is_empty(), .None => true }
+}
+
+fn dies(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..400u64 {
+        if !runs_still(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Runs `play` with a panel that has one shell, and says what it says.
+fn staged(program: str, play: |mut terminal.Shells, mut terminal.Panel| -> () from { play }) needs { Real } fails { repo.Fault } {
+    let hall = terminal.Hall.new()?
+    let s = terminal.Shells.new(hall, program, plain_vars(), "1.2.3")
+    let p = terminal.Panel {}
+    p.fit(502.0, 700.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    let fresh = hall.fresh
+    let bells = hall.bells
+    scope {
+        let work = fork { terminal.serve(fresh, bells) }
+        play(mut s, mut p)
+        s.stop()
+        work.join_ok()
+    }
+    s.release()
+    hall.release()
+}
+
+/// The text without its line breaks, as a line may be longer than the terminal is wide.
+fn joined(p: terminal.Panel) -> str { p.text().replace("\n", "").replace(" ", "") }
+
+test "runs a shell and hangs up on it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/bin/sh") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            p.send("echo pid=$$$$= $$((40 + 2)) $$TERM $$TERM_PROGRAM $$TERM_PROGRAM_VERSION; pwd -P\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => joined(p).contains("=42xterm-256colorbeak1.2.3") && joined(p).contains("/usr") })
+            seen.push(p.titles() == ["sh"])
+            p.fit(20.0 + 33.0 * 8.0, 700.0, kit.Code { char_w: 8.0 })
+            p.send("clear; stty size\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.text().contains(" 33\n") })
+            p.send("clear; echo pid=$$$$=\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => !p.text().contains(" 33\n") && pid_in(p.text()) is .Some(_) })
+            let pid = pid_in(p.text()) ?? "none"
+            seen.push(runs_still(pid) && s.running().is_empty())
+            p.send("sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { _p, s => s.running() == ["sleep"] })
+            p.close(0)
+            let left = s.carry(1, mut p, "/")
+            seen.push(!p.open && left.is_empty() && s.running().is_empty())
+            seen.push(dies(pid))
+        }?
+        for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+        assert seen.len() == 8
+    }
+}

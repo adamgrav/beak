@@ -1,0 +1,244 @@
+/// Runs the shells, away from the thread of the windows. One loop reads from all of them and writes
+/// to them, and sleeps while there is nothing to do.
+namespace terminal
+
+/// What this needs of the machine.
+pub bundle Office = { pty.PtySys, std.os.Libc, std.sys.Poll, repo.WakePipe, std.tasks.Tasks }
+
+/// So much of what a program writes may wait to be shown. It has to wait itself then.
+const MOST_WAITING: u64 = 1024 * 1024
+/// So much is read before anyone else has a turn.
+priv const GULP: u64 = 64 * 1024
+
+/// What a shell and its window have for each other.
+struct Wire {
+    /// Written by the program.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// There is no more to come.
+    ended: bool = false
+    /// The window's loop was woken for what is here.
+    told: bool = false
+    /// For the program to read.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    size: Option<Size> = .None
+    /// The window has no more use for it.
+    dropped: bool = false
+}
+
+/// Wakes the loop of the shells, and that of the windows.
+@derive(Copy)
+pub struct Bells { shells: repo.Wake, windows: repo.Wake }
+
+/// A shell that was just started.
+pub linear struct Fresh { shell: pty.Pty, wire: Shared<Mutex<Wire>> }
+
+priv linear struct Port {
+    token: u64
+    fd: i32
+    shell: pty.Pty
+    wire: Shared<Mutex<Wire>>
+    /// What the program has not taken yet, from `sent` on.
+    unsent: std.bytes.Bytes
+    sent: u64
+    /// What is waited for.
+    reads: bool
+    writes: bool
+    over: bool
+}
+
+priv fn interest(reads: bool, writes: bool) -> std.sys.Interest {
+    let out = std.sys.Interest.empty()
+    if reads { out = out.with(.Readable) }
+    if writes { out = out.with(.Writable) }
+    out
+}
+
+/// Where shells run. It has to outlive the [[Shells]].
+pub linear struct Hall { pub fresh: std.sync.Channel<Fresh>, pub bells: Bells }
+
+pub fn Hall.new() -> Hall needs { repo.WakePipe } fails { repo.Fault } {
+    let shells = repo.Wake.new()?
+    errdefer shells.close()
+    let bells = Bells { shells, windows: repo.Wake.new()? }
+    Hall { fresh: std.sync.Channel.unbounded(), bells }
+}
+
+pub fn Hall.release(move h: Hall) needs { repo.WakePipe, pty.PtySys, std.os.Libc } {
+    let Hall { fresh, bells } = move h
+    fresh.close_drain() { move one =>
+        let Fresh { shell, wire } = move one
+        Shared.release_mutex(move wire)
+        let _ = shell.close()
+    }
+    bells.shells.close()
+    bells.windows.close()
+}
+
+/// Runs what is started, until [[Shells.stop]]. To be called on another thread than that of the
+/// windows, where only views of the hall's fields can go: `let fresh = hall.fresh`, `let bells =
+/// hall.bells`, then `fork { terminal.serve(fresh, bells) }`.
+pub fn serve(fresh: std.sync.Channel<Fresh>, bells: Bells) needs { Office } {
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = opened else { return refuse(fresh, bells) }
+    if !((try std.sys.Poll.register(mut poller, bells.shells.fd, std.sys.Token { raw: 0 }, interest(true, false))) is .Ok(_)) {
+        let _ = try std.sys.Poll.close(mut poller)
+        return refuse(fresh, bells)
+    }
+    let ports = Vec.new_linear<Port>()
+    let events: Vec<std.sys.PollEvent> = []
+    let next: u64 = 1
+    let open = true
+    // From here to the thread that ends it.
+    let over: std.sync.Channel<Port> = std.sync.Channel.unbounded()
+    scope {
+        // Ending a shell can take a moment, which nobody has to wait for.
+        let ending = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while open || ports.len() > 0 {
+            let _ = try std.sys.Poll.wait(mut poller, mut events, .None)
+            for e in events {
+                if e.token.raw != 0 {
+                    if ports.find_index({ l => l.token == e.token.raw }) is .Some(i) {
+                        if e.writable && !e.error { ports[i].write() }
+                        if e.readable || e.hangup || e.error { ports[i].read(bells) }
+                    }
+                    continue
+                }
+                bells.shells.clear()
+                loop {
+                    match move fresh.try_recv() {
+                        .Ok(one) => {
+                            ports.push_linear(port_of(move one, next))
+                            next += 1
+                            let i = ports.len() - 1
+                            if !((try std.sys.Poll.register(mut poller, ports[i].fd, std.sys.Token { raw: ports[i].token }, interest(true, false))) is .Ok(_)) { ports[i].end(bells) }
+                        }
+                        .Err(.Empty) => break
+                        .Err(.Closed) => { open = false; break }
+                    }
+                }
+                for i in 0..ports.len() { ports[i].look() }
+            }
+            let i: u64 = 0
+            while i < ports.len() {
+                if !ports[i].over {
+                    ports[i].wait_for(mut poller, bells)
+                    i += 1
+                    continue
+                }
+                let _ = try std.sys.Poll.deregister(mut poller, ports[i].fd)
+                if move ports.try_remove(i) is .Some(p) {
+                    match move over.send(move p) {
+                        .Ok(_) => ending.push_linear(fork { hang_up_next(over) })
+                        .Err(.Full { item }) | .Err(.Closed { item }) => hang_up(move item)
+                    }
+                }
+            }
+        }
+        Vec.drain_with(move ending) { move task => task.join_ok() }
+    }
+    over.close_drain() { move p => hang_up(move p) }
+    Vec.drain_with(move ports) { move p => hang_up(move p) }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Without a loop there can't be any shells.
+priv fn refuse(fresh: std.sync.Channel<Fresh>, bells: Bells) needs { Office } {
+    while move (try fresh.recv()) is .Ok(one) {
+        let l = port_of(move one, 0)
+        l.end(bells)
+        hang_up(move l)
+    }
+}
+
+priv fn port_of(move one: Fresh, token: u64) -> Port needs { std.os.Libc } {
+    let Fresh { shell, wire } = move one
+    let fd = shell.wait_handle().as_raw_fd() ?? -1
+    // One program that doesn't read must not hold up the others.
+    let _ = try std.os.Libc.fcntl(fd, F_SETFL, O_NONBLOCK)
+    Port { token, fd, shell, wire, unsent: std.bytes.Bytes.new(), sent: 0, reads: true, writes: false, over: false }
+}
+
+priv const F_SETFL: i32 = 4
+priv const O_NONBLOCK: i32 = 4
+
+priv fn hang_up_next(over: std.sync.Channel<Port>) needs { pty.PtySys, std.os.Libc } {
+    if move (try over.recv()) is .Ok(p) { hang_up(move p) }
+}
+
+priv fn hang_up(move l: Port) needs { pty.PtySys, std.os.Libc } {
+    let Port { shell, wire, .. } = move l
+    Shared.release_mutex(move wire)
+    let _ = shell.close()
+}
+
+/// Takes in what the program wrote.
+priv fn Port.read(mut l: Port, bells: Bells) needs { Office } {
+    if l.over { return }
+    let over = false
+    let wake = l.wire.with_mutex { mut w =>
+        let end = std.num.min(w.out.len() + GULP, MOST_WAITING)
+        while w.out.len() < end {
+            match (try l.shell.read_some(mut w.out)) {
+                .Ok(n) => if n == 0 { over = true; break }
+                .Err(e) => { over = !(e.kind is .WouldBlock); break }
+            }
+        }
+        if over { w.ended = true }
+        let wake = !w.told && (over || w.out.len() > 0)
+        if wake { w.told = true }
+        wake
+    }
+    l.over = over
+    if wake { bells.windows.wake() }
+}
+
+/// Lets the window know that nothing comes any more.
+priv fn Port.end(mut l: Port, bells: Bells) needs { repo.WakePipe } {
+    l.over = true
+    l.wire.with_mutex { mut w => w.ended = true; w.told = true }
+    bells.windows.wake()
+}
+
+/// Does what the window wants.
+priv fn Port.look(mut l: Port) needs { Office } {
+    if l.over { return }
+    let (size, dropped, more) = l.wire.with_mutex { mut w =>
+        let more = w.input.len() > 0
+        if more {
+            l.unsent.push_bytes(w.input.view_of())
+            w.input.clear()
+        }
+        (std.mem.take(mut w.size), w.dropped, more)
+    }
+    if size is .Some(size) { let _ = try l.shell.resize(window(size)) }
+    if more { l.write() }
+    if dropped { l.over = true }
+}
+
+priv fn Port.write(mut l: Port) needs { Office } {
+    if l.over { return }
+    while l.sent < l.unsent.len() {
+        match (try l.shell.write_some(l.unsent.view_of()[l.sent..])) {
+            .Ok(n) => l.sent += n
+            // If it can't take any more at all, reading will tell.
+            .Err(_) => break
+        }
+    }
+    if l.sent == l.unsent.len() {
+        l.unsent.clear()
+        l.sent = 0
+    }
+}
+
+priv fn Port.wait_for(mut l: Port, mut poller: std.sys.Poller, bells: Bells) needs { Office } {
+    let reads = l.wire.with_mutex({ mut w => w.out.len() < MOST_WAITING })
+    let writes = l.unsent.len() > 0
+    if reads == l.reads && writes == l.writes { return }
+    l.reads = reads
+    l.writes = writes
+    if !((try std.sys.Poll.modify(mut poller, l.fd, std.sys.Token { raw: l.token }, interest(reads, writes))) is .Ok(_)) { l.end(bells) }
+}
+
+fn window(s: Size) -> pty.WinSize {
+    pty.WinSize { rows: s.lines.to_u16(), cols: s.columns.to_u16(), xpixel: (s.columns * CELL_W).to_u16(), ypixel: (s.lines * CELL_H).to_u16() }
+}
