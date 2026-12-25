@@ -33,6 +33,8 @@ pub struct WindowSlot<WinId, Msg> {
     priv last_info: Option<ui.WindowInfo> = .None
     priv hidden_by_user: bool = false
     priv applied_origin: Option<ui.app.Point> = .None
+    /// It has work, for which the screen has no room before it refreshes.
+    priv held: bool = false
 }
 
 priv struct LiveFd {
@@ -968,6 +970,11 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
             r.cur_slot += 1u64
             continue
         }
+        r.live[ix].held = !r.live[ix].opened_this_turn && !r.live[ix].pending_reveal && r.live[ix].sh.frame_held()
+        if r.live[ix].held {
+            r.cur_slot += 1u64
+            continue
+        }
         ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
         let ht = r.live[ix].session.scene.slab.laid.begin_host(r.live[ix].sh)
         ui.prepare_host_measure_window(mut r.live[ix].session.scene, ht)
@@ -1226,6 +1233,9 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
     r.degraded_fd = degraded
 }
 
+/// The longest wait for the screen, in case it says nothing.
+priv const HELD_WAIT_MS: u64 = 50u64
+
 priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
     if r.wake_now_flag || (r.sh.wakeup() is .Now) { return 0u64 }
     let cap = if r.degraded_fd && ui.app.DEGRADED_FD_WAIT_MS < r.idle_wait_ms {
@@ -1241,7 +1251,10 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
     let i: u64 = 0u64
     while i < r.live.len() {
         if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
-            return 0u64
+            if !r.live[i].held { return 0u64 }
+            if HELD_WAIT_MS < best { best = HELD_WAIT_MS }
+            i += 1u64
+            continue
         }
         // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
         // busy-spin with wait_ms = 0 when the session itself has no pending work.
