@@ -3795,6 +3795,15 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
     return 1u;
 }
 
+float blood_ui_window_scale(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window) return 0.0f;
+    @autoreleasepool {
+        NSScreen *target = s->window.screen ?: [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
+        return target ? (float)target.backingScaleFactor : 0.0f;
+    }
+}
+
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
