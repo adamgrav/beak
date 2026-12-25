@@ -1,0 +1,134 @@
+/// Editing the new side of a file where it is in the diff. The whole text is edited, and the lines of
+/// the diff are where its carets show.
+///
+/// After every change the app is given the file's diff as it is then. It puts that in the place of the
+/// one before, and says so with `changed`.
+namespace diffview
+
+pub struct Editing {
+    /// None is edited without it, and the rest says nothing then.
+    pub file: Option<u32> = .None
+    pub edit: editor.Edit = no_text()
+    pub blink: editor.Blink = editor.Blink {}
+    /// The file's lines end in two characters, which the text here has as one.
+    breaks: bool = false
+    composing: str = ""
+    composing_at: u64 = 0
+    /// What the button that is down does to the text.
+    held: editor.Held = .Nothing
+}
+
+priv fn no_text() -> editor.Edit { editor.Edit.new("", .Code) }
+
+/// Whether the new side of a file can be edited: there has to be one, and it has to be text.
+pub fn can_edit(f: diffs.FileDiff) -> bool { !f.binary && f.status != .Deleted && f.new_path is .Some(_) && f.sole_side() != .Some(.Old) }
+
+/// Edits a file, with the caret at the start of `line`, or at the first line that shows. All of its
+/// lines show from now on. Says whether it can be edited.
+pub fn Diff.edit(mut d: Diff, files: [diffs.FileDiff], file: u32, line: Option<u32> = .None) -> bool {
+    if file.to_u64() >= files.len || !can_edit(files[file.to_u64()]) { return false }
+    let at = line ?? d.line_on_screen(file)
+    let edit = editor.Edit.new(files[file.to_u64()].new.text)
+    if d.look(file) is .Some(look) { edit.indent = look.indent }
+    edit.set_caret(edit.text.line_start(std.num.min(at.saturating_sub(1).to_u64(), edit.text.lines() - 1)))
+    d.selected = .None
+    d.cursor = .None
+    d.pick = .None
+    // The line stays where it is while others unfold.
+    let seen = d.rows.find(file, diffs.LineRef { side: .New, line: at })
+    let past = if seen is .Some(s) { d.rows.y(s) - d.scroll.y.to_f64() } else { 0.0 }
+    d.editing = Editing { file: .Some(file), edit: move edit, breaks: files[file.to_u64()].new.text.contains("\r\n") }
+    d.rows.set_editing(files, .Some(file))
+    d.keep(files)
+    if seen is .Some(_) && d.rows.find(file, diffs.LineRef { side: .New, line: at }) is .Some(s) { let _ = d.scroll.to(d.scroll.x, (d.rows.y(s) - past).to_f32()) }
+    d.reveal_caret(files)
+    d.over = Over {}
+    true
+}
+
+/// Stops editing. The text stays as it is, and so does what is unfolded.
+pub fn Diff.stop_editing(mut d: Diff, files: [diffs.FileDiff]) {
+    let .Some(file) = d.editing.file else { return }
+    d.editing = Editing {}
+    d.held = .Nothing
+    if d.rows.files[file.to_u64()].collapsed { d.rows.editing = .None } else { d.rows.set_editing(files, .None) }
+    d.keep(files)
+}
+
+/// Whether this is the file that is being edited.
+fn Diff.edits(d: Diff, file: u32) -> bool { d.editing.file == .Some(file) }
+
+/// The text as it is now, with the line breaks that the file had.
+pub fn Editing.text(e: Editing) -> str {
+    let text = e.edit.text.all()
+    if e.breaks { text.replace("\n", "\r\n") } else { text }
+}
+
+/// The diff of the file with the text as it is now.
+fn Editing.diff(e: Editing, f: diffs.FileDiff) -> diffs.FileDiff {
+    let out = diffs.diff(f.old_path.clone(), f.new_path.clone(), f.old.text.clone(), e.text())
+    out.status = f.status
+    out
+}
+
+/// The app has put the diff that it was given in the place of the one before: shows it, and the caret.
+pub fn Diff.changed(mut d: Diff, files: [diffs.FileDiff], file: u32) {
+    d.rows.files[file.to_u64()].folds = Vec.filled(files[file.to_u64()].gaps().to_u64(), diffs.Fold { all: true })
+    d.rows.build_one(files, file)
+    d.keep(files)
+    d.prune()
+    if d.edits(file) { d.reveal_caret(files) }
+}
+
+/// Puts text in where the carets are.
+pub fn Diff.paste(mut d: Diff, files: [diffs.FileDiff], text: str) -> Outcome {
+    d.change(files, 0) { mut e => e.edit.paste(text) }
+}
+
+/// Lets `with` change the text, and says what came of it.
+fn Diff.change(mut d: Diff, files: [diffs.FileDiff], now_ns: u64, with: |mut Editing| -> ()) -> Outcome {
+    let out = Outcome {}
+    let .Some(file) = d.editing.file else { return out }
+    let was = d.editing.edit.rev()
+    if now_ns > 0 { d.editing.blink.touch(now_ns) }
+    with(mut d.editing)
+    if d.editing.edit.rev() != was {
+        out.did = .Changed { file }
+        out.now = .Some(d.editing.diff(files[file.to_u64()]))
+    }
+    out
+}
+
+/// The line that a place in the text is on, and which byte of it that is.
+fn Editing.place(e: Editing, at: u64) -> (diffs.LineRef, u64) {
+    let line = e.edit.text.line_of(at)
+    (diffs.LineRef { side: .New, line: line.to_u32() + 1 }, at - e.edit.text.line_start(line))
+}
+
+/// The place in the text of a byte of a line.
+fn Editing.at(e: Editing, line: u32, byte: u64) -> u64 {
+    let n = std.num.min(line.saturating_sub(1).to_u64(), e.edit.text.lines() - 1)
+    std.num.min(e.edit.text.line_start(n) + byte, e.edit.text.line_end(n))
+}
+
+/// Scrolls no further than it takes to see the caret.
+fn Diff.reveal_caret(mut d: Diff, files: [diffs.FileDiff]) {
+    let .Some(file) = d.editing.file else { return }
+    let (at, byte) = d.editing.place(d.editing.edit.caret().focus)
+    let col = d.grid.column(d.editing.edit.text.line((at.line - 1).to_u64()), byte)
+    if d.rows.find(file, at) is .Some(s) { d.reveal(s) }
+    let w = d.grid.code.char_w
+    let x = PAD_LEFT + col * w
+    if x < d.scroll.x + PAD_LEFT { let _ = d.scroll.to(x - PAD_LEFT - 4.0 * w, d.scroll.y) }
+    else if x > d.scroll.x + d.scroll.w - kit.BAR_W { let _ = d.scroll.to(x - d.scroll.w + kit.BAR_W + 4.0 * w, d.scroll.y) }
+    d.keep(files)
+}
+
+/// The caret's rectangle in the view, which is where an input method shows its choices.
+pub fn Diff.caret_rect(d: Diff, files: [diffs.FileDiff]) -> Option<ui.Rect> {
+    let .Some(file) = d.editing.file else { return .None }
+    let (at, byte) = d.editing.place(d.editing.edit.caret().focus)
+    let .Some(s) = d.rows.find(file, at) else { return .None }
+    let x = d.origin(d.part(files, file, .New)) + d.grid.column(d.editing.edit.text.line((at.line - 1).to_u64()), byte) * d.grid.code.char_w
+    .Some(ui.Rect.new(x, (d.rows.y(s) - d.scroll.y.to_f64()).to_f32(), 1.5, d.grid.code.line_h))
+}

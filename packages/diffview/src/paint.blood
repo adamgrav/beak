@@ -1,0 +1,273 @@
+/// Draws the part of the diff that shows, in layers: grounds and numbers, the code clipped to its
+/// column, what floats over it, the app's own views, and the header that stays at the top.
+namespace diffview
+
+/// A row that shows, with how far it is from the top of the view.
+@derive(Copy)
+priv struct Row { spot: diffs.Spot, band: diffs.Band, y: f32 }
+
+/// Draws the diff in all the room that `fit` was told of. `tints` gives the colours of a line, in
+/// order, with places from its start, and `caret` is whether the caret shows just now, from
+/// `editing.blink`. `note` draws what the app has under a line, by its id, and `body` what it shows in
+/// place of a file's lines. The keys go to `key/input` once that has the focus.
+pub fn Diff.draw<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, key: str, caret: bool, tints: |u32, diffs.LineRef| -> [kit.Tint], note: |mut ui.View<Msg>, u64| -> (), body: |mut ui.View<Msg>, u32| -> (), send: |move Event| -> Msg) {
+    let rows: Vec<Row> = Vec.with_capacity(64)
+    d.each_shown() { spot, band, y => rows.push(Row { spot, band, y }) }
+    let cells = d.cells(files, rows)
+    let clip = v.style(ui.Style { clip_children: true })
+    let stuck = d.sticky()
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(d.w), h: ui.Sizing.fixed(d.h), style: clip }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => d.paint_ground(files, mut v, rows, cells) }
+        d.draw_code(files, mut v, cells, caret, tints)
+        v.col("over", ui.Box { w: .Fill, h: .Fill }) { mut v => d.paint_over(files, mut v, rows, cells) }
+        d.draw_controls(files, mut v, rows, send)
+        v.col("input", ui.Box { w: .Fill, h: .Fill }) { _v => () }
+        v.describe(if d.editing.file is .None { ui.READ_ONLY } else { 0 }, d.spoken(files))
+        v.on_input() { move ev => if !d.wants(ev) { .Pass } else if d.is_idle(files, ev) { .Take } else { .Send(send(.Input { ev })) } }
+        d.draw_views(mut v, rows, stuck is .Some(_), note, body)
+        if stuck is .Some(file) {
+            v.col("stuck", ui.Box { w: .Fill, h: ui.Sizing.fixed(HEADER_H), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v => d.paint_header(files, mut v, file, 0.0) }
+        }
+        v.col("bars", ui.Box { w: .Fill, h: .Fill }) { mut v => d.paint_bars(mut v) }
+    }
+    // What the app's views do not scroll themselves.
+    v.on_input() { move ev => if ev.kind is .Wheel { dx: _, dy: _, precise: _ } { .Send(send(.Input { ev })) } else { .Pass } }
+}
+
+/// Whether the pointer moves without anything being another for it.
+priv fn Diff.is_idle(d: Diff, files: [diffs.FileDiff], ev: ui.InputEvent) -> bool {
+    if ev.kind != .Move || !(d.held is .Nothing) || !d.scroll.near { return false }
+    let on_bar = ev.x >= d.w - kit.BAR_W && ev.x <= d.w && d.scroll.most_y() > 0.0
+    on_bar == d.scroll.over && d.at(files, ev.x, ev.y) == d.over
+}
+
+/// What is read out: the selected text or the line with the cursor, or else the file on the screen, and
+/// never much of it.
+priv fn Diff.spoken(d: Diff, files: [diffs.FileDiff]) -> str {
+    if d.editing.file is .Some(_) {
+        let c = d.editing.edit.caret()
+        let t: view editor.Text = d.editing.edit.text
+        let line = t.line_of(c.focus)
+        let (from, to) = if c.is_empty() { (t.line_start(line), t.line_end(line)) } else { (c.from(), c.to()) }
+        return t.slice(from, std.num.min(to, t.floor(from + 1000)))
+    }
+    if d.cursor is .Some(c) && files[c.file.to_u64()].line(c.at) is .Some(text) { return text[..text.floor_char_boundary(1000)].clone() }
+    if d.visible_file() is .Some(file) { files[file.to_u64()].path().to_owned() } else { "" }
+}
+
+priv fn Diff.cells(d: Diff, files: [diffs.FileDiff], rows: Vec<Row>) -> Vec<Cell> {
+    let cursor = d.cursor_spot()
+    let selected: Option<(diffs.Spot, diffs.Spot)> = if d.selected is .Some(l) { d.rows.ends(l) } else { .None }
+    let out: Vec<Cell> = Vec.with_capacity(rows.len() * 2)
+    for r in rows {
+        if !r.band.kind.is_line() { continue }
+        out.push(d.cell(files, r.spot, r.band, r.y, .Old, cursor, selected))
+        if d.rows.is_split(r.spot.file) { out.push(d.cell(files, r.spot, r.band, r.y, .New, cursor, selected)) }
+    }
+    out
+}
+
+priv fn Diff.paint_ground<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, rows: Vec<Row>, cells: Vec<Cell>) {
+    for c in cells { d.paint_cell(mut v, c) }
+    for r in rows {
+        let file = r.spot.file
+        match r.band.kind {
+            .Header => d.paint_header(files, mut v, file, r.y)
+            .Fold { gap } => d.paint_fold(files, mut v, file, gap, r.y)
+            .Open => d.paint_open(files, mut v, r.spot, r.band, r.y)
+            .Note => {
+                let p = d.part(files, file, .New)
+                put_mid(mut v, no_lines(files[file.to_u64()]), p.gutter + PAD_LEFT, r.y, d.w, r.band.h, kit.rgb(kit.MUTED), ui.Font.sized(12.0, kit.FACE_CODE))
+            }
+            _ => {}
+        }
+        // The two sides are parted all the way down.
+        if d.rows.is_split(file) && (r.band.kind.is_line() || r.band.kind == .Open) {
+            kit.fill(mut v, d.w / 2.0 - LINE / 2.0, r.y, LINE, if r.band.kind == .Open { r.band.h } else { d.grid.code.line_h }, kit.rgb(kit.BG))
+        }
+    }
+}
+
+/// Why a file has no lines to show.
+fn no_lines(f: diffs.FileDiff) -> str {
+    if f.binary { return "Binary file not shown" }
+    match f.status {
+        .Renamed => "File moved without changes"
+        .Added | .Deleted => "Empty file"
+        .Modified => "No changes"
+    }
+}
+
+/// The code of each file and side has a container of its own, so that it ends where its numbers and
+/// the other side begin.
+priv fn Diff.draw_code<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, cells: Vec<Cell>, caret: bool, tints: |u32, diffs.LineRef| -> [kit.Tint]) {
+    let chosen = Chosen { span: if d.pick is .Some(p) { d.rows.span(p) } else { .None } }
+    for i in 0..cells.len() {
+        let file = cells[i].spot.file
+        if i > 0 && cells[i - 1].spot.file == file { continue }
+        let sides: u64 = if d.rows.is_split(file) { 2 } else { 1 }
+        for half in 0..sides { d.draw_half(files, mut v, cells, i + half, sides, chosen, caret, tints) }
+    }
+}
+
+/// The code of a file whose first cell on this side is the one at `first`, and whose next ones are
+/// `step` further each.
+priv fn Diff.draw_half<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, cells: Vec<Cell>, first: u64, step: u64, chosen: Chosen, caret: bool, tints: |u32, diffs.LineRef| -> [kit.Tint]) {
+    let file = cells[first].spot.file
+    let p = cells[first].part
+    // The line between the sides is not drawn on.
+    let less = if step == 2 && p.x == 0.0 { LINE / 2.0 } else { 0.0 }
+    let clip = v.style(ui.Style { clip_children: true })
+    let ix = file.to_u64() * 2 + if p.x > 0.0 { 1 } else { 0 }
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.x + p.gutter } }) { mut v =>
+        v.col("code", ui.Box { w: ui.Sizing.fixed(std.num.max(p.w - p.gutter - less, 1.0)), h: .Fill, style: clip }) { mut v =>
+            for k in first..cells.len() {
+                if (k - first) % step != 0 { continue }
+                let c = cells[k]
+                if c.spot.file != file { break }
+                if c.at is .Some(at) { d.paint_code(files, mut v, c, chosen, caret, tints(file, at)); continue }
+                // Empty rows below each other are filled in one go, from the first of them.
+                if k >= first + step && is_empty_below(cells[k - step], c, d.grid.code.line_h) { continue }
+                let many: u32 = 1
+                let last = k
+                while last + step < cells.len() && is_empty_below(cells[last], cells[last + step], d.grid.code.line_h) {
+                    last += step
+                    many += 1
+                }
+                d.paint_stripes(mut v, d.rows.number(c.spot), many, c.y, p.w - p.gutter)
+            }
+        }
+    }
+}
+
+/// Whether `b` has no line, like `a` right above it.
+priv fn is_empty_below(a: Cell, b: Cell, line_h: f32) -> bool { a.at is .None && b.at is .None && a.spot.file == b.spot.file && (b.y - a.y - line_h).abs() < 0.01 }
+
+/// What lies over the code: the cursor, the button for a note, and those of the block that the pointer
+/// is on.
+priv fn Diff.paint_over<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, rows: Vec<Row>, cells: Vec<Cell>) {
+    let line_h = d.grid.code.line_h
+    for c in cells {
+        if c.cursor {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.part.x + 1.0, c.y + 1.0, c.part.w - 2.0, line_h - 2.0), fill: ui.Color.clear(), border_w: 1.0, border_color: kit.rgb(ACCENT) })
+        }
+        if d.notes && (c.over || c.cursor) && c.at is .Some(_) && c.band.kind != .Tail && !d.edits(c.spot.file) && (d.held is .Nothing || d.held is .Pressed { zone: _ }) {
+            let (x, y) = (c.part.x + c.part.gutter - 10.0, c.y + (line_h - PLUS) / 2.0)
+            kit.fill(mut v, x, y, PLUS, PLUS, kit.rgb(INFO), 4.0)
+            kit.icon(mut v, .Plus, x + 2.0, y + 2.0, 12.0, kit.rgb(0xffffff))
+        }
+    }
+    let .Some(over) = d.over.spot else { return }
+    let .Some(block) = d.block_over(over) else { return }
+    let .Some(look) = d.look(over.file) else { return }
+    if d.block_spot(over.file, block) is .Some(first) {
+        let y = (d.rows.y(first) - d.scroll.y.to_f64()).to_f32()
+        if y <= -BLOCK_H || y >= d.h { return }
+        let deeds = block_deeds(look.blocks)
+        let w = block_w(deeds.len())
+        let x = d.w - HEAD_PAD - w
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, BLOCK_H), fill: kit.rgb(kit.BG), radius: 5.0, border_w: 1.0, border_color: kit.rgb(kit.SEPARATOR) })
+        for i in 0..deeds.len() {
+            let left = x + LINE + i.to_f32() * (BLOCK_W + LINE)
+            let on = d.over.zone == .Block { file: over.file, block, deed: deeds[i] }
+            if on { kit.fill(mut v, left, y + 1.0, BLOCK_W, BLOCK_H - 2.0, kit.rgb(kit.SEPARATOR), 4.0) }
+            let icon: kit.Icon = match deeds[i] { .Stage => .Plus, .Unstage => .Minus, .Discard => .Undo }
+            kit.icon(mut v, icon, left + 4.0, y + 3.0, 14.0, kit.rgb(if on { kit.TEXT } else { kit.FAINT }))
+        }
+    }
+}
+
+/// Opens a container at `x`, `y` of the open stack, which may begin above it. What goes in is `h`
+/// high.
+priv fn open_at<Msg>(mut v: ui.View<Msg>, ix: u64, x: f32, y: f32, h: f32) -> ui.Group {
+    v.open_row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(std.num.max(y + h, 0.0)), align: .End, pad: ui.Insets { left: x } })
+}
+
+/// What reads the screen finds the controls here. The mouse does not, as `input` lies over them.
+priv fn Diff.draw_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, rows: Vec<Row>, send: |move Event| -> Msg) {
+    v.stack("controls", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if d.sticky() is .Some(file) { d.header_controls(files, mut v, file, 0.0, send) }
+        for r in rows {
+            if r.band.kind == .Header { d.header_controls(files, mut v, r.spot.file, r.y, send) }
+            if r.band.kind is .Fold { gap } { d.fold_controls(files, mut v, r.spot, gap, r.y, send) }
+        }
+    }
+}
+
+priv fn Diff.fold_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, s: diffs.Spot, gap: u32, y: f32, send: |move Event| -> Msg) {
+    let file = s.file
+    let hidden = d.hidden(files, file, gap)
+    let top = y + if gap == 0 { 0.0 } else { INSET }
+    let ix = 1_000_000 + d.rows.number(s).to_u64() * 2
+    for (how, from, high) in fold_buttons(gap, files[file.to_u64()].gaps(), hidden) {
+        let at = open_at(mut v, ix + if from > 0.0 { 1 } else { 0 }, INSET, top + from, high)
+        v.row("press", ui.Box { w: ui.Sizing.fixed(FOLD_H), h: ui.Sizing.fixed(high) }) { _v => () }
+        v.on_click(send(.Press { on: .Fold { file, gap, how } }))
+        v.describe(0, fold_label(how, hidden))
+        v.end(move at)
+    }
+}
+
+priv fn Diff.header_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, file: u32, y: f32, send: |move Event| -> Msg) {
+    // A header that is almost scrolled out is the one that stays at the top.
+    if y + HEADER_H <= 0.0 || y < 0.0 && d.sticky() == .Some(file) { return }
+    let folded = d.rows.files[file.to_u64()].collapsed
+    let name = "${if folded { "Expand" } else { "Collapse" }} ${files[file.to_u64()].path()}"
+    let at = open_at(mut v, file.to_u64() * 100, 0.0, y, HEADER_H)
+    v.row("press", ui.Box { w: .Fill, h: ui.Sizing.fixed(HEADER_H) }) { _v => () }
+    v.on_click(send(.Press { on: .Header { file } }))
+    v.describe(if folded { 0 } else { ui.EXPANDED }, name)
+    v.end(move at)
+    let many = if d.look(file) is .Some(look) { look.buttons.len() } else { 0 }
+    for i in 0..many {
+        let (x, w) = d.button_at(file, i)
+        let at = open_at(mut v, file.to_u64() * 100 + 1 + i, x, y + 10.0, 24.0)
+        v.row("press", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(24.0) }) { _v => () }
+        v.on_click(send(.Press { on: .Button { file, at: i.to_u32() } }))
+        v.describe(if d.looks[file.to_u64()].buttons[i].on { ui.SELECTED } else { 0 }, d.looks[file.to_u64()].buttons[i].label)
+        v.end(move at)
+    }
+}
+
+/// The app's own views, clear of the header at the top and of the scroll bar.
+priv fn Diff.draw_views<Msg>(d: Diff, mut v: ui.View<Msg>, rows: Vec<Row>, stuck: bool, note: |mut ui.View<Msg>, u64| -> (), body: |mut ui.View<Msg>, u32| -> ()) {
+    let any = false
+    for r in rows { if r.band.kind == .After || r.band.kind == .Body { any = true } }
+    if !any { return }
+    let above = if stuck { HEADER_H } else { 0.0 }
+    v.col("views", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: above, right: kit.BAR_W } }) { mut v =>
+        v.stack("clip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for r in rows {
+                let y = r.y - above
+                if r.band.kind == .Body {
+                    let file = r.spot.file
+                    let at = open_at(mut v, file.to_u64(), 0.0, y, r.band.h)
+                    v.col("body", ui.Box { w: .Fill, h: ui.Sizing.fixed(r.band.h) }) { mut v => body(mut v, file) }
+                    v.end(move at)
+                }
+                if r.band.kind != .After { continue }
+                for i in r.band.chunk..r.band.chunk + r.band.n {
+                    let p = d.rows.files[r.spot.file.to_u64()].placed[i.to_u64()]
+                    let (id, high) = (p.id, p.h)
+                    let two = d.rows.is_split(r.spot.file)
+                    let half = d.w / 2.0
+                    let x = if two && p.side == .New { half } else { 0.0 }
+                    let w = if two { if p.side == .New { half - kit.BAR_W } else { half } } else { d.w - kit.BAR_W }
+                    let at = open_at(mut v, 1_000_000 + id, x, y + p.y, high)
+                    v.col("note", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(high) }) { mut v => note(mut v, id) }
+                    v.end(move at)
+                }
+            }
+        }
+    }
+}
+
+priv fn Diff.paint_bars<Msg>(d: Diff, mut v: ui.View<Msg>) {
+    let held = d.scroll.is_held()
+    if !d.scroll.near && !held { return }
+    let bold = d.scroll.over || held
+    if d.scroll.thumb() is .Some((at, long)) {
+        let w: f32 = if bold { 8.0 } else { 6.0 }
+        kit.fill(mut v, d.w - w - 2.0, at + 2.0, w, long - 4.0, kit.bar_color(bold), w / 2.0)
+    }
+}
