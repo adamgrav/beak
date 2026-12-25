@@ -1,0 +1,231 @@
+namespace markdown.tests
+
+/// Where a place in the text is on the screen, in the middle of its row.
+fn spot(r: kit.Rig<Desk, Msg>, at: u64) -> (f32, f32) {
+    let (x, y, h) = r.s.l.page.place(editor.Caret.at(at))
+    (x + 2.0, y + h / 2.0)
+}
+
+fn find(r: kit.Rig<Desk, Msg>, what: str) -> u64 { r.s.e.text.find(what, 0) ?? 0 }
+
+fn press(mut r: kit.Rig<Desk, Msg>, at: u64, mods: u32 = 0) needs { ui.WindowHost, std.sys.Fs } {
+    let (x, y) = spot(r, at)
+    r.click(x, y, mods)
+    rest(mut r)
+}
+
+/// The middle of a cell of drawn block `i`.
+fn cell(r: kit.Rig<Desk, Msg>, i: u64, row: u64, col: u64) -> (f32, f32) {
+    let at = r.s.l.place_of(i) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if r.s.l.blocks[i].grid is .Some(g) {
+        let c = g.inside(row, col)
+        return (at.x + c.x + c.w - 2.0, at.y + c.y + 11.0)
+    }
+    (0.0, 0.0)
+}
+
+fn keys(mut r: kit.Rig<Desk, Msg>, code: i32, mods: u32 = 0) needs { ui.WindowHost, std.sys.Fs } {
+    r.key(code, mods)
+    rest(mut r)
+}
+
+/// The text with a bar at the caret.
+fn now(r: kit.Rig<Desk, Msg>) -> str {
+    let c = r.s.e.caret().focus
+    "${r.s.e.text.slice(0, c)}|${r.s.e.text.slice(c, r.s.e.text.len())}"
+}
+
+/// The cell that is being edited, with a bar at the caret there.
+fn in_cell(r: kit.Rig<Desk, Msg>) -> str {
+    let .Some(c) = r.s.l.cell else { return "-" }
+    let at = c.edit.caret().focus
+    "${c.row},${c.col} ${c.edit.text.slice(0, at)}|${c.edit.text.slice(at, c.edit.text.len())}"
+}
+
+test "a press puts the caret in the text and typing changes it" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("# One\n\nsome **bold** text\n", 700.0, 400.0)
+        press(mut r, find(r, "text"))
+        assert now(r) == "# One\n\nsome **bold** |text\n"
+        r.text("new ")
+        assert now(r) == "# One\n\nsome **bold** new |text\n"
+        // Marks show while the caret is at them.
+        let was = spot(r, find(r, "text")).0
+        press(mut r, find(r, "bold") + 1)
+        assert spot(r, find(r, "text")).0 > was + 10.0
+        keys(mut r, kit.KEY_ENTER)
+        assert now(r).contains("**b\n\n|old**")
+        keys(mut r, 122, kit.CMD)
+        assert r.s.e.text.all() == "# One\n\nsome **bold** new text\n"
+        keys(mut r, kit.KEY_ESCAPE)
+        assert r.s.left == 1 && !r.s.l.is_focused()
+        r.close()
+    }
+}
+
+test "the caret steps over what sets blocks apart" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("one\n\ntwo\n\n- three\n", 700.0, 400.0)
+        press(mut r, 1)
+        keys(mut r, kit.KEY_DOWN)
+        assert now(r) == "one\n\nt|wo\n\n- three\n"
+        keys(mut r, kit.KEY_UP)
+        assert now(r) == "o|ne\n\ntwo\n\n- three\n"
+        keys(mut r, kit.KEY_DOWN)
+        keys(mut r, kit.KEY_RIGHT)
+        keys(mut r, kit.KEY_RIGHT)
+        keys(mut r, kit.KEY_RIGHT)
+        assert now(r) == "one\n\ntwo\n\n- |three\n"
+        keys(mut r, kit.KEY_LEFT)
+        assert now(r) == "one\n\ntwo|\n\n- three\n"
+        r.close()
+    }
+}
+
+test "links are followed and boxes ticked, and neither takes the caret" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("a [link](to.md)\n\n- [ ] do\n- [x] done\n\n```rust\nlet a;\n\n```\n", 700.0, 400.0)
+        press(mut r, find(r, "link") + 1)
+        assert r.s.links == ["to.md"] && !r.s.l.is_focused()
+        let at = r.s.l.box_of(r.s.l.plan.tasks[0])
+        r.click(at.x + 8.0, at.y + 8.0)
+        rest(mut r)
+        assert r.s.e.text.all().contains("- [x] do\n- [x] done") && !r.s.l.is_focused()
+        // What is only read can be taken back all the same.
+        keys(mut r, 122, kit.CMD)
+        assert r.s.e.text.all().contains("- [ ] do")
+        let at = r.s.l.copy_at(0)
+        r.click(at.x + 10.0, at.y + 10.0)
+        rest(mut r)
+        assert r.s.copied == "let a;"
+        // Where the caret is, a link is text, unless Command is held.
+        press(mut r, 0)
+        press(mut r, find(r, "a [") + 1)
+        r.s.e.set_caret(4)
+        r.s.l.fit(r.s.e, mut r.s.shelf, "README.md", 700.0, 400.0)
+        press(mut r, find(r, "link") + 1)
+        assert r.s.links.len() == 1 && r.s.l.is_focused()
+        press(mut r, find(r, "link") + 1, kit.CMD)
+        assert r.s.links.len() == 2
+        r.close()
+    }
+}
+
+const TABLE: str = "x\n\n| a | b |\n| --- | --- |\n| c | d |\n\ny\n"
+
+test "a cell is edited in its table" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(TABLE, 700.0, 400.0)
+        let (x, y) = cell(r, 0, 1, 0)
+        r.click(x, y)
+        rest(mut r)
+        assert in_cell(r) == "1,0 c|"
+        r.text("at")
+        rest(mut r)
+        assert r.s.e.text.all().contains("| cat | d") && in_cell(r) == "1,0 cat|"
+        keys(mut r, kit.KEY_TAB)
+        assert in_cell(r) == "1,1 d|"
+        keys(mut r, kit.KEY_TAB, kit.SHIFT)
+        keys(mut r, kit.KEY_TAB, kit.SHIFT)
+        assert in_cell(r) == "0,1 b|"
+        // What was typed in the other cell is one step.
+        keys(mut r, 122, kit.CMD)
+        assert r.s.e.text.all() == TABLE
+        keys(mut r, 122, kit.CMD | kit.SHIFT)
+        assert r.s.e.text.all().contains("| cat | d")
+        keys(mut r, kit.KEY_ESCAPE)
+        assert in_cell(r) == "-" && !r.s.l.is_focused()
+        r.close()
+    }
+}
+
+test "keys go into a table and out of it" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(TABLE, 700.0, 400.0)
+        press(mut r, 0)
+        keys(mut r, kit.KEY_DOWN)
+        assert in_cell(r) == "0,0 |a"
+        keys(mut r, kit.KEY_DOWN)
+        assert in_cell(r) == "1,0 c|"
+        keys(mut r, kit.KEY_DOWN)
+        assert in_cell(r) == "-" && now(r).ends_with("\n\n|y\n")
+        keys(mut r, kit.KEY_UP)
+        assert in_cell(r) == "1,1 d|"
+        keys(mut r, kit.KEY_LEFT)
+        keys(mut r, kit.KEY_LEFT)
+        assert in_cell(r) == "1,0 c|"
+        keys(mut r, kit.KEY_ENTER)
+        assert in_cell(r) == "2,0 |" && r.s.e.text.lines() == 9
+        keys(mut r, kit.KEY_UP)
+        keys(mut r, kit.KEY_UP)
+        keys(mut r, kit.KEY_UP)
+        assert now(r).starts_with("x|\n") && r.s.l.page.focused
+        r.close()
+    }
+}
+
+test "a table is changed from its menu and its buttons" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(TABLE, 700.0, 400.0)
+        let (x, y) = cell(r, 0, 1, 1)
+        r.click(x, y, kit.RIGHT)
+        rest(mut r)
+        let titles: Vec<str> = []
+        let change: Option<markdown.TableChange> = .None
+        let table = 0u64
+        if r.s.menu is .Some(m) {
+            table = m.table
+            for i in m.items {
+                if i.enabled { titles.push("${if i.apart { "-" } else { "" }}${i.title}${if i.checked { " *" } else { "" }}") }
+                if i.title == "Align Right" { change = .Some(i.change) }
+            }
+        }
+        assert std.text.join(titles, ",") == "Add Row Above,Add Row Below,Add Column to the Left,Add Column to the Right,Move Column Left,-Align Left *,Align Center,Align Right,-Delete Row,Delete Column"
+        if change is .Some(c) { r.s.l.change_table(mut r.s.e, mut r.s.shelf, table, c) }
+        rest(mut r)
+        assert r.s.e.text.all().contains("--: |") && in_cell(r) == "0,1 b|"
+        r.move_to(x, y)
+        rest(mut r)
+        picture(r.png(), "rails")
+        let at = r.s.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        r.click(at.x + 20.0, at.y + at.h + 10.0)
+        rest(mut r)
+        assert in_cell(r) == "2,0 |" && r.s.e.text.lines() == 9
+        r.close()
+    }
+}
+
+test "what is locked can only be read" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("- [ ] a\n\n$TABLE", 700.0, 400.0)
+        r.s.e.locked = true
+        let was = r.s.e.text.all()
+        let at = r.s.l.box_of(r.s.l.plan.tasks[0])
+        r.click(at.x + 8.0, at.y + 8.0)
+        let (x, y) = cell(r, 0, 1, 0)
+        r.click(x, y)
+        press(mut r, find(r, "x\n"))
+        r.text("no")
+        keys(mut r, kit.KEY_TAB)
+        keys(mut r, kit.KEY_ENTER)
+        assert r.s.e.text.all() == was && in_cell(r) == "-"
+        r.close()
+    }
+}
+
+test "a drawn block shows its source while the caret is in it" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("one\n\npress <kbd>a</kbd> now\n\ntwo", 700.0, 400.0)
+        assert r.s.l.rooms.len() == 1
+        press(mut r, 0)
+        keys(mut r, kit.KEY_DOWN)
+        assert now(r).starts_with("one\n\n|press") && r.s.l.rooms.is_empty()
+        keys(mut r, kit.KEY_DOWN)
+        assert now(r).ends_with("\n\n|two") && r.s.l.rooms.len() == 1
+        let at = r.s.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        r.click(at.x + 3.0, at.y + 10.0)
+        rest(mut r)
+        assert now(r).starts_with("one\n\n|press")
+        r.close()
+    }
+}
