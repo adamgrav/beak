@@ -1,0 +1,378 @@
+/// Source control: the message, the staged and other changes, and what goes to and from a remote.
+namespace beak
+
+pub struct Source {
+    pub message: editor.Field
+    pub committing: bool = false
+    /// The last commit, while its message is in the field to be changed.
+    pub amending: Option<Amending> = .None
+    pub tree: widgets.Tree = widgets.Tree {}
+    /// The folder chosen in a row that shows several as one.
+    pub part: Option<u64> = .None
+    /// The part of the height that the commits don't take.
+    pub share: f32 = 0.6
+    pub graph_open: bool = true
+    pub graph: repo.Graph = repo.Graph {}
+    pub commits: widgets.List = widgets.List { row_h: 24.0 }
+}
+
+pub struct Amending {
+    pub id: str
+    /// What was in the field before.
+    pub typed: str
+}
+
+pub fn Source.new() -> Source { Source { message: editor.Field.area("", "", 1, 8) } }
+
+/// The message typed for the next commit.
+pub fn Source.typed(s: Source) -> str { match s.amending { .Some(a) => a.typed.clone(), .None => s.message.text() } }
+
+/// Lists `changes`, leaving closed folders closed. The same file may be staged and changed again, so
+/// a path alone does not name a row: before it stands which of the two.
+pub fn Source.list(mut s: Source, changes: Vec<repo.Change>) {
+    let tree = widgets.Tree.new([])
+    for staged in [true, false] {
+        let paths = [c.path.clone() for c in changes if c.staged == staged]
+        if paths.is_empty() { continue }
+        paths.sort()
+        tree.add_group(side_of(staged), paths)
+    }
+    tree.open_all()
+    tree.keep(s.tree)
+    if tree.used() is .None { s.part = .None }
+    s.tree = tree
+}
+
+priv fn side_of(staged: bool) -> str { if staged { "staged" } else { "changed" } }
+
+/// Which side a row is on, and the path that it stands for: none for all of them.
+priv fn row_path(id: str) -> (bool, str) {
+    let staged = id.starts_with("staged")
+    let skip = side_of(staged).len() + 1
+    (staged, if id.len() > skip { id[skip..].clone() } else { "" })
+}
+
+/// Whether `path` is `folder` or in it.
+priv fn within(path: str, folder: str) -> bool { folder.is_empty() || path == folder || path.starts_with("$folder/") }
+
+/// The path of one part of a row that shows several folders as one: `a/b/c` at `x/a/b/c` is `x/a`,
+/// `x/a/b` and `x/a/b/c`.
+priv fn part_path(path: str, name: str, part: u64) -> str {
+    let end = path.len - name.len
+    let k: u64 = 0
+    for one in name.split_views("/") {
+        end += one.len + if k > 0 { 1 } else { 0 }
+        if k == part { break }
+        k += 1
+    }
+    path[..end].clone()
+}
+
+/// Lists the changes in the sidebar as they are now.
+pub fn Window.list_changes(mut s: Window) { s.source.list(s.snapshot.changes) }
+
+/// The changes at or under `path`, on one side.
+priv fn Window.changes_in(s: Window, staged: bool, path: str) -> Vec<repo.Change> { [c.clone() for c in s.snapshot.changes if c.staged == staged && within(c.path, path)] }
+
+/// Scrolls to the first change at or under `path`.
+priv fn Window.show_change(mut s: Window, staged: bool, path: str) {
+    s.close_commit()
+    if s.snapshot.changes.find_index({ c => c.staged == staged && within(c.path, path) }) is .Some(file) { s.scroll_to_file(file) }
+}
+
+pub fn Window.run(mut s: Window, move op: repo.Op, mut tx: Tx) {
+    if op is .Commit { .. } | .Amend { .. } { s.source.committing = true }
+    s.running += 1
+    tx.wish(.Run { op })
+}
+
+/// The paths of changes, and those that they had before.
+priv fn all_paths(changes: Vec<repo.Change>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in changes {
+        out.push(c.path.clone())
+        if c.old_path is .Some(old) { out.push(old.clone()) }
+    }
+    out
+}
+
+/// Stages all changes at or under `path`, or takes them back if they are `staged`.
+pub fn Window.stage(mut s: Window, staged: bool, path: str, mut tx: Tx) {
+    let paths = all_paths(s.changes_in(staged, path))
+    s.run(if staged { .Unstage { paths } } else { .Stage { paths } }, mut tx)
+}
+
+pub fn Window.ask_to_discard(mut s: Window, path: str) {
+    let (tracked, untracked, unsaved): (Vec<repo.Change>, Vec<str>, Vec<(str, str)>) = ([], [], [])
+    for c in s.changes_in(false, path) {
+        if s.edits.draft(c.path) is .Some(text) { unsaved.push((c.path.clone(), text.to_owned())) }
+        if c.status is .Untracked { untracked.push(c.path.clone()) } else { tracked.push(c.clone()) }
+    }
+    s.edits.ask = .Some(.Discard { op: .Discard { tracked, untracked, unsaved } })
+}
+
+priv fn Window.staged_count(s: Window) -> u64 {
+    let n: u64 = 0
+    for c in s.snapshot.changes { if c.staged { n += 1 } }
+    n
+}
+
+priv fn Window.can_commit(s: Window) -> bool {
+    let q = s.source
+    !q.committing && !q.message.text().trim().is_empty() && (q.amending is .Some(_) || !s.snapshot.changes.is_empty())
+}
+
+pub fn Window.commit_now(mut s: Window, mut tx: Tx) needs { Machine } {
+    if !s.can_commit() { return }
+    let message = s.source.message.text()
+    if s.source.amending is .Some(a) {
+        let id = a.id.clone()
+        s.run(.Amend { message, id }, mut tx)
+        return
+    }
+    // Staging a file tells Git that its conflicts are resolved, so that is not done unasked.
+    let conflicts = [c.path.clone() for c in s.snapshot.changes if c.status is .Conflicted]
+    if !conflicts.is_empty() {
+        s.notice("Can’t commit yet", "Resolve the conflicts in these files, then stage them:\n${std.text.join(conflicts, "\n")}")
+        return
+    }
+    // What is staged already stays as it is, whatever is unsaved. If nothing is, all goes in.
+    let paths: Vec<str> = if s.staged_count() > 0 { [] } else { all_paths(s.snapshot.changes) }
+    s.leave(paths.clone(), .Run { op: .Commit { message, paths } }, mut tx)
+}
+
+/// Takes in how a commit went.
+pub fn Window.committed(mut s: Window, message: str, amended: bool, went_well: bool) {
+    s.source.committing = false
+    if !went_well { return }
+    let before: Option<Amending> = if amended { std.mem.take(mut s.source.amending) } else { .None }
+    // What was typed meanwhile is for the next one.
+    if s.source.message.text() == message { s.source.message.set(match before { .Some(a) => a.typed.clone(), .None => "" }) }
+    // It is no longer among the commits.
+    if amended { s.close_commit() }
+}
+
+/// Whether the last commit can be another yet, as far as is known.
+priv fn Window.can_amend(s: Window) -> bool {
+    let pushed = s.snapshot.link is .Upstream { ahead: 0, gone: false, .. }
+    !pushed && !s.log.is_empty()
+}
+
+/// Puts the message of the last commit in the field, to change that commit.
+pub fn Window.start_amending(mut s: Window, mut tx: Tx) needs { Machine } {
+    if s.source.amending is .Some(_) || !s.edits.git { return }
+    try {
+        let last = repo.last_commit(s.edits.root)?
+        s.source.amending = .Some(Amending { id: last.id.clone(), typed: s.source.message.text() })
+        s.source.message.set(last.message)
+        s.pane.blur()
+        tx.wish(.Focus { on: .Message })
+    } catch { repo.Fault { text } => s.notice("Can’t change the last commit", text) }
+}
+
+pub fn Window.stop_amending(mut s: Window) { if std.mem.take(mut s.source.amending) is .Some(before) { s.source.message.set(before.typed) } }
+
+priv fn Window.sync(mut s: Window, move sync: repo.Sync, mut tx: Tx) {
+    if s.syncing is .Some(_) { return }
+    s.syncing = .Some(sync.clone())
+    tx.wish(.Sync { sync })
+}
+
+pub fn Window.fetch(mut s: Window, mut tx: Tx) { if !(s.snapshot.link is .None) { s.sync(.Fetch, mut tx) } }
+pub fn Window.pull(mut s: Window, mut tx: Tx) { if s.snapshot.link is .Upstream { gone: false, .. } { s.sync(.Pull, mut tx) } }
+
+/// Pushes the branch, or publishes one that is not on a remote yet.
+pub fn Window.push(mut s: Window, mut tx: Tx) {
+    match s.snapshot.link {
+        .None => {}
+        .Remote { name } => s.sync(.Publish { remote: name.clone() }, mut tx)
+        .Upstream { .. } => s.sync(.Push, mut tx)
+    }
+}
+
+pub fn Window.message_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods, mut tx: Tx) -> bool needs { Machine } {
+    if !(key is .Enter) || !mods.cmd { return false }
+    s.commit_now(mut tx)
+    true
+}
+
+/// The buttons of this part of the sidebar.
+@derive(Copy, Eq, Show)
+pub enum SourcePress { Commit, Amend, KeepCommit, Commits, Fetch, Pull, Push, CloseHistory, EvenShare }
+
+pub fn Window.source_press(mut s: Window, what: SourcePress, mut tx: Tx) needs { Machine } {
+    match what {
+        .Commit => s.commit_now(mut tx)
+        .Amend => s.start_amending(mut tx)
+        .KeepCommit => s.stop_amending()
+        .Commits => s.source.graph_open = !s.source.graph_open
+        .Fetch => s.fetch(mut tx)
+        .Pull => s.pull(mut tx)
+        .Push => s.push(mut tx)
+        .CloseHistory => s.close_history(mut tx)
+        .EvenShare => s.source.share = 0.6
+    }
+}
+
+pub fn Window.on_changes(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) needs { Machine } {
+    if e is .Down { .. } { s.pane.blur() }
+    match s.source.tree.handle(move e) {
+        .Nothing | .Menu { .. } => {}
+        .Chosen { id, .. } => { s.source.part = .None; let (staged, path) = row_path(id); s.show_change(staged, path) }
+        .Open { id } => {
+            let (staged, path) = row_path(id)
+            let gone = s.snapshot.changes.any { c => c.staged == staged && c.path == path && c.status is .Deleted }
+            if !s.source.tree.is_folder(id) && !gone { s.open(path, .None, true, mut tx) }
+        }
+        .Part { id, at } => {
+            let (staged, path) = row_path(id)
+            let .Some(row) = s.source.tree.row_of(id) else { return }
+            let target = part_path(path, s.source.tree.row(row).name, at)
+            s.source.part = .Some(at)
+            s.show_change(staged, target)
+        }
+        .Act { id, at } => {
+            let (staged, path) = row_path(id)
+            if !staged && at == 0 { s.ask_to_discard(path) } else { s.stage(staged, path, mut tx) }
+        }
+    }
+}
+
+/// How high the title above the commits is.
+const COMMITS_H: f32 = 28.0
+const LEAST_CHANGES: f32 = 140.0
+const LEAST_COMMITS: f32 = 80.0
+
+/// How high the part above the commits is, of `h` for both.
+pub fn Window.changes_h(s: Window, h: f32) -> f32 {
+    if !s.source.graph_open { return std.num.max(h - 1.0 - COMMITS_H, 0.0) }
+    let room = h - 1.0
+    std.num.clamp((s.source.share * room).round(), std.num.min(LEAST_CHANGES, room), std.num.max(room - LEAST_COMMITS, std.num.min(LEAST_CHANGES, room)))
+}
+
+/// Takes in the size of the sidebar, inside of its edges.
+pub fn Window.fit_source(mut s: Window, h: f32) {
+    let w = s.sidebar - 20.0
+    s.source.message.fit(w - 16.0)
+    let top = s.source.message.height() + 16.0 + 6.0 + 28.0 + 6.0 + if s.offers_amending() { 26.0 } else { 0.0 }
+    let changes = s.changes_h(h)
+    s.source.tree.fit(w, std.num.max(changes - top, 0.0))
+    s.source.commits.len = s.commits().log.len()
+    s.source.commits.fit(w, if s.source.graph_open { std.num.max(h - changes - 1.0 - COMMITS_H, 0.0) } else { 0.0 })
+}
+
+priv fn Window.offers_amending(s: Window) -> bool { s.source.amending is .Some(_) || s.can_amend() }
+
+pub fn Window.draw_source(s: Window, mut v: ui.View<What>, caret: bool) {
+    if !s.edits.git { return }
+    let q = s.source
+    let w = s.sidebar - 20.0
+    let h = s.changes_h(s.h - BAR_H - 2.0)
+    v.col("source", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("changes", ui.Box { w: .Fill, h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.col("message", ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 6.0 } }) }) { mut v =>
+                framed(mut v, "text", w, q.message.height() + 16.0, q.message.page.focused, false) { mut v => draw_field(q.message, mut v, .Message, caret) }
+                s.draw_commit_button(mut v, w)
+                if s.offers_amending() {
+                    let amending = q.amending is .Some(_)
+                    widgets.link(mut v, "amend", if amending { "Keep the last commit as it is" } else { "Amend the last commit" }, 11.0, kit.MUTED, 0x262626, .Press { what: .Source { what: if amending { .KeepCommit } else { .Amend } } })
+                }
+            }
+            v.scope("tree", |move e: widgets.TreeEvent| -> What { .Changes { e } }, |mut v| {
+                q.tree.draw(mut v, "Changes", .None, { row => s.look_of_change(row) })
+            })
+        }
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.SEPARATOR)) }) })
+        s.draw_commits_title(mut v, w)
+        if q.graph_open { s.draw_commits(mut v) }
+    }
+}
+
+priv fn Window.draw_commit_button(s: Window, mut v: ui.View<What>, w: f32) {
+    let staged = s.staged_count()
+    let amending = s.source.amending is .Some(_)
+    let label = if s.source.committing { "Committing…" } else if amending { if staged == 0 { "Change Message" } else { "Amend with $staged Staged" } } else if staged == 0 { "Commit All" } else { "Commit $staged Staged" }
+    let ready = s.can_commit()
+    let bg = kit.rgb(if ready { 0x0a84d6 } else { 0x242424 })
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if ready { kit.rgb(0x1a93e5) } else { bg }), radius: 6.0 })
+    v.stack("commit", ui.Box { w: .Fixed(w), h: .Fixed(28.0), style }) { mut v =>
+        if ready { v.on_click(.Press { what: .Source { what: .Commit } }) }
+        v.describe(0, label)
+        let font = kit.strong(13.0)
+        let wide = v.measure_text(label, font)
+        kit.put(mut v, label, (w - wide) / 2.0, 0.0, wide + 2.0, 28.0, kit.rgb(if ready { kit.TEXT } else { 0x737373 }), font)
+    }
+}
+
+priv fn Window.look_of_change(s: Window, row: widgets.Row) -> widgets.Look {
+    let (staged, path) = row_path(row.id.to_owned())
+    let acts: Vec<kit.Icon> = if staged { [.Minus] } else { [.Undo, .Plus] }
+    if path.is_empty() {
+        let n = s.staged_count()
+        return widgets.Look { title: .Some(if staged { "Staged Changes" } else { "Changes" }), color: .Some(kit.TEXT), count: .Some(if staged { n } else { s.snapshot.changes.len() - n }), ringed: true, acts }
+    }
+    if row.folder { return widgets.Look { dot: .Some(kit.mix(kit.MODIFIED, 0.5, kit.PANEL)), parts: true, part: s.source.part, ringed: true, acts } }
+    let out = widgets.Look { icon: .Some(kit.icon_for(path)), ringed: true, acts }
+    if s.snapshot.changes.find_index({ c => c.staged == staged && c.path == path }) is .Some(i) {
+        let (letter, color) = letter_of(s.snapshot.changes[i].status)
+        out.color = .Some(color)
+        out.letter = .Some((letter, color))
+    }
+    if !staged && s.edits.is_unsaved(path) { out.letter = .None; out.dot = .Some(kit.rgb(kit.MODIFIED)) }
+    out
+}
+
+/// What stands above the commits: what they are, and the buttons for the remote.
+priv fn Window.draw_commits_title(s: Window, mut v: ui.View<What>, w: f32) {
+    let style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+    if s.history is .Some(h) {
+        v.row("history-title", ui.Box { w: .Fixed(w), h: .Fixed(COMMITS_H), gap: 5.0, align: .Center, style }) { mut v =>
+            words(mut v, "of", kit.cut(mut v, "History of ${name_of(h.path)}", w - 46.0, kit.face(13.0)), kit.TEXT, kit.face(13.0))
+            v.space()
+            widgets.icon_button(mut v, "back", .Close, "Back to all commits", widgets.Face {}, .Press { what: .Source { what: .CloseHistory } })
+        }
+        return
+    }
+    v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(COMMITS_H), gap: 5.0, align: .Center, style }) { mut v =>
+        v.stack("chevron", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => kit.icon(mut v, if s.source.graph_open { .TreeChevron } else { .TreeChevronRight }, 0.0, 0.0, 16.0, kit.rgb(kit.MUTED)) }
+        words(mut v, "commits", "Commits", kit.TEXT, kit.face(13.0))
+        v.space()
+        s.draw_remote(mut v)
+    }
+    v.on_input() { move e => if e.kind is .Down { button: .Left, .. } { .Send(.Press { what: .Source { what: .Commits } }) } else { .Pass } }
+}
+
+/// The buttons that fetch, pull and push, with how many commits there are for each.
+priv fn Window.draw_remote(s: Window, mut v: ui.View<What>) {
+    if s.snapshot.link is .None { return }
+    if s.syncing is .Some(sync) {
+        words(mut v, "doing", match sync { .Fetch => "Fetching…", .Pull => "Pulling…", .Push => "Pushing…", .Publish { .. } => "Publishing…" }, kit.MUTED, kit.face(11.0))
+        return
+    }
+    v.row("remote", ui.Box { w: .Hug, h: .Fixed(20.0), gap: 2.0, align: .Center }) { mut v =>
+        match s.snapshot.link {
+            .None => {}
+            .Remote { name } => {
+                remote_button(mut v, "Fetch $name", .Fetch, "", .Fetch)
+                remote_button(mut v, "Publish ${s.snapshot.branch} to $name", .Push, "Publish", .Push)
+            }
+            .Upstream { name, ahead, behind, gone } => {
+                remote_button(mut v, "Fetch $name", .Fetch, "", .Fetch)
+                if !gone { remote_button(mut v, "Pull from $name", .Pull, if behind > 0 { "$behind" } else { "" }, .Pull) }
+                remote_button(mut v, "Push to $name", .Push, if ahead > 0 { "$ahead" } else { "" }, .Push)
+            }
+        }
+    }
+}
+
+priv fn remote_button(mut v: ui.View<What>, label: str, icon: kit.Icon, word: str, what: SourcePress) {
+    let font = kit.face(11.0)
+    let wide = if word.is_empty() { 0.0 } else { v.measure_text(word, font) }
+    let w = if word.is_empty() { 20.0 } else { 26.0 + wide }
+    v.stack(label, ui.Box { w: .Fixed(w), h: .Fixed(20.0), style: v.style(ui.Style { radius: 4.0, hover_bg: .Some(kit.rgb(kit.SEPARATOR)) }) }) { mut v =>
+        v.on_click(.Press { what: .Source { what } })
+        v.describe(0, label)
+        kit.icon(mut v, icon, if word.is_empty() { 2.0 } else { 4.0 }, 2.0, 16.0, kit.rgb(kit.MUTED))
+        kit.put(mut v, word, 22.0, 0.0, wide + 2.0, 20.0, kit.rgb(kit.TEXT), font)
+    }
+}

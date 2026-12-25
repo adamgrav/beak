@@ -10,6 +10,11 @@ pub enum What {
     /// A press on the bar at the top, to move the window or make it larger.
     Bar { twice: bool }
     Tree { e: widgets.TreeEvent }
+    /// The same in the tree of changes.
+    Changes { e: widgets.TreeEvent }
+    /// To show this commit, or the commits of this file.
+    Commit { id: str }
+    History { path: str }
     Name { e: ui.InputEvent }
     Tabs { side: u64, e: TabEvent }
     Text { side: u64, e: ui.InputEvent }
@@ -32,6 +37,9 @@ pub enum What {
 pub enum Press {
     Match { on: Place, how: Match }
     Find { what: FindPress }
+    Source { what: SourcePress }
+    WholeCommit
+    CloseCommit
     ClosePalette
     /// Shows or hides the field for what replaces the results of a search.
     Replacing
@@ -43,6 +51,12 @@ pub fn Window.draw(s: Window, mut v: ui.View<What>, caret: bool) {
     v.stack("window", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
         v.col("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             s.draw_bar(mut v)
+            v.on_input() { move e =>
+                match e.kind {
+                    .Down { button: .Left, clicks } => .Send(.Bar { twice: clicks == 2 })
+                    _ => .Pass
+                }
+            }
             v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if s.has_side() {
                     s.draw_rail(mut v)
@@ -56,6 +70,10 @@ pub fn Window.draw(s: Window, mut v: ui.View<What>, caret: bool) {
             }
         }
         if s.has_side() && s.sidebar_open { grip(mut v, "edge", .Sidebar, s.side_w(), BAR_H, s.h - BAR_H) }
+        if s.has_side() && s.sidebar_open && s.screen is .Changes && s.edits.git && s.source.graph_open {
+            let h = s.h - BAR_H - 2.0
+            level_grip(mut v, "commits-edge", .Commits, RAIL_W, BAR_H + 1.0 + s.changes_h(h), s.sidebar)
+        }
         s.draw_palette(mut v, caret)
         s.draw_ask(mut v)
     }
@@ -76,6 +94,21 @@ priv fn grip(mut v: ui.View<What>, key: str, edge: Edge, x: f32, y: f32, h: f32)
     }
 }
 
+/// The same for a line that lies.
+priv fn level_grip(mut v: ui.View<What>, key: str, edge: Edge, x: f32, y: f32, w: f32) {
+    v.row(key, ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x, top: y - 3.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.rect("grip", ui.Box { w: .Fixed(w), h: .Fixed(7.0) })
+        v.on_input() { move e =>
+            match e.kind {
+                .Down { button: .Left, clicks } => if clicks == 2 { .Send(.Press { what: .Source { what: .EvenShare } }) } else { .Send(.Grab { edge, x: e.y + e.rect.y }) }
+                .Move => .Send(.Pull { x: e.y + e.rect.y })
+                .Up { .. } | .Cancel => .Send(.LetGo)
+                _ => .Pass
+            }
+        }
+    }
+}
+
 fn words(mut v: ui.View<What>, key: str, text: str, color: u32, font: ui.Font) {
     v.text(key, text, v.style(ui.Style { color: .Some(kit.rgb(color)), font }))
 }
@@ -83,17 +116,11 @@ fn words(mut v: ui.View<What>, key: str, text: str, color: u32, font: ui.Font) {
 priv fn Window.draw_bar(s: Window, mut v: ui.View<What>) {
     let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets { left: 84.0, right: 10.0, top: 0.0, bottom: 0.0 } })
     v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), gap: 10.0, align: .Center, style }) { mut v =>
-        v.on_input() { move e =>
-            match e.kind {
-                .Down { button: .Left, clicks } => .Send(.Bar { twice: clicks == 2 })
-                _ => .Pass
-            }
-        }
         words(mut v, "title", s.title, kit.TEXT, kit.strong(13.0))
         let branch = s.snapshot.branch
         if s.edits.git && !branch.is_empty() {
             let look = v.style(ui.Style { radius: 5.0, hover_bg: .Some(kit.rgb(0x262626)), pad: ui.Insets.xy(6.0, 0.0) })
-            v.row("branch", ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center, style: look }) { mut v =>
+            v.row("branch", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 4.0, align: .Center, style: look }) { mut v =>
                 v.on_click(.Run { what: .SwitchBranch })
                 v.describe(0, "Branch $branch")
                 v.stack("icon", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, 14.0, kit.rgb(kit.MUTED)) }
@@ -157,7 +184,7 @@ priv fn Window.draw_rail(s: Window, mut v: ui.View<What>) {
 priv fn Window.draw_sidebar(s: Window, mut v: ui.View<What>, caret: bool) {
     let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(10.0, 1.0) })
     v.col("sidebar", ui.Box { w: .Fixed(s.sidebar), h: .Fill, style }) { mut v =>
-        match s.screen { .Files => s.draw_files(mut v), .Search => s.draw_search(mut v, caret), .Changes => {} }
+        match s.screen { .Files => s.draw_files(mut v), .Search => s.draw_search(mut v, caret), .Changes => s.draw_source(mut v, caret) }
     }
 }
 
@@ -249,7 +276,6 @@ priv fn Window.draw_pane(s: Window, p: Pane, mut v: ui.View<What>, w: f32, h: f3
 }
 
 priv fn Window.draw_buffer(s: Window, b: Buffer, side: u64, mut v: ui.View<What>, w: f32, caret: bool) {
-    let _ = s
     v.col("buffer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if b.locked is .Some(why) {
             v.row("locked", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
@@ -257,6 +283,7 @@ priv fn Window.draw_buffer(s: Window, b: Buffer, side: u64, mut v: ui.View<What>
             }
         }
         b.view.draw(b.edit, mut v, "text", caret, { i => b.tints_of(i) }, { move e => .Text { side, e } })
+        s.draw_blame(mut v, side, b, w)
     }
 }
 
