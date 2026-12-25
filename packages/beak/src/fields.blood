@@ -1,0 +1,119 @@
+/// The fields of a window, and what looks for text in them.
+namespace beak
+
+/// A field for something to look for, and how to match it.
+pub struct Wanted {
+    pub field: editor.Field
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+}
+
+/// One of the buttons at the end of such a field.
+@derive(Copy, Eq, Show)
+pub enum Match { Case, Word, Regex }
+
+pub fn Wanted.new(hint: str) -> Wanted { Wanted { field: editor.Field.line("", hint) } }
+
+pub fn Wanted.query(w: Wanted) -> repo.Query { repo.Query { text: w.field.text(), case: w.case, word: w.word, regex: w.regex } }
+
+/// What came of making something that can be looked for.
+pub enum Made { Empty, Ready { matcher: repo.Matcher }, Wrong { why: str } }
+
+pub fn Wanted.matcher(w: Wanted) -> Made {
+    if w.field.edit.text.is_empty() { return .Empty }
+    try { .Ready { matcher: w.query().matcher()? } } catch { repo.Fault { text } => .Wrong { why: text } }
+}
+
+pub fn Wanted.flip(mut w: Wanted, m: Match) {
+    match m { .Case => w.case = !w.case, .Word => w.word = !w.word, .Regex => w.regex = !w.regex }
+}
+
+/// Selects all that is in it, or puts `text` there first.
+pub fn Wanted.ready(mut w: Wanted, text: Option<str>) {
+    if text is .Some(text) { w.field.set(text) }
+    w.field.edit.select_all()
+}
+
+/// The buttons that say how to match, 20 points each and 2 apart.
+pub fn Wanted.draw_matches(w: Wanted, mut v: ui.View<What>, on: Place) {
+    v.row("match", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+        for (m, icon, label, yes) in [(Match.Case, kit.Icon.Case, "Match Case", w.case), (.Word, .Word, "Match Whole Word", w.word), (.Regex, .Regex, "Use Regular Expression", w.regex)] {
+            widgets.icon_button(mut v, label, icon, label, widgets.Face { on: yes }, .Press { what: .Match { on, how: m } })
+        }
+    }
+}
+
+/// Does `f` to the field at this place, if there is one.
+pub fn Window.with_field(mut s: Window, on: Place, f: |mut editor.Field|) {
+    match on {
+        .Palette => if s.palette is .Some(_) {
+            let .Some(p) = std.mem.take(mut s.palette) else { return }
+            f(mut p.field)
+            s.palette = .Some(p)
+        }
+        .Find => f(mut s.find.wanted.field)
+        .With => f(mut s.find.with)
+        .Search => f(mut s.search.wanted.field)
+        .SearchWith => f(mut s.search.with)
+        _ => {}
+    }
+}
+
+/// Takes in what was typed in a field, once it had its say as to keys such as Enter.
+pub fn Window.on_field(mut s: Window, on: Place, e: ui.InputEvent, mut tx: Tx) needs { Machine } {
+    if e.kind is .Key { key, .. } && s.field_key(on, key, e.mods, mut tx) { return }
+    if e.kind is .Focus { s.pane.blur() }
+    let (copied, pastes, changed): (Option<str>, bool, bool) = (.None, false, false)
+    s.with_field(on) { mut f =>
+        let out = f.handle(e)
+        copied = if out.did.copy is .Some(text) { .Some("$text") } else { .None }
+        pastes = out.did.paste
+        changed = out.changed
+    }
+    if copied is .Some(text) { tx.wish(.Copy { text }) }
+    if pastes { tx.wish(.Paste { on }) }
+    if changed { s.field_changed(on, mut tx) }
+}
+
+priv fn Window.field_key(mut s: Window, on: Place, key: ui.KeyIn, mods: ui.Mods, mut tx: Tx) -> bool needs { Machine } {
+    match on {
+        .Palette => s.palette_key(key, mods, mut tx)
+        .Find | .With => s.find_key(on, key, mods, mut tx)
+        .Search | .SearchWith => s.search_key(on, key, mods, mut tx)
+        _ => false
+    }
+}
+
+pub fn Window.field_changed(mut s: Window, on: Place, mut tx: Tx) needs { Machine } {
+    match on {
+        .Palette => s.fill_palette()
+        .Find => s.find_changed()
+        .Search => { s.search.at = .None; s.search.replaced = .None; s.start_search(mut tx) }
+        .SearchWith => { s.search.replaced = .None; s.start_search(mut tx) }
+        _ => {}
+    }
+}
+
+/// Draws the field at `on`, `w` wide and `h` high, without a frame.
+pub fn draw_field(f: editor.Field, mut v: ui.View<What>, on: Place, caret: bool) {
+    f.draw(mut v, "field", caret, { move e => .Field { on, e } })
+}
+
+/// The frame of a field, which is blue while it is typed in.
+pub fn framed(mut v: ui.View<What>, key: str, w: f32, h: f32, focused: bool, wrong: bool, inside: |mut ui.View<What>| -> ()) {
+    let border: Option<ui.Color> = if wrong { .Some(kit.rgb(kit.DELETED)) } else if focused { .Some(kit.rgb(0x4392f7)) } else { .None }
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)), radius: 6.0, border_w: if border is .Some(_) { 1.0 } else { 0.0 }, border, pad: ui.Insets { left: 8.0, right: 6.0, top: 0.0, bottom: 0.0 } })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, style }, inside)
+}
+
+/// The caret that blinks: that of the field or the text that is typed in.
+pub fn Window.blink(s: Window) -> Option<editor.Blink> {
+    if s.palette is .Some(p) && p.field.page.focused { return .Some(p.field.page.blink) }
+    if s.find.wanted.field.page.focused { return .Some(s.find.wanted.field.page.blink) }
+    if s.find.with.page.focused { return .Some(s.find.with.page.blink) }
+    if s.search.wanted.field.page.focused { return .Some(s.search.wanted.field.page.blink) }
+    if s.search.with.page.focused { return .Some(s.search.with.page.blink) }
+    let b = s.pane.current()?
+    if b.view.focused { .Some(b.view.blink) } else { .None }
+}

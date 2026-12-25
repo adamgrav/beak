@@ -1,0 +1,120 @@
+/// A list of rows of one height that scrolls. What a row looks like is up to who has the list.
+namespace widgets
+
+pub struct List {
+    pub scroll: kit.Scroll = kit.Scroll {}
+    pub row_h: f32 = 24.0
+    /// The room above the first row and below the last.
+    pub pad: f32 = 0.0
+    /// How many rows there are.
+    pub len: u64 = 0
+    /// Room above some rows, as for a heading: the row and how much, in order.
+    pub gaps: Vec<(u64, f32)> = []
+    /// The row under the mouse, and where the mouse is.
+    pub over: Option<u64> = .None
+    pub x: f32 = 0.0
+}
+
+pub enum ListEvent {
+    Down { x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods }
+    Moved { x: f32, y: f32 }
+    Up
+    Left
+    Wheel { dy: f32 }
+}
+
+/// A press on a row, or below all of them. `x` is from the left edge.
+@derive(Copy)
+pub struct Pressed { pub row: Option<u64>, pub x: f32, pub y: f32, pub right: bool, pub clicks: u32, pub mods: ui.Mods }
+
+/// How high all rows are together.
+pub fn List.full_h(l: List) -> f32 {
+    let gaps: f32 = 0.0
+    for g in l.gaps { gaps += g.1 }
+    l.len.to_f32() * l.row_h + gaps + 2.0 * l.pad
+}
+
+pub fn List.fit(mut l: List, w: f32, h: f32) { l.scroll.fit(w, h, w, l.full_h()) }
+
+/// Where a row starts, from the top of all.
+priv fn List.top(l: List, row: u64) -> f32 {
+    let y = l.pad + row.to_f32() * l.row_h
+    for g in l.gaps { if g.0 <= row { y += g.1 } }
+    y
+}
+
+/// Where a row starts in the part that shows.
+pub fn List.y_of(l: List, row: u64) -> f32 { l.top(row) - l.scroll.y }
+
+pub fn List.row_at(l: List, y: f32) -> Option<u64> {
+    let y = y + l.scroll.y - l.pad
+    let gaps: f32 = 0.0
+    for g in l.gaps {
+        let from = g.0.to_f32() * l.row_h + gaps
+        if y < from { break }
+        if y < from + g.1 { return .None }
+        gaps += g.1
+    }
+    let at = (y - gaps) / l.row_h
+    if at < 0.0 || at.to_u64() >= l.len { .None } else { .Some(at.to_u64()) }
+}
+
+/// Scrolls as little as shows a row.
+pub fn List.reveal(mut l: List, row: u64) {
+    let y = l.top(row)
+    if y < l.scroll.y { let _ = l.scroll.to(0.0, y - l.pad) }
+    if y + l.row_h > l.scroll.y + l.scroll.h { let _ = l.scroll.to(0.0, y + l.row_h + l.pad - l.scroll.h) }
+}
+
+pub fn List.to_top(mut l: List) { let _ = l.scroll.to(0.0, 0.0) }
+
+pub fn List.handle(mut l: List, e: ListEvent) -> Option<Pressed> {
+    match e {
+        .Down { x, y, right, clicks, mods } => {
+            if !right && l.scroll.grab(x, y) { return .None }
+            return .Some(Pressed { row: l.row_at(y), x, y, right, clicks, mods })
+        }
+        .Moved { x, y } => {
+            if l.scroll.is_held() { l.scroll.drag(y); return .None }
+            l.scroll.near = true
+            l.scroll.over = x >= l.scroll.w - kit.BAR_W
+            l.over = l.row_at(y)
+            l.x = x
+        }
+        .Up => l.scroll.release()
+        .Left => { l.over = .None; l.scroll.over = false; l.scroll.near = false }
+        .Wheel { dy } => { let _ = l.scroll.by(0.0, dy); l.over = .None }
+    }
+    .None
+}
+
+/// Draws the rows in sight. `paint` puts one at the height it is given.
+pub fn List.draw(l: List, mut v: ui.View<ListEvent>, key: str, name: str, paint: |mut ui.View<ListEvent>, u64, f32| -> ()) {
+    let (w, h) = (l.scroll.w, l.scroll.h)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.describe(0, name)
+        let first: u64 = 0
+        let above = ((l.scroll.y - l.pad) / l.row_h).to_u64()
+        // Gaps only push rows down, so none before this one is in sight without them.
+        if above > 0 { first = above }
+        while first > 0 && l.y_of(first) + l.row_h > 0.0 { first -= 1 }
+        let i = first
+        while i < l.len {
+            let y = l.y_of(i)
+            if y >= h { break }
+            if y + l.row_h > 0.0 { paint(mut v, i, y) }
+            i += 1
+        }
+        l.scroll.bar(mut v)
+        v.on_input() { move e =>
+            match e.kind {
+                .Down { button, clicks } => .Send(.Down { x: e.x, y: e.y, right: button == .Right, clicks, mods: e.mods })
+                .Move => .Send(.Moved { x: e.x, y: e.y })
+                .Up { .. } | .Cancel => .Send(.Up)
+                .Leave => .Send(.Left)
+                .Wheel { dy, .. } => .Send(.Wheel { dy })
+                _ => .Pass
+            }
+        }
+    }
+}
