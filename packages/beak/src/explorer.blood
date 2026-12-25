@@ -8,7 +8,7 @@ priv const UNNAMED: str = "\0"
 pub struct Naming {
     /// The row: of a file that is to be called something else, or one made for a new file.
     pub id: str
-    pub name: editor.Edit
+    pub name: editor.Field
 }
 
 pub fn is_unnamed(id: str) -> bool { id.ends_with(UNNAMED) }
@@ -39,8 +39,8 @@ pub fn Window.name_file(mut s: Window, folder: str, typed: str) {
     if !s.explorer.contains(id) { s.explorer.insert(folder, id) }
     if !s.explorer.contains(id) { return }
     s.pane.blur()
-    let name = editor.Edit.new(typed, .Line)
-    name.set_caret(typed.len())
+    let name = editor.Field.line(typed)
+    name.edit.set_caret(typed.len())
     s.naming = .Some(Naming { id: id.clone(), name })
     s.reveal(id)
 }
@@ -50,12 +50,49 @@ pub fn Window.start_rename(mut s: Window, id: str) {
     if !s.explorer.contains(id) { return }
     s.pane.blur()
     let old = name_of(id)
-    let name = editor.Edit.new(old, .Line)
+    let name = editor.Field.line(old)
     // What is most likely to change.
     let dot = std.text.rfind(old, ".") ?? 0
-    name.select(0, if dot > 0 { dot } else { old.len })
+    name.edit.select(0, if dot > 0 { dot } else { old.len })
     s.naming = .Some(Naming { id: id.clone(), name })
     s.reveal(id)
+}
+
+/// Keeps the name that was typed, or with `keep` off, what it was before.
+pub fn Window.end_naming(mut s: Window, keep: bool, mut tx: Tx) needs { Machine } {
+    let .Some(n) = std.mem.take(mut s.naming) else { return }
+    s.named(n.id, if keep { n.name.text() } else { "" }, mut tx)
+}
+
+/// Where the name is typed, in the tree.
+priv fn Window.name_place(s: Window) -> Option<(u64, ui.Rect)> {
+    let .Some(n) = s.naming else { return .None }
+    let row = s.explorer.row_of(n.id)?
+    .Some((row, s.explorer.name_box(row)))
+}
+
+pub fn Window.fit_naming(mut s: Window) {
+    let .Some((_, at)) = s.name_place() else { return }
+    let .Some(n) = std.mem.take(mut s.naming) else { return }
+    n.name.fit(at.w - 16.0, 22.0)
+    s.naming = .Some(n)
+}
+
+pub fn Window.draw_tree(s: Window, mut v: ui.View<What>, caret: bool) {
+    let place = s.name_place()
+    let row: Option<u64> = match place { .Some((row, _)) => .Some(row), .None => .None }
+    v.stack("tree", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.scope("files", |move e: widgets.TreeEvent| -> What { .Tree { e } }, |mut v| {
+            s.explorer.draw(mut v, "Files", row, { row => s.look_of(row) })
+        })
+        let .Some((_, at)) = place else { return }
+        let .Some(n) = s.naming else { return }
+        if at.y < -24.0 { return }
+        v.col("naming", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: at.x, right: 0.0, top: std.num.max(at.y + 1.0, 0.0), bottom: 0.0 } }) }) { mut v =>
+            let frame = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 5.0, border_w: 1.0, border: .Some(kit.rgb(0x4392f7)), pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("name", ui.Box { w: .Fixed(at.w), h: .Fixed(22.0), align: .Center, style: frame }) { mut v => draw_field(n.name, mut v, .Name, caret) }
+        }
+    }
 }
 
 /// Lists the files again, leaving open folders open and the name that is being typed.
