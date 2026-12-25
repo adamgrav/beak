@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes what people download in target/releases/VERSION out of target/Beak.app: signed, checked by
+# Makes what people download in target/releases/VERSION out of target/Beak Blood.app: signed, checked by
 # Apple, and signed again for the updater. Publishes nothing.
 #
 #     scripts/release.sh             sends the app and the disk image to Apple
@@ -18,7 +18,7 @@ rehearse) rehearse=1 ;;
     ;;
 esac
 profile=${NOTARY_PROFILE:-apple-notary}
-version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw target/Beak.app/Contents/Info.plist)
+version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "target/Beak Blood.app/Contents/Info.plist")
 commit=$(git rev-parse --short=12 HEAD)
 if [ -z "$rehearse" ] && [ -n "$(git status --porcelain)" ]; then
     echo "Commit everything first, for the release to be of a commit" >&2
@@ -85,14 +85,14 @@ if [ -e "$out" ] && [ -z "$rehearse" ]; then
     exit 1
 fi
 mkdir -p "$work"
-app=$work/Beak.app
-zip=Beak-$version.zip
-image=Beak-$version.dmg
+app="$work/Beak Blood.app"
+zip=Beak-Blood-$version.zip
+image=Beak-Blood-$version.dmg
 
 if [ ! -e "$work/signed" ]; then
     rm -rf "$app"
-    /usr/bin/ditto target/Beak.app "$app"
-    sign --options runtime --entitlements crates/beak/bundle/entitlements.plist "$app"
+    /usr/bin/ditto "target/Beak Blood.app" "$app"
+    sign --options runtime --entitlements packages/beak/bundle/entitlements.plist "$app"
     /usr/bin/codesign --verify --deep --strict "$app"
     /usr/bin/ditto -c -k --keepParent "$app" "$work/app.zip"
     touch "$work/signed"
@@ -100,7 +100,7 @@ fi
 if [ ! -s "$work/$image" ]; then
     notarize "$work/app.zip" "$app" app
     scripts/dmg/build.sh "$app" "$work/new.dmg"
-    sign --identifier io.github.adamgrav.Beak.dmg "$work/new.dmg"
+    sign --identifier io.github.adamgrav.BeakBlood.dmg "$work/new.dmg"
     mv "$work/new.dmg" "$work/$image"
 fi
 notarize "$work/$image" "$work/$image" "disk image"
@@ -110,14 +110,14 @@ rm -rf "$work/out" "$work/check"
 mkdir -p "$work/out" "$work/check/mount"
 /usr/bin/ditto -c -k --keepParent "$app" "$work/out/$zip"
 cp "$work/$image" "$work/out/"
-cargo run --quiet --locked -p update-sign -- sign "$work/out"
+blood run update_sign.main --release -- sign "$work/out"
 (cd "$work/out" && /usr/bin/shasum -a 256 "$image" "$zip" latest.json >SHA256SUMS)
 
 # As they arrive at someone else's.
 /usr/bin/ditto -x -k "$work/out/$zip" "$work/check"
 /usr/bin/hdiutil attach "$work/out/$image" -readonly -nobrowse -noautoopen -mountpoint "$work/check/mount" -quiet
 trap '/usr/bin/hdiutil detach "$work/check/mount" -quiet' EXIT
-for copy in "$work/check/Beak.app" "$work/check/mount/Beak.app"; do
+for copy in "$work/check/Beak Blood.app" "$work/check/mount/Beak Blood.app"; do
     diff -qr "$app" "$copy"
     /usr/bin/codesign --verify --deep --strict "$copy"
     if [ -z "$rehearse" ]; then

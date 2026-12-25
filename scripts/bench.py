@@ -2,7 +2,7 @@
 
     python3 scripts/bench.py REPO [ROUNDS]
 
-Startup runs from process launch to the first frame, for which Rune writes a receipt. Memory is the
+Startup runs from process launch to the first frame, when Beak makes the file that an update waits for. Memory is the
 physical footprint five seconds later.
 """
 import os, pathlib, re, statistics, subprocess, sys, tempfile, time
@@ -23,11 +23,12 @@ def footprint(pid):
 def run():
     with tempfile.TemporaryDirectory() as ready, tempfile.TemporaryDirectory() as state:
         # With a state of its own, no windows of earlier runs come back.
-        env = os.environ | {"RUNE_READY_DIR": ready, "BEAK_STATE": state}
+        first = os.path.join(ready, "first-frame")
+        env = os.environ | {"BEAK_READY": first, "BEAK_STATE": state}
         t0 = time.time()
         p = subprocess.Popen([BEAK, REPO], env=env)
         try:
-            while not any(not f.startswith(".") for f in os.listdir(ready)):
+            while not os.path.exists(first):
                 if time.time() - t0 > 8 or p.poll() is not None:
                     raise RuntimeError("Beak did not get ready")
                 time.sleep(0.002)

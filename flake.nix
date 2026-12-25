@@ -12,6 +12,7 @@
     {
       packages.${system} = {
         inherit blood;
+        dmg-font = pkgs.ibm-plex;
         dmg-tools = pkgs.symlinkJoin {
           name = "dmg-tools";
           paths = [
@@ -27,6 +28,8 @@
             blood
             pkgs.just
             pkgs.nixfmt
+            pkgs.nodejs
+            pkgs.python3
           ];
           # Blood links against the system's SDK with Apple's compiler.
           BLOOD_CC = "/usr/bin/clang";

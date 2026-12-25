@@ -10,7 +10,7 @@ from dmgbuild import build_dmg
 from ds_store import DSStore
 
 ICONS = {
-    "Beak.app": (116, 262),
+    "Beak Blood.app": (116, 262),
     "Applications": (508, 190),
     # Below what shows, for those who have Finder show hidden files.
     ".background.tiff": (116, 610),
@@ -21,7 +21,7 @@ SIZE = (660, 454)
 action, *paths = sys.argv[1:]
 if action == "build":
     app, background, image = paths
-    build_dmg(image, "Beak", settings={
+    build_dmg(image, "Beak Blood", settings={
         # Compressed the most.
         "format": "ULMO",
         "files": [app],

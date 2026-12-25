@@ -1,19 +1,15 @@
 #!/bin/sh
 # Makes a disk image of an app, and checks it as it would arrive. Without arguments, it makes
-# target/Beak-VERSION.dmg of target/Beak.app.
+# target/Beak-Blood-VERSION.dmg of target/Beak Blood.app.
 #
 #     build.sh [APP IMAGE]
 set -eu
 cd "$(dirname "$0")/../.."
-app=${1:-target/Beak.app}
+app=${1:-target/Beak Blood.app}
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
-image=${2:-target/Beak-$version.dmg}
+image=${2:-target/Beak-Blood-$version.dmg}
 tools=$(nix build --no-link --print-out-paths .#dmg-tools)
-fonts=$(cargo metadata --locked --format-version 1 | "$tools/bin/python3" -c '
-import json, pathlib, sys
-packages = json.load(sys.stdin)["packages"]
-font = next(p for p in packages if p["name"] == "rune-text-fonts")
-print(pathlib.Path(font["manifest_path"]).parent / "assets")')
+fonts=$(nix build --no-link --print-out-paths .#dmg-font)/share/fonts/truetype
 work=$(mktemp -d "$PWD/target/dmg.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -29,7 +25,7 @@ rm -f "$image"
 /usr/bin/env -u DEVELOPER_DIR -u SDKROOT "$tools/bin/python3" -I scripts/dmg/layout.py build "$app" "$work/background.tiff" "$image"
 if [ -n "${CODESIGN_IDENTITY-}" ]; then
     /usr/bin/codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" \
-        --identifier io.github.adamgrav.Beak.dmg "$image"
+        --identifier io.github.adamgrav.BeakBlood.dmg "$image"
 fi
 
 /usr/bin/hdiutil verify "$image" -quiet
@@ -37,6 +33,6 @@ mkdir "$work/mount"
 /usr/bin/hdiutil attach "$image" -readonly -nobrowse -noautoopen -mountpoint "$work/mount" -quiet
 trap '/usr/bin/hdiutil detach "$work/mount" -quiet; rm -rf "$work"' EXIT
 "$tools/bin/python3" -I scripts/dmg/layout.py verify "$work/background.tiff" "$work/mount"
-diff -qr "$app" "$work/mount/Beak.app"
-/usr/bin/codesign --verify --deep --strict "$work/mount/Beak.app"
+diff -qr "$app" "$work/mount/Beak Blood.app"
+/usr/bin/codesign --verify --deep --strict "$work/mount/Beak Blood.app"
 echo "Made $image"

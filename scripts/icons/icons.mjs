@@ -1,4 +1,5 @@
-// Writes Pierre's file icons, and which file gets which, to crates/beak/src/icons/pierre.rs.
+// Writes Pierre's icons into packages/kit/src/icons/art.blood, and which file gets which into
+// files.blood beside it. Our own icons and rules, which come first in both, stay as they are.
 // Run it after updating @pierre/trees or @pierre/diffs: `just icons`.
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -31,45 +32,122 @@ const color = (token) => {
   return value.match(/^#\w+/)?.[0] ?? palette[value.match(/--trees-icon-(\w+)/)?.[1]] ?? palette.gray;
 };
 
-const ident = (id) => id.replaceAll('-', '_').toUpperCase();
-const fragment = ({ id, box, body }, name) => {
-  if (box !== '0 0 16 16') throw new Error(`${id} has the view box ${box}`);
-  return `pub static ${name}: Icon = Icon {\n    name: "pierre-${id}",\n    view: 16.0,\n    body: r##"${body}"##,\n};\n`;
+const artFile = new URL('packages/kit/src/icons/art.blood', root);
+const filesFile = new URL('packages/kit/src/icons/files.blood', root);
+const art = readFileSync(artFile, 'utf8');
+const rules = readFileSync(filesFile, 'utf8');
+
+const ident = (id) => id.split('-').map((word) => word[0].toUpperCase() + word.slice(1)).join('');
+const fail = (why) => {
+  throw new Error(why);
+};
+
+// The filled paths that a symbol is made of.
+const shapes = ({ id, box, body }) => {
+  if (box !== '0 0 16 16') fail(`${id} has the view box ${box}`);
+  const other = body.match(/<(?!\/?path\b)[^>]*>|\b(?:transform|stroke[\w-]*)=/);
+  if (other) fail(`${id} has ${other[0]}, which only an SVG can draw`);
+  return [...body.matchAll(/<path\b([^>]*)>/g)].map(([, attributes]) => {
+    const get = (name) => attributes.match(new RegExp(`(?:^|\\s)${name}="([^"]*)"`))?.[1];
+    const alpha = Number(get('opacity') ?? 1);
+    const ink = get('fill-rule') === 'evenodd' ? 'EvenOdd' : 'Fill';
+    return { line: `Shape { ink: .${ink}, alpha: ${Number.isInteger(alpha) ? alpha.toFixed(1) : alpha}, d: "${get('d')}" }`, d: get('d') };
+  });
 };
 
 const files = symbols(getBuiltInSpriteSheet('complete'), 'file-tree-builtin-');
 const known = new Set(files.map((f) => f.id));
-const used = new Set(['default', 'text', 'bash', ...Object.values({ ...table('BUILT_IN_FILE_NAME_TOKENS'), ...table('BUILT_IN_FILE_EXTENSION_TOKENS'), ...table('COMPLETE_EXTENSION_OVERRIDES') })]);
-const arms = (entries) =>
-  Object.entries(entries)
-    .filter(([, token]) => known.has(token))
-    .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([key, token]) => `        "${key}" => (&${ident(token)}, "${color(token)}"),\n`)
-    .join('');
-const lookup = (name, entries) =>
-  `pub fn ${name}(name: &str) -> Option<FileIcon> {\n    Some(match name {\n${arms(entries)}        _ => return None,\n    })\n}\n`;
+const names = table('BUILT_IN_FILE_NAME_TOKENS');
+const extensions = { ...table('BUILT_IN_FILE_EXTENSION_TOKENS'), ...table('COMPLETE_EXTENSION_OVERRIDES') };
+const used = new Set(['default', 'text', 'bash', ...Object.values({ ...names, ...extensions })]);
 
 const statuses = symbols(SVGSpriteSheet, 'diffs-icon-');
-const status = (id) => {
-  const symbol = statuses.find((s) => s.id === id);
-  if (!symbol) throw new Error(`${id} is not in @pierre/diffs`);
-  return fragment(symbol, ident(id));
-};
-
+const status = (id) => statuses.find((s) => s.id === id) ?? fail(`${id} is not in @pierre/diffs`);
 const chevron = symbols(getBuiltInSpriteSheet('complete'), 'file-tree-icon-').find((s) => s.id === 'chevron');
 
-writeFileSync(
-  new URL('crates/beak/src/icons/pierre.rs', root),
-  `//! Pierre's icons, written by scripts/icons. See LICENSES.md beside this file.
-use rune::Icon;
+// What the file has now: the names, and the shapes of each.
+const listed = [...art.matchAll(/^ {4}Shape \{.*\}$/gm)].map(([line]) => line.trim());
+const now = [...art.matchAll(/^ {8}\.(\w+) => Span \{ at: (\d+), len: (\d+) \}$/gm)].map(([, name, at, len]) => ({
+  name,
+  shapes: listed.slice(+at, +at + +len),
+}));
+const own = now.slice(0, now.findIndex((i) => i.name === 'TreeChevron'));
 
-/// Its artwork and its colour.
-pub type FileIcon = (&'static Icon, &'static str);
+// Turned by hand, so they stay for as long as what they were turned from does.
+const turned = (name, from, symbol) => {
+  const shapesOf = (name) => now.find((i) => i.name === name).shapes;
+  if (shapesOf(from).join() !== shapes(symbol).map((s) => s.line).join()) fail(`${from} changed: turn it again for ${name}`);
+  return { name, shapes: shapesOf(name) };
+};
+// Shapes here have one colour, so those that fade were cut into bands by hand.
+const FADES = new Set(['nextjs']);
+const taken = (name, symbol) => {
+  if (!FADES.has(symbol.id)) return { name, shapes: shapes(symbol).map((s) => s.line) };
+  console.log(`${name} stays as it is: compare it with ${symbol.id}`);
+  return now.find((i) => i.name === name);
+};
+const icons16 = [
+  ...own,
+  taken('TreeChevron', chevron),
+  turned('TreeChevronRight', 'TreeChevron', chevron),
+  ...['symbol-added', 'symbol-deleted', 'symbol-modified', 'symbol-moved', 'expand'].map((id) => taken(ident(id), status(id))),
+  turned('ExpandUp', 'Expand', status('expand')),
+  taken('ExpandAll', status('expand-all')),
+  ...files.filter((f) => used.has(f.id)).map((f) => taken(ident(f.id), f)),
+];
 
-${lookup('by_name', table('BUILT_IN_FILE_NAME_TOKENS'))}
-${lookup('by_extension', { ...table('BUILT_IN_FILE_EXTENSION_TOKENS'), ...table('COMPLETE_EXTENSION_OVERRIDES') })}
-${fragment({ ...chevron, id: 'tree-chevron' }, 'TREE_CHEVRON')}
-${['symbol-added', 'symbol-deleted', 'symbol-modified', 'symbol-moved', 'expand', 'expand-all'].map(status).join('\n')}
-${files.filter((f) => used.has(f.id)).map((f) => fragment(f, ident(f.id))).join('\n')}`,
-);
+let at = 0;
+const spans = icons16.map(({ name, shapes }) => {
+  const line = `        .${name} => Span { at: ${at}, len: ${shapes.length} }\n`;
+  at += shapes.length;
+  return line;
+});
+// The first of Pierre's in the list of icons.
+const variants = icons16.slice(own.length + 2).map(({ name }) => `    ${name},\n`).join('');
+const between = (text, start, end, fresh) => {
+  const from = text.indexOf(start);
+  const to = text.indexOf(end, from + start.length);
+  if (from < 0 || to < 0) fail(`${start.trim()} is not in the file`);
+  return text.slice(0, from + start.length) + fresh + text.slice(to);
+};
+let out = between(art, '    TreeChevronRight,\n', '}\n', variants);
+out = between(out, 'priv fn shapes_of(icon: Icon) -> Span {\n    match icon {\n', '    }\n}\n', spans.join(''));
+const all = icons16.flatMap((i) => i.shapes);
+out = out.slice(0, out.indexOf('priv const ART:')) +
+  `priv const ART: [Shape; ${all.length}] = [\n${all.map((line) => `    ${line}\n`).join('')}]\n`;
+writeFileSync(artFile, out);
+
+// Names that share an icon share a line, unless one of our own rules has them.
+const arms = (entries, ours) => {
+  const groups = new Map();
+  for (const [key, token] of Object.entries(entries).sort(([a], [b]) => (a < b ? -1 : 1))) {
+    if (!known.has(token) || ours.has(key)) continue;
+    const shade = color(token).toLowerCase();
+    const icon = `FileIcon { icon: .${ident(token)}, color: ${shade === '#adadb1' ? 'GRAY' : shade.replace('#', '0x')} }`;
+    groups.set(icon, [...(groups.get(icon) ?? []), `"${key}"`]);
+  }
+  return [...groups].map(([icon, keys]) => {
+    let line = `        ${keys[0]}`;
+    let text = '';
+    for (const key of keys.slice(1)) {
+      if (line.length + key.length > 116) {
+        text += `${line} |\n`;
+        line = `            ${key}`;
+      } else {
+        line += ` | ${key}`;
+      }
+    }
+    return `${text}${line} => ${icon}\n`;
+  }).join('');
+};
+const MARK = '        // From Pierre.\n';
+const table_of = (text, fn, entries) => {
+  const from = text.indexOf(`priv fn ${fn}(`);
+  const mark = text.indexOf(MARK, from);
+  if (from < 0 || mark < 0) fail(`${fn} is not in the file`);
+  const ours = new Set([...text.slice(from, mark).matchAll(/"([^"]+)"/g)].map(([, name]) => name));
+  const end = text.indexOf('        _ => return .None\n', mark);
+  return text.slice(0, mark) + MARK + arms(entries, ours) + text.slice(end);
+};
+writeFileSync(filesFile, table_of(table_of(rules, 'icon_by_name', names), 'icon_by_extension', extensions));
 console.log(`${files.length} file icons`);
