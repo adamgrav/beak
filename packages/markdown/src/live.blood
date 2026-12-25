@@ -1,0 +1,267 @@
+/// A page that is read and edited in the same place. What it shows is the source of the text, with
+/// the marks left out that aren't at the caret, and tables, pictures and diagrams drawn as they read.
+///
+/// The app owns the text and the shelf. After an event it does what `Outcome` says, and before it
+/// draws it calls `fit` if the text or the room is another, and `settle`.
+namespace markdown
+
+/// What is in a room between the lines.
+@derive(Copy, Eq)
+enum Fill { Space { rule: bool }, Across, Drawn { i: u64 } }
+
+/// A drawn block with how it is laid out: a table, or anything else as it reads.
+priv struct Picked { name: u64, sheaf: Option<Sheaf> = .None, grid: Option<Grid> = .None, rough: bool = true, h: f32 = 0.0 }
+
+/// What the pointer is over.
+@derive(Copy, Eq)
+priv enum Over { Nothing, Link, Copy { i: u64 }, CopyIn { i: u64, part: u64 }, Table { i: u64, rail: Rail } }
+@derive(Copy, Eq)
+priv enum Rail { None, Column, Row }
+
+/// The code that was copied last, by where the button is.
+@derive(Copy, Eq)
+priv enum Last { None, Code { i: u64 }, In { i: u64, part: u64 } }
+
+pub struct Live {
+    /// The app may set its `marks`, the places that a search found.
+    pub page: editor.Page = editor.Page {}
+    plan: Plan = Plan {}
+    text: str = ""
+    rev: Option<u64> = .None
+    blocks: Vec<Picked> = []
+    rooms: Vec<Fill> = []
+    cell: Option<Slot> = .None
+    /// The file it is, which says where its pictures are.
+    path: str = ""
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// What is marked or typed at shows as it is written.
+    finds: bool = false
+    /// The page is being typed in.
+    focused: bool = false
+    /// The window's focus came with a press on something that isn't text.
+    quiet: bool = false
+    focused_at: u64 = 0
+    over: Over = .Nothing
+    held_cell: bool = false
+    last: Last = .None
+    last_at: u64 = 0
+    shelf_rev: u64 = 0
+    host: u64 = 0
+}
+
+pub struct Outcome {
+    pub did: editor.Did = editor.Did {}
+    /// The text is another.
+    pub changed: bool = false
+    /// The button is held past the edge: call `tick` again soon.
+    pub again: bool = false
+    /// Follow this link: see `goal_of`.
+    pub link: Option<str> = .None
+    /// Show this picture of the shelf large.
+    pub picture: Option<u64> = .None
+    /// Open a menu.
+    pub menu: Option<TableMenu> = .None
+}
+
+/// How long the tick shows after code was copied.
+pub const COPIED_NS: u64 = 1_600_000_000
+
+/// Between the text and the edge of the page.
+priv const FRAME: editor.Frame = editor.Frame { pad_x: 40.0, top: 28.0, bottom: 80.0, most_w: .Some(780.0) }
+
+/// Follows the fonts of a window from now on, given its `Window.core.host_handle()`.
+pub fn Live.follow(mut l: Live, host: u64) {
+    l.host = host
+    l.page.follow(host)
+    for i in 0..l.blocks.len() { l.blocks[i].rough = true }
+    if std.mem.replace(mut l.cell, .None) is .Some(c) {
+        c.page.follow(host)
+        l.cell = .Some(move c)
+    }
+}
+
+/// Takes in the text and how much room there is. `path` is the file's in its repository, and
+/// `finds` is whether what is selected was found by a search.
+pub fn Live.fit(mut l: Live, e: editor.Edit, mut shelf: Shelf, path: str, w: f32, h: f32, finds: bool = false) {
+    let wide = l.w != w || l.path != path
+    if l.path != path { l.path = copied(path) }
+    l.w = w
+    l.h = h
+    l.finds = finds
+    if l.rev != .Some(e.rev()) { l.read(e, mut shelf) }
+    if wide || l.shelf_rev != shelf.rev { for i in 0..l.blocks.len() { l.blocks[i].rough = true } }
+    l.lay(e, mut shelf)
+}
+
+/// Reads the text anew. What of the drawn blocks is as before stays laid out.
+fn Live.read(mut l: Live, e: editor.Edit, mut shelf: Shelf) {
+    l.rev = .Some(e.rev())
+    l.text = e.text.all()
+    l.plan = plan_of(l.text, mut shelf)
+    let old = std.mem.replace(mut l.blocks, [])
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..old.len() { known.insert(old[i].name, i) }
+    let names = mix(SEED, l.plan.names)
+    for d in l.plan.drawn {
+        let name = mix(names, l.text[d.from..d.to])
+        let at = known.lookup(name) ?? old.len()
+        if at < old.len() && (old[at].sheaf is .Some(_) || old[at].grid is .Some(_)) {
+            l.blocks.push(std.mem.replace(mut old[at], Picked { name }))
+        } else { l.blocks.push(Picked { name }) }
+    }
+    let gone = if l.cell is .Some(c) { !c.holds(l.text) || l.plan.table_at(c.table) is .None } else { false }
+    if gone { l.drop_cell() }
+}
+
+/// What is selected, if that is to be seen.
+fn Live.selected(l: Live, e: editor.Edit) -> Option<(u64, u64)> { if l.page.focused || l.finds { .Some(e.range()) } else { .None } }
+
+priv fn touches(d: Drawn, s: Option<(u64, u64)>) -> bool { if s is .Some((a, b)) { a <= d.to && d.from <= b } else { false } }
+
+/// Lays the drawn blocks out that need it, and tells the page how everything looks.
+fn Live.lay(mut l: Live, e: editor.Edit, mut shelf: Shelf) {
+    l.page.frame = FRAME
+    let (_, room) = l.column()
+    let selected = l.selected(e)
+    for i in 0..l.blocks.len() {
+        let d = l.plan.drawn[i]
+        if touches(d, selected) && !d.stays { continue }
+        if l.blocks[i].rough { l.lay_block(i, room, mut shelf) } else { l.keep_pictures(i, mut shelf) }
+    }
+    l.shelf_rev = shelf.rev
+    let sheet = l.sheet(selected)
+    l.page.show(e, move sheet, l.w, l.h)
+    l.fit_cell()
+}
+
+/// How far in the text is and how wide, as the page has it once it is laid out.
+fn Live.column(l: Live) -> (f32, f32) {
+    let room = std.num.max(l.w - FRAME.pad_x * 2.0, 1.0)
+    let w = std.num.min(room, WIDTH)
+    (FRAME.pad_x + ((room - w) / 2.0).floor(), w)
+}
+
+fn Live.keep_pictures(l: Live, i: u64, mut shelf: Shelf) {
+    if l.blocks[i].sheaf is .Some(s) { for p in s.laid { if p.picture is .Some(n) { shelf.keep(n) } } }
+    if l.blocks[i].grid is .Some(g) { for p in g.pictures { shelf.keep(p.n) } }
+}
+
+priv fn Live.lay_block(mut l: Live, i: u64, room: f32, mut shelf: Shelf) {
+    let d = l.plan.drawn[i]
+    let source: view str = l.text[d.from..d.to]
+    let b = std.mem.replace(mut l.blocks[i], Picked { name: 0 })
+    let table: Option<Table> = if d.table { Table.parse(source) } else { .None }
+    if table is .Some(t) {
+        // A picture that has come makes its cell another.
+        if b.grid is .None || shelf.rev != l.shelf_rev { b.grid = .Some(grid_of_table(t, l.plan.names, l.path, mut shelf)) }
+        if std.mem.replace(mut b.grid, .None) is .Some(g) {
+            if l.cell is .Some(c) && c.table == d.from && c.row < g.cells.len() && c.col < g.leans.len() { g.cells[c.row][c.col] = c.passage() }
+            g.fit(std.num.min(room, WIDTH - RAIL - RAIL_GAP), mut l.page.ruler)
+            b.h = g.h()
+            b.rough = g.rough
+            b.grid = .Some(move g)
+        }
+    } else {
+        if b.sheaf is .None { b.sheaf = .Some(sheaf_of(if l.plan.names.is_empty() { copied(source) } else { "$source\n\n${l.plan.names}" })) }
+        if std.mem.replace(mut b.sheaf, .None) is .Some(s) {
+            s.fit(room, l.path, mut shelf, mut l.page.ruler)
+            b.h = s.h
+            b.rough = s.rough
+            b.sheaf = .Some(move s)
+        }
+    }
+    l.blocks[i] = move b
+}
+
+/// Whether a place is in one of these blocks, which are in order.
+priv fn within(shown: Vec<Drawn>, at: u64) -> bool {
+    let (lo, hi) = (0u64, shown.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if shown[mid].to <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo < shown.len() && shown[lo].from <= at
+}
+
+/// Another way that a line is set than the plan has it.
+@derive(Copy)
+priv struct More { at: u64, empty_h: Option<f32>, back: f32 = 0.0 }
+
+/// A room of the page and what goes into it. Of those at the same place the one with the lower
+/// `order` is first.
+@derive(Copy)
+priv struct Filled { at: u64, order: u64, h: f32, fill: Fill }
+
+/// All that the page is told of how the text looks.
+priv fn Live.sheet(mut l: Live, selected: Option<(u64, u64)>) -> editor.Sheet {
+    let text: view str = l.text
+    let sheet = editor.Sheet { base: base_of(0), spans: l.plan.spans.clone() }
+    // Where they are drawn, blocks are left out with all that is in them.
+    let shown: Vec<Drawn> = []
+    for d in l.plan.drawn { if !touches(d, selected) { shown.push(d) } }
+    let more: Vec<More> = []
+    let rooms: Vec<Filled> = []
+    let gone: Vec<Stretch> = []
+    for d in shown {
+        let from = line_start(text, d.from)
+        gone.push(Stretch { from, to: line_end(text, d.to) })
+        more.push(More { at: from, empty_h: .Some(0.0) })
+    }
+    for r in l.plan.rules {
+        if touches(Drawn { from: r.from, to: r.to, stays: false, into: 0, table: false }, selected) || within(shown, r.from) { continue }
+        gone.push(Stretch { from: r.from, to: r.to })
+        more.push(More { at: line_start(text, r.from), empty_h: .Some(ACROSS_H / 2.0) })
+        rooms.push(Filled { at: r.from, order: 0, h: ACROSS_H / 2.0, fill: .Across })
+    }
+    gone.sort_by_key() { g => g.from }
+    let next = 0u64
+    for m in l.plan.hidden(selected) {
+        while next < gone.len() && gone[next].from <= m.from {
+            sheet.hidden.push(editor.Hidden { from: gone[next].from, to: gone[next].to })
+            next += 1
+        }
+        if next > 0 && m.from < gone[next - 1].to { continue }
+        sheet.hidden.push(editor.Hidden { from: m.from, to: m.to, shown: copied(m.shown) })
+    }
+    while next < gone.len() {
+        sheet.hidden.push(editor.Hidden { from: gone[next].from, to: gone[next].to })
+        next += 1
+    }
+    // Something is about to be typed there.
+    let typing: Option<u64> = .None
+    if selected is .Some((a, b)) && a == b { if l.plan.gap_at(a) is .Some(g) { typing = .Some(g.at) } }
+    for b in l.plan.blanks { more.push(More { at: b.at, empty_h: .Some(if typing == .Some(b.at) { LINE_H } else { b.h }) }) }
+    for t in l.plan.tasks {
+        // The box as it is written ends where the drawn one does.
+        if selected is .Some((a, b)) && a <= t.to && t.from <= b { more.push(More { at: line_start(text, t.from), empty_h: .None, back: 18.0 }) }
+    }
+    more.sort_by_key() { m => m.at }
+    let n = 0u64
+    for s in l.plan.sets {
+        while n < more.len() && more[n].at < s.at {
+            sheet.lines.push(editor.Set { at: more[n].at, empty_h: more[n].empty_h })
+            n += 1
+        }
+        let s = s
+        while n < more.len() && more[n].at == s.at {
+            if more[n].empty_h is .Some(h) { s.empty_h = .Some(h) }
+            s.first_x = std.num.max(s.first_x - more[n].back, 0.0)
+            n += 1
+        }
+        sheet.lines.push(s)
+    }
+    for i in n..more.len() { sheet.lines.push(editor.Set { at: more[i].at, empty_h: more[i].empty_h }) }
+    for g in l.plan.grounds { if !within(shown, g.from) { sheet.grounds.push(g) } }
+    for r in l.plan.rooms { if !within(shown, std.num.max(r.at, 1) - 1) { rooms.push(Filled { at: r.at, order: 2, h: r.h, fill: .Space { rule: r.rule } }) } }
+    for i in 0..l.plan.drawn.len() {
+        let d = l.plan.drawn[i]
+        let raw = touches(d, selected)
+        if raw && !d.stays { continue }
+        rooms.push(Filled { at: if raw { d.to } else { d.from }, order: 1, h: l.blocks[i].h, fill: .Drawn { i } })
+    }
+    rooms.sort_by_key() { r => (r.at, r.order) }
+    l.rooms = [r.fill for r in rooms]
+    sheet.rooms = [editor.Room { at: r.at, h: r.h } for r in rooms]
+    sheet
+}

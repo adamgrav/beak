@@ -1,0 +1,448 @@
+/// The tables of a page, edited a cell at a time. The source is kept in shape: every change writes
+/// the table anew, and all that is typed in one cell is one step to take back.
+namespace markdown
+
+/// How wide the buttons are that add a column or a row, which lie outside the table.
+const RAIL: f32 = 18.0
+const RAIL_GAP: f32 = 4.0
+/// Up and Down leave a cell this short at once, as it takes up one line.
+priv const SHORT: u64 = 24
+
+/// The cell that is being edited.
+struct Slot {
+    /// Where its table starts.
+    table: u64
+    row: u64
+    col: u64
+    edit: editor.Edit
+    page: editor.Page = editor.Page {}
+    /// The table's source before the cell was changed, and as it is now.
+    before: str
+    now: str
+}
+
+/// Whether `text` still has the table that the cell was made for.
+fn Slot.holds(c: Slot, text: str) -> bool { c.table <= text.len && text[c.table..].starts_with(c.now) }
+
+/// Where the caret goes in a cell.
+@derive(Copy, Eq)
+enum Place { Start, End, At { at: u64 } }
+
+/// A change to a table that is made from its menu or its buttons.
+@derive(Copy, Eq)
+pub enum TableChange {
+    AddRow { at: u64 }
+    AddColumn { at: u64 }
+    MoveRow { from: u64, to: u64 }
+    MoveColumn { from: u64, to: u64 }
+    AlignColumn { col: u64, to: Align }
+    RemoveRow { row: u64 }
+    RemoveColumn { col: u64 }
+}
+
+/// A line of a table's menu.
+pub struct TableItem {
+    pub title: str
+    pub enabled: bool
+    pub checked: bool
+    /// A line is above it.
+    pub apart: bool
+    pub change: TableChange
+}
+
+/// The menu of a cell, to be opened at a point of the view. What is picked goes to `change_table`.
+pub struct TableMenu { pub x: f32, pub y: f32, pub table: u64, pub items: Vec<TableItem> }
+
+/// The source of a cell by itself, which is not to be read as a list or a heading.
+priv fn alone(cell: str) -> str {
+    let first: view str = cell[..std.text.find_byte_in(cell, 0, cell.len, 32)]
+    let digits = 0u64
+    while digits < first.len && is_digit(first.byte(digits)) { digits += 1 }
+    let end = digits
+    while end < first.len && (first.byte(end) == '.' || first.byte(end) == ')') { end += 1 }
+    let block = end == first.len && end > digits || first == "-" || first == "*" || first == "+"
+    for s in ["#", ">", "```", "~~~", "---", "***", "___", "==="] { if cell.starts_with(s) { block = true } }
+    if block { "\u{200b}$cell" } else { copied(cell) }
+}
+
+/// The table as it reads, each cell by itself.
+fn grid_of_table(t: Table, names: str, path: str, mut shelf: Shelf) -> Grid {
+    let aligns = [t.align(c) for c in 0..t.columns()]
+    let rows: Vec<Vec<Rich>> = []
+    let pictures: Vec<InCell> = []
+    for r in 0..t.rows() {
+        let line: Vec<Rich> = []
+        for c in 0..aligns.len() {
+            let words = Rich {}
+            for p in read_cell(t.cell(r, c), names).pieces {
+                match p.what {
+                    .Text { rich, .. } => { if words.text.is_empty() { words = rich.clone() } },
+                    .Picture { src, alt } => {
+                        let there = false
+                        if image_path(path, src) is .Some(file) {
+                            let n = shelf.want(.File { path: file })
+                            if shelf.see(n) is .Ready { w, h } {
+                                let w2 = std.num.min(asked_width(src) ?? w, w)
+                                pictures.push(InCell { r, c, n, alt: copied(alt), w: w2, h: if w > 0.0 { w2 / w * h } else { 0.0 } })
+                                there = true
+                            }
+                        }
+                        if !there && words.text.is_empty() { words = Rich { text: copied(alt) } }
+                    },
+                    _ => {},
+                }
+            }
+            line.push(move words)
+        }
+        rows.push(move line)
+    }
+    let g = grid_of(aligns, rows)
+    g.pictures = move pictures
+    g
+}
+
+priv fn read_cell(cell: str, names: str) -> Read {
+    let source = alone(cell)
+    // Only a link by name needs to know where it leads.
+    if names.len > 0 && source.contains("[") {
+        source.push("\n\n")
+        source.push(names)
+    }
+    read(source)
+}
+
+/// The place in a cell's source that a place in what shows of it is from.
+fn cell_source(cell: str, names: str, at: u64) -> u64 {
+    let r = read_cell(cell, names)
+    let less = alone(cell).len() - cell.len
+    for p in r.pieces {
+        if p.what is .Text { rich, .. } { return std.num.min(r.source(rich.source(at) ?? 0).saturating_sub(less), cell.len) }
+    }
+    cell.len
+}
+
+/// How the text of the cell looks: as the rest of the page, with the marks that are at the caret.
+priv fn Slot.sheet(c: Slot) -> editor.Sheet {
+    let sheet = editor.Sheet { base: base_of(0) }
+    let text = c.edit.text.all()
+    if c.row == 0 { sheet.spans.push(editor.Span { from: 0, to: text.len(), bold: .Some(true) }) }
+    let shelf = Shelf {}
+    let p = plan_of(text, mut shelf)
+    if p.is_prose() {
+        for s in p.spans { sheet.spans.push(s) }
+        sheet.hidden = p.hidden(.Some(c.edit.range()))
+    }
+    sheet
+}
+
+/// The cell as part of its table, for that to have room for it.
+fn Slot.passage(c: Slot) -> editor.Passage { editor.Passage.new(c.edit.text.all(), c.sheet()) }
+
+/// The cell of a table that `at` is in, and the place in it that is nearest.
+fn cell_at(text: str, table: (u64, u64), at: u64) -> (u64, u64, Place) {
+    if at >= table.1 { return (std.u64.MAX, std.u64.MAX, .End) }
+    let (line, pipes) = (0u64, 0u64)
+    for i in table.0..at {
+        let b = text.byte(i)
+        if b == 10 {
+            line += 1
+            pipes = 0
+        } else if b == '|' && (i == table.0 || text.byte(i - 1) != '\\') { pipes += 1 }
+    }
+    (line.saturating_sub(1), pipes.saturating_sub(1), if at == table.0 { .Start } else { .End })
+}
+
+/// The table that starts in the text at `at`.
+fn Live.table(l: Live, at: u64) -> Option<(Table, u64, u64)> {
+    let (from, to) = l.plan.table_at(at)?
+    let t = Table.parse(l.text[from..to])?
+    .Some((move t, from, to))
+}
+
+fn Live.drawn_of(l: Live, table: u64) -> Option<u64> {
+    for i in 0..l.plan.drawn.len() { if l.plan.drawn[i].table && l.plan.drawn[i].from == table { return .Some(i) } }
+    .None
+}
+
+/// Leaves the cell, whose table shows as it reads again.
+fn Live.drop_cell(mut l: Live) {
+    let .Some(c) = std.mem.replace(mut l.cell, .None) else { return }
+    if l.drawn_of(c.table) is .Some(i) {
+        l.blocks[i].grid = .None
+        l.blocks[i].rough = true
+    }
+    l.held_cell = false
+    l.page.focused = l.focused
+}
+
+/// Puts the caret in a cell of the table that `at` is in.
+fn Live.edit_cell(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, at: u64, row: u64, col: u64, place: Place) {
+    if e.locked { return }
+    if l.rev != .Some(e.rev()) { l.read(e, mut shelf) }
+    let .Some((t, from, to)) = l.table(at) else { return }
+    l.drop_cell()
+    let row = std.num.min(row, t.rows() - 1)
+    let col = std.num.min(col, t.columns() - 1)
+    let c = Slot { table: from, row, col, edit: editor.Edit.new(t.cell(row, col), .Page), before: copied(l.text[from..to]), now: copied(l.text[from..to]) }
+    c.edit.set_caret(match place { .Start => 0, .End => c.edit.text.len(), .At { at } => std.num.min(at, c.edit.text.len()) })
+    if l.host != 0 { c.page.follow(l.host) }
+    c.page.focused = true
+    c.page.blink = l.page.blink
+    c.page.frame.lean = lean_of(t.align(col))
+    l.focused = true
+    l.page.focused = false
+    l.cell = .Some(move c)
+    e.set_caret(from)
+    if l.drawn_of(from) is .Some(i) { l.blocks[i].rough = true }
+    l.lay(e, mut shelf)
+    l.reveal_cell(e)
+}
+
+/// Where the cell being edited is in the view.
+fn Live.cell_rect(l: Live) -> Option<ui.Rect> {
+    let .Some(c) = l.cell else { return .None }
+    let i = l.drawn_of(c.table)?
+    let at = l.place_of(i)?
+    let .Some(g) = l.blocks[i].grid else { return .None }
+    if c.row + 1 >= g.ys.len() || c.col + 1 >= g.xs.len() { return .None }
+    let inside = g.inside(c.row, c.col)
+    .Some(ui.Rect.new(at.x + inside.x, at.y + inside.y, inside.w, inside.h))
+}
+
+/// Gives the cell being edited the room that it has in its table.
+fn Live.fit_cell(mut l: Live) {
+    let .Some(at) = l.cell_rect() else { return }
+    if std.mem.replace(mut l.cell, .None) is .Some(c) {
+        let sheet = c.sheet()
+        // What hangs over at the end of a row is no reason to scroll.
+        c.page.show(c.edit, move sheet, at.w, std.num.max(at.h, c.page.full_h()))
+        l.cell = .Some(move c)
+    }
+}
+
+/// Scrolls so that the cell being edited shows.
+fn Live.reveal_cell(mut l: Live, e: editor.Edit) {
+    let .Some(at) = l.cell_rect() else { return }
+    let dy = if at.y < 12.0 { at.y - 12.0 } else if at.y + at.h + 12.0 > l.h { std.num.min(at.y + at.h + 12.0 - l.h, at.y - 12.0) } else { 0.0 }
+    if dy == 0.0 { return }
+    let _ = l.page.scroll.by(0.0, dy)
+    l.page.keep(e)
+}
+
+/// Replaces what is between two places, touching only what differs.
+priv fn put(mut e: editor.Edit, from: u64, to: u64, new: str) {
+    let (a, b, c, d) = difference(e.text.slice(from, to), new)
+    if a == b && c == d { return }
+    e.change([editor.Change { from: from + a, to: from + b, with: copied(new[c..d]) }], .Some(editor.Carets { all: [editor.Caret.at(from)] }))
+}
+
+/// Takes what was typed in the cell into the text, where all of it is one step to take back.
+fn Live.cell_typed(mut l: Live, mut e: editor.Edit, mut shelf: Shelf) {
+    let holds = if l.cell is .Some(c) { c.holds(e.text.all()) } else { false }
+    if !holds {
+        l.drop_cell()
+        return
+    }
+    if std.mem.replace(mut l.cell, .None) is .Some(c) {
+        let new = copied(c.now)
+        if Table.parse(c.before) is .Some(t) {
+            t.set(c.row, c.col, c.edit.text.all())
+            new = t.text()
+        }
+        if new != c.now {
+            if c.now != c.before { let _ = e.undo() }
+            // Taking back goes no further than what is remembered.
+            let to = std.num.min(c.table + c.before.len(), e.text.len())
+            let back = e.text.slice(c.table, to) == c.before
+            put(mut e, c.table, if back { to } else { c.table + c.now.len() }, new)
+            c.now = move new
+        }
+        l.cell = .Some(move c)
+    }
+    l.read(e, mut shelf)
+    if l.cell is .Some(c) { if l.drawn_of(c.table) is .Some(i) { l.blocks[i].rough = true } }
+    l.lay(e, mut shelf)
+    l.reveal_cell(e)
+}
+
+/// Whether the cell being edited has a use for a key.
+fn Live.cell_wants(l: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let .Some(c) = l.cell else { return false }
+    if key == .Tab { return !mods.cmd && !mods.ctrl && !mods.opt }
+    c.page.is_composing() || c.edit.takes(key, mods)
+}
+
+/// Does what a key does that isn't for the text of the cell. False if it is.
+fn Live.cell_key(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, key: ui.KeyIn, mods: ui.Mods, mut out: Outcome) -> bool {
+    let .Some(c) = l.cell else { return false }
+    let (table, row, col) = (c.table, c.row, c.col)
+    if mods.cmd && !mods.ctrl && !mods.opt { if key is .Char(k) { if k == 122 || k == 90 {
+        l.undo_cell(mut e, mut shelf, mods.shift)
+        return true
+    } } }
+    let .Some(t) = Table.parse(c.now) else { return false }
+    let (rows, columns) = (t.rows(), t.columns())
+    let end = c.edit.text.len()
+    let (from, to) = c.edit.range()
+    let short = count_chars(c.edit.text.all()) <= SHORT
+    if mods.cmd || mods.ctrl || mods.opt || c.edit.has_more_carets() { return false }
+    match key {
+        .Escape => {
+            l.drop_cell()
+            l.focused = false
+            l.page.focused = false
+            out.did.leave = true
+        }
+        .Tab => {
+            if !mods.shift {
+                if col + 1 < columns { l.edit_cell(mut e, mut shelf, table, row, col + 1, .End) } else { l.next_row(mut e, mut shelf, table, row, 0, rows) }
+            } else if col > 0 { l.edit_cell(mut e, mut shelf, table, row, col - 1, .End) } else if row > 0 { l.edit_cell(mut e, mut shelf, table, row - 1, columns - 1, .End) }
+        }
+        .Enter => { if mods.shift { l.edit_cell(mut e, mut shelf, table, row.saturating_sub(1), col, .End) } else { l.next_row(mut e, mut shelf, table, row, col, rows) } }
+        .Up => {
+            if mods.shift || !short && to > 0 { return false }
+            if row > 0 { l.edit_cell(mut e, mut shelf, table, row - 1, col, .End) } else { l.leave_table(mut e, mut shelf, false) }
+        }
+        .Down => {
+            if mods.shift || !short && from < end { return false }
+            if row + 1 < rows { l.edit_cell(mut e, mut shelf, table, row + 1, col, .End) } else { l.leave_table(mut e, mut shelf, true) }
+        }
+        .Left => {
+            if mods.shift || to > 0 { return false }
+            if col > 0 { l.edit_cell(mut e, mut shelf, table, row, col - 1, .End) } else if row > 0 { l.edit_cell(mut e, mut shelf, table, row - 1, columns - 1, .End) } else { l.leave_table(mut e, mut shelf, false) }
+        }
+        .Right => {
+            if mods.shift || from < end { return false }
+            if col + 1 < columns { l.edit_cell(mut e, mut shelf, table, row, col + 1, .Start) } else if row + 1 < rows { l.edit_cell(mut e, mut shelf, table, row + 1, 0, .Start) } else { l.leave_table(mut e, mut shelf, true) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Takes back what was done in the cell, and then what was done before the caret came there.
+fn Live.undo_cell(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, redo: bool) {
+    let any = false
+    if std.mem.replace(mut l.cell, .None) is .Some(c) {
+        any = if redo { c.edit.redo() } else { c.edit.undo() }
+        l.cell = .Some(move c)
+    }
+    if any {
+        l.cell_typed(mut e, mut shelf)
+        return
+    }
+    let .Some(c) = l.cell else { return }
+    let (table, row, col) = (c.table, c.row, c.col)
+    let _ = if redo { e.redo() } else { e.undo() }
+    l.drop_cell()
+    l.read(e, mut shelf)
+    l.edit_cell(mut e, mut shelf, table, row, col, .End)
+    l.lay(e, mut shelf)
+}
+
+/// Goes to the row below, which is made if there is none.
+priv fn Live.next_row(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, table: u64, row: u64, col: u64, rows: u64) {
+    if row + 1 >= rows { l.change_table(mut e, mut shelf, table, .AddRow { at: rows }) }
+    l.edit_cell(mut e, mut shelf, table, row + 1, col, .End)
+}
+
+/// Puts the caret in the text before or after the table.
+priv fn Live.leave_table(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, down: bool) {
+    let .Some(c) = l.cell else { return }
+    let (table, end) = (c.table, c.table + c.now.len())
+    if down && l.text[end..].trim_view().len == 0 {
+        // There is nothing after it to go to.
+        l.drop_cell()
+        e.select(end, e.text.len())
+        e.insert("\n\n\n")
+        e.set_caret(end + 2)
+        l.read(e, mut shelf)
+    } else {
+        let .Some(at) = l.plan.beside(l.text, table, end, down) else { return }
+        if l.plan.table_at(at) is .Some((from, _)) {
+            if from != table { l.edit_cell(mut e, mut shelf, from, if down { 0 } else { std.u64.MAX }, 0, if down { .Start } else { .End }) }
+            return
+        }
+        l.drop_cell()
+        e.set_caret(at)
+    }
+    l.page.focused = true
+    l.lay(e, mut shelf)
+    l.page.reveal(e)
+}
+
+/// Changes the table that starts at `table`, and puts the caret where that was.
+pub fn Live.change_table(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, table: u64, change: TableChange) {
+    if e.locked { return }
+    let .Some((t, from, to)) = l.table(table) else { return }
+    let (row, col) = (0u64, 0u64)
+    if l.cell is .Some(c) { if c.table == from {
+        row = c.row
+        col = c.col
+    } }
+    match change {
+        .AddRow { at } => {
+            t.add_row(at)
+            row = std.num.max(at, 1)
+            col = 0
+        }
+        .AddColumn { at } => {
+            t.add_column(at)
+            col = at
+        }
+        .MoveRow { from, to } => {
+            t.swap_rows(from, to)
+            row = to
+        }
+        .MoveColumn { from, to } => {
+            t.swap_columns(from, to)
+            col = to
+        }
+        .AlignColumn { col: at, to } => {
+            t.set_align(at, to)
+            col = at
+        }
+        .RemoveRow { row: at } => {
+            t.remove_row(at)
+            row = at
+        }
+        .RemoveColumn { col: at } => {
+            t.remove_column(at)
+            col = at
+        }
+    }
+    l.drop_cell()
+    put(mut e, from, to, t.text())
+    l.read(e, mut shelf)
+    l.edit_cell(mut e, mut shelf, from, row, col, .End)
+}
+
+priv fn item(title: str, enabled: bool, apart: bool, change: TableChange) -> TableItem { TableItem { title: copied(title), enabled, checked: false, apart, change } }
+
+/// The line that aligns column `c`, which is ticked if that is how it stands.
+priv fn aligns(title: str, c: u64, has: Align, to: Align) -> TableItem {
+    let on = has == to || has == .None && to == .Left
+    TableItem { title: copied(title), enabled: true, checked: on, apart: to == .Left, change: .AlignColumn { col: c, to: if on { has } else { to } } }
+}
+
+/// The menu of a cell.
+fn Live.menu_of(l: Live, table: u64, r: u64, c: u64, x: f32, y: f32) -> Option<TableMenu> {
+    let (t, from, _) = l.table(table)?
+    let (rows, columns) = (t.rows(), t.columns())
+    let has = t.align(c)
+    .Some(TableMenu { x, y, table: from, items: [
+        item("Add Row Above", r > 0, false, .AddRow { at: r }),
+        item("Add Row Below", true, false, .AddRow { at: r + 1 }),
+        item("Add Column to the Left", true, false, .AddColumn { at: c }),
+        item("Add Column to the Right", true, false, .AddColumn { at: c + 1 }),
+        item("Move Row Up", r > 1, true, .MoveRow { from: r, to: r.saturating_sub(1) }),
+        item("Move Row Down", r > 0 && r + 1 < rows, false, .MoveRow { from: r, to: r + 1 }),
+        item("Move Column Left", c > 0, false, .MoveColumn { from: c, to: c.saturating_sub(1) }),
+        item("Move Column Right", c + 1 < columns, false, .MoveColumn { from: c, to: c + 1 }),
+        aligns("Align Left", c, has, .Left),
+        aligns("Align Center", c, has, .Center),
+        aligns("Align Right", c, has, .Right),
+        item("Delete Row", r > 0, true, .RemoveRow { row: r }),
+        item("Delete Column", columns > 1, false, .RemoveColumn { col: c }),
+    ] })
+}

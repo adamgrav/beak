@@ -1,0 +1,104 @@
+/// Draws a page: its text, and over that what is drawn in place of text.
+namespace markdown
+
+/// Draws the page in the room that `fit` was told of. `caret` is whether the caret shows just now,
+/// by `blink`, and `now` is the time of the events.
+pub fn Live.draw<Msg>(l: Live, e: editor.Edit, shelf: Shelf, mut v: ui.View<Msg>, key: str, caret: bool, now: u64, send: |move ui.InputEvent| -> Msg) {
+    // Nothing is laid out before the first `fit`.
+    if l.rev is .None { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(l.w), h: ui.Sizing.fixed(l.h), style: clip }) { mut v =>
+        l.page.draw(e, mut v, "page", caret, "", { mut _v, _i => {} }, { move ev => send(move ev) })
+        v.stack("drawn", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v => l.paint(e, mut v, now) }
+        l.hang(mut v, shelf)
+        if l.cell is .Some(c) { if l.cell_rect() is .Some(at) {
+            let pad = ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 }
+            if at.y < l.h && at.y + at.h > 0.0 {
+                v.col("cell", ui.Box { w: .Fill, h: .Fill, pad }) { mut v => c.page.draw(c.edit, mut v, "Cell", caret, "", { mut _v, _i => {} }, { move ev => send(move ev) }) }
+            }
+        } }
+        l.rails(e, mut v)
+    }
+    v.on_input() { move ev => if l.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
+}
+
+priv fn Live.paint<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, now: u64) {
+    let sight = (0.0f32, l.h)
+    let fresh = l.last != .None && now < l.last_at + COPIED_NS
+    for n in 0..l.rooms.len() {
+        let at = l.page.room(n)
+        if at.y >= l.h { break }
+        if at.y + at.h <= 0.0 { continue }
+        match l.rooms[n] {
+            .Space { rule } => { if rule { kit.fill(mut v, at.x, at.y + RULE_AT, at.w, 1.0, kit.rgb(kit.SEPARATOR)) } },
+            .Across => kit.fill(mut v, at.x, at.y, at.w, 1.0, kit.rgb(kit.SEPARATOR)),
+            .Drawn { i } => {
+                if l.blocks[i].grid is .Some(g) {
+                    let but: Option<(u64, u64)> = .None
+                    if l.cell is .Some(c) { if c.table == l.plan.drawn[i].from { but = .Some((c.row, c.col)) } }
+                    g.paint(mut v, at.x, at.y, sight, l.page.ruler, but)
+                }
+                if l.blocks[i].sheaf is .Some(s) {
+                    let touch = Touch {}
+                    if l.over is .CopyIn { i: j, part } && j == i { touch.over = .Some(part) }
+                    if fresh && l.last is .In { i: j, part } && j == i { touch.copied = .Some(part) }
+                    s.paint(mut v, at.x, at.y, sight, l.page.ruler, touch)
+                }
+            },
+        }
+    }
+    let (from, to) = l.in_sight()
+    let selected = l.selected(e)
+    for t in l.plan.tasks {
+        if t.from < from { continue }
+        if t.from > to { break }
+        if shows_raw(selected, t.from, t.to) || l.is_covered(t.from, selected) { continue }
+        let at = l.box_of(t)
+        tick_box(mut v, at.x, at.y, t.done, kit.rgb(if t.done { BOX_DONE } else { BOX_LINE }))
+    }
+    for i in 0..l.plan.code.len() {
+        let c = l.plan.code[i]
+        if c.to < from { continue }
+        if c.from > to { break }
+        if l.is_covered(c.from, selected) { continue }
+        let at = l.copy_at(i)
+        copy_button(mut v, at.x, at.y, fresh && l.last == .Code { i }, l.over == .Copy { i })
+    }
+}
+
+/// Puts the pictures in their places.
+priv fn Live.hang<Msg>(l: Live, mut v: ui.View<Msg>, shelf: Shelf) {
+    for n in 0..l.rooms.len() {
+        let .Drawn { i } = l.rooms[n] else { continue }
+        let at = l.page.room(n)
+        if at.y >= l.h { break }
+        if at.y + at.h <= 0.0 { continue }
+        if l.blocks[i].sheaf is .Some(s) { s.hang_pictures(mut v, shelf, at.x, at.y, (0.0, l.h), "drawn $i") }
+        if l.blocks[i].grid is .Some(g) {
+            let but: Option<(u64, u64)> = .None
+            if l.cell is .Some(c) { if c.table == l.plan.drawn[i].from { but = .Some((c.row, c.col)) } }
+            g.hang_pictures(mut v, shelf, at.x, at.y, (0.0, l.h), "drawn $i", but)
+        }
+    }
+}
+
+/// The buttons beside the table that the pointer is over.
+priv fn Live.rails<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>) {
+    let .Table { i, rail } = l.over else { return }
+    if e.locked || i >= l.blocks.len() { return }
+    let .Some(at) = l.place_of(i) else { return }
+    let .Some(g) = l.blocks[i].grid else { return }
+    rail_button(mut v, "Add column", at.x + g.w() + RAIL_GAP, at.y, RAIL, g.h(), rail == .Column)
+    rail_button(mut v, "Add row", at.x, at.y + g.h() + RAIL_GAP, g.w(), RAIL - 4.0, rail == .Row)
+}
+
+priv fn rail_button<Msg>(mut v: ui.View<Msg>, name: str, x: f32, y: f32, w: f32, h: f32, over: bool) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(name, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.col("in", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: kit.rgb(kit.PANEL), radius: 4.0, border_w: 1.0, border_color: kit.rgb(TABLE_RULES) })
+            kit.icon(mut v, .Plus, (w - 12.0) / 2.0, (h - 12.0) / 2.0, 12.0, kit.rgb(if over { kit.TEXT } else { kit.MUTED }))
+        }
+        v.describe(0, copied(name))
+    }
+}

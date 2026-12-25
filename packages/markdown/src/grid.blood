@@ -13,11 +13,16 @@ struct Grid {
     leans: Vec<f32>
     /// Grounds of cells, by row and column.
     grounds: Vec<(u64, u64, ui.Color)> = []
+    /// Pictures in cells, under the text there.
+    pictures: Vec<InCell> = []
     /// The left edge of each column and the top of each row, and where the last ends.
     xs: Vec<f32> = []
     ys: Vec<f32> = []
     rough: bool = true
 }
+
+/// A picture in a cell: its number on the shelf, and how large it is.
+struct InCell { r: u64, c: u64, n: u64, alt: str, w: f32, h: f32, shown_w: f32 = 0.0, shown_h: f32 = 0.0, y: f32 = 0.0 }
 
 fn lean_of(a: Align) -> f32 { if a == .Right { 1.0 } else if a == .Center { 0.5 } else { 0.0 } }
 
@@ -39,8 +44,8 @@ fn grid_of(aligns: [Align], rows: [Vec<Rich>]) -> Grid {
     Grid { cells, leans: [lean_of(a) for a in aligns] }
 }
 
-/// Gives the columns the room they want if there is enough, and otherwise takes more from the wide
-/// ones, but none so much that a word breaks as long as that can be helped.
+/// Gives the columns the room they want if there is enough. Otherwise each has what its longest word
+/// takes, and they share the rest alike.
 fn share(want: [f32], least: [f32], room: f32) -> Vec<f32> {
     let (all, few): (f32, f32) = (0.0, 0.0)
     for w in want { all += w }
@@ -53,8 +58,20 @@ fn share(want: [f32], least: [f32], room: f32) -> Vec<f32> {
         for w in least { out.push(std.num.max(w * k, 1.0)) }
         return out
     }
-    let k = (room - few) / (all - few)
-    for i in 0..want.len { out.push(least[i] + std.num.max(want[i] - least[i], 0.0) * k) }
+    // Every column gets the same more, up to what it wants.
+    for w in least { out.push(w) }
+    let left = room - few
+    while left > 0.5 {
+        let open = 0u64
+        for i in 0..want.len { if out[i] < want[i] { open += 1 } }
+        if open == 0 { break }
+        let each = left / open.to_f32()
+        for i in 0..want.len {
+            let more = std.num.min(each, std.num.max(want[i] - out[i], 0.0))
+            out[i] += more
+            left -= more
+        }
+    }
     out
 }
 
@@ -71,6 +88,10 @@ fn Grid.fit(mut g: Grid, room: f32, mut ruler: editor.Ruler) {
             least[c] = std.num.max(least[c], (std.num.min(g.cells[r][c].widest_word(), 240.0) + PAD_X * 2.0 + 1.0).ceil())
         }
     }
+    for p in g.pictures {
+        want[p.c] = std.num.max(want[p.c], p.w + PAD_X * 2.0 + 1.0)
+        least[p.c] = std.num.max(least[p.c], std.num.min(p.w, 120.0) + PAD_X * 2.0 + 1.0)
+    }
     let wide = share(want, least, room - 2.0)
     g.xs = [1.0]
     for w in wide { g.xs.push(g.xs[g.xs.len() - 1] + w) }
@@ -80,7 +101,19 @@ fn Grid.fit(mut g: Grid, room: f32, mut ruler: editor.Ruler) {
         for c in 0..columns {
             g.cells[r][c].fit(.Some(std.num.max(wide[c] - PAD_X * 2.0, 1.0)), mut ruler, g.leans[c])
             g.rough = g.rough || g.cells[r][c].rough
-            h = std.num.max(h, g.cells[r][c].h)
+            let high = g.cells[r][c].h
+            let none = g.cells[r][c].text.is_empty()
+            for i in 0..g.pictures.len() {
+                if g.pictures[i].r != r || g.pictures[i].c != c { continue }
+                let (w, own_h) = (g.pictures[i].w, g.pictures[i].h)
+                if none { high = 0.0 }
+                none = false
+                g.pictures[i].shown_w = std.num.min(w, std.num.max(wide[c] - PAD_X * 2.0, 1.0))
+                g.pictures[i].shown_h = if w > 0.0 { g.pictures[i].shown_w / w * own_h } else { 0.0 }
+                g.pictures[i].y = high
+                high += g.pictures[i].shown_h
+            }
+            h = std.num.max(h, high)
         }
         g.ys.push(g.ys[r] + h + PAD_Y * 2.0)
     }
@@ -126,4 +159,17 @@ fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f3
         }
     }
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.clear(), radius: 6.0, border_w: 1.0, border_color: kit.rgb(TABLE_LINE) })
+}
+
+/// Puts the pictures of cells in their places, as children of a stack.
+fn Grid.hang_pictures<Msg>(g: Grid, mut v: ui.View<Msg>, shelf: Shelf, x: f32, y: f32, sight: (f32, f32), key: str, but: Option<(u64, u64)>) {
+    for i in 0..g.pictures.len() {
+        let p = g.pictures[i]
+        if but == .Some((p.r, p.c)) { continue }
+        let at = g.inside(p.r, p.c)
+        let top = y + at.y + p.y
+        if top >= sight.1 || top + p.shown_h <= sight.0 { continue }
+        let .Some(id) = shelf.image(p.n) else { continue }
+        picture_at(mut v, "$key cell $i", id, x + at.x + std.num.max(at.w - p.shown_w, 0.0) * g.leans[p.c], top, p.shown_w, p.shown_h, 4.0, p.alt)
+    }
 }
