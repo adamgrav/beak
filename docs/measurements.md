@@ -48,6 +48,23 @@ Typing once more, with how far a file is scrolled kept by Beak and not by Rune's
 - Without any of those elements the diff would take 7.2 bn instructions. The rest of it, and of typing in a long
   file, is mostly Rune's.
 
+## Built for speed
+
+Beak was built for size (`opt-level = "s"`) up to 0.1.3, and is built for speed (`opt-level = 3`) since. The same
+input as above with Rust 1.101, 25 December 2026, but in a diff of 200 files. Medians of three runs.
+
+| | Instructions | | Cycles | |
+| --- | ---: | ---: | ---: | ---: |
+| | Size | Speed | Size | Speed |
+| Typing in a file of 1,800 lines | 2.0 bn | 1.7 bn | 1.7 bn | 1.6 bn |
+| Scrolling the split diff of 200 files | 9.8 bn | 8.6 bn | 2.5 bn | 2.2 bn |
+
+- Typing in a file of 100,000 lines takes about 13 or 19 bn instructions when built for size, and 10 or 14 bn when
+  built for speed. Which of the two a run takes changes from one to the next; why is not known.
+- The program is 39.4 MB instead of 33.0, and the disk image 16.4 MB. Memory and startup are the same.
+- Building only the 15 busiest crates of Rune for speed gave half of it for half the size. `#[optimize(speed)]` on
+  Beak's own functions gave nothing, as nearly all of the work is in Rune.
+
 ## Earlier
 
 Release builds, 23 December 2026. Medians of three or four launches.
