@@ -22,6 +22,10 @@ check:
 simulate start="100" runs="200":
     scripts/simulate.sh {{ start }} {{ runs }}
 
+# Quit the built app as macOS does, and look whether its windows come back
+quit: app
+    scripts/quit.sh "{{ app }}"
+
 # Measure startup and memory
 bench repo=".":
     @mkdir -p target/release

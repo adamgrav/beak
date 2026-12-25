@@ -9,6 +9,8 @@ namespace mac
 pub const OPEN_FILES: u32 = 100001
 /// The window moved, or went in or out of full screen.
 pub const PLACED: u32 = 100002
+/// The app is to quit.
+pub const QUIT: u32 = 100003
 /// Choices in a menu are below this.
 pub const LAST_CHOICE: u32 = 100000
 
@@ -41,6 +43,7 @@ pub extern service Mac {
     priv fn send1(object: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
     priv fn send2(object: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
     priv fn send3(object: u64, sel: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend";
+    priv fn send4(object: u64, sel: u64, a: u64, b: u64, c: u64, d: u64) -> u64 = "objc_msgSend";
     priv fn next_event(object: u64, sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 = "objc_msgSend";
     priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
     priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
@@ -76,6 +79,10 @@ pub extern service Mac {
     priv fn placed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_open_urls")
     priv fn open_urls() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("beak_quit")
+    priv fn quit() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("beak_quit_event")
+    priv fn quit_event() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
 }
 
 priv const EV_HOTKEY: u64 = 11
@@ -203,6 +210,24 @@ pub fn beak_open_urls(_delegate: u64, _sel: u64, app: u64, urls: u64) needs { Ma
     tell(front(), OPEN_FILES.to_u64())
 }
 
+/// Stands in for the app delegate's `applicationShouldTerminate:` and `cmdQuit:`. Blood closes every
+/// window for these, as if each had been closed by hand, and then none would come back.
+/// The answer is that the app doesn't quit now, as it does so itself. Without a window it may.
+@c_fn("beak_quit")
+pub fn beak_quit(_delegate: u64, _sel: u64, _sender: u64) -> u64 needs { Mac } {
+    let host = front()
+    tell(host, QUIT.to_u64())
+    if host == 0 { 1 } else { 0 }
+}
+
+/// Takes the event with which the Dock, a script or the end of the session asks the app to quit.
+/// AppKit would answer it with "canceled" as the app doesn't quit at once, which stops a logout.
+@c_fn("beak_quit_event")
+pub fn beak_quit_event(_delegate: u64, _sel: u64, _event: u64, _reply: u64) needs { Mac } {
+    let host = front()
+    if host == 0 { let _ = Mac.send1(app(), Mac.selector(c"terminate:"), 0) } else { tell(host, QUIT.to_u64()) }
+}
+
 /// Takes the files that the app was asked to open since the last call.
 pub fn opened() -> Vec<str> needs { Mac } {
     let key = Mac.selector(c"beakOpened")
@@ -307,6 +332,18 @@ pub fn prepare() needs { Mac } {
         let _ = Mac.add_method(window, Mac.selector(name), placed, c"v@:@")
     }
     let _ = Mac.add_method(Mac.find_class(c"UiAppDelegate"), Mac.selector(c"application:openURLs:"), Mac.open_urls().raw(), c"v@:@@")
+    let delegate = Mac.find_class(c"UiAppDelegate")
+    let _ = Mac.replace_method(delegate, Mac.selector(c"applicationShouldTerminate:"), Mac.quit().raw(), c"Q@:@")
+    let _ = Mac.replace_method(delegate, Mac.selector(c"cmdQuit:"), Mac.quit().raw(), c"Q@:@")
+    let _ = Mac.add_method(delegate, Mac.selector(c"beakQuit:reply:"), Mac.quit_event().raw(), c"v@:@@")
+}
+
+/// Has the event to quit come to [[beak_quit_event]]. AppKit sets its own as the app starts, so this
+/// has to come after the first window.
+priv fn take_quit() needs { Mac } {
+    let events = Mac.send(Mac.find_class(c"NSAppleEventManager"), Mac.selector(c"sharedAppleEventManager"))
+    // The class 'aevt' and in it 'quit'.
+    let _ = Mac.send4(events, Mac.selector(c"setEventHandler:andSelector:forEventClass:andEventID:"), Mac.send(app(), Mac.selector(c"delegate")), Mac.selector(c"beakQuit:reply:"), 0x6165_7674, 0x7175_6974)
 }
 
 // ---- The title bar ----
@@ -337,8 +374,12 @@ priv fn place_lights(window: u64) needs { Mac } {
     }
 }
 
-/// Puts the buttons of the window in their place.
-pub fn dress(host: u64) needs { Mac } { place_lights(window_of(host)) }
+/// Puts the buttons of the window in their place. With the first window it also takes over how the app
+/// is asked to quit.
+pub fn dress(host: u64) needs { Mac } {
+    place_lights(window_of(host))
+    take_quit()
+}
 
 /// Has the pointer, whose button is down, move the window.
 pub fn drag_window(host: u64) needs { Mac } {
