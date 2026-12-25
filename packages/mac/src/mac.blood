@@ -30,6 +30,8 @@ pub extern service Mac {
     priv fn allocate_class(parent: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair";
     priv fn register_class(cls: u64) = "objc_registerClassPair";
     priv fn add_method(cls: u64, sel: u64, body: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    priv fn method_of(cls: u64, sel: u64) -> u64 = "class_getMethodImplementation";
+    priv fn replace_method(cls: u64, sel: u64, body: u64, types: std.ffi.CStr) -> u64 = "class_replaceMethod";
     priv fn associate(object: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject";
     priv fn associated(object: u64, key: u64) -> u64 = "objc_getAssociatedObject";
     priv fn release(object: u64) = "objc_release";
@@ -39,6 +41,7 @@ pub extern service Mac {
     priv fn send1(object: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
     priv fn send2(object: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
     priv fn send3(object: u64, sel: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend";
+    priv fn next_event(object: u64, sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 = "objc_msgSend";
     priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
     priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
     priv fn double_of(object: u64, sel: u64) -> f64 = "objc_msgSend";
@@ -60,6 +63,10 @@ pub extern service Mac {
     priv fn mouse_down() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_mouse_up")
     priv fn mouse_up() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_next_event")
+    priv fn next_event_body() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u8) -> u64>;
+    @c_symbol("beak_insert_text")
+    priv fn insert_body() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_stays_put")
     priv fn stays_put() -> std.ffi.CFn<fn(u64, u64) -> u8>;
     @c_symbol("beak_picked")
@@ -209,6 +216,70 @@ pub fn opened() -> Vec<str> needs { Mac } {
     out
 }
 
+/// Texts that Blood holds at a time for a window. It loses any more that come.
+priv const TEXTS: u64 = 16
+
+/// Stands in for AppKit's `nextEventMatchingMask:untilDate:inMode:dequeue:`. Blood takes all events
+/// that wait before it looks at any, so of many keys at once most would be lost. This one says that
+/// there are no more when Blood has as many keys as it can hold, and the rest wait their turn.
+@c_fn("beak_next_event")
+pub fn beak_next_event(app: u64, _sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 needs { Mac } {
+    let key = Mac.selector(c"beakKeys")
+    let keys = Mac.associated(app, key)
+    if keys > 0 && Mac.double_of(until, Mac.selector(c"timeIntervalSinceNow")) <= 0.0 {
+        // Blood asks once for each window before it looks at any key, and each time may bring keys for
+        // the one in front. Those that came after its own turn are still there in the next round.
+        let windows = Mac.send(Mac.send(app, Mac.selector(c"windows")), Mac.selector(c"count"))
+        if keys >= std.num.max(TEXTS / (std.num.max(windows, 1) * 2 - 1), 1) {
+            Mac.associate(app, key, 0, 0)
+            return 0
+        }
+    }
+    let event = Mac.next_event(app, Mac.selector(c"beakNextEvent:untilDate:inMode:dequeue:"), mask, until, mode, take)
+    if event == 0 {
+        if keys > 0 { Mac.associate(app, key, 0, 0) }
+    } else if take != 0 && Mac.send(event, Mac.selector(c"type")) == 10 {
+        // Assign policy: the value is a plain number that is never retained.
+        Mac.associate(app, key, keys + 1, 0)
+    }
+    event
+}
+
+/// The most UTF-16 units of a text that surely fit where Blood keeps one, which is 1,023 bytes.
+priv const PIECE: u64 = 340
+
+/// Stands in for the `insertText:replacementRange:` of Blood's view, which cuts a long text short,
+/// such as one that was dictated. This one gives it in pieces.
+@c_fn("beak_insert_text")
+pub fn beak_insert_text(view: u64, _sel: u64, text: u64, from: u64, len: u64) needs { Mac } {
+    let insert = Mac.selector(c"beakInsertText:replacementRange:")
+    let length = Mac.selector(c"length")
+    let all = Mac.send(text, length)
+    if all <= PIECE {
+        let _ = Mac.send3(view, insert, text, from, len)
+        return
+    }
+    let styled = Mac.send1(text, Mac.selector(c"isKindOfClass:"), Mac.find_class(c"NSAttributedString")) & 0xff != 0
+    let plain = if styled { Mac.send(text, Mac.selector(c"string")) } else { text }
+    let at: u64 = 0
+    while at < all {
+        let end = std.num.min(at + PIECE, all)
+        if end < all {
+            let whole = Mac.send1(plain, Mac.selector(c"rangeOfComposedCharacterSequenceAtIndex:"), end)
+            if whole > at { end = whole }
+        }
+        let piece = Mac.send2(plain, Mac.selector(c"substringWithRange:"), at, end - at)
+        let _ = Mac.send3(view, insert, piece, from, len)
+        at = end
+    }
+}
+
+/// Has the class do `body` for `sel`, and what it did before for `old`.
+priv fn stand_in(cls: u64, sel: std.ffi.CStr, old: std.ffi.CStr, body: u64, types: std.ffi.CStr) needs { Mac } {
+    let sel = Mac.selector(sel)
+    if Mac.add_method(cls, Mac.selector(old), Mac.method_of(cls, sel), types) != 0 { let _ = Mac.replace_method(cls, sel, body, types) }
+}
+
 /// Teaches Blood's classes what they leave out. Has to come before the first window.
 pub fn prepare() needs { Mac } {
     let view = Mac.find_class(c"UiMetalView")
@@ -218,6 +289,8 @@ pub fn prepare() needs { Mac } {
     let _ = Mac.add_method(view, Mac.selector(c"rightMouseUp:"), up, c"v@:@")
     let _ = Mac.add_method(view, Mac.selector(c"otherMouseUp:"), up, c"v@:@")
     let _ = Mac.add_method(view, Mac.selector(c"mouseDownCanMoveWindow"), Mac.stays_put().raw(), c"B@:")
+    stand_in(view, c"insertText:replacementRange:", c"beakInsertText:replacementRange:", Mac.insert_body().raw(), c"v@:@{_NSRange=QQ}")
+    stand_in(Mac.find_class(c"NSApplication"), c"nextEventMatchingMask:untilDate:inMode:dequeue:", c"beakNextEvent:untilDate:inMode:dequeue:", Mac.next_event_body().raw(), c"@@:Q@@B")
     let window = Mac.find_class(c"UiWinDelegate")
     let placed = Mac.placed().raw()
     for name in [c"windowDidMove:", c"windowDidResize:", c"windowDidEndLiveResize:", c"windowDidEnterFullScreen:", c"windowDidExitFullScreen:", c"windowDidDeminiaturize:"] {
