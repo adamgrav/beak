@@ -1,0 +1,145 @@
+/// How wide text is, and where it breaks into lines.
+namespace diagrams
+
+/// One line of a label: bytes `from..to` of its text, without the white space it breaks at.
+@derive(Copy, Eq, Show)
+pub struct Row { pub from: u64, pub to: u64, pub width: f32 }
+
+/// What sets the text of diagrams.
+pub service Type {
+    /// Breaks `text` at its line breaks and, where words allow it, into lines no wider than
+    /// `room`. `code` is set in the monospaced face at [[Font.code_size]].
+    fn rows(text: str, code: Code, font: Font, room: f32) -> Vec<Row> from {};
+}
+
+/// Type whose letters have a few fixed widths. It needs no fonts, so that a layout is the same
+/// everywhere: for tests.
+pub layer Type.Plain: Type {
+    fn rows(text: str, code: Code, font: Font, room: f32) -> Vec<Row> { plain_rows(text, code, font, room) }
+}
+
+priv fn plain_width(c: u32, size: f32, bold: bool) -> f32 {
+    let k: f32 = 0.5625
+    if c >= 0x2e80 {
+        k = 1.0
+    } else {
+        k = match c {
+            'i' | 'l' | 'j' | '.' | ',' | ':' | ';' | '|' | '!' | '\'' | 'I' => 0.25
+            ' ' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '-' | '/' => 0.3125
+            'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.8125
+            c if c >= 65 && c <= 90 => 0.6875
+            _ => 0.5625
+        }
+    }
+    size * (if bold { k + 0.03125 } else { k })
+}
+
+priv fn plain_rows(text: str, code: Code, font: Font, room: f32) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let start: u64 = 0
+    // The width so far, and without the spaces at the end.
+    let (w, ink): (f32, f32) = (0.0, 0.0)
+    // The last space: where it is, the ink before it, and the width behind it.
+    let last: Option<Row> = .None
+    let behind: f32 = 0.0
+    let at: u64 = 0
+    let next: u64 = 0
+    while at < text.len {
+        let c = text.decode_char(at)
+        let i = at
+        at += c.len
+        if c.c == 10 {
+            out.push(Row { from: start, to: i, width: ink })
+            start = at
+            w = 0.0
+            ink = 0.0
+            last = .None
+            continue
+        }
+        while next < code.spans.len() && code.spans[next].to <= i { next += 1 }
+        let mono = next < code.spans.len() && code.spans[next].from <= i
+        let a = if mono { font.code_size() * 0.6 } else { plain_width(c.c, font.size, font.weight >= 550.0) }
+        if c.c == 32 {
+            last = .Some(Row { from: start, to: i, width: ink })
+            w += a
+            behind = w
+            continue
+        }
+        if w + a > room && i > start {
+            let gone = last
+            last = .None
+            if gone is .Some(r) && r.to > start {
+                out.push(Row { from: start, ..r })
+                start = r.to + 1
+                w -= behind
+            } else {
+                out.push(Row { from: start, to: i, width: ink })
+                start = i
+                w = 0.0
+            }
+        }
+        w += a
+        ink = w
+    }
+    out.push(Row { from: start, to: text.len, width: ink })
+    out
+}
+
+/// How far apart the baselines of two lines are.
+pub fn Font.line_height(f: Font) -> f32 { if f.line > 0.0 { f.line } else { f.size * 1.25 } }
+
+/// A label with its lines and its size.
+struct Set { text: str, code: Code, rows: Vec<Row>, size: Size, wraps: bool }
+
+/// Labels wider than this wrap.
+priv const WRAP: f32 = 200.0
+/// Code wraps later: a broken line of code reads worse than a long one.
+priv const CODE_WRAP: f32 = 320.0
+
+fn no_text() -> Set { Set { text: "", code: no_code(), rows: [], size: Size { w: 0.0, h: 0.0 }, wraps: false } }
+
+fn set_text(s: str, font: Font) -> Set needs { Type } {
+    let t = set_within(s, font, WRAP)
+    if t.wraps && t.code.whole { set_within(s, font, CODE_WRAP) } else { t }
+}
+
+/// [[set_text]] in lines no wider than `room`.
+fn set_within(s: str, font: Font, room: f32) -> Set needs { Type } {
+    if s.is_empty() { return no_text() }
+    let f = font.sound()
+    let m = mark_code(s)
+    let wide = Type.rows(m.text, m.code, f, std.f32.INFINITY)
+    let wraps = size_of(wide, f).w > room
+    let rows = if wraps { Type.rows(m.text, m.code, f, room) } else { wide }
+    let size = size_of(rows, f)
+    Set { text: m.text, code: m.code, rows, size, wraps }
+}
+
+/// [[set_text]] in the narrowest lines that are as few, so that they come out even and no word
+/// is left alone.
+fn set_balanced(s: str, font: Font) -> Set needs { Type } {
+    let f = font.sound()
+    let t = set_text(s, f)
+    // Code breaks where its line runs out, as in an editor.
+    if !t.wraps || t.code.whole { return t }
+    let (lo, hi): (f32, f32) = (0.0, t.size.w)
+    while hi - lo > 1.0 {
+        let mid = (lo + hi) / 2.0
+        let rows = Type.rows(t.text, t.code, f, mid)
+        let size = size_of(rows, f)
+        if size.h > t.size.h + 0.5 {
+            lo = mid
+        } else {
+            hi = mid
+            t.size.w = size.w
+            t.rows = rows
+        }
+    }
+    t
+}
+
+priv fn size_of(rows: Vec<Row>, f: Font) -> Size {
+    let w: f32 = 0.0
+    for r in rows { w = w.max(r.width) }
+    Size { w, h: rows.len().to_f32() * f.line_height() }
+}
