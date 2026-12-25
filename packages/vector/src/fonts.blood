@@ -1,0 +1,382 @@
+/// Text of the system, measured and turned into shapes.
+namespace vector
+
+/// How text is set.
+@derive(Eq, Show)
+pub struct Font {
+    /// Names as CSS lists them, the first that there is wins: `Inter, "Helvetica Neue", sans-serif`. Without any it is
+    /// the face of the system.
+    pub family: str = ""
+    pub size: f32 = 13.0
+    /// 400 is regular and 700 bold.
+    pub weight: u32 = 400
+    pub italic: bool = false
+    /// Room that is added behind every letter.
+    pub spacing: f32 = 0.0
+}
+
+/// How much room a line of text takes. Above its baseline that is `ascent`, and below it `descent`.
+@derive(Copy, Eq, Show)
+pub struct TextSize { pub width: f32, pub ascent: f32, pub descent: f32, pub leading: f32 }
+
+/// A coloured letter, such as an emoji. Its pixels are premultiplied, and it covers `box`.
+pub struct ColorGlyph { pub box: Bounds, pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+/// A line of text as shapes, with its baseline from (0, 0) to the right.
+pub struct SetText { pub size: TextSize, pub path: Path, pub colored: Vec<ColorGlyph>, pub letters: u64 }
+
+/// The outlines of the letters of a font that have been asked for, one behind the other.
+priv struct Outlines { path: Path, places: Vec<Outline>, names: Map<u16, u64> }
+
+@derive(Copy)
+priv struct Outline { steps: (u64, u64), points: (u64, u64), empty: bool }
+
+/// A font that is ready for use.
+priv struct Made { font: Font, handle: u64, slant: f32, outlines: Outlines }
+
+/// Fonts that have been used, kept so that the next text is set faster. [[Fonts.close]] gives them back.
+pub struct Fonts { made: Vec<Made>, callbacks: Option<Callbacks> }
+
+/// Where macOS keeps what its collections need to know about their contents.
+@derive(Copy)
+priv struct Callbacks { keys: u64, values: u64, set: u64 }
+
+/// More fonts than this are not kept.
+priv const MOST_FONTS: u64 = 48
+/// Letters this large or small are set at another size and scaled.
+priv const LEAST_SIZE: f32 = 1.0
+priv const MOST_SIZE: f32 = 2000.0
+/// A coloured letter has no more pixels than this on a side.
+priv const MOST_COLORED: f32 = 640.0
+/// How far letters lean when a font has no slanted ones: the tangent of 14 degrees.
+priv const LEAN: f32 = 0.25
+
+priv const UTF8: u32 = 0x0800_0100
+priv const NUMBER_F64: i64 = 13
+priv const SYSTEM_FACE: u32 = 2
+priv const TRAIT_ITALIC: u32 = 1
+priv const TRAIT_COLORED: u32 = 8192
+
+pub fn Fonts.new() -> Fonts { Fonts { made: [], callbacks: .None } }
+
+/// Gives back what macOS holds for the fonts. They may be used again after it.
+pub fn Fonts.close(mut f: Fonts) needs { CoreText } {
+    for m in f.made { CoreText.release(m.handle) }
+    f.made.clear()
+}
+
+/// How much room `text` takes in one line.
+pub fn Fonts.measure(mut f: Fonts, text: str, font: Font) -> TextSize needs { CoreText } {
+    let pool = CoreText.pool()
+    defer CoreText.drain(pool)
+    let .Some((i, k)) = f.find(font) else { return TextSize { width: 0.0, ascent: 0.0, descent: 0.0, leading: 0.0 } }
+    let size = f.size_of(i, k)
+    if text.is_empty() { return size }
+    let line = f.line_of(i, text)
+    if line == 0 { return size }
+    defer CoreText.release(line)
+    let (a, b, c): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    size.width = CoreText.width(line, mut a, mut b, mut c).to_f32() * k
+    if font.spacing != 0.0 {
+        let runs = CoreText.runs(line)
+        for r in 0..CoreText.count(runs) { size.width += CoreText.glyph_count(CoreText.at(runs, r)).to_f32() * font.spacing }
+    }
+    size
+}
+
+/// Turns `text` into shapes. `detail` is how many pixels one unit will be, which only coloured letters ask for.
+pub fn Fonts.set(mut f: Fonts, text: str, font: Font, detail: f32) -> SetText needs { CoreText } {
+    let out = SetText { size: TextSize { width: 0.0, ascent: 0.0, descent: 0.0, leading: 0.0 }, path: Path.new(), colored: [], letters: 0 }
+    let pool = CoreText.pool()
+    defer CoreText.drain(pool)
+    let .Some((i, k)) = f.find(font) else { return out }
+    out.size = f.size_of(i, k)
+    if text.is_empty() { return out }
+    let line = f.line_of(i, text)
+    if line == 0 { return out }
+    defer CoreText.release(line)
+    let (a, b, c): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let width = CoreText.width(line, mut a, mut b, mut c).to_f32() * k
+    let key = string_of("NSFont")
+    defer CoreText.release(key)
+    let runs = CoreText.runs(line)
+    let glyphs: Vec<u16> = []
+    let places: Vec<Spot> = []
+    for r in 0..CoreText.count(runs) {
+        let run = CoreText.at(runs, r)
+        let n = CoreText.glyph_count(run)
+        if n <= 0 { continue }
+        glyphs = Vec.filled(n.to_u64(), 0)
+        places = Vec.filled(n.to_u64(), Spot { x: 0.0, y: 0.0 })
+        CoreText.glyphs(run, Range { from: 0, count: 0 }, mut glyphs.view_of_mut())
+        CoreText.places(run, Range { from: 0, count: 0 }, mut places.view_of_mut())
+        // Letters that the font lacks come from another.
+        let used = CoreText.look_up(CoreText.attributes(run), key)
+        let colored = CoreText.traits(used) & TRAIT_COLORED != 0
+        for g in 0..glyphs.len() {
+            let x = places[g].x.to_f32() * k + out.letters.to_f32() * font.spacing
+            let y = -places[g].y.to_f32() * k
+            out.letters += 1
+            if colored { if colored_glyph(used, glyphs[g], x, y, k, detail) is .Some(made) { out.colored.push(move made); continue } }
+            let at = Matrix { a: k, b: 0.0, c: f.made[i].slant * k, d: -k, e: x, f: y }
+            f.made[i].add_outline(used, glyphs[g], at, mut out.path)
+        }
+    }
+    out.size.width = width + out.letters.to_f32() * font.spacing
+    out
+}
+
+/// Finds a font or makes it: its place in the list, and how much larger than it the text is to be.
+priv fn Fonts.find(mut f: Fonts, font: Font) -> Option<(u64, f32)> needs { CoreText } {
+    if !font.size.is_finite() || font.size <= 0.0 { return .None }
+    let size = font.size.max(LEAST_SIZE).min(MOST_SIZE)
+    let k = font.size / size
+    for i in 0..f.made.len() {
+        let m = f.made[i].font
+        if m.size == size && m.weight == font.weight && m.italic == font.italic && m.family == font.family { return .Some((i, k)) }
+    }
+    if f.made.len() >= MOST_FONTS { f.close() }
+    if f.callbacks is .None {
+        f.callbacks = .Some(Callbacks {
+            keys: CoreText.symbol(WHOLE_PROCESS, c"kCFTypeDictionaryKeyCallBacks")
+            values: CoreText.symbol(WHOLE_PROCESS, c"kCFTypeDictionaryValueCallBacks")
+            set: CoreText.symbol(WHOLE_PROCESS, c"kCFTypeSetCallBacks")
+        })
+    }
+    let .Some(calls) = f.callbacks else { return .None }
+    let (handle, slant) = make_font(font, size.to_f64(), calls)
+    if handle == 0 { return .None }
+    let outlines = Outlines { path: Path.new(), places: [], names: Map.new() }
+    f.made.push(Made { font: Font { size, spacing: 0.0, family: font.family.clone(), weight: font.weight, italic: font.italic }, handle, slant, outlines })
+    .Some((f.made.len() - 1, k))
+}
+
+/// Tells `dlsym` to look through everything that is loaded.
+priv const WHOLE_PROCESS: i64 = -2
+
+priv fn Fonts.size_of(f: Fonts, i: u64, k: f32) -> TextSize needs { CoreText } {
+    let h = f.made[i].handle
+    TextSize {
+        width: 0.0, ascent: CoreText.ascent(h).to_f32() * k, descent: CoreText.descent(h).to_f32() * k
+        leading: CoreText.leading(h).to_f32() * k
+    }
+}
+
+/// The text with its letters chosen and placed. The caller releases it.
+priv fn Fonts.line_of(f: Fonts, i: u64, text: str) -> u64 needs { CoreText } {
+    let .Some(calls) = f.callbacks else { return 0 }
+    let words = string_of(text)
+    if words == 0 { return 0 }
+    defer CoreText.release(words)
+    let key = string_of("NSFont")
+    defer CoreText.release(key)
+    let attributes = CoreText.dictionary(0, [key], [f.made[i].handle], 1, calls.keys, calls.values)
+    defer CoreText.release(attributes)
+    let styled = CoreText.styled(0, words, attributes)
+    if styled == 0 { return 0 }
+    defer CoreText.release(styled)
+    CoreText.line(styled)
+}
+
+priv fn string_of(s: str) -> u64 needs { CoreText } { CoreText.string(0, s, UTF8, 0) }
+
+/// The weight of CSS on the scale of CoreText, which goes from -1 to 1.
+priv fn weight_of(w: u32) -> f64 {
+    let known: [f64; 9] = [-0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62]
+    known[(std.num.max(std.num.min(w, 900), 100) / 100 - 1).to_u64()]
+}
+
+/// The first font of a list that there is, and how far its letters have to be slanted by hand.
+priv fn make_font(font: Font, size: f64, calls: Callbacks) -> (u64, f32) needs { CoreText } {
+    let made: u64 = 0
+    let b: [u8] = font.family
+    let at: u64 = 0
+    while at < b.len && made == 0 {
+        let end = std.bytes.find_byte(b, at, b.len, 44)
+        let name = trimmed(b, at, end)
+        at = end + 1
+        if name.to > name.from + 1 && (b[name.from.to_u64()] == 34 || b[name.from.to_u64()] == 39) {
+            name = Span { from: name.from + 1, to: name.to - 1 }
+        }
+        if name.is_empty() { continue }
+        made = font_called(cut_of(font.family, name).to_owned(), font.weight, size, calls)
+    }
+    if made == 0 { made = weighted(CoreText.system_font(SYSTEM_FACE, size, 0), font.weight, size, calls) }
+    if made == 0 || !font.italic || CoreText.traits(made) & TRAIT_ITALIC != 0 { return (made, 0.0) }
+    let slanted = CoreText.font_with_traits(made, size, 0, TRAIT_ITALIC, TRAIT_ITALIC)
+    if slanted == 0 { return (made, LEAN) }
+    CoreText.release(made)
+    (slanted, 0.0)
+}
+
+/// The font for one name of a list, or 0.
+priv fn font_called(name: str, weight: u32, size: f64, calls: Callbacks) -> u64 needs { CoreText } {
+    let word = std.text.ascii_lower_str(name)
+    match word {
+        "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "ui-rounded" | "sf pro" | "sf pro text"
+            | "sf pro display" | "san francisco" => weighted(CoreText.system_font(SYSTEM_FACE, size, 0), weight, size, calls)
+        "ui-monospace" | "sfmono-regular" | "sf mono" => {
+            let mono = string_of(".AppleSystemUIFontMonospaced-Regular")
+            defer CoreText.release(mono)
+            weighted(CoreText.font_named(mono, size, 0), weight, size, calls)
+        }
+        "sans-serif" => installed("Helvetica", weight, size, calls)
+        "serif" | "ui-serif" => installed("Times", weight, size, calls)
+        "monospace" => installed("Menlo", weight, size, calls)
+        "cursive" => installed("Apple Chancery", weight, size, calls)
+        "fantasy" => installed("Papyrus", weight, size, calls)
+        _ => installed(name, weight, size, calls)
+    }
+}
+
+/// Attributes that ask for a weight. The caller releases them.
+priv fn traits_for(weight: u32, calls: Callbacks) -> u64 needs { CoreText } {
+    let part = weight_of(weight)
+    let value = CoreText.number(0, NUMBER_F64, mut part)
+    defer CoreText.release(value)
+    let key = string_of("NSCTFontWeightTrait")
+    defer CoreText.release(key)
+    CoreText.dictionary(0, [key], [value], 1, calls.keys, calls.values)
+}
+
+/// `base` in another weight. It takes `base` over.
+priv fn weighted(base: u64, weight: u32, size: f64, calls: Callbacks) -> u64 needs { CoreText } {
+    if base == 0 || (weight >= 400 && weight < 500) { return base }
+    let traits = traits_for(weight, calls)
+    defer CoreText.release(traits)
+    let key = string_of("NSCTFontTraitsAttribute")
+    defer CoreText.release(key)
+    let attributes = CoreText.dictionary(0, [key], [traits], 1, calls.keys, calls.values)
+    defer CoreText.release(attributes)
+    let wanted = CoreText.descriptor(attributes)
+    if wanted == 0 { return base }
+    defer CoreText.release(wanted)
+    let made = CoreText.font_like(base, size, 0, wanted)
+    if made == 0 { return base }
+    CoreText.release(base)
+    made
+}
+
+/// The font of a family, or the one with exactly this name. 0 if it is not on this Mac.
+priv fn installed(name: str, weight: u32, size: f64, calls: Callbacks) -> u64 needs { CoreText } {
+    let text = string_of(name)
+    if text == 0 { return 0 }
+    defer CoreText.release(text)
+    let traits = traits_for(weight, calls)
+    defer CoreText.release(traits)
+    let of_traits = string_of("NSCTFontTraitsAttribute")
+    defer CoreText.release(of_traits)
+    let family = string_of("NSFontFamilyAttribute")
+    defer CoreText.release(family)
+    let made = matched([family, of_traits], [text, traits], 2, size, calls)
+    if made != 0 { return made }
+    let own = string_of("NSFontNameAttribute")
+    defer CoreText.release(own)
+    matched([own], [text], 1, size, calls)
+}
+
+/// A font with these attributes, the first of which it must have.
+priv fn matched(keys: [u64], values: [u64], n: i64, size: f64, calls: Callbacks) -> u64 needs { CoreText } {
+    let attributes = CoreText.dictionary(0, keys, values, n, calls.keys, calls.values)
+    defer CoreText.release(attributes)
+    let wanted = CoreText.descriptor(attributes)
+    if wanted == 0 { return 0 }
+    defer CoreText.release(wanted)
+    let must = CoreText.set(0, keys, 1, calls.set)
+    defer CoreText.release(must)
+    let found = CoreText.matching(wanted, must)
+    if found == 0 { return 0 }
+    defer CoreText.release(found)
+    CoreText.font_of(found, size, 0)
+}
+
+/// Adds the outline of a letter. Those of the font itself are kept, and those that other fonts lend it are not.
+priv fn Made.add_outline(mut m: Made, font: u64, glyph: u16, at: Matrix, mut out: Path) needs { CoreText } {
+    if font != m.handle {
+        let one = Path.new()
+        outline_of(font, glyph, mut one)
+        out.append(one, at)
+        return
+    }
+    let i = match m.outlines.names.lookup(glyph) {
+        .Some(i) => i
+        .None => {
+            let (steps, points) = (m.outlines.path.steps.len(), m.outlines.path.points.len())
+            outline_of(font, glyph, mut m.outlines.path)
+            let to = (m.outlines.path.steps.len(), m.outlines.path.points.len())
+            m.outlines.places.push(Outline { steps: (steps, to.0), points: (points, to.1), empty: to.0 == steps })
+            m.outlines.names.insert(glyph, m.outlines.places.len() - 1)
+            m.outlines.places.len() - 1
+        }
+    }
+    let o = m.outlines.places[i]
+    if o.empty { return }
+    for s in o.steps.0..o.steps.1 { out.steps.push(m.outlines.path.steps[s]) }
+    for p in o.points.0..o.points.1 { out.points.push(at.apply(m.outlines.path.points[p])) }
+}
+
+/// Adds the outline of a letter in the space of its font, where up is more.
+priv fn outline_of(font: u64, glyph: u16, mut out: Path) needs { CoreText } {
+    let path = CoreText.outline(font, glyph, 0)
+    if path == 0 { return }
+    defer CoreText.release(path)
+    let skip: u32 = 0
+    let zero = Spot { x: 0.0, y: 0.0 }
+    while true {
+        let c = Collector { skip, seen: 0, kept: 0, kinds: [0; 512], spots: [zero; 1536] }
+        CoreText.each_element(path, mut c, CoreText.collector())
+        for i in 0..c.kept.to_u64() {
+            let (p, q, r) = (c.spots[i * 3], c.spots[i * 3 + 1], c.spots[i * 3 + 2])
+            match c.kinds[i] {
+                0 => { out.move_to(p.x.to_f32(), p.y.to_f32()) }
+                1 => { out.line_to(p.x.to_f32(), p.y.to_f32()) }
+                2 => { out.quad_to(p.x.to_f32(), p.y.to_f32(), q.x.to_f32(), q.y.to_f32()) }
+                3 => { out.cubic_to(p.x.to_f32(), p.y.to_f32(), q.x.to_f32(), q.y.to_f32(), r.x.to_f32(), r.y.to_f32()) }
+                _ => { out.close() }
+            }
+        }
+        skip += c.kept
+        if skip >= c.seen || c.kept == 0 { return }
+    }
+}
+
+/// Paints a letter that has colours of its own. None if it shows nothing, or can only be drawn as an outline.
+priv fn colored_glyph(font: u64, glyph: u16, x: f32, y: f32, k: f32, detail: f32) -> Option<ColorGlyph> needs { CoreText } {
+    let each: Vec<Frame4> = [Frame4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }]
+    let f = CoreText.frames(font, 0, [glyph], mut each.view_of_mut(), 1)
+    let (fw, fh) = (f.w.to_f32(), f.h.to_f32())
+    if !(fw > 0.0 && fh > 0.0) || !(detail > 0.0) { return .None }
+    // Some room keeps soft edges from being cut.
+    let side = fw.max(fh)
+    let scale = (detail * k).min(MOST_COLORED / side)
+    let w = std.f32.ceil(fw * scale).max(1.0) + 2.0
+    let h = std.f32.ceil(fh * scale).max(1.0) + 2.0
+    let name = string_of("kCGColorSpaceSRGB")
+    defer CoreText.release(name)
+    let space = CoreText.color_space(name)
+    if space == 0 { return .None }
+    defer CoreText.release(space)
+    let (pw, ph) = (w.to_u64(), h.to_u64())
+    // Red, green, blue and alpha, premultiplied, in this order.
+    let context = CoreText.bitmap(0, pw, ph, 8, pw * 4, space, 1)
+    if context == 0 { return .None }
+    defer CoreText.release(context)
+    CoreText.scale(context, scale.to_f64(), scale.to_f64())
+    let margin = 1.0 / scale
+    CoreText.paint_glyphs(font, [glyph], [Spot { x: margin.to_f64() - f.x, y: margin.to_f64() - f.y }], 1, context)
+    let picture = CoreText.picture(context)
+    if picture == 0 { return .None }
+    defer CoreText.release(picture)
+    if CoreText.stride(picture) != pw * 4 { return .None }
+    let data = CoreText.data(CoreText.provider(picture))
+    if data == 0 { return .None }
+    defer CoreText.release(data)
+    let n = pw * ph * 4
+    if CoreText.data_size(data).to_u64() < n { return .None }
+    let pixels = Vec.zeroed_u8(n)
+    CoreText.copy_data(data, Range { from: 0, count: n.to_i64() }, mut pixels.view_of_mut())
+    let left = x + (f.x.to_f32() - margin) * k
+    let bottom = y - (f.y.to_f32() - margin) * k
+    let box = Bounds { x0: left, y0: bottom - h / scale * k, x1: left + w / scale * k, y1: bottom }
+    .Some(ColorGlyph { box, w: pw.to_u32(), h: ph.to_u32(), pixels })
+}
