@@ -59,6 +59,7 @@ just check
 - `packages/terminal`: the terminal and the shells in it.
 - `packages/kit`, `packages/widgets`, `packages/mac`: fonts and icons, lists and trees, and what only macOS has.
 - `packages/update-sign`: signs releases for the updater.
+- `vendor`: Blood's own `ui`, [changed](vendor/README.md) to scroll with less work.
 - `scripts/icons`: `just icons` copies the icons from Pierre's packages again.
 - `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
 - `just release` makes the files of a release, and `docs/releases` has the notes for them.

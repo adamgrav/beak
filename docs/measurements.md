@@ -4,8 +4,8 @@ Beak in Blood next to Beak 0.1.2 in Rust, which this is a rewrite of. Release bu
 25 December 2026, with a window of 1440×900 on a display with one pixel a point and 60 frames a second.
 Medians, with the two taking turns. Lower is better everywhere, and the better one is bold.
 
-In short: typing, long files and the size of the app got better. Scrolling, startup and memory at rest got
-worse.
+In short: typing, long files, the diff and the size of the app got better. Scrolling a file or a page, startup
+and memory at rest got worse.
 
 ## The app
 
@@ -22,24 +22,43 @@ Fifteen launches each.
 
 ## At work
 
-Processor time as a share of one core, instructions, and memory while it goes on. Both apps get the same
-input at the same times: 360 steps of the wheel in three seconds, or 105 characters, one every 40 ms.
+What each app spends on the same input at the same times: 360 steps of the wheel in three seconds, or 105
+characters, one every 40 ms. Both windows are in view. Cycles are the ones to compare. A share of a core also
+depends on how fast macOS runs it, and it runs slower when there is less to do.
 
-| | Rust | | | Blood | | |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Typing in a file | 27.4% | 2,526 M | 158 MB | **18.3%** | 1,332 M | 158 MB |
-| Typing in a Markdown page | 25.7% | 3,794 M | 155 MB | **18.8%** | 1,300 M | 157 MB |
-| Typing in a file of 100,000 lines | 44.5% | 29,087 M | 618 MB | **26.6%** | 7,361 M | 296 MB |
-| Scrolling a file | **24.2%** | 851 M | 160 MB | 39.2% | 2,287 M | 218 MB |
-| Scrolling a Markdown page | **19.8%** | 574 M | 156 MB | 39.3% | 2,218 M | 158 MB |
-| Scrolling a file of 100,000 lines | **22.9%** | 705 M | 226 MB | 38.0% | 1,870 M | 254 MB |
-| Scrolling the diff of 200 files | **37.7%** | 10,916 M | 212 MB | 40.8% | 5,461 M | 296 MB |
-| Nothing, for three seconds | **0.2%** | 2 M | 37 MB | 0.9% | 60 M | 153 MB |
+| | Rust | | | | Blood | | | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| | Cycles | Power | Core | Memory | Cycles | Power | Core | Memory |
+| Typing in a file | 1,765 M | 36 mW | 26% | 157 MB | **622 M** | 11 mW | 12% | 153 MB |
+| Typing in a Markdown page | 2,321 M | 60 mW | 27% | 155 MB | **699 M** | 12 mW | 12% | 152 MB |
+| Typing in a file of 100,000 lines | 6,963 M | 1,448 mW | 47% | 617 MB | **1,964 M** | 324 mW | 20% | 291 MB |
+| Scrolling a file | **851 M** | 17 mW | 21% | 160 MB | 1,009 M | 22 mW | 28% | 217 MB |
+| Scrolling a Markdown page | **595 M** | 15 mW | 15% | 156 MB | 1,039 M | 24 mW | 27% | 153 MB |
+| Scrolling a file of 100,000 lines | **892 M** | 33 mW | 16% | 223 MB | 1,175 M | 46 mW | 16% | 249 MB |
+| Scrolling the diff of 200 files | 4,167 M | 1,207 mW | 39% | 216 MB | **2,233 M** | 99 mW | 39% | 293 MB |
+| Nothing, for three seconds | **3 M** | 0 mW | 0.1% | 37 MB | 5 M | 0 mW | 0.2% | 52 MB |
 
-- Five rounds each, and three for the file of 100,000 lines.
-- Scrolling costs more because Blood's `ui` draws the whole window anew for each frame, where Rune keeps what
-  only moves. About a sixth of that goes into `ui` converting the colour of every piece of text.
-- With one window at rest it takes about 1% of a core, with two 1.5% and with four 2.2%.
+- Medians of three rounds. Power is what macOS counts for the app's processor time, without the screen and
+  graphics. It varies by a third from round to round.
+- In the diff and the long file Rust needs the fast cores, which is where the power goes.
+- With one window at rest and its caret blinking Blood takes about 0.6% of a core, with two 1% and with four 1.5%.
+
+Blood's `ui` draws the whole window anew for each frame, where Rune keeps what only moves. [A changed copy of
+it](../vendor) does so for less. In millions of cycles, with the app otherwise the same:
+
+| | As released | Changed |
+| --- | ---: | ---: |
+| Scrolling a file | 1,586 | **1,009** |
+| Scrolling a Markdown page | 1,551 | **1,039** |
+| Scrolling a file of 100,000 lines | 1,801 | **1,175** |
+| Scrolling the diff of 200 files | 2,895 | **2,233** |
+
+The share of a core did not go down with it (25% and 28% for a file), nor did the power (17 and 22 mW): macOS
+runs the core slower instead.
+
+An earlier version of this page had 2,287 M instructions for scrolling a file and 60 M for doing nothing in
+Blood. Those were too many: the clock of the measurement itself had the app draw once more for each step, and
+its window was out of view.
 
 ## Its parts
 
