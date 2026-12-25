@@ -22,7 +22,6 @@
         };
       };
       devShells.${system} = {
-        # Builds the Blood app.
         default = pkgs.mkShellNoCC {
           packages = [
             blood
@@ -34,20 +33,6 @@
           # Blood links against the system's SDK with Apple's compiler.
           BLOOD_CC = "/usr/bin/clang";
           shellHook = "unset DEVELOPER_DIR SDKROOT";
-        };
-        # Builds the Rust app, until the two have been compared.
-        rust = pkgs.mkShell {
-          packages = with pkgs; [
-            cargo
-            rustc
-            rustfmt
-            clippy
-            just
-            nixfmt
-            nodejs
-            python3
-          ];
-          MACOSX_DEPLOYMENT_TARGET = "14.0";
         };
       };
     };

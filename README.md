@@ -4,8 +4,8 @@ A small, native code editor for macOS, built around reading diffs. This branch i
 again from the ground up in [Blood](https://blood-lang.org), with the looks of the first one and the
 colours and icons of [Pierre](https://pierre.computer)'s Diffs and Trees. It takes no libraries but Blood's
 own and one for syntax colours: the lexers that Rune and Pierre's highlighter use as well, translated
-from WebAssembly to Blood. [How it compares](docs/measurements.md)
-with the one in Rust is measured.
+from WebAssembly to Blood. How it compares with the one in Rust is [measured](docs/measurements.md), and
+what differs is [listed](docs/differences.md).
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 

@@ -190,6 +190,8 @@ There are pages to try in [examples/markdown](../examples/markdown).
 
 - Pictures from the web are not fetched, as that would tell their server that the file was opened:
   their description shows instead. Those in the folder can be PNG, JPEG, GIF, WebP or SVG.
+- A few rarer filters and animations in SVG files are left out. Mermaid diagrams that can't be read show
+  what is wrong above their source.
 - The HTML tags that READMEs tend to use are read as Markdown; others are dropped, and so is centring.
 
 ## Replacing
