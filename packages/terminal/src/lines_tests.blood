@@ -1,0 +1,82 @@
+namespace terminal.tests
+
+fn screen(columns: u64, lines: u64, text: str) -> vt.Terminal {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(lines, columns), scrollback: .Lines(100) })
+    t.feed_str(text)
+    t
+}
+
+fn picture(t: vt.Terminal) -> terminal.Picture {
+    let p = terminal.Picture {}
+    p.take(t, .None, true)
+    p
+}
+
+/// The runs of a line, as `column:text`.
+fn runs(l: terminal.Line) -> str {
+    let out = ""
+    for r in l.runs {
+        if out != "" { out.push("|") }
+        out.push("${r.column}:${l.text[r.at.to_u64()..(r.at + r.len).to_u64()]}")
+    }
+    out
+}
+
+test "colours by number" {
+    assert terminal.numbered(1) == 0xff2e3f
+    assert terminal.numbered(16) == 0
+    assert terminal.numbered(196) == 0xff0000
+    assert terminal.numbered(231) == 0xffffff
+    assert terminal.numbered(255) == 0xeeeeee
+}
+
+test "characters that may not fit stand alone" {
+    let p = picture(screen(20, 2, "  ab 漢 c \r\n1e\u{301}2"))
+    assert runs(p.lines[0]) == "2:ab|5:漢|8:c"
+    assert runs(p.lines[1]) == "0:1|1:e\u{301}|2:2"
+}
+
+test "spaces join what stands before them" {
+    let p = picture(screen(40, 3, "a \x1b[31mb  c\x1b[4m d \x1b[24m e\r\n\x1b[9mx \x1b[m y"))
+    assert runs(p.lines[0]) == "0:a|2:b  c|6: d |10:e"
+    assert p.lines[0].runs[1].look == terminal.Look { color: 0xff2e3f }
+    assert p.lines[0].runs[2].look == terminal.Look { color: 0xff2e3f, underline: true }
+    assert p.lines[0].runs[2].end == 9
+    assert runs(p.lines[1]) == "0:x |3:y"
+}
+
+/// The look of the first run of `text`.
+fn first(text: str) -> terminal.Look { picture(screen(20, 1, "\x1b[?25l$text")).lines[0].runs[0].look }
+
+test "looks" {
+    assert first("\x1b[1mx") == terminal.Look { color: 0xfafafa, bold: true }
+    assert first("\x1b[1;32mx") == terminal.Look { color: 0x0dbe4e, bold: true }
+    assert first("\x1b[2;3mx") == terminal.Look { faint: true, italic: true }
+    assert first("\x1b[4:3mx") == terminal.Look { underline: true }
+    assert first("\x1b[38;2;1;2;3mx") == terminal.Look { color: 0x010203 }
+    assert first("\x1b[38;5;232mx") == terminal.Look { color: 0x080808 }
+    // Behind inverse text is its colour, and hidden text has that of what is behind it.
+    let l = picture(screen(20, 1, "\x1b[?25l\x1b[7;31mab\x1b[0;8;44mc\x1b[m")).lines
+    assert l[0].runs[0].look.color == kit.PANEL && l[0].runs[1].look.color == 0x009fff
+    assert l[0].fills == [terminal.Fill { column: 0, end: 2, color: 0xff2e3f }, terminal.Fill { column: 2, end: 3, color: 0x009fff }]
+}
+
+test "an erased line keeps the colour that it was erased with" {
+    let p = picture(screen(8, 1, "\x1b[?25l\x1b[44m\x1b[K\x1b[m"))
+    assert p.lines[0].fills == [terminal.Fill { column: 0, end: 8, color: 0x009fff }]
+    let q = picture(screen(8, 1, "\x1b[?25l\x1b[48;2;1;2;3m\x1b[K\x1b[m"))
+    assert q.lines[0].fills == [terminal.Fill { column: 0, end: 8, color: 0x010203 }]
+}
+
+test "the cursor" {
+    let p = picture(screen(8, 2, "\r\na漢\x1b[2D"))
+    assert p.caret == .Some(terminal.Caret { line: 1, column: 1, width: 2, shape: .Block, shown: true })
+    assert p.lines[1].fills == [terminal.Fill { column: 1, end: 3, color: terminal.FOREGROUND }]
+    assert p.lines[1].runs[1].look.color == kit.PANEL
+    let q = terminal.Picture {}
+    q.take(screen(8, 2, "x\r"), .None, false)
+    assert q.caret == .Some(terminal.Caret { line: 0, column: 0, width: 1, shape: .Hollow, shown: true })
+    assert q.lines[0].fills.len() == 0
+    let beam = picture(screen(8, 2, "x\x1b[6 q\x1b[?25l")).caret
+    assert beam == .Some(terminal.Caret { line: 0, column: 1, width: 1, shape: .Beam, shown: false })
+}

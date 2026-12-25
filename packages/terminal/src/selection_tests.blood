@@ -1,0 +1,85 @@
+namespace terminal.tests
+
+fn edge(line: u64, column: u64, right: bool) -> terminal.Edge { terminal.Edge { at: terminal.Place { line, column }, right } }
+
+fn chosen(unit: terminal.Unit, from: terminal.Edge, to: terminal.Edge) -> terminal.Selection { terminal.Selection { unit, from, to } }
+
+fn range(from: (u64, u64), to: (u64, u64)) -> Option<terminal.Range> {
+    .Some(terminal.Range { first: terminal.Place { line: from.0, column: from.1 }, last: terminal.Place { line: to.0, column: to.1 } })
+}
+
+test "a cell is selected once both of its halves are" {
+    let t = screen(5, 2, "")
+    assert chosen(.Characters, edge(0, 0, false), edge(0, 0, true)).range(t.primary) == range((0, 0), (0, 0))
+    assert chosen(.Characters, edge(0, 0, true), edge(0, 0, false)).range(t.primary) == range((0, 0), (0, 0))
+    assert chosen(.Characters, edge(0, 0, true), edge(0, 1, false)).range(t.primary) == .None
+    assert chosen(.Characters, edge(0, 1, false), edge(0, 0, true)).range(t.primary) == .None
+    assert chosen(.Characters, edge(0, 0, true), edge(0, 0, true)).is_empty()
+    assert !chosen(.Characters, edge(1, 1, false), edge(0, 0, true)).is_empty()
+}
+
+test "a selection across lines" {
+    let t = screen(5, 2, "")
+    assert chosen(.Characters, edge(0, 1, true), edge(1, 1, true)).range(t.primary) == range((0, 2), (1, 1))
+    assert chosen(.Characters, edge(1, 1, true), edge(0, 0, true)).range(t.primary) == range((0, 1), (1, 1))
+    assert chosen(.Characters, edge(0, 4, true), edge(1, 2, false)).range(t.primary) == range((1, 0), (1, 1))
+    assert chosen(.Characters, edge(0, 2, false), edge(1, 0, false)).range(t.primary) == range((0, 2), (0, 4))
+}
+
+test "the selected text" {
+    let t = screen(5, 5, "\"aa\"a\r\n\r\n aaa ")
+    assert chosen(.Characters, edge(0, 0, false), edge(2, 4, true)).text(t.primary) == "\"aa\"a\n\n aaa"
+    assert chosen(.Characters, edge(2, 1, false), edge(2, 2, true)).text(t.primary) == "aa"
+    assert chosen(.Lines, edge(0, 3, false), edge(0, 3, false)).text(t.primary) == "\"aa\"a\n"
+    assert chosen(.Characters, edge(0, 1, true), edge(0, 1, true)).text(t.primary) == ""
+}
+
+test "a broken line is one line" {
+    let t = screen(4, 4, "abcdefgh ij\r\nk")
+    assert chosen(.Characters, edge(0, 1, false), edge(2, 1, true)).text(t.primary) == "bcdefgh i"
+    let word = terminal.Selection.at(.Words, edge(1, 1, false))
+    assert word.range(t.primary) == range((0, 0), (1, 3))
+    assert word.text(t.primary) == "abcdefgh"
+    let line = terminal.Selection.at(.Lines, edge(1, 1, false))
+    assert line.range(t.primary) == range((0, 0), (2, 3))
+    assert line.text(t.primary) == "abcdefgh ij\n"
+}
+
+fn word(t: vt.Terminal, line: u64, column: u64) -> str {
+    terminal.Selection.at(.Words, edge(line, column, true)).text(t.primary)
+}
+
+test "words and brackets" {
+    let t = screen(20, 3, "f(a[1], \"b c\") x/y.z\r\n漢字 {\r\n}")
+    assert word(t, 0, 0) == "f"
+    assert word(t, 0, 1) == "(a[1], \"b c\")"
+    assert word(t, 0, 13) == "(a[1], \"b c\")"
+    assert word(t, 0, 3) == "[1]"
+    assert word(t, 0, 17) == "x/y.z"
+    assert word(t, 1, 0) == "漢字"
+    assert word(t, 1, 3) == "漢字"
+    assert word(t, 1, 5) == "{\n}"
+    assert word(t, 0, 7) == " "
+}
+
+test "a wide character is copied by either half" {
+    let t = screen(5, 2, "a漢b")
+    assert chosen(.Characters, edge(0, 2, false), edge(0, 3, true)).text(t.primary) == "漢b"
+    assert chosen(.Characters, edge(0, 0, false), edge(0, 1, true)).text(t.primary) == "a漢"
+}
+
+test "a selection stays with its text" {
+    let t = screen(5, 2, "one\r\ntwo")
+    let s = chosen(.Characters, edge(0, 0, false), edge(0, 2, true))
+    for _ in 0..50u64 { t.feed_str("\r\nx") }
+    assert s.text(t.primary) == "one"
+    let p = terminal.Picture {}
+    p.take(t, s.range(t.primary), true)
+    assert p.lines[0].fills.len() == 0
+    t.scroll(.Top)
+    p.take(t, s.range(t.primary), true)
+    assert p.lines[0].fills == [terminal.Fill { column: 0, end: 3, color: terminal.SELECTED }]
+    for _ in 0..70000u64 { t.feed_str("\r\nx") }
+    assert t.primary.evicted_rows > 0
+    assert s.text(t.primary) == ""
+}

@@ -1,0 +1,87 @@
+/// Finding, in what a program writes, the few sequences that need more than the emulator does.
+namespace terminal
+
+/// What stands at an escape character, and how many bytes long it is.
+@derive(Eq, Show, Copy)
+enum Seen {
+    /// Nothing special, up to here.
+    Plain { len: u64 }
+    /// The rest of it has not arrived yet.
+    Unfinished
+    /// Not for the emulator at all.
+    Dropped { len: u64 }
+    /// Everything starts anew.
+    Reset { len: u64 }
+    /// Text for the clipboard follows, up to the end of the sequence.
+    Clipboard { len: u64 }
+    /// The whole screen is cleared.
+    Clear { len: u64 }
+    /// Something is erased or switched, which may end a selection.
+    Change { len: u64, what: Change }
+    /// The title is put away, or comes back.
+    KeepTitle { len: u64 }
+    BackTitle { len: u64 }
+    /// What is written from here on is to be shown as one.
+    Together { len: u64 }
+}
+
+@derive(Eq, Show, Copy)
+enum Change { Below, Above, Lines, History, Mode }
+
+priv const ESC: u8 = 0x1b
+/// Sequences with numbers are never this long, unless they are broken.
+priv const LONGEST: u64 = 256
+priv const CLIPBOARD: str = "\x1b]52;"
+
+/// What stands at the start of `data`, which is an escape character.
+fn seen(data: [u8]) -> Seen {
+    if data.len < 2 { return .Unfinished }
+    match data[1] {
+        91 => numbers(data)
+        93 => {
+            let known: [u8] = CLIPBOARD
+            let n = std.num.min(data.len, known.len)
+            for i in 2..n { if data[i] != known[i] { return .Plain { len: 2 } } }
+            if n < known.len { .Unfinished } else { .Clipboard { len: n } }
+        }
+        99 => .Reset { len: 2 }
+        // Lines of twice the size, which would be drawn like all others but take more room.
+        35 => if data.len < 3 { .Unfinished } else if data[2] >= 51 && data[2] <= 54 { .Dropped { len: 3 } } else { .Plain { len: 3 } }
+        // What comes next may be the escape character of another.
+        27 => .Plain { len: 1 }
+        _ => .Plain { len: 2 }
+    }
+}
+
+/// A sequence that starts with `ESC [`.
+priv fn numbers(data: [u8]) -> Seen {
+    let at: u64 = 2
+    while at < data.len && data[at] >= 0x20 && data[at] < 0x40 { at += 1 }
+    if at == data.len { return if at < LONGEST { .Unfinished } else { .Plain { len: at } } }
+    let said = data[2..at]
+    let len = at + 1
+    match data[at] {
+        74 => {
+            if said.len == 0 || is(said, "0") { return .Change { len, what: .Below } }
+            if is(said, "1") { return .Change { len, what: .Above } }
+            if is(said, "2") { return .Clear { len } }
+            if is(said, "3") { .Change { len, what: .History } } else { .Plain { len } }
+        }
+        75 => .Change { len, what: .Lines }
+        116 => if first_is(said, "22") { .KeepTitle { len } } else if first_is(said, "23") { .BackTitle { len } } else { .Plain { len } }
+        104 | 108 => {
+            if said.len == 0 || said[0] != 63 { return .Plain { len } }
+            // Characters are as wide as they are one by one, whatever a program wants.
+            if is(said, "?2027") { return .Dropped { len } }
+            if data[at] == 104 && is(said, "?2026") { .Together { len } } else { .Change { len, what: .Mode } }
+        }
+        // Not the end of a sequence: a character that breaks it off, or that is obeyed inside it.
+        c => if c < 0x20 || c == 0x7f { .Plain { len: at } } else { .Plain { len } }
+    }
+}
+
+priv fn is(said: [u8], what: [u8]) -> bool { said == what }
+
+priv fn first_is(said: [u8], what: [u8]) -> bool {
+    said.len >= what.len && said[0..what.len] == what && (said.len == what.len || said[what.len] == 59)
+}

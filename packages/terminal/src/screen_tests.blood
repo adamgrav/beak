@@ -1,0 +1,183 @@
+namespace terminal.tests
+
+const MS: u64 = 1000000
+
+fn opened(columns: u64, lines: u64) -> terminal.Screen { terminal.Screen.new(terminal.Size { columns, lines }) }
+
+/// What is shown, line by line.
+fn shown(s: terminal.Screen) -> str {
+    let out = ""
+    for i in 0..s.size.lines {
+        if i > 0 { out.push("/") }
+        out.push(s.t.row_text(i))
+    }
+    out
+}
+
+/// Writes `text`, all at once and also in pieces of a byte, which must come to the same.
+fn wrote(columns: u64, lines: u64, text: str) -> (terminal.Screen, terminal.Outcome) {
+    let (s, out) = (opened(columns, lines), terminal.Outcome {})
+    s.feed(text, 0, mut out)
+    let (slow, slow_out) = (opened(columns, lines), terminal.Outcome {})
+    let bytes: [u8] = text
+    for i in 0..bytes.len { slow.feed(bytes[i..i + 1], 0, mut slow_out) }
+    assert shown(slow) == shown(s)
+    assert slow.t.scrollback_len() == s.t.scrollback_len()
+    assert slow_out.replies == out.replies && slow_out.title == out.title && slow_out.copied == out.copied
+    (s, out)
+}
+
+test "a program can ask what this is" {
+    let asked: [(str, str); 16] = [
+        ("\x1b[c", "\x1b[?6c"), ("\x1b[>c", "\x1b[>0;2600;1c"), ("\x1b[=c", ""), ("\x1b[5n", "\x1b[0n")
+        ("ab\x1b[6n", "\x1b[1;3R"), ("\x1b[14t", "\x1b[4;85;160t"), ("\x1b[18t", "\x1b[8;5;20t"), ("\x1b[?u", "")
+        ("\x1b[>q", ""), ("\x1bP+q544e\x1b\\", ""), ("\x1b[?2026$$p", "\x1b[?2026;2$$y"), ("\x1b[?2031$$p", "\x1b[?2031;0$$y")
+        ("\x1b[?2004h\x1b[?2004$$p", "\x1b[?2004;1$$y"), ("\x1b[?2027$$p", "\x1b[?2027;0$$y")
+        ("\x1b]11;?\x1b\\", "\x1b]11;rgb:1717/1717/1717\x1b\\"), ("\x1b]4;1;?\x07", "\x1b]4;1;rgb:ffff/2e2e/3f3f\x07")
+    ]
+    for (text, want) in asked {
+        let (_s, out) = wrote(20, 5, text)
+        assert (text.clone(), out.replies.clone()) == (text.clone(), want.clone())
+    }
+}
+
+test "titles" {
+    let (_a, out) = wrote(20, 5, "\x1b]0;one\x07x\x1b]2;two\x1b\\y")
+    assert out.title == .Some("two")
+    let (_b, back) = wrote(20, 5, "\x1b]0;one\x07\x1b[22;0t\x1b]0;two\x07\x1b[23;0t")
+    assert back.title == .Some("one")
+    let (_c, none) = wrote(20, 5, "\x1b[23t")
+    assert none.title == .None
+}
+
+test "a program can copy but not paste" {
+    let (s, out) = wrote(20, 5, "a\x1b]52;c;aGVsbG8gw6k=\x07b\x1b]52;c;?\x07c")
+    assert out.copied == .Some("hello é") && out.replies == ""
+    assert shown(s) == "abc////"
+    let (t, ended) = wrote(20, 5, "a\x1b]52;;aGk=\x1b\\b")
+    assert ended.copied == .Some("hi") && shown(t) == "ab////"
+    let (_u, broken) = wrote(20, 5, "\x1b]52;c;a?b\x07\x1b]52;x;aGk=\x07")
+    assert broken.copied == .None
+}
+
+test "a cleared screen can be scrolled back to" {
+    let (s, _o) = wrote(10, 4, "one\r\ntwo\x1b[H\x1b[2Jnew")
+    assert shown(s) == "new///"
+    assert s.t.scrollback_len() == 2
+    s.scroll(1)
+    assert shown(s) == "two/new//"
+    s.scroll(5)
+    assert shown(s) == "one/two/new/" && s.scrolled() == 2
+    // Where the cursor was, it stays, also with margins and colours.
+    let (m, _p) = wrote(10, 4, "a\r\nb\r\nc\x1b[2;3r\x1b[2;2H\x1b[41m\x1b[2Jx\x1b[1;1Hy")
+    assert shown(m) == "y/ x//" && m.t.scrollback_len() == 3
+    assert m.t.primary.scroll_top == 1 && m.t.primary.scroll_bottom == 2
+    m.refresh(0)
+    assert m.picture.lines[3].fills == [terminal.Fill { column: 0, end: 10, color: 0xff2e3f }]
+    // Nothing is kept of an empty screen, nor of the other one.
+    let (e, _q) = wrote(10, 4, "\x1b[2J\x1b[2J\x1b[?1049hfull\x1b[2J\x1b[?1049l")
+    assert e.t.scrollback_len() == 0
+    let (gone, _r) = wrote(10, 4, "one\x1b[H\x1b[2J\x1b[3J")
+    assert gone.t.scrollback_len() == 0
+}
+
+test "what is looked at stays while more is written" {
+    let (s, _o) = wrote(10, 2, "1\r\n2\r\n3\r\n4")
+    s.scroll(1)
+    assert shown(s) == "2/3"
+    s.feed("\r\n5\r\n6", 0, mut terminal.Outcome {})
+    assert shown(s) == "2/3" && s.scrolled() == 3
+    s.scroll_down()
+    assert shown(s) == "5/6"
+    s.scroll_page(true)
+    assert shown(s) == "3/4"
+}
+
+test "characters are as wide as they are one by one" {
+    // A family of three, put together by joiners that take no room.
+    let (s, _o) = wrote(20, 1, "\x1b[?2027h👨\u{200d}👩\u{200d}👧x\x1bcy👨\u{200d}👩z")
+    assert s.t.cursor().col == 6
+}
+
+test "lines of twice the size are like others" {
+    let (s, _o) = wrote(6, 2, "\x1b#6abcdef")
+    assert shown(s) == "abcdef/"
+    let (all, _p) = wrote(3, 2, "\x1b#8")
+    assert shown(all) == "EEE/EEE"
+}
+
+fn selecting(text: str) -> terminal.Screen {
+    let (s, _o) = wrote(10, 4, text)
+    s.select(.Characters, terminal.Edge { at: s.place(0, 1), right: false })
+    s.extend(terminal.Edge { at: s.place(2, 1), right: true })
+    s
+}
+
+/// What is left of the selection of the second line once `text` is written.
+fn left(text: str) -> str {
+    let s = selecting("one\r\ntwo\r\nthree")
+    assert s.selected() == "two"
+    s.feed(text, 0, mut terminal.Outcome {})
+    let _ = s.refresh(0)
+    s.selected()
+}
+
+test "a selection ends with its text" {
+    assert left("x\r\ny\r\nz\r\n") == "two"
+    assert left("\x1b[K") == "two" && left("\x1b[1A\x1b[K") == ""
+    assert left("\x1b[J") == "two" && left("\x1b[H\x1b[J") == ""
+    assert left("\x1b[1J") == "" && left("\x1b[2J") == ""
+    assert left("\x1b[3J") == "two" && left("\r\n\r\n\r\n\r\n\x1b[3J") == ""
+    assert left("\x1b[?1049h") == "" && left("\x1b[?25l") == "two" && left("\x1bc") == ""
+    let s = selecting("\x1b[?1049hone\r\ntwo\r\nthree")
+    s.feed("\r\nfour", 0, mut terminal.Outcome {})
+    let _ = s.refresh(0)
+    assert s.selected() == "two"
+    s.feed("\r\nfive", 0, mut terminal.Outcome {})
+    let _ = s.refresh(0)
+    assert s.selected() == "two"
+    s.feed("\x1b[Hxyz", 0, mut terminal.Outcome {})
+    let _ = s.refresh(0)
+    assert s.selected() == ""
+}
+
+test "selecting all, letting go and forgetting" {
+    let (s, _o) = wrote(10, 2, "1\r\n2\r\n3")
+    s.select_all()
+    assert s.selected() == "1\n2\n3"
+    s.forget()
+    assert s.selected() == "" && s.t.scrollback_len() == 0 && shown(s) == "2/3"
+    s.select(.Characters, terminal.Edge { at: s.place(0, 0), right: true })
+    s.settle()
+    assert s.selection is .None
+    s.select(.Words, terminal.Edge { at: s.place(0, 0), right: true })
+    s.settle()
+    assert s.selected() == "2"
+    s.resize(terminal.Size { columns: 10, lines: 3 })
+    assert s.selected() == "2"
+    s.resize(terminal.Size { columns: 9, lines: 3 })
+    assert s.selected() == ""
+}
+
+test "what a program writes as one is shown as one" {
+    let (s, out) = (opened(10, 1), terminal.Outcome {})
+    s.feed("old", 0, mut out)
+    assert s.refresh(0) && !s.refresh(0)
+    assert runs(s.picture.lines[0]) == "0:old"
+    s.feed("\r\x1b[?2026hnew", 5 * MS, mut out)
+    // What came before is shown, the rest is not.
+    assert s.refresh(5 * MS) && runs(s.picture.lines[0]) == "0:old"
+    assert s.due() == .Some(155 * MS)
+    assert !s.refresh(6 * MS)
+    s.feed("er\x1b[?2026l", 7 * MS, mut out)
+    assert s.due() == .None && s.refresh(7 * MS)
+    assert runs(s.picture.lines[0]) == "0:newer"
+    // One that never ends is shown after a while.
+    s.feed("\r\x1b[?2026hstuck", 10 * MS, mut out)
+    let _ = s.refresh(10 * MS)
+    assert !s.refresh(159 * MS) && s.refresh(160 * MS)
+    assert runs(s.picture.lines[0]) == "0:stuck"
+    // The end of one and the start of the next in the same breath.
+    s.feed("\r\x1b[?2026hthird\x1b[?2026l\x1b[?2026h\r4", 200 * MS, mut out)
+    assert s.refresh(200 * MS) && runs(s.picture.lines[0]) == "0:third"
+}
