@@ -621,7 +621,6 @@ struct UiMetal {
     uint8_t                    raster_buf[128 * 128];
     // One persistent DeviceGray bitmap context for R8 glyph rasterization; regrown only when a
     // glyph exceeds it, so steady-state misses allocate no color space, context or backing store.
-    CGColorSpaceRef            txb_gray_space;
     CGContextRef               txb_raster_ctx;
     uint8_t                   *txb_raster_buf;
     uint32_t                   txb_raster_w;
@@ -2603,20 +2602,16 @@ static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t bpp
     return true;
 }
 
-// Ensures the persistent DeviceGray bitmap context can hold a gw x gh glyph. Allocates its
-// color space, context and backing store once; a larger glyph regrows them, smaller glyphs reuse.
+// Ensures the persistent alpha-only bitmap context, whose bytes are coverage, can hold a gw x gh glyph. Allocates its
+// context and backing store once; a larger glyph regrows them, smaller glyphs reuse.
 static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (m->txb_raster_ctx && m->txb_raster_buf && m->txb_raster_w >= gw && m->txb_raster_h >= gh) return true;
-    if (!m->txb_gray_space) {
-        m->txb_gray_space = CGColorSpaceCreateDeviceGray();
-        if (!m->txb_gray_space) return false;
-    }
     uint32_t nw = m->txb_raster_w > gw ? m->txb_raster_w : gw;
     uint32_t nh = m->txb_raster_h > gh ? m->txb_raster_h : gh;
     if (nw == 0 || nh == 0) return false;
     uint8_t *buf = malloc((size_t)nw * (size_t)nh);
     if (!buf) return false;
-    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
+    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
     if (!ctx) { free(buf); return false; }
     if (m->txb_raster_ctx) CGContextRelease(m->txb_raster_ctx);
     free(m->txb_raster_buf);
@@ -2690,13 +2685,25 @@ static inline bool glyph_col_has_ink(const uint8_t *scratch, size_t stride, int 
     return false;
 }
 
+// macOS draws text a little heavier than its outline, the more so the lighter its colour, in five steps.
+// These are greys that get each of them.
+static const CGFloat GLYPH_WEIGHT_GREY[5] = { 0.2, 0.5, 0.72, 0.86, 1.0 };
+
+// The step for a premultiplied linear colour. The bounds are greys of 0.41, 0.66, 0.78 and 0.97, made linear.
+static inline uint8_t glyph_weight(const _Float16 col[4]) {
+    float a = (float)col[3];
+    float l = 0.2126f * (float)col[0] + 0.7152f * (float)col[1] + 0.0722f * (float)col[2];
+    if (l < 0.392f * a) return l < 0.140f * a ? 0u : 1u;
+    return l < 0.571f * a ? 2u : (l < 0.933f * a ? 3u : 4u);
+}
+
 static const AtlasEntry *atlas_lookup_or_raster(
-    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, bool is_color
+    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, bool is_color, uint8_t weight
 ) {
     if (!is_color && !m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
-    // Exact collision-free 51-bit key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
-    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) |
+    // Exact collision-free 54-bit key: weight (3) | color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
+    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : (uint64_t)weight << 51) |
                    ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
@@ -2728,7 +2735,7 @@ miss:;
     float sub_off = (float)(subbin & 3u) * 0.25f;
     // Color bitmap strikes (sbix) can anti-alias 1 px beyond their typographic bounding box;
     // outer exact-zero rows/cols are trimmed after rasterization so extra pad wastes no atlas space.
-    int pad = is_color ? 2 : 1;
+    int pad = 2; // The extra weight reaches up to two pixels past the outline.
     int max_dim = GLYPH_MAX_PX - (2 * pad + 1);
     // Check before float-to-int conversion, including pathological font metrics.
     if (!isfinite(bb.origin.x) || !isfinite(bb.origin.y) ||
@@ -2806,10 +2813,12 @@ miss:;
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
-        CGContextSetAllowsFontSmoothing(ctx, false);
+        // As macOS draws text itself: a little heavier than the outline, unless the user turned that off.
+        CGContextSetAllowsFontSmoothing(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, true);
         CGContextSetShouldSubpixelPositionFonts(ctx, true);
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
-        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        CGContextSetGrayFillColor(ctx, GLYPH_WEIGHT_GREY[weight], 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
     // gh rows so packed rows match the old per-glyph context bit-for-bit.
@@ -2933,7 +2942,7 @@ static bool emit_glyph_inst(
         subbin = 0;
         floor_x = roundf(gx_px); // Integer placement matches the unshifted raster.
     }
-    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color);
+    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color, is_color ? 0u : glyph_weight(col));
     if (!e || e->w == 0 || e->h == 0) return true;
 
     // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its
@@ -7158,10 +7167,6 @@ void ui_metal_destroy(UiMetal *m) {
     }
     free(m->txb_raster_buf);
     m->txb_raster_buf = NULL;
-    if (m->txb_gray_space) {
-        CGColorSpaceRelease(m->txb_gray_space);
-        m->txb_gray_space = NULL;
-    }
     if (m->txb_color_raster_ctx) {
         CGContextRelease(m->txb_color_raster_ctx);
         m->txb_color_raster_ctx = NULL;

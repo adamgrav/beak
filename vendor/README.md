@@ -4,7 +4,7 @@
 Tests and what is for other systems than macOS are left out. A copy of `ui` has to come with all of
 `ui.*`, and so with `vt`, which uses one of them.
 
-Only `ui` and `ui.app` differ from the originals, to scroll with less work. What they draw is the same.
+Only `ui` and `ui.app` differ from the originals. Most of it is to scroll with less work, and draws the same:
 
 - One frame for each refresh of the screen. The original draws one for each event, and a trackpad sends 120 a
   second. The first after a pause is still drawn at once (`frame_held` in `mac/shell_mac.m`, `window/shell.blood`
@@ -16,8 +16,19 @@ Only `ui` and `ui.app` differ from the originals, to scroll with less work. What
   `gpu/paint_rect.blood`).
 - The scale of the display is asked for by itself, without all else about it (`window_scale`).
 
+One change is to be seen. Text has the weight that macOS gives it, which is heavier the lighter its colour is, in
+five steps. The original draws the bare outlines, which look thin on a display with one pixel a point. A letter is
+kept once for each weight it is shown in (`glyph_weight` in `mac/metal_mac.m`).
+
 With these, all tests of `ui` in Blood's repository pass, once the two new functions are in the list that
-`window_host_tests.blood` keeps. To see the changes, from the commit that took the copies in:
+`window_host_tests.blood` keeps and three tests allow for the weight of text:
+
+- `quick_wins_tests.blood`: it wants the same weight in every colour, to 6%. Here near-white is 15% heavier than
+  black, as in macOS, so it needs 16%.
+- `mac_smoke_tests.blood`: capitals are in the middle to two pixels and not one.
+- `mac/smoke_mac.m`: letters in another colour may be drawn anew (`verify_color_emoji`).
+
+To see the changes, from the commit that took the copies in:
 
 ```sh
 git diff 458ed1d -- vendor

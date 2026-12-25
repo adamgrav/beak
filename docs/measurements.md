@@ -60,6 +60,23 @@ An earlier version of this page had 2,287 M instructions for scrolling a file an
 Blood. Those were too many: the clock of the measurement itself had the app draw once more for each step, and
 its window was out of view.
 
+## Frames that come late
+
+What is above is only the processor's work. It didn't show that the diff stuttered in Blood where files with
+long gaps on one side came by. The lines that fill such a gap were triangles as high as the gap, and `ui` has the
+graphics chip look at every pixel in the box around a triangle. Now each line of code has its own short ones.
+
+Scrolling fast down and up a diff of 25 files for two seconds, three runs each, as Metal's own log has it:
+
+| | Rust | Blood before | Blood |
+| --- | ---: | ---: | ---: |
+| Frames later than 18 ms | 5–7 | 9–20 | **1** |
+| Graphics, the slowest frame | **7 ms** | 84–107 ms | 7–9 ms |
+| Graphics, the slowest tenth | **4–5 ms** | 25–50 ms | 5 ms |
+
+The short triangles cost the processor more: 2,626 M instructions for the scroll through that diff, where it takes
+1,812 M without any such lines and Rust 11,116 M. The other numbers for the diff on this page are from before this.
+
 ## With Blood 0.0.23
 
 The numbers above and below are from Blood 0.0.22. With 0.0.23, which Beak uses now, it is about as fast. These
