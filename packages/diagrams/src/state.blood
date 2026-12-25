@@ -1,0 +1,290 @@
+/// State diagrams: states, transitions between them, notes, and states inside states.
+namespace diagrams
+
+@derive(Copy, Eq)
+enum StateRole { State, Start, End, Choice, Bar, Note }
+
+struct State {
+    /// Empty for starts, ends and notes, which nothing can name.
+    id: str
+    label: str
+    lines: Vec<str> = []
+    role: StateRole = .State
+    zone: Option<u64>
+    style: NodeStyle = NodeStyle {}
+}
+
+/// A state with others inside, or one of the regions that `--` divides it into.
+struct Composite { title: str, parent: Option<u64>, parallel: bool = false }
+
+struct StateDiagram { title: Option<str>, dir: Dir, states: Vec<State>, edges: Vec<Edge>, composites: Vec<Composite> }
+
+/// A note of several lines that is being read.
+priv struct OpenNote { state: str, left: bool, text: str }
+
+struct StateReader {
+    d: StateDiagram
+    ids: Map<str, u64>
+    composite_ids: Map<str, u64>
+    /// The composites that are open.
+    open: Vec<u64>
+    note: Option<OpenNote>
+    lines: u64 = 0
+    styles: Sheet
+    most: u64
+}
+
+fn read_states(s: Source, most: u64) -> StateDiagram fails { Refusal } {
+    let r = StateReader {
+        d: StateDiagram { title: .None, dir: .Down, states: [], edges: [], composites: [] }
+        ids: Map.new(), composite_ids: Map.new(), open: [], note: .None, styles: Sheet.new(), most
+    }
+    let p = Passing {}
+    r.line(s.header, mut p)?
+    for l in s.body { r.line(l, mut p)? }
+    // A note left open ends with the source.
+    r.end_note()?
+    for i in 0..r.d.states.len() { if !r.d.states[i].id.is_empty() { r.d.states[i].style = r.styles.get(r.d.states[i].id) } }
+    r.resolve_composites()
+    if r.d.states.is_empty() { fail p.skipped.refusal() }
+    r.d
+}
+
+fn StateReader.make_room(r: StateReader, count: u64) fails { Refusal } {
+    if r.d.states.len() + r.d.edges.len() + r.d.composites.len() + count > r.most { fail .TooMany { limit: r.most, what: "items" } }
+}
+
+priv fn StateReader.line(mut r: StateReader, l: Line, mut p: Passing) fails { Refusal } {
+    if r.note is .Some(n) {
+        if is_any_case(l.text, "end note") { return r.end_note()? }
+        let text = if n.text.is_empty() { l.text.clone() } else { "${n.text}\n${l.text}" }
+        r.note = .Some(OpenNote { state: n.state.clone(), left: n.left, text })
+        return
+    }
+    for s in statements(l.text) {
+        if p.over(s) { continue }
+        let (states, edges) = (r.d.states.len(), r.d.edges.len())
+        if r.read(s)? { continue }
+        // What it added goes again.
+        for i in states..r.d.states.len() {
+            if r.ids.lookup(r.d.states[i].id) == .Some(i) { let _ = r.ids.remove(r.d.states[i].id) }
+        }
+        r.d.states.truncate(states)
+        r.d.edges.truncate(edges)
+        p.add(l.number, s)
+    }
+}
+
+/// Reads one statement. False when it makes no sense.
+priv fn StateReader.read(mut r: StateReader, s: str) -> bool fails { Refusal } {
+    if s == "}" {
+        let .Some(top) = r.zone() else { return false }
+        r.open.truncate(r.open.len() - 1)
+        if r.d.composites[top].parallel && r.open.len() > 0 { r.open.truncate(r.open.len() - 1) }
+        return true
+    }
+    if s == "--" { return r.divide()? }
+    let word = keyword(s)
+    let rest = trim(s[word.len..s.len])
+    match word {
+        "title" => { if title_of(s) is .Some(t) { r.d.title = .Some(t) } }
+        "direction" => {
+            let .Some(d) = read_dir(rest) else { return false }
+            if r.open.is_empty() && r.d.edges.is_empty() { r.d.dir = d }
+        }
+        "note" | "Note" => { return r.read_note(rest)? }
+        "hide" | "accTitle" | "accDescr" => {}
+        "classDef" => { let _ = r.styles.define(rest) }
+        "class" => { let _ = r.styles.classify(rest) }
+        "style" => { let _ = r.styles.style(rest) }
+        "state" => { return r.declare(rest)? }
+        _ => {
+            if s.contains("-->") { return r.transition(s)? }
+            if s.contains(":") { return r.describe(s)? }
+            return r.state(s)? is .Some(_)
+        }
+    }
+    true
+}
+
+/// The innermost open composite.
+fn StateReader.zone(r: StateReader) -> Option<u64> { if r.open.is_empty() { .None } else { .Some(r.open[r.open.len() - 1]) } }
+
+/// The place of the state `id`, which is new if it wasn't named before. `None` when it is no name.
+priv fn StateReader.state(mut r: StateReader, id: str) -> Option<u64> fails { Refusal } {
+    if !is_plain_name(id) { return .None }
+    if r.ids.lookup(id) is .Some(i) {
+        if r.d.states[i].zone is .None { r.d.states[i].zone = r.zone() }
+        return .Some(i)
+    }
+    r.make_room(1)?
+    let i = r.d.states.len()
+    r.d.states.push(State { id: id[0..id.len].clone(), label: id[0..id.len].clone(), zone: r.zone() })
+    r.ids.insert(id[0..id.len].clone(), i)
+    .Some(i)
+}
+
+/// What follows `state`: `id`, `"Label" as id`, `id <<choice>>`, or one of the first two with `{`.
+priv fn StateReader.declare(mut r: StateReader, rest: str) -> bool fails { Refusal } {
+    let opens = rest.ends_with("{")
+    let core = trim(rest[0..(if opens { rest.len - 1 } else { rest.len })])
+    if cut(core, "<<") is .Some(c) {
+        let .Some(raw) = before(c.after, ">>") else { return false }
+        let kind = trim(raw)
+        let .Some(i) = r.state(trim(c.before))? else { return false }
+        r.d.states[i].role = if is_any_case(kind, "choice") { .Choice } else if is_any_case(kind, "fork") || is_any_case(kind, "join") { .Bar } else { .State }
+        return true
+    }
+    let named = state_name(core)
+    if named is .Some(n) { if !is_plain_name(n.id) { named = .None } }
+    if !opens {
+        let .Some(n) = named else { return false }
+        let .Some(i) = r.state(n.id)? else { return false }
+        r.d.states[i].label = n.label.clone()
+        return true
+    }
+    r.make_room(1)?
+    if r.open.len() >= MAX_DEPTH { fail .TooDeep }
+    // One whose name makes no sense still opens, so that its `}` closes it and not its parent.
+    let title = clean_quoted(core)
+    let i = r.d.composites.len()
+    if named is .Some(n) {
+        title = n.label.clone()
+        r.composite_ids.insert(n.id.clone(), i)
+    }
+    r.d.composites.push(Composite { title, parent: r.zone() })
+    r.open.push(i)
+    true
+}
+
+priv struct Named { id: str, label: str }
+
+/// `"Label" as id`, `Label as id` or just `id`.
+priv fn state_name(core: str) -> Option<Named> {
+    if core.starts_with("\"") {
+        let end = core.find_sub_in(1, core.len, "\"") ?? 0
+        if end == 0 { return .None }
+        let .Some(id) = after(trim(core[end + 1..core.len]), "as ") else { return .None }
+        return .Some(Named { id: trim(id).to_owned(), label: clean_quoted(core[0..end + 1]) })
+    }
+    if cut(core, " as ") is .Some(c) { return .Some(Named { id: trim(c.after).to_owned(), label: clean_quoted(c.before) }) }
+    .Some(Named { id: trim(core).to_owned(), label: clean_quoted(core) })
+}
+
+/// `A --> B : label`.
+priv fn StateReader.transition(mut r: StateReader, s: str) -> bool fails { Refusal } {
+    let .Some(c) = cut(s, "-->") else { return false }
+    let to_side = cut(c.after, ":") ?? Cut { before: c.after, after: "" }
+    let text = clean_quoted(to_side.after)
+    let from = r.ends(trim(c.before), true)?
+    if from.is_empty() { return false }
+    let to = r.ends(trim(to_side.before), false)?
+    if to.is_empty() { return false }
+    r.make_room(1)?
+    r.d.edges.push(Edge { from: from[0], to: to[0], label: some_title(text), end: .Arrow })
+    r.hold_regions(from, to)?
+    true
+}
+
+/// The states that `raw` means as an end of a transition: several when it is a composite with
+/// regions, and none when it makes no sense.
+priv fn StateReader.ends(mut r: StateReader, raw: str, leaves: bool) -> Vec<u64> fails { Refusal } {
+    if raw == "[*]" {
+        r.make_room(1)?
+        r.d.states.push(State { id: "", label: "", role: if leaves { .Start } else { .End }, zone: r.zone() })
+        return [r.d.states.len() - 1]
+    }
+    let .Some(id) = r.styles.take_class(raw) else { return [] }
+    if !is_plain_name(id) { return [] }
+    if r.composite_ids.lookup(id) is .Some(c) {
+        let ends = r.d.composite_ends(c, leaves, [])
+        if ends.len() > 0 { return ends }
+    }
+    let .Some(i) = r.state(id)? else { return [] }
+    [i]
+}
+
+/// Hidden edges that keep the other regions of a composite beside the one that an edge is drawn
+/// to. Only for edges that go forward in the source: one that goes back must not turn a region
+/// below what follows.
+fn StateReader.hold_regions(mut r: StateReader, from: Vec<u64>, to: Vec<u64>) fails { Refusal } {
+    let (last, first): (u64, u64) = (0, std.u64.MAX)
+    for v in from { last = std.num.max(last, v) }
+    for v in to { first = std.num.min(first, v) }
+    if last >= first { return }
+    for i in 1..from.len() { r.hide_edge(from[i], to[0])? }
+    for i in 1..to.len() { r.hide_edge(from[0], to[i])? }
+}
+
+priv fn StateReader.hide_edge(mut r: StateReader, from: u64, to: u64) fails { Refusal } {
+    r.make_room(1)?
+    r.d.edges.push(Edge { from, to, line: .Hidden })
+}
+
+/// `A : text`, one more line in its box.
+priv fn StateReader.describe(mut r: StateReader, s: str) -> bool fails { Refusal } {
+    let .Some(c) = cut(s, ":") else { return false }
+    let .Some(id) = r.styles.take_class(c.before) else { return false }
+    let .Some(i) = r.state(id)? else { return false }
+    let text = clean_quoted(c.after)
+    if text.is_empty() { return true }
+    if r.lines >= r.most * 4 { fail .TooMany { limit: r.most * 4, what: "members" } }
+    r.lines += 1
+    r.d.states[i].lines.push(text)
+    true
+}
+
+/// `right of A : text`, or `left of A` before lines that end with `end note`.
+priv fn StateReader.read_note(mut r: StateReader, rest: str) -> bool fails { Refusal } {
+    let c = cut(rest, ":")
+    let place: view str = if c is .Some(p) { trim(p.before) } else { rest }
+    let left = starts_with_any_case(place, 0, "left of ")
+    if !left && !starts_with_any_case(place, 0, "right of ") { return false }
+    let state = trim(place[(if left { 8 } else { 9 })..place.len])
+    if !is_plain_name(state) { return false }
+    if c is .Some(p) {
+        r.add_note(state, left, clean_quoted(p.after))?
+    } else {
+        r.note = .Some(OpenNote { state: state.to_owned(), left, text: "" })
+    }
+    true
+}
+
+priv fn StateReader.end_note(mut r: StateReader) fails { Refusal } {
+    let .Some(n) = std.mem.replace(mut r.note, .None) else { return }
+    r.add_note(n.state, n.left, n.text)?
+}
+
+/// A note beside a state, with a dotted line between them.
+priv fn StateReader.add_note(mut r: StateReader, id: str, left: bool, text: str) fails { Refusal } {
+    r.make_room(if r.ids.lookup(id) is .Some(_) { 2 } else { 3 })?
+    let .Some(at) = r.state(id)? else { return }
+    let note = r.d.states.len()
+    r.d.states.push(State { id: "", label: text[0..text.len].clone(), role: .Note, zone: r.d.states[at].zone })
+    r.d.edges.push(Edge { from: if left { note } else { at }, to: if left { at } else { note }, line: .Dotted })
+}
+
+fn StateDiagram.draw(d: StateDiagram, look: Look) -> Option<Scene> needs { Type } {
+    let figures: Vec<Figure> = []
+    for s in d.states {
+        figures.push(match s.role {
+            .Start => start_figure(s.zone)
+            .End => end_figure(s.zone)
+            .Bar => bar_figure(s.zone)
+            .Choice => Figure { form: .Diamond, size: size(28.0, 28.0), zone: s.zone, body: .Label(no_text(), s.style) }
+            .Note => label_figure(.Note, set_balanced(s.label, look.font), s.zone, s.style)
+            .State => {
+                let text = s.label.clone()
+                for l in s.lines {
+                    text.push("\n")
+                    text.push(l)
+                }
+                label_figure(.Round, set_balanced(text, look.font), s.zone, s.style)
+            }
+        })
+    }
+    Net {
+        figures, edges: d.edges.clone(), zones: [Zone { title: c.title.clone(), parent: c.parent } for c in d.composites]
+        spacing: Spacing { node: 34.0, rank: 42.0, cluster: 14.0 }
+    }.draw(d.dir, look)
+}
