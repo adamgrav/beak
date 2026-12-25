@@ -61,7 +61,11 @@ input as above with Rust 1.101, 25 December 2026, but in a diff of 200 files. Me
 
 - Typing in a file of 100,000 lines takes about 13 or 19 bn instructions when built for size, and 10 or 14 bn when
   built for speed. Which of the two a run takes changes from one to the next; why is not known.
-- The program is 39.4 MB instead of 33.0, and the disk image 16.4 MB. Memory and startup are the same.
+- The program is 39.4 MB instead of 33.0, and the disk image 16.4 MB.
+- The first frame comes as soon as before. With 200 files 0.1.4 takes 82 MB and 0.1.3 79, in eight launches of each.
+  0.1.4 is also the first with Rust 1.101, so which of the two it comes from is not known.
+- Those were on a screen that isn't Retina, where the two pictures of the window take about 30 MB less than in the
+  table at the top. Compare memory on the same kind of screen.
 - Building only the 15 busiest crates of Rune for speed gave half of it for half the size. `#[optimize(speed)]` on
   Beak's own functions gave nothing, as nearly all of the work is in Rune.
 
