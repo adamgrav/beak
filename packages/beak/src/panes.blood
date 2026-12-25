@@ -1,0 +1,285 @@
+/// Rows of tabs: the editor may be split in two, and tabs go from one side to the other and to
+/// other windows.
+namespace beak
+
+/// A row of tabs, and the file that shows.
+pub struct Pane {
+    pub id: u64 = 0
+    pub open: Vec<Buffer> = []
+    pub active: u64 = 0
+    pub strip: Strip = Strip {}
+}
+
+/// Where a tab is put.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    /// Among those of this side, at a place if given.
+    In { side: u64, at: Option<u64> }
+    /// On a side of its own, which is the right one if so.
+    Side { right: bool }
+}
+
+/// Where a dragged tab would go: over the tabs or the text of this side.
+@derive(Copy, Eq, Show)
+pub enum Spot { Tab { side: u64, at: u64 }, Text { side: u64, to: Target } }
+
+/// A tab as it is dragged.
+pub struct Dragged {
+    pub win: u32
+    pub side: u64
+    pub root: str
+    pub path: str
+    /// The text on disk and the one that is not saved.
+    pub unsaved: Option<(str, str)>
+}
+
+pub fn Pane.current(p: Pane) -> Option<view Buffer> { p.open.get_view(p.active) }
+pub fn Pane.find(p: Pane, path: str) -> Option<u64> { p.open.find_index { b => b.path == path } }
+pub fn Pane.has(p: Pane, path: str) -> bool { p.find(path) is .Some(_) }
+
+/// The path of the file that shows.
+pub fn Pane.path(p: Pane) -> Option<str> { if p.active < p.open.len() { .Some(p.open[p.active].path.clone()) } else { .None } }
+
+pub fn Pane.focus(mut p: Pane) { if p.active < p.open.len() { p.open[p.active].focus() } }
+pub fn Pane.blur(mut p: Pane) { for b in mut p.open { b.focused = false } }
+
+/// Takes the tab at `i` out, to put it elsewhere.
+pub fn Pane.take(mut p: Pane, i: u64) -> Option<Buffer> {
+    let b = p.open.try_remove(i)
+    if (i < p.active || p.active == p.open.len()) && p.active > 0 { p.active -= 1 }
+    b
+}
+
+/// Brings the open files up to date with `edits` and, where nothing is unsaved, the disk.
+pub fn Pane.refresh(mut p: Pane, mut edits: Edits) needs { repo.Machine } {
+    for b in mut p.open {
+        let file = whole(edits.root, b.path)
+        if !edits.is_unsaved(b.path) && !is_untitled(b.path) && !is_part(file) {
+            if (try repo.read(file)) is .Ok(read) {
+                edits.opened(b.path, read.text)
+                b.crlf = std.text.contains(read.text, "\r\n")
+                b.locked = read.locked
+            }
+        }
+        // Not on disk, or no more: what is typed from here on is unsaved.
+        if edits.text(b.path) is .None { edits.opened(b.path, b.text()) }
+        if edits.text(b.path) is .Some(text) { b.set_text(text) }
+    }
+}
+
+/// Whether the file is a part of the app, such as the licences.
+pub fn is_part(path: str) -> bool { std.text.contains(path, ".app/Contents/Resources/") }
+
+pub fn Window.has(s: Window, path: str) -> bool {
+    if s.pane.has(path) { return true }
+    s.beside.any { p => p.has(path) }
+}
+
+/// The paths of all open files.
+pub fn Window.open_paths(s: Window) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.pane.open { out.push(b.path.clone()) }
+    for p in s.beside { for b in p.open { out.push(b.path.clone()) } }
+    out
+}
+
+/// Brings the open files up to date with the unsaved text and the disk.
+pub fn Window.refresh(mut s: Window) needs { repo.Machine } {
+    s.pane.refresh(mut s.edits)
+    for p in mut s.beside { p.refresh(mut s.edits) }
+    s.mark()
+}
+
+/// Has the same file on the other side show what was typed in the open one.
+pub fn Window.show_beside(mut s: Window) {
+    if s.pane.active >= s.pane.open.len() { return }
+    let b = s.pane.open[s.pane.active]
+    for p in mut s.beside {
+        for o in mut p.open {
+            if o.path != b.path { continue }
+            o.set_text(b.edit.text.all())
+            o.preview = false
+        }
+    }
+}
+
+/// Makes `new` the side in use, and returns the one that was.
+priv fn Window.replace_pane(mut s: Window, move new: Pane) -> Pane {
+    s.pane.blur()
+    let old = std.mem.replace(mut s.pane, move new)
+    s.look()
+    old
+}
+
+/// Makes the side `id` the one that keys and menus work on.
+pub fn Window.use_pane(mut s: Window, id: u64) {
+    if s.beside.is_empty() || s.beside[0].id != id { return }
+    if s.beside.try_pop() is .Some(p) {
+        let old = s.replace_pane(move p)
+        s.beside.push(move old)
+        s.right = !s.right
+    }
+}
+
+/// Makes the side with the file at `path` the one in use, if the other has not got it.
+pub fn Window.use_pane_of(mut s: Window, path: str) {
+    if s.pane.has(path) { return }
+    if !s.beside.is_empty() && s.beside[0].has(path) { let id = s.beside[0].id; s.use_pane(id) }
+}
+
+/// Goes to the left or right side.
+pub fn Window.use_side(mut s: Window, right: bool, mut tx: Tx) {
+    if s.right == right || s.beside.is_empty() { return }
+    let id = s.beside[0].id
+    s.use_pane(id)
+    s.focus_editor(mut tx)
+}
+
+/// Leaves one side when the other has no tabs any more.
+pub fn Window.settle(mut s: Window) {
+    if s.pane.open.is_empty() {
+        if s.beside.try_pop() is .Some(p) { let _ = s.replace_pane(move p) }
+    }
+    s.beside.retain { p => !p.open.is_empty() }
+    if s.beside.is_empty() { s.right = false }
+}
+
+pub fn Window.close_here(mut s: Window, paths: Vec<str>, mut tx: Tx) {
+    for path in paths { s.close_one(path) }
+    s.settle()
+    s.focus_editor(mut tx)
+}
+
+/// Shows the tab at `i` where it was last scrolled to.
+pub fn Window.activate(mut s: Window, i: u64) {
+    s.pane.blur()
+    s.pane.active = i
+    s.pane.strip.follows = true
+    if s.pane.path() is .Some(path) && !is_untitled(path) {
+        s.recent.retain { p => p != path }
+        let _ = try s.recent.insert(0, path)
+        s.recent.truncate(20)
+    }
+    s.mark()
+}
+
+priv fn Window.close_one(mut s: Window, path: str) {
+    let .Some(i) = s.pane.find(path) else { return }
+    let _ = s.pane.take(i)
+    if !is_untitled(path) {
+        s.closed.retain { p => p != path }
+        s.closed.push(path.clone())
+    }
+    let active = s.pane.active
+    s.activate(active)
+    s.pane.focus()
+}
+
+/// Puts the tab of the file at `path` on the side `from` elsewhere, or a copy of it.
+pub fn Window.send_tab(mut s: Window, path: str, from: u64, to: Target, copy: bool, mut tx: Tx) {
+    s.use_pane(from)
+    let .Some(i) = s.pane.find(path) else { return }
+    // Alone, it would only change sides with nothing.
+    let copy = copy || (s.pane.open.len() == 1 && to is .Side { .. })
+    let tab = if copy { s.pane.open[i].again(tx.number()) } else { s.pane.take(i) ?? return }
+    tab.preview = false
+    let at: Option<u64> = .None
+    match to {
+        .In { side, at: place } => {
+            at = place
+            if side == from {
+                if at is .Some(n) && n > i { at = .Some(n - 1) }
+            } else {
+                s.use_pane(side)
+            }
+        }
+        .Side { right } => {
+            let old = s.replace_pane(Pane { id: tx.number() })
+            s.beside.push(move old)
+            s.right = right
+            s.share = 0.5
+        }
+    }
+    let there = s.pane.find(path)
+    let shows = match there {
+        .Some(n) => { s.pane.open[n].preview = false; n }
+        .None => {
+            let n = std.num.min(at ?? s.pane.active + 1, s.pane.open.len())
+            let _ = try s.pane.open.insert(n, move tab)
+            n
+        }
+    }
+    s.settle()
+    s.activate(shows)
+    s.pane.focus()
+    tx.wish(.Focus { on: .Editor })
+}
+
+/// Takes the tab of `path` away, as it is in another window from now on.
+pub fn Window.let_go(mut s: Window, path: str) {
+    let .Some(i) = s.pane.find(path) else { return }
+    let _ = s.pane.take(i)
+    // A file is open in one window only, so the other side gives it up too.
+    for p in mut s.beside { if p.find(path) is .Some(i) { let _ = p.take(i) } }
+    s.edits.forget(path)
+    s.stale = true
+    s.settle()
+    if !s.pane.open.is_empty() {
+        let active = s.pane.active
+        s.activate(active)
+        s.pane.focus()
+    }
+}
+
+/// Moves the tab of `path` to a small window of its own, at this place on the screen if given.
+pub fn Window.tab_to_window(mut s: Window, path: str, at: Option<(f64, f64)>, mut tx: Tx) needs { Machine } {
+    let .Some(i) = s.pane.find(path) else { return }
+    let tab = s.taken(s.pane.open[i], mut tx)
+    s.let_go(path)
+    tx.wish(.Detach { tabs: [tab], current: .Some(path.clone()), at })
+}
+
+/// The tab of `path` on the side `side`, to be dragged.
+pub fn Window.dragged(s: Window, side: u64, path: str) -> Dragged {
+    let unsaved: Option<(str, str)> = match s.edits.draft(path) {
+        .Some(text) => .Some(((s.edits.disk(path) ?? "").to_owned(), text.to_owned()))
+        .None => .None
+    }
+    Dragged { win: s.key, side, root: s.edits.root.clone(), path: path.clone(), unsaved }
+}
+
+/// Takes in a tab that was dropped here. Says whether it came from another window and is here now,
+/// so that the other has to give it up.
+pub fn Window.dropped(mut s: Window, d: Dragged, to: Target, mut tx: Tx) -> bool needs { Machine } {
+    s.spot = .None
+    if d.win == s.key {
+        // On the text it is over already.
+        if to != (.In { side: d.side, at: .None }) { s.send_tab(d.path, d.side, to, false, mut tx) }
+        return false
+    }
+    let path = if is_untitled(d.path) {
+        s.new_tab(mut tx)
+        s.pane.path() ?? return false
+    } else {
+        path_in(s.edits.root, whole(d.root, d.path))
+    }
+    if d.unsaved is .Some((disk, text)) {
+        if s.edits.is_unsaved(path) {
+            s.notice("Can’t move it here", "$path has other changes in this window. Save them first.")
+            return false
+        }
+        s.edits.opened(path, disk)
+        s.edits.changed(path, text.clone())
+        s.refresh()
+        s.stale = true
+    }
+    let empty = s.pane.open.is_empty()
+    // It comes beside what is open, a preview included.
+    if !is_untitled(path) && s.load_tab(path, false, mut tx) is .Some(_) { s.open_in_window(path, .None, true, mut tx) }
+    if !s.has(path) { return false }
+    let here = Target.In { side: s.pane.id, at: .None }
+    let to = if empty { here } else { to }
+    if to != here { let id = s.pane.id; s.send_tab(path, id, to, false, mut tx) }
+    tx.wish(.FocusWindow)
+    true
+}

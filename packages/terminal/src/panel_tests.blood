@@ -1,0 +1,242 @@
+namespace terminal.tests
+
+/// A window with an editor that has the keyboard first, and the panel below it.
+struct Stage { p: terminal.Panel, edited: u64 = 0, was: u64 = 0 }
+
+enum Act { Panel { e: terminal.Event }, Edited }
+
+const W: f32 = 640.0
+const H: f32 = 420.0
+/// Where the text of the terminal starts.
+const LEFT: f32 = 10.0
+const TOP: f32 = 420.0 - 280.0 + 33.0
+
+impl ui.App<Act> for Stage {
+    fn draw(s: Stage, mut v: ui.View<Act>) {
+        let top = H - s.p.height()
+        v.stack("root", ui.Box { w: .Fixed(W), h: .Fixed(H), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.rect("editor", ui.Box { w: .Fill, h: .Fixed(top) })
+                v.on_input() { move e => match e.kind { .Down { .. } | .Key { .. } => .Send(.Edited), _ => .Pass } }
+                v.scope("panel", |move e: terminal.Event| -> Act { .Panel { e } }, |mut v| { s.p.draw(mut v) })
+            }
+            v.scope("over", |move e: terminal.Event| -> Act { .Panel { e } }, |mut v| { s.p.draw_grip(mut v, 0.0, top) })
+        }
+    }
+    fn on(mut s: Stage, msg: Act, mut _cmds: ui.Cmds<Act>) {
+        match msg {
+            .Panel { e } => s.p.handle(e.clone())
+            .Edited => s.edited += 1
+        }
+    }
+}
+
+fn code_of(mut r: kit.Rig<Stage, Act>) -> kit.Code needs { ui.WindowHost, kit.Fonts } {
+    let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    let _ = r.run.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Bold", 0)
+    let _ = r.run.font(kit.FACE_CODE_ITALIC, ".AppleSystemUIFontMonospaced-RegularItalic", 0)
+    let _ = r.run.font(kit.FACE_CODE_BOLD_ITALIC, ".AppleSystemUIFontMonospaced-BoldItalic", 0)
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    kit.Code.of(13.0, ui.WindowHost.measure_text(host, "0", 13.0, kit.FACE_CODE.to_u64(), "0"[..0]), 4)
+}
+
+/// Opens a panel with one terminal, whose program is played by the test.
+fn on_stage() -> kit.Rig<Stage, Act> needs { ui.WindowHost, kit.Fonts } {
+    let r: kit.Rig<Stage, Act> = kit.Rig.open(Stage { p: terminal.Panel {} }, W, H)
+    kit.load_icons(mut r.run)
+    r.turn()
+    let code = code_of(mut r)
+    r.s.p.fit(W, H, code)
+    r.s.p.toggle()
+    r.s.p.started(1, "zsh")
+    let _ = r.s.p.take_asks()
+    r
+}
+
+/// Has the program of the terminal `id` write `text`, and draws it.
+fn says(mut r: kit.Rig<Stage, Act>, text: str, id: u64 = 1) needs { ui.WindowHost } {
+    r.s.p.feed(id, text, 0)
+    show(mut r)
+}
+fn show(mut r: kit.Rig<Stage, Act>) needs { ui.WindowHost } {
+    let _ = r.s.p.refresh(1000000000)
+    r.run.invalidate_all()
+    for _ in 0..2u64 { r.turn() }
+}
+
+/// What the panel sent to its programs since the last time, as it is.
+fn sent(mut r: kit.Rig<Stage, Act>) -> str {
+    let out = ""
+    for a in r.s.p.take_asks() { if a is .Shell { id: _, order: .Send { bytes } } { out.push(bytes) } }
+    out
+}
+
+/// Where a part of the bar is.
+fn part(mut r: kit.Rig<Stage, Act>, path: str) -> ui.Rect { r.rect(path) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+
+fn save(mut r: kit.Rig<Stage, Act>, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    show(mut r)
+    if std.sys.Env.var("PICTURES") is .Some(dir) { let _ = try std.sys.Fs.write_atomic("$dir/$name.png", r.png()) }
+}
+
+test "keys, text and clicks reach the program" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        says(mut r, "one two three\r\n$$ ")
+        r.click(200.0, TOP + 100.0)
+        assert r.s.p.focused
+        r.text("ls -l")
+        r.key(kit.KEY_ENTER)
+        r.key(kit.KEY_UP)
+        r.key(kit.KEY_TAB)
+        r.key(kit.KEY_ESCAPE)
+        r.key(kit.KEY_BACKSPACE)
+        r.key(99, kit.CTRL)
+        assert sent(mut r) == "ls -l\r\x1b[A\t\x1b\x7f\x03"
+        assert r.s.edited == 0
+        // What means nothing to a program stays with the app.
+        r.key(112, kit.CMD)
+        r.key(kit.KEY_TAB, kit.CTRL)
+        assert sent(mut r).is_empty()
+        r.key(118, kit.CMD)
+        assert r.s.p.take_asks() == [terminal.Ask.Paste]
+        r.s.p.paste("a\nb")
+        assert sent(mut r) == "a\rb"
+        r.click(200.0, 40.0)
+        assert !r.s.p.focused && r.s.edited == 1
+        r.close()
+    }
+}
+
+test "selecting with the mouse" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        says(mut r, "one two three\r\nfour five")
+        let c = r.s.p.code.char_w
+        r.drag(LEFT + 4.0 * c + 1.0, TOP + 8.0, LEFT + 4.0 * c + 1.0, TOP + 25.0)
+        assert r.s.p.selected() == "two three\nfour"
+        r.key(99, kit.CMD)
+        assert r.s.p.take_asks() == [terminal.Ask.Copy { text: "two three\nfour" }]
+        save(mut r, "selected")
+        r.text("x")
+        assert r.s.p.selected().is_empty()
+        r.click(LEFT + 5.0 * c, TOP + 8.0)
+        r.click(LEFT + 5.0 * c, TOP + 8.0)
+        assert r.s.p.selected() == "two"
+        r.click(LEFT + 5.0 * c, TOP + 8.0)
+        assert r.s.p.selected() == "one two three\n"
+        r.key(97, kit.CMD)
+        assert r.s.p.selected().contains("four five")
+        r.close()
+    }
+}
+
+test "the wheel scrolls back, or is for the program" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        let long = ""
+        for i in 0..100u64 { long.push("line $i\r\n") }
+        says(mut r, long)
+        assert r.s.p.text().contains("line 99")
+        r.wheel(200.0, TOP + 50.0, 0.0, -34.0)
+        show(mut r)
+        save(mut r, "scrolled")
+        assert r.s.p.list[0].screen.picture.lines[0].text.starts_with("line 85")
+        // Dragging past the top goes on to what is above.
+        r.down(LEFT + 1.0, TOP + 30.0)
+        for _ in 0..5u64 { r.move_to(LEFT + 1.0, TOP - 20.0) }
+        r.up(LEFT + 1.0, TOP - 20.0)
+        assert r.s.p.selected().starts_with("line 80\n")
+        r.key(kit.KEY_PAGE_DOWN, kit.SHIFT)
+        r.key(kit.KEY_PAGE_DOWN, kit.SHIFT)
+        show(mut r)
+        assert r.s.p.list[0].screen.picture.lines[0].text.starts_with("line 87")
+        assert sent(mut r).is_empty()
+        // A pager is moved with the arrows, and one that asks for the mouse is told of it.
+        says(mut r, "\x1b[?1049h")
+        r.wheel(200.0, TOP + 50.0, 0.0, 34.0)
+        assert sent(mut r) == "\x1b[B\x1b[B"
+        says(mut r, "\x1b[?1002h\x1b[?1006h")
+        r.wheel(LEFT + 1.0, TOP + 1.0, 0.0, -17.0)
+        r.drag(LEFT + 1.0, TOP + 1.0, LEFT + 1.0, TOP + 18.0)
+        let told = sent(mut r)
+        assert told.starts_with("\x1b[<64;1;1M\x1b[<0;1;1M") && told.ends_with("\x1b[<0;1;2m")
+        r.close()
+    }
+}
+
+test "tabs" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        show(mut r)
+        let add = part(mut r, "root/rows/panel/terminal/bar/add")
+        r.click(add.x + 5.0, add.y + 5.0)
+        r.s.p.started(2, "zsh")
+        assert r.s.p.shown() == 1 && r.s.p.take_asks().contains(.Focus)
+        says(mut r, "\x1b]0;a title that goes on and on for far too long to fit\x07", 2)
+        save(mut r, "tabs")
+        assert r.s.p.titles() == ["zsh", "a title that goes on and on for far too long to fit"]
+        let tabs = part(mut r, "root/rows/panel/terminal/bar/tabs")
+        r.click(tabs.x + 12.0, tabs.y + 12.0)
+        assert r.s.p.shown() == 0
+        // The cross of the first.
+        r.click(tabs.x + 10.0 + 22.0 + 4.0 + 9.0, tabs.y + 12.0)
+        assert r.s.p.titles().len() == 1
+        assert r.s.p.take_asks().contains(.Shell { id: 1, order: .End })
+        let hide = part(mut r, "root/rows/panel/terminal/bar/hide")
+        r.click(hide.x + 5.0, hide.y + 5.0)
+        assert !r.s.p.open && r.s.p.height() == 0.0 && r.s.p.take_asks() == [terminal.Ask.Leave]
+        // It is still there when it shows again.
+        r.s.p.toggle()
+        assert r.s.p.open && r.s.p.titles().len() == 1 && r.s.p.take_asks() == [terminal.Ask.Focus]
+        r.close()
+    }
+}
+
+test "the panel is made higher by its top edge" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        r.drag(200.0, 140.0, 200.0, 180.0)
+        assert r.s.p.height() == 240.0
+        assert r.s.p.take_asks().any { a => a is .Shell { order: .Resize { .. }, .. } }
+        // The editor keeps some room, and so does the terminal.
+        r.drag(200.0, 180.0, 200.0, 10.0)
+        assert r.s.p.height() == 300.0
+        r.drag(200.0, 120.0, 200.0, 415.0)
+        assert r.s.p.height() == 100.0
+        r.close()
+    }
+}
+
+test "text that an input method puts together" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        says(mut r, "$$ ab\x1b[2D")
+        r.click(200.0, TOP + 100.0)
+        r.s.p.preedit = "にほ"
+        save(mut r, "composing")
+        let c = r.s.p.caret() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert (c.x - LEFT - 2.0 * r.s.p.code.char_w).abs() < 0.1 && c.y == 0.0
+        assert sent(mut r).is_empty()
+        r.close()
+    }
+}
+
+const SHOWN: str = "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[1;3mboth\x1b[0m \x1b[4munder\x1b[0m \x1b[9mstrike\x1b[0m \x1b[2mfaint\x1b[0m \x1b[7minverse\x1b[0m \x1b[8mhidden\x1b[0m\r\n\x1b[31mred \x1b[32mgreen \x1b[33myellow \x1b[34mblue \x1b[35mmagenta \x1b[36mcyan \x1b[37mwhite\x1b[0m \x1b[91mred \x1b[92mgreen \x1b[93myellow \x1b[94mblue \x1b[95mmagenta \x1b[96mcyan\x1b[0m\r\n\x1b[41m a \x1b[42m b \x1b[43m c \x1b[44m d \x1b[45m e \x1b[46m f \x1b[48;2;80;20;90m true \x1b[48;5;202m 202 \x1b[0m\r\n┌────────┬─────┐  ╭──╮ █▓▒░ ▁▂▃▄▅▆▇█\r\n│ box  日│本語 │  │  │ ⎇ ✓ ✗ → λ é ñ\r\n├────────┼─────┤  ╰──╯ 👍 👩‍💻 🇩🇪 x\r\n└────────┴─────┘  0123456789012345678901234567890123456789end\r\n~/code $$ "
+
+test "how it looks" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = on_stage()
+        says(mut r, SHOWN)
+        r.click(300.0, TOP + 200.0)
+        r.s.p.list[0].screen.unselect()
+        save(mut r, "look")
+        // The cursor covers its cell only where it has the keyboard.
+        assert r.s.p.list[0].screen.picture.caret is .Some { value: terminal.Caret { column: 9, shape: .Block, shown: true, .. } }
+        r.click(200.0, 40.0)
+        save(mut r, "look-away")
+        assert r.s.p.list[0].screen.picture.caret is .Some { value: terminal.Caret { column: 9, shape: .Hollow, shown: true, .. } }
+        r.close()
+    }
+}

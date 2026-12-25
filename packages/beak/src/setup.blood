@@ -1,0 +1,174 @@
+/// The settings, the command for the terminal, the licences, and new versions of the app.
+namespace beak
+
+/// Opens the file with the settings, which is made if there is none.
+pub fn Window.open_settings(mut s: Window, mut tx: Tx) needs { Machine } {
+    let .Some(file) = tx.dirs.settings.clone() else { return }
+    match (try repo.make_settings(file)) {
+        .Ok(_) => s.open(file, .None, true, mut tx)
+        .Err(why) => s.notice("Couldn’t make the settings", why.text)
+    }
+}
+
+pub fn Window.install_command(mut s: Window, mut tx: Tx) {
+    let .Some(dir) = repo.resources(tx.dirs.exe) else {
+        s.notice("Can’t install the command", "Only the built app has it with it.")
+        return
+    }
+    tx.wish(.Ask { question: .Install { target: "$dir/${repo.COMMAND}", link: repo.COMMAND_LINK } })
+}
+
+/// Says how that went. Without a word, the user changed their mind.
+pub fn Window.installed(mut s: Window, done: bool, says: str) {
+    if done { s.notice("The beak command is installed", says) } else if !says.is_empty() { s.notice("Can’t install the command", says) }
+}
+
+pub fn Window.show_licences(mut s: Window, mut tx: Tx) needs { Machine } {
+    if repo.resources(tx.dirs.exe) is .Some(dir) && is_file("$dir/Licences.txt") {
+        s.open("$dir/Licences.txt", .None, true, mut tx)
+    } else {
+        s.notice("No licences here", "Only the built app has them with it.")
+    }
+}
+
+/// What a window wants done about new versions. All windows share one update.
+@derive(Copy, Eq, Show)
+pub enum Updating {
+    /// Someone wants to know what there is.
+    Show
+    Load
+    Restart
+    /// Whether to look once a day.
+    Daily { on: bool }
+}
+
+pub fn Window.show_updates(mut s: Window, mut tx: Tx) {
+    s.edits.ask = .Some(.Update)
+    tx.wish(.Update { what: .Show })
+}
+
+priv fn labelled(answer: Answer, label: str, weight: Weight) -> Button { Button { answer, label: label.clone(), weight } }
+
+/// The dialog about the update.
+fn Window.asking_update(s: Window) -> Asking {
+    let version = match s.updates.offer { .Some(o) => o.version.clone(), .None => "" }
+    let (close, later) = (labelled(.Cancel, "Close", .Neutral), labelled(.Cancel, "Later", .Neutral))
+    let releases = labelled(.Releases, "Open Releases", .Submit)
+    let (title, message, choices): (str, str, Vec<Button>) = match s.updates.phase {
+        .Idle | .Checking => ("Looking for updates…", "Asking GitHub for the last release.", [close])
+        .Current => ("Beak is up to date", "${repo.APP_VERSION} is the last version.", [close])
+        .Available => ("There is a new version", "Beak $version is available. This is ${repo.APP_VERSION}. You choose when to restart after it is downloaded.", [later, labelled(.Download, "Download", .Submit)])
+        .Loading(percent) => ("Downloading…", if percent >= 100 { "Checking Beak $version." } else { "$percent% of Beak $version is here. You can go on working." }, [close])
+        .Ready | .Restarting => ("Ready to update", "Beak restarts as $version. Your windows and unsaved text come back.", [later, labelled(.Restart, "Restart", .Submit)])
+        .Busy(programs) => ("Stop what is running?", "These run in a terminal, and end when Beak restarts:\n${some(programs)}", [later, labelled(.Restart, "Stop and Restart", .Danger)])
+        .ByHand(why) => ("Beak can’t update itself", why.clone(), [close, releases])
+        .Failed(why) => ("Couldn’t update", "Nothing has changed.\n$why", [close, releases])
+    }
+    Asking { title, message, choices }
+}
+
+/// Whether the dialog offers to look every day: not in a copy that never can.
+fn Window.offers_daily(s: Window) -> bool {
+    if !(s.edits.ask is .Some(.Update)) { return false }
+    !(s.updates.phase is .ByHand(why) && why == repo.BUILT_HERE)
+}
+
+// What the world does about it.
+
+/// Has every window show how far the update is.
+fn World.tell_updates(mut w: World) {
+    for s in mut w.app.windows {
+        s.updates = w.updates.clone()
+        s.daily = w.daily
+    }
+}
+
+fn World.on_updating(mut w: World, win: u32, what: Updating, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    let .Some(home) = w.home.clone() else { return }
+    match what {
+        .Show => if w.updates.wants_check() { w.check_update(false, mut benches) } else { w.updates.quiet = false }
+        .Load => if w.updates.offer is .Some(offer) {
+            let asked = offer.clone()
+            w.updates.phase = .Loading(0)
+            if w.site is .Some(site) { benches.ask(0, .LoadUpdate { site: site.clone(), offer: asked }) }
+        }
+        .Restart => if w.updates.restart(w.running()) {
+            w.app.each(win) { mut s => s.edits.ask = .None }
+            w.updating = true
+            w.quit(mut benches, mut cmds)
+        }
+        .Daily { on } => {
+            if (try repo.set_daily(home, on)) is .Err(why) { w.app.each(win) { mut s => s.notice("Couldn’t keep this setting", why.text) } }
+            w.daily = repo.is_daily(home)
+        }
+    }
+    w.tell_updates()
+}
+
+fn World.check_update(mut w: World, quiet: bool, mut benches: Benches) {
+    let .Some(site) = w.site.clone() else { return }
+    w.updates.check(quiet)
+    benches.ask(0, .CheckUpdate { site })
+    w.tell_updates()
+}
+
+/// Looks for a new version if it is time to.
+fn World.check_daily(mut w: World, mut benches: Benches) needs { Machine } {
+    let .Some(home) = w.home.clone() else { return }
+    if w.updates.may_check_daily() && repo.take_daily(home) { w.check_update(true, mut benches) }
+}
+
+fn World.updated(mut w: World, step: repo.UpdateStep) {
+    w.updates.take(step)
+    w.tell_updates()
+}
+
+/// The programs that run in terminals.
+priv fn World.running(_w: World) -> Vec<str> { [] }
+
+/// Hands over to the new version, which waits until this one is gone. Says whether it does.
+fn World.replace_app(mut w: World) -> bool needs { Around } {
+    w.updating = false
+    let failed = "It is gone."
+    if w.site is .Some(site) && w.updates.offer is .Some(offer) {
+        match (try repo.install_update(site, offer)) {
+            .Ok(_) => return true
+            .Err(why) => failed = why.text
+        }
+    }
+    w.updates.phase = .Failed(failed)
+    w.tell_updates()
+    w.app.each(w.front()) { mut s => s.edits.ask = .Some(.Update) }
+    false
+}
+
+/// The app goes on after all.
+fn World.stays(mut w: World) {
+    if !std.mem.take(mut w.updating) { return }
+    w.updates.phase = .Ready
+    w.tell_updates()
+}
+
+/// Reads the settings again if they changed.
+fn World.read_settings(mut w: World) needs { Machine } {
+    let .Some(home) = w.home.clone() else { return }
+    match (try repo.read_settings(home.settings, mut w.settings_text)) {
+        .Ok(.None) => {}
+        .Ok(.Some(set)) => {
+            w.settings = set
+            w.restyle = true
+            w.app.tab_width = w.settings.tab_width
+            for s in mut w.app.windows { s.tab_width = w.settings.tab_width }
+        }
+        .Err(why) => { let text = why.text; w.app.each(w.front()) { mut s => s.notice("Couldn’t read the settings", text) } }
+    }
+}
+
+/// Has code show in the font of the settings, or the usual one if that isn't installed.
+fn World.load_fonts(w: World, mut r: ui.app.Runner<u32, Msg>) needs { ui.WindowHost } {
+    for (face, weight) in [(kit.FACE_CODE, 0u8), (kit.FACE_CODE_BOLD, 2u8)] {
+        r.font(face, ".AppleSystemUIFontMonospaced-Regular", weight)
+        let name = w.settings.font.trim()
+        if !name.is_empty() { r.font(face, name, weight) }
+    }
+}

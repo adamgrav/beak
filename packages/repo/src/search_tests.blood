@@ -1,0 +1,145 @@
+namespace repo
+
+fn query(text: str, flags: str) -> Query {
+    Query { text: text.clone(), case: flags.contains("c"), word: flags.contains("w"), regex: flags.contains("r") }
+}
+
+fn found(text: str, flags: str, within: str) -> u64 fails { Fault } { query(text, flags).matcher()?.find(within).len() }
+
+fn mistake(text: str, flags: str) -> str { why(try query(text, flags).matcher()) }
+
+test "matches as asked" {
+    assert found("ab", "", "ab AB cab")? == 3
+    assert found("ab", "c", "ab AB cab")? == 2
+    assert found("ab", "w", "ab AB cab")? == 2
+    assert found("ab", "cw", "ab AB cab")? == 1
+    assert found("a.", "", "a. ab")? == 1
+    assert found("a.", "r", "a. ab")? == 2
+    assert found("&x", "w", "&x &xy")? == 1
+    assert found("a$", "r", "a\r\nba\nab")? == 2
+    assert found("x*", "r", "abc")? == 0
+    assert found("É", "", "é")? == 1
+    assert mistake("a(", "") == ""
+    assert mistake("a(", "r") == "unclosed group"
+    assert mistake("a)(b", "rw") != ""
+}
+
+test "expressions mean what people expect" {
+    assert found("\\d{2,3}", "r", "1 12 1234")? == 2
+    assert found("[^a-c\\s]+", "r", "abc def abd")? == 2
+    assert found("(?i)AB(?-i)c", "rc", "abc ABc ABC")? == 2
+    assert found("^\\s*#", "r", "# a\n  # b\nc #")? == 2
+    assert found("a+?", "r", "aaa")? == 3
+    assert found("\\bfn\\b", "r", "fn fnx (fn)")? == 2
+    assert found("[[:alpha:]]+", "r", "ab1cd")? == 2
+    assert found("\\p{Lu}", "rc", "aÄB")? == 2
+    assert found("\\x41|\\u{e9}", "rc", "Aé")? == 2
+    assert found(".", "r", "a\nb")? == 2
+    // The alternative written first wins over the longer one.
+    let first = query("a|ab", "r").matcher()?.find("ab")
+    assert first == [Span { start: 0, end: 1 }]
+    for wrong in ["*a", "[a", "a{2", "\\", "(?<n>a)(?<n>b)", "[b-a]", "a{3,2}", "\\q", "(?z)a"] {
+        assert mistake(wrong, "r") != ""
+    }
+}
+
+test "places matches in their lines" {
+    let got: Vec<str> = Vec.new()
+    let matcher = query("b", "").matcher()?
+    for h in hits(matcher, .None, "b\r\n\n\t\tab b\r\nü b", 9, mut matcher.scratch()) {
+        got.push("${h.line} ${h.range.start}-${h.range.end} ${h.excerpt} ${h.mark.start}-${h.mark.end}")
+    }
+    assert got == ["1 0-1 b 0-1", "3 3-4 ab b 1-2", "3 5-6 ab b 3-4", "4 3-4 ü b 3-4"]
+    // A match over several lines is cut to its first.
+    let over = query("a\\s+b", "r").matcher()?
+    let cut = hits(over, .None, "xa\r\n b", 9, mut over.scratch())
+    assert cut[0].range == Span { start: 1, end: 2 }
+
+    let long = "${"é".repeat(500)}needle${"é".repeat(500)}"
+    let needle = query("needle", "").matcher()?
+    let all = hits(needle, .None, long, 9, mut needle.scratch())
+    assert all[0].excerpt[all[0].mark.start..all[0].mark.end] == "needle"
+    assert all[0].excerpt.len < 260
+}
+
+test "searches what git does not ignore and unsaved text" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", "out\n")?
+        put("$dir/a", "one needle\n")?
+        put("$dir/b", "needle\nneedle\n")?
+        put_bytes("$dir/bin", [0, 'n', 'e', 'e', 'd', 'l', 'e'])?
+        put("$dir/edited", "needle")?
+        put("$dir/out", "needle")?
+        std.sys.Fs.symlink("a", "$dir/link")?
+        // Longer than what is looked at first, with the match at its end.
+        put("$dir/sub/long", "${"0123456789\n".repeat(3000)}needle")?
+        let matcher = query("needle", "").matcher()?
+        let drafts: Map<str, str> = Map.new()
+        drafts.insert("edited", "\nneedles")
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        let all = search(dir, true, matcher, .None, drafts, 5, stop)?
+        let got: Vec<str> = Vec.new()
+        for f in all.files { got.push("${f.path} ${f.hits.len()} ${f.hits[0].line}") }
+        assert got == ["a 1 1", "b 2 1", "edited 1 2", "sub/long 1 3001"]
+        assert !all.more
+        let some = search(dir, true, matcher, .None, drafts, 2, stop)?
+        assert some.files.fold(0u64) { n, f => n + f.hits.len() } == 2
+        assert some.more
+        let same = stop.share()
+        defer Stop.release(move same)
+        same.set()
+        assert search(dir, true, matcher, .None, drafts, 5, stop)?.files.is_empty()
+    }
+}
+
+fn replaced(find: str, flags: str, with: str, text: str) -> str fails { Fault } {
+    let matcher = query(find, flags).matcher()?
+    matcher.replace(text, matcher.replacement(with), .None).text
+}
+
+test "replaces plain text as written" {
+    assert replaced("a.b", "", "$$1\\n", "a.b axb A.B")? == "$$1\\n axb $$1\\n"
+    assert replaced("ab", "w", "", "ab cab ab")? == " cab "
+}
+
+fn swapped(with: str) -> str fails { Fault } { replaced("(\\w+)=(?<value>\\w+)", "r", with, "a=1, b=2")? }
+
+test "replaces with groups" {
+    assert swapped("$$2=$$1")? == "1=a, 2=b"
+    assert swapped("$${value}_$$1x")? == "1_ax, 2_bx"
+    assert swapped("[$$&]$$$$")? == "[a=1]$$, [b=2]$$"
+    assert swapped("$$12")? == "a2, b2"
+    assert swapped("$$7 $${no} é$$")? == "$$7 $${no} é$$, $$7 $${no} é$$"
+    assert swapped("\\t\\\\n\\n\\d")? == "\t\\n\n\\d, \t\\n\n\\d"
+}
+
+test "replacing keeps the line breaks" {
+    assert replaced("b\\n", "r", "x\\ny\\n", "a\r\nb\r\nc")? == "a\r\nx\r\ny\r\nc"
+    assert replaced("\\s+$", "r", "", "a \r\nb")? == "a\r\nb"
+}
+
+test "replaces only the chosen places" {
+    let matcher = query("a", "").matcher()?
+    let with = matcher.replacement("bb")
+    let text = "a a\na a"
+    let two = matcher.replace(text, with, .Some([Place { line: 2, byte: 0 }, Place { line: 1, byte: 2 }]))
+    assert two == NewText { text: "a bb\nbb a", count: 2 }
+    // What has moved since is left alone.
+    let none = matcher.replace(text, with, .Some([Place { line: 1, byte: 1 }, Place { line: 3, byte: 0 }]))
+    assert none == NewText { text: "a a\na a", count: 0 }
+}
+
+test "hits say what would replace them" {
+    let matcher = query("(a)b", "r").matcher()?
+    let with = matcher.replacement("$$1")
+    let got: Vec<str> = Vec.new()
+    for h in hits(matcher, .Some(with), "ab\r\n  ab", 9, mut matcher.scratch()) {
+        got.push("${h.line} ${h.range.start}-${h.range.end} ${h.new ?? "none"}")
+    }
+    assert got == ["1 0-2 a", "2 2-4 a"]
+}

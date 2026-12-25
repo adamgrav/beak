@@ -1,0 +1,360 @@
+/// Notes on lines of the diff, to hand to whoever is to change them: writing them there, and the list
+/// of them in the sidebar. What a note is and how it follows its lines is in [[repo.Note]].
+namespace beak
+
+pub struct Review {
+    pub notes: Vec<repo.Note> = []
+    /// The note that is being written.
+    pub draft: Option<Drafted> = .None
+    /// The words of those in the diff.
+    cards: Vec<Card> = []
+    pub list: widgets.List = widgets.List { row_h: NOTE_ROW }
+}
+
+pub struct Drafted {
+    /// Everything but its text. One that is there already is changed.
+    note: repo.Note
+    pub field: editor.Field
+    w: f32 = 0.0
+}
+
+priv struct Card { id: u64, text: str, field: editor.Field, w: f32 = 0.0 }
+
+/// What the buttons of notes do.
+@derive(Copy, Eq, Show)
+pub enum NotePress { Keep, Drop, Change { id: u64 }, Remove { id: u64 }, RemoveCopied, Copy }
+
+priv const NOTE_ROW: f32 = 24.0
+priv const MOST_ROWS: u64 = 6
+/// What the draft goes by in the diff.
+const DRAFT: u64 = 0
+priv const CARD_W: f32 = 640.0
+priv const OLD: u32 = 0xffca00
+
+fn Drafted.new(note: repo.Note, text: str) -> Drafted { Drafted { note: note.clone(), field: editor.Field.area(text, "What should change here?", 2, 12) } }
+
+/// What is being written, to go on with later.
+pub fn Review.writing(r: Review) -> Option<repo.Writing> {
+    match r.draft { .Some(d) => .Some(repo.Writing { note: d.note.clone(), text: d.field.text() }), .None => .None }
+}
+
+pub fn Review.go_on(mut r: Review, with: Option<repo.Writing>) { r.draft = match with { .Some(w) => .Some(Drafted.new(w.note, w.text)), .None => .None } }
+
+/// Whether nothing was typed that would be lost.
+priv fn Drafted.is_same(d: Drafted) -> bool { d.field.text().trim() == d.note.text }
+
+priv fn Window.notes_at(s: Window) -> Option<str> {
+    let .Some(state) = s.dirs.state else { return .None }
+    .Some(repo.notes_file(state, s.edits.root))
+}
+
+/// Reads the notes again, which another window may have changed. Says whether they are others.
+fn Window.reread_notes(mut s: Window) -> bool needs { Machine } {
+    let .Some(file) = s.notes_at() else { return false }
+    let .Ok(notes) = (try repo.read_notes(file)) else { return false }
+    if notes == s.review.notes { return false }
+    s.review.notes = notes
+    true
+}
+
+/// Takes in what another window did to the notes.
+pub fn Window.read_notes(mut s: Window) needs { Machine } { if s.edits.git { let _ = s.reread_notes() } }
+
+priv fn Window.notes_changed(mut s: Window) needs { Machine } {
+    let .Some(file) = s.notes_at() else { return }
+    if (try repo.write_notes(file, s.review.notes)) is .Err(why) { s.notice("Couldn’t keep the notes", why.text) }
+}
+
+/// The file of the diff that `n` is on, if it is there.
+fn Window.file_of(s: Window, n: repo.Note) -> Option<u64> {
+    let of: Option<str> = match n.commit { .Some(c) => .Some(c.a.clone()), .None => .None }
+    if of != s.changes.of { return .None }
+    // Staging a file takes its notes along.
+    match s.changes.keys.find_index({ k => k.path == n.path && k.staged == n.staged }) {
+        .Some(i) => .Some(i)
+        .None => s.changes.keys.find_index { k => k.path == n.path }
+    }
+}
+
+priv fn Window.find_note(s: Window, mut n: repo.Note) needs { Machine } {
+    if s.file_of(n) is .Some(file) {
+        n.staged = s.changes.keys[file].staged
+        n.find(s.changes.files[file].text(if n.old { .Old } else { .New }).text)
+    } else if n.old {
+        n.outdated = true
+    } else {
+        // It has no change any more, but may still be there.
+        match (try repo.read(whole(s.edits.root, n.path))) { .Ok(read) => n.find(read.text), .Err(_) => n.outdated = true }
+    }
+}
+
+/// Finds the lines of the notes in the files as they are now.
+pub fn Window.find_notes(mut s: Window) needs { Machine } {
+    if !s.edits.git { return }
+    let _ = s.reread_notes()
+    let notes = std.mem.take(mut s.review.notes)
+    let before = notes.clone()
+    if s.changes.of is .None { for n in mut notes { if n.commit is .None { s.find_note(mut n) } } }
+    let same = notes == before
+    s.review.notes = notes
+    if std.mem.take(mut s.review.draft) is .Some(d) {
+        if s.changes.of is .None && d.note.commit is .None { s.find_note(mut d.note) }
+        let shown = s.file_of(d.note) is .Some(_)
+        s.review.draft = .Some(d)
+        // There is no place to go on writing it.
+        if !shown { s.keep_note(); return }
+    }
+    if !same { s.notes_changed() }
+}
+
+/// Starts a note on lines of the diff.
+pub fn Window.write_note(mut s: Window, lines: diffs.Lines, mut tx: Tx) needs { Machine } {
+    // What was typed is not to be lost.
+    s.keep_note()
+    let file = lines.file.to_u64()
+    if file >= s.changes.files.len() { return }
+    // They may go from one side to the other: the side that they end on counts.
+    let side = lines.to.side
+    let start = if lines.from.side == side { lines.from.line } else { lines.to.line }
+    let commit: Option<repo.Pair<str, str>> = match s.commit { .Some(c) => .Some(repo.pair(c.about.id.clone(), c.about.subject.clone())), .None => .None }
+    let note = repo.Note {
+        id: repo.now_ms(), path: s.changes.keys[file].path.clone(), old: side == .Old, staged: s.changes.keys[file].staged, commit
+        lines: repo.pair(std.num.min(start, lines.to.line), std.num.max(start, lines.to.line))
+    }
+    if !note.put_on(s.changes.files[file].text(side).text) { return }
+    s.review.draft = .Some(Drafted.new(note, ""))
+    tx.wish(.Focus { on: .Note })
+}
+
+/// Starts one on the lines that are selected. Says whether there are any.
+pub fn Window.write_note_here(mut s: Window, mut tx: Tx) -> bool needs { Machine } {
+    if !(s.screen is .Changes) || !s.edits.git { return false }
+    let .Some(lines) = s.changes.d.selected else { return false }
+    s.write_note(lines, mut tx)
+    true
+}
+
+/// Makes a note of what is being written, if there is anything.
+pub fn Window.keep_note(mut s: Window) needs { Machine } {
+    let .Some(d) = std.mem.take(mut s.review.draft) else { return }
+    let _ = s.reread_notes()
+    repo.keep_note(mut s.review.notes, d.note, d.field.text())
+    s.notes_changed()
+}
+
+/// Has the notes on what was `old` go by its new name.
+pub fn Window.move_notes(mut s: Window, old: str, new: str) needs { Machine } {
+    if !s.edits.git { return }
+    let _ = s.reread_notes()
+    if repo.move_notes(mut s.review.notes, old, new) { s.notes_changed() }
+}
+
+/// Copies the notes that were not copied yet as one message, or else all of them.
+pub fn Window.copy_notes(mut s: Window, mut tx: Tx) needs { Machine } {
+    s.keep_note()
+    let _ = s.reread_notes()
+    let notes = repo.notes_to_copy(s.review.notes)
+    if notes.is_empty() { return }
+    tx.wish(.Copy { text: repo.notes_message(notes, s.title) { path => fence_of(path) } })
+    for n in mut s.review.notes { n.copied = true }
+    s.notes_changed()
+}
+
+/// What Markdown calls the language of a file.
+priv fn fence_of(path: str) -> str {
+    match highlights.Lang.of_file(path.clone(), "") { .Some(lang) if lang != highlights.PLAIN => lang.name(), _ => "" }
+}
+
+/// Goes to the lines of a note.
+priv fn Window.go_to_note(mut s: Window, id: u64, mut tx: Tx) needs { Machine } {
+    let .Some(i) = s.review.notes.find_index({ n => n.id == id }) else { return }
+    let n = s.review.notes[i].clone()
+    if s.file_of(n) is .None && s.commit is .Some(_) && n.commit is .None { s.close_commit() }
+    if s.file_of(n) is .Some(file) {
+        if s.is_page(file) { s.pages = false; s.keep_pages() }
+        let at = diffs.LineRef { side: if n.old { .Old } else { .New }, line: n.lines.a }
+        if s.changes.d.rows.files[file].collapsed { let _ = s.changes.d.fold_file(s.changes.files, file.to_u32()) }
+        let _ = s.changes.d.scroll_to_line(s.changes.files, file.to_u32(), at)
+    } else if n.commit is .Some(c) {
+        s.ask_for_commit(c.a, .None, mut tx)
+    } else if s.lists(n.path) {
+        s.open(n.path, .Some(n.lines.a.to_u64()), true, mut tx)
+    }
+}
+
+pub fn Window.on_notes(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
+    let .Some(p) = s.review.list.handle(e) else { return }
+    let .Some(row) = p.row else { return }
+    if !p.right && row < s.review.notes.len() { let id = s.review.notes[row].id; s.go_to_note(id, mut tx) }
+}
+
+pub fn Window.note_press(mut s: Window, what: NotePress, mut tx: Tx) needs { Machine } {
+    match what {
+        .Keep => s.keep_note()
+        .Drop => s.review.draft = .None
+        .Change { id } => {
+            s.keep_note()
+            let .Some(i) = s.review.notes.find_index({ n => n.id == id }) else { return }
+            let n = s.review.notes[i].clone()
+            s.review.draft = .Some(Drafted.new(n, n.text))
+            tx.wish(.Focus { on: .Note })
+        }
+        .Remove { id } => { let _ = s.reread_notes(); s.review.notes.retain { n => n.id != id }; s.notes_changed() }
+        .RemoveCopied => { let _ = s.reread_notes(); s.review.notes.retain { n => !n.copied }; s.notes_changed() }
+        .Copy => s.copy_notes(mut tx)
+    }
+}
+
+pub fn Window.note_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods) -> bool needs { Machine } {
+    if key is .Enter && mods.cmd { s.keep_note(); return true }
+    if !(key is .Escape) { return false }
+    // Only a button throws away what was typed.
+    if s.review.draft is .Some(d) && d.is_same() { s.review.draft = .None }
+    true
+}
+
+/// Something in the words of a note, which can be selected.
+pub fn Window.on_card(mut s: Window, id: u64, e: ui.InputEvent, mut tx: Tx) {
+    if e.kind is .Focus { s.pane.blur() }
+    for c in mut s.review.cards {
+        if c.id != id { continue }
+        let out = c.field.handle(e)
+        if out.did.copy is .Some(text) { tx.wish(.Copy { text: "$text" }) }
+    }
+}
+
+/// How wide a card can be on a side of a file, and the diff has `w`.
+priv fn Window.card_w(s: Window, file: u64, old: bool, w: f32) -> f32 {
+    let room = if !s.changes.d.rows.is_split(file.to_u32()) { w - kit.BAR_W } else if old { w / 2.0 } else { w / 2.0 - kit.BAR_W }
+    std.num.max(std.num.min(CARD_W, room - 32.0), 120.0)
+}
+
+/// Puts the notes under their lines in the diff, which has `w` across.
+pub fn Window.place_notes(mut s: Window, w: f32) {
+    let out: Vec<diffs.Note> = []
+    let cards: Vec<Card> = []
+    let had = std.mem.take(mut s.review.cards)
+    for n in s.review.notes {
+        if s.review.draft is .Some(d) && d.note.id == n.id { continue }
+        let .Some(file) = s.file_of(n) else { continue }
+        let at = had.find_index { c => c.id == n.id && c.text == n.text }
+        let c = match at { .Some(i) => had[i].clone(), .None => { let field = editor.Field.area(n.text, "", 1, 100_000); field.edit.locked = true; Card { id: n.id, text: n.text.clone(), field } } }
+        c.w = s.card_w(file, n.old, w) - 20.0
+        if c.field.page.ruler.host() != s.host { c.field.page.ruler.follow(s.host) }
+        c.field.fit(c.w)
+        out.push(diffs.Note { file: file.to_u32(), at: diffs.LineRef { side: if n.old { .Old } else { .New }, line: n.lines.b }, h: 16.0 + 20.0 + 28.0 + c.field.height(), id: n.id })
+        cards.push(c)
+    }
+    s.review.cards = cards
+    if std.mem.take(mut s.review.draft) is .Some(d) {
+        if s.file_of(d.note) is .Some(file) {
+            d.w = s.card_w(file, d.note.old, w) - 36.0
+            if d.field.page.ruler.host() != s.host { d.field.page.ruler.follow(s.host) }
+            d.field.fit(d.w)
+            out.push(diffs.Note { file: file.to_u32(), at: diffs.LineRef { side: if d.note.old { .Old } else { .New }, line: d.note.lines.b }, h: 16.0 + 20.0 + 16.0 + d.field.height() + 32.0, id: DRAFT })
+        }
+        s.review.draft = .Some(d)
+    }
+    s.changes.d.set_notes(s.changes.files, out)
+}
+
+/// Measures the words of the notes. Says whether any was not known.
+pub fn Window.settle_notes(mut s: Window) -> bool needs { ui.WindowHost } {
+    let any = false
+    for c in mut s.review.cards { if c.field.settle() { any = true } }
+    any
+}
+
+/// A note under its lines, or the field to write one in.
+pub fn Window.draw_note(s: Window, mut v: ui.View<What>, id: u64, caret: bool) {
+    let style = v.style(ui.Style { pad: ui.Insets.xy(16.0, 8.0) })
+    v.row("note", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 8.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), pad: ui.Insets.all(10.0) })
+        if id == DRAFT {
+            let .Some(d) = s.review.draft else { return }
+            let w = d.w + 36.0
+            v.col("card", ui.Box { w: .Fixed(w), h: .Fill, gap: 8.0, style: look }) { mut v => draw_draft(d, mut v, w - 20.0, caret) }
+            return
+        }
+        let .Some(i) = s.review.notes.find_index({ n => n.id == id }) else { return }
+        let .Some(k) = s.review.cards.find_index({ c => c.id == id }) else { return }
+        let field: view editor.Field = s.review.cards[k].field
+        v.col("card", ui.Box { w: .Fixed(s.review.cards[k].w + 20.0), h: .Fill, gap: 8.0, style: look }) { mut v =>
+            draw_head(s.review.notes[i], mut v)
+            field.draw(mut v, "words", false, { move e => .Card { id, e } })
+        }
+    }
+}
+
+priv fn draw_draft(d: Drafted, mut v: ui.View<What>, w: f32, caret: bool) {
+    framed(mut v, "text", w, d.field.height() + 16.0, d.field.page.focused, false) { mut v => draw_field(d.field, mut v, .Note, caret) }
+    v.row("buttons", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+        words(mut v, "hint", "⌘↩ to add", kit.MUTED, kit.face(11.0))
+        v.space()
+        widgets.button(mut v, "cancel", "Cancel", .Neutral, .Press { what: .Note { what: .Drop } })
+        widgets.button(mut v, "keep", if d.note.text.is_empty() { "Add Note" } else { "Save Note" }, .Submit, .Press { what: .Note { what: .Keep } })
+    }
+}
+
+priv fn draw_head(n: repo.Note, mut v: ui.View<What>) {
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+        words(mut v, "lines", if n.lines.a == n.lines.b { "Line ${n.lines.a}" } else { "Lines ${n.lines.a}–${n.lines.b}" }, kit.MUTED, kit.face(11.0))
+        if n.outdated { chip(mut v, "Outdated", OLD) }
+        if n.copied { chip(mut v, "Copied", kit.MUTED) }
+        v.space()
+        widgets.icon_button(mut v, "edit", .Pencil, "Edit Note", widgets.Face {}, .Press { what: .Note { what: .Change { id: n.id } } })
+        widgets.icon_button(mut v, "remove", .Close, "Remove Note", widgets.Face {}, .Press { what: .Note { what: .Remove { id: n.id } } })
+    }
+}
+
+priv fn chip(mut v: ui.View<What>, label: str, color: u32) {
+    v.row(label, ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, style: v.style(ui.Style { radius: 4.0, bg: .Some(kit.mix(color, 0.2, kit.PANEL)), pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v => words(mut v, "label", label, color, kit.face(11.0)) }
+}
+
+/// How high the list in the sidebar is.
+pub fn Window.notes_h(s: Window) -> f32 {
+    if s.review.notes.is_empty() { return 0.0 }
+    1.0 + NOTE_ROW + 4.0 + std.num.min(s.review.notes.len(), MOST_ROWS).to_f32() * NOTE_ROW + 4.0
+}
+
+pub fn Window.fit_notes(mut s: Window, w: f32) {
+    s.review.list.len = s.review.notes.len()
+    s.review.list.fit(w, std.num.min(s.review.notes.len(), MOST_ROWS).to_f32() * NOTE_ROW)
+}
+
+/// All notes, for the sidebar.
+pub fn Window.draw_notes(s: Window, mut v: ui.View<What>, w: f32) {
+    let notes: view Vec<repo.Note> = s.review.notes
+    if notes.is_empty() { return }
+    let new = notes.filter({ n => !n.copied }).len()
+    v.col("notes", ui.Box { w: .Fixed(w), h: .Fixed(s.notes_h()) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.SEPARATOR)) }) })
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(NOTE_ROW + 4.0), gap: 5.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+            words(mut v, "what", "Notes", kit.TEXT, kit.face(13.0))
+            v.space()
+            let label = if new == 0 { "Copy Again" } else if new == 1 { "Copy 1 Note" } else { "Copy $new Notes" }
+            let bg = kit.rgb(if new > 0 { 0x0a84d6 } else { 0x242424 })
+            let style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 5.0, bg: .Some(bg), hover_bg: .Some(bg), color: .Some(kit.rgb(kit.TEXT)), font: kit.face(11.0) })
+            v.button_box("copy", label, .Hug, .Fixed(22.0), style, .Press { what: .Note { what: .Copy } })
+            if new < notes.len() { widgets.icon_button(mut v, "forget", .Close, "Remove Copied Notes", widgets.Face {}, .Press { what: .Note { what: .RemoveCopied } }) }
+        }
+        v.scope("list", |move e: widgets.ListEvent| -> What { .List { on: .Note, e } }, |mut v| {
+            s.review.list.draw(mut v, "rows", "Notes") { mut v, i, y => draw_row(s.review, mut v, i, y) }
+        })
+    }
+}
+
+priv fn draw_row(r: Review, mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+    let n = r.notes[i]
+    let w = r.list.scroll.w
+    if r.list.over == .Some(i) { kit.fill(mut v, 0.0, y, w, NOTE_ROW, kit.rgb(kit.SEPARATOR), 5.0) }
+    kit.icon(mut v, .Note, 8.0, y + 5.0, 14.0, kit.rgb(if n.outdated { OLD } else if n.copied { kit.MUTED } else { kit.MODIFIED }))
+    let (font, small) = (kit.face(13.0), kit.face(11.0))
+    let name = name_of(n.place()).to_owned()
+    let wide = v.measure_text(name, small)
+    let right = w - 8.0 - wide
+    kit.put(mut v, name, right, y, wide + 2.0, NOTE_ROW, kit.rgb(kit.MUTED), small)
+    let first = std.text.split(n.text, "\n")[0].clone()
+    let room = right - 6.0 - 28.0
+    if room > 0.0 { kit.put(mut v, kit.cut(mut v, first, room, font), 28.0, y, room, NOTE_ROW, kit.rgb(if n.copied { kit.MUTED } else { kit.TEXT }), font) }
+}

@@ -1,0 +1,169 @@
+/// The history that Git keeps.
+namespace repo
+
+@derive(Eq)
+pub struct Commit {
+    pub id: str
+    pub parents: Vec<str> = Vec.new()
+    pub refs: Vec<Ref> = Vec.new()
+    pub author: str = ""
+    /// Unix seconds.
+    pub time: i64 = 0
+    pub subject: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Ref { pub kind: RefKind, pub name: str }
+
+@derive(Copy, Eq, Show)
+pub enum RefKind {
+    /// The branch checked out, or `HEAD` itself when there is none.
+    Head
+    Branch
+    Remote
+    Tag
+}
+
+/// How a commit is asked for, so that `parse_commit` can read it.
+const COMMIT_FORMAT: str = "%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s"
+
+priv fn is_known(root: str, rev: str) -> bool needs { std.sys.Process, Shell } {
+    (try output(root, ["rev-parse", "-q", "--verify", rev.clone()])) is .Ok(_)
+}
+
+/// The last commits of the current branch and the one it follows, children before parents.
+pub fn log(root: str, limit: u64) -> Vec<Commit> needs { std.sys.Process, Shell } fails { Fault } {
+    // Before the first commit there is nothing to list.
+    if !is_known(root, "HEAD") { return Vec.new() }
+    let args: Vec<str> = [
+        "log", "--topo-order", "-z", "--decorate=full", "--no-show-signature", "--format=$COMMIT_FORMAT",
+        "--max-count=$limit", "HEAD",
+    ]
+    if is_known(root, "@{upstream}") { args.push("@{upstream}") }
+    args.push("--")
+    let out = lossy(output(root, args)?)
+    let commits: Vec<Commit> = Vec.new()
+    for line in out.split_views("\0") {
+        if parse_commit(line) is .Some(c) { commits.push(c) }
+    }
+    commits
+}
+
+/// The commit `id`.
+pub fn find_commit(root: str, id: str) -> Commit needs { std.sys.Process, Shell } fails { Fault } {
+    let out = lossy(output(root, ["log", "-1", "--decorate=full", "--no-show-signature", "--format=$COMMIT_FORMAT", id.clone(), "--"])?)
+    parse_commit(trim_breaks(out)) ?? fail Fault.new("no such commit")
+}
+
+@derive(Eq)
+pub struct FileCommit {
+    pub commit: Commit
+    /// What the file was called then.
+    pub name: str
+}
+
+/// The last commits that changed the file at `path`, each with what it was called then.
+pub fn file_log(root: str, path: str, limit: u64) -> Vec<FileCommit> needs { std.sys.Process, Shell } fails { Fault } {
+    if !is_known(root, "HEAD") { return Vec.new() }
+    let out = lossy(output_of(writing(root, [
+        "log", "--follow", "-M", "-z", "--name-status", "--decorate=full", "--no-show-signature", "--no-ext-diff",
+        "--format=%x1e$COMMIT_FORMAT%x1f", "--max-count=$limit", "HEAD", "--", path.clone(),
+    ]))?)
+    let found: Vec<FileCommit> = Vec.new()
+    for entry in out.split_views("\x1e") {
+        // After the subject comes what became of the file, then its names, the latest last.
+        let .Some(end) = std.bytes.rfind_byte(entry, 0x1f) else { continue }
+        let .Some(commit) = parse_commit(entry[0..end]) else { continue }
+        let names = std.text.trim_bytes(entry[end + 1..]) { b => b is '\0' | '\n' }
+        let from = match std.bytes.rfind_byte(names, 0) { .Some(at) => at + 1, .None => 0 }
+        found.push(FileCommit { commit, name: if from == names.len { path.clone() } else { names[from..].clone() } })
+    }
+    found
+}
+
+priv fn parse_commit(line: view str) -> Option<Commit> from {} {
+    let fields = std.text.splitn(line.to_owned(), "\x1f", 6)
+    if fields.len() < 6 { return .None }
+    let refs: Vec<Ref> = Vec.new()
+    for text in std.text.split(fields[2], ", ") {
+        if parse_ref(text) is .Some(r) { refs.push(r) }
+    }
+    .Some(Commit {
+        id: std.text.trim_matches(fields[0], "\n")
+        parents: std.text.split_whitespace(fields[1])
+        refs
+        author: fields[3].clone()
+        time: std.text.parse_i64(fields[4]) ?? return .None
+        subject: fields[5].clone()
+    })
+}
+
+priv fn parse_ref(text: str) -> Option<Ref> {
+    if text == "HEAD" { return .Some(Ref { kind: .Head, name: "HEAD" }) }
+    for (start, kind) in [
+        ("HEAD -> refs/heads/", RefKind.Head), ("refs/heads/", RefKind.Branch),
+        ("tag: refs/tags/", RefKind.Tag), ("refs/remotes/", RefKind.Remote),
+    ] {
+        let .Some(name) = after(text, start) else { continue }
+        // Where a remote's `HEAD` points says nothing that its branches don't.
+        if kind is .Remote && name.ends_with("/HEAD") { return .None }
+        return .Some(Ref { kind, name })
+    }
+    .None
+}
+
+/// What a commit changed, compared with its first parent.
+pub fn commit_changes(root: str, id: str) -> Vec<Change> needs { std.sys.Process, Shell } fails { Fault } {
+    let out = lossy(output(root, [
+        "show", "-z", "-M", "--format=", "--name-status", "--no-show-signature", "--no-ext-diff",
+        "--diff-merges=first-parent", id.clone(), "--",
+    ])?)
+    let fields = std.text.split(out, "\0")
+    let sides: Vec<Side> = Vec.new()
+    let wanted: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let kind = std.text.trim_matches(fields[i], "\n")
+        if kind.is_empty() { break }
+        let path = fields[i + 1].clone()
+        i += 2
+        let old_path: Option<str> = .None
+        let status: Status = match kind.byte(0) {
+            'A' => .Added
+            'D' => .Deleted
+            'R' => .Renamed
+            _ => .Modified
+        }
+        if status is .Renamed {
+            old_path = .Some(path)
+            path = if i < fields.len() { fields[i].clone() } else { "" }
+            i += 1
+        }
+        let before = old_path ?? path
+        let old: Option<str> = if status is .Added { .None } else { .Some("$id^1:$before") }
+        let new: Option<str> = if status is .Deleted { .None } else { .Some("$id:$path") }
+        if old is .Some(name) { wanted.push(name.clone()) }
+        if new is .Some(name) { wanted.push(name.clone()) }
+        sides.push(Side { path, status, staged: false, old_path, old, new })
+    }
+    let blobs = Blobs.read(root, wanted)?
+    let changes: Vec<Change> = Vec.with_capacity(sides.len())
+    for s in sides {
+        let c = change(s.path.clone(), s.old_path.clone(), s.status, blobs.get(s.old), blobs.get(s.new).to_vec())
+        c.locked = .Some("it is part of a commit")
+        changes.push(c)
+    }
+    changes
+}
+
+/// Where Git keeps the state of the repository at `root`: usually one folder inside it, but
+/// others for a linked worktree or a submodule.
+pub fn git_dirs(root: str) -> Vec<str> needs { Machine } fails { Fault } {
+    let out = lossy(output(root, ["rev-parse", "--absolute-git-dir", "--git-common-dir"])?)
+    let dirs: Vec<str> = Vec.new()
+    for line in std.text.lines(out) {
+        let dir = std.sys.Fs.resolve(std.path.join(root, line)) ?? continue
+        if is_folder(dir) && !dirs.contains(dir) { dirs.push(dir) }
+    }
+    dirs
+}

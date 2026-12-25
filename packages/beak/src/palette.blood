@@ -1,0 +1,255 @@
+/// Choosing a file, a command, a heading or a branch by typing part of its name.
+namespace beak
+
+priv const PALETTE_W: f32 = 600.0
+priv const CHOICE_H: f32 = 28.0
+priv const FIELD_H: f32 = 36.0
+/// How many rows show at once.
+priv const ROWS_AT_MOST: f32 = 12.0
+
+pub struct Palette {
+    pub field: editor.Field
+    pub rows: Vec<Choosable> = []
+    /// The branches, when they are what there is to choose from.
+    pub branches: Option<Vec<repo.Branch>> = .None
+    pub at: u64 = 0
+    pub list: widgets.List = widgets.List { row_h: CHOICE_H, pad: 6.0 }
+}
+
+/// One of the things to choose from. The bytes of `name` at `marks` were typed. `note` stands at the
+/// end.
+pub struct Choosable { pub what: Chosen, pub name: str, pub marks: Vec<u64> = [], pub note: str = "" }
+
+pub enum Chosen {
+    File
+    /// The place of the command among all.
+    Command { at: u64 }
+    Branch { remote: Option<str>, current: bool }
+    NewBranch
+    /// Where in the open file the heading is.
+    Heading { at: u64 }
+}
+
+/// What was typed after the `>` that asks for commands, or the `@` that asks for headings.
+priv fn Palette.after(p: Palette, sign: str) -> Option<str> { if p.branches is .Some(_) { return .None }
+    let text = p.field.text()
+    if text.starts_with(sign) { .Some(text[sign.len..].clone()) } else { .None }
+ }
+pub fn Palette.is_of_commands(p: Palette) -> bool { p.after(">") is .Some(_) }
+pub fn Palette.is_of_files(p: Palette) -> bool { p.branches is .None && !p.is_of_commands() && p.after("@") is .None }
+
+pub fn Window.open_palette(mut s: Window, typed: str, mut tx: Tx) { s.show_palette(typed, .None, mut tx) }
+
+priv fn Window.show_palette(mut s: Window, typed: str, move branches: Option<Vec<repo.Branch>>, mut tx: Tx) {
+    s.pane.blur()
+    let hint = if branches is .Some(_) { "Type part of a branch’s name, or a new one" } else { "Type part of a file’s name, :12 for a line, @ for headings, or > for commands" }
+    s.palette = .Some(Palette { field: editor.Field.line(typed, hint), branches })
+    s.fill_palette()
+    tx.wish(.Focus { on: .Palette })
+}
+
+pub fn Window.close_palette(mut s: Window, mut tx: Tx) {
+    s.palette = .None
+    s.focus_editor(mut tx)
+}
+
+/// Offers the branches, as soon as Git has listed them.
+pub fn Window.choose_branch(mut s: Window, mut tx: Tx) { if s.edits.git { tx.wish(.Ask { question: .Branches { root: s.edits.root.clone() } }) } }
+pub fn Window.list_branches(mut s: Window, move branches: Vec<repo.Branch>, mut tx: Tx) { s.show_palette("", .Some(branches), mut tx) }
+
+/// Finds what there is to choose from for what is typed.
+pub fn Window.fill_palette(mut s: Window) {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    p.at = 0
+    p.rows = s.choosable(p)
+    p.list.len = std.num.max(p.rows.len(), 1)
+    p.list.to_top()
+    s.palette = .Some(p)
+    s.fit_palette()
+}
+
+priv fn Window.choosable(mut s: Window, p: Palette) -> Vec<Choosable> {
+    let text = p.field.text()
+    if p.branches is .Some(branches) {
+        let typed = text.trim()
+        let out: Vec<Choosable> = []
+        for m in widgets.among(branches.map({ b => b.name.clone() }), typed) {
+            let b = branches[m.at]
+            let ago = repo.ago(s.clock - b.time)
+            let note = if b.current { "current" } else if b.remote is .Some(r) { "$r, $ago" } else { ago }
+            out.push(Choosable { what: .Branch { remote: b.remote.clone(), current: b.current }, name: m.name.clone(), marks: m.marks.clone(), note })
+        }
+        let new = widgets.branch_name(typed)
+        if !new.is_empty() && !branches.any({ b => b.name == new }) { out.push(Choosable { what: .NewBranch, name: new, note: "new branch" }) }
+        return out
+    }
+    if p.after(">") is .Some(typed) {
+        let all = listed()
+        return [Choosable { what: .Command { at: all[m.at].at }, name: m.name.clone(), marks: m.marks.clone(), note: all[m.at].keys.clone() } for m in widgets.among(all.map({ c => c.title.clone() }), typed)]
+    }
+    if p.after("@") is .Some(typed) {
+        let all = s.headings()
+        return [Choosable { what: .Heading { at: all[m.at].at }, name: m.name.clone(), marks: m.marks.clone() } for m in widgets.among(all.map({ h => h.title.clone() }), typed)]
+    }
+    let (name, line) = widgets.split_line(text)
+    if name.trim().is_empty() {
+        if line is .Some(_) || text.starts_with(":") { return [] }
+        // The files seen last, then all others.
+        let current = s.pane.path()
+        let out: Vec<Choosable> = []
+        for path in s.recent { if current != .Some(path.clone()) && out.len() < SHOWN { out.push(Choosable { what: .File, name: path.clone() }) } }
+        for path in s.paths {
+            if out.len() >= SHOWN { break }
+            if current != .Some(path.clone()) && !s.recent.contains(path) { out.push(Choosable { what: .File, name: path.clone() }) }
+        }
+        return out
+    }
+    if s.names is .None { s.names = .Some(widgets.Names.new(s.paths.clone(), true)) }
+    let found = match s.names { .Some(names) => names.rank(name), .None => [] }
+    [Choosable { what: .File, name: m.name.clone(), marks: m.marks.clone() } for m in found]
+}
+
+priv const SHOWN: u64 = 50
+
+pub fn Window.fit_palette(mut s: Window) {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    p.field.fit(PALETTE_W - 32.0, FIELD_H)
+    p.list.fit(PALETTE_W, std.num.min(p.list.full_h(), ROWS_AT_MOST * CHOICE_H + 12.0))
+    s.palette = .Some(p)
+}
+
+pub fn Window.palette_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods, mut tx: Tx) -> bool needs { Machine } {
+    let .Some(p) = std.mem.take(mut s.palette) else { return false }
+    let count = p.rows.len()
+    let at = p.at
+    let plain = mods == ui.Mods {}
+    if count > 0 && plain && key is .Up | .Down {
+        p.at = if key is .Down { (at + 1) % count } else { (at + count - 1) % count }
+        p.list.reveal(p.at)
+        s.palette = .Some(p)
+        return true
+    }
+    s.palette = .Some(p)
+    match key {
+        .Enter => s.pick(at, mut tx)
+        .Escape => s.close_palette(mut tx)
+        .Up | .Down => return plain
+        _ => return false
+    }
+    true
+}
+
+pub fn Window.on_palette(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    let pressed = p.list.handle(e)
+    s.palette = .Some(p)
+    if pressed is .Some(q) && q.row is .Some(row) { s.pick(row, mut tx) }
+}
+
+/// Goes to what was chosen.
+priv fn Window.pick(mut s: Window, at: u64, mut tx: Tx) needs { Machine } {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    let line: Option<u64> = if p.is_of_files() && widgets.split_line(p.field.text()).1 is .Some(line) { .Some(line.to_u64()) } else { .None }
+    if at >= p.rows.len() {
+        if s.pane.path() is .Some(path) && line is .Some(_) { s.open(path, line, true, mut tx) } else { s.palette = .Some(p) }
+        return
+    }
+    let name = p.rows[at].name.clone()
+    match p.rows[at].what {
+        .File => { s.open(name, line, true, mut tx); return }
+        .Command { at } => { s.focus_editor(mut tx); s.run_command(COMMANDS[at].what, mut tx) }
+        .Branch { remote, current } => {
+            s.focus_editor(mut tx)
+            if !current { s.leave(s.edits.unsaved(), .Run { op: .Switch { name, remote: remote.clone() } }, mut tx) }
+        }
+        .Heading { at } => { s.focus_editor(mut tx); s.go_to_place(at, mut tx) }
+        .NewBranch => { s.focus_editor(mut tx); s.run(.Branch { name }, mut tx) }
+    }
+}
+
+/// What the list says when there is nothing in it.
+priv fn Window.nothing_to_choose(s: Window, p: Palette) -> str {
+    if p.branches is .Some(_) { return "There are no branches yet." }
+    if p.is_of_commands() { return "No commands match." }
+    if p.after("@") is .Some(_) { return "No headings match." }
+    let (name, line) = widgets.split_line(p.field.text())
+    if !name.trim().is_empty() { return "No files match." }
+    if s.pane.open.is_empty() { return "Open a file first to go to a line in it." }
+    if line is .Some(line) { "Return goes to line $line." } else { "Type the number of a line." }
+}
+
+pub fn Window.draw_palette(s: Window, mut v: ui.View<What>, caret: bool) {
+    let .Some(p) = s.palette else { return }
+    let cover = v.style(ui.Style { overlay: true, pad: ui.Insets { left: 0.0, right: 0.0, top: 8.0, bottom: 0.0 } })
+    v.col("palette", ui.Box { w: .Fill, h: .Fill, align: .Center, style: cover }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(PALETTE_W), style: floating(mut v, 0x1c1c1c, 0x3a3a3a, 10.0) }) { mut v =>
+            v.describe(0, if p.branches is .Some(_) { "Switch branch" } else { "Open file" })
+            v.row("typed", ui.Box { w: .Fill, h: .Fixed(FIELD_H), style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v => draw_field(p.field, mut v, .Palette, caret) }
+            v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.SEPARATOR)) }) })
+            v.scope("list", |move e: widgets.ListEvent| -> What { .List { on: .Palette, e } }, |mut v| {
+                p.list.draw(mut v, "choices", "Choices") { mut v, i, y =>
+                    if p.rows.is_empty() { kit.put(mut v, s.nothing_to_choose(p), 16.0, y, PALETTE_W - 32.0, CHOICE_H, kit.rgb(kit.MUTED), kit.face(13.0)) } else { p.paint(mut v, i, y) }
+                }
+            })
+        }
+        shut(mut v)
+    }
+    v.on_input() { move e => if e.kind is .Down { .. } { .Send(.Press { what: .ClosePalette }) } else { .Pass } }
+}
+
+priv fn Palette.paint(p: Palette, mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+    let r = p.rows[i]
+    let w = PALETTE_W - 12.0
+    if i == p.at {
+        kit.fill(mut v, 6.0, y, w, CHOICE_H, kit.rgb(0x19283c), 6.0)
+    } else if p.list.over == .Some(i) {
+        kit.fill(mut v, 6.0, y, w, CHOICE_H, kit.mix(0x19283c, 0.5, 0x1c1c1c), 6.0)
+    }
+    let x: f32 = 16.0
+    let muted = kit.rgb(kit.MUTED)
+    match r.what {
+        .File => { let f = kit.icon_for(r.name); kit.icon(mut v, f.icon, x, y + 6.0, 16.0, kit.rgb(f.color)); x += 23.0 }
+        .Branch { .. } => { kit.icon(mut v, .Changes, x, y + 6.0, 16.0, muted); x += 23.0 }
+        .NewBranch => { kit.icon(mut v, .Plus, x, y + 6.0, 16.0, muted); x += 23.0 }
+        _ => {}
+    }
+    let split = if r.what is .File { folder_len(r.name) } else { 0 }
+    let own = [m - split for m in r.marks if m >= split]
+    x += widgets.marked(mut v, r.name[split..], own, x, y, CHOICE_H, kit.TEXT, 13.0) + 7.0
+    let right = 6.0 + w - 10.0
+    if !r.note.is_empty() {
+        let font = kit.face(13.0)
+        let wide = v.measure_text(r.note, font)
+        kit.put(mut v, r.note, right - wide, y, wide + 2.0, CHOICE_H, muted, font)
+        right -= wide + 7.0
+    }
+    if split > 0 { marked_folder(mut v, r.name[..split - 1].clone(), r.marks, x, y, right - x, CHOICE_H) }
+}
+
+/// Where the name starts in the path of a file.
+priv fn folder_len(path: str) -> u64 { let n = folder_part(path).len; if n > 0 { n + 1 } else { 0 } }
+
+/// The folder of a file in small letters, without its start if there is no room for all.
+pub fn marked_folder<Msg>(mut v: ui.View<Msg>, folder: str, marks: Vec<u64>, x: f32, y: f32, room: f32, h: f32) {
+    let font = kit.face(11.0)
+    let cut = kit.cut_head(mut v, folder, room, font)
+    if cut.len() == 0 { return }
+    if cut == folder { let _ = widgets.marked(mut v, folder, marks.view_of(), x, y, h, kit.MUTED, 11.0); return }
+    // The marks move with what is left of it, after the dots.
+    let dots: u64 = "…".len
+    if cut.len() < dots { return }
+    let gone = folder.len() - (cut.len() - dots)
+    let left = [m - gone + dots for m in marks if m >= gone && m < folder.len()]
+    let _ = widgets.marked(mut v, cut, left, x, y, h, kit.MUTED, 11.0)
+}
+
+/// The look of a card that floats over the rest. What is behind it gets no clicks as long as it
+/// is [[shut]].
+pub fn floating(mut v: ui.View<What>, bg: u32, border: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(kit.rgb(bg)), radius, border_w: 0.5, border: .Some(kit.rgb(border)), shadow_blur: 16.0, shadow_dy: 8.0, shadow_alpha: 0.4, clip_children: true })
+}
+
+/// Keeps clicks on the card just closed from what is behind it.
+pub fn shut(mut v: ui.View<What>) {
+    v.on_input() { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Send(.Nothing) } else { .Pass } }
+}

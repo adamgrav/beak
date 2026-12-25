@@ -1,0 +1,102 @@
+/// Saving to the working tree, and asking before anything is lost.
+namespace beak
+
+/// Saves the file being edited, or every file when none is.
+pub fn Window.save_current(mut s: Window, mut tx: Tx) needs { Machine } {
+    let current = if s.screen is .Changes { s.edited_in_diff() } else { s.pane.path() }
+    match current {
+        .Some(path) if is_untitled(path) => s.save_as(path, [], .Stay, mut tx)
+        .Some(path) => s.save([path.clone()], false, .Stay, mut tx)
+        .None => s.save_all(mut tx)
+    }
+}
+
+pub fn Window.save_all(mut s: Window, mut tx: Tx) needs { Machine } { let paths = s.edits.unsaved(); s.save(move paths, false, .Stay, mut tx) }
+
+/// Saves those of `paths` that are unsaved, then goes on with `then` if all of them were.
+/// With `over`, replaces files that changed on disk too.
+pub fn Window.save(mut s: Window, move paths: Vec<str>, over: bool, move then: Then, mut tx: Tx) needs { Machine } {
+    s.edits.ask = .None
+    let untitled = paths.filter { p => is_untitled(p) && s.edits.is_unsaved(p) }
+    paths.retain { p => !is_untitled(p) }
+    let out = s.edits.write(paths, over)
+    if out.any {
+        s.stale = true
+        tx.wish(.Saved)
+    }
+    if !out.failed.is_empty() {
+        s.notice("Couldn’t save", out.failed)
+    } else if !out.changed.is_empty() {
+        // The others are still to be saved after these.
+        out.changed.append_move(move untitled)
+        s.edits.ask = .Some(.Changed { paths: out.changed, then })
+    } else if untitled.try_remove(0) is .Some(first) {
+        s.save_as(first, move untitled, move then, mut tx)
+    } else {
+        s.go_on(move then, mut tx)
+    }
+    if out.any && s.edits.ask is .None { tx.wish(.ReadSettings) }
+}
+
+/// Goes on with `then`, asking first if that would lose edits to any of `paths`.
+pub fn Window.leave(mut s: Window, move paths: Vec<str>, move then: Then, mut tx: Tx) needs { Machine } {
+    paths.retain { p => s.edits.is_unsaved(p) }
+    if paths.is_empty() { s.go_on(move then, mut tx) } else { s.edits.ask = .Some(.Unsaved { paths, then }) }
+}
+
+/// Asks about all unsaved text if there is more than in `paths`: tabs may have come from a small
+/// window since the first question.
+priv fn Window.ask_again(mut s: Window, paths: Vec<str>, then: Then) -> bool {
+    let unsaved = s.edits.unsaved()
+    let more = unsaved.any { p => !paths.contains(p) }
+    if more { s.edits.ask = .Some(.Unsaved { paths: unsaved, then: then.clone() }) }
+    more
+}
+
+pub fn Window.discard(mut s: Window, paths: Vec<str>, move then: Then, mut tx: Tx) needs { Machine } {
+    let leaves = then.leaves()
+    if leaves && s.ask_again(paths, then) { return }
+    for path in paths { s.edits.forget(path) }
+    if !leaves {
+        s.refresh()
+        if s.commit is .None { s.fill_diff() }
+        tx.wish(.Read)
+    }
+    s.go_on(move then, mut tx)
+}
+
+pub fn Window.go_on(mut s: Window, move then: Then, mut tx: Tx) needs { Machine } {
+    s.edits.ask = .None
+    match move then {
+        .Stay => {}
+        .Close { paths } => s.close_here(paths, mut tx)
+        .Run { op } => s.run(move op, mut tx)
+        way => if !s.ask_again([], way) { s.give_up(move way, mut tx) }
+    }
+}
+
+/// Gives up what the window shows once nothing is running, unless that has led to a question.
+pub fn Window.give_up(mut s: Window, move then: Then, mut tx: Tx) needs { Machine } {
+    if s.edits.ask is .Some(_) {
+        s.leaving = .None
+        tx.wish(.Stay)
+    } else if s.running > 0 {
+        s.leaving = .Some(then)
+    } else {
+        s.leaving = .None
+        match then {
+            // Asks the other windows too.
+            .Quit => tx.wish(.Quit)
+            .CloseWindow => tx.wish(.CloseWindow)
+            .Folder { path } => s.change_folder(path, mut tx)
+            _ => {}
+        }
+    }
+}
+
+/// Puts the open question away.
+pub fn Window.cancel(mut s: Window, mut tx: Tx) {
+    if s.edits.ask is .Some(.Unsaved { then: .Quit, .. } | .Changed { then: .Quit, .. }) { tx.wish(.Stay) }
+    s.edits.ask = .None
+    s.focus_editor(mut tx)
+}

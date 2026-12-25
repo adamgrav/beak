@@ -1,0 +1,113 @@
+/// Signs a release, so that the copies of Beak that are in use take it for one. The key is in the
+/// Keychain of whoever makes the releases, and the app has only the public part of it.
+namespace update_sign
+
+/// The version of this package, which is the app's.
+const VERSION: str = repo.APP_VERSION
+
+/// Goes up with every version, for copies of Beak to refuse one that was replaced since.
+fn sequence(version: str) -> Option<u64> {
+    let numbers = repo.version_numbers(version)?
+    let all = 0u64
+    for n in numbers {
+        if n >= 1000 { return .None }
+        all = all * 1000 + n.to_u64()
+    }
+    if all > 0 { .Some(all) } else { .None }
+}
+
+/// Fails if the app has the key `known`: no copy of it would take an update signed with another.
+fn may_make_key(known: str) fails { repo.Fault } {
+    if !known.is_empty() { fail repo.Fault.new("Beak has a key already: $known") }
+}
+
+fn make_key() -> str needs { std.sys.Random, Keychain } fails { repo.Fault } {
+    may_make_key(repo.UPDATE_KEY)?
+    let seed = try { std.crypto.Secret.ed25519_keygen()? } catch { std.os.Errno { code } => fail repo.Fault.os(code) }
+    defer seed.wipe()
+    let public = std.enc.hex_32(seed.ed25519_public())
+    keep_seed(public, seed)?
+    "The key $public is in the Keychain, as \u{201c}$SERVICE\u{201d}. Make it the app's UPDATE_KEY."
+}
+
+/// The size and checksum of the file at `path`.
+fn measure(path: str) -> (u64, str) needs { std.sys.Fs } fails { repo.Fault } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let (hash, size, piece) = (std.crypto.Sha256.new(), 0u64, std.bytes.Bytes.new())
+        while std.sys.Fs.read_at(file, size, 1 << 20, mut piece)? > 0 {
+            hash.update(piece)
+            size += piece.len()
+            piece.clear()
+        }
+        (size, std.enc.hex_32(hash.finish()))
+    } catch { e => fail repo.Fault.io(e) }
+}
+
+/// What `latest.json` says of a release.
+fn manifest(o: repo.Offer, seed: std.crypto.Secret<[u8; 32]>) -> str fails { repo.Fault } {
+    let signature = std.enc.base64_str(seed.ed25519_sign_bytes(repo.signed_message(o)?), .Standard)
+    "{
+  \"schema\": 1,
+  \"app\": \"${repo.RELEASE_APP}\",
+  \"artifact\": \"desktop\",
+  \"channel\": \"stable\",
+  \"sequence\": ${o.sequence},
+  \"release\": {
+    \"version\": \"${o.version}\",
+    \"rollout_percent\": 100,
+    \"targets\": {
+      \"${repo.UPDATE_TARGET}\": {
+        \"url\": \"${o.url}\",
+        \"size\": ${o.size},
+        \"sha256\": \"${o.sha256}\",
+        \"signature\": \"$signature\"
+      }
+    }
+  }
+}
+"
+}
+
+/// What there is to say of the archive in `folder`.
+fn offer_of(folder: str, version: str) -> repo.Offer needs { std.sys.Fs } fails { repo.Fault } {
+    let name = repo.release_archive(version)
+    let (size, sha256) = measure("$folder/$name")?
+    let .Some(sequence) = sequence(version) else { fail repo.Fault.new("This is not a version to release") }
+    repo.Offer { version: version.clone(), sequence, url: "${repo.RELEASES}/download/v$version/$name", size, sha256 }
+}
+
+/// Signs the archive in `folder` and writes `latest.json` beside it.
+fn sign(folder: str) needs { std.sys.Fs, Keychain } fails { repo.Fault } {
+    let offer = offer_of(folder, VERSION)?
+    let seed = kept_seed(repo.UPDATE_KEY)?
+    defer seed.wipe()
+    if std.enc.hex_32(seed.ed25519_public()) != repo.UPDATE_KEY { fail repo.Fault.new("The key in the Keychain is not the app's") }
+    let text = manifest(offer, seed)?
+    if repo.accepts(std.bytes.of_str(text), "0.0.0", seed.ed25519_public())? != .Some(offer) { fail repo.Fault.new("The app would not take this") }
+    try { std.sys.Fs.write("$folder/latest.json", std.bytes.of_str(text))? } catch { e => fail repo.Fault.io(e) }
+}
+
+/// Does what `args` say. Returns what there is to tell.
+fn run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random, Keychain } fails { repo.Fault } {
+    if args.len() == 1 && args[0] == "init" { return make_key()? }
+    if args.len() != 2 || args[0] != "sign" { fail repo.Fault.new("Usage: update_sign init | sign FOLDER") }
+    sign(args[1])?
+    "Signed version $VERSION"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Keychain } {
+        match move (try run(std.os.args())) {
+            .Ok(said) => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$said\n"))
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.text)
+                1
+            }
+        }
+    }
+}

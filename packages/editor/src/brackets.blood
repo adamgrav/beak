@@ -1,0 +1,81 @@
+/// Finds the bracket that belongs to the one beside the caret, going past text in quotes.
+namespace editor
+
+/// No bracket further away than this is looked for.
+priv const FAR: u64 = 64 * 1024
+
+priv fn partner(b: u8) -> Option<(u8, bool)> {
+    match b {
+        40 => .Some((41, true))
+        91 => .Some((93, true))
+        123 => .Some((125, true))
+        41 => .Some((40, false))
+        93 => .Some((91, false))
+        125 => .Some((123, false))
+        _ => .None
+    }
+}
+
+/// The places of the two brackets that belong together, one of which is after the caret or else
+/// before it.
+pub fn Text.brackets(t: Text, caret: u64) -> Option<(u64, u64)> {
+    for at in [caret, caret.wrapping_sub(1)] {
+        let .Some(b) = t.byte(at) else { continue }
+        let .Some((other, ahead)) = partner(b) else { continue }
+        if ahead {
+            let part = t.slice(at, t.floor(at + FAR))
+            if ahead_of(part, b, other) is .Some(i) { return .Some((at, at + i)) }
+        } else {
+            let from = t.floor(if at > FAR { at - FAR } else { 0 })
+            if back_from(t.slice(from, at), other, b) is .Some(i) { return .Some((from + i, at)) }
+        }
+    }
+    .None
+}
+
+/// Where the bracket that starts `b` is closed.
+priv fn ahead_of(b: [u8], open: u8, close: u8) -> Option<u64> {
+    let depth: u64 = 1
+    let i: u64 = 1
+    let quote: u8 = 0
+    while i < b.len {
+        let c = b[i]
+        if quote != 0 {
+            if c == 92 { i += 1 } else if c == quote { quote = 0 }
+        } else if c == 34 || c == 96 { quote = c } else if c == 39 {
+            // A lone character in quotes, but no lifetime of Rust.
+            if i + 3 < b.len && b[i + 1] == 92 && b[i + 3] == 39 { i += 3 } else if i + 2 < b.len && b[i + 1] != 39 && b[i + 1] != 10 && b[i + 2] == 39 { i += 2 }
+        } else if c == open { depth += 1 } else if c == close {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_escaped(b: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && b[i - 1] == 92 { i -= 1 }
+    (at - i) % 2 == 1
+}
+
+/// Where the bracket that is closed right after `b` was opened.
+priv fn back_from(b: [u8], open: u8, close: u8) -> Option<u64> {
+    let depth: u64 = 1
+    let i = b.len
+    let quote: u8 = 0
+    while i > 0 {
+        i -= 1
+        let c = b[i]
+        if quote != 0 {
+            if c == quote && !is_escaped(b, i) { quote = 0 }
+        } else if (c == 34 || c == 96) && !is_escaped(b, i) { quote = c } else if c == 39 && !is_escaped(b, i) {
+            if i >= 3 && b[i - 2] == 92 && b[i - 3] == 39 && !is_escaped(b, i - 3) { i -= 3 } else if i >= 2 && b[i - 1] != 39 && b[i - 1] != 10 && b[i - 2] == 39 { i -= 2 }
+        } else if c == close { depth += 1 } else if c == open {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}

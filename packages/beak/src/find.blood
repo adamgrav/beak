@@ -1,0 +1,290 @@
+/// Finding text in the open file, and replacing it.
+namespace beak
+
+priv const FIND_W: f32 = 480.0
+/// The colour of what was found; the match that is selected is stronger and has a ring.
+priv const FOUND: u32 = 0xdfa017
+
+pub struct Find {
+    pub open: bool = false
+    pub wanted: Wanted
+    /// The bar also has a field for the text to replace matches with.
+    pub replacing: bool = false
+    pub with: editor.Field
+    pub error: Option<str> = .None
+    /// Where the caret was when the search began: typing more of a word starts from there again.
+    pub origin: u64 = 0
+}
+
+pub fn Find.new() -> Find { Find { wanted: Wanted.new("Find"), with: editor.Field.line("", "Replace") } }
+
+/// What matches were found in: the tab, how often it was edited, and how often something else was
+/// looked for.
+@derive(Copy, Eq)
+priv struct Seen { tab: u64 = 0, rev: u64 = 0, asked: u64 = 0 }
+
+/// The matches to point out in the open file.
+pub struct Marks {
+    pub matcher: Option<repo.Matcher> = .None
+    pub hits: Vec<repo.Span> = []
+    /// What `hits` are of.
+    of: Seen = Seen {}
+    asked: u64 = 1
+}
+
+/// The colour behind a match on `ground`.
+pub fn found_color(on: bool, ground: u32) -> ui.Color { kit.mix(FOUND, if on { 0.40 } else { 0.24 }, ground) }
+
+/// The match that starts where the selection does.
+pub fn Marks.current(m: Marks, selection: (u64, u64)) -> Option<u64> {
+    if selection.0 >= selection.1 { return .None }
+    m.hits.find_index { h => h.start == selection.0 }
+}
+
+/// The match after `selection`, or before it, going round at the ends.
+priv fn Marks.next(m: Marks, selection: (u64, u64), forward: bool) -> Option<u64> {
+    if m.hits.is_empty() { return .None }
+    if forward { return .Some(m.hits.find_index({ h => h.start >= selection.1 }) ?? 0) }
+    let i = m.hits.find_index({ h => h.end > selection.0 }) ?? m.hits.len()
+    .Some(if i == 0 { m.hits.len() - 1 } else { i - 1 })
+}
+
+/// Finds the matches in the open file again if there is need to.
+pub fn Window.mark(mut s: Window) {
+    let i = s.pane.active
+    if i >= s.pane.open.len() { s.marks.hits.clear(); return }
+    let of = Seen { tab: s.pane.open[i].id, rev: s.pane.open[i].edit.rev(), asked: s.marks.asked }
+    let range = s.pane.open[i].edit.range()
+    if of != s.marks.of {
+        s.marks.of = of
+        s.marks.hits = match s.marks.matcher { .Some(m) => m.find(s.pane.open[i].edit.text.all()), .None => [] }
+    }
+    for b in mut s.pane.open { if b.id != of.tab { b.view.marks.clear() } }
+    if s.marks.hits.is_empty() { s.pane.open[i].view.marks.clear(); return }
+    let on = s.marks.current(range)
+    let marks: Vec<editor.Mark> = []
+    for k in 0..s.marks.hits.len() {
+        let (h, chosen) = (s.marks.hits[k], on == .Some(k))
+        marks.push(editor.Mark { from: h.start, to: h.end, color: found_color(chosen, kit.BG), ring: if chosen { .Some(kit.rgb(FOUND)) } else { .None } })
+    }
+    s.pane.open[i].view.marks = marks
+}
+
+/// The text selected in the open file, if it is part of one line.
+pub fn Window.selected_text(s: Window) -> Option<str> {
+    if s.screen is .Changes { return .None }
+    let b = s.pane.current()?
+    let text = b.edit.selected()
+    if text.is_empty() || text.contains("\n") { .None } else { .Some(text) }
+}
+
+/// Points out what the find bar asks for or, while searching all files, what that does.
+pub fn Window.look(mut s: Window) {
+    let made: Made = if s.find.open { s.find.wanted.matcher() } else if s.screen is .Search { s.search.wanted.matcher() } else { .Empty }
+    s.find.error = .None
+    s.marks.matcher = match move made {
+        .Empty => .None
+        .Ready { matcher } => .Some(matcher)
+        .Wrong { why } => { s.find.error = .Some(why); .None }
+    }
+    s.marks.asked += 1
+    s.look_in_diff()
+    s.mark()
+}
+
+pub fn Window.open_find(mut s: Window, mut tx: Tx) {
+    let selected = s.selected_text()
+    if !(s.screen is .Changes) {
+        let .Some(b) = s.pane.current() else { return }
+        s.find.origin = b.edit.range().0
+    } else { s.changes.d.start_find() }
+    s.find.open = true
+    s.pane.blur()
+    s.find.wanted.ready(selected)
+    s.look()
+    tx.wish(.Focus { on: .Find })
+}
+
+pub fn Window.open_replace(mut s: Window, mut tx: Tx) {
+    if !(s.screen is .Changes) { s.find.replacing = true }
+    s.open_find(mut tx)
+}
+
+priv fn Window.close_find(mut s: Window, mut tx: Tx) {
+    s.find.open = false
+    s.look()
+    s.focus_editor(mut tx)
+}
+
+/// Selects the next match, or the one before.
+priv fn Window.step_match(mut s: Window, forward: bool) {
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    s.mark()
+    let .Some(k) = s.marks.next(s.pane.open[i].edit.range(), forward) else { return }
+    let hit = s.marks.hits[k]
+    s.pane.open[i].edit.select(hit.start, hit.end)
+    s.pane.open[i].reveal_range(hit.start, hit.end)
+    s.mark()
+}
+
+/// Brings a part of the text into view, with some of what is around it.
+pub fn Buffer.reveal_range(mut b: Buffer, from: u64, to: u64) { b.view.reveal_range(b.edit, from, to) }
+
+/// Goes to the next match, or the previous one.
+pub fn Window.find_next(mut s: Window, forward: bool, mut _tx: Tx) {
+    if !s.find.open {
+        s.find.open = true
+        if s.screen is .Changes { s.changes.d.start_find() }
+        s.look()
+    }
+    if s.screen is .Changes { s.step_in_diff(forward) } else { s.step_match(forward) }
+}
+
+/// Something else is looked for.
+pub fn Window.find_changed(mut s: Window) {
+    s.look()
+    if s.screen is .Changes { s.step_in_diff(true); return }
+    let i = s.pane.active
+    if i < s.pane.open.len() { s.pane.open[i].edit.set_caret(std.num.min(s.find.origin, s.pane.open[i].edit.text.len())) }
+    s.step_match(true)
+}
+
+/// Whether the open file can be edited. If not, says so.
+priv fn Window.replaceable(mut s: Window) -> bool {
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return false }
+    let .Some(why) = s.pane.open[i].locked.clone() else { return true }
+    let path = s.pane.open[i].path.clone()
+    s.edits.refuse(path, why)
+    false
+}
+
+/// Replaces the match that is selected and goes to the next. With none selected, only goes.
+priv fn Window.replace_one(mut s: Window, mut tx: Tx) needs { Machine } {
+    if !s.replaceable() { return }
+    let i = s.pane.active
+    s.mark()
+    let range = s.pane.open[i].edit.range()
+    if s.marks.current(range) is .Some(k) && s.marks.matcher is .Some(m) {
+        let at = s.marks.hits[k].start
+        for swap in m.replacements(s.pane.open[i].edit.text.all(), m.replacement(s.find.with.text()), 0xffff_ffff, mut m.scratch()) {
+            if swap.at.start != at { continue }
+            s.pane.open[i].edit.insert(swap.new)
+            s.find.origin = s.pane.open[i].edit.range().1
+            s.typed(mut tx)
+            break
+        }
+    }
+    s.step_match(true)
+}
+
+/// Replaces every match in the open file, which takes one undo to take back.
+priv fn Window.replace_here(mut s: Window, mut tx: Tx) needs { Machine } {
+    if !s.replaceable() { return }
+    let i = s.pane.active
+    let .Some(m) = s.marks.matcher else { return }
+    let new = m.replace(s.pane.open[i].edit.text.all(), m.replacement(s.find.with.text()), .None)
+    s.pane.open[i].set_text(new.text)
+    s.typed(mut tx)
+}
+
+pub fn Window.find_key(mut s: Window, on: Place, key: ui.KeyIn, mods: ui.Mods, mut tx: Tx) -> bool needs { Machine } {
+    let in_diff = s.screen is .Changes
+    match key {
+        .Escape => s.close_find(mut tx)
+        .Enter => if on is .Find { s.find_next(!mods.shift, mut tx) } else if mods.cmd { s.replace_here(mut tx) } else { s.replace_one(mut tx) }
+        .Tab => {
+            if !s.find.replacing || in_diff { return true }
+            if on is .Find { s.find.with.edit.select_all(); tx.wish(.Focus { on: .With }) } else { s.find.wanted.ready(.None); tx.wish(.Focus { on: .Find }) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Does what a button of the find bar says.
+pub fn Window.find_press(mut s: Window, what: FindPress, mut tx: Tx) needs { Machine } {
+    match what {
+        .Close => s.close_find(mut tx)
+        .Next => s.find_next(true, mut tx)
+        .Previous => s.find_next(false, mut tx)
+        .One => s.replace_one(mut tx)
+        .All => s.replace_here(mut tx)
+        .Expand => s.find.replacing = !s.find.replacing
+    }
+}
+@derive(Copy, Eq, Show)
+pub enum FindPress { Close, Next, Previous, One, All, Expand }
+
+/// What the bar says about how many matches there are.
+priv fn Window.found_words(s: Window) -> str {
+    if s.find.error is .Some(e) { return e.clone() }
+    if s.find.wanted.field.edit.text.is_empty() { return "" }
+    let (at, count) = s.found_count()
+    if count == 0 { return "No matches" }
+    if at is .Some(at) { "${at + 1} of $count" } else { "$count matches" }
+}
+
+priv fn Window.found_count(s: Window) -> (Option<u64>, u64) {
+    if s.screen is .Changes { return s.found_in_diff() }
+    let range: (u64, u64) = match s.pane.current() { .Some(b) => b.edit.range(), .None => (0, 0) }
+    (s.marks.current(range), s.marks.hits.len())
+}
+
+pub fn Window.fit_find(mut s: Window) {
+    if !s.find.open { return }
+    // The toggles and arrows take 176 points, and what is said about the matches up to 90.
+    let in_diff = s.screen is .Changes
+    s.find.wanted.field.fit(if in_diff { 206.0 } else { 186.0 }, if in_diff { 24.0 } else { 28.0 })
+    s.find.with.fit(300.0, 28.0)
+}
+
+/// The find bar, over the top right corner of the editor or the diff.
+pub fn Window.draw_find(s: Window, mut v: ui.View<What>, caret: bool) {
+    if !s.find.open || !(s.screen is .Changes) && s.pane.open.is_empty() { return }
+    let in_diff = s.screen is .Changes
+    // Clear of the buttons on the header of a file, or of the tabs.
+    let top: f32 = if in_diff { 52.0 } else { TABS_H + 8.0 }
+    let cover = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 0.0, right: 20.0, top, bottom: 0.0 } })
+    v.col("find", ui.Box { w: .Fill, h: .Fill, align: .End, style: cover }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(FIND_W), style: floating(mut v, 0x1c1d20, 0x28292b, 6.0) }) { mut v =>
+            v.row("all", ui.Box { w: .Fill, gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.all(4.0) }) }) { mut v =>
+                if !in_diff { widgets.expander(mut v, s.find.replacing, .Press { what: .Find { what: .Expand } }) }
+                v.col("fields", ui.Box { w: .Fill }) { mut v =>
+                    v.row("bar", ui.Box { w: .Fill, h: .Fixed(if in_diff { 24.0 } else { 28.0 }), gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                        draw_field(s.find.wanted.field, mut v, .Find, caret)
+                        v.space()
+                        let said = kit.cut(mut v, s.found_words(), 110.0, kit.face(11.0))
+                        words(mut v, "status", said, if s.find.error is .Some(_) { kit.DELETED } else { kit.MUTED }, kit.face(11.0))
+                        s.find.wanted.draw_matches(mut v, .Find)
+                        v.rect("part", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(kit.rgb(0x2b2c2e)) }) })
+                        let any = s.found_count().1 > 0
+                        arrow(mut v, "previous", "Previous Match", true, any, .Press { what: .Find { what: .Previous } })
+                        arrow(mut v, "next", "Next Match", false, any, .Press { what: .Find { what: .Next } })
+                        widgets.icon_button(mut v, "close", .Close, "Close", widgets.Face { size: 24.0 }, .Press { what: .Find { what: .Close } })
+                    }
+                    if s.find.replacing && !in_diff {
+                        let any = !s.marks.hits.is_empty()
+                        v.row("replace", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                            draw_field(s.find.with, mut v, .With, caret)
+                            v.space()
+                            widgets.small_button(mut v, "Replace", "Replace this match (↩)", any, .Press { what: .Find { what: .One } })
+                            widgets.small_button(mut v, "All", "Replace every match in this file (⌘↩)", any, .Press { what: .Find { what: .All } })
+                        }
+                    }
+                }
+            }
+        }
+        shut(mut v)
+    }
+}
+
+priv fn arrow(mut v: ui.View<What>, key: str, label: str, up: bool, any: bool, move msg: What) {
+    let style = v.style(ui.Style { radius: 4.0, hover_bg: .Some(if any { kit.rgb(kit.SEPARATOR) } else { ui.Color.clear() }) })
+    v.stack(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), style }) { mut v =>
+        if any { v.on_click(move msg) }
+        v.describe(0, label)
+        kit.icon(mut v, if up { .ExpandUp } else { .Expand }, 4.0, 4.0, 16.0, kit.rgb(if any { kit.MUTED } else { 0x4a4b4e }))
+    }
+}

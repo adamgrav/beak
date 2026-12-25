@@ -1,0 +1,334 @@
+/// Uses whole windows without a screen, in ways that nobody would think of, and checks after every
+/// step that no text was lost. `just simulate` goes on for longer.
+namespace beak
+
+const NAMES: [str; 3] = ["a.txt", "b.txt", "c.rs"]
+const TEXTS: [str; 3] = ["a\n", "b\r\nb\r\n", ""]
+const MOST: u64 = 4
+
+/// The first number says in which window.
+@derive(Copy, Eq, Show)
+enum Step {
+    /// One click on a file, which opens a preview, or two.
+    Peek(u64, u64), Open(u64, u64)
+    New(u64), Type(u64), Undo(u64), Save(u64), Close(u64), CloseOthers(u64), CloseAll(u64), Reopen(u64), Split(u64), Other(u64), Move(u64)
+    /// Moves the tab to a small window of its own, or drags it to another window.
+    Detach(u64), Drag(u64, u64)
+    /// Moves all tabs back to the main window.
+    Back(u64)
+    CloseWindow(u64)
+    /// The app quits and starts again.
+    Restart
+    /// Something else writes this file.
+    Written(u64)
+    Press(u64, Answer)
+}
+
+struct Model {
+    app: App
+    root: str
+    /// Only one window, split or not.
+    alone: bool
+    /// What each file holds, the unsaved text that was typed, and what it was typed over.
+    disk: Vec<str>
+    typed: Vec<Option<str>>
+    base: Vec<str>
+    /// The texts that were typed in files without a name, which change when they move.
+    untitled: Vec<str> = []
+    count: u64 = 0
+}
+
+fn Model.start(root: str, alone: bool) -> Model needs { Machine } {
+    let m = Model { app: App.new(1), root: root.clone(), alone, disk: [], typed: [.None, .None, .None], base: [] }
+    for i in 0..3 {
+        let _ = try std.sys.Fs.write_atomic("$root/${NAMES[i]}", TEXTS[i])
+        m.disk.push(TEXTS[i].clone())
+        m.base.push(TEXTS[i].clone())
+    }
+    let _ = m.app.open(.Some(root.clone()), .None)
+    m
+}
+
+/// The file that a window shows, and the text that it would be saved as.
+fn current(s: Window) -> Option<u64> { let path = s.pane.path()?; NAMES.find_index({ n => n == path }) }
+fn as_saved(s: Window) -> str { if s.pane.open.is_empty() { "" } else { s.pane.open[s.pane.active].text() } }
+
+fn asked(s: Window) -> Vec<str> { match s.edits.ask { .Some(.Unsaved { paths, .. } | .Changed { paths, .. }) => paths.clone(), _ => [] } }
+
+fn Model.steps(m: Model) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let all = m.app.windows.len()
+    for w in 0..all {
+        let s = m.app.windows[w]
+        if s.asking() is .Some(q) {
+            let paths = asked(s)
+            for c in q.choices {
+                // Saving a file without a name would ask where.
+                if !(c.answer is .Save && paths.any({ p => is_untitled(p) })) { out.push(.Press(w, c.answer)) }
+            }
+            continue
+        }
+        for i in 0..3u64 { out.push(.Peek(w, i)); out.push(.Open(w, i)) }
+        out.push(.Reopen(w))
+        if !m.alone { out.push(.New(w)); out.push(.CloseWindow(w)) }
+        if s.is_small() { out.push(.Back(w)) }
+        if !s.beside.is_empty() { out.push(.Other(w)) }
+        if s.pane.open.is_empty() { continue }
+        out.push(.Type(w)); out.push(.Type(w)); out.push(.Undo(w)); out.push(.Close(w)); out.push(.Split(w))
+        if current(s) is .Some(_) { out.push(.Save(w)) }
+        if m.alone { out.push(.CloseOthers(w)); out.push(.CloseAll(w)); out.push(.Move(w)); continue }
+        if all < MOST { out.push(.Detach(w)) }
+        for to in 0..all { if to != w && m.app.windows[to].edits.ask is .None { out.push(.Drag(w, to)) } }
+    }
+    for i in 0..3u64 { out.push(.Written(i)) }
+    if !m.app.windows.any({ s => s.asking() is .Some(_) }) { out.push(.Restart) }
+    out
+}
+
+fn Model.command(mut m: Model, w: u64, c: Do) needs { Machine } {
+    let key = m.app.windows[w].key
+    let _ = m.app.step(key, { mut s, mut tx => s.run_command(c, mut tx) })
+}
+
+/// Without unsaved text, a file is what it is on disk.
+fn Model.follow(mut m: Model) { for i in 0..3 { if m.typed[i] is .None { m.base[i] = m.disk[i].clone() } } }
+
+/// Whether the file `i` is written, given that it was not changed by something else meanwhile.
+fn Model.saved(mut m: Model, i: u64, over: bool) {
+    if over || m.disk[i] == m.base[i] { if std.mem.take(mut m.typed[i]) is .Some(text) { m.disk[i] = text } }
+    m.follow()
+}
+
+fn Model.forget(mut m: Model, text: str) { if m.untitled.find_index({ t => t == text }) is .Some(at) { let _ = m.untitled.try_remove(at) } }
+
+/// Does the step if it can be done now. Returns what is wrong after it.
+fn Model.act(mut m: Model, step: Step) -> Option<str> needs { Machine } {
+    if !m.steps().contains(step) { return .None }
+    match step {
+        .Peek(w, i) | .Open(w, i) => {
+            let key = m.app.windows[w].key
+            let keep = step is .Open(_, _)
+            let _ = m.app.step(key, { mut s, mut tx => s.open(NAMES[i], .None, keep, mut tx) })
+            if !m.app.windows.any({ s => current(s) == .Some(i) }) { return .Some("no window shows ${NAMES[i]}") }
+        }
+        .New(w) => m.command(w, .NewTab)
+        .Type(w) => {
+            m.count += 1
+            let letter = "<${m.count}>"
+            let key = m.app.windows[w].key
+            let before = as_saved(m.app.windows[w])
+            let _ = m.app.step(key, { mut s, mut tx => { let i = s.pane.active; s.pane.open[i].edit.typed(letter); s.typed(mut tx) } })
+            let after = as_saved(m.app.windows[w])
+            if after == before || !after.contains(letter) { return .Some("typing made \"$before\" \"$after\"") }
+            m.edited(w, before, after)
+        }
+        .Undo(w) => {
+            let key = m.app.windows[w].key
+            let before = as_saved(m.app.windows[w])
+            let _ = m.app.step(key, { mut s, mut tx => { let i = s.pane.active; if s.pane.open[i].edit.undo() { s.typed(mut tx) } } })
+            m.edited(w, before, as_saved(m.app.windows[w]))
+        }
+        .Save(w) => { let i = current(m.app.windows[w]) ?? 0; m.command(w, .Save); m.saved(i, false) }
+        .Close(w) => m.command(w, .CloseTab)
+        .CloseOthers(w) => m.command(w, .CloseOtherTabs)
+        .CloseAll(w) => m.command(w, .CloseAllTabs)
+        .Reopen(w) => m.command(w, .ReopenClosedTab)
+        .Split(w) => m.command(w, .SplitEditor)
+        .Move(w) => m.command(w, .MoveTabToTheOtherSide)
+        .Other(w) => {
+            let key = m.app.windows[w].key
+            let _ = m.app.step(key, { mut s, mut tx => { let right = !s.right; s.use_side(right, mut tx) } })
+        }
+        .Detach(w) => m.command(w, .MoveTabToANewWindow)
+        .Back(w) => m.command(w, .MoveTabsBackToMainWindow)
+        .CloseWindow(w) => m.command(w, .CloseWindow)
+        .Drag(from, to) => {
+            let before = m.open_files()
+            let (key, other) = (m.app.windows[from].key, m.app.windows[to].key)
+            let d = { let s = m.app.windows[from]; s.dragged(s.pane.id, s.pane.path() ?? "") }
+            let _ = m.app.drop(d, other, .None)
+            let _ = key
+            if m.open_files() != before { return .Some("the open files were $before and are ${m.open_files()}") }
+        }
+        .Restart => {
+            let kept: Vec<repo.Kept> = []
+            for s in m.app.windows { if s.key == 1 { kept.push(s.as_kept()) } }
+            for s in m.app.windows { if s.key != 1 { kept.push(s.as_kept()) } }
+            let before = brief(kept)
+            m.app = App.new(m.app.next)
+            for k in kept { let _ = m.app.open(.Some(m.root.clone()), .None, .Some(k.clone())) }
+            let _ = m.app.step(1, { mut _s, mut _tx => {} })
+            let after = brief([s.as_kept() for s in m.app.windows])
+            if before != after { return .Some("$before came back as $after") }
+        }
+        .Written(i) => {
+            m.count += 1
+            m.disk[i] = "written ${m.count}\n"
+            let _ = try std.sys.Fs.write_atomic("${m.root}/${NAMES[i]}", m.disk[i])
+            m.follow()
+            let keys = m.app.windows.map { s => s.key }
+            for key in keys { let _ = m.app.step(key, { mut s, mut _tx => s.refresh() }) }
+        }
+        .Press(w, a) => {
+            let key = m.app.windows[w].key
+            let paths = asked(m.app.windows[w])
+            let texts: Vec<str> = []
+            for p in paths { if is_untitled(p) { texts.push((m.app.windows[w].edits.draft(p) ?? "").to_owned()) } }
+            let _ = m.app.step(key, { mut s, mut tx => s.answer(a, mut tx) })
+            // With more unsaved text by now, it asks about all of it before it discards any.
+            let again: Vec<str> = match m.app.at(key) { .Some(i) => asked(m.app.windows[i]), .None => [] }
+            let more = again.len() > paths.len() && !paths.any({ p => !again.contains(p) })
+            if !(more && a is .Discard | .DiscardMine) {
+                for i in 0..3 {
+                    if !paths.contains(NAMES[i]) { continue }
+                    match a {
+                        .Save => m.saved(i, false)
+                        .Overwrite => m.saved(i, true)
+                        .Discard | .DiscardMine => m.typed[i] = .None
+                        _ => {}
+                    }
+                }
+                m.follow()
+                if a is .Discard { for t in texts { m.forget(t) } }
+            }
+        }
+    }
+    if !m.app.windows.any({ s => s.key == 1 }) {
+        if m.nothing_lost() is .Some(why) { return .Some(why) }
+        return .None
+    }
+    m.verify()
+}
+
+/// What is to come back of windows. A side with nothing but an empty tab does not.
+fn brief(all: Vec<repo.Kept>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all {
+        let sides: Vec<str> = []
+        for t in k.tabs { sides.push("${t.path} ${t.preview} ${t.caret}") }
+        if k.beside is .Some(b) { for t in b.tabs { sides.push("${t.path} ${t.preview} ${t.caret}") } }
+        for d in k.drafts { sides.push("${d.path}: ${d.text} over ${d.disk}") }
+        if k.owner is .Some(_) && sides.is_empty() { continue }
+        out.push("${k.id} ${k.owner} $sides")
+    }
+    out.sort()
+    out
+}
+
+/// Notes that the text in the open tab of the window `w` was `before` and is `after`.
+fn Model.edited(mut m: Model, w: u64, before: str, after: str) {
+    if current(m.app.windows[w]) is .Some(i) {
+        m.typed[i] = if after == m.base[i] || after == m.disk[i] { .None } else { .Some(after.clone()) }
+        m.follow()
+    } else {
+        m.forget(before)
+        if !after.is_empty() { m.untitled.push(after.clone()) }
+    }
+}
+
+fn Model.open_files(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in NAMES { if m.app.windows.any({ s => s.has(n) }) { out.push(n.clone()) } }
+    out
+}
+
+/// Whether all text that was typed is there, once.
+fn Model.nothing_lost(m: Model) -> Option<str> {
+    for i in 0..3 {
+        let there: u64 = 0
+        let open: u64 = 0
+        for s in m.app.windows {
+            if s.has(NAMES[i]) { open += 1 }
+            if s.edits.draft(NAMES[i]) is .Some(text) {
+                there += 1
+                if m.typed[i] is .None { return .Some("${NAMES[i]}: \"$text\" is unsaved") }
+                if !(m.typed[i] is .Some(t) && t == text) { return .Some("${NAMES[i]}: \"$text\" is unsaved, not ${m.typed[i]}") }
+            }
+        }
+        if m.typed[i] is .Some(t) && there != 1 { return .Some("${NAMES[i]}: \"$t\" is in $there windows") }
+        if open > 1 { return .Some("${NAMES[i]} is open in $open windows") }
+    }
+    let drafts: Vec<str> = []
+    for s in m.app.windows { let all = s.edits.drafts(); for d in all { if is_untitled(d.path) { drafts.push(d.text.clone()) } } }
+    drafts.sort()
+    let want = m.untitled.clone()
+    want.sort()
+    if drafts != want { return .Some("without a name there is $drafts, not $want") }
+    .None
+}
+
+fn Model.verify(m: Model) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..3 {
+        let bytes = std.sys.Fs.read("${m.root}/${NAMES[i]}") ?? []
+        if bytes != std.bytes.of_str(m.disk[i]) { return .Some("${NAMES[i]} does not hold \"${m.disk[i]}\"") }
+    }
+    if m.nothing_lost() is .Some(why) { return .Some(why) }
+    for s in m.app.windows {
+        let unsaved = s.edits.unsaved()
+        for path in unsaved { if !s.has(path) { return .Some("$path has unsaved text and no tab") } }
+        if check_pane(s, s.pane) is .Some(why) { return .Some(why) }
+        for p in s.beside { if check_pane(s, p) is .Some(why) { return .Some(why) } }
+        if !s.beside.is_empty() && (s.pane.open.is_empty() || s.beside[0].open.is_empty()) { return .Some("a side is empty") }
+        if s.is_small() != (s.key != 1) { return .Some("window ${s.key} is small or not") }
+        if s.is_small() && s.pane.open.is_empty() && s.edits.ask is .None { return .Some("small window ${s.key} is empty") }
+    }
+    .None
+}
+
+fn check_pane(s: Window, p: Pane) -> Option<str> {
+    if p.active >= std.num.max(p.open.len(), 1) { return .Some("tab ${p.active} of ${p.open.len()} is shown") }
+    let previews: u64 = 0
+    for i in 0..p.open.len() {
+        let b = p.open[i]
+        for j in 0..i { if p.open[j].path == b.path { return .Some("${b.path} is open twice on a side") } }
+        if b.preview { previews += 1; if s.edits.is_unsaved(b.path) { return .Some("the preview ${b.path} has unsaved text") } }
+        let want = (s.edits.text(b.path) ?? "").to_owned().replace("\r\n", "\n")
+        if !b.edit.text.same(want) { return .Some("${b.path} shows \"${b.edit.text.all()}\", not \"$want\"") }
+    }
+    if previews > 1 { .Some("there are $previews previews") } else { .None }
+}
+
+/// Does these steps from the start. Returns what went wrong, and at which step.
+fn play(steps: Vec<Step>, alone: bool, name: str) -> Option<(u64, str)> needs { Machine, std.sys.Env } {
+    let root = folder("model-$name", [])
+    let m = Model.start(root, alone)
+    for i in 0..steps.len() { if m.act(steps[i]) is .Some(why) { return .Some((i, why)) } }
+    let _ = try std.sys.Fs.remove_tree(root)
+    .None
+}
+
+/// Walks at random, and tells the fewest steps that go wrong.
+fn walk(seed: u64, alone: bool) needs { Machine, std.sys.Env, std.sys.Stdio } {
+    let name = "$seed-$alone"
+    for round in 0..12u64 {
+        let t = std.tape.fresh(seed * 1000 + round)
+        let done: Vec<Step> = []
+        let wrong = false
+        let root = folder("model-$name", [])
+        let m = Model.start(root, alone)
+        for _ in 0..40 {
+            if !m.app.windows.any({ s => s.key == 1 }) { break }
+            let steps = m.steps()
+            let step = steps[t.pick(steps.len())]
+            done.push(step)
+            if m.act(step) is .Some(_) { wrong = true; break }
+        }
+        if !wrong { continue }
+        let i: u64 = 0
+        while i < done.len() {
+            let fewer = done.clone()
+            let _ = fewer.try_remove(i)
+            if play(fewer, alone, name) is .Some((at, _)) { fewer.truncate(at + 1); done = fewer } else { i += 1 }
+        }
+        std.sys.Stdio.eprintln("$done\n${play(done, alone, name)}")
+        assert false
+    }
+}
+
+test "tabs of one window keep all text" (seed: u64) {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } { walk(seed, true) }
+}
+
+test "windows and small ones keep all text" (seed: u64) {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } { walk(seed, false) }
+}

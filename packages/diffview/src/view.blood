@@ -1,0 +1,347 @@
+/// All changed files below each other, each under a header that stays in sight. The app owns the
+/// files and hands them in with every call; what is kept here is how they are shown.
+namespace diffview
+
+pub const HEADER_H: f32 = 44.0
+/// The coloured bar at the left edge of a changed line.
+const BAR: f32 = 3.0
+/// The gaps between numbers and code, between the two sides, and between the buttons of a fold.
+const LINE: f32 = 2.0
+/// Around the bar of a fold.
+const INSET: f32 = 8.0
+const FOLD_H: f32 = 32.0
+/// The room before and after code.
+const PAD_LEFT: f32 = 12.0
+const PAD_RIGHT: f32 = 24.0
+/// Before the first and after the last thing in a header, and between them.
+const HEAD_PAD: f32 = 16.0
+const HEAD_GAP: f32 = 8.0
+
+/// A button of the app's in the header of a file: an icon, or words with a dot before them.
+pub struct Button {
+    /// What the app is told when it is pressed.
+    pub id: u32
+    /// What is read out.
+    pub label: str
+    pub icon: Option<kit.Icon> = .None
+    pub text: str = ""
+    pub color: u32 = kit.MUTED
+    pub dot: bool = false
+    pub on: bool = false
+}
+
+/// Which buttons the runs of changed lines of a file have.
+@derive(Copy, Eq, Show)
+pub enum Blocks {
+    None
+    /// To stage or discard one.
+    Unstaged
+    /// To unstage one.
+    Staged
+}
+
+/// What the app knows about a file that shows.
+pub struct Look {
+    /// Its header says that these changes are staged.
+    pub staged: bool = false
+    pub buttons: Vec<Button> = []
+    pub blocks: Blocks = .None
+    /// A press on its new side goes on editing there while another file is edited.
+    pub editable: bool = false
+    /// What Tab puts in there.
+    pub indent: editor.Indent = .Spaces { n: 4 }
+}
+
+/// A place that is marked, such as one that was looked for, in bytes of its line.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub file: u32, pub at: diffs.LineRef, pub from: u32, pub to: u32 }
+
+pub struct Diff {
+    pub rows: diffs.Rows = diffs.Rows {}
+    pub scroll: kit.Scroll = kit.Scroll {}
+    pub grid: editor.Grid = editor.Grid {}
+    /// One for every file. The app sets them, and calls `fit` after that.
+    pub looks: Vec<Look> = []
+    /// Lines can be written about, so they have a button for it.
+    pub notes: bool = true
+    /// The lines selected by their numbers.
+    pub selected: Option<diffs.Lines> = .None
+    /// The line that the keys move from.
+    pub cursor: Option<Cursor> = .None
+    /// The text selected with the mouse.
+    pub pick: Option<diffs.Pick> = .None
+    pub find: Find = Find {}
+    pub editing: Editing = Editing {}
+    pub focused: bool = false
+    /// The side the keys keep to where there are two, and the one that text is selected on.
+    side: diffs.Side = .New
+    copies: diffs.Side = .New
+    /// The place that was gone to last, and the rows it is a place in.
+    nav: Option<(diffs.Spot, u64)> = .None
+    over: Over = Over {}
+    held: Held = .Nothing
+    /// Where the pointer is, for scrolling at the edges and under it.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The blocks of the file that the pointer is on.
+    blocks: Option<Known> = .None
+    /// How much room there is.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// What the rows were when the widest line and gutter were looked up.
+    measured: Option<u64> = .None
+    widest: f32 = 0.0
+    gutter: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cursor { pub file: u32, pub at: diffs.LineRef }
+
+/// The blocks of a file as they were with some rows.
+struct Known { file: u32, rev: u64, all: Vec<diffs.Block> }
+
+/// A column of lines: the whole width, or one half of it.
+@derive(Copy)
+struct Part {
+    x: f32
+    w: f32
+    /// Up to where the numbers go, from `x`.
+    gutter: f32
+    /// The side it shows, or none if it shows both below each other.
+    side: Option<diffs.Side>
+}
+
+/// Shows files for the first time, or others that have nothing to do with those before. `keys` are
+/// what they are known by.
+pub fn Diff.show(mut d: Diff, files: [diffs.FileDiff], move keys: Vec<str>) requires keys.len() == files.len {
+    d.rows.show(files, move keys)
+    d.forget()
+    d.editing = Editing {}
+    let _ = d.scroll.to(0.0, 0.0)
+    d.keep(files)
+}
+
+/// Shows the files after they were read again. What is on the screen stays where it is, folds stay as
+/// they are, and what is selected stays if its file is the same.
+pub fn Diff.refresh(mut d: Diff, was: [diffs.FileDiff], now: [diffs.FileDiff], move keys: Vec<str>) requires keys.len() == now.len {
+    // Which file each of the old ones is now, if its text is the same.
+    let went: Vec<Option<u32>> = []
+    for i in 0..was.len {
+        let to: Option<u32> = .None
+        for j in 0..keys.len() {
+            if keys[j] == d.rows.files[i].key && was[i].new.text == now[j].new.text && was[i].old.text == now[j].old.text { to = .Some(j.to_u32()) }
+        }
+        went.push(to)
+    }
+    if d.editing.file is .Some(file) {
+        if now_at(d.rows.files[file.to_u64()].key, keys) is .Some(to) && now[to.to_u64()].new.text == was[file.to_u64()].new.text { d.editing.file = .Some(to) } else {
+            d.editing = Editing {}
+            d.rows.set_editing(was, .None)
+        }
+    }
+    let y = d.rows.refresh(was, now, move keys, d.scroll.y.to_f64()).to_f32()
+    if d.selected is .Some(l) { d.selected = if went[l.file.to_u64()] is .Some(to) { .Some(diffs.Lines { file: to, ..l }) } else { .None } }
+    if d.cursor is .Some(c) { d.cursor = if went[c.file.to_u64()] is .Some(to) { .Some(Cursor { file: to, ..c }) } else { .None } }
+    if d.pick is .Some(p) {
+        d.pick = .None
+        if went[p.from.file.to_u64()] is .Some(a) && went[p.to.file.to_u64()] is .Some(b) {
+            d.pick = .Some(diffs.Pick { from: diffs.Point { file: a, ..p.from }, to: diffs.Point { file: b, ..p.to }, side: p.side })
+        }
+    }
+    d.held = .Nothing
+    d.nav = .None
+    d.keep(now)
+    let _ = d.scroll.to(d.scroll.x, y)
+    d.look_under(now)
+}
+
+priv fn now_at(key: str, keys: [str]) -> Option<u32> {
+    for i in 0..keys.len { if keys[i] == key { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn Diff.forget(mut d: Diff) {
+    d.selected = .None
+    d.cursor = .None
+    d.pick = .None
+    d.nav = .None
+    d.held = .Nothing
+    d.over = Over {}
+}
+
+/// Takes in how much room there is. To be called whenever that, the letters in `grid.code` or the
+/// looks were changed.
+pub fn Diff.fit(mut d: Diff, files: [diffs.FileDiff], w: f32, h: f32) {
+    d.w = w
+    d.h = h
+    if d.rows.heights.line != d.grid.code.line_h {
+        let y = d.scroll.y.to_f64()
+        let at = d.rows.at(y)
+        d.rows.set_heights(files, diffs.Heights { line: d.grid.code.line_h })
+        if at is .Some(s) { d.scroll.y = d.rows.y(s).to_f32() }
+    }
+    d.measured = .None
+    d.keep(files)
+}
+
+/// Shows both sides beside each other, or below each other. What is on the screen stays there.
+pub fn Diff.set_split(mut d: Diff, files: [diffs.FileDiff], split: bool) {
+    if d.rows.split == split { return }
+    let file = d.visible_file()
+    let seen = d.anchor()
+    d.rows.set_split(files, split)
+    d.keep(files)
+    let _ = d.scroll.to(0.0, d.scroll.y)
+    if seen is .None && file is .Some(f) { let _ = d.scroll.to(0.0, d.rows.top(f).to_f32()) }
+    d.hold(files, seen)
+}
+
+/// Puts these under their lines. The app draws them, and says how high they are.
+pub fn Diff.set_notes(mut d: Diff, files: [diffs.FileDiff], move notes: Vec<diffs.Note>) {
+    let seen = d.anchor()
+    d.rows.set_notes(files, move notes)
+    d.hold(files, seen)
+}
+
+/// Gives the lines of a file their place to something that the app draws, `h` high, or takes it back.
+pub fn Diff.set_body(mut d: Diff, files: [diffs.FileDiff], file: u32, h: Option<f32>) {
+    let seen = d.anchor()
+    d.rows.set_body(files, file, h)
+    d.hold(files, seen)
+}
+
+/// The line at the top of the view, and how far below the top it is.
+@derive(Copy)
+priv struct Anchor { file: u32, at: diffs.LineRef, below: f64, rev: u64 }
+
+priv fn Diff.anchor(d: Diff) -> Option<Anchor> {
+    let .Some(s) = d.top() else { return .None }
+    let .Some(at) = d.any_line(s) else { return .None }
+    .Some(Anchor { file: s.file, at, below: d.rows.y(s) - d.scroll.y.to_f64(), rev: d.rows.rev })
+}
+
+/// After the rows have changed: puts the line that was at the top back there.
+priv fn Diff.hold(mut d: Diff, files: [diffs.FileDiff], seen: Option<Anchor>) {
+    if seen is .Some(a) && a.rev == d.rows.rev { return }
+    d.keep(files)
+    if seen is .Some(a) && d.rows.find(a.file, a.at) is .Some(s) {
+        let _ = d.scroll.to(d.scroll.x, (d.rows.y(s) - a.below).to_f32())
+        d.keep(files)
+    }
+    d.prune()
+}
+
+/// The number of the line there, on the new side if it has one.
+fn Diff.any_line(d: Diff, s: diffs.Spot) -> Option<diffs.LineRef> { d.line_on(s, .New) }
+
+/// The number of the line there on a side, or else on the other.
+fn Diff.line_on(d: Diff, s: diffs.Spot, side: diffs.Side) -> Option<diffs.LineRef> {
+    if d.rows.line(s, side) is .Some(at) { .Some(at) } else { d.rows.line(s, side.other()) }
+}
+
+/// Finds out how wide the writing is that no grid fits. The app's loop calls this after events. Says
+/// whether to draw again.
+pub fn Diff.settle(mut d: Diff) -> bool needs { ui.WindowHost } { d.grid.ruler.settle() }
+
+/// Works out how far there is to scroll, and has what shows measured.
+fn Diff.keep(mut d: Diff, files: [diffs.FileDiff]) {
+    if d.measured != .Some(d.rows.rev) {
+        d.measured = .Some(d.rows.rev)
+        d.widest = d.rows.widest().to_f32() * d.grid.code.char_w + PAD_LEFT + PAD_RIGHT
+        d.gutter = 0.0
+        for i in 0..files.len { d.gutter = std.num.max(d.gutter, d.part(files, i.to_u32(), .New).gutter) }
+    }
+    let room = std.num.max((if d.rows.split { d.w / 2.0 - LINE / 2.0 } else { d.w }) - d.gutter, 1.0)
+    d.scroll.fit(room, d.h, d.widest, d.rows.height().to_f32())
+    let font = kit.face(13.0)
+    let ruler = move d.grid.ruler
+    d.grid.ruler = editor.Ruler {}
+    d.each_shown() { s, b, _y =>
+        if b.kind is .Header {
+            if s.file.to_u64() < d.looks.len() { for button in d.looks[s.file.to_u64()].buttons { if button.icon is .None { let _ = ruler.width(button.text, font) } } }
+        }
+        if b.kind is .Fold { gap } { let _ = ruler.width(hidden_words(d.hidden(files, s.file, gap)), font) }
+    }
+    d.grid.ruler = move ruler
+    let lines: Vec<(u32, diffs.LineRef)> = []
+    d.each_shown() { s, b, _y =>
+        for side in [diffs.Side.Old, diffs.Side.New] { if b.line(s.k, side) is .Some(at) { lines.push((s.file, at)) } }
+    }
+    for (file, at) in lines { if files[file.to_u64()].line(at) is .Some(text) { d.grid.measure(text) } }
+}
+
+/// Drops what is no longer there to be pointed at.
+fn Diff.prune(mut d: Diff) {
+    if d.cursor is .Some(c) && !d.is_there(c) { d.cursor = .None }
+    if d.pick is .Some(p) && d.rows.span(p) is .None { d.pick = .None }
+}
+
+fn Diff.is_there(d: Diff, c: Cursor) -> bool {
+    if d.rows.find(c.file, c.at) is .None { return false }
+    if !d.rows.split { return true }
+    if d.rows.files[c.file.to_u64()].sole is .Some(sole) { c.at.side == sole } else { true }
+}
+
+/// How many lines a gap hides.
+fn Diff.hidden(d: Diff, files: [diffs.FileDiff], file: u32, gap: u32) -> u32 {
+    d.rows.files[file.to_u64()].folds[gap.to_u64()].hidden(files[file.to_u64()].gap(gap).n)
+}
+
+fn hidden_words(n: u32) -> str { if n == 1 { "1 unmodified line" } else { "$n unmodified lines" } }
+
+/// Goes through the rows that show, with how far each is from the top of the view.
+fn Diff.each_shown(d: Diff, each: |diffs.Spot, diffs.Band, f32| -> ()) {
+    let .Some(first) = d.rows.at(d.scroll.y.to_f64()) else { return }
+    let s = first
+    let line_h = d.rows.heights.line
+    loop {
+        let b = d.rows.band(s)
+        let y = (d.rows.y(s) - d.scroll.y.to_f64()).to_f32()
+        if y >= d.h { return }
+        if b.kind.is_line() {
+            let from = s.k
+            for k in from..b.n {
+                let at = y + (k - from).to_f32() * line_h
+                if at >= d.h { return }
+                each(diffs.Spot { k, ..s }, b, at)
+            }
+        } else { each(s, b, y) }
+        if s.band.to_u64() + 1 < d.rows.files[s.file.to_u64()].bands.len() { s = diffs.Spot { file: s.file, band: s.band + 1 } }
+        else if s.file.to_u64() + 1 < d.rows.files.len() { s = diffs.Spot { file: s.file + 1, band: 0 } }
+        else { return }
+    }
+}
+
+/// Where the column of lines with `side` is in a file.
+fn Diff.part(d: Diff, files: [diffs.FileDiff], file: u32, side: diffs.Side) -> Part {
+    let digits: u32 = 3
+    let most: u32 = 1000
+    let last = files[file.to_u64()].last_line() + if d.rows.editing == .Some(file) { 1 } else { 0 }
+    while last >= most && digits < 9 {
+        most *= 10
+        digits += 1
+    }
+    let number = (digits.to_f32() * d.grid.code.char_w + 16.0).ceil()
+    if !d.rows.split { return Part { x: 0.0, w: d.w, gutter: BAR + 2.0 * number, side: .None } }
+    let gutter = BAR + number
+    if d.rows.files[file.to_u64()].sole is .Some(sole) { return Part { x: 0.0, w: d.w, gutter, side: .Some(sole) } }
+    let half = d.w / 2.0
+    Part { x: if side == .Old { 0.0 } else { half }, w: half, gutter, side: .Some(side) }
+}
+
+/// How wide the numbers of a file are, up to its code.
+pub fn Diff.gutter_w(d: Diff, files: [diffs.FileDiff], file: u32) -> f32 { d.part(files, file, .New).gutter }
+
+/// Where the first column of the code is.
+fn Diff.origin(d: Diff, p: Part) -> f32 { p.x + p.gutter + PAD_LEFT - d.scroll.x }
+
+fn Diff.look(d: Diff, file: u32) -> Option<view Look> from { d } {
+    if file.to_u64() < d.looks.len() { .Some(d.looks[file.to_u64()]) } else { .None }
+}
+
+/// The selected lines or the selected text, whichever there is.
+pub fn Diff.copied(d: Diff, files: [diffs.FileDiff]) -> Option<str> {
+    if d.pick is .Some(p) && d.rows.span(p) is .Some(s) && !s.is_empty() { return .Some(d.rows.text_of(files, s)) }
+    if d.selected is .Some(l) { return d.rows.text_of_lines(files, l) }
+    .None
+}

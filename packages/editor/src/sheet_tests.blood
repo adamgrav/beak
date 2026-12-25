@@ -1,0 +1,103 @@
+namespace editor.tests
+
+enum Heard { Page { ev: ui.InputEvent }, Name { ev: ui.InputEvent }, Note { ev: ui.InputEvent } }
+
+/// A window with a page and two fields.
+struct Paper { e: editor.Edit, p: editor.Page, name: editor.Field, note: editor.Field }
+
+impl ui.App<Heard> for Paper {
+    fn draw(s: Paper, mut v: ui.View<Heard>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            s.p.draw(s.e, mut v, "page", true, "", { mut v, i =>
+                kit.fill(mut v, 0.0, 4.0, 300.0, 42.0, kit.rgb(kit.PANEL), 6.0)
+                kit.put(mut v, "Room $i", 12.0, 15.0, 200.0, 20.0, kit.rgb(kit.MUTED), kit.face(13.0))
+            }, { move ev => .Page { ev } })
+            s.name.draw(mut v, "name", true, { move ev => .Name { ev } })
+            s.note.draw(mut v, "note", true, { move ev => .Note { ev } })
+        }
+    }
+    fn on(mut s: Paper, m: Heard, mut _cmds: ui.Cmds<Heard>) {
+        match m {
+            .Page { ev } => { let _ = s.p.handle(mut s.e, ev) }
+            .Name { ev } => { let _ = s.name.handle(ev) }
+            .Note { ev } => { let _ = s.note.handle(ev) }
+        }
+    }
+}
+
+fn find(e: editor.Edit, what: str) -> u64 { e.text.find(what, 0) ?? std.u64.MAX }
+fn over(e: editor.Edit, what: str) -> editor.Span {
+    let from = find(e, what)
+    editor.Span { from, to: from + what.len }
+}
+
+test "a page with styled text, a room and fields in a window" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let text = "# A heading, larger\nSome text with **bold**, italic and `code` in it, a link, and struck words, long enough to go on in a second row and then some more.\n\n- an item of a list that is so long that it goes on in the next row, set in as far as its text\nlet code = 1;\nlet more = 2;\nשלום עולם and 漢字, then the end"
+        let e = editor.Edit.new(text, .Page)
+        let sheet = editor.Sheet { base: editor.Base { size: 14.0, line_h: 23.0 } }
+        let b = find(e, "**bold")
+        let c = find(e, "`code")
+        sheet.hidden = [editor.Hidden { from: 0, to: 2 }, editor.Hidden { from: b, to: b + 2 }, editor.Hidden { from: b + 6, to: b + 8 }, editor.Hidden { from: c, to: c + 1 }, editor.Hidden { from: c + 5, to: c + 6 }]
+        let item = find(e, "- an")
+        sheet.hidden.push(editor.Hidden { from: item, to: item + 2, shown: "•  " })
+        let link = kit.rgb(0x6cb6ff)
+        sheet.spans = [
+            editor.Span { size: .Some(26.0), line_h: .Some(38.0), bold: .Some(true), ..over(e, "# A heading, larger") }
+            editor.Span { bold: .Some(true), ..over(e, "bold") }
+            editor.Span { italic: .Some(true), ..over(e, "italic") }
+            editor.Span { mono: .Some(true), size: .Some(12.5), back: .Some(kit.rgb(kit.SEPARATOR)), ..over(e, "code") }
+            editor.Span { color: .Some(link), underline: .Some(link), ..over(e, "a link") }
+            editor.Span { strike: .Some(true), ..over(e, "struck words") }
+            editor.Span { mono: .Some(true), size: .Some(12.5), ..over(e, "let code = 1;\nlet more = 2;") }
+        ]
+        let code = find(e, "let code")
+        sheet.lines = [editor.Set { at: item, first_x: 12.0, wrap_x: 32.0 }, editor.Set { at: code, first_x: 16.0 }, editor.Set { at: code + 14, first_x: 16.0 }]
+        sheet.grounds = [editor.Ground { from: code, to: code + 27, color: .Some(kit.rgb(kit.PANEL)), bar: .Some((3.0, link)) }]
+        sheet.rooms = [editor.Room { at: item, h: 50.0 }]
+        let s = Paper { e: move e, p: editor.Page {}, name: editor.Field.line("", "Find a folder"), note: editor.Field.area("", "What should change here?", 2, 4) }
+        s.p.frame = editor.Frame { pad_x: 40.0, top: 12.0, bottom: 20.0, most_w: .Some(500.0) }
+        s.p.show(s.e, move sheet, 640.0, 330.0)
+        s.name.fit(200.0, 30.0)
+        s.note.fit(200.0)
+        let r: kit.Rig<Paper, Heard> = kit.Rig.open(move s, 640.0, 460.0)
+        let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+        r.turn()
+        let host: u64 = 0
+        let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+        r.s.p.follow(host)
+        r.s.name.page.follow(host)
+        r.s.note.page.follow(host)
+        r.s.p.keep(r.s.e)
+        assert r.s.p.settle(r.s.e)
+        assert !r.s.p.settle(r.s.e)
+        r.turn()
+        r.s.p.marks = [editor.Mark { from: b + 20, to: b + 24, color: kit.rgb(0x4a3a10) }]
+        // Beside the room, and under it.
+        r.click(200.0, 12.0 + 38.0 + 5.0)
+        assert r.s.p.focused && r.s.e.text.line_of(r.s.e.caret().focus) == 1
+        let (x, y, h) = r.s.p.place(editor.Caret.at(code + 4))
+        r.click(x + 1.0, y + h / 2.0)
+        assert r.s.e.range() == (code + 4, code + 4)
+        let (x, y, h) = r.s.p.place(editor.Caret.at(b + 4))
+        let (x2, y2, _) = r.s.p.place(editor.Caret.at(item + 20))
+        r.drag(x, y + h / 2.0, x2, y2 + h / 2.0)
+        assert r.s.e.range() == (b + 4, item + 20)
+        picture(r.png(), "page")
+        r.click(50.0, 345.0)
+        assert r.s.name.page.focused && !r.s.p.focused
+        r.text("some name that is much too long for the field")
+        assert r.s.name.settle() && r.s.name.page.scroll.x > 50.0
+        r.click(50.0, 370.0)
+        r.text("one")
+        r.key(kit.KEY_ENTER)
+        r.text("two")
+        assert r.s.note.height() == 36.0
+        r.key(kit.KEY_ENTER)
+        r.text("three words of it that go on for long")
+        assert r.s.note.settle() && r.s.note.height() == 72.0
+        picture(r.png(), "fields")
+        assert r.s.note.text() == "one\ntwo\nthree words of it that go on for long"
+        r.close()
+    }
+}

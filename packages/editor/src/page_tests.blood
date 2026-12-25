@@ -1,0 +1,213 @@
+namespace editor.tests
+
+/// Without a window every character is six points wide, and a row ten high.
+const SMALL: editor.Base = editor.Base { size: 10.0, line_h: 10.0 }
+
+fn page(e: editor.Edit, move sheet: editor.Sheet, chars: f32, h: f32) -> editor.Page {
+    let p = editor.Page {}
+    p.show(e, move sheet, chars * 6.0, h)
+    p
+}
+fn plain() -> editor.Sheet { editor.Sheet { base: SMALL } }
+
+fn press(mut p: editor.Page, mut e: editor.Edit, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    let _ = p.handle(mut e, ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns: 1 })
+}
+
+fn at(p: editor.Page, place: u64, upper: bool = false) -> (f32, f32) {
+    let (x, y, _) = p.place(editor.Caret { upper, ..editor.Caret.at(place) })
+    ((x / 6.0).round(), (y / 10.0).round())
+}
+
+test "words go on in the next row" {
+    let e = editor.Edit.new("one two three four\n\nlast", .Page)
+    let p = page(e, plain(), 10.0, 100.0)
+    assert p.full_h() == 40.0
+    assert at(p, 0) == (0.0, 0.0) && at(p, 7) == (7.0, 0.0)
+    // The space hangs at the end of the row, and what follows starts the next.
+    assert at(p, 8) == (0.0, 1.0) && at(p, 8, true) == (8.0, 0.0)
+    assert at(p, 13) == (5.0, 1.0) && at(p, 18) == (10.0, 1.0)
+    assert at(p, 19) == (0.0, 2.0) && at(p, 20) == (0.0, 3.0)
+}
+
+test "a word too long for a row is broken anywhere" {
+    let e = editor.Edit.new("ab ${std.text.repeat("x", 25)} cd", .Page)
+    let p = page(e, plain(), 10.0, 100.0)
+    assert at(p, 3) == (0.0, 1.0) && at(p, 12) == (9.0, 1.0) && at(p, 13) == (0.0, 2.0) && at(p, 23) == (0.0, 3.0) && at(p, 28) == (5.0, 3.0)
+    assert at(p, 31) == (8.0, 3.0) && p.full_h() == 40.0
+    let e = editor.Edit.new(std.text.repeat("x", 1000), .Page)
+    let p = page(e, plain(), 7.0, 100.0)
+    assert p.full_h() == 1430.0
+    let e = editor.Edit.new("漢字漢字漢字", .Page)
+    let p = page(e, plain(), 6.0, 100.0)
+    assert at(p, 9) == (0.0, 1.0) && p.full_h() == 20.0
+    // Room for less than a letter still shows one in each row.
+    assert page(editor.Edit.new("abc", .Page), plain(), 0.5, 100.0).full_h() == 30.0
+}
+
+test "a press finds the place that is drawn there" {
+    let e = editor.Edit.new("one two **three** four é 漢字 שלום עולם end\n\n  x\tlonger than a row goes on\n", .Page)
+    let hidden: Vec<editor.Hidden> = [editor.Hidden { from: 8, to: 10 }, editor.Hidden { from: 15, to: 17 }]
+    let p = page(e, editor.Sheet { hidden: move hidden, ..plain() }, 12.0, 300.0)
+    let i: u64 = 0
+    while i <= e.text.len() {
+        if !(i > 8 && i <= 10) && !(i > 15 && i <= 17) {
+            let (x, y, h) = p.place(editor.Caret.at(i))
+            let (c, _) = p.hit(x, y + h / 2.0)
+            assert c.focus == i || p.place(c).0 == x && p.place(c).1 == y
+        }
+        i = e.text.next(i) + if i == e.text.len() { 1 } else { 0 }
+    }
+}
+
+test "what is left out takes no room and holds no caret" {
+    let text = "# Title\nsome **bold** text"
+    let e = editor.Edit.new(text, .Page)
+    let sheet = editor.Sheet {
+        hidden: [editor.Hidden { from: 0, to: 2 }, editor.Hidden { from: 13, to: 15 }, editor.Hidden { from: 19, to: 21 }]
+        spans: [editor.Span { from: 0, to: 7, size: .Some(20.0), bold: .Some(true) }]
+        ..plain()
+    }
+    let p = page(e, move sheet, 40.0, 100.0)
+    assert p.place(editor.Caret.at(2)).0 == 0.0 && (p.place(editor.Caret.at(3)).0 - 12.0).abs() < 0.01
+    assert p.place(editor.Caret.at(8)) == (0.0, 20.0, 10.0)
+    assert at(p, 15).0 == 5.0 && at(p, 19).0 == 9.0 && at(p, 22).0 == 10.0
+    // A press beside it is at the text's own letters.
+    assert p.hit(5.0 * 6.0, 25.0).0.focus == 13 && p.hit(6.0 * 6.0, 25.0).0.focus == 16 && p.hit(0.0, 5.0).0.focus == 2
+    e.set_caret(13)
+    press(mut p, mut e, .Right)
+    assert e.caret().focus == 15
+    press(mut p, mut e, .Left)
+    press(mut p, mut e, .Left)
+    assert e.caret().focus == 12
+    e.set_caret(18)
+    press(mut p, mut e, .Down, ui.Mods { shift: true })
+    assert e.range() == (18, 26)
+}
+
+test "lines whose break is left out are one paragraph" {
+    let e = editor.Edit.new("one\ntwo\nthree\n\n| a |\n| b |\nend", .Page)
+    // A soft break shows as a space, and a drawn block not at all.
+    let sheet = editor.Sheet {
+        hidden: [editor.Hidden { from: 3, to: 4, shown: " " }, editor.Hidden { from: 7, to: 8, shown: " " }, editor.Hidden { from: 15, to: 27 }]
+        rooms: [editor.Room { at: 14, h: 30.0 }]
+        ..plain()
+    }
+    let p = page(e, move sheet, 9.0, 200.0)
+    assert at(p, 4) == (4.0, 0.0) && at(p, 8) == (0.0, 1.0) && at(p, 14) == (0.0, 2.0)
+    let r = p.room(0)
+    assert r.y == 30.0 && r.h == 30.0 && r.w == 54.0
+    assert at(p, 27) == (0.0, 6.0) && p.full_h() == 70.0
+    e.set_caret(5)
+    press(mut p, mut e, .Down)
+    assert e.caret().focus == 13
+    press(mut p, mut e, .Down)
+    press(mut p, mut e, .Down)
+    assert e.caret().focus == 30
+    press(mut p, mut e, .Up)
+    press(mut p, mut e, .Up)
+    assert e.caret().focus == 13
+}
+
+test "up and down keep to a column through rows and lines" {
+    let e = editor.Edit.new("aaaa bbbb cccc\nx\ndddddddd", .Page)
+    let p = page(e, plain(), 10.0, 100.0)
+    e.set_caret(7)
+    press(mut p, mut e, .Down)
+    assert e.caret().focus == 14
+    press(mut p, mut e, .Down)
+    assert e.caret().focus == 16
+    press(mut p, mut e, .Down)
+    assert e.caret().focus == 24
+    for _ in 0..3u64 { press(mut p, mut e, .Up) }
+    assert e.caret().focus == 7
+    // The ends are those of the row.
+    press(mut p, mut e, .Right, ui.Mods { cmd: true })
+    assert e.caret().focus == 10 && at(p, 10, e.caret().upper) == (10.0, 0.0)
+    press(mut p, mut e, .Left, ui.Mods { cmd: true })
+    assert e.caret().focus == 0
+}
+
+test "how a line is set, and grounds and sizes" {
+    let e = editor.Edit.new("- item that goes on\n\ncode code code", .Page)
+    let sheet = editor.Sheet {
+        lines: [editor.Set { at: 0, first_x: 6.0, wrap_x: 18.0 }, editor.Set { at: 20, empty_h: .Some(4.0) }, editor.Set { at: 21, nowrap: true }]
+        ..plain()
+    }
+    let p = page(e, move sheet, 12.0, 100.0)
+    assert at(p, 0) == (1.0, 0.0) && at(p, 12) == (3.0, 1.0)
+    let (_, y, h) = p.place(editor.Caret.at(20))
+    assert h == 4.0 && p.place(editor.Caret.at(21)).1 == y + 4.0
+    assert at(p, 35).0 == 14.0
+}
+
+test "what is typed keeps the looks in their places until the app gives others" {
+    let e = editor.Edit.new("a **b** c", .Page)
+    let p = page(e, editor.Sheet { hidden: [editor.Hidden { from: 2, to: 4 }, editor.Hidden { from: 5, to: 7 }], ..plain() }, 40.0, 100.0)
+    e.set_caret(0)
+    let ev = ui.InputEvent { kind: .Text { text: "xyz" }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+    assert p.handle(mut e, ev).changed
+    assert at(p, 12).0 == 8.0
+    // An input method's text is there but not yet the text's.
+    let _ = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "ab", caret: 1 }, ..ev })
+    assert at(p, 12).0 == 10.0 && at(p, 3).0 == 4.0 && e.text.len() == 12
+    let _ = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev })
+    assert at(p, 12).0 == 8.0
+}
+
+test "what is in sight stays while what is above turns out higher" {
+    let text = ""
+    for i in 0..3000u64 { text.push("$i ${std.text.repeat("word ", 40)}\n") }
+    let e = editor.Edit.new(text, .Page)
+    let p = page(e, plain(), 50.0, 400.0)
+    let _ = p.scroll.to(0.0, 20000.0)
+    p.keep(e)
+    let at = p.hit(0.0, 200.0).0.focus
+    let y = p.place(editor.Caret.at(at)).1
+    for _ in 0..50u64 {
+        let ev = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: -10.0, precise: true }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+        let _ = p.handle(mut e, ev)
+        y += 10.0
+        if y < 400.0 { assert (p.place(editor.Caret.at(at)).1 - y).abs() < 0.5 }
+    }
+    e.set_caret(e.text.len())
+    p.reveal(e)
+    let (_, y, h) = p.place(e.caret())
+    assert y + h <= 400.0 && y > 300.0
+}
+
+test "a page that was changed many times is as one made anew" {
+    let e = editor.Edit.new(std.text.repeat("some words of text, *marked* here\nand\n\n", 30), .Page)
+    let p = page(e, plain(), 20.0, 300.0)
+    let seed: u64 = 7
+    for round in 0..400u64 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let n = seed / 7
+        let at = e.text.floor(n % (e.text.len() + 1))
+        let to = e.text.floor(std.num.min(at + n / 1000 % 9, e.text.len()))
+        let with = match n % 5 { 0 => "\n", 1 => "", 2 => "word ", 3 => "é漢", _ => "x" }
+        if round % 7 == 3 { let _ = e.undo() } else {
+            e.select(at, to)
+            e.insert(with)
+        }
+        // Every other star starts something that is left out, up to its line's end.
+        let sheet = plain()
+        let from: u64 = 0
+        while e.text.find("*", from) is .Some(i) {
+            sheet.hidden.push(editor.Hidden { from: i, to: i + 1 })
+            if n % 3 == 0 { sheet.spans.push(editor.Span { from: i, to: std.num.min(i + 9, e.text.len()), size: .Some(20.0) }) }
+            from = i + 1
+        }
+        let again = editor.Sheet { base: sheet.base, hidden: [editor.Hidden { from: h.from, to: h.to } for h in sheet.hidden], spans: sheet.spans.clone() }
+        p.show(e, move sheet, 120.0, 300.0)
+        p.reveal(e)
+        let fresh = page(e, move again, 20.0, 300.0)
+        fresh.scroll.y = p.scroll.y
+        fresh.reveal(e)
+        let (a, b) = (p.place(e.caret()), fresh.place(e.caret()))
+        assert a.0 == b.0 && a.2 == b.2 && a.1 >= -0.01 && a.1 + a.2 <= 300.01
+        let (c, _) = p.hit(30.0, a.1 + 5.0)
+        let (d, _) = fresh.hit(30.0, b.1 + 5.0)
+        assert c.focus == d.focus
+    }
+}

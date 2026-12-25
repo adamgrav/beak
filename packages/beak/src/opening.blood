@@ -1,0 +1,119 @@
+/// Opening files, and what follows from typing in them.
+namespace beak
+
+/// Opens the file at `path`, at `line` if given. Without `keep`, the next file opened that way takes
+/// its place, unless it was edited.
+///
+/// If it is open in another window that belongs together with this one, goes there.
+pub fn Window.open(mut s: Window, path: str, line: Option<u64>, keep: bool, mut tx: Tx) needs { Machine } {
+    if s.has(path) || !s.go_elsewhere(path, line, mut tx) { s.open_in_window(path, line, keep, mut tx) }
+}
+
+/// The tab of the file at `path`, which is read if it has none yet. A new one takes the place of a
+/// preview only if that is to be `replace`d.
+pub fn Window.load_tab(mut s: Window, path: str, replace: bool, mut tx: Tx) -> Option<u64> needs { Machine } {
+    if s.pane.find(path) is .Some(at) { return .Some(at) }
+    let read = match (try read(s.edits.root, path)) {
+        .Ok(read) => read
+        .Err(why) => {
+            s.notice("Can’t open", "$path can’t be opened: ${why.text}.")
+            return .None
+        }
+    }
+    s.edits.opened(path, read.text)
+    let b = Buffer.new(tx.number(), path, s.edits.text(path) ?? read.text, read.locked, true, s.tab_width)
+    if replace {
+        if s.pane.open.find_index({ b => b.preview && !s.edits.is_unsaved(b.path) }) is .Some(i) {
+            s.pane.open[i] = b
+            return .Some(i)
+        }
+    }
+    let i = std.num.min(s.pane.open.len(), s.pane.active + 1)
+    let _ = try s.pane.open.insert(i, move b)
+    .Some(i)
+}
+
+/// The same, whatever other windows have open.
+pub fn Window.open_in_window(mut s: Window, path: str, line: Option<u64>, keep: bool, mut tx: Tx) needs { Machine } {
+    let .Some(at) = s.load_tab(path, true, mut tx) else { return }
+    if s.screen is .Changes { s.show(.Files, mut tx) }
+    if line is .Some(line) {
+        s.pane.open[at].shown = .Source
+        s.pane.open[at].go_to_line(line)
+    }
+    s.compare_open()
+    s.activate(at)
+    if keep || s.edits.is_unsaved(path) { s.pane.open[at].preview = false }
+    if keep {
+        s.pane.open[at].focus()
+        tx.wish(.Focus { on: .Editor })
+    }
+    s.reveal(path)
+}
+
+/// Opens the file at `path` with `len` bytes from `at` of `line` selected.
+pub fn Window.open_hit(mut s: Window, path: str, line: u64, at: u64, len: u64, keep: bool, mut tx: Tx) needs { Machine } {
+    let is_shown = s.pane.path() is .Some(p) && p == path
+    s.open(path, if is_shown { .None } else { .Some(line) }, keep, mut tx)
+    if !(s.pane.path() is .Some(p) && p == path) { return }
+    let i = s.pane.active
+    s.pane.open[i].shown = .Source
+    // The text may have changed since it was searched.
+    let (start, end) = s.pane.open[i].line(line)
+    let text = s.pane.open[i].edit.text.slice(start, end)
+    s.pane.open[i].edit.select(start + floor(text, at), start + floor(text, at + len))
+}
+
+/// Takes in what was typed in the open file.
+pub fn Window.typed(mut s: Window, mut tx: Tx) needs { Machine } {
+    if s.pane.active >= s.pane.open.len() { return }
+    let i = s.pane.active
+    s.pane.open[i].preview = false
+    let path = s.pane.open[i].path.clone()
+    let before = s.edits.is_unsaved(path)
+    s.edits.changed(path, s.pane.open[i].text())
+    // It is what the file held once. Something else may have written it since.
+    if before && !s.edits.is_unsaved(path) { s.refresh() }
+    s.stale = true
+    s.show_beside()
+    s.mark()
+    if s.screen is .Search { s.start_search(mut tx) }
+}
+
+/// Opens the tab again that was closed last, of those whose file is still there.
+pub fn Window.reopen_tab(mut s: Window, mut tx: Tx) needs { Machine } {
+    while s.closed.try_pop() is .Some(path) {
+        if s.pane.has(path) || !is_file(whole(s.edits.root, path)) { continue }
+        s.open(path, .None, true, mut tx)
+        return
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.kind is .File, .Err(_) => false }
+}
+
+/// Goes to the tab beside the open one, and from the last to the first.
+pub fn Window.step_tab(mut s: Window, forward: bool, mut tx: Tx) needs { Machine } {
+    let count = s.pane.open.len()
+    if s.screen is .Changes {
+        s.show(.Files, mut tx)
+    } else if count > 1 {
+        let next = (s.pane.active + if forward { 1 } else { count - 1 }) % count
+        s.activate(next)
+    }
+    if s.pane.path() is .Some(path) { s.reveal(path) }
+    s.focus_editor(mut tx)
+}
+
+/// The text of the file at `path`, and why it can't be edited if so. A picture has none.
+pub fn read(root: str, path: str) -> repo.TextFile needs { std.sys.Fs } fails { repo.Fault } {
+    let file = whole(root, path)
+    match (try repo.read(file)) {
+        .Ok(read) => { if is_part(file) { read.locked = .Some("it is a part of Beak") }; read }
+        .Err(why) => {
+            if !repo.is_picture(file) || !is_file(file) { fail why }
+            repo.TextFile { text: "", locked: .Some("it is a picture") }
+        }
+    }
+}

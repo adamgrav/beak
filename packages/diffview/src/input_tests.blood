@@ -1,0 +1,227 @@
+/// The diff used with real events, as a person would.
+namespace diffview.tests
+
+fn lines(from: u32, to: u32) -> str {
+    let out = ""
+    for i in from..to + 1 { out.push("line $i\n") }
+    out
+}
+
+/// Fifty lines, of which the tenth is another and three come after the thirtieth.
+fn sample(path: str) -> diffs.FileDiff {
+    let old = lines(1, 50)
+    let new = "${lines(1, 9)}line ten\n${lines(11, 30)}new a\nnew b\nnew c\n${lines(31, 50)}"
+    file(path, old, new)
+}
+
+fn at(side: diffs.Side, line: u32) -> diffs.LineRef { diffs.LineRef { side, line } }
+fn old(line: u32) -> diffs.LineRef { at(.Old, line) }
+fn new(line: u32) -> diffs.LineRef { at(.New, line) }
+fn range(file: u32, from: diffs.LineRef, to: diffs.LineRef) -> diffs.Lines { diffs.Lines { file, from, to } }
+
+/// The middle of the row with a line, in the view.
+fn y_of(r: kit.Rig<Desk, Msg>, file: u32, at: diffs.LineRef) -> f32 {
+    match r.s.d.rows.find(file, at) { .Some(s) => (r.s.d.rows.y(s) - r.s.d.scroll.y.to_f64()).to_f32() + 10.0, .None => -1000.0 }
+}
+fn cursor(file: u32, at: diffs.LineRef) -> Option<diffview.Cursor> { .Some(diffview.Cursor { file, at }) }
+
+test "lines are selected by their numbers" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt"), sample("b.txt")], 800.0, 600.0)
+        let x: f32 = 20.0
+        let (y9, y10, y12) = (y_of(r, 0, new(9)), y_of(r, 0, old(10)), y_of(r, 0, new(12)))
+        r.click(x, y9)
+        assert r.s.d.selected == .Some(range(0, old(9), old(9)))
+        assert r.s.last() == .Selected && r.s.d.cursor == cursor(0, old(9))
+        // Shift moves the end that is nearer.
+        r.click(x + 40.0, y12, kit.SHIFT)
+        assert r.s.d.selected == .Some(range(0, old(9), new(12)))
+        r.click(x, y10, kit.SHIFT)
+        assert r.s.d.selected == .Some(range(0, old(9), old(10)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "line 9\nline 10"
+        // A click on the only line that is selected takes that back, a drag from it does not.
+        r.click(x, y9)
+        assert r.s.d.selected == .Some(range(0, old(9), old(9)))
+        r.click(x, y9)
+        assert r.s.d.selected == .None
+        r.drag(x + 40.0, y12, x + 40.0, y9)
+        assert r.s.d.selected == .Some(range(0, new(12), new(9)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "line 9\nline ten\nline 11\nline 12"
+        // The button for a note takes the selected lines if it is among them.
+        let gutter = r.s.d.gutter_w(r.s.files, 0)
+        r.click(gutter, y_of(r, 0, new(11)))
+        assert r.s.last() == .Comment { lines: range(0, new(12), new(9)) }
+        r.click(gutter, y_of(r, 0, new(13)))
+        assert r.s.last() == .Comment { lines: diffs.Lines.one(0, new(13)) }
+        r.key(kit.KEY_ESCAPE)
+        assert r.s.d.selected == .None
+        r.close()
+    }
+}
+
+test "text is selected across lines, on one side" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt"), sample("b.txt")], 1000.0, 900.0, true)
+        let w = r.s.d.grid.code.char_w
+        let half: f32 = 500.0
+        let x = half + r.s.d.gutter_w(r.s.files, 0) + 12.0
+        r.drag(x + w * 5.0, y_of(r, 0, new(9)), x + w * 8.0, y_of(r, 0, new(10)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "9\nline ten"
+        // On the old side the same rows have the old text.
+        let left = r.s.d.gutter_w(r.s.files, 0) + 12.0
+        r.drag(left + w * 7.0, y_of(r, 0, old(10)), left, y_of(r, 0, old(9)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "line 9\nline 10"
+        // Into the next file, without what is folded between.
+        let from = y_of(r, 0, new(35))
+        r.drag(x, from, x + w * 4.0, y_of(r, 1, new(8)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "line 32\nline 33\nline 34\nline 6\nline 7\nline"
+        // A double click takes a word, a triple one the line.
+        r.click(x + w * 1.0, y_of(r, 0, new(12)))
+        r.click(x + w * 1.0, y_of(r, 0, new(12)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "line"
+        r.click(x + w * 1.0, y_of(r, 0, new(12)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "line 12"
+        r.close()
+    }
+}
+
+test "folds open by steps, and as a whole with Shift" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.txt", lines(1, 300), "${lines(1, 99)}x\n${lines(101, 200)}y\n${lines(202, 300)}")], 800.0, 600.0)
+        // Under the header is the bar of the first ninety-five lines.
+        r.click(24.0, 60.0)
+        assert r.s.d.rows.find(0, new(76)) is .Some(_) && r.s.d.rows.find(0, new(75)) is .None
+        let middle = y_of(r, 0, new(104)) + 10.0 + 8.0
+        assert middle > 500.0
+        r.wheel(300.0, 300.0, 0.0, 300.0)
+        r.click(24.0, middle - 300.0 + 24.0)
+        assert r.s.d.rows.find(0, new(197)) is .Some(_) && r.s.d.rows.find(0, new(177)) is .Some(_) && r.s.d.rows.find(0, new(176)) is .None && r.s.d.rows.find(0, new(105)) is .None
+        r.click(24.0, middle - 300.0 + 6.0)
+        assert r.s.d.rows.find(0, new(124)) is .Some(_) && r.s.d.rows.find(0, new(125)) is .None
+        r.wheel(300.0, 300.0, 0.0, 300.0)
+        // The words open both ends.
+        r.click(200.0, y_of(r, 0, new(124)) + 10.0 + 8.0 + 16.0)
+        assert r.s.d.rows.find(0, new(125)) is .Some(_) && r.s.d.rows.find(0, new(176)) is .Some(_)
+        r.s.d.scroll_to_file(r.s.files, 0)
+        r.click(24.0, 60.0, kit.SHIFT)
+        assert r.s.d.rows.find(0, new(1)) is .Some(_)
+        r.close()
+    }
+}
+
+test "a header folds its file, and its buttons are the app's" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt"), sample("b.txt")], 800.0, 300.0)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true) }, diffview.Look { buttons: buttons(true, false) }]
+        refit(mut r)
+        r.click(800.0 - 16.0 - 12.0, 22.0)
+        assert r.s.last() == .Button { file: 0, id: 2 }
+        r.click(800.0 - 16.0 - 24.0 - 8.0 - 12.0, 22.0)
+        assert r.s.last() == .Button { file: 0, id: 1 }
+        // From the header at the top, the file stays there.
+        r.wheel(300.0, 200.0, 0.0, 150.0)
+        assert r.s.d.sticky() == .Some(0)
+        r.click(300.0, 22.0)
+        assert r.s.last() == .Folded { file: 0 } && r.s.d.rows.files[0].collapsed && r.s.d.scroll.y == 0.0
+        r.click(300.0, 44.0 + 22.0)
+        assert r.s.d.rows.files[1].collapsed
+        // A press that ends elsewhere does nothing.
+        r.drag(300.0, 22.0, 300.0, 200.0)
+        assert r.s.d.rows.files[0].collapsed
+        r.click(300.0, 22.0)
+        assert !r.s.d.rows.files[0].collapsed
+        r.close()
+    }
+}
+
+test "controls answer to what reads the screen, though the mouse goes elsewhere" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt")], 800.0, 600.0)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true) }]
+        refit(mut r)
+        assert press(mut r, "root/diff/controls/#0/press")
+        assert r.s.d.rows.files[0].collapsed
+        assert press(mut r, "root/diff/controls/#0/press")
+        assert !r.s.d.rows.files[0].collapsed
+        assert press(mut r, "root/diff/controls/#2/press")
+        assert r.s.last() == .Button { file: 0, id: 2 }
+        assert press(mut r, "root/diff/controls/#1000002/press")
+        assert r.s.d.rows.find(0, new(1)) is .Some(_)
+        r.close()
+    }
+}
+
+test "the buttons of a block show at its first line" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt")], 800.0, 600.0)
+        r.s.d.looks = [diffview.Look { blocks: .Unstaged }]
+        refit(mut r)
+        let blocks = r.s.files[0].blocks()
+        r.move_to(300.0, y_of(r, 0, new(33)))
+        let y = y_of(r, 0, new(31))
+        // The right one of two, each 22 wide.
+        r.click(800.0 - 16.0 - 10.0, y)
+        assert r.s.last() == .Block { file: 0, block: blocks[1], deed: .Stage }
+        r.move_to(300.0, y_of(r, 0, new(10)))
+        r.click(800.0 - 16.0 - 34.0, y_of(r, 0, old(10)))
+        assert r.s.last() == .Block { file: 0, block: blocks[0], deed: .Discard }
+        r.s.d.looks = [diffview.Look { blocks: .Staged }]
+        refit(mut r)
+        r.click(800.0 - 16.0 - 10.0, y)
+        assert r.s.last() == .Block { file: 0, block: blocks[1], deed: .Unstage }
+        r.close()
+    }
+}
+
+test "the app's views stand under their lines and take the mouse" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt"), sample("b.txt")], 800.0, 600.0, true)
+        let below = y_of(r, 0, new(12))
+        r.s.d.set_notes(r.s.files, [diffs.Note { file: 0, at: new(11), h: 60.0, id: 7 }])
+        refit(mut r)
+        assert y_of(r, 0, new(12)) == below + 60.0
+        let y = y_of(r, 0, new(11)) + 40.0
+        r.click(600.0, y)
+        assert r.s.pressed == 1
+        // On the other side there is nothing, and the wheel goes on over the note.
+        r.click(200.0, y)
+        assert r.s.pressed == 1
+        r.wheel(600.0, y, 0.0, 200.0)
+        assert r.s.d.scroll.y == 200.0
+        // Cut by the header at the top, it is no longer there to be pressed.
+        r.s.d.scroll.y = r.s.d.scroll.y + y - 200.0 - 44.0
+        refit(mut r)
+        r.click(600.0, 30.0)
+        assert r.s.pressed == 1
+        r.s.d.scroll_to_file(r.s.files, 1)
+        r.s.d.set_body(r.s.files, 1, .Some(300.0))
+        refit(mut r)
+        r.click(400.0, 200.0)
+        assert r.s.pressed == 2
+        picture(r.png(), "body")
+        r.close()
+    }
+}
+
+test "dragging past an edge scrolls on" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.txt", "", lines(1, 200))], 600.0, 300.0)
+        let x = r.s.d.gutter_w(r.s.files, 0) + 12.0
+        r.down(x, y_of(r, 0, new(3)))
+        r.move_to(x + 50.0, 330.0)
+        assert r.s.again
+        assert r.s.d.tick(r.s.files, 0.5) && r.s.d.scroll.y > 100.0
+        r.up(x + 50.0, 330.0)
+        assert !r.s.d.tick(r.s.files, 0.5)
+        let many = (r.s.d.copied(r.s.files) ?? "").split("\n").len()
+        assert many > 15
+        r.close()
+    }
+}

@@ -1,0 +1,215 @@
+/// Keeping what the window shows in step with the disk.
+namespace beak
+
+
+/// What the worker makes of each change.
+pub struct Diff { file: diffs.FileDiff }
+
+impl repo.Diffed for Diff {
+    fn of_change(c: repo.Change) -> Diff { Diff { file: diff_of(c, c.new) } }
+}
+
+/// How the file changed from the last commit, or what is staged, to `text`.
+pub fn diff_of(c: repo.Change, text: str) -> diffs.FileDiff {
+    let old: Option<str> = if c.status is .Added | .Untracked { .None } else { .Some((c.old_path ?? c.path).clone()) }
+    let new: Option<str> = if c.status is .Deleted { .None } else { .Some(c.path.clone()) }
+    if c.binary { return diffs.without_lines(old, new) }
+    diffs.diff(old, new, c.old.clone(), text.clone())
+}
+
+/// The status of each changed file, sorted by path: what became of it since the last commit, staged
+/// or not.
+priv fn statuses(changes: Vec<repo.Change>) -> Vec<(str, repo.Status)> {
+    // Staged ones come first.
+    let out: Vec<(str, repo.Status)> = [(c.path.clone(), c.status) for c in changes]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    let kept: Vec<(str, repo.Status)> = []
+    for one in out {
+        if kept.len() > 0 && kept[kept.len() - 1].0 == one.0 {
+            let first = kept[kept.len() - 1].1
+            // A new file that was changed again is still new.
+            if first is .Added | .Renamed && one.1 is .Modified { continue }
+            let _ = kept.try_pop()
+        }
+        kept.push(one.clone())
+    }
+    kept
+}
+
+/// What became of the file at `path` since the last commit.
+pub fn Window.status(s: Window, path: str) -> Option<repo.Status> {
+    let (low, high): (u64, u64) = (0, s.statuses.len())
+    while low < high {
+        let mid = (low + high) / 2
+        match s.statuses[mid].0.cmp(path) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return .Some(s.statuses[mid].1)
+        }
+    }
+    .None
+}
+
+/// Whether anything in the folder at `path` changed.
+pub fn Window.has_changes_in(s: Window, path: str) -> bool {
+    let within = "$path/"
+    let (low, high): (u64, u64) = (0, s.statuses.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if s.statuses[mid].0.cmp(within) is .Less { low = mid + 1 } else { high = mid }
+    }
+    low < s.statuses.len() && s.statuses[low].0.starts_with(within)
+}
+
+/// Takes in what was done in the background.
+pub fn Window.answered(mut s: Window, move a: repo.Answer<Diff>, mut tx: Tx) needs { Machine } {
+    match move a {
+        .Fresh { fresh } => s.take_in(move fresh, mut tx)
+        .Touched => s.refresh()
+        .Failed { why } => {
+            s.loading = false
+            s.error = .Some(why)
+        }
+        .Done { op, failed } => {
+            s.running = s.running.saturating_sub(1)
+            s.done(op, failed, mut tx)
+        }
+        .Synced { sync, failed } => s.synced(sync, failed, mut tx)
+        .Replaced { what, failed } => {
+            s.running = s.running.saturating_sub(1)
+            s.replaced(move what, mut tx)
+            if failed is .Some(why) { s.notice("Couldn’t replace in every file", why) }
+        }
+    }
+    // It waited for a file that was half replaced.
+    if s.running == 0 { if std.mem.take(mut s.leaving) is .Some(then) { s.go_on(then, mut tx) } }
+}
+
+/// Takes in what a question was answered with.
+pub fn Window.replied(mut s: Window, of: Matter, move r: repo.Reply<Diff>, mut tx: Tx) needs { Machine } {
+    match move r {
+        .Found { found } => s.search_found(found)
+        .Branches { branches } => s.list_branches(branches, mut tx)
+        .Commit { commit, changes, diffs } => s.commit_read(commit, changes, diffs)
+        .History { history } => s.history_read(history, mut tx)
+        .Blame { blame } => s.blame_read(.Some(blame))
+        .Seen { folder, glance } => s.folder_seen(folder, glance)
+        .Nearby { folders } => s.found_nearby(folders)
+        .Failed { why } => match of {
+            .Search => s.search_failed(why)
+            .Branches => s.notice("Couldn’t list the branches", why)
+            .History => s.notice("Can’t read the history", why)
+            .Commit => s.notice("Can’t show this commit", why)
+            .Blame => s.blame_read(.None)
+            _ => {}
+        }
+        .Installed { done, says } => s.installed(done, says)
+        _ => {}
+    }
+}
+
+priv fn Window.done(mut s: Window, op: repo.Op, failed: Option<str>, mut tx: Tx) needs { Machine } {
+    let went_well = failed is .None
+    match op {
+        .Commit { message, .. } => s.committed(message, false, went_well)
+        .Amend { message, .. } => s.committed(message, true, went_well)
+        .FastForward => s.syncing = .None
+        .Trash { paths } => if went_well {
+            s.drop_tabs(paths)
+            s.tell_family(.Gone { paths: paths.clone() }, mut tx)
+        }
+        .Discard { unsaved, .. } => if went_well {
+            for (path, text) in unsaved {
+                // What was typed after the question stays.
+                if s.edits.draft(path) is .Some(now) && now == text { s.edits.forget(path) }
+            }
+            s.refresh()
+            s.compare_open()
+            if s.commit is .None { s.fill_diff() }
+        }
+        .Restore { .. } => s.start_search(mut tx)
+        _ => {}
+    }
+    let .Some(why) = failed else { return }
+    let title = match op {
+        .Stage { .. } | .Index { staged: false, .. } => "Couldn’t stage"
+        .Unstage { .. } | .Index { staged: true, .. } => "Couldn’t unstage"
+        .Discard { .. } | .Rewrite { .. } => "Couldn’t discard"
+        .Amend { .. } => "Couldn’t change the commit"
+        .Commit { .. } => "Couldn’t commit"
+        .Trash { .. } => "Couldn’t move to the Trash"
+        .Switch { .. } => "Couldn’t switch branches"
+        .Branch { .. } => "Couldn’t make the branch"
+        .FastForward => "Couldn’t pull"
+        .Replace { .. } => "Couldn’t replace"
+        .Restore { .. } => "Couldn’t undo everything"
+    }
+    s.notice(title, why)
+}
+
+priv fn Window.synced(mut s: Window, sync: repo.Sync, failed: Option<str>, mut tx: Tx) {
+    if failed is .None && sync is .Pull {
+        s.run(.FastForward, mut tx)
+        return
+    }
+    s.syncing = .None
+    tx.wish(.Read)
+    let .Some(why) = failed else { return }
+    let title = match sync {
+        .Fetch => "Couldn’t fetch"
+        .Pull => "Couldn’t pull"
+        .Push => "Couldn’t push"
+        .Publish { .. } => "Couldn’t publish the branch"
+    }
+    s.notice(title, why)
+}
+
+/// Shows the repository as it is now. What is not saved yet stays, in the diff as well.
+fn Window.take_in(mut s: Window, move fresh: repo.Fresh<Diff>, mut tx: Tx) needs { Machine } {
+    let repo.Fresh { snapshot, diffs, files, log } = move fresh
+    s.loading = false
+    s.error = .None
+    let changed = snapshot.changes != s.snapshot.changes
+    let listed = files != s.paths
+    s.snapshot = snapshot
+    s.source.message.hint = "Message for ${s.snapshot.branch}"
+    s.edits.loaded(s.snapshot)
+    s.refresh()
+    s.compare_open()
+    if log != s.log {
+        s.log = log
+        s.read_history_again(mut tx)
+    }
+    if changed {
+        let files: Vec<diffs.FileDiff> = []
+        for d in move diffs { files.push(d.file) }
+        s.changes.read(files)
+        s.statuses = statuses(s.snapshot.changes)
+        s.list_changes()
+    }
+    if (changed || s.stale) && s.commit is .None { s.fill_diff() }
+    if listed { s.list_files(move files) }
+    // Without Git, nothing tells whether a file's text changed.
+    if (changed || listed || !s.edits.git) && s.screen is .Search { s.start_search(mut tx) }
+    s.count()
+}
+
+/// Whether the diff shows the working tree, not a commit or what is staged, at `file`.
+pub fn Window.is_live(s: Window, file: u64) -> bool { s.commit is .None && file < s.snapshot.changes.len() && !s.snapshot.changes[file].staged }
+
+/// Counts the changes for the title bar.
+pub fn Window.count(mut s: Window) {
+    if !s.edits.git {
+        s.summary = if s.paths.len() == repo.FOLDER_LIMIT { "First ${repo.FOLDER_LIMIT} files" } else { "" }
+        return
+    }
+    if s.commit is .Some(_) { return }
+    let (added, removed): (u64, u64) = (0, 0)
+    for f in s.changes.files {
+        added += f.additions.to_u64()
+        removed += f.deletions.to_u64()
+    }
+    let files = s.statuses.len()
+    let noun = if files == 1 { "file" } else { "files" }
+    s.summary = if files == 0 { "" } else { "$files $noun  +$added −$removed" }
+}

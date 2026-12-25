@@ -1,0 +1,174 @@
+/// Files edited where they are in the diff.
+namespace diffview.tests
+
+fn text(r: kit.Rig<Desk, Msg>) -> str { r.s.d.editing.text() }
+
+/// The line with the caret, counted from 1.
+fn caret(r: kit.Rig<Desk, Msg>) -> u64 { r.s.d.editing.edit.text.line_of(r.s.d.editing.edit.caret().focus) + 1 }
+
+test "typing changes the diff and stopping keeps it" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.txt", lines(1, 100), "${lines(1, 49)}line fifty\n${lines(51, 100)}"), file("b.txt", "b\n", "b!\n")], 640.0, 400.0)
+        focus(mut r)
+        assert r.s.d.edit(r.s.files, 0, .Some(10))
+        refit(mut r)
+        for b in r.s.d.rows.files[0].bands { assert !(b.kind is .Fold { gap: _ }) }
+        assert caret(r) == 10
+        r.text("x")
+        assert r.s.last() == .Changed { file: 0 }
+        assert text(r) == "${lines(1, 9)}xline 10\n${lines(11, 49)}line fifty\n${lines(51, 100)}"
+        assert (r.s.files[0].additions, r.s.files[0].deletions) == (2, 2)
+        assert y_of(r, 0, new(10)) > 44.0 && y_of(r, 0, new(10)) < 400.0
+        r.key(kit.KEY_DOWN)
+        assert caret(r) == 11
+        // The caret stays in sight.
+        for _ in 0..40u64 { r.key(kit.KEY_DOWN) }
+        assert caret(r) == 51 && y_of(r, 0, new(51)) > 44.0 && y_of(r, 0, new(51)) + 10.0 <= 400.0
+        r.key(122, kit.CMD)
+        assert (r.s.files[0].additions, r.s.files[0].deletions) == (1, 1) && caret(r) == 10
+        r.key(122, kit.CMD | kit.SHIFT)
+        r.s.clip = "one\ntwo"
+        r.key(118, kit.CMD)
+        assert r.s.files[0].new.text.starts_with("${lines(1, 9)}xone\ntwoline 10\n")
+        let kept = text(r)
+        r.key(kit.KEY_ESCAPE)
+        assert r.s.last() == .Escape && r.s.d.editing.file is .None && r.s.files[0].new.text == kept
+        r.close()
+    }
+}
+
+test "a file without changes can be edited and be clean again" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let gone = diffs.diff(.Some("gone.rs"), .None, "x\n", "")
+        let r = desk([file("same.rs", "alpha\nbeta\n", "alpha\nbeta\n"), move gone, file("empty.rs", "x\n", "")], 640.0, 400.0)
+        focus(mut r)
+        for i in [1u32, 2, 9] { assert !r.s.d.edit(r.s.files, i) }
+        assert r.s.d.edit(r.s.files, 0, .Some(2))
+        refit(mut r)
+        assert r.s.d.rows.find(0, new(2)) is .Some(_)
+        r.text("!")
+        assert r.s.files[0].hunks.len() == 1
+        r.key(122, kit.CMD)
+        assert r.s.files[0].hunks.is_empty() && r.s.d.rows.find(0, new(2)) is .Some(_)
+        r.s.d.stop_editing(r.s.files)
+        assert r.s.d.rows.find(0, new(2)) is .None && r.s.d.rows.files[0].bands[1].kind == .Note
+        r.close()
+    }
+}
+
+test "an empty file and a last line without a break keep a place for the caret" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("one.txt", "hello", "hello"), file("two.txt", "a\r\nb", "a\r\nb")], 640.0, 400.0, true)
+        focus(mut r)
+        assert r.s.d.edit(r.s.files, 0, .Some(1))
+        refit(mut r)
+        r.key(97, kit.CMD)
+        r.key(kit.KEY_BACKSPACE)
+        assert r.s.files[0].new.text == "" && r.s.d.rows.is_split(0) && r.s.d.rows.find(0, new(1)) is .Some(_)
+        r.text("a")
+        r.key(kit.KEY_ENTER)
+        assert r.s.files[0].new.text == "a\n" && caret(r) == 2 && r.s.d.rows.find(0, new(2)) is .Some(_)
+        assert r.s.d.caret_rect(r.s.files) is .Some(_)
+        r.s.d.stop_editing(r.s.files)
+        // Its own line breaks stay.
+        assert r.s.d.edit(r.s.files, 1, .Some(2))
+        refit(mut r)
+        r.key(kit.KEY_ENTER)
+        assert r.s.files[1].new.text == "a\r\n\r\nb"
+        r.close()
+    }
+}
+
+test "a press goes on editing in another file, but not on the old side" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.rs", "old\nkeep\n", "new\nkeep\n"), file("b.rs", "one\n", "two\n")], 640.0, 400.0)
+        r.s.d.looks = [diffview.Look { editable: true }, diffview.Look { editable: true }]
+        refit(mut r)
+        let x = r.s.d.gutter_w(r.s.files, 0) + 13.0
+        // A double click begins it.
+        r.click(x, y_of(r, 0, new(1)))
+        r.click(x, y_of(r, 0, new(1)))
+        assert r.s.d.editing.file == .Some(0) && caret(r) == 1
+        r.click(x, y_of(r, 0, new(2)))
+        assert caret(r) == 2
+        r.click(x, y_of(r, 0, old(1)))
+        assert caret(r) == 2
+        r.click(x, y_of(r, 0, new(1)))
+        r.text("Z")
+        assert text(r) == "Znew\nkeep\n"
+        r.click(x + 8.0, y_of(r, 1, new(1)))
+        assert r.s.left == .Some(0) && r.s.last() == .Started { file: 1 } && r.s.files[0].new.text == "Znew\nkeep\n"
+        r.text("X")
+        assert text(r) == "tXwo\n"
+        // Folding the file ends it.
+        r.s.left = .None
+        r.click(300.0, (r.s.d.rows.top(1)).to_f32() + 22.0)
+        assert r.s.left == .Some(1) && r.s.d.editing.file is .None && r.s.d.rows.files[1].collapsed
+        r.close()
+    }
+}
+
+test "what is selected is replaced and moved" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.rs", "one two\nthree\n", "one two\nthree!\n")], 900.0, 400.0, true)
+        r.s.d.looks = [diffview.Look { editable: true }]
+        assert r.s.d.edit(r.s.files, 0, .Some(1))
+        refit(mut r)
+        let w = r.s.d.grid.code.char_w
+        let x = 450.0 + r.s.d.gutter_w(r.s.files, 0) + 12.0
+        r.drag(x, y_of(r, 0, new(1)), x + 4.0 * w, y_of(r, 0, new(1)))
+        assert r.s.d.editing.edit.range() == (0, 4)
+        picture(r.png(), "editing")
+        r.drag(x + w, y_of(r, 0, new(1)), x + 6.0 * w, y_of(r, 0, new(2)))
+        assert text(r) == "two\nthree!one \n"
+        r.key(120, kit.CMD)
+        assert r.s.copied == "one " && text(r) == "two\nthree!\n"
+        // The old side is read and copied from meanwhile.
+        let left = r.s.d.gutter_w(r.s.files, 0) + 12.0
+        r.drag(left, y_of(r, 0, old(1)), left + 3.0 * w, y_of(r, 0, old(1)))
+        r.key(99, kit.CMD)
+        assert r.s.copied == "one" && r.s.d.editing.file == .Some(0)
+        r.close()
+    }
+}
+
+test "editing goes on after the file was saved, and ends if it is another" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt"), file("b.txt", "b\n", "c\n")], 640.0, 400.0)
+        focus(mut r)
+        assert r.s.d.edit(r.s.files, 0, .Some(1))
+        refit(mut r)
+        r.text("x")
+        let saved = text(r)
+        let was = std.mem.replace(mut r.s.files, [file("b.txt", "b\n", "c\n"), file("a.txt", lines(1, 50), saved)])
+        r.s.d.refresh(was, r.s.files, ["b.txt", "a.txt"])
+        refit(mut r)
+        assert r.s.d.editing.file == .Some(1) && r.s.d.rows.editing == .Some(1)
+        r.text("y")
+        assert r.s.files[1].new.text.starts_with("xyline 1\n")
+        let was = std.mem.replace(mut r.s.files, [file("a.txt", lines(1, 50), "else\n")])
+        r.s.d.refresh(was, r.s.files, ["a.txt"])
+        refit(mut r)
+        assert r.s.d.editing.file is .None && r.s.d.rows.editing is .None
+        r.close()
+    }
+}
+
+test "an input method's letters show before they are there" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.rs", "one\ntwo\n", "one\ntwo!\n")], 640.0, 300.0)
+        focus(mut r)
+        assert r.s.d.edit(r.s.files, 0, .Some(2))
+        refit(mut r)
+        compose(mut r, .Composing { text: "にほ", caret: 6 })
+        assert r.s.d.editing.composing == "にほ" && text(r) == "one\ntwo!\n"
+        picture(r.png(), "composing")
+        compose(mut r, .Text { text: "日本" })
+        assert r.s.d.editing.composing.is_empty() && text(r) == "one\n日本two!\n" && r.s.last() == .Changed { file: 0 }
+        r.close()
+    }
+}
+
+fn compose(mut r: kit.Rig<Desk, Msg>, move kind: ui.InputKind) needs { ui.WindowHost } {
+    r.send(.Diff { e: .Input { ev: ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 300.0), mods: ui.Mods {}, time_ns: 1 } } })
+}

@@ -1,0 +1,126 @@
+/// The indentation of code: what Tab puts in and takes out, and what Enter keeps.
+namespace editor
+
+fn Indent.width(i: Indent) -> u64 {
+    match i { .Spaces(n) => std.num.clamp(n, 1, 256), .Tabs => TAB }
+}
+fn Indent.unit(i: Indent) -> str {
+    match i { .Spaces(_) => std.text.repeat(" ", i.width()), .Tabs => "\t" }
+}
+
+/// The lines that a caret or a selection touches: not the last if it only reaches its start.
+fn Edit.lines_of(e: Edit, c: Caret) -> (u64, u64) {
+    let first = e.text.line_of(c.from())
+    let last = e.text.line_of(c.to())
+    (first, if last > first && c.to() == e.text.line_start(last) { last - 1 } else { last })
+}
+
+/// Tab: goes to the next stop, or puts every line that is selected further in.
+pub fn Edit.indent_more(mut e: Edit) {
+    let shared = e.has_selection()
+    let was = std.u64.MAX
+    for c in e.carets.all {
+        let line = e.text.line_of(c.focus)
+        shared = shared || line == was
+        was = line
+    }
+    if !shared {
+        let changes: Vec<Change> = []
+        for c in e.carets.all {
+            let line = e.text.line_of(c.focus)
+            let with = match e.indent {
+                .Tabs => "\t"
+                .Spaces(_) => {
+                    let w = e.indent.width()
+                    let col: u64 = 0
+                    for ch in e.text.line(line)[..c.focus - e.text.line_start(line)].chars() { col += if ch == 9 { w - col % w } else { 1 } }
+                    std.text.repeat(" ", w - col % w)
+                }
+            }
+            changes.push(Change { from: c.focus, to: c.focus, with: move with })
+        }
+        e.apply_at_carets(move changes, .Other)
+        return
+    }
+    let unit = e.indent.unit()
+    let changes: Vec<Change> = []
+    let done: u64 = 0
+    for c in e.carets.all {
+        let (first, last) = e.lines_of(c)
+        for line in std.num.max(first, done)..last + 1 {
+            let at = e.text.line_start(line)
+            changes.push(Change { from: at, to: at, with: unit.clone() })
+        }
+        done = std.num.max(done, last + 1)
+    }
+    // A selection from the start of a line still starts there; a caret goes along.
+    let all: Vec<Caret> = Vec.with_capacity(e.carets.all.len())
+    let i: u64 = 0
+    for c in e.carets.all {
+        while i < changes.len() && changes[i].from < c.from() { i += 1 }
+        let a = c.from() + i * unit.len()
+        if c.is_empty() {
+            all.push(Caret.at(if i < changes.len() && changes[i].from == c.focus { a + unit.len() } else { a }))
+            continue
+        }
+        let j = i
+        while j < changes.len() && changes[j].from < c.to() { j += 1 }
+        all.push(c.onto(a, c.to() + j * unit.len()))
+    }
+    e.change(move changes, .Some(Carets { all: move all, main: e.carets.main }))
+}
+
+/// Shift and Tab: takes every line that the carets touch one stop out. Says whether any could go.
+pub fn Edit.outdent(mut e: Edit) -> bool {
+    let most = e.indent.width()
+    let changes: Vec<Change> = []
+    let done: u64 = 0
+    for c in e.carets.all {
+        let (first, last) = e.lines_of(c)
+        for line in std.num.max(first, done)..last + 1 {
+            let s: [u8] = e.text.line(line)
+            let many: u64 = 0
+            if s.len > 0 && s[0] == 9 { many = 1 } else { while many < most && many < s.len && s[many] == 32 { many += 1 } }
+            let at = e.text.line_start(line)
+            if many > 0 { changes.push(Change { from: at, to: at + many, with: "" }) }
+        }
+        done = std.num.max(done, last + 1)
+    }
+    if changes.is_empty() { return false }
+    e.change(move changes, .None)
+    true
+}
+
+/// Enter in code: keeps the indentation, goes one further in after what opens a block, and puts
+/// what closes it on a line of its own.
+pub fn Edit.new_line(mut e: Edit) {
+    let unit = e.indent.unit()
+    let changes: Vec<Change> = []
+    let all: Vec<Caret> = []
+    let plus: u64 = 0
+    let minus: u64 = 0
+    for c in e.carets.all {
+        let line = e.text.line_of(c.from())
+        let before = e.text.line(line)[..c.from() - e.text.line_start(line)]
+        let b: [u8] = before
+        let many: u64 = 0
+        while many < b.len && (b[many] == 32 || b[many] == 9) { many += 1 }
+        let last = b.len
+        while last > 0 && (b[last - 1] == 32 || b[last - 1] == 9) { last -= 1 }
+        let opens: u8 = if last > 0 { b[last - 1] } else { 0 }
+        let end = e.text.line_of(c.to())
+        let rest: [u8] = e.text.line(end)[c.to() - e.text.line_start(end)..]
+        let next: u64 = 0
+        while next < rest.len && (rest[next] == 32 || rest[next] == 9) { next += 1 }
+        let closes: u8 = if next < rest.len { rest[next] } else { 0 }
+        let with = "\n${before[..many]}"
+        if opens == 123 || opens == 40 || opens == 91 || opens == 58 { with.push(unit) }
+        let at = c.from() + plus - minus + with.len()
+        if opens == 123 && closes == 125 || opens == 91 && closes == 93 || opens == 40 && closes == 41 { with.push("\n${before[..many]}") }
+        plus += with.len()
+        minus += c.to() - c.from()
+        all.push(Caret.at(at))
+        changes.push(Change { from: c.from(), to: c.to(), with: move with })
+    }
+    e.change(move changes, .Some(Carets { all: move all, main: e.carets.main }))
+}

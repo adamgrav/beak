@@ -1,0 +1,113 @@
+/// The header of a file and the bar of a fold.
+namespace diffview
+
+/// Puts a line of text in the middle of a height.
+fn put_mid<Msg>(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, color: ui.Color, font: ui.Font) { kit.put(mut v, text, x, y + (h - 20.0) / 2.0, w, 20.0, color, font) }
+
+/// Draws a header with its top at `y` on the open container.
+fn Diff.paint_header<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, file: u32, y: f32) {
+    let f: view diffs.FileDiff = files[file.to_u64()]
+    let right = d.w - HEAD_PAD
+    if d.look(file) is .Some(look) {
+        for i in 0..look.buttons.len() {
+            let (x, w) = d.button_at(file, i)
+            if i == 0 { right = x - HEAD_GAP }
+            d.paint_button(mut v, look.buttons[i], x, y + 10.0, w, d.over.zone == .Button { file, at: i.to_u32() })
+        }
+    }
+    let mono = d.grid.code.font()
+    for (many, sign, color) in [(f.additions, "+", kit.ADDED), (f.deletions, "−", kit.DELETED)] {
+        if many == 0 { continue }
+        let text = "$sign$many"
+        let w = v.measure_text(text, mono)
+        right -= w
+        put_mid(mut v, text, right, y, w + 4.0, HEADER_H, kit.rgb(color), mono)
+        right -= HEAD_GAP
+    }
+    let (icon, color): (kit.Icon, u32) = match f.status {
+        .Added => (.SymbolAdded, kit.ADDED)
+        .Deleted => (.SymbolDeleted, kit.DELETED)
+        .Renamed => (.SymbolMoved, kit.MODIFIED)
+        .Modified => (.SymbolModified, kit.MODIFIED)
+    }
+    kit.icon(mut v, icon, HEAD_PAD, y + 14.0, 16.0, kit.rgb(color))
+    let x = HEAD_PAD + 16.0 + HEAD_GAP
+    let small = kit.face(11.0)
+    let staged = if d.look(file) is .Some(look) { look.staged } else { false }
+    let badge = if staged { v.measure_text("Staged", small) + 10.0 } else { 0.0 }
+    let room = std.num.max(right - x - if staged { badge + HEAD_GAP } else { 0.0 }, 0.0)
+    let font = kit.strong(13.0)
+    if f.status == .Renamed && f.old_path is .Some(old) {
+        let arrow = v.measure_text("→", kit.face(13.0))
+        let share = std.num.max((room - arrow - 2.0 * HEAD_GAP) / 2.0, 0.0)
+        // What one path leaves over is the other's.
+        let (a, b) = (v.measure_text(old, font), v.measure_text(f.path(), font))
+        let first = kit.cut_head(mut v, old.clone(), std.num.max(share, 2.0 * share - b), font)
+        let second = kit.cut_head(mut v, f.path().to_owned(), std.num.max(share, 2.0 * share - a), font)
+        for (text, color, face) in [(first, kit.MUTED, font), ("→", kit.MUTED, kit.face(13.0)), (second, kit.TEXT, font)] {
+            let w = v.measure_text(text, face)
+            put_mid(mut v, text, x, y, w + 4.0, HEADER_H, kit.rgb(color), face)
+            x += w + HEAD_GAP
+        }
+    } else {
+        let path = kit.cut_head(mut v, f.path().to_owned(), room, font)
+        let w = v.measure_text(path, font)
+        put_mid(mut v, path, x, y, w + 4.0, HEADER_H, kit.rgb(kit.TEXT), font)
+        x += w + HEAD_GAP
+    }
+    if staged {
+        kit.fill(mut v, x, y + 14.0, badge, 16.0, kit.mix(kit.ADDED, 0.2, kit.BG), 4.0)
+        kit.put(mut v, "Staged", x + 5.0, y + 14.0, badge, 16.0, kit.rgb(kit.ADDED), small)
+    }
+}
+
+priv fn Diff.paint_button<Msg>(d: Diff, mut v: ui.View<Msg>, b: Button, x: f32, y: f32, w: f32, over: bool) {
+    if over || b.on { kit.fill(mut v, x, y, w, 24.0, kit.rgb(kit.SEPARATOR), 5.0) }
+    let color = kit.rgb(if b.on { kit.TEXT } else { b.color })
+    if b.icon is .Some(icon) {
+        kit.icon(mut v, icon, x + 4.0, y + 4.0, 16.0, color)
+        return
+    }
+    let from = x + 8.0
+    if b.dot {
+        kit.fill(mut v, from, y + 9.0, 6.0, 6.0, color, 3.0)
+        from += 12.0
+    }
+    put_mid(mut v, b.text, from, y, w, 24.0, color, kit.face(13.0))
+}
+
+/// Draws the bar of a fold whose row begins at `y`.
+fn Diff.paint_fold<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, file: u32, gap: u32, y: f32) {
+    let top = y + if gap == 0 { 0.0 } else { INSET }
+    let hidden = d.hidden(files, file, gap)
+    let ground = kit.rgb(kit.BG)
+    kit.fill(mut v, INSET, top, d.w - 2.0 * INSET, FOLD_H, kit.rgb(kit.SEPARATOR), 6.0)
+    kit.fill(mut v, INSET + FOLD_H, top, LINE, FOLD_H, ground)
+    if d.rows.is_split(file) { kit.fill(mut v, d.w / 2.0 - LINE / 2.0, top, LINE, FOLD_H, ground) }
+    let buttons = fold_buttons(gap, files[file.to_u64()].gaps(), hidden)
+    for (how, from, high) in buttons {
+        if from > 0.0 { kit.fill(mut v, INSET, top + from - LINE, FOLD_H, LINE, ground) }
+        let over = d.over.zone == .Fold { file, gap, how }
+        let icon: kit.Icon = match how { .Up => .ExpandUp, .Down => .Expand, _ => .ExpandAll }
+        // Two of them are cut where they would touch.
+        kit.icon(mut v, icon, INSET + 8.0, top + from + (high - 16.0) / 2.0, 16.0, kit.rgb(if over { kit.TEXT } else { kit.FAINT }))
+    }
+    let words = hidden_words(hidden)
+    let font = kit.face(13.0)
+    let x = INSET + FOLD_H + LINE + 8.0
+    let w = v.measure_text(words, font)
+    put_mid(mut v, words, x, top, w + 4.0, FOLD_H, kit.rgb(kit.FAINT), font)
+    let on: Zone = .Words { file, gap }
+    if d.over.zone == on { kit.fill(mut v, x, top + 23.0, w, 1.0, kit.rgb(kit.FAINT)) }
+}
+
+/// What is read out for a button of a fold.
+fn fold_label(how: diffs.Open, hidden: u32) -> str {
+    let n = std.num.min(hidden, diffs.STEP)
+    let lines = if n == 1 { "line" } else { "lines" }
+    match how {
+        .Up => "Show $n more $lines above"
+        .Down => "Show $n more $lines below"
+        _ => if hidden == 1 { "Show 1 hidden line" } else { "Show $hidden hidden lines" }
+    }
+}

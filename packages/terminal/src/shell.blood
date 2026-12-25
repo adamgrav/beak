@@ -1,0 +1,76 @@
+/// The user's shell, and what it is started with.
+namespace terminal
+
+/// The user's shell. In a Nix development shell, `SHELL` is a bash made for running builds.
+pub fn users_shell(vars: Vec<str>) -> str needs { std.sys.Process } {
+    if repo.var_in(vars, "SHELL") is .Some(set) { if repo.var_in(vars, "IN_NIX_SHELL") is .None { return set } }
+    login_shell(vars) ?? "/bin/zsh"
+}
+
+/// What macOS starts when the user logs in.
+priv fn login_shell(vars: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let user = repo.var_in(vars, "USER")?
+    let said = printed("/usr/bin/dscl", [".", "-read", "/Users/$user", "UserShell"])?
+    if !said.starts_with("UserShell:") { return .None }
+    let shell = said["UserShell:".len..].trim()
+    if shell.is_empty() { .None } else { .Some(shell) }
+}
+
+/// All that `program` prints, if it can be run.
+fn printed(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.Command { args: args.to_vec(), ..std.sys.command(program) }
+    match (try std.sys.run_bytes(command, 0)) {
+        .Ok(out) => .Some(std.text.from_utf8_lossy(out.stdout.view_of()))
+        .Err(_) => .None
+    }
+}
+
+/// The variables for a shell, from those of the app.
+fn shell_vars(own: Vec<str>, shell: str, version: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in own {
+        let .Some(equals) = std.bytes.find_byte_opt(entry, '=') else { continue }
+        if equals > 0 { out.push((entry[0..equals].clone(), entry[equals + 1..].clone())) }
+    }
+    // Those set last count.
+    let set: [(str, str); 5] = [("SHELL", shell.clone()), ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "beak"), ("TERM_PROGRAM_VERSION", version.clone())]
+    for (name, value) in set { out.push((name.clone(), value.clone())) }
+    // The Finder starts apps without any, and programs would then write no more than ASCII.
+    let said = false
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { if repo.var_in(own, name) is .Some(v) { if !v.is_empty() { said = true } } }
+    if !said { out.push(("LC_CTYPE", "UTF-8")) }
+    out
+}
+
+/// The names of the programs that have the terminals of `shells`, by what `ps` lists.
+fn in_front(listed: str, shells: [u32]) -> Vec<str> {
+    let all: Vec<Process> = []
+    for line in listed.lines() { if process_of(line) is .Some(p) { all.push(p) } }
+    let out: Vec<str> = []
+    for shell in shells {
+        let .Some(own) = all.find_index({ p => p.id == shell.to_i64() }) else { continue }
+        let front = all[own].front
+        if front == all[own].group { continue }
+        let .Some(at) = all.find_index({ p => p.id == front }) else { continue }
+        let name = all[at].name
+        let from = match (try std.text.rfind(name, "/")) { .Ok(slash) => slash + 1, .Err(_) => 0 }
+        while from < name.len && name.byte(from) == '-' { from += 1 }
+        out.push(name[from..].clone())
+    }
+    out
+}
+
+/// The numbers of a process, of its group and of the group that has its terminal, and its name.
+priv struct Process { id: i64, group: i64, front: i64, name: str }
+
+priv fn process_of(line: str) -> Option<Process> {
+    let rest = line.trim()
+    let numbers: [i64; 3] = [0; 3]
+    for i in 0..3u64 {
+        let .Some(space) = std.bytes.find_byte_opt(rest, ' ') else { return .None }
+        let n: Option<i64> = try std.num.parse_i64(rest[0..space])
+        numbers[i] = n?
+        rest = rest[space..].trim()
+    }
+    .Some(Process { id: numbers[0], group: numbers[1], front: numbers[2], name: rest })
+}

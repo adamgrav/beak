@@ -1,0 +1,182 @@
+/// What follows from the mouse and the keys.
+namespace beak
+
+pub fn Window.on(mut s: Window, move what: What, mut tx: Tx) needs { Machine } {
+    match move what {
+        .Nothing => {}
+        .Size { w, h } => { s.w = w; s.h = h }
+        .Run { what } => s.run_command(what, mut tx)
+        .Go { screen } => s.go_to(screen, mut tx)
+        .Bar { twice } => tx.wish(if twice { .BarTwice } else { .DragWindow })
+        .Tree { e } => s.on_tree(e, mut tx)
+        .Changes { e } => s.on_changes(e, mut tx)
+        .Commit { id } => s.go_to_commit(id, mut tx)
+        .History { path } => s.open_history(path, mut tx)
+        .Tabs { side, e } => s.on_tabs(side, e, mut tx)
+        .Text { side, e } => s.on_text(side, e, mut tx)
+        .Diff { e } => s.on_diff(e, mut tx)
+        .Card { id, e } => s.on_card(id, e, mut tx)
+        .Grab { edge, x } => s.grip = .Some(Grip { edge, was: match edge { .Sidebar => s.sidebar, .Split => s.left_w(), .Commits => s.changes_h(s.h - BAR_H - 2.0) }, from: x })
+        .Pull { x } => s.move_edge(x)
+        .LetGo => s.grip = .None
+        .Show { how } => s.show_as(how, mut tx)
+        .Pages { on } => s.pages = on
+        .Modes { split } => s.split_diff = split
+        .Daily { on } => tx.wish(.Update { what: .Daily { on } })
+        .Answer { answer } => s.answer(answer, mut tx)
+        .Field { on, e } => s.on_field(on, e, mut tx)
+        .List { on, e } => match on {
+            .Palette => s.on_palette(e, mut tx)
+            .Search => s.on_results(e, mut tx)
+            .Commits => s.on_commits(e, mut tx)
+            .Start => s.on_folders(e, mut tx)
+            .Note => s.on_notes(e, mut tx)
+            _ => {}
+        }
+        .Press { what } => s.on_press(what, mut tx)
+        .Pasted { on, text } => s.pasted(on, text, mut tx)
+    }
+    s.fit()
+}
+
+priv fn Window.on_press(mut s: Window, what: Press, mut tx: Tx) needs { Machine } {
+    match what {
+        .Match { on, how } => if on is .Find { s.find.wanted.flip(how); s.find_changed() } else { s.search.wanted.flip(how); s.start_search(mut tx) }
+        .Find { what } => s.find_press(what, mut tx)
+        .Source { what } => s.source_press(what, mut tx)
+        .Note { what } => s.note_press(what, mut tx)
+        .WholeCommit => if s.commit is .Some(c) { let id = c.about.id.clone(); s.ask_for_commit(id, .None, mut tx) }
+        .CloseCommit => s.close_commit()
+        .ClosePalette => s.close_palette(mut tx)
+        .Replacing => { s.search.replacing = !s.search.replacing; s.start_search(mut tx) }
+        .ReplaceAll => s.ask_to_replace()
+        .UndoReplace => s.undo_replace(mut tx)
+    }
+}
+
+priv fn Window.move_edge(mut s: Window, x: f32) {
+    let .Some(g) = s.grip else { return }
+    let now = g.was + x - g.from
+    match g.edge {
+        .Sidebar => s.sidebar = std.num.clamp(now, 160.0, 600.0)
+        .Commits => {
+            let room = s.h - BAR_H - 3.0
+            s.source.share = std.num.clamp(now / room, 0.0, 1.0)
+        }
+        .Split => {
+            let (w, _) = s.main_size()
+            let room = w - 1.0
+            s.share = std.num.clamp(std.num.clamp(now, LEAST_W, std.num.max(room - LEAST_W, LEAST_W)) / room, 0.0, 1.0)
+        }
+    }
+}
+
+priv fn Window.on_tree(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) needs { Machine } {
+    if e is .Down { .. } { s.pane.blur() }
+    // It would open the file, which clicks do.
+    if e is .Key { step: .Enter } { if s.row_in_use() is .Some(id) { s.on_deed(.Rename, id, mut tx) }; return }
+    match s.explorer.handle(move e) {
+        .Nothing => {}
+        .Chosen { id, stepping } => {
+            // Going past a file with the arrow keys brings no other window to the front.
+            if s.is_dir(id) || (stepping && s.elsewhere(id, tx) is .Some(_)) { return }
+            s.open(id, .None, false, mut tx)
+        }
+        .Open { id } => if !s.is_dir(id) { s.open(id, .None, true, mut tx) }
+        .Menu { id } => s.tree_menu(id, mut tx)
+        .Erase { id } => s.on_deed(.Trash, id, mut tx)
+        .Part { .. } | .Act { .. } => {}
+    }
+}
+
+/// How far the mouse goes with a tab before it is taken along.
+priv const DRAG_FROM: f32 = 5.0
+
+priv fn Window.on_tabs(mut s: Window, side: u64, move e: TabEvent, mut tx: Tx) needs { Machine } {
+    let used = s.pane.id == side
+    match move e {
+        .Down { tab, x, y, clicks } => {
+            s.use_pane(side)
+            if tab >= s.pane.open.len() { return }
+            s.pane.strip.held = .Some((tab, x, y))
+            s.pane.strip.dragging = false
+            if clicks == 2 { s.pane.open[tab].preview = false; return }
+            s.activate(tab)
+            s.pane.focus()
+            if s.pane.path() is .Some(path) { s.reveal(path) }
+            tx.wish(.Focus { on: .Editor })
+        }
+        .Close { tab } => {
+            s.use_pane(side)
+            if tab < s.pane.open.len() { let path = s.pane.open[tab].path.clone(); s.close_tab(path, mut tx) }
+        }
+        .Menu { tab } => {
+            s.use_pane(side)
+            if tab < s.pane.open.len() { let path = s.pane.open[tab].path.clone(); s.tab_menu(path, mut tx) }
+        }
+        .Over { tab, close, x, y } => {
+            if used && s.pane.strip.held is .Some((_, from_x, from_y)) {
+                if (x - from_x).abs() > DRAG_FROM || (y - from_y).abs() > DRAG_FROM { s.pane.strip.dragging = true }
+                if s.pane.strip.dragging { tx.wish(.Drag { side, dropped: false }) }
+                return
+            }
+            s.strip_of(side) { mut strip => strip.over = tab; strip.over_close = close }
+        }
+        .Up { .. } => {
+            let dragged = used && s.pane.strip.dragging
+            if dragged { tx.wish(.Drag { side, dropped: true }) } else { s.strip_of(side) { mut strip => strip.held = .None } }
+        }
+        .Cancel => { s.strip_of(side) { mut strip => strip.held = .None; strip.dragging = false }; s.spot = .None }
+        .Leave => s.strip_of(side) { mut strip => strip.over = .None; strip.over_close = false }
+        .Wheel { to } => s.strip_of(side) { mut strip => strip.x = std.num.max(to, 0.0); strip.follows = false }
+    }
+}
+
+priv fn Window.strip_of(mut s: Window, side: u64, f: |mut Strip|) {
+    if s.pane.id == side { f(mut s.pane.strip) }
+    for p in mut s.beside { if p.id == side { f(mut p.strip) } }
+}
+
+priv fn Window.on_text(mut s: Window, side: u64, move e: ui.InputEvent, mut tx: Tx) needs { Machine } {
+    if e.kind is .Down { .. } | .Focus { s.use_pane(side) }
+    if s.pane.id != side {
+        // Turning the wheel over the other side leaves this one in use.
+        for p in mut s.beside {
+            if p.id != side || p.active >= p.open.len() { continue }
+            let i = p.active
+            let _ = p.open[i].handle(e)
+        }
+        return
+    }
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    let out = s.pane.open[i].handle(e)
+    s.rolls = out.again
+    if e.kind is .Focus { s.pane.open[i].focused = true }
+    if e.kind is .Blur { s.pane.open[i].focused = false }
+    if out.did.copy is .Some(text) { tx.wish(.Copy { text: "$text" }) }
+    if out.did.paste { tx.wish(.Paste { on: .Editor }) }
+    if out.changed { s.typed(mut tx) } else { s.mark() }
+}
+
+/// Puts what was on the clipboard where the keyboard is.
+priv fn Window.pasted(mut s: Window, on: Place, text: str, mut tx: Tx) needs { Machine } {
+    if on is .Editor && s.pane.active < s.pane.open.len() {
+        let i = s.pane.active
+        s.pane.open[i].edit.paste(text)
+        s.pane.open[i].view.reveal(s.pane.open[i].edit)
+        s.typed(mut tx)
+        return
+    }
+    if on is .Diff { s.paste_in_diff(text, mut tx); return }
+    let any = false
+    s.with_field(on) { mut f =>
+        let before = f.edit.rev()
+        f.edit.paste(text)
+        f.page.reveal(f.edit)
+        any = f.edit.rev() != before
+    }
+    if any { s.field_changed(on, mut tx) }
+}
+
+priv fn Buffer.handle(mut b: Buffer, e: ui.InputEvent) -> editor.Outcome { b.view.handle(mut b.edit, e) }

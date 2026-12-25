@@ -1,0 +1,164 @@
+/// What a window wants to know once, which another thread finds out.
+namespace repo
+
+pub enum Question {
+    Search {
+        root: str
+        git: bool
+        query: Query
+        /// What matches would be replaced with, to show it.
+        with: Option<str>
+        /// The text of files that is not saved.
+        drafts: Map<str, str>
+        limit: u64
+    }
+    Branches { root: str }
+    /// What a commit changed.
+    Commit { root: str, id: str }
+    /// The commits of one file.
+    History { root: str, path: str }
+    /// Which commits the lines of a file are from.
+    Blame { root: str, path: str }
+    /// How these folders are, and what other repositories there are beside them, but not in `home`.
+    Folders { folders: Vec<str>, home: Option<str> }
+    /// Whether there is a new version of the app.
+    CheckUpdate { site: Site }
+    /// To get it ready.
+    LoadUpdate { site: Site, offer: Offer }
+    /// Has the command `target` be there at `link`.
+    Install { target: str, link: str }
+}
+
+/// What came of a [[Question]]. To [[Question.Folders]] and [[Question.LoadUpdate]] there are several,
+/// to others there is one.
+pub enum Reply<D> {
+    Found { found: Found }
+    Branches { branches: Vec<Branch> }
+    /// With one of `diffs` for each of `changes`.
+    Commit { commit: Commit, changes: Vec<Change>, diffs: Vec<D> }
+    History { history: History }
+    Blame { blame: Blame }
+    /// How a folder is, if it is still there.
+    Seen { folder: str, glance: Option<Glance> }
+    /// Repositories beside the folders that were asked about.
+    Nearby { folders: Vec<str> }
+    Update { step: UpdateStep }
+    /// How [[Question.Install]] went, in words.
+    Installed { done: bool, says: str }
+    Failed { why: str }
+}
+
+/// A question that was asked, for as long as the answer is of interest.
+pub linear struct Asked<D> {
+    replies: std.sync.Channel<Reply<D>>
+    stop: Stop
+}
+
+/// The end that replies are sent from.
+linear struct Asker<D> {
+    replies: std.sync.Sink<Reply<D>>
+    wake: Wake
+    stop: Stop
+}
+
+/// Has this answered by whoever runs [[serve]]. `wake` wakes with every reply.
+pub fn Desks.ask<D: Diffed + std.Portable + std.Storable>(d: Desks<D>, move question: Question, wake: Wake) -> Asked<D> {
+    let replies: std.sync.Channel<Reply<D>> = std.sync.Channel.unbounded()
+    let stop = Stop.new()
+    let out = Asker { replies: replies.sink(), wake, stop: stop.share() }
+    give(d.jobs, .Question { question, out })
+    Asked { replies, stop }
+}
+
+/// The next reply, if there is one.
+pub fn Asked.reply<D: std.Portable + std.Storable>(a: Asked<D>) -> Option<Reply<D>> {
+    match move a.replies.try_recv() {
+        .Ok(reply) => .Some(reply)
+        .Err(_) => .None
+    }
+}
+
+/// Whether there are no more replies to come.
+pub fn Asked.is_done<D: std.Portable + std.Storable>(a: Asked<D>) -> bool { a.replies.is_closed() && a.replies.len() == 0 }
+
+/// Forgets the question, and stops looking for an answer if that takes long.
+pub fn Asked.close<D: std.Portable + std.Storable>(move a: Asked<D>) {
+    let Asked { replies, stop } = move a
+    stop.set()
+    stop.release()
+    replies.close()
+    std.sync.Channel.release(move replies)
+}
+
+fn Asker.release<D: std.Portable + std.Storable>(move a: Asker<D>) {
+    let Asker { replies, stop, wake: _ } = move a
+    std.sync.Sink.release(move replies)
+    stop.release()
+}
+
+fn Asker.send<D: std.Portable + std.Storable>(a: Asker<D>, move reply: Reply<D>) needs { WakePipe } {
+    if a.replies.send(move reply) is .Ok(_) { a.wake.wake() }
+}
+
+/// How many folders are looked at at the same time.
+const LOOKS: u64 = 4
+
+fn Question.work<D: Diffed + std.Portable + std.Storable>(
+    q: Question, out: Asker<D>,
+) needs { Machine, WakePipe, std.sys.Clock, std.tasks.Tasks } {
+    if q is .Folders { folders, home } {
+        let replies = out.replies
+        let stop = out.stop
+        let wake = out.wake
+        let _ = std.tasks.for_n_bounded(folders.len(), LOOKS) { i =>
+            if !stop.is_set() {
+                let _ = replies.send(.Seen { folder: folders[i].clone(), glance: look_at(folders[i]) })
+                wake.wake()
+            }
+        }
+        out.send(.Nearby { folders: beside(folders, home) })
+        return
+    }
+    if q is .CheckUpdate { site } {
+        out.send(.Update { step: try { .Checked(check_update(site, out.stop)?) } catch { Fault { text } => .Failed(text) } })
+        return
+    }
+    if q is .Install { target, link } {
+        out.send(try { .Installed { done: true, says: install_command(target, link)? } } catch { Fault { text } => .Installed { done: false, says: text } })
+        return
+    }
+    if q is .LoadUpdate { site, offer } {
+        let done = try stage_update(site, offer, out.stop) { percent => out.send(.Update { step: .Loading(percent) }) }
+        out.send(.Update { step: if done is .Err(e) { .Failed(e.text.clone()) } else { .Ready } })
+        return
+    }
+    out.send(try { q.answer(out.stop)? } catch { Fault { text } => .Failed { why: text } })
+}
+
+/// How a folder is that is there. One that Git has nothing to say about is there as well.
+priv fn look_at(folder: str) -> Option<Glance> needs { std.sys.Fs, std.sys.Process, Shell } {
+    if !is_folder(folder) { return .None }
+    .Some(glance(folder) ?? Glance {})
+}
+
+priv fn Question.answer<D: Diffed + std.Portable + std.Storable>(
+    q: Question, stop: Stop,
+) -> Reply<D> needs { Machine, std.tasks.Tasks } fails { Fault } {
+    match q {
+        .Search { root, git, query, with, drafts, limit } => {
+            let matcher = query.matcher()?
+            let new: Option<Replacement> = if with is .Some(with) { .Some(matcher.replacement(with)) } else { .None }
+            .Found { found: search(root, git, matcher, new, drafts, limit, stop)? }
+        }
+        .Branches { root } => .Branches { branches: branches(root)? }
+        .Commit { root, id } => {
+            let commit = find_commit(root, id)?
+            let changes = commit_changes(root, id)?
+            let diffs = std.tasks.par_map(changes) { c => Diffed.of_change<D>(c) }
+            .Commit { commit, changes, diffs }
+        }
+        .History { root, path } => .History { history: History.read(root, path)? }
+        .Blame { root, path } => .Blame { blame: blame(root, path)? }
+        .Folders { .. } | .CheckUpdate { .. } | .LoadUpdate { .. } | .Install { .. } => .Nearby { folders: [] }
+    }
+}

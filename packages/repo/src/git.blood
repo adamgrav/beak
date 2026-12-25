@@ -1,0 +1,81 @@
+/// How the user's Git is asked.
+namespace repo
+
+/// A command that only reads. It must never take the index lock from a Git command that the user
+/// is running.
+priv fn reading(root: str, args: [str]) -> std.sys.Command needs { Shell } {
+    git_command(Shell.own(), ["--no-optional-locks", "-C", root.clone()], args)
+}
+
+/// A command that may run what the user has set up, such as a hook or the filter of LFS.
+priv fn writing(root: str, args: [str]) -> std.sys.Command needs { Shell } {
+    let vars = with_var(Shell.full(), "GIT_TERMINAL_PROMPT", "0")
+    // A path is that path, whatever characters are in it.
+    git_command(move vars, ["-C", root.clone(), "--literal-pathspecs"], args)
+}
+
+priv fn git_command(move vars: Vec<str>, first: [str], args: [str]) -> std.sys.Command {
+    let command = std.sys.Command { env: .Some(vars), ..std.sys.command("git") }
+    for a in first { command.args.push(a.clone()) }
+    for a in args { command.args.push(a.clone()) }
+    command
+}
+
+/// What Git writes in answer to a command that only reads.
+priv fn output(root: str, args: [str]) -> Vec<u8> needs { std.sys.Process, Shell } fails { Fault } {
+    output_of(reading(root, args))?
+}
+
+priv fn output_of(command: std.sys.Command) -> Vec<u8> needs { std.sys.Process } fails { Fault } {
+    let ran = run(command, .None)?
+    if !ran.ok() { fail Fault { text: std.text.trim(lossy(ran.err)) } }
+    ran.out
+}
+
+/// Runs Git with `input`, and fails with what it says if it fails.
+priv fn tell(root: str, args: [str], input: [u8]) needs { std.sys.Process, Shell } fails { Fault } {
+    let _ = answer(writing(root, args), input)?
+}
+
+/// Runs `command` with `input`, and returns what it writes.
+priv fn answer(command: std.sys.Command, input: [u8]) -> Vec<u8> needs { std.sys.Process } fails { Fault } {
+    let ran = run(command, .Some(input))?
+    if ran.ok() {
+        if ran.unfed is .Some(why) { fail why.clone() }
+        return ran.out
+    }
+    // Hooks may report on either.
+    ran.err.push_bytes(ran.out.view_of())
+    let said = std.text.trim(lossy(ran.err))
+    if said.is_empty() { fail Fault { text: "Git failed with ${exit_text(ran.exit)}" } }
+    fail Fault { text: said }
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => "signal: $number"
+        .Unknown => "an unknown status"
+    }
+}
+
+/// The folder at the top of the repository containing `dir`, if it is in one.
+priv fn top(dir: str) -> Option<str> needs { std.sys.Process, Shell } fails { Fault } {
+    let command = reading(dir, ["rev-parse", "--show-toplevel"])
+    command.env = .Some(with_var(Shell.own(), "LC_ALL", "C"))
+    let ran = run(command, .None)?
+    if ran.ok() { return .Some(trim_breaks(lossy(ran.out)).to_owned()) }
+    let said = lossy(ran.err)
+    if said.contains("not a git repository") { return .None }
+    fail Fault { text: std.text.trim(said) }
+}
+
+/// `text` without the line breaks at its end.
+priv fn trim_breaks(text: str) -> view str { text[0..std.text.rskip_bytes(text, text.len) { b => b == '\n' }] }
+
+priv fn number(text: str) -> u64 { std.text.parse_u64(text) ?? 0 }
+
+/// What follows `start` at the beginning of `text`, if that is there.
+priv fn after(text: str, start: str) -> Option<str> {
+    if text.starts_with(start) { .Some(text[start.len..].clone()) } else { .None }
+}

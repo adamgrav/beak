@@ -1,0 +1,63 @@
+namespace repo
+
+test "reads settings" {
+    assert Settings.parse(USUAL)? == Settings {}
+    assert Settings.parse(" \n")? == Settings {}
+    let set = Settings.parse("{\"size\": 15.5}")?
+    assert set.size == 15.5
+    assert set.tab_width == 4
+    for wrong in ["{\"sise\": 3}", "{\"size\": 900}", "{\"tabWidth\": 0}", "{", "{} x"] {
+        assert why(try Settings.parse(wrong)) != ""
+    }
+    assert why(try Settings.parse("{\n  \"size\": x}")).ends_with("at line 2 column 11")
+}
+
+test "reads the file with the settings when it changed" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("settings")?
+        defer remove_folder(dir)
+        let file = "$dir/config/settings.json"
+        let last: Option<str> = .None
+        assert read_settings(file, mut last)? == .Some(Settings {})
+        assert read_settings(file, mut last)? is .None
+        make_settings(file)?
+        assert text_at(file)? == USUAL
+        assert read_settings(file, mut last)? == .Some(Settings {})
+        put(file, "{\"size\": 1}")?
+        make_settings(file)?
+        assert why(try read_settings(file, mut last)) == "$file: size has to be from 6 to 40"
+        // It is said once.
+        assert read_settings(file, mut last)? is .None
+    }
+}
+
+test "zooms in steps" {
+    assert next_zoom(1.0, .Some(true)) == .Some(1.1)
+    assert next_zoom(1.0, .Some(false)) == .Some(0.9)
+    assert next_zoom(2.0, .Some(true)) is .None
+    assert next_zoom(0.75, .Some(false)) is .None
+    assert next_zoom(1.5, .None) == .Some(1.0)
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("zoom")?
+        defer remove_folder(dir)
+        assert read_zoom(dir) == 1.0
+        for z in ZOOMS {
+            keep_zoom("$dir/state", z)
+            assert read_zoom("$dir/state") == z
+        }
+        put("$dir/zoom", "3")?
+        assert read_zoom(dir) == 1.0
+    }
+}
+
+test "knows where things are kept" {
+    let usual = Home.of(["HOME=/h"]) ?? Home { state: "", settings: "" }
+    assert usual.state == "/h/Library/Application Support/Beak Blood"
+    assert usual.settings == "/h/.config/beak-blood/settings.json"
+    let set = Home.of(["HOME=/h", "XDG_CONFIG_HOME=/c"]) ?? Home { state: "", settings: "" }
+    assert set.settings == "/c/beak-blood/settings.json"
+    assert Home.of(["HOME=/h", "BEAK_STATE=/s"]) == .Some(Home { state: "/s", settings: "/s/settings.json" })
+    assert Home.of([]) is .None
+}

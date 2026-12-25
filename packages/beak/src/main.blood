@@ -1,56 +1,162 @@
+/// Where Beak starts.
 namespace beak
 
-pub struct Msg { pub n: u32 }
-
-pub struct State { pub count: u32 = 0, pub last: str = "nothing" }
-
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(kit.rgb(0x0a0a0a)) })
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.text("t", "Beak ${s.count} ${s.last}", v.style(ui.Style { color: .Some(kit.rgb(0xfafafa)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) }))
-        v.col("code", ui.Box { h: .Fill }) { mut v =>
-            let words = ["fn ", "main", "() ", "{ println!(\"日本 é 👩‍👩‍👧 != ->\") }"]
-            let colors: [u32; 4] = [0xff678d, 0x9d6afb, 0x636363, 0x5ecc71]
-            for line in 0..40u64 {
-                let x: f32 = 20.0
-                for i in 0..4u64 {
-                    let font = ui.Font.sized(13.0, ui.FACE_MONO)
-                    let w = v.measure_text(words[i], font)
-                    let _ = v.paint_text(words[i], ui.PaintText { at: ui.Rect.new(x, line.to_f32() * 20.0, w + 1.0, 20.0), color: kit.rgb(colors[i]), font })
-                    x += w
-                }
-                if line == 3 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 60.0, 2.0, 20.0), fill: kit.rgb(0x009fff) }) }
-            }
-        }
-        v.on_input() { move e =>
-            match e.kind {
-                ui.InputKind.Down { button: .Right, clicks: _ } => .Send(Msg { n: 2 })
-                ui.InputKind.Down { button: _, clicks: _ } => .Send(Msg { n: 1 })
-                _ => .Pass
-            }
-        }
+/// The loop of the interface, until the last window is closed.
+fn interface(mut w: World, mut benches: Benches) needs { Around, kit.Fonts, std.sys.Env } {
+    let r = ui.app.Runner.open<u32, Msg>()
+    defer r.close()
+    kit.load_icons(mut r)
+    let _ = r.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    let _ = r.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Regular", 2)
+    benches.follow(w.app)
+    let told = false
+    while r.next(
+        mut w,
+        { w, mut sh => w.shell(mut sh) },
+        { win, w, mut v => w.draw(win, mut v) },
+        { mut w, move msg, mut cmds => w.update(mut benches, move msg, mut cmds) },
+    ) {
+        if w.dress(mut r) { r.invalidate_all() }
+        if !told && !w.ready.is_empty() { told = true; repo.say_started(repo.own_vars()) }
+        w.play(mut r)
     }
 }
 
-fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { s.count += msg.n; s.last = if msg.n == 2 { "right" } else { "left" } }
+fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>) needs { Around, kit.Fonts, repo.Office, std.sys.Env } {
+    scope {
+        let work = fork { repo.serve(jobs) }
+        interface(mut w, mut benches)
+        benches.stop()
+        std.tasks.Task.join_ok(move work)
+    }
+}
+
+/// The folder to open, or the file to open with the folder it is in.
+fn asked_for() -> Option<str> needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() || args[0].starts_with("-") { return .None }
+    .Some(args[0].clone())
+}
+
+/// Brings back the windows of the last run, and `folder` with them. The window in use is the last.
+fn World.open_first(mut w: World, mut benches: Benches, folder: Option<str>) needs { Around } {
+    let found: Vec<repo.Ended> = []
+    // Without this, windows are not kept, and quitting asks about unsaved text.
+    if w.home is .Some(home) && move (try repo.Keeper.begin(home.state)) is .Ok((keeper, ended)) {
+        benches.keeper.push_linear(move keeper)
+        found = ended
+    }
+    let useful: Vec<repo.Ended> = []
+    found.drain_with { move f => if f.is_useful() { useful.push(f) } else { f.forget() } }
+    repo.sort_ended(mut useful)
+    let root: Option<str> = .None
+    if folder is .Some(path) && (try repo.open(path)) is .Ok((at, _)) { root = .Some(at) }
+    let first: Option<u64> = .None
+    for i in 0..useful.len() {
+        let k = useful[i].kept
+        // The one used last, or the one with that folder.
+        if !k.is_small() && (folder is .None || root == .Some(k.root.clone())) && !(folder is .Some(_) && first is .Some(_)) { first = .Some(i) }
+    }
+    let last: Option<repo.Ended> = if first is .Some(i) { useful.try_remove(i) } else { .None }
+    let small: Vec<repo.Ended> = []
+    // Small ones are opened once those that they belong to are there.
+    useful.drain_with { move f => if f.kept.is_small() { small.push(f) } else { w.open_again(benches, f) } }
+    let main = last is .Some(_)
+    let later: Vec<repo.Ended> = []
+    if move last is .Some(f) { later.push(f) }
+    if main { small.append_move(later); small.drain_with { move f => w.open_again(benches, f) } } else {
+        small.drain_with { move f => w.open_again(benches, f) }
+        let _ = w.app.open(folder, .None)
+    }
+}
+
+priv fn World.open_again(mut w: World, benches: Benches, move f: repo.Ended) needs { Around } {
+    // Its number is the one that the window is about to get.
+    let kept = benches.keeper[0].claim(f, "window-${w.app.keys + 1}")
+    let _ = w.app.open(kept.folder(), .None, .Some(kept))
+}
+
+/// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.
+pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit.Fonts, repo.Office, std.sys.Env, std.sys.Stdio } {
+    mac.prepare()
+    let w = World { app: App.new(repo.now_ms() * 1000), script }
+    let vars = repo.own_vars()
+    let exe = std.os.self_path() ?? ""
+    w.home = repo.Home.of(vars)
+    w.app.dirs = Dirs { home: std.sys.Env.var("HOME"), exe: exe.clone() }
+    if w.home is .Some(home) {
+        w.app.dirs.state = .Some(home.state.clone())
+        w.app.dirs.settings = .Some(home.settings.clone())
+        w.site = .Some(site_for(exe, home, feed))
+        w.zoom = (repo.read_zoom(home.state) * 1000.0).round().to_u64()
+        w.daily = repo.is_daily(home)
+    }
+    let made = try Benches.new()
+    match move made {
+        .Ok(benches) => {
+            w.wake = benches.wake.fd
+            w.open_first(mut benches, asked_for())
+            w.read_settings()
+            if w.site is .Some(site) && repo.failed_update(site) is .Some(why) {
+                w.app.each(w.front()) { mut s => s.notice("Beak couldn’t be updated", "This is still version ${repo.APP_VERSION}.\n$why") }
+            }
+            let now = repo.now_ms()
+            w.app.each(w.front()) { mut s => s.keeping.used = now }
+            w.tell_updates()
+            let jobs = benches.desks.jobs
+            if benches.keeper.is_empty() { staffed(mut w, mut benches, jobs) } else {
+                scope {
+                    let keep = benches.keeper[0].jobs
+                    let writer = fork { repo.write_kept(keep) }
+                    staffed(mut w, mut benches, jobs)
+                    std.tasks.Task.join_ok(move writer)
+                }
+            }
+            benches.release()
+        }
+        .Err(why) => std.sys.Stdio.eprintln("Beak can't start: ${why.text}")
+    }
+}
+
+fn site_for(exe: str, home: repo.Home, feed: Option<str>) -> repo.Site needs { std.sys.Fs } {
+    let site = repo.Site.new(exe, repo.APP_VERSION, home)
+    let .Some(folder) = feed else { return site }
+    repo.Site { key: (std.sys.Fs.read_text("$folder/update.pub") ?? "").trim(), fetch: repo.Fetch.folder(folder), notarized: false, ..site }
+}
+
+/// Goes on as the program that replaces the app, if it was started for that.
+pub fn handed_over(feed: Option<str> = .None) -> Option<u8> needs { repo.Machine, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let args = std.os.args()
+    if !repo.is_handover(args) { return .None }
+    let .Some(home) = repo.Home.of(repo.own_vars()) else { return .Some(2) }
+    .Some(repo.replace_app(args, site_for(std.os.self_path() ?? "", home, feed)).to_u8())
+}
+
+/// The shell that the user's things are set up for.
+fn users_shell() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("SHELL") is .Some(shell) && std.sys.Env.var("IN_NIX_SHELL") is .None { return shell }
+    let user = std.sys.Env.var("USER") ?? ""
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: [".", "-read", "/Users/$user", "UserShell"], ..std.sys.command("/usr/bin/dscl") })
+    if ran is .Some(out) {
+        let said = std.bytes.to_str(out.stdout) ?? ""
+        if said.trim().starts_with("UserShell:") { return said.trim()["UserShell:".len..].trim().clone() }
+    }
+    "/bin/zsh"
+}
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, Mac } {
-        let args = std.os.args()
-        if args.len() > 1 && args[0] == "--snap" {
-            let window = ui.Window.open(1000.0, 700.0, "Beak", ui.tokens.Theme.Dark, .Headless { scale: .Retina2x })
-            let scene = ui.Scene.open<Msg>(4096, 1000.0, 700.0)
-            let s = State {}
-            for _ in 0..2u64 { scene.invalidate()
-                let kind = scene.step_host_with(s, mut window, draw)
-                let _ = window.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, kit.Fonts, repo.WakePipe, repo.Foundation, repo.FileCalls, std.os.Libc, std.tasks.PoolTasks } {
+        provide { ui.desktop.Host.Live, repo.Trash.Finder } {
+            if repo.resources(std.os.self_path() ?? "") is .Some(_) {
+                // Started from the Finder, it has none of what the user's shell sets up.
+                provide { repo.Shell.Login(repo.own_vars(), users_shell()) } {
+                    if handed_over() is .Some(code) { return code }
+                    start(Script {})
+                }
+            } else {
+                provide { repo.Shell.Fixed(repo.own_vars()) } { start(Script {}) }
             }
-            let png = kit.png_of(window)
-            if (try std.sys.Fs.write(args[1], png)) is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
-            window.close()
-            return 0
         }
-        hear_buttons()
-        ui.app.run("Beak", 1000.0, 700.0, State {}, draw, on)
     }
+    0
 }

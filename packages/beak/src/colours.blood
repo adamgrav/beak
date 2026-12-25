@@ -1,0 +1,95 @@
+/// The colours of an open file, read a little at a time so that typing never waits for them.
+namespace beak
+
+/// How much of a file is read in one step besides what shows, in bytes: a few milliseconds' worth.
+priv const SLICE: u64 = 131072
+/// How long until the next step, so that input comes first.
+priv const REST_NS: u64 = 1_000_000
+
+pub struct Colours {
+    session: Option<highlights.Session> = .None
+    /// The state of the text that the session knows.
+    rev: u64 = 0
+    /// The first line that shows, and what each from there on has.
+    first: u64 = 0
+    lines: Vec<Vec<kit.Tint>> = []
+    /// What they are of: the state of the text and how far it was read then.
+    of: Option<(u64, u64, u64)> = .None
+}
+
+/// How a kind of code looks.
+pub fn look_of_kind(k: highlights.Kind) -> kit.Syntax {
+    match k {
+        .Plain => .Plain, .Keyword => .Keyword, .Text => .Text, .Number => .Number, .Comment => .Comment
+        .Type => .Type, .Function => .Function, .Property => .Property, .Punctuation => .Punctuation
+        .Inserted => .Inserted, .Deleted => .Deleted, .Parameter => .Parameter, .Heading => .Heading
+        .Link => .Link, .Operator => .Operator, .Regex => .Regex, .Attribute => .Attribute, .Variable => .Variable
+    }
+}
+
+priv fn session_of(path: str, t: editor.Text) -> Option<highlights.Session> {
+    let lang = highlights.Lang.of_file(path, t.stretch(0).to_owned())?
+    if lang == highlights.PLAIN { return .None }
+    .Some(highlights.Session.open(lang, t.len(), t.stretches()) { i => t.stretch(i) })
+}
+
+/// Brings the colours in step with the text, as far as shows, and reads on if there is more.
+pub fn Buffer.colour(mut b: Buffer) {
+    if b.shown is .Page { return }
+    let rev = b.edit.rev()
+    let s = std.mem.take(mut b.colours.session)
+    if s is .Some(_) && b.colours.rev != rev {
+        let .Some(known) = move s else { return }
+        let fits = false
+        if b.edit.since(b.colours.rev) is .Some(deltas) {
+            known.follow([highlights.Change { at: d.at, removed: d.removed, added: d.inserted } for d in deltas]) { from, to => b.edit.text.slice(from, to) }
+            fits = !known.is_lost()
+        }
+        s = if fits { .Some(known) } else { .None }
+    }
+    let fresh = s is .None && b.colours.of is .None || s is .None && b.colours.rev != rev
+    if fresh { s = session_of(b.path, b.edit.text) }
+    b.colours.rev = rev
+    let .Some(known) = move s else { b.colours.lines.clear(); b.colours.of = .Some((rev, 0, 0)); return }
+    let (first, end) = b.view.lines(b.edit)
+    if known.is_pending() { let _ = known.step(end, std.u64.MAX, SLICE) }
+    let now = (rev, end, std.num.min(known.next() ?? end, end))
+    if b.colours.of != .Some(now) || b.colours.first != first {
+        b.colours.first = first
+        b.colours.of = .Some(now)
+        let spans: Vec<highlights.Span> = []
+        let lines: Vec<Vec<kit.Tint>> = []
+        for i in first..end {
+            spans.clear()
+            if i < known.lines() { let _ = known.spans(i, mut spans) }
+            lines.push([kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans])
+        }
+        b.colours.lines = lines
+    }
+    b.colours.session = .Some(known)
+}
+
+/// The colours of a line that shows.
+pub fn Buffer.tints_of(b: Buffer, line: u64) -> [kit.Tint] {
+    let c = b.colours
+    if line < c.first || line - c.first >= c.lines.len() { return b.no_tints.view_of() }
+    c.lines[line - c.first].view_of()
+}
+
+pub fn Buffer.reads_on(b: Buffer) -> bool { b.colours.session is .Some(s) && s.is_pending() }
+
+priv fn Pane.colour(mut p: Pane) { if p.active < p.open.len() { p.open[p.active].colour() } }
+priv fn Pane.reads_on(p: Pane) -> bool { p.active < p.open.len() && p.open[p.active].reads_on() }
+
+/// Has the files that show coloured. To be called when it is known how much of them does.
+pub fn Window.colour(mut s: Window) {
+    if s.screen is .Changes { s.changes.colour(); return }
+    s.pane.colour()
+    for p in mut s.beside { p.colour() }
+}
+
+/// When there is more of a file to be read for its colours.
+pub fn Window.colours_at(s: Window, now: u64) -> Option<u64> {
+    let more = if s.screen is .Changes { s.changes.reads_on() } else { s.pane.reads_on() || s.beside.any({ p => p.reads_on() }) }
+    if more { .Some(now + REST_NS) } else { .None }
+}

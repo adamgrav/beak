@@ -1,0 +1,487 @@
+/// A text that is being edited: its carets, what has been changed and can be taken back, and the
+/// changes that every other part goes by to keep up.
+namespace editor
+
+/// One place to type at, or a selection from `anchor` to `focus`, where the caret is.
+@derive(Copy)
+pub struct Caret {
+    pub anchor: u64
+    pub focus: u64
+    /// How far to the right the caret wants to be while it goes up and down through shorter lines.
+    pub goal: Option<f32> = .None
+    /// At the place where a line is wrapped: at the end of the upper part, not before the lower.
+    pub upper: bool = false
+}
+
+pub fn Caret.at(at: u64) -> Caret { Caret { anchor: at, focus: at } }
+pub fn Caret.over(anchor: u64, focus: u64) -> Caret { Caret { anchor, focus } }
+pub fn Caret.from(c: Caret) -> u64 { std.num.min(c.anchor, c.focus) }
+pub fn Caret.to(c: Caret) -> u64 { std.num.max(c.anchor, c.focus) }
+pub fn Caret.is_empty(c: Caret) -> bool { c.anchor == c.focus }
+pub fn Caret.is_forward(c: Caret) -> bool { c.focus >= c.anchor }
+fn Caret.is_same(c: Caret, other: Caret) -> bool { c.anchor == other.anchor && c.focus == other.focus }
+/// The same way round over other places.
+fn Caret.onto(c: Caret, from: u64, to: u64) -> Caret { if c.is_forward() { Caret.over(from, to) } else { Caret.over(to, from) } }
+
+/// What was replaced: `removed` bytes at `at` by `inserted` others.
+@derive(Eq, Show, Copy)
+pub struct Delta { pub at: u64, pub removed: u64, pub inserted: u64 }
+
+/// Puts `with` in place of what is between two places.
+pub struct Change { pub from: u64, pub to: u64, pub with: str }
+
+/// All the carets, in the order of the text, and which of them is the main one.
+pub struct Carets { pub all: Vec<Caret>, pub main: u64 = 0 }
+
+struct Hunk { at: u64, gone: str, with: str }
+struct Step { hunks: Vec<Hunk>, before: Carets, after: Carets }
+
+/// What an edit is, which says whether it becomes one step with the edit before it.
+@derive(Eq, Copy)
+enum Sort { Typed, Erased, ErasedRun, Other }
+@derive(Eq, Copy)
+enum Going { Closed, Typing, Erasing }
+
+/// How a text is typed into.
+@derive(Eq, Show, Copy)
+pub enum Style {
+    /// Code: Enter keeps the indentation and Tab changes it.
+    Code
+    /// A page of prose: Enter starts a new line.
+    Page
+    /// A field of several lines: Enter is for whoever has the field, with Shift it starts a line.
+    Note
+    /// A field of one line.
+    Line
+}
+
+/// What Tab puts in.
+@derive(Eq, Show, Copy)
+pub enum Indent { Spaces { n: u64 }, Tabs }
+
+pub struct Edit {
+    pub text: Text
+    carets: Carets
+    pub style: Style = .Code
+    pub indent: Indent = .Spaces { n: 4 }
+    /// It can be read and copied from, not changed.
+    pub locked: bool = false
+    undo: Vec<Step> = []
+    redo: Vec<Step> = []
+    run: Going = .Closed
+    /// How deep it is in groups of edits that are one step, and whether that step is there yet.
+    depth: u64 = 0
+    grouped: bool = false
+    /// The latest changes, the last of which made the revision `rev`.
+    deltas: Vec<Delta> = []
+    rev: u64 = 0
+    /// What was last deleted up to the end of a line or by words, which Control-Y puts back.
+    killed: str = ""
+}
+
+/// No more steps than this can be taken back, nor more than about this many bytes of them.
+priv const STEPS: u64 = 128
+priv const STEP_BYTES: u64 = 8 * 1024 * 1024
+priv const DELTAS: u64 = 1024
+
+/// Line breaks are kept as a line feed alone.
+pub fn Edit.new(text: str = "", style: Style = .Code) -> Edit {
+    let t = if text.contains("\r\n") { Text.new(text.replace("\r\n", "\n")) } else { Text.new(text) }
+    Edit { text: move t, carets: Carets { all: [Caret.at(0)] }, style }
+}
+
+/// Goes up with every change of the text. Two equal ones of the same text mean that it is the same.
+pub fn Edit.rev(e: Edit) -> u64 { e.rev }
+
+/// What was changed since `rev`, the oldest first, or none if that is too long ago.
+pub fn Edit.since(e: Edit, rev: u64) -> Option<Vec<Delta>> {
+    let many = e.rev - rev
+    if rev > e.rev || many > e.deltas.len() { return .None }
+    .Some(e.deltas.view_of()[e.deltas.len() - many..].to_vec())
+}
+
+/// Where a place is after a change, if it was at `at` before. One inside what was replaced goes to
+/// its start.
+pub fn Delta.moved(d: Delta, at: u64) -> u64 {
+    if at <= d.at { at } else if at >= d.at + d.removed { at - d.removed + d.inserted } else { d.at }
+}
+
+// The carets.
+
+pub fn Edit.caret(e: Edit) -> Caret { e.carets.all[e.carets.main] }
+pub fn Edit.carets(e: Edit) -> view Carets { e.carets }
+/// What the main caret selects.
+pub fn Edit.range(e: Edit) -> (u64, u64) { (e.caret().from(), e.caret().to()) }
+pub fn Edit.has_more_carets(e: Edit) -> bool { e.carets.all.len() > 1 }
+pub fn Edit.has_selection(e: Edit) -> bool {
+    for c in e.carets.all { if !c.is_empty() { return true } }
+    false
+}
+
+/// All that is selected, a line for every caret.
+pub fn Edit.selected(e: Edit) -> str {
+    let out = ""
+    let first = true
+    for c in e.carets.all {
+        if c.is_empty() { continue }
+        if !first { out.push("\n") }
+        first = false
+        out.push(e.text.slice(c.from(), c.to()))
+    }
+    out
+}
+
+pub fn Edit.set_caret(mut e: Edit, at: u64) { e.set_carets(Carets { all: [Caret.at(at)] }) }
+pub fn Edit.select(mut e: Edit, anchor: u64, focus: u64) { e.set_carets(Carets { all: [Caret.over(anchor, focus)] }) }
+pub fn Edit.select_all(mut e: Edit) { e.select(0, e.text.len()) }
+
+/// Those that overlap become one. What is typed next is a step of its own.
+pub fn Edit.set_carets(mut e: Edit, move carets: Carets) {
+    e.run = .Closed
+    e.place(move carets)
+}
+
+pub fn Edit.add_caret(mut e: Edit, c: Caret) {
+    let all = e.carets.all.clone()
+    all.push(c)
+    e.set_carets(Carets { all: move all, main: e.carets.main })
+}
+
+/// Leaves only the main caret. Says whether there were more.
+pub fn Edit.one_caret(mut e: Edit) -> bool {
+    if !e.has_more_carets() { return false }
+    let c = e.caret()
+    e.set_carets(Carets { all: [c] })
+    true
+}
+
+priv fn overlap(a: Caret, b: Caret) -> bool {
+    if a.is_empty() && b.is_empty() { return a.focus == b.focus }
+    if !a.is_empty() && !b.is_empty() { return b.from() < a.to() }
+    b.from() <= a.to()
+}
+
+fn Edit.place(mut e: Edit, move carets: Carets) {
+    let main = carets.main
+    let all = move carets.all
+    for i in 0..all.len() {
+        all[i].anchor = e.text.floor(all[i].anchor)
+        all[i].focus = e.text.floor(all[i].focus)
+    }
+    if all.len() == 1 {
+        e.carets = Carets { all: move all }
+        return
+    }
+    let order: Vec<(Caret, bool)> = Vec.with_capacity(all.len())
+    for i in 0..all.len() { order.push((all[i], i == main)) }
+    order.sort_by() { (a: (Caret, bool), b: (Caret, bool)) -> std.Ordering =>
+        if a.0.from() != b.0.from() { return a.0.from().cmp(b.0.from()) }
+        if a.0.to() != b.0.to() { return a.0.to().cmp(b.0.to()) }
+        (!a.1).cmp(!b.1)
+    }
+    all.clear()
+    let at: u64 = 0
+    for (c, is_main) in order {
+        let n = all.len()
+        if n > 0 && overlap(all[n - 1], c) {
+            let was = all[n - 1]
+            let way = if is_main { c } else { was }
+            all[n - 1] = Caret { goal: way.goal, upper: way.upper, ..way.onto(was.from(), std.num.max(was.to(), c.to())) }
+            if is_main { at = n - 1 }
+        } else {
+            if is_main { at = n }
+            all.push(c)
+        }
+    }
+    e.carets = Carets { all: move all, main: at }
+}
+
+/// Selects the word at the caret, or adds the next place that has what is selected. Says whether
+/// there was one.
+pub fn Edit.add_next(mut e: Edit) -> bool {
+    let c = e.caret()
+    if c.is_empty() {
+        let line = e.text.line_of(c.focus)
+        let start = e.text.line_start(line)
+        let s = e.text.line(line)
+        let (a, b) = word_around(s, c.focus - start)
+        if std.text.trim(s[a..b]).len() == 0 { return false }
+        let all = e.carets.all.clone()
+        all[e.carets.main] = Caret.over(start + a, start + b)
+        e.set_carets(Carets { all: move all, main: e.carets.main })
+        return true
+    }
+    let what = e.text.slice(c.from(), c.to())
+    let last = e.carets.all[e.carets.all.len() - 1].to()
+    // From the last caret on, and then once around from the start.
+    let from = last
+    let around = false
+    loop {
+        let .Some(at) = e.text.find(what, from) else {
+            if around { return false }
+            around = true
+            from = 0
+            continue
+        }
+        if around && at >= last { return false }
+        let found = Caret.over(at, at + what.len)
+        let taken = false
+        for other in e.carets.all { if at < other.to() && found.to() > other.from() || other.is_empty() && at <= other.focus && other.focus <= found.to() { taken = true } }
+        if !taken {
+            e.add_caret(c.onto(found.from(), found.to()))
+            return true
+        }
+        from = at + what.len
+    }
+}
+
+/// Selects every place that has what is selected, or the word at the caret.
+pub fn Edit.select_same(mut e: Edit) {
+    if e.caret().is_empty() { let _ = e.add_next() }
+    let c = e.caret()
+    if c.is_empty() { return }
+    let what = e.text.slice(c.from(), c.to())
+    let all: Vec<Caret> = [Caret.over(c.from(), c.to())]
+    let from: u64 = 0
+    while e.text.find(what, from) is .Some(at) {
+        // One that overlaps the selection is no other place.
+        if at + what.len <= c.from() || at >= c.to() { all.push(Caret.over(at, at + what.len)) }
+        from = at + what.len
+    }
+    e.set_carets(Carets { all: move all })
+}
+
+/// Adds a caret in the line above the first or below the last, in the same column. Says whether
+/// there is such a line.
+pub fn Edit.add_beside(mut e: Edit, down: bool) -> bool {
+    let c = e.carets.all[if down { e.carets.all.len() - 1 } else { 0 }]
+    let line = e.text.line_of(c.focus)
+    if (if down { line + 1 >= e.text.lines() } else { line == 0 }) { return false }
+    let start = e.text.line_start(line)
+    let many: u64 = 0
+    let s = e.text.line(line)
+    for _ in s[..c.focus - start].chars() { many += 1 }
+    let to = if down { line + 1 } else { line - 1 }
+    let other = e.text.line(to)
+    let at: u64 = 0
+    while many > 0 && at < other.len {
+        at = at + std.text.decode_char(other, at).len
+        many -= 1
+    }
+    e.add_caret(Caret.at(e.text.line_start(to) + at))
+    true
+}
+
+// Changing the text.
+
+/// Puts `with` in place of what every caret selects, as one step.
+pub fn Edit.insert(mut e: Edit, with: str) { e.put(with, .Other) }
+
+/// Makes changes in several places as one step. They are in the order of the text and don't
+/// overlap. The carets stay with the text around them unless `carets` says where they go.
+pub fn Edit.change(mut e: Edit, move changes: Vec<Change>, move carets: Option<Carets>) {
+    if changes.is_empty() { return }
+    let next = match move carets {
+        .Some(c) => c
+        .None => {
+            let all = [Caret.over(after(changes, c.anchor), after(changes, c.focus)) for c in e.carets.all]
+            Carets { all: move all, main: e.carets.main }
+        }
+    }
+    e.apply(move changes, move next, .Other)
+}
+
+/// Where a place is once `changes` are made. One at the end of what goes comes after what is put
+/// there, and one inside it at its start.
+priv fn after(changes: Vec<Change>, at: u64) -> u64 {
+    let out = at
+    for c in changes {
+        if c.from > at || c.from == at && c.to > at { break }
+        if at < c.to { return out - (at - c.from) }
+        out = out - (c.to - c.from) + c.with.len()
+    }
+    out
+}
+
+/// Makes the text `new` as one step, changing only what differs. Past that, the carets stay with
+/// the text around them. Says whether anything differed.
+pub fn Edit.replace_all(mut e: Edit, new: str) -> bool {
+    let whole = if new.contains("\r\n") { new.replace("\r\n", "\n") } else { new.clone() }
+    if e.text.same(whole) { return false }
+    let (from, to, a, b) = e.text.difference(whole)
+    let more = b - a
+    let moved = [Caret.over(if c.anchor < to { c.anchor } else { c.anchor - (to - from) + more }, if c.focus < to { c.focus } else { c.focus - (to - from) + more }) for c in e.carets.all]
+    e.apply([Change { from, to, with: whole[a..b].clone() }], Carets { all: move moved, main: e.carets.main }, .Other)
+    true
+}
+
+/// Makes every edit that `f` makes one step, with the carets as they were before the first and as
+/// they are after the last.
+pub fn Edit.group(mut e: Edit, f: |mut Edit| -> ()) {
+    if e.depth == 0 {
+        e.run = .Closed
+        e.grouped = false
+    }
+    e.depth += 1
+    f(mut e)
+    e.depth -= 1
+    if e.depth > 0 { return }
+    if e.grouped {
+        let last = e.undo.len() - 1
+        e.undo[last].after = e.carets.clone()
+    }
+    e.grouped = false
+    e.run = .Closed
+}
+
+fn Edit.put(mut e: Edit, with: str, sort: Sort) {
+    let changes = [Change { from: c.from(), to: c.to(), with: with.clone() } for c in e.carets.all]
+    e.apply_at_carets(move changes, sort)
+}
+
+/// Makes one change for every caret and leaves each after what was put in for it.
+fn Edit.apply_at_carets(mut e: Edit, move changes: Vec<Change>, sort: Sort) {
+    let all: Vec<Caret> = Vec.with_capacity(changes.len())
+    let plus: u64 = 0
+    let minus: u64 = 0
+    for c in changes {
+        plus += c.with.len()
+        all.push(Caret.at(c.from + plus - minus))
+        minus += c.to - c.from
+    }
+    e.apply(move changes, Carets { all: move all, main: e.carets.main }, sort)
+}
+
+/// Erases a span for every caret. Those that touch go as one.
+fn Edit.erase(mut e: Edit, sort: Sort, spans: Vec<(u64, u64)>) {
+    let main = e.carets.main
+    let changes: Vec<Change> = []
+    let any = false
+    let at: u64 = 0
+    for i in 0..spans.len() {
+        let (from, to) = spans[i]
+        any = any || from < to
+        let n = changes.len()
+        if n > 0 && from <= changes[n - 1].to {
+            changes[n - 1].from = std.num.min(changes[n - 1].from, from)
+            changes[n - 1].to = std.num.max(changes[n - 1].to, to)
+        } else { changes.push(Change { from, to, with: "" }) }
+        if i == main { at = changes.len() - 1 }
+    }
+    if !any { return }
+    let all: Vec<Caret> = Vec.with_capacity(changes.len())
+    let gone: u64 = 0
+    for c in changes {
+        all.push(Caret.at(c.from - gone))
+        gone += c.to - c.from
+    }
+    if sort == .ErasedRun {
+        let out = ""
+        for c in changes { out.push(e.text.slice(c.from, c.to)) }
+        e.killed = move out
+    }
+    e.apply(move changes, Carets { all: move all, main: at }, sort)
+}
+
+fn Edit.note(mut e: Edit, d: Delta) {
+    e.rev += 1
+    if e.deltas.len() >= DELTAS * 2 { e.deltas = e.deltas.view_of()[DELTAS..].to_vec() }
+    e.deltas.push(d)
+}
+
+fn Edit.swap(mut e: Edit, at: u64, gone: u64, with: str) {
+    e.text.replace(at, at + gone, with)
+    e.note(Delta { at, removed: gone, inserted: with.len })
+}
+
+/// Makes `changes`, puts the carets at `next` and keeps how to take it back.
+fn Edit.apply(mut e: Edit, move changes: Vec<Change>, move next: Carets, sort: Sort) {
+    let same = true
+    for c in changes { same = same && c.from == c.to && c.with.is_empty() }
+    if same {
+        e.place(move next)
+        return
+    }
+    let joins = if e.depth > 0 { e.grouped } else {
+        !e.undo.is_empty() && !e.has_selection() && match (e.run, sort) {
+            (.Erasing, .Erased) => true
+            (.Typing, .Typed) => true
+            (.Erasing, .Typed) => true
+            _ => false
+        }
+    }
+    e.redo.clear()
+    if !joins { e.undo.push(Step { hunks: [], before: e.carets.clone(), after: Carets { all: [] } }) }
+    let last = e.undo.len() - 1
+    let one = changes.len() == 1
+    changes.reverse()
+    for c in move changes {
+        let gone = e.text.slice(c.from, c.to)
+        if gone.is_empty() && c.with.is_empty() { continue }
+        e.swap(c.from, gone.len(), c.with)
+        let n = e.undo[last].hunks.len()
+        // A word typed letter by letter is kept as one change.
+        if one && n > 0 && gone.is_empty() && e.undo[last].hunks[n - 1].at + e.undo[last].hunks[n - 1].with.len() == c.from {
+            e.undo[last].hunks[n - 1].with.push(c.with)
+        } else {
+            e.undo[last].hunks.push(Hunk { at: c.from, gone: move gone, with: c.with.clone() })
+        }
+    }
+    e.place(move next)
+    e.undo[last].after = e.carets.clone()
+    e.grouped = e.depth > 0
+    e.run = match sort { .Typed => .Typing, .Erased => .Erasing, .ErasedRun => .Erasing, .Other => .Closed }
+    if !joins { e.trim() }
+}
+
+/// Lets go of the oldest steps when there are too many. The newest always stays.
+priv fn Edit.trim(mut e: Edit) {
+    let bytes: u64 = 0
+    let keep: u64 = 0
+    let i = e.undo.len()
+    while i > 0 && keep < STEPS {
+        i -= 1
+        for h in e.undo[i].hunks { bytes += h.gone.len() + h.with.len() }
+        if keep > 0 && bytes > STEP_BYTES { break }
+        keep += 1
+    }
+    let drop = e.undo.len() - keep
+    if drop == 0 { return }
+    for j in drop..e.undo.len() { e.undo.swap(j - drop, j) }
+    e.undo.truncate(keep)
+}
+
+pub fn Edit.can_undo(e: Edit) -> bool { !e.undo.is_empty() }
+pub fn Edit.can_redo(e: Edit) -> bool { !e.redo.is_empty() }
+
+/// Takes the last step back. Says whether there was one.
+pub fn Edit.undo(mut e: Edit) -> bool {
+    e.run = .Closed
+    if e.locked || e.depth > 0 { return false }
+    let step = e.undo.pop() catch { NotFound => return false }
+    let i = step.hunks.len()
+    while i > 0 {
+        i -= 1
+        e.swap(step.hunks[i].at, step.hunks[i].with.len(), step.hunks[i].gone)
+    }
+    e.place(step.before.clone())
+    e.redo.push(move step)
+    true
+}
+
+pub fn Edit.redo(mut e: Edit) -> bool {
+    e.run = .Closed
+    if e.locked || e.depth > 0 { return false }
+    let step = e.redo.pop() catch { NotFound => return false }
+    for h in step.hunks { e.swap(h.at, h.gone.len(), h.with) }
+    e.place(step.after.clone())
+    e.undo.push(move step)
+    true
+}
+
+/// Forgets every step.
+pub fn Edit.forget_steps(mut e: Edit) {
+    e.undo.clear()
+    e.redo.clear()
+    e.run = .Closed
+}

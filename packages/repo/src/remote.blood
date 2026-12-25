@@ -1,0 +1,92 @@
+/// What talks to other repositories, which may take long, and the branches here and there.
+namespace repo
+
+/// Runs Git where it may ask for a password or a yes. There is nowhere to type one: rather fail
+/// than wait for it unseen.
+priv fn tell_remote(root: str, args: [str]) needs { std.sys.Process, Shell } fails { Fault } {
+    let command = writing(root, args)
+    if var_in(Shell.own(), "SSH_ASKPASS") is .None {
+        let vars = with_var(Shell.full(), "GIT_TERMINAL_PROMPT", "0")
+        vars = with_var(move vars, "SSH_ASKPASS", "false")
+        command.env = .Some(with_var(move vars, "SSH_ASKPASS_REQUIRE", "force"))
+    }
+    let _ = answer(command, "")?
+}
+
+pub fn fetch(root: str) needs { std.sys.Process, Shell } fails { Fault } { tell_remote(root, ["fetch", "-q"])? }
+
+/// Pushes the branch to where it goes.
+pub fn push(root: str) needs { std.sys.Process, Shell } fails { Fault } { tell_remote(root, ["push", "-q"])? }
+
+/// Pushes the branch to one of its name on `remote`, and follows that from then on.
+pub fn publish(root: str, remote: str) needs { std.sys.Process, Shell } fails { Fault } {
+    tell_remote(root, ["push", "-q", "--set-upstream", remote.clone(), "HEAD"])?
+}
+
+/// Moves the branch on to the one it follows, as last fetched, if it has nothing of its own.
+pub fn fast_forward(root: str) needs { std.sys.Process, Shell } fails { Fault } {
+    let head = status(root)?
+    if head.link is .Upstream { name, ahead, behind, .. } && ahead > 0 && behind > 0 {
+        fail Fault { text: "${head.branch} and $name both have commits that the other lacks. In a terminal, “git pull --rebase” puts yours after the others, and “git pull --no-rebase” merges them." }
+    }
+    tell(root, ["merge", "-q", "--ff-only", "@{upstream}"], "")?
+}
+
+/// A branch, here or as last fetched from a remote.
+@derive(Eq, Show)
+pub struct Branch {
+    pub name: str
+    /// The remote that it is on, if there is none of its name here.
+    pub remote: Option<str>
+    /// Whether it is checked out.
+    pub current: bool
+    /// When its last commit was made, in Unix seconds.
+    pub time: i64
+}
+
+/// The branches here and those only on a remote, the one with the latest commit first.
+pub fn branches(root: str) -> Vec<Branch> needs { std.sys.Process, Shell } fails { Fault } {
+    let out = lossy(output(root, [
+        "for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)",
+        "refs/heads", "refs/remotes",
+    ])?)
+    let all: Vec<Branch> = Vec.new()
+    let here: std.Set<str> = std.Set.new()
+    for line in std.text.lines(out) {
+        let fields = std.text.split(line, "\0")
+        if fields.len() < 3 { continue }
+        let (current, time) = (fields[1] == "*", std.text.parse_i64(fields[2]) ?? 0)
+        if after(fields[0], "refs/heads/") is .Some(name) {
+            let _ = here.insert(name.clone())
+            all.push(Branch { name: name.clone(), remote: .None, current, time })
+        } else if after(fields[0], "refs/remotes/") is .Some(full) {
+            let at = std.bytes.find_byte(full, 0, full.len, '/')
+            if at == full.len { continue }
+            all.push(Branch { name: full[at + 1..].clone(), remote: .Some(full[0..at].clone()), current, time })
+        }
+    }
+    all.retain { b => b.remote is .None || (b.name != "HEAD" && !here.contains(b.name)) }
+    all
+}
+
+/// Checks out the branch `name`. One that is only on `remote` is made here first, to follow that.
+/// Changes that are not committed come along, unless they are in the way: then nothing happens.
+pub fn switch(root: str, name: str, remote: Option<str>) needs { std.sys.Process, Shell } fails { Fault } {
+    let done = match remote {
+        .Some(from) => try tell(root, ["switch", "-q", "-c", name.clone(), "--track", "$from/$name"], "")
+        .None => try tell(root, ["switch", "-q", "--no-guess", name.clone()], "")
+    }
+    let .Err(why) = done else { return }
+    // Git lists the files that are in the way, each after a tab.
+    let in_the_way = ""
+    for line in std.text.lines(why.text) {
+        if after(line, "\t") is .Some(file) { in_the_way.push("\n$file") }
+    }
+    if in_the_way.is_empty() { fail why }
+    fail Fault { text: "The other branch has different versions of files that you changed. Commit or discard your changes to these first:$in_the_way" }
+}
+
+/// Makes the branch `name` at the current commit, and checks it out.
+pub fn create_branch(root: str, name: str) needs { std.sys.Process, Shell } fails { Fault } {
+    tell(root, ["switch", "-q", "-c", name.clone()], "")?
+}

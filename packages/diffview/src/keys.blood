@@ -1,0 +1,107 @@
+/// The keys: moving a cursor through the lines, selecting them, and going from change to change.
+namespace diffview
+
+/// Whether a key does something here while no file is edited.
+fn Diff.takes(d: Diff, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if is_copy(key, mods) { return true }
+    if mods.cmd || mods.ctrl || mods.opt { return false }
+    match key {
+        .Up | .Down | .Home | .End | .PageUp | .PageDown => true
+        .Left | .Right => !mods.shift && d.across(key == .Right) is .Some(_)
+        .Space => !mods.shift && d.cursor is .Some(_)
+        .Enter => d.notes && !mods.shift && d.cursor is .Some(_)
+        .Escape => d.selected is .Some(_) || d.pick is .Some(_)
+        _ => false
+    }
+}
+
+/// The line beside the cursor's on the other side.
+priv fn Diff.across(d: Diff, right: bool) -> Option<diffs.LineRef> {
+    let .Some(c) = d.cursor else { return .None }
+    let side: diffs.Side = if right { .New } else { .Old }
+    if c.at.side == side || !d.rows.is_split(c.file) { return .None }
+    let .Some(s) = d.rows.find(c.file, c.at) else { return .None }
+    d.rows.line(s, side)
+}
+
+fn Diff.key(mut d: Diff, files: [diffs.FileDiff], key: ui.KeyIn, mods: ui.Mods) -> Outcome {
+    let out = Outcome {}
+    if !d.takes(key, mods) { out.used = false; return out }
+    if is_copy(key, mods) {
+        out.copy = d.copied(files)
+        out.used = out.copy is .Some(_)
+        return out
+    }
+    let page = d.page()
+    let how: Option<Go> = match key {
+        .Up => .Some(.By { n: 1, down: false })
+        .Down => .Some(.By { n: 1, down: true })
+        .PageUp => .Some(.By { n: page, down: false })
+        .PageDown => .Some(.By { n: page, down: true })
+        .Home => .Some(.Edge { last: false })
+        .End => .Some(.Edge { last: true })
+        _ => .None
+    }
+    if how is .Some(go) {
+        let (used, selected) = d.go(files, go, mods.shift)
+        out.used = used
+        if selected { out.did = .Selected }
+        return out
+    }
+    match key {
+        .Left | .Right => {
+            if d.across(key == .Right) is .Some(at) && d.cursor is .Some(c) {
+                d.side = at.side
+                d.cursor = .Some(Cursor { file: c.file, at })
+            }
+        }
+        .Space => {
+            if d.cursor is .Some(c) {
+                let one = diffs.Lines.one(c.file, c.at)
+                d.selected = if d.selected == .Some(one) { .None } else { .Some(one) }
+                d.pick = .None
+                out.did = .Selected
+            }
+        }
+        .Enter => { if d.cursor is .Some(c) { out.did = .Comment { lines: d.about(c.file, c.at) } } }
+        .Escape => {
+            if d.selected is .Some(_) { out.did = .Selected }
+            d.selected = .None
+            d.pick = .None
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The letters that go to the next change or file, or the one before.
+fn Diff.letter(mut d: Diff, files: [diffs.FileDiff], text: str) -> Outcome {
+    let went = match text {
+        "j" => d.next_hunk(files, true)
+        "k" => d.next_hunk(files, false)
+        "]" => d.next_file(files, true)
+        "[" => d.next_file(files, false)
+        _ => false
+    }
+    Outcome { used: went }
+}
+
+/// Does what a key does to the file that is edited.
+fn Diff.edit_key(mut d: Diff, files: [diffs.FileDiff], key: ui.KeyIn, ev: ui.InputEvent) -> Outcome {
+    if is_copy(key, ev.mods) && d.pick is .Some(p) && d.rows.span(p) is .Some(s) && !s.is_empty() { return Outcome { copy: .Some(d.rows.text_of(files, s)) } }
+    let page = d.page()
+    let grid = std.mem.replace(mut d.grid, editor.Grid {})
+    let did = editor.Did { used: false }
+    let out = d.change(files, ev.time_ns) { mut e => if e.composing.is_empty() { did = e.edit.key(mut grid, key, ev.mods, page.to_u64()) } }
+    d.grid = move grid
+    if !did.used { out.used = false; return out }
+    d.pick = .None
+    out.copy = std.mem.replace(mut did.copy, .None)
+    out.paste = did.paste
+    if did.leave { out.did = .Escape }
+    if did.pages != 0 {
+        let _ = d.scroll.by(0.0, did.pages.to_f32() * page.to_f32() * d.grid.code.line_h)
+        d.keep(files)
+    } else if out.did == .Nothing && !(ev.mods.cmd && key is .Char(c) && (c == 97 || c == 65 || c == 99 || c == 67)) { d.reveal_caret(files) }
+    out
+}

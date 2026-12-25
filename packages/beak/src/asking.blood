@@ -1,0 +1,85 @@
+/// The question that waits for an answer, in words, and what each answer does.
+namespace beak
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Save, Discard, LeaveOut, Cancel, DiscardMine, Overwrite, Lose, Replace, Fine, Download, Restart, Releases }
+
+@derive(Copy, Eq, Show)
+pub enum Weight { Neutral, Danger, Submit }
+
+pub struct Button { pub answer: Answer, pub label: str, pub weight: Weight, pub left: bool = false }
+
+/// A dialog: its words and its buttons, those on the left first.
+pub struct Asking { pub title: str, pub message: str, pub choices: Vec<Button> }
+
+/// The open question.
+pub fn Window.asking(s: Window) -> Option<Asking> {
+    let ask = s.edits.ask?
+    let cancel = Button { answer: .Cancel, label: "Cancel", weight: .Neutral }
+    match ask {
+        .Update => .Some(s.asking_update())
+        .Unsaved { paths, then } => {
+            let why = match then {
+                .Stay => "Save or discard your edits to:"
+                .Close { .. } => "Closing would lose your edits to:"
+                .CloseWindow => "Closing the window would lose your edits to:"
+                .Folder { .. } => "Opening another folder would lose your edits to:"
+                .Quit => "Quitting would lose your edits to:"
+                .Run { op: .Trash { .. } } => "In the Trash, your edits to these would be missing:"
+                .Run { op: .Switch { .. } } => "Save or discard these before switching branches:"
+                .Run { .. } => "The commit would not have your unsaved edits to:"
+            }
+            let without = if then is .Run { op: .Commit { .. } } {
+                Button { answer: .LeaveOut, label: "Leave out", weight: .Neutral, left: true }
+            } else {
+                Button { answer: .Discard, label: "Discard edits", weight: .Danger, left: true }
+            }
+            .Some(Asking { title: "Unsaved edits", message: "$why\n${some(paths)}", choices: [without, cancel, Button { answer: .Save, label: "Save", weight: .Submit }] })
+        }
+        .Changed { paths, .. } => .Some(Asking {
+            title: "Changed on disk"
+            message: "Something else changed these since they were loaded:\n${some(paths)}"
+            choices: [
+                Button { answer: .DiscardMine, label: "Discard mine", weight: .Danger, left: true }
+                Button { answer: .Overwrite, label: "Overwrite", weight: .Danger, left: true }
+                cancel
+            ]
+        })
+        .Discard { op } => {
+            let message = ""
+            match op {
+                .Discard { tracked, untracked, .. } => {
+                    if !tracked.is_empty() { message.push("The changes to these are lost for good:\n${some(tracked.map { c => c.path.clone() })}") }
+                    if !untracked.is_empty() {
+                        if !message.is_empty() { message.push("\n\n") }
+                        message.push("These go to the Trash:\n${some(untracked)}")
+                    }
+                }
+                .Rewrite { path, .. } => message.push("This change to $path is lost for good.")
+                _ => return .None
+            }
+            .Some(Asking { title: "Discard changes?", message, choices: [cancel, Button { answer: .Lose, label: "Discard", weight: .Danger }] })
+        }
+        .Replace { what } => .Some(Asking { title: "Replace all?", message: s.replace_question(what), choices: [cancel, Button { answer: .Replace, label: "Replace", weight: .Submit }] })
+        .Notice { title, message } => .Some(Asking { title: title.clone(), message: message.clone(), choices: [Button { answer: .Fine, label: "OK", weight: .Submit }] })
+    }
+}
+
+/// Does what the button of the open question says.
+pub fn Window.answer(mut s: Window, a: Answer, mut tx: Tx) needs { Machine } {
+    if a is .Cancel | .Fine { s.cancel(mut tx); return }
+    if a is .Download | .Restart { tx.wish(.Update { what: if a is .Restart { .Restart } else { .Load } }); return }
+    if a is .Releases { s.cancel(mut tx); tx.wish(.OpenUrl { url: repo.RELEASES }); return }
+    let .Some(ask) = std.mem.take(mut s.edits.ask) else { return }
+    match move ask {
+        .Unsaved { paths, then } => match a {
+            .Save => s.save(paths, false, then, mut tx)
+            .LeaveOut => s.go_on(then, mut tx)
+            _ => s.discard(paths, then, mut tx)
+        }
+        .Changed { paths, then } => if a is .Overwrite { s.save(paths, true, then, mut tx) } else { s.discard(paths, then, mut tx) }
+        .Discard { op } => s.go_on(.Run { op }, mut tx)
+        .Replace { what } => s.replace_all(what, mut tx)
+        _ => {}
+    }
+}

@@ -1,0 +1,135 @@
+/// The folders that were open before, and those pinned, for the page of a window without one.
+namespace repo
+
+/// How many folders are kept, besides those pinned.
+const KEPT_FOLDERS: u64 = 50
+
+/// The folders kept from one run to the next.
+@derive(Eq, Show)
+pub struct Folders {
+    pub pinned: Vec<str> = []
+    /// The last one first. Those pinned are in it too, for when they no longer are.
+    pub recent: Vec<str> = []
+}
+
+/// Reads what [[Folders.print]] wrote: a line for each, "pinned" or "recent", a tab and the path.
+pub fn Folders.parse(text: str) -> Folders {
+    let all = Folders {}
+    for line in std.text.lines_views(text) {
+        if after(line, "pinned\t") is .Some(path) { all.pinned.push(path) }
+        if after(line, "recent\t") is .Some(path) { all.recent.push(path) }
+    }
+    all
+}
+
+pub fn Folders.print(all: Folders) -> str {
+    let out = ""
+    for path in all.pinned { if !path.contains("\n") { out.push("pinned\t$path\n") } }
+    for path in all.recent { if !path.contains("\n") { out.push("recent\t$path\n") } }
+    out
+}
+
+pub fn Folders.opened(mut all: Folders, path: str) {
+    all.recent.retain { p => p != path }
+    let recent = [path.clone()].to_vec()
+    recent.append_move(std.mem.take(mut all.recent))
+    all.recent = recent
+    all.recent.truncate(KEPT_FOLDERS)
+}
+
+pub fn Folders.pin(mut all: Folders, path: str, on: bool) {
+    all.pinned.retain { p => p != path }
+    if on { all.pinned.push(path.clone()) }
+}
+
+pub fn Folders.forget(mut all: Folders, path: str) {
+    all.pin(path, false)
+    all.recent.retain { p => p != path }
+}
+
+/// All of them, each once, those pinned first.
+pub fn Folders.all(all: Folders) -> Vec<str> {
+    let out = all.pinned.clone()
+    for path in all.recent { if !all.pinned.contains(path) { out.push(path.clone()) } }
+    out
+}
+
+/// The folders that are kept in `state`: none if they can't be read.
+pub fn read_folders(state: str) -> Folders needs { std.sys.Fs } {
+    Folders.parse(std.sys.Fs.read_text("$state/folders") ?? "")
+}
+
+/// A change to the folders that are kept.
+@derive(Eq, Show)
+pub enum FolderChange {
+    Opened { path: str }
+    Pin { path: str, on: bool }
+    Forget { path: str }
+}
+
+/// Changes the folders as they are kept now, which another window may have changed, and returns them.
+pub fn change_folders(state: str, how: FolderChange) -> Folders needs { std.sys.Fs } fails { Fault } {
+    let file = "$state/folders"
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => ""
+        // Rather than write over what can't be read.
+        std.sys.IoError { path, kind } => fail Fault.io(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Fault.new("it is not UTF-8 text")
+    }
+    let all = Folders.parse(text)
+    match how {
+        .Opened { path } => all.opened(path)
+        .Pin { path, on } => all.pin(path, on)
+        .Forget { path } => all.forget(path)
+    }
+    io(try std.sys.Fs.make_dir_all(state))?
+    put_whole(file, all.print(), false)?
+    all
+}
+
+/// `path` with `~` for the home folder.
+pub fn short_path(path: str, home: Option<str>) -> str {
+    let .Some(home) = home else { return path.clone() }
+    let .Some(rest) = within(path, home) else { return path.clone() }
+    if rest.is_empty() { "~" } else { "~/$rest" }
+}
+
+/// The folder that was typed as a path, if there is one.
+pub fn typed_folder(typed: str, home: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let path = typed.trim()
+    if path.starts_with("~") {
+        let .Some(home) = home else { return .None }
+        if path.len > 1 && path.byte(1) != '/' { return .None }
+        path = "$home${path[1..]}"
+    }
+    if !path.starts_with("/") || !is_folder(path) { return .None }
+    // Without what says nothing. `..` stays: what it leads to depends on links.
+    let out = ""
+    for part in path.split_views("/") {
+        if !part.is_empty() && part != "." { out.push("/$part") }
+    }
+    .Some(if out.is_empty() { "/" } else { out })
+}
+
+/// The repositories in the folders that hold `known`, without those in it.
+fn beside(known: Vec<str>, home: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let parents: Vec<str> = []
+    for path in known {
+        let parent = std.path.parent(path) ?? continue
+        // macOS asks before an app looks in some folders at home, and nobody chose to look there.
+        if parent == "/" || parent.is_empty() || parent == (home ?? "") { continue }
+        parents.push(parent)
+    }
+    parents.sort()
+    parents.dedup()
+    let found: Vec<str> = []
+    for parent in parents {
+        let entries = std.sys.Fs.list(parent) ?? continue
+        for entry in entries {
+            let path = "$parent/${entry.name}"
+            if !known.contains(path) && is_there("$path/.git") { found.push(path) }
+        }
+    }
+    found.sort()
+    found
+}

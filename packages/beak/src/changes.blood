@@ -1,0 +1,280 @@
+/// The changes, or those of a commit, as the diff shows them: what is in it, what its buttons do, and
+/// editing there.
+namespace beak
+
+pub struct Changes {
+    pub d: diffview.Diff = diffview.Diff {}
+    /// The files that show, with their unsaved text, and the commit that they are of, if any.
+    pub files: Vec<diffs.FileDiff> = []
+    pub of: Option<str> = .None
+    /// What each of them is of.
+    pub keys: Vec<Side> = []
+    /// The changes as they were read last, until they show.
+    fresh: Option<Vec<diffs.FileDiff>> = .None
+    /// What the buttons were made for.
+    marks: Vec<u8> = []
+    pub inks: Vec<Ink> = []
+    /// For the lines that have no colours.
+    plain: Vec<kit.Tint> = []
+}
+
+/// The staged changes of a file, or the others.
+@derive(Eq)
+pub struct Side { pub staged: bool, pub path: str }
+
+/// The buttons on the header of a file.
+priv const DISCARD: u32 = 1
+priv const SAVE: u32 = 2
+priv const OPEN: u32 = 3
+priv const EDIT: u32 = 4
+
+/// What these depend on.
+priv const UNSAVED: u8 = 1
+priv const LISTED: u8 = 2
+priv const EDITABLE: u8 = 4
+priv const EDITED: u8 = 8
+priv const IN_BLOCKS: u8 = 16
+priv const STAGED: u8 = 32
+
+/// Has these show the next time that the diff is filled with the changes.
+pub fn Changes.read(mut c: Changes, move files: Vec<diffs.FileDiff>) { c.fresh = .Some(files) }
+
+/// Fills the diff with the commit to show, or else the changes with their unsaved text.
+pub fn Window.fill_diff(mut s: Window) needs { Machine } {
+    let was = std.mem.take(mut s.changes.files)
+    let of: Option<str> = .None
+    let now: Vec<diffs.FileDiff> = []
+    let sides: Vec<Side> = []
+    if std.mem.take(mut s.commit) is .Some(shown) {
+        of = .Some(shown.about.id.clone())
+        // The same one may be filled in again.
+        now = if shown.diffs.is_empty() && s.changes.of == of { was.clone() } else { std.mem.take(mut shown.diffs) }
+        sides = [Side { staged: c.staged, path: c.path.clone() } for c in shown.changes]
+        s.commit = .Some(shown)
+    } else {
+        now = match std.mem.take(mut s.changes.fresh) { .Some(files) => files, .None => was.clone() }
+        if now.len() != s.snapshot.changes.len() { now = [diff_of(c, c.new) for c in s.snapshot.changes] }
+        for i in 0..s.snapshot.changes.len() {
+            let c = s.snapshot.changes[i]
+            sides.push(Side { staged: c.staged, path: c.path.clone() })
+            if c.binary { continue }
+            if !c.staged && c.locked is .None && s.edits.draft(c.path) is .Some(text) {
+                if now[i].new.text != text { now[i] = diff_of(c, text.to_owned()) }
+            } else if now[i].new.text != c.new { now[i] = diff_of(c, c.new) }
+        }
+    }
+    let commit = of ?? ""
+    s.changes.d.refresh(was, now, ["$commit ${k.staged} ${k.path}" for k in sides])
+    s.changes.keep_inks(was, now, of != s.changes.of, sides)
+    if of is .Some(_) && s.changes.of is .None && s.changes.fresh is .None { s.changes.fresh = .Some(was) }
+    s.changes.files = now
+    s.changes.keys = sides
+    s.changes.of = of.clone()
+    s.changes.marks.clear()
+    s.find_notes()
+    // It goes on editing a file whose text came back the same, wherever that is now.
+    if s.changes.d.editing.file is .Some(file) {
+        if s.is_live(file.to_u64()) {
+            let c = s.snapshot.changes[file.to_u64()]
+            s.edits.opened(c.path, c.new)
+        } else { s.changes.d.stop_editing(s.changes.files) }
+    }
+    if of is .None { s.stale = false }
+    s.count()
+}
+
+/// Opens a tab for each unsaved file that has no place in the diff any more.
+pub fn Window.adopt_lost(mut s: Window, mut tx: Tx) {
+    if s.stale || s.commit is .Some(_) || !s.edits.git || s.loading { return }
+    for path in s.edits.unsaved() {
+        if s.snapshot.changes.any({ c => !c.staged && c.path == path }) || s.has(path) { continue }
+        if s.edits.text(path) is .Some(text) { s.pane.open.push(Buffer.new(tx.number(), path, text.to_owned(), .None, false, s.tab_width)) }
+    }
+}
+
+/// Whether the blocks of a file can be staged and discarded one by one.
+pub fn Window.has_blocks(s: Window, file: u64) -> bool {
+    if s.commit is .Some(_) || s.stale || file >= s.snapshot.changes.len() { return false }
+    let c = s.snapshot.changes[file]
+    // Until the files are read again, the blocks may be of a newer text than the change.
+    c.status is .Modified | .Renamed && !c.binary && (c.staged || !s.edits.is_unsaved(c.path))
+}
+
+priv fn Window.can_edit(s: Window, file: u64) -> bool { s.is_live(file) && diffview.can_edit(s.changes.files[file]) }
+
+priv fn Window.marks_of(s: Window, file: u64) -> u8 {
+    let k = s.changes.keys[file]
+    let live = s.is_live(file)
+    let out: u8 = 0
+    if live && s.edits.is_unsaved(k.path) { out = out | UNSAVED }
+    if s.changes.files[file].status != .Deleted && s.lists(k.path) { out = out | LISTED }
+    if live && s.can_edit(file) { out = out | EDITABLE }
+    if s.changes.d.editing.file == .Some(file.to_u32()) { out = out | EDITED }
+    if s.has_blocks(file) { out = out | IN_BLOCKS }
+    if s.commit is .None && k.staged { out = out | STAGED }
+    out
+}
+
+priv fn look_of_file(path: str, m: u8, indent: editor.Indent) -> diffview.Look {
+    let buttons: Vec<diffview.Button> = []
+    if m & UNSAVED != 0 {
+        buttons.push(diffview.Button { id: DISCARD, label: "Discard edits to $path", text: "Discard" })
+        buttons.push(diffview.Button { id: SAVE, label: "Save $path", text: "Save", color: kit.TEXT, dot: true })
+    }
+    if m & LISTED != 0 { buttons.push(diffview.Button { id: OPEN, label: "Open $path", icon: .Some(.Open) }) }
+    if m & EDITABLE != 0 {
+        let on = m & EDITED != 0
+        buttons.push(diffview.Button { id: EDIT, label: if on { "Stop editing $path" } else { "Edit $path" }, icon: .Some(.Pencil), on })
+    }
+    let staged = m & STAGED != 0
+    diffview.Look { staged, buttons, blocks: if m & IN_BLOCKS == 0 { .None } else if staged { .Staged } else { .Unstaged }, editable: m & EDITABLE != 0, indent }
+}
+
+/// How high the diff is, and what stands above it.
+priv fn Window.diff_top(s: Window) -> f32 { if s.commit is .Some(_) { COMMIT_H } else { 0.0 } }
+
+/// Takes in the room for the diff, and what its buttons do now.
+pub fn Window.fit_diff(mut s: Window) {
+    if !(s.screen is .Changes) { return }
+    let (w, h) = s.main_size()
+    h = std.num.max(h - s.diff_top(), 0.0)
+    if s.changes.d.grid.ruler.host() != s.host || s.changes.d.grid.code != s.code {
+        s.changes.d.grid.ruler.follow(s.host)
+        s.changes.d.grid.code = s.code
+    }
+    s.changes.d.set_split(s.changes.files, s.split_diff)
+    s.changes.d.notes = s.edits.git
+    let marks: Vec<u8> = Vec.with_capacity(s.changes.files.len())
+    for i in 0..s.changes.files.len() { marks.push(s.marks_of(i)) }
+    if marks != s.changes.marks || s.changes.d.looks.len() != marks.len() {
+        let looks: Vec<diffview.Look> = Vec.with_capacity(marks.len())
+        for i in 0..marks.len() { looks.push(look_of_file(s.changes.keys[i].path, marks[i], indent_of(s.changes.files[i].new.text, s.tab_width))) }
+        s.changes.d.looks = looks
+        s.changes.marks = marks
+    }
+    s.changes.d.fit(s.changes.files, w, h)
+    s.place_notes(w)
+    if s.marks.matcher is .Some(m) { s.changes.d.look_again(s.changes.files) { t, n => hits_in(m, t.line(n)) } }
+    s.changes.colour()
+}
+
+priv fn hits_in(m: repo.Matcher, line: str) -> Vec<(u32, u32)> { [(h.start.to_u32(), h.end.to_u32()) for h in m.find(line)] }
+
+/// Has the matches in the diff pointed out, or none.
+pub fn Window.look_in_diff(mut s: Window) {
+    if s.screen is .Changes && s.marks.matcher is .Some(m) { s.changes.d.look_for(s.changes.files) { t, n => hits_in(m, t.line(n)) } } else { s.changes.d.stop_find() }
+}
+pub fn Window.step_in_diff(mut s: Window, forward: bool) { let _ = s.changes.d.find_next(s.changes.files, forward) }
+pub fn Window.found_in_diff(s: Window) -> (Option<u64>, u64) { s.changes.d.find.count() }
+
+pub fn Window.scroll_to_file(mut s: Window, file: u64) { s.changes.d.scroll_to_file(s.changes.files, file.to_u32()) }
+
+pub fn Window.on_diff(mut s: Window, e: diffview.Event, mut tx: Tx) needs { Machine } {
+    if e is .Input { ev } && ev.kind is .Down { .. } | .Focus { s.pane.blur() }
+    let out = s.changes.d.handle(s.changes.files, e)
+    s.diff_did(move out, mut tx)
+}
+
+pub fn Window.paste_in_diff(mut s: Window, text: str, mut tx: Tx) needs { Machine } {
+    let out = s.changes.d.paste(s.changes.files, text)
+    s.diff_did(move out, mut tx)
+}
+
+priv fn Window.diff_did(mut s: Window, move out: diffview.Outcome, mut tx: Tx) needs { Machine } {
+    s.rolls = out.again
+    if out.copy is .Some(text) { tx.wish(.Copy { text: "$text" }) }
+    if out.paste { tx.wish(.Paste { on: .Diff }) }
+    match out.did {
+        .Button { file, id } => s.diff_button(file.to_u64(), id, mut tx)
+        .Comment { lines } => s.write_note(lines, mut tx)
+        .Block { file, block, deed } => if s.has_blocks(file.to_u64()) {
+            if deed is .Discard { s.ask_to_discard_block(file.to_u64(), block) } else { s.stage_block(file.to_u64(), block, mut tx) }
+        }
+        .Edit { file, line } => s.edit_in_diff(file.to_u64(), line, mut tx)
+        .Started { file } => {
+            let i = file.to_u64()
+            let path = s.changes.keys[i].path.clone()
+            if !s.is_live(i) || s.go_elsewhere(path, .None, mut tx) { s.stop_diff_edit(); return }
+            if s.snapshot.changes[i].locked is .Some(why) { s.edits.refuse(path, why); s.stop_diff_edit(); return }
+            s.edits.opened(path, s.changes.files[i].new.text)
+            s.changes.start_ink(file)
+        }
+        .Changed { file } => {
+            let i = file.to_u64()
+            let .Some(now) = std.mem.take(mut out.now) else { return }
+            s.edits.changed(s.changes.keys[i].path, now.new.text.clone())
+            s.changes.files[i] = now
+            s.changes.d.changed(s.changes.files, file)
+            s.changes.edit_ink(file)
+            s.count()
+        }
+        // The text stays, marked as unsaved.
+        .Escape => s.stop_diff_edit()
+        .Nothing | .Selected | .Folded { .. } => {}
+    }
+}
+
+priv fn Window.diff_button(mut s: Window, file: u64, id: u32, mut tx: Tx) needs { Machine } {
+    let path = s.changes.keys[file].path.clone()
+    if id == DISCARD { s.leave([path], .Stay, mut tx) }
+    else if id == SAVE { s.save([path], false, .Stay, mut tx); s.focus_editor(mut tx) }
+    else if id == OPEN { let line = s.changes.d.line_on_screen(file.to_u32()); s.open(path, .Some(line.to_u64()), true, mut tx) }
+    else { s.toggle_edit_of(file, mut tx) }
+}
+
+/// Starts editing a file of the diff at `line` of its new side.
+priv fn Window.edit_in_diff(mut s: Window, file: u64, line: u32, mut tx: Tx) needs { Machine } {
+    if file >= s.changes.files.len() { return }
+    let path = s.changes.keys[file].path.clone()
+    if !s.is_live(file) || s.is_page(file) {
+        // What is staged or committed stays as it is, and so does a page: this goes to the file instead.
+        if s.lists(path) { s.open(path, .Some(line.to_u64()), true, mut tx) }
+        return
+    }
+    if s.snapshot.changes[file].locked is .Some(why) { s.edits.refuse(path, why); return }
+    if !diffview.can_edit(s.changes.files[file]) || s.go_elsewhere(path, .Some(line.to_u64()), mut tx) { return }
+    s.edits.opened(path, s.changes.files[file].new.text)
+    if s.changes.d.edit(s.changes.files, file.to_u32(), .Some(line)) {
+        s.changes.start_ink(file.to_u32())
+        tx.wish(.Focus { on: .Diff })
+    }
+}
+
+/// Starts editing a file at its first line on the screen, or stops if it is being edited.
+priv fn Window.toggle_edit_of(mut s: Window, file: u64, mut tx: Tx) needs { Machine } {
+    if s.changes.d.editing.file == .Some(file.to_u32()) { s.stop_diff_edit(); return }
+    let line = s.changes.d.line_on_screen(file.to_u32())
+    s.edit_in_diff(file, line, mut tx)
+}
+pub fn Window.toggle_diff_edit(mut s: Window, mut tx: Tx) needs { Machine } {
+    let file = s.changes.d.editing.file ?? s.changes.d.visible_file() ?? return
+    s.toggle_edit_of(file.to_u64(), mut tx)
+}
+pub fn Window.stop_diff_edit(mut s: Window) { s.changes.d.stop_editing(s.changes.files) }
+
+/// The path of the file that is edited in the diff.
+pub fn Window.edited_in_diff(s: Window) -> Option<str> {
+    let file = s.changes.d.editing.file?
+    .Some(s.changes.keys[file.to_u64()].path.clone())
+}
+
+/// Stages a block, or unstages it if it is staged.
+pub fn Window.stage_block(mut s: Window, file: u64, b: diffs.Block, mut tx: Tx) {
+    let c = s.snapshot.changes[file].clone()
+    let to = if c.staged { diffs.swap(c.new, b.new, b.new_to, c.old, b.old, b.old_to) } else { diffs.swap(c.old, b.old, b.old_to, c.new, b.new, b.new_to) }
+    s.run(.Index { path: c.path, from: if c.staged { c.new } else { c.old }, to, staged: c.staged }, mut tx)
+}
+
+pub fn Window.ask_to_discard_block(mut s: Window, file: u64, b: diffs.Block) {
+    let c = s.snapshot.changes[file]
+    let op = repo.Op.Rewrite { path: c.path.clone(), from: c.new.clone(), to: diffs.swap(c.new, b.new, b.new_to, c.old, b.old, b.old_to) }
+    s.edits.ask = .Some(.Discard { op })
+}
+
+pub fn Window.draw_changes(s: Window, mut v: ui.View<What>, caret: bool) {
+    v.col("changes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let (w, _) = s.main_size()
+        s.draw_commit_bar(mut v, w)
+        s.changes.d.draw(s.changes.files, mut v, "diff", caret, { file, at => s.changes.tints_of(file, at) }, { mut v, id => s.draw_note(mut v, id, caret) }, { mut _v, _file => {} }, { move e => .Diff { e } })
+    }
+}

@@ -1,0 +1,58 @@
+/// What the tests share: the real machine, but only temporary folders and none of the user's
+/// settings for Git.
+namespace repo
+
+bundle Rig = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, FileCalls }
+
+/// The variables that tests run programs with.
+fn test_vars() -> Vec<str> needs { std.sys.Env } {
+    let vars = own_vars()
+    for (name, value) in [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"),
+        ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ] { vars = with_var(move vars, name, value) }
+    vars
+}
+
+/// A new folder to be removed by who asks for it.
+fn temp_folder(name: str) -> str needs { std.sys.Fs, std.sys.Random, Shell } fails { Fault } {
+    let base = std.sys.Fs.resolve(var_in(Shell.own(), "TMPDIR") ?? "/tmp") ?? fail Fault.new("no temporary folder")
+    let tag = ""
+    for b in std.sys.Random.bytes(6) ?? fail Fault.new("no random bytes") { tag.push_hex_u64(b.to_u64(), 2) }
+    let path = "$base/beak-$name-$tag"
+    io(try std.sys.Fs.make_dir_all(path))?
+    path
+}
+
+fn remove_folder(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+/// Writes a file in place, as another program would, making the folders above it.
+fn put(path: str, text: str) needs { std.sys.Fs } fails { Fault } { put_bytes(path, text)? }
+
+fn put_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    io(try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/"))?
+    let file = io(try std.sys.Fs.open(path, .Truncate))?
+    let wrote = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close_quiet(move file)
+    io(move wrote)?
+}
+
+fn text_at(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read_text(path) ?? fail Fault { text: "cannot read $path" }
+}
+
+/// Runs Git in `dir`, which must succeed.
+fn git_run(dir: str, args: [str]) needs { std.sys.Process, Shell } fails { Fault } {
+    let _ = output(dir, args)?
+}
+
+fn set_mode(path: str, mode: str) needs { std.sys.Process } fails { Fault } {
+    let command = std.sys.Command { args: [mode.clone(), path.clone()], ..std.sys.command("/bin/chmod") }
+    assert run(command, .None)?.ok()
+}
+
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { Fault } { io(try std.sys.Fs.stat(path))?.mode & 0o777 }
+
+/// Why something failed, or nothing if it didn't.
+fn why<T>(got: Result<T, Fault>) -> str { if got is .Err(e) { e.text.clone() } else { "" } }

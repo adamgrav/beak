@@ -1,0 +1,256 @@
+/// Which releases there are, and whether this copy of the app may trust one.
+namespace repo
+
+pub const RELEASES: str = "https://github.com/adamgrav/beak/releases"
+/// The public half of the key that releases are signed with, in hexadecimal digits.
+pub const UPDATE_KEY: str = "70e59713120ecbdd24f11d7765ba475990ddc20f44fa46f3f5c36b7f6be47d2d"
+pub const UPDATE_TARGET: str = "darwin-aarch64"
+const LARGEST_MANIFEST: u64 = 256 * 1024
+const LARGEST_APP: u64 = 512 * 1024 * 1024
+
+/// For someone who doesn't know how releases are made.
+const NOT_SIGNED: str = "What GitHub sent is not a release signed by Beak\u{2019}s developer, so it was not used."
+const NOT_A_RELEASE: str = "This is not a release of Beak."
+
+/// The program that writes what is at an address to its output. The address is its last argument.
+@derive(Eq)
+pub struct Fetch {
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// From the network, and only over HTTPS wherever it is sent on to. The user's `~/.curlrc` has no say.
+pub fn Fetch.live() -> Fetch {
+    Fetch { program: "/usr/bin/curl", args: [
+        "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5"
+        "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"
+        "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--url"
+    ] }
+}
+
+/// From a folder with files that are called like those of a release, for tests and simulations.
+pub fn Fetch.folder(dir: str) -> Fetch {
+    Fetch { program: "/bin/sh", args: ["-c", "exec /bin/cat \"$$0/$${1##*/}\"", dir.clone()] }
+}
+
+/// Hands what is at `url` to `take`, piece by piece, until that says no.
+fn Fetch.get(f: Fetch, url: str, stop: Stop, take: ([u8]) -> bool from { take }) needs { std.sys.Process } fails { Fault } {
+    let args = f.args.clone()
+    args.push(url.clone())
+    let child = try {
+        std.sys.spawn_io(std.sys.Command { args, ..std.sys.command(f.program) }, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true
+        })?
+    } catch { e => fail Fault.io(e) }
+    let piece = std.bytes.Bytes.new()
+    let got = try {
+        loop {
+            if stop.is_set() { fail Fault.new("Stopped") }
+            piece.clear()
+            if io(try child.read_stdout_some(mut piece))? == 0 { break }
+            if !take(piece.view_of()) { fail Fault.new("Stopped") }
+        }
+        let said = std.bytes.Bytes.new()
+        while io(try child.read_stderr_some(mut said))? > 0 {}
+        said.into_str_lossy()
+    }
+    match move got {
+        .Ok(said) => {
+            let exit = io(try child.close_exit())?
+            if !(exit is .Code { code: 0 }) { fail Fault { text: if said.trim().is_empty() { "The download failed" } else { said.trim() } } }
+        }
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+}
+
+/// A release for this kind of Mac.
+@derive(Eq, Show)
+pub struct Offer {
+    pub version: str
+    /// Goes up with every release.
+    pub sequence: u64
+    pub url: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// `latest.json` of a release, as far as it matters.
+priv struct Manifest {
+    app: str
+    artifact: str
+    channel: str
+    offer: Offer
+    signature: str
+    /// How many of a hundred copies are to get it, unless all have to.
+    percent: u64
+    required: bool
+    /// Whether it is nothing but an archive with the whole app.
+    plain: bool
+}
+
+/// What is remembered from one check to the next.
+@derive(Eq, std.Json)
+pub struct FeedMemory {
+    pub sequence: u64 = 0
+    /// The checksum of what was signed in the last release that was taken for one.
+    pub digest: str = ""
+    /// Which of a hundred copies this one is.
+    pub bucket: Option<u64> = .None
+}
+
+priv fn parse_manifest(raw: [u8]) -> Manifest fails { Fault, std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    if doc.u64_or("schema", 0)? != 1 { fail Fault.new(NOT_A_RELEASE) }
+    let .Some(release) = doc.opt_field("release")? else { fail Fault.new(NOT_A_RELEASE) }
+    let .Some(targets) = release.opt_field("targets")? else { fail Fault.new(NOT_A_RELEASE) }
+    let .Some(target) = targets.opt_field(UPDATE_TARGET)? else { fail Fault.new(NOT_A_RELEASE) }
+    let plain = true
+    if target.opt_field("patches")? is .Some(list) {
+        let patches = list
+        if patches.next_elem()? is .Some(_) { plain = false }
+    }
+    for key in ["delivery", "fallback", "format"] { if target.opt_field(key)? is .Some(_) { plain = false } }
+    Manifest {
+        app: doc.str_or("app", "")?
+        artifact: doc.str_or("artifact", "")?
+        channel: doc.str_or("channel", "")?
+        offer: Offer {
+            version: release.str_or("version", "")?
+            sequence: doc.u64_or("sequence", 0)?
+            url: target.str_or("url", "")?
+            size: target.u64_or("size", 0)?
+            sha256: target.str_or("sha256", "")?
+        }
+        signature: target.str_or("signature", "")?
+        percent: release.u64_or("rollout_percent", 100)?
+        required: release.bool_or("required", false)?
+        plain
+    }
+}
+
+/// The three numbers of a version, if it is made of just those.
+pub fn version_numbers(version: str) -> Option<Vec<u32>> {
+    let numbers: Vec<u32> = []
+    for part in version.split(".") {
+        for i in 0..part.len { if part.byte(i) < '0' || part.byte(i) > '9' { return .None } }
+        let number: Option<u32> = try std.num.parse_u32(part)
+        numbers.push(number?)
+    }
+    if numbers.len() == 3 { .Some(numbers) } else { .None }
+}
+
+fn is_newer(a: Vec<u32>, b: Vec<u32>) -> bool {
+    for i in 0..3 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+/// What is signed of a release: ten fields, each with a zero after it.
+pub fn signed_message(o: Offer) -> Vec<u8> fails { Fault } {
+    let out: Vec<u8> = []
+    let fields: Vec<str> = [
+        "rune-update-v1", "target", RELEASE_APP, "desktop", "stable", "${o.sequence}", o.version.clone()
+        UPDATE_TARGET, "${o.size}", "sha256:${o.sha256}"
+    ]
+    for field in fields {
+        for i in 0..field.len {
+            if field.byte(i) < 0x20 || field.byte(i) == 0x7f { fail Fault.new(NOT_A_RELEASE) }
+            out.push(field.byte(i))
+        }
+        out.push(0)
+    }
+    out
+}
+
+/// Reads a public key that is written in 64 hexadecimal digits.
+pub fn parse_key(hex: str) -> Option<[u8; 32]> {
+    let .Ok(bytes) = (try std.enc.hex_decode_vec(hex.trim())) else { return .None }
+    if bytes.len() != 32 { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    .Some(key)
+}
+
+/// Whether `signature` is that of `message` by the owner of `key`.
+priv fn is_signed(message: [u8], signature: str, key: [u8; 32]) -> bool {
+    let .Ok(bytes) = (try std.enc.base64_decode_vec(std.bytes.of_str(signature.trim()), .Standard)) else { return false }
+    bytes.len() == 64 && std.crypto.ed25519_verify_bytes(key, message, bytes) is .Valid
+}
+
+/// The release that `raw`, a `latest.json`, offers to a copy of version `current`, if its key is `key`.
+pub fn accepts(raw: [u8], current: str, key: [u8; 32]) -> Option<Offer> fails { Fault } {
+    let memory = FeedMemory {}
+    judge(raw, current, key, "", mut memory)?
+}
+
+/// What the manifest `raw` has for a copy of version `current` that came from the archive with the
+/// checksum `installed`, if that is known. Nothing if it is not newer. `memory` only changes with a
+/// release that is signed.
+fn judge(raw: [u8], current: str, key: [u8; 32], installed: str, mut memory: FeedMemory) -> Option<Offer> fails { Fault } {
+    let m = try { parse_manifest(raw)? } catch {
+        Fault { text } => fail Fault { text }
+        std.json.Bad { .. } => fail Fault.new(NOT_A_RELEASE)
+    }
+    let .Some(mine) = version_numbers(current) else { fail Fault.new("Unknown version $current") }
+    let .Some(new) = version_numbers(m.offer.version) else { fail Fault.new(NOT_A_RELEASE) }
+    let o = m.offer
+    let is_ours = m.app == RELEASE_APP && m.artifact == "desktop" && m.channel == "stable" && m.plain
+        && o.sequence > 0 && o.size > 0 && o.size <= LARGEST_APP && is_checksum(o.sha256)
+        && o.url == "$RELEASES/download/v${o.version}/${release_archive(o.version)}"
+    if !is_ours { fail Fault.new(NOT_A_RELEASE) }
+    if !is_newer(new, mine) || o.sha256 == installed { return .None }
+    if !m.required && (memory.bucket ?? 0) >= m.percent { return .None }
+    let message = signed_message(o)?
+    if !is_signed(message, m.signature, key) { fail Fault.new(NOT_SIGNED) }
+    let digest = std.enc.hex_32(std.crypto.sha256(message))
+    if o.sequence < memory.sequence { fail Fault.new("This release is older than one that was there before.") }
+    if o.sequence == memory.sequence && !memory.digest.is_empty() && memory.digest != digest {
+        fail Fault.new("This release was replaced by another of the same version.")
+    }
+    memory.sequence = o.sequence
+    memory.digest = digest
+    .Some(o.clone())
+}
+
+priv fn is_checksum(text: str) -> bool {
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    text.len == 64
+}
+
+/// Reads what is remembered in `file`. It has to be readable if it is there: without it, an older
+/// release could be passed off as a new one.
+priv fn read_memory(file: str) -> FeedMemory needs { std.sys.Fs } fails { Fault } {
+    match move (try std.sys.Fs.read(file)) {
+        .Ok(bytes) => {
+            let .Ok(memory) = (try std.json.decode_bytes<FeedMemory>(bytes)) else { fail Fault { text: "Cannot read $file" } }
+            memory
+        }
+        .Err(e) => if e.kind is .NotFound { FeedMemory {} } else { fail Fault.io(e) }
+    }
+}
+
+/// Asks for a release that is newer than the version `current`. `dir` is where updates are kept.
+fn poll_feed(fetch: Fetch, dir: str, current: str, key: [u8; 32], installed: str, stop: Stop) -> Option<Offer>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let file = "$dir/state.json"
+    let memory = read_memory(file)?
+    if memory.bucket is .None {
+        memory.bucket = .Some((std.sys.Clock.wall().ns / 1000).to_u64() % 100)
+        put_whole(file, std.bytes.of_str(std.json.encode(memory)), true)?
+    }
+    let raw: Vec<u8> = []
+    let got = try fetch.get("$RELEASES/latest/download/latest.json", stop) { piece =>
+        for b in piece { raw.push(b) }
+        raw.len() <= LARGEST_MANIFEST
+    }
+    if raw.len() > LARGEST_MANIFEST { fail Fault.new(NOT_A_RELEASE) }
+    if got is .Err(e) { fail e.clone() }
+    let found = judge(raw, current, key, installed, mut memory)?
+    if found is .Some(_) { put_whole(file, std.bytes.of_str(std.json.encode(memory)), true)? }
+    found
+}

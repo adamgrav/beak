@@ -1,0 +1,181 @@
+/// Draws the panel of terminals.
+namespace terminal
+
+priv const TAB_H: f32 = 24.0
+priv const TAB_GAP: f32 = 2.0
+priv const MOST_TAB_W: f32 = 220.0
+priv const CROSS: f32 = 18.0
+/// The key of the element that has the keyboard, within the panel's.
+pub const SCREEN: str = "screen"
+
+/// Draws the panel, as wide as `fit` was told and as high as `height` says.
+pub fn Panel.draw(p: Panel, mut v: ui.View<Event>) {
+    if !p.open { return }
+    let h = p.height()
+    v.col("terminal", ui.Box { w: .Fixed(p.w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)) }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) })
+        p.draw_header(mut v)
+        v.stack(SCREEN, ui.Box { w: .Fixed(p.w), h: .Fixed(p.screen_h()), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if p.active < p.list.len() { p.list[p.active].screen.picture.draw(mut v, p.code, p.preedit) }
+        }
+        v.describe(0, "Terminal")
+        v.on_input() { move e => if p.wants(e) { .Send(.Screen { e }) } else { .Pass } }
+    }
+}
+
+/// The strip over the top edge by which the panel is made higher. It lies above all else, and `y` is
+/// where the panel starts in what it is drawn on, `x` where it is from the left.
+pub fn Panel.draw_grip(p: Panel, mut v: ui.View<Event>, x: f32, y: f32) {
+    if !p.open { return }
+    v.row("terminal-grip", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x, top: y - 3.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.rect("grip", ui.Box { w: .Fixed(p.w), h: .Fixed(7.0) })
+        v.on_input() { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => .Send(.Grab { y: e.y + e.rect.y })
+                .Move => .Send(.Pull { y: e.y + e.rect.y })
+                .Up { .. } | .Cancel => .Send(.LetGo)
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Where the text cursor is on the screen's element, for the window of an input method.
+pub fn Panel.caret(p: Panel) -> Option<ui.Rect> {
+    if !p.open || p.active >= p.list.len() { return .None }
+    let c = p.list[p.active].screen.picture.caret?
+    let high = line_h(p.code)
+    .Some(ui.Rect.new(PAD + c.column.to_f32() * p.code.char_w, c.line.to_f32() * high, c.width.to_f32() * p.code.char_w, high))
+}
+
+/// Where each tab starts, and how wide it is.
+priv fn Panel.spans(p: Panel, mut v: ui.View<Event>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let x: f32 = 0.0
+    for t in p.list {
+        let w = std.num.min((10.0 + v.measure_text(t.title, kit.face(13.0)) + 4.0 + CROSS + 4.0).ceil(), MOST_TAB_W)
+        out.push((x, w))
+        x += w + TAB_GAP
+    }
+    out
+}
+
+/// How far the tabs are scrolled when they have `room`.
+priv fn Panel.offset(p: Panel, spans: [(f32, f32)], room: f32) -> f32 {
+    if spans.len == 0 { return 0.0 }
+    let (last, last_w) = spans[spans.len - 1]
+    let most = std.num.max(last + last_w - room, 0.0)
+    let x = std.num.clamp(p.tabs_x, 0.0, most)
+    if !p.follows || p.active >= spans.len { return x }
+    let (from, wide) = spans[p.active]
+    std.num.clamp(if from < x { from } else if from + wide > x + room { from + wide - room } else { x }, 0.0, most)
+}
+
+priv fn Panel.draw_header(p: Panel, mut v: ui.View<Event>) {
+    let spans = p.spans(mut v)
+    let all = if spans.is_empty() { 0.0 } else { let (from, wide) = spans[spans.len() - 1]; from + wide }
+    // Two buttons, and the gaps between all.
+    let room = std.num.max(std.num.min(all, p.w - 16.0 - 2.0 * TAB_H - 12.0), 0.0)
+    let x = p.offset(spans, room)
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(HEADER_H), gap: 4.0, align: .Center, style: bar }) { mut v =>
+        v.stack("tabs", ui.Box { w: .Fixed(room), h: .Fixed(TAB_H), style: v.style(ui.Style { clip_children: true }) }) { mut v => p.draw_tabs(mut v, spans, x, room) }
+        v.describe(0, if p.active < p.list.len() { "Terminals, ${p.list[p.active].title}" } else { "Terminals" })
+        v.on_input() { move e => tab_input(move e, spans, x) }
+        let face = widgets.Face { size: TAB_H, radius: 5.0 }
+        widgets.icon_button(mut v, "add", .Plus, "New Terminal", face, .Add)
+        v.space()
+        widgets.icon_button(mut v, "hide", .Close, "Hide Terminal", face, .Hide)
+    }
+}
+
+priv fn Panel.draw_tabs(p: Panel, mut v: ui.View<Event>, spans: [(f32, f32)], x: f32, room: f32) {
+    let font = kit.face(13.0)
+    for i in 0..spans.len {
+        let (from, wide) = spans[i]
+        let left = from - x
+        if left + wide < 0.0 || left > room { continue }
+        let on = i == p.active
+        if on { kit.fill(mut v, left, 0.0, wide, TAB_H, kit.rgb(kit.SEPARATOR), 5.0) }
+        let words = wide - 10.0 - 4.0 - CROSS - 4.0
+        let title = kit.cut(mut v, p.list[i].title, words, font)
+        kit.put(mut v, title, left + 10.0, 0.0, words + 2.0, TAB_H, kit.rgb(if on { kit.TEXT } else { kit.MUTED }), font)
+        let cross = left + wide - 4.0 - CROSS
+        if p.over == .Some(i) { kit.fill(mut v, cross, 3.0, CROSS, CROSS, kit.rgb(kit.SEPARATOR), 4.0) }
+        kit.icon(mut v, .Close, cross + 2.0, 5.0, 14.0, kit.rgb(kit.MUTED))
+    }
+}
+
+priv fn tab_input(move e: ui.InputEvent, spans: [(f32, f32)], x: f32) -> ui.Reply<Event> {
+    let at = e.x + x
+    let tab: Option<u64> = .None
+    let cross = false
+    for i in 0..spans.len {
+        let (from, wide) = spans[i]
+        if at < from || at >= from + wide { continue }
+        tab = .Some(i)
+        let end = from + wide - 4.0
+        cross = at >= end - CROSS && at < end && e.y >= 3.0 && e.y < 3.0 + CROSS
+    }
+    match e.kind {
+        .Down { button: .Left, .. } => match tab {
+            .Some(i) => .Send(if cross { .Close { at: i } } else { .Use { at: i } })
+            .None => .Pass
+        }
+        .Move => .Send(.Over { cross: if cross { tab } else { .None } })
+        .Leave => .Send(.Over { cross: .None })
+        .Wheel { dx, dy, .. } => .Send(.ScrollTabs { to: x + if dx.abs() > dy.abs() { dx } else { dy } })
+        _ => .Pass
+    }
+}
+
+/// Room above and below a line for what sticks out of it.
+priv const OVER: f32 = 2.0
+
+/// Draws what is on the screen on the open container. `preedit` is what the input method is putting
+/// together at the cursor.
+priv fn Picture.draw(p: Picture, mut v: ui.View<Event>, code: kit.Code, preedit: str) {
+    let (wide, high) = (code.char_w, line_h(code))
+    for i in 0..p.lines.len() {
+        let l: view Line = p.lines[i]
+        let y = i.to_f32() * high
+        for f in l.fills { kit.fill(mut v, PAD + f.column.to_f32() * wide, y, (f.end - f.column).to_f32() * wide, high, kit.rgb(f.color)) }
+        for r in l.runs {
+            let x = PAD + r.column.to_f32() * wide
+            let w = (r.end - r.column).to_f32() * wide
+            let color = kit.rgb(r.look.color)
+            // With some more room, so that rounding never breaks it.
+            let text = l.text[r.at.to_u64()..(r.at + r.len).to_u64()]
+            let font = face_of(r.look, code)
+            // Characters of two cells come from other fonts, which make them narrower.
+            let in_by = if r.end - r.column == 2 && text.byte(0) >= 0xe0 { std.num.max((w - v.measure_text(text, font)) / 2.0, 0.0) } else { 0.0 }
+            // Lines drawn with characters reach a little over the line of text.
+            kit.put(mut v, text, x + in_by, y - OVER, w + 2.0 * wide, high + 2.0 * OVER, color, font)
+            if r.look.underline { kit.fill(mut v, x, y + (high * 0.86).round(), w, 1.0, color) }
+            if r.look.strike { kit.fill(mut v, x, y + (high * 0.55).round(), w, 1.0, color) }
+        }
+    }
+    let .Some(c) = p.caret else { return }
+    let (x, y, w) = (PAD + c.column.to_f32() * wide, c.line.to_f32() * high, c.width.to_f32() * wide)
+    let color = kit.rgb(FOREGROUND)
+    if c.shown {
+        match c.shape {
+            // Drawn with the character that it covers.
+            .Block => {}
+            .Beam => kit.fill(mut v, x, y, 1.5, high, color)
+            .Underline => kit.fill(mut v, x, y + high - 2.0, w, 2.0, color)
+            .Hollow => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, high), fill: ui.Color.clear(), border_w: 1.0, border_color: color }) }
+        }
+    }
+    if preedit.is_empty() { return }
+    // Above the text that is there already.
+    let long = v.measure_text(preedit, code.font())
+    v.row("preedit", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.stack("text", ui.Box { w: .Fixed(long), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.SEPARATOR)) }) }) { mut v => kit.put(mut v, preedit, 0.0, 0.0, long + 2.0 * wide, high, color, code.font()) }
+    }
+}
+
+priv fn face_of(l: Look, code: kit.Code) -> ui.Font {
+    let face = if l.bold && l.italic { kit.FACE_CODE_BOLD_ITALIC } else if l.bold { kit.FACE_CODE_BOLD } else if l.italic { kit.FACE_CODE_ITALIC } else { kit.FACE_CODE }
+    ui.Font.sized(code.size, face)
+}

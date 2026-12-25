@@ -1,0 +1,406 @@
+/// The icons as a font: a glyph per shape. That way an icon is drawn like a letter, sharp at any
+/// size and scale, in any colour, and costs as little as one.
+namespace kit
+
+/// Units of the font to one unit of an icon.
+priv const UNIT: f64 = 128.0
+priv const EM: u64 = 2048
+priv const FIRST_CHAR: u32 = 0xe000
+priv const FAMILY: str = "Beak Icons"
+
+/// A point of a glyph's outline; one that isn't `on` the outline pulls it, as TrueType has it.
+@derive(Copy)
+priv struct Dot { x: f64, y: f64, on: bool }
+
+/// The points of a glyph, and where each closed line of them ends.
+priv struct Outline { dots: Vec<Dot>, ends: Vec<u64> }
+
+priv fn Outline.close(mut o: Outline) {
+    let from = if o.ends.len() == 0 { 0 } else { o.ends[o.ends.len() - 1] }
+    // The way back to the start is implied.
+    let n = o.dots.len()
+    if n > from + 1 && o.dots[n - 1].on && (o.dots[n - 1].x - o.dots[from].x).abs() < 1e-6 && (o.dots[n - 1].y - o.dots[from].y).abs() < 1e-6 {
+        o.dots.truncate(n - 1)
+    }
+    if o.dots.len() > from + 2 { o.ends.push(o.dots.len()) } else { o.dots.truncate(from) }
+}
+
+/// Adds a cubic curve as enough quadratic ones to stay within a hundredth of a unit of it.
+priv fn Outline.cubic(mut o: Outline, a: svg.Pt, b: svg.Pt, c: svg.Pt, d: svg.Pt) {
+    let (ex, ey) = (d.x - 3.0 * c.x + 3.0 * b.x - a.x, d.y - 3.0 * c.y + 3.0 * b.y - a.y)
+    let off = (ex * ex + ey * ey).sqrt() * 0.0481
+    let parts: u64 = 1
+    while parts < 16 && off > 0.01 * (parts * parts * parts).to_f64() { parts += 1 }
+    let step = 1.0 / parts.to_f64()
+    let point = cubic_at(a, b, c, d, 0.0)
+    for i in 0..parts {
+        let next = cubic_at(a, b, c, d, (i + 1).to_f64() * step)
+        let middle = cubic_at(a, b, c, d, (i.to_f64() + 0.5) * step)
+        o.dots.push(Dot { x: 2.0 * middle.x - (point.x + next.x) * 0.5, y: 2.0 * middle.y - (point.y + next.y) * 0.5, on: false })
+        o.dots.push(Dot { x: next.x, y: next.y, on: true })
+        point = next
+    }
+}
+
+priv fn cubic_at(a: svg.Pt, b: svg.Pt, c: svg.Pt, d: svg.Pt, t: f64) -> svg.Pt {
+    let s = 1.0 - t
+    let (wa, wb, wc, wd) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+    svg.Pt { x: a.x * wa + b.x * wb + c.x * wc + d.x * wd, y: a.y * wa + b.y * wb + c.y * wc + d.y * wd }
+}
+
+priv fn Outline.add(mut o: Outline, path: svg.PathBuf) {
+    let at = svg.Pt { x: 0.0, y: 0.0 }
+    let start = at
+    let open = false
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                if open { o.close() }
+                at = svg.Pt { x, y }
+                start = at
+                o.dots.push(Dot { x, y, on: true })
+                open = true
+            }
+            .Close => {
+                if open { o.close() }
+                open = false
+                at = start
+            }
+            _ => {
+                if !open {
+                    o.dots.push(Dot { x: at.x, y: at.y, on: true })
+                    open = true
+                }
+                match cmd {
+                    .Line { x, y } => {
+                        o.dots.push(Dot { x, y, on: true })
+                        at = svg.Pt { x, y }
+                    }
+                    .Quad { cx, cy, x, y } => {
+                        o.dots.push(Dot { x: cx, y: cy, on: false })
+                        o.dots.push(Dot { x, y, on: true })
+                        at = svg.Pt { x, y }
+                    }
+                    .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                        o.cubic(at, svg.Pt { x: c1x, y: c1y }, svg.Pt { x: c2x, y: c2y }, svg.Pt { x, y })
+                        at = svg.Pt { x, y }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    if open { o.close() }
+}
+
+/// Whether `x`, `y` is inside the closed line of the points `from..to`.
+priv fn Outline.holds(o: Outline, from: u64, to: u64, x: f64, y: f64) -> bool {
+    let inside = false
+    let last = o.dots[to - 1]
+    for i in from..to {
+        let dot = o.dots[i]
+        if (dot.y > y) != (last.y > y) && x < (last.x - dot.x) * (y - dot.y) / (last.y - dot.y) + dot.x { inside = !inside }
+        last = dot
+    }
+    inside
+}
+
+/// Turns the closed lines so that those inside an odd number of others go the other way round,
+/// which makes them holes for a font, too.
+priv fn Outline.make_holes(mut o: Outline) {
+    let from: u64 = 0
+    for k in 0..o.ends.len() {
+        let to = o.ends[k]
+        let depth: u64 = 0
+        let start: u64 = 0
+        for j in 0..o.ends.len() {
+            if j != k && o.holds(start, o.ends[j], o.dots[from].x, o.dots[from].y) { depth += 1 }
+            start = o.ends[j]
+        }
+        let area: f64 = 0.0
+        let last = o.dots[to - 1]
+        for i in from..to {
+            area += last.x * o.dots[i].y - o.dots[i].x * last.y
+            last = o.dots[i]
+        }
+        if (area > 0.0) != (depth % 2 == 0) {
+            // The first point stays first: it is on the outline.
+            let (a, b) = (from + 1, to - 1)
+            while a < b {
+                let kept = o.dots[a]
+                o.dots[a] = o.dots[b]
+                o.dots[b] = kept
+                a += 1
+                b -= 1
+            }
+        }
+        from = to
+    }
+}
+
+priv fn be16(mut out: Vec<u8>, n: i64) {
+    out.push((n >> 8).to_u8())
+    out.push(n.to_u8())
+}
+priv fn be32(mut out: Vec<u8>, n: u64) {
+    be16(mut out, (n >> 16).to_i64())
+    be16(mut out, n.to_i64())
+}
+priv fn put_tag(mut out: Vec<u8>, tag: str) {
+    let bytes: [u8] = tag
+    out.push_bytes(bytes)
+}
+
+/// Writes a glyph with its box, in the units of the font and with y going up. Answers its left edge.
+priv fn Outline.write(o: Outline, mut out: Vec<u8>) -> i64 {
+    if o.ends.len() == 0 { return 0 }
+    let (x0, y0, x1, y1): (i64, i64, i64, i64) = (32767, 32767, -32768, -32768)
+    for d in o.dots {
+        let (x, y) = d.place()
+        x0 = std.num.min(x0, x)
+        x1 = std.num.max(x1, x)
+        y0 = std.num.min(y0, y)
+        y1 = std.num.max(y1, y)
+    }
+    be16(mut out, o.ends.len().to_i64())
+    be16(mut out, x0)
+    be16(mut out, y0)
+    be16(mut out, x1)
+    be16(mut out, y1)
+    for end in o.ends { be16(mut out, end.to_i64() - 1) }
+    be16(mut out, 0)
+    for d in o.dots { out.push(if d.on { 1 } else { 0 }) }
+    let last: i64 = 0
+    for d in o.dots {
+        let (x, _) = d.place()
+        be16(mut out, x - last)
+        last = x
+    }
+    last = 0
+    for d in o.dots {
+        let (_, y) = d.place()
+        be16(mut out, y - last)
+        last = y
+    }
+    pad4(mut out)
+    x0
+}
+priv fn Dot.place(d: Dot) -> (i64, i64) { ((d.x * UNIT).round().to_i64(), ((16.0 - d.y) * UNIT).round().to_i64()) }
+
+priv fn pad4(mut out: Vec<u8>) { while out.len() % 4 != 0 { out.push(0) } }
+
+/// The bytes of the font.
+priv fn icon_font() -> Vec<u8> {
+    let count = ART.len()
+    let glyphs = count + 1
+    let glyf: Vec<u8> = Vec.with_capacity(64 * 1024)
+    let loca: Vec<u8> = Vec.with_capacity(4 * glyphs + 8)
+    // The glyph for characters that the font lacks is empty.
+    be32(mut loca, 0)
+    be32(mut loca, 0)
+    // Every glyph is as wide as an icon. After that come the left edges, by which macOS places them.
+    let hmtx: Vec<u8> = Vec.with_capacity(2 * glyphs + 4)
+    be16(mut hmtx, EM.to_i64())
+    be16(mut hmtx, 0)
+    let path = svg.path_buf_new(64)
+    let edge = svg.path_buf_new(256)
+    let scratch = svg.stroke_scratch_new()
+    let most_dots: u64 = 0
+    let most_ends: u64 = 0
+    for k in 0..count {
+        let shape = ART[k]
+        let o = Outline { dots: [], ends: [] }
+        path.clear()
+        svg.parse_path_d(shape.d, svg.Span { start: 0, end: shape.d.len() }, mut path)
+        match shape.ink {
+            .Fill => o.add(path)
+            .EvenOdd => {
+                o.add(path)
+                o.make_holes()
+            }
+            .Stroke | .StrokeMiter => {
+                let join: svg.LineJoin = if shape.ink is .Stroke { .Round } else { .Miter }
+                svg.expand_stroke(path, svg.StrokeStyle { width: 1.25, cap: .Round, join, miter_limit: 4.0 }, 0.008, mut scratch, mut edge)
+                o.add(edge)
+            }
+        }
+        be16(mut hmtx, o.write(mut glyf))
+        be32(mut loca, glyf.len())
+        most_dots = std.num.max(most_dots, o.dots.len())
+        most_ends = std.num.max(most_ends, o.ends.len())
+    }
+
+    let head: Vec<u8> = []
+    be32(mut head, 0x1_0000)
+    be32(mut head, 0x1_0000)
+    be32(mut head, 0)
+    be32(mut head, 0x5f0f_3cf5)
+    be16(mut head, 0b1001)
+    be16(mut head, EM.to_i64())
+    for _ in 0..4u64 { be32(mut head, 0) }
+    be16(mut head, 0)
+    be16(mut head, 0)
+    be16(mut head, EM.to_i64())
+    be16(mut head, EM.to_i64())
+    be16(mut head, 0)
+    be16(mut head, 6)
+    be16(mut head, 2)
+    be16(mut head, 1)
+    be16(mut head, 0)
+
+    let hhea: Vec<u8> = []
+    be32(mut hhea, 0x1_0000)
+    be16(mut hhea, EM.to_i64())
+    be16(mut hhea, 0)
+    be16(mut hhea, 0)
+    be16(mut hhea, EM.to_i64())
+    be16(mut hhea, 0)
+    be16(mut hhea, 0)
+    be16(mut hhea, EM.to_i64())
+    be16(mut hhea, 1)
+    for _ in 0..7u64 { be16(mut hhea, 0) }
+    be16(mut hhea, 1)
+
+    let maxp: Vec<u8> = []
+    be32(mut maxp, 0x1_0000)
+    be16(mut maxp, glyphs.to_i64())
+    be16(mut maxp, most_dots.to_i64())
+    be16(mut maxp, most_ends.to_i64())
+    be16(mut maxp, 0)
+    be16(mut maxp, 0)
+    be16(mut maxp, 1)
+    for _ in 0..8u64 { be16(mut maxp, 0) }
+
+    let last_char = FIRST_CHAR.to_u64() + count - 1
+    let cmap: Vec<u8> = []
+    be16(mut cmap, 0)
+    be16(mut cmap, 1)
+    be16(mut cmap, 3)
+    be16(mut cmap, 1)
+    be32(mut cmap, 12)
+    be16(mut cmap, 4)
+    be16(mut cmap, 32)
+    be16(mut cmap, 0)
+    be16(mut cmap, 4)
+    be16(mut cmap, 4)
+    be16(mut cmap, 1)
+    be16(mut cmap, 0)
+    be16(mut cmap, last_char.to_i64())
+    be16(mut cmap, 0xffff)
+    be16(mut cmap, 0)
+    be16(mut cmap, FIRST_CHAR.to_i64())
+    be16(mut cmap, 0xffff)
+    be16(mut cmap, 1 - FIRST_CHAR.to_i64())
+    be16(mut cmap, 1)
+    be16(mut cmap, 0)
+    be16(mut cmap, 0)
+
+    let words: [str; 4] = [FAMILY, "Regular", FAMILY, "BeakIcons"]
+    let ids: [i64; 4] = [1, 2, 4, 6]
+    let names: Vec<u8> = []
+    let text: Vec<u8> = []
+    be16(mut names, 0)
+    be16(mut names, 4)
+    be16(mut names, 6 + 4 * 12)
+    for i in 0..4u64 {
+        be16(mut names, 3)
+        be16(mut names, 1)
+        be16(mut names, 0x409)
+        be16(mut names, ids[i])
+        be16(mut names, words[i].len().to_i64() * 2)
+        be16(mut names, text.len().to_i64())
+        let letters: [u8] = words[i]
+        for b in letters {
+            text.push(0)
+            text.push(b)
+        }
+    }
+    names.push_bytes(text)
+
+    let os2: Vec<u8> = []
+    be16(mut os2, 3)
+    be16(mut os2, EM.to_i64())
+    be16(mut os2, 400)
+    be16(mut os2, 5)
+    be16(mut os2, 0)
+    for _ in 0..11u64 { be16(mut os2, 0) }
+    for _ in 0..10u64 { os2.push(0) }
+    be32(mut os2, 0)
+    be32(mut os2, 1 << 28)
+    be32(mut os2, 0)
+    be32(mut os2, 0)
+    put_tag(mut os2, "BEAK")
+    be16(mut os2, 0x40)
+    be16(mut os2, FIRST_CHAR.to_i64())
+    be16(mut os2, last_char.to_i64())
+    be16(mut os2, EM.to_i64())
+    be16(mut os2, 0)
+    be16(mut os2, 0)
+    be16(mut os2, EM.to_i64())
+    be16(mut os2, 0)
+    be32(mut os2, 1)
+    be32(mut os2, 0)
+    for _ in 0..5u64 { be16(mut os2, 0) }
+
+    let post: Vec<u8> = []
+    be32(mut post, 0x3_0000)
+    for _ in 0..7u64 { be32(mut post, 0) }
+
+    let out: Vec<u8> = Vec.with_capacity(glyf.len() + loca.len() + 4096)
+    be32(mut out, 0x1_0000)
+    be16(mut out, 10)
+    be16(mut out, 128)
+    be16(mut out, 3)
+    be16(mut out, 32)
+    let at: u64 = 12 + 10 * 16
+    put_entry(mut out, "OS/2", os2, mut at)
+    put_entry(mut out, "cmap", cmap, mut at)
+    put_entry(mut out, "glyf", glyf, mut at)
+    put_entry(mut out, "head", head, mut at)
+    put_entry(mut out, "hhea", hhea, mut at)
+    put_entry(mut out, "hmtx", hmtx, mut at)
+    put_entry(mut out, "loca", loca, mut at)
+    put_entry(mut out, "maxp", maxp, mut at)
+    put_entry(mut out, "name", names, mut at)
+    put_entry(mut out, "post", post, mut at)
+    put_table(mut out, os2)
+    put_table(mut out, cmap)
+    put_table(mut out, glyf)
+    let head_at = out.len()
+    put_table(mut out, head)
+    put_table(mut out, hhea)
+    put_table(mut out, hmtx)
+    put_table(mut out, loca)
+    put_table(mut out, maxp)
+    put_table(mut out, names)
+    put_table(mut out, post)
+    // The sum over the whole file with this field at zero.
+    let sum: Vec<u8> = []
+    be32(mut sum, (0x1_b1b0_afba - checksum(out)) & 0xffff_ffff)
+    for i in 0..4u64 { out[head_at + 8 + i] = sum[i] }
+    out
+}
+
+priv fn checksum(data: [u8]) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < data.len {
+        let word: u64 = 0
+        for k in 0..4u64 { word = (word << 8) | (if i + k < data.len { data[i + k].to_u64() } else { 0 }) }
+        sum = (sum + word) & 0xffff_ffff
+        i += 4
+    }
+    sum
+}
+
+priv fn put_entry(mut out: Vec<u8>, tag: str, table: [u8], mut at: u64) {
+    put_tag(mut out, tag)
+    be32(mut out, checksum(table))
+    be32(mut out, at)
+    be32(mut out, table.len)
+    at += (table.len + 3) / 4 * 4
+}
+priv fn put_table(mut out: Vec<u8>, table: [u8]) {
+    out.push_bytes(table)
+    pad4(mut out)
+}

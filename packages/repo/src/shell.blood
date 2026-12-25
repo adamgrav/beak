@@ -1,0 +1,86 @@
+/// The environment that Git runs in. The Finder and the Dock start apps with hardly any, where
+/// hooks and credential helpers would not find their programs, so that of a login shell is used.
+namespace repo
+
+const MARK: str = "--environment--"
+/// A shell may wait for something that never comes.
+const PATIENCE_NS: u64 = 5_000_000_000
+
+/// The variables that programs are run with, each as `NAME=value`.
+pub shareable service Shell {
+    /// Those this app was started with.
+    fn own() -> Vec<str>;
+    /// With what the user's shell sets on top.
+    fn full() -> Vec<str>;
+}
+
+/// Has Git run with `vars` and nothing else.
+pub layer Shell.Fixed(move vars: Vec<str>): Shell {
+    fn own() -> Vec<str> { vars.clone() }
+    fn full() -> Vec<str> { vars.clone() }
+}
+
+/// Has Git run in the environment of the shell `program`, started with the variables `own`. Asking
+/// for that takes a moment, which whoever needs it first waits for.
+pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs { std.sys.Process } {
+    let known: Shared<Mutex<Option<Vec<str>>>> = Shared.new_mutex<Option<Vec<str>>>(.None)
+    fn own() -> Vec<str> { own_vars.clone() }
+    fn full() -> Vec<str> {
+        known.with_mutex { mut known =>
+            if known is .Some(vars) { return vars.clone() }
+            let vars = own_vars.clone()
+            if ask(program, own_vars) is .Some(set) {
+                for (name, value) in set { vars = with_var(move vars, name, value) }
+            }
+            known = .Some(vars.clone())
+            vars
+        }
+    }
+}
+
+/// The value of `name` in `vars`.
+pub fn var_in(vars: Vec<str>, name: str) -> Option<str> {
+    let at = vars.find_index { v => names(v, name) }?
+    .Some(vars[at][name.len + 1..].clone())
+}
+
+/// This program's own variables.
+pub fn own_vars() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for e in std.sys.Env.snapshot().entries_bytes() {
+        let (name, value) = (std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of()))
+        out.push("$name=$value")
+    }
+    out
+}
+
+priv fn ask(program: str, vars: Vec<str>) -> Option<Vec<(str, str)>> needs { std.sys.Process } {
+    // Interactive, as many set their path only then.
+    let args: Vec<str> = ["-l", "-i", "-c", "echo; echo $MARK; /usr/bin/env -0"]
+    let command = std.sys.Command { env: .Some(vars.clone()), args, timeout_ns: PATIENCE_NS, ..std.sys.command(program) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch { std.sys.IoError { .. } => return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ended = try {
+        while child.read_stdout_some(mut out)? > 0 {}
+        true
+    } catch { std.sys.IoError { .. } => false }
+    child.abort()
+    if ended { parse_vars(out.into_str_lossy()) } else { .None }
+}
+
+/// What follows the mark: the shell's own settings may print something first.
+priv fn parse_vars(out: str) -> Option<Vec<(str, str)>> {
+    let start = "$MARK\n"
+    let at = out.find(start) ?? return .None
+    let vars: Vec<(str, str)> = Vec.new()
+    let rest = out[at + start.len..].clone()
+    for var in rest.split_views("\0") {
+        let .Some(equals) = std.bytes.find_byte_opt(var, '=') else { continue }
+        let name = var[0..equals].clone()
+        // These say how that shell ran, not what the user set.
+        if name.is_empty() || (name is "PWD" | "OLDPWD" | "SHLVL" | "TERM" | "_") { continue }
+        vars.push((name, var[equals + 1..].clone()))
+    }
+    .Some(vars)
+}

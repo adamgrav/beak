@@ -1,0 +1,284 @@
+/// The commits: all of them or those that changed one file, what one changed, and which one the line
+/// with the caret is from.
+namespace beak
+
+priv const BLAME_H: f32 = 26.0
+priv const LANE_W: f32 = 12.0
+/// Further lanes are drawn over the last one.
+priv const LANES: u64 = 8
+
+/// A commit shown in place of the changes.
+pub struct Shown {
+    pub about: repo.Commit
+    /// How many other files it changed.
+    pub more: u64
+    pub changes: Vec<repo.Change>
+    pub diffs: Vec<diffs.FileDiff>
+}
+
+/// Which commit the lines of the open file are from.
+pub struct Blames {
+    pub on: bool = false
+    /// The file that was asked about last, what it held on disk, and the last commit then.
+    path: str = ""
+    disk: str = ""
+    head: str = ""
+    /// What Git said about it, if it had anything to say.
+    found: Option<repo.Blame> = .None
+    /// The file that `found` is about.
+    of: str = ""
+}
+
+/// The commits that are listed: those of one file, or all.
+pub fn Window.commits(s: Window) -> view repo.Graph { match s.history { .Some(h) => h.graph, .None => s.source.graph } }
+
+/// Shows what a commit changed, or the working tree again if it is shown already.
+pub fn Window.show_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine } {
+    if s.commit is .Some(c) && c.about.id == id { s.close_commit(); return }
+    let path: Option<str> = match s.history { .Some(h) => h.path_at(id), .None => .None }
+    s.ask_for_commit(id, path, mut tx)
+}
+
+/// Has the diff show what a commit changed, or only what it did to the file at `path`.
+pub fn Window.ask_for_commit(mut s: Window, id: str, path: Option<str>, mut tx: Tx) {
+    s.commit_path = path.clone()
+    s.commit_asked = true
+    tx.wish(.Ask { question: .Commit { root: s.edits.root.clone(), id: id.clone() } })
+}
+
+pub fn Window.commit_read(mut s: Window, move about: repo.Commit, move changes: Vec<repo.Change>, move diffs: Vec<Diff>) needs { Machine } {
+    if !s.commit_asked { return }
+    s.commit_asked = false
+    let out = Shown { about, more: 0, changes: [], diffs: [] }
+    for i in 0..changes.len() {
+        if s.commit_path is .Some(path) && changes[i].path != path { out.more += 1; continue }
+        out.changes.push(changes[i].clone())
+        out.diffs.push(diffs[i].file.clone())
+    }
+    s.commit = .Some(out)
+    s.fill_diff()
+}
+
+pub fn Window.close_commit(mut s: Window) needs { Machine } {
+    s.commit_asked = false
+    if std.mem.take(mut s.commit) is .Some(_) { s.fill_diff() }
+}
+
+/// Lists the commits that changed the file at `path`, and shows the last one.
+pub fn Window.open_history(mut s: Window, path: str, mut tx: Tx) needs { Machine } {
+    if !s.edits.git || s.ask_owner(.Tab { act: .File { what: .History }, path: path.clone() }, mut tx) { return }
+    s.sidebar_open = true
+    s.source.graph_open = true
+    s.show(.Changes, mut tx)
+    // From the last commit on, wherever the list of all of them was.
+    s.source.commits.to_top()
+    s.ask_for_history(path, mut tx)
+}
+
+priv fn Window.ask_for_history(mut s: Window, path: str, mut tx: Tx) {
+    s.history_asked = true
+    tx.wish(.Ask { question: .History { root: s.edits.root.clone(), path: path.clone() } })
+}
+
+/// There are new commits, perhaps of the file whose history shows.
+pub fn Window.read_history_again(mut s: Window, mut tx: Tx) {
+    s.source.graph = repo.Graph.new(s.log.clone())
+    if s.history is .Some(h) { let path = h.path.clone(); s.ask_for_history(path, mut tx) }
+}
+
+pub fn Window.history_read(mut s: Window, move h: repo.History, mut tx: Tx) needs { Machine } {
+    if !s.history_asked { return }
+    s.history_asked = false
+    if h.graph.log.is_empty() {
+        s.close_history(mut tx)
+        s.notice("No history", "No commit has ${h.path} yet.")
+        return
+    }
+    let again = s.history is .Some(old) && old.path == h.path
+    if !again { s.ask_for_commit(h.graph.log[0].id.clone(), .Some(h.names[0].clone()), mut tx) }
+    s.history = .Some(h)
+}
+
+pub fn Window.close_history(mut s: Window, mut _tx: Tx) needs { Machine } {
+    s.history_asked = false
+    if std.mem.take(mut s.history) is .Some(_) { s.close_commit() }
+}
+
+/// Shows the commit that a line is from.
+pub fn Window.go_to_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine } {
+    if s.ask_owner(.Commit { id: id.clone() }, mut tx) { return }
+    s.history_asked = false
+    s.history = .None
+    s.show(.Changes, mut tx)
+    s.ask_for_commit(id, .None, mut tx)
+}
+
+/// Asks which commit the lines of the open file are from, if that is to show and isn't known.
+pub fn Window.ask_blame(mut s: Window, mut tx: Tx) {
+    if !s.blame.on || !s.edits.git || s.screen is .Changes { return }
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    let path = s.pane.open[i].path.clone()
+    let head = if s.log.is_empty() { "" } else { s.log[0].id.clone() }
+    let same = s.blame.path == path && s.blame.head == head && match s.edits.disk(path) { .Some(disk) => s.blame.disk == disk, .None => s.blame.disk.is_empty() }
+    if same || !s.lists(path) { return }
+    s.blame.disk = match s.edits.disk(path) { .Some(disk) => disk.to_owned(), .None => "" }
+    s.blame.path = path.clone()
+    s.blame.head = head
+    tx.wish(.Ask { question: .Blame { root: s.edits.root.clone(), path } })
+}
+
+pub fn Window.blame_read(mut s: Window, move found: Option<repo.Blame>) {
+    s.blame.of = s.blame.path.clone()
+    s.blame.found = found
+}
+
+/// How much of a side the line below its text takes.
+pub fn Window.blame_h(s: Window, p: Pane, b: Buffer) -> f32 { if s.blames(p.id, b.path) { BLAME_H } else { 0.0 } }
+priv fn Window.blames(s: Window, side: u64, path: str) -> bool { s.blame.on && s.edits.git && side == s.pane.id && s.lists(path) }
+
+/// The commit that the line with the caret is from.
+priv fn Window.blamed(s: Window, b: Buffer) -> Option<view repo.Commit> from { s } {
+    let .Some(blame) = s.blame.found else { return .None }
+    let then = blame.text.replace("\r\n", "\n")
+    let now = b.edit.text.all()
+    // Git ends the last line, which the file may not.
+    if then.ends_with("\n") && !now.ends_with("\n") { then = then[..then.len() - 1].clone() }
+    let line = repo.line_before(then, now, b.edit.caret().focus)?
+    if line >= blame.lines.len() { return .None }
+    let commit = blame.lines[line]?
+    blame.commits.get_view(commit.to_u64())
+}
+
+/// Says below the open file who wrote the line with the caret, when and why.
+pub fn Window.draw_blame(s: Window, mut v: ui.View<What>, side: u64, b: Buffer, w: f32) {
+    if !s.blames(side, b.path) { return }
+    let font = kit.face(13.0)
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("blame", ui.Box { w: .Fixed(w), h: .Fixed(BLAME_H), gap: 6.0, align: .Center, style }) { mut v =>
+        // The room for it, at least.
+        if s.blame.of != b.path { return }
+        let .Some(c) = s.blamed(b) else { words(mut v, "none", "Not committed yet", kit.MUTED, font); return }
+        v.stack("icon", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, 14.0, kit.rgb(kit.MUTED)) }
+        let who = "${c.author}, ${repo.ago(s.clock - c.time)}"
+        words(mut v, "who", who, kit.MUTED, font)
+        let room = w - 24.0 - 14.0 - v.measure_text(who, font) - v.measure_text("File history", font) - 24.0 - 24.0
+        widgets.link(mut v, "commit", kit.cut(mut v, c.subject, room, font), 13.0, kit.TEXT, kit.SEPARATOR, .Commit { id: c.id.clone() })
+        v.space()
+        widgets.link(mut v, "history", "File history", 13.0, kit.TEXT, kit.SEPARATOR, .History { path: b.path.clone() })
+    }
+}
+
+pub fn Window.on_commits(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
+    let .Some(p) = s.source.commits.handle(e) else { return }
+    if p.right || !(p.row is .Some(_)) { return }
+    let id = s.commits().log[p.row ?? 0].id.clone()
+    s.show_commit(id, mut tx)
+}
+
+pub fn Window.draw_commits(s: Window, mut v: ui.View<What>) {
+    v.scope("graph", |move e: widgets.ListEvent| -> What { .List { on: .Commits, e } }, |mut v| {
+        s.source.commits.draw(mut v, "commits", "Commits") { mut v, i, y => s.draw_commit(mut v, i, y) }
+    })
+}
+
+priv fn lane_color(lane: u64) -> u32 { [kit.MODIFIED, kit.RENAMED, kit.ADDED, 0xd568ea, 0xff855e, 0x68cdf2][lane % 6] }
+
+priv fn Window.draw_commit(s: Window, mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+    let graph = s.commits()
+    let c = graph.log[i]
+    let row = graph.rows[i]
+    let w = s.source.commits.scroll.w
+    let h = s.source.commits.row_h
+    let on = s.commit is .Some(shown) && shown.about.id == c.id
+    if on { kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, 0.6, kit.PANEL), 6.0) } else if s.source.commits.over == .Some(i) { kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, 0.35, kit.PANEL), 6.0) }
+    let head = c.refs.any { r => r.kind is .Head }
+    draw_lanes(mut v, row, head, 4.0, y, h)
+    let widest = row.lane
+    for l in row.lines { widest = std.num.max(widest, std.num.max(l.from, l.to)) }
+    let x = 4.0 + (std.num.min(widest, LANES - 1) + 1).to_f32() * LANE_W + 2.0 + 6.0
+    let right = w - 8.0
+    let small = kit.face(11.0)
+    let age = repo.ago(s.clock - c.time)
+    let wide = v.measure_text(age, small)
+    kit.put(mut v, age, right - wide, y, wide + 2.0, h, kit.rgb(kit.MUTED), small)
+    right -= wide + 6.0
+    // The last one stands next to the age.
+    let k = c.refs.len()
+    while k > 0 {
+        k -= 1
+        let tint: u32 = match c.refs[k].kind { .Head => kit.MODIFIED, .Branch => kit.ADDED, .Remote => 0x9d6afb, .Tag => kit.RENAMED }
+        let name = kit.cut(mut v, c.refs[k].name, 80.0, small)
+        let chip = v.measure_text(name, small) + 10.0
+        kit.fill(mut v, right - chip, y + 4.0, chip, 16.0, kit.mix(tint, 0.2, kit.PANEL), 4.0)
+        kit.put(mut v, name, right - chip + 5.0, y + 4.0, chip, 16.0, kit.rgb(tint), small)
+        right -= chip + 6.0
+    }
+    let font = kit.face(13.0)
+    if right > x { kit.put(mut v, kit.cut(mut v, c.subject, right - x, font), x, y, right - x, h, kit.rgb(if on || head { kit.TEXT } else { kit.MUTED }), font) }
+}
+
+/// The lines that run through a row, and the dot of its commit.
+priv fn draw_lanes(mut v: ui.View<widgets.ListEvent>, row: repo.GraphRow, hollow: bool, x: f32, y: f32, h: f32) {
+    let middle = h / 2.0
+    for l in row.lines {
+        let (top, bottom, own): (f32, f32, u64) = match l.half { .Top => (0.0, middle, l.from), .Bottom => (middle, h, l.to), .Whole => (0.0, h, l.from) }
+        let (from, to) = (lane_x(x, l.from), lane_x(x, l.to))
+        let color = kit.rgb(lane_color(own))
+        if from == to { kit.fill(mut v, from - 0.75, y + top, 1.5, bottom - top, color); continue }
+        curve(mut v, (from, y + top), (to, y + bottom), (lane_x(x, row.lane), y + middle), color)
+    }
+    let at = lane_x(x, row.lane)
+    kit.fill(mut v, at - 4.0, y + middle - 4.0, 8.0, 8.0, kit.rgb(lane_color(row.lane)), 4.0)
+    if hollow { kit.fill(mut v, at - 2.25, y + middle - 2.25, 4.5, 4.5, kit.rgb(kit.BG), 2.25) }
+}
+
+priv fn lane_x(x: f32, lane: u64) -> f32 { x + std.num.min(lane, LANES - 1).to_f32() * LANE_W + LANE_W / 2.0 + 0.5 }
+
+priv const STEPS: u64 = 10
+
+/// A curve from `a` down to `b`, upright at both ends, which leaves out what is within the dot at
+/// `dot`.
+priv fn curve(mut v: ui.View<widgets.ListEvent>, a: (f32, f32), b: (f32, f32), dot: (f32, f32), color: ui.Color) {
+    let points: Vec<(f32, f32)> = []
+    for i in 0..STEPS + 1 {
+        let t = i.to_f32() / STEPS.to_f32()
+        let across = t * t * (3.0 - 2.0 * t)
+        points.push((a.0 + (b.0 - a.0) * across, a.1 + (b.1 - a.1) * t))
+    }
+    let sides: Vec<(f32, f32)> = []
+    for i in 0..STEPS + 1 {
+        let (p, q) = (points[if i > 0 { i - 1 } else { 0 }], points[std.num.min(i + 1, STEPS)])
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1)
+        let length = (dx * dx + dy * dy).sqrt()
+        sides.push((-dy / length * 0.75, dx / length * 0.75))
+    }
+    for i in 0..STEPS {
+        let (p, q, m, n) = (points[i], points[i + 1], sides[i], sides[i + 1])
+        let (dx, dy) = ((p.0 + q.0) / 2.0 - dot.0, (p.1 + q.1) / 2.0 - dot.1)
+        if dx * dx + dy * dy < 9.0 { continue }
+        v.tri(ui.engine.tri_solid(p.0 + m.0, p.1 + m.1, q.0 + n.0, q.1 + n.1, q.0 - n.0, q.1 - n.1, color, 1.0, ui.engine.NO_CLIP, 0))
+        v.tri(ui.engine.tri_solid(p.0 + m.0, p.1 + m.1, q.0 - n.0, q.1 - n.1, p.0 - m.0, p.1 - m.1, color, 1.0, ui.engine.NO_CLIP, 0))
+    }
+}
+
+/// How high what stands above the diff of a commit is.
+pub const COMMIT_H: f32 = 36.0
+
+pub fn Window.draw_commit_bar(s: Window, mut v: ui.View<What>, w: f32) {
+    let .Some(shown) = s.commit else { return }
+    let font = kit.face(13.0)
+    let count = shown.changes.len()
+    let id = shown.about.id[..std.num.min(shown.about.id.len(), 10)].clone()
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(16.0, 0.0) })
+    v.row("commit", ui.Box { w: .Fixed(w), h: .Fixed(COMMIT_H), gap: 10.0, align: .Center, style }) { mut v =>
+        let about = "${shown.about.author}  ·  $id  ·  $count ${if count == 1 { "file" } else { "files" }}"
+        let more = if shown.more == 1 { "Show 1 more file" } else { "Show ${shown.more} more files" }
+        let room = w - 32.0 - 20.0 - 40.0 - v.measure_text(about, font) - if shown.more > 0 { v.measure_text(more, font) + 22.0 } else { 0.0 }
+        words(mut v, "subject", kit.cut(mut v, shown.about.subject, room, kit.strong(13.0)), kit.TEXT, kit.strong(13.0))
+        words(mut v, "about", about, kit.MUTED, font)
+        if shown.more > 0 { widgets.link(mut v, "more", more, 13.0, kit.TEXT, kit.SEPARATOR, .Press { what: .WholeCommit }) }
+        v.space()
+        widgets.icon_button(mut v, "back", .Close, "Back to changes", widgets.Face {}, .Press { what: .CloseCommit })
+    }
+}

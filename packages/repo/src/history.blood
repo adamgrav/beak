@@ -1,0 +1,68 @@
+/// The commits that changed one file, and which commit a line is from.
+namespace repo
+
+/// How many commits of a file show.
+const FILE_COMMITS: u64 = 500
+
+@derive(Eq)
+pub struct History {
+    pub path: str
+    pub graph: Graph
+    /// What the file was called in each commit.
+    pub names: Vec<str>
+}
+
+pub fn History.read(root: str, path: str) -> History needs { std.sys.Process, Shell } fails { Fault } {
+    let log: Vec<Commit> = []
+    let names: Vec<str> = []
+    for c in move file_log(root, path, FILE_COMMITS)? {
+        let FileCommit { commit, name } = move c
+        log.push(commit)
+        names.push(name)
+    }
+    History { path: path.clone(), graph: Graph.in_line(move log), names }
+}
+
+/// What the file was called in the commit `id`.
+pub fn History.path_at(h: History, id: str) -> Option<str> {
+    for i in 0..h.graph.log.len() { if h.graph.log[i].id == id { return .Some(h.names[i].clone()) } }
+    .None
+}
+
+/// What differs between two texts: where in `from`, and what is there in `to` instead.
+pub fn difference(from: str, to: str) -> (Span, view str) {
+    let shorter = std.num.min(from.len, to.len)
+    let start = std.bytes.common_prefix_len(from, to)
+    // Not in the middle of a character, on either side.
+    while !(from.is_char_boundary(start) && to.is_char_boundary(start)) { start -= 1 }
+    let same = 0u64
+    while start + same < shorter && from.byte(from.len - 1 - same) == to.byte(to.len - 1 - same) { same += 1 }
+    while !(from.is_char_boundary(from.len - same) && to.is_char_boundary(to.len - same)) { same -= 1 }
+    (Span { start, end: from.len - same }, to[start..to.len - same])
+}
+
+/// Where the line of `now` with the byte `at` is in `then`, which is what the text was before some
+/// part of it was edited: a number from 0. None if that line was edited itself.
+pub fn line_before(then: str, now: str, at: u64) -> Option<u64> {
+    let (gone, new) = difference(then, now)
+    let (from, to) = (gone.start, gone.start + new.len)
+    let start = line_start(now, at)
+    let end = line_end(now, at)
+    if then == now || end < from { return .Some(std.bytes.count_byte(now[..at], '\n')) }
+    if start >= to && (start > to || now[..start].ends_with("\n")) {
+        // As many lines from the end as before.
+        let (all, below) = (std.bytes.count_byte(then, '\n'), std.bytes.count_byte(now[start..], '\n'))
+        return if below <= all { .Some(all - below) } else { .None }
+    }
+    .None
+}
+
+/// Where the line with the byte `at` starts.
+fn line_start(text: str, at: u64) -> u64 {
+    if std.bytes.rfind_byte(text[..at], '\n') is .Some(i) { i + 1 } else { 0 }
+}
+
+/// Where the line with the byte `at` ends, before its line break.
+fn line_end(text: str, at: u64) -> u64 {
+    if std.bytes.find_byte_opt(text[at..], '\n') is .Some(i) { at + i } else { text.len }
+}

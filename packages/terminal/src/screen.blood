@@ -1,0 +1,359 @@
+/// The screen of one terminal: what the program in it wrote, what is selected, and how it looks.
+namespace terminal
+
+/// How long a program may keep its output back, to show it as one.
+priv const TOGETHER_NS: u64 = 150000000
+/// How often a finished picture is taken at most, of those that arrive together.
+priv const MOST_TAKEN: u64 = 8
+/// More than this for the clipboard is not taken.
+priv const MOST_COPIED: u64 = 64 * 1024 * 1024
+/// How many titles are put away at most.
+priv const MOST_TITLES: u64 = 4096
+
+@derive(Eq, Show, Copy)
+pub struct Size { pub columns: u64, pub lines: u64 }
+
+/// As large as programs are told that a cell is, for those that draw pictures.
+pub const CELL_W: u64 = 8
+pub const CELL_H: u64 = 17
+
+pub struct Screen {
+    t: vt.Terminal
+    pub size: Size
+    /// How it looks, kept up to date by `refresh`.
+    pub picture: Picture = Picture {}
+    selection: Option<Selection> = .None
+    /// The text that is selected where text doesn't scroll away but is replaced.
+    kept: str = ""
+    /// The start of a sequence whose end has not arrived.
+    held: Vec<u8> = []
+    /// Text for the clipboard that has not arrived whole.
+    copying: Option<Vec<u8>> = .None
+    /// What the program calls itself, if it said so.
+    named: str = ""
+    titles: Vec<str> = []
+    /// The picture is no longer true.
+    stale: bool = true
+    /// How many pictures were taken of what was finished, while the program goes on.
+    taken: u64 = 0
+    /// Since when output is kept back.
+    since: Option<u64> = .None
+    solid: bool = false
+    events: Vec<vt.Event> = []
+}
+
+/// What came of a program's output, besides what is on the screen.
+pub struct Outcome {
+    /// To be sent back to it.
+    pub replies: str = ""
+    /// Its new name.
+    pub title: Option<str> = .None
+    /// What it put on the clipboard.
+    pub copied: Option<str> = .None
+}
+
+pub fn Screen.new(size: Size) -> Screen {
+    let config = vt.Config { size: vt.GridSize.new(size.lines, size.columns), scrollback: .Lines(10000) }
+    let t = vt.Terminal.with_config(config)
+    t.modes.grapheme_cluster = false
+    t.set_palette(palette())
+    t.resize_with_pixels(config.size, pixels(size))
+    Screen { t: move t, size }
+}
+
+priv fn pixels(size: Size) -> Option<vt.PixelSize> {
+    .Some(vt.PixelSize { width: (size.columns * CELL_W).to_u32(), height: (size.lines * CELL_H).to_u32() })
+}
+
+pub fn Screen.modes(s: Screen) -> vt.Modes { s.t.modes }
+
+/// Takes in what the program wrote, at the time `now` in nanoseconds.
+pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64, mut out: Outcome) {
+    if s.held.len() > 0 {
+        let all = std.mem.take(mut s.held)
+        for b in bytes { all.push(b) }
+        s.follow(all.view_of(), now, mut out)
+    } else {
+        s.follow(bytes, now, mut out)
+    }
+    s.stale = true
+}
+
+priv fn Screen.follow(mut s: Screen, bytes: [u8], now: u64, mut out: Outcome) {
+    // Up to where the emulator has got.
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        if s.copying is .Some(_) {
+            at = s.gather(bytes, at, mut out)
+            from = at
+            continue
+        }
+        at = std.bytes.find_byte(bytes, at, bytes.len, ESC)
+        if at == bytes.len { break }
+        let found = seen(bytes[at..])
+        if found is .Plain { len } {
+            at += len
+            continue
+        }
+        if found is .Change { len, what: _ } {
+            if s.selection is .None {
+                at += len
+                continue
+            }
+        }
+        s.write(bytes[from..at], mut out)
+        from = at
+        match found {
+            .Plain { len: _ } => {}
+            .Unfinished => {
+                for b in bytes[at..] { s.held.push(b) }
+                return
+            }
+            .Dropped { len } => { at += len; from = at }
+            .Reset { len } => {
+                at += len
+                s.write(bytes[from..at], mut out)
+                from = at
+                s.t.modes.grapheme_cluster = false
+                s.selection = .None
+                s.titles.clear()
+            }
+            .Clipboard { len } => { at += len; from = at; s.copying = .Some([]) }
+            .Clear { len } => {
+                if s.t.modes.screen is .Primary { scroll_out(mut s.t) }
+                s.selection = .None
+                at += len
+            }
+            .Change { len, what } => {
+                at += len
+                let was = s.t.modes.screen
+                if s.loses(what) { s.selection = .None }
+                s.write(bytes[from..at], mut out)
+                from = at
+                if s.t.modes.screen != was { s.selection = .None }
+            }
+            .KeepTitle { len } => {
+                at += len
+                from = at
+                if s.titles.len() < MOST_TITLES { s.titles.push(s.named.clone()) }
+            }
+            .BackTitle { len } => {
+                at += len
+                from = at
+                if (try s.titles.pop()) is .Ok(title) {
+                    s.named = title.clone()
+                    out.title = .Some(title)
+                }
+            }
+            .Together { len } => {
+                // What is finished may be shown while the program works on what comes next.
+                if !s.t.modes.sync_output && s.taken < MOST_TAKEN {
+                    s.look()
+                    s.taken += 1
+                }
+                at += len
+                s.since = .Some(now)
+            }
+        }
+    }
+    s.write(bytes[from..], mut out)
+}
+
+/// Gives `bytes` to the emulator, and takes what it has to say.
+priv fn Screen.write(mut s: Screen, bytes: [u8], mut out: Outcome) {
+    if bytes.len == 0 { return }
+    s.t.feed(bytes)
+    if s.t.sink.events.len() == 0 { return }
+    s.t.drain_events(mut s.events)
+    for e in s.events {
+        match e {
+            .Reply(reply) => if answer(reply.view_of()) is .Some(text) { out.replies.push(text) }
+            .Title(title) => { s.named = title.clone(); out.title = .Some(title.clone()) }
+            _ => {}
+        }
+    }
+}
+
+/// Takes text for the clipboard from `at` on. Returns where it goes on after that.
+priv fn Screen.gather(mut s: Screen, bytes: [u8], from: u64, mut out: Outcome) -> u64 {
+    let .Some(text) = std.mem.take(mut s.copying) else { return from }
+    let end = std.bytes.find_byte2(bytes, from, bytes.len, 7, ESC)
+    for b in bytes[from..end] { if text.len() < MOST_COPIED { text.push(b) } }
+    if end == bytes.len {
+        s.copying = .Some(move text)
+        return end
+    }
+    if clipboard_text(text.view_of()) is .Some(copied) { out.copied = .Some(copied) }
+    // The other end is `ESC \`, which means nothing by itself.
+    if bytes[end] == 7 { end + 1 } else { end }
+}
+
+/// What `c;` and Base64 stand for. A program may set the clipboard, but not read it.
+fn clipboard_text(said: [u8]) -> Option<str> {
+    let colon = std.bytes.find_byte(said, 0, said.len, 59)
+    if colon == said.len { return .None }
+    if colon > 0 && said[0] != 99 && said[0] != 112 && said[0] != 115 { return .None }
+    let .Ok(bytes) = (try std.enc.base64_decode_vec(said[colon + 1..], .Standard)) else { return .None }
+    match (try std.text.from_utf8(bytes)) { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+/// Whether a selection goes over what is about to be erased.
+priv fn Screen.loses(s: Screen, what: Change) -> bool {
+    let .Some(selected) = s.selection else { return false }
+    let screen = active(s.t)
+    let all = extent(screen)
+    let line = screen.evicted_rows + screen.live_abs_row(screen.cursor.row)
+    match what {
+        .Below => selected.touches(line, all.end)
+        .Above => selected.touches(all.first, line + 1)
+        .Lines => selected.touches(line, line + 1)
+        .History => selected.touches(all.first, all.first + screen.scrollback_len())
+        .Mode => false
+    }
+}
+
+/// Moves what is on the screen up into what can be scrolled back to, before it is cleared.
+priv fn scroll_out(mut t: vt.Terminal) {
+    let lines = t.primary.rows
+    while lines > 0 && is_blank(t.primary, t.primary.evicted_rows + t.primary.live_abs_row(lines - 1)) { lines -= 1 }
+    if lines == 0 { return }
+    let modes = t.modes
+    let cursor = t.primary.cursor
+    let style = t.primary.style
+    let (top, bottom) = (t.primary.scroll_top, t.primary.scroll_bottom)
+    t.modes.origin = false
+    t.modes.left_right_margin = false
+    t.primary.scroll_top = 0
+    t.primary.scroll_bottom = t.primary.rows - 1
+    t.primary.style = vt.Style.default()
+    t.primary.cursor = vt.Cursor { row: t.primary.rows - 1, col: 0, pending_wrap: false, ..cursor }
+    t.primary.invalidate_row_cache()
+    t.primary.invalidate_style_cache()
+    for _ in 0..lines { t.feed_str("\n") }
+    t.modes = modes
+    t.primary.scroll_top = top
+    t.primary.scroll_bottom = bottom
+    t.primary.style = style
+    t.primary.cursor = cursor
+    t.primary.invalidate_row_cache()
+    t.primary.invalidate_style_cache()
+}
+
+/// Whether nothing would be seen of a line, nor of what is behind it.
+priv fn is_blank(s: vt.Screen, line: u64) -> bool {
+    let page = page_of(s, line)
+    for raw in cells_of(s, line) {
+        if raw == 0 { continue }
+        let cell = vt.Cell.from_raw(raw)
+        if cell.tag_bits() != vt.TAG_CODEPOINT || is_spacer(raw) || char_of(page, raw) != 32 { return false }
+        if !page.styles.get(cell.style_id()).is_default() { return false }
+    }
+    true
+}
+
+pub fn Screen.resize(mut s: Screen, size: Size) {
+    if size == s.size { return }
+    if size.columns != s.size.columns || s.t.is_alt_screen() { s.selection = .None }
+    s.size = size
+    s.t.resize_with_pixels(vt.GridSize.new(size.lines, size.columns), pixels(size))
+    s.stale = true
+}
+
+/// The cell in `line` of what is shown.
+pub fn Screen.place(s: Screen, column: u64, line: u64) -> Place { Place { line: top_line(active(s.t)) + line, column } }
+
+pub fn Screen.select(mut s: Screen, unit: Unit, edge: Edge) {
+    s.set(.Some(Selection.at(unit, edge)))
+}
+
+/// Selects up to `edge`, if anything is being selected.
+pub fn Screen.extend(mut s: Screen, edge: Edge) {
+    if s.selection is .Some(old) { s.set(.Some(Selection { to: edge, ..old })) }
+}
+
+/// Lets go of a selection of nothing.
+pub fn Screen.settle(mut s: Screen) {
+    if s.selection is .Some(old) { if old.is_empty() { s.set(.None) } }
+}
+
+pub fn Screen.select_all(mut s: Screen) {
+    let all = extent(active(s.t))
+    s.set(.Some(Selection {
+        unit: .Characters
+        from: Edge { at: Place { line: all.first, column: 0 }, right: false }
+        to: Edge { at: Place { line: all.end - 1, column: s.size.columns - 1 }, right: true }
+    }))
+}
+
+pub fn Screen.unselect(mut s: Screen) { if s.selection is .Some(_) { s.set(.None) } }
+
+priv fn Screen.set(mut s: Screen, selection: Option<Selection>) {
+    s.selection = selection
+    s.kept = if s.t.is_alt_screen() { s.selected() } else { "" }
+    s.stale = true
+}
+
+/// The text that is selected, or nothing.
+pub fn Screen.selected(s: Screen) -> str {
+    match s.selection { .Some(selected) => selected.text(active(s.t)), .None => "" }
+}
+
+/// Goes `lines` up into what has scrolled away, or down.
+pub fn Screen.scroll(mut s: Screen, lines: i64) { s.go(.Delta(lines)) }
+pub fn Screen.scroll_page(mut s: Screen, up: bool) { s.go(if up { .PageUp } else { .PageDown }) }
+pub fn Screen.scroll_down(mut s: Screen) { s.go(.Bottom) }
+/// How many lines down the end is.
+pub fn Screen.scrolled(s: Screen) -> u64 { s.t.viewport_offset() }
+
+priv fn Screen.go(mut s: Screen, to: vt.ScrollTarget) {
+    let was = s.t.viewport_offset()
+    s.t.scroll(to)
+    if s.t.viewport_offset() != was { s.stale = true }
+}
+
+/// Forgets what has scrolled away.
+pub fn Screen.forget(mut s: Screen) {
+    if s.loses(.History) { s.selection = .None }
+    s.t.clear_scrollback()
+    s.stale = true
+}
+
+/// Whether a block cursor covers what is under it, as it does where the keyboard is.
+pub fn Screen.set_solid(mut s: Screen, solid: bool) {
+    if s.solid != solid { s.solid = solid; s.stale = true }
+}
+
+/// Brings the picture up to date, unless the program is in the middle of something. Says whether
+/// anything has to be drawn.
+pub fn Screen.refresh(mut s: Screen, now: u64) -> bool {
+    if s.t.is_alt_screen() && s.selection is .Some(_) {
+        if s.selected() != s.kept { s.selection = .None }
+    }
+    let shown = s.taken > 0
+    s.taken = 0
+    if !s.stale { return shown }
+    if s.t.modes.sync_output {
+        let since = s.since ?? now
+        if now < since + TOGETHER_NS {
+            s.since = .Some(since)
+            return shown
+        }
+        s.t.modes.sync_output = false
+    }
+    s.since = .None
+    s.look()
+    s.stale = false
+    true
+}
+
+priv fn Screen.look(mut s: Screen) {
+    let range: Option<Range> = match s.selection { .Some(selected) => selected.range(active(s.t)), .None => .None }
+    s.picture.take(s.t, range, s.solid)
+}
+
+/// When to call `refresh` again even if nothing more arrives.
+pub fn Screen.due(s: Screen) -> Option<u64> {
+    if !s.stale || !s.t.modes.sync_output { return .None }
+    match s.since { .Some(since) => .Some(since + TOGETHER_NS), .None => .None }
+}

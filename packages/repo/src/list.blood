@@ -1,0 +1,71 @@
+/// The files of a folder.
+namespace repo
+
+/// How many files of a folder outside Git are listed. Nothing says there which are of no
+/// interest, and it may be a whole disk.
+pub const FOLDER_LIMIT: u64 = 20_000
+
+/// Every file on disk, sorted by path: tracked and untracked ones, but not ignored ones, in a
+/// Git repository, or all in another folder, up to [[FOLDER_LIMIT]].
+pub fn files(root: str, git: bool) -> Vec<str> needs { Machine } fails { Fault } {
+    if !git { return folder_files(root)? }
+    let gone = listed(root, ["--deleted"])?
+    let all = listed(root, ["--cached", "--others", "--exclude-standard"])?
+    if gone.is_empty() { return all }
+    let next: u64 = 0
+    all.retain { path =>
+        while next < gone.len() && gone[next] < path { next += 1 }
+        next == gone.len() || gone[next] != path
+    }
+    all
+}
+
+/// What `git ls-files` lists, sorted and each once.
+priv fn listed(root: str, args: [str]) -> Vec<str> needs { std.sys.Process, Shell } fails { Fault } {
+    let all: Vec<str> = ["ls-files", "-z"]
+    for a in args { all.push(a.clone()) }
+    let out = lossy(output(root, all)?)
+    let paths = std.text.split(out, "\0")
+    paths.retain { p => !p.is_empty() }
+    // Git gives each kind in order, so there is mostly nothing to do.
+    if !in_order(paths) {
+        paths.sort_unstable()
+        paths.dedup()
+    }
+    paths
+}
+
+/// Whether each of `paths` comes after the one before it.
+priv fn in_order(paths: Vec<str>) -> bool {
+    for i in 1..paths.len() { if !(paths[i - 1] < paths[i]) { return false } }
+    true
+}
+
+/// The files in and under `root`, those nearest to it first when there are too many.
+priv fn folder_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let found: Vec<str> = Vec.new()
+    let folders: Vec<str> = [""]
+    let next: u64 = 0
+    while next < folders.len() && found.len() < FOLDER_LIMIT {
+        let folder = folders[next].clone()
+        next += 1
+        let entries = try { std.sys.Fs.list(std.path.join(root, folder))? } catch {
+            e => {
+                // Some of what is further down may be closed to us.
+                if !folder.is_empty() { continue }
+                fail Fault.io(e)
+            }
+        }
+        for entry in entries {
+            let path = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
+            if entry.kind is .Dir {
+                if entry.name != ".git" { folders.push(path) }
+            } else if entry.name != ".DS_Store" {
+                found.push(path)
+            }
+        }
+    }
+    found.truncate(FOLDER_LIMIT)
+    found.sort_unstable()
+    found
+}

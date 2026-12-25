@@ -1,0 +1,296 @@
+/// A text shown as code: numbers beside the lines, every character in its column, and as wide and
+/// long as it is. Only what shows is drawn.
+namespace editor
+
+/// A place that is marked, such as one that was looked for.
+@derive(Copy)
+pub struct Mark { pub from: u64, pub to: u64, pub color: ui.Color, pub ring: Option<ui.Color> = .None }
+
+/// What stands at the left edge beside some lines, from `first` to `last`. A press on it is told
+/// to the app instead of selecting the line.
+@derive(Copy)
+pub struct Beside { pub first: u64, pub last: u64, pub look: Look }
+@derive(Copy, Eq)
+pub enum Look { Bar { color: u32 }, Dot { color: u32 } }
+
+pub struct Code {
+    pub scroll: kit.Scroll = kit.Scroll {}
+    pub grid: Grid = Grid {}
+    /// The app sets these to have them shown.
+    pub marks: Vec<Mark> = []
+    pub beside: Vec<Beside> = []
+    pub focused: bool = false
+    pub blink: Blink = Blink {}
+    /// How much room there is, with the numbers.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    held: Held = .Nothing
+    /// The lines selected from the numbers, from which on.
+    lines_from: Option<u64> = .None
+    /// Where the pointer is while a button is down, for scrolling at the edges.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    composing: str = ""
+    composing_at: u64 = 0
+    brackets: Option<(u64, u64)> = .None
+    /// The text and the caret that the brackets are of.
+    seen: Option<(u64, u64)> = .None
+}
+
+/// What an event did.
+pub struct Outcome {
+    pub did: Did
+    /// The text is another.
+    pub changed: bool
+    /// A press on something in `beside`, at this line.
+    pub pressed: Option<u64> = .None
+    /// The button is held past the edge: call `tick` again soon.
+    pub again: bool = false
+}
+
+pub const PAD_Y: f32 = 8.0
+pub const PAD_X: f32 = 10.0
+
+/// How wide the numbers and the room around them are.
+pub fn Code.gutter(c: Code, e: Edit) -> f32 {
+    let digits: u64 = 1
+    let n = e.text.lines()
+    while n >= 10 {
+        n /= 10
+        digits += 1
+    }
+    (std.num.max(digits, 2).to_f32() * c.grid.code.char_w + PAD_X * 2.0).round()
+}
+
+/// Takes in how much room there is. To be called whenever that or the text was changed other than
+/// by an event.
+pub fn Code.fit(mut c: Code, e: Edit, w: f32, h: f32) {
+    c.w = w
+    c.h = h
+    c.keep(e)
+}
+
+priv fn Code.keep(mut c: Code, e: Edit) {
+    let code = c.grid.code
+    c.scroll.fit(std.num.max(c.w - c.gutter(e), 0.0), c.h, e.text.widest().to_f32() * code.char_w + PAD_X * 2.0, e.text.lines().to_f32() * code.line_h + PAD_Y * 2.0)
+    let caret = e.caret().focus
+    if c.seen != .Some((e.rev(), caret)) {
+        c.seen = .Some((e.rev(), caret))
+        c.brackets = if e.has_selection() { .None } else { e.text.brackets(caret) }
+    }
+    let (first, end) = c.lines(e)
+    for i in first..end { c.grid.measure(e.text.line(i)) }
+}
+
+/// Finds out how wide the writing is that no grid fits. The app's loop calls this after events.
+pub fn Code.settle(mut c: Code) needs { ui.WindowHost } { let _ = c.grid.ruler.settle() }
+
+/// The first and one past the last of the lines that show.
+pub fn Code.lines(c: Code, e: Edit) -> (u64, u64) {
+    let h = c.grid.code.line_h
+    let first = std.num.min((std.num.max(c.scroll.y - PAD_Y, 0.0) / h).to_u64(), e.text.lines())
+    (first, std.num.min(((c.scroll.y + c.h - PAD_Y) / h).ceil().to_u64(), e.text.lines()))
+}
+
+/// Where a place is, from the top left corner of the view.
+pub fn Code.place(c: Code, e: Edit, at: u64) -> (f32, f32) {
+    let line = e.text.line_of(at)
+    let x = c.grid.column(e.text.line(line), at - e.text.line_start(line)) * c.grid.code.char_w
+    (c.gutter(e) + PAD_X + x - c.scroll.x, PAD_Y + line.to_f32() * c.grid.code.line_h - c.scroll.y)
+}
+
+/// The caret's rectangle in the view, which is where an input method shows its choices.
+pub fn Code.caret_rect(c: Code, e: Edit) -> ui.Rect {
+    let (x, y) = c.place(e, e.caret().focus)
+    ui.Rect.new(x, y, 1.5, c.grid.code.line_h)
+}
+
+/// The place nearest to a point of the view, and the character under it.
+pub fn Code.hit(c: Code, e: Edit, x: f32, y: f32) -> (u64, u64) {
+    let row = (y + c.scroll.y - PAD_Y) / c.grid.code.line_h
+    if row < 0.0 { return (0, 0) }
+    if row >= e.text.lines().to_f32() { return (e.text.len(), e.text.len()) }
+    let line = row.to_u64()
+    let s = e.text.line(line)
+    let start = e.text.line_start(line)
+    let col = (x - c.gutter(e) - PAD_X + c.scroll.x) / c.grid.code.char_w
+    let at = c.grid.at_column(s, col)
+    let under = if at > 0 && c.grid.column(s, at) > col && !(at < s.len && c.grid.column(s, at) > c.grid.column(s, s.len)) { std.text.prev_grapheme(s, at) } else { at }
+    (start + at, start + under)
+}
+
+/// Shows the caret, going no further than is needed.
+pub fn Code.reveal(mut c: Code, e: Edit) {
+    let code = c.grid.code
+    let (x, y) = c.place(e, e.caret().focus)
+    let gutter = c.gutter(e)
+    // The first and the last line show with the room beyond them.
+    let line = e.text.line_of(e.caret().focus)
+    let top = if line == 0 { y - PAD_Y } else { y }
+    let bottom = y + code.line_h + if line + 1 == e.text.lines() { PAD_Y } else { 0.0 }
+    let dy = if top < 0.0 { top } else if bottom > c.h { bottom - c.h } else { 0.0 }
+    let room = c.w - PAD_X - kit.BAR_W
+    let dx = if x < gutter + PAD_X { x - gutter - PAD_X - code.char_w * 4.0 } else if x > room { x - room + code.char_w * 4.0 } else { 0.0 }
+    if dx != 0.0 || dy != 0.0 { let _ = c.scroll.by(dx, dy) }
+    c.keep(e)
+}
+
+/// Shows a range in the middle if it is out of sight, or too near the top, where the find bar may
+/// cover it.
+pub fn Code.reveal_range(mut c: Code, e: Edit, from: u64, to: u64) {
+    let code = c.grid.code
+    let y = e.text.line_of(from).to_f32() * code.line_h
+    let top = c.scroll.y
+    let margin = 2.0 * code.line_h
+    if y < top + margin && top > 0.0 || y + margin > top + c.h { top = std.num.max(y - c.h / 2.0, 0.0) }
+    let line = e.text.line_of(to)
+    let right = c.grid.column(e.text.line(line), to - e.text.line_start(line)) * code.char_w
+    let room = c.w - c.gutter(e)
+    c.keep(e)
+    let _ = c.scroll.to(if right + 80.0 > room { right + 160.0 - room } else { 0.0 }, top)
+    c.keep(e)
+}
+
+/// Whether an event is for the text. The rest is left to the app, such as its own shortcuts and
+/// a pointer that only passes over.
+pub fn Code.wants(c: Code, e: Edit, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, clicks: _ } => button == .Left
+        .Move => !(c.held is .Nothing) || c.lines_from is .Some(_) || c.scroll.is_held() || !c.scroll.near || c.scroll.over != c.over_bar(ev.x)
+        .Key { key, repeat: _ } => !c.composing.is_empty() || e.takes(key, ev.mods)
+        .KeyUp { key: _ } | .Mods => false
+        .Leave => c.scroll.near
+        _ => true
+    }
+}
+priv fn Code.over_bar(c: Code, x: f32) -> bool { x >= c.w - kit.BAR_W && x <= c.w && c.scroll.most_y() > 0.0 }
+
+/// Does what an event asks for. The window must be drawn again after it.
+pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
+    let was = e.rev()
+    let out = Outcome { did: Did {}, changed: false }
+    let shows = false
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button != .Left { return out }
+            c.blink.touch(ev.time_ns)
+            c.x = ev.x
+            c.y = ev.y
+            if c.scroll.grab(ev.x - (c.w - c.scroll.w), ev.y) { return out }
+            c.end_composing()
+            if ev.x < c.gutter(e) - 1.0 {
+                let (at, _) = c.hit(e, ev.x, ev.y)
+                let line = e.text.line_of(at)
+                if c.is_beside(line) { out.pressed = .Some(line) } else {
+                    c.lines_from = .Some(if ev.mods.shift { e.text.line_of(e.caret().anchor) } else { line })
+                    c.select_lines(mut e, line)
+                }
+            } else {
+                let (at, under) = c.hit(e, ev.x, ev.y)
+                c.held = e.press(at, under, ev.x, ev.y, clicks, ev.mods)
+            }
+        }
+        .Move => {
+            c.scroll.near = true
+            c.scroll.over = c.over_bar(ev.x)
+            c.x = ev.x
+            c.y = ev.y
+            if c.scroll.is_held() { c.scroll.drag(ev.y) } else { out.again = c.follow(mut e) }
+        }
+        .Up { button: _ } => {
+            let (at, _) = c.hit(e, ev.x, ev.y)
+            e.release(std.mem.replace(mut c.held, .Nothing), at, ev.mods)
+            c.lines_from = .None
+            c.scroll.release()
+        }
+        .Cancel => {
+            c.held = .Nothing
+            c.lines_from = .None
+            c.scroll.release()
+        }
+        .Leave => { c.scroll.over = false; c.scroll.near = false }
+        .Wheel { dx, dy, precise: _ } => { let _ = c.scroll.by(dx, dy) }
+        .Key { key, repeat: _ } => {
+            if !c.composing.is_empty() { return out }
+            c.blink.touch(ev.time_ns)
+            let page = std.num.max((c.h / c.grid.code.line_h).to_u64(), 2) - 1
+            out.did = e.key(mut c.grid, key, ev.mods, page)
+            if out.did.pages != 0 { let _ = c.scroll.by(0.0, out.did.pages.to_f32() * page.to_f32() * c.grid.code.line_h) } else { shows = out.did.used && !stays(key, ev.mods) }
+        }
+        .Text { text } => {
+            c.blink.touch(ev.time_ns)
+            c.end_composing()
+            e.typed(text)
+            shows = true
+        }
+        .Composing { text, caret } => {
+            c.blink.touch(ev.time_ns)
+            if e.locked { return out }
+            if e.has_selection() && !text.is_empty() { e.insert("") }
+            c.composing_at = std.num.min(caret, text.len())
+            c.composing = text.clone()
+            shows = true
+        }
+        .Focus => {
+            c.focused = true
+            c.blink.touch(ev.time_ns)
+        }
+        .Blur => {
+            c.focused = false
+            c.end_composing()
+        }
+        _ => {}
+    }
+    out.changed = e.rev() != was
+    if out.changed || shows { c.scroll.fit(c.scroll.w, c.h, std.num.max(e.text.widest().to_f32() * c.grid.code.char_w + PAD_X * 2.0, c.scroll.full_w), e.text.lines().to_f32() * c.grid.code.line_h + PAD_Y * 2.0) }
+    if shows { c.reveal(e) } else { c.keep(e) }
+    out
+}
+
+/// Selecting or copying all of a text leaves what shows as it is.
+fn stays(key: ui.KeyIn, mods: ui.Mods) -> bool { mods.cmd && key is .Char(c) && (c == 97 || c == 65 || c == 99 || c == 67) }
+
+priv fn Code.end_composing(mut c: Code) {
+    c.composing.clear()
+    c.composing_at = 0
+}
+pub fn Code.is_composing(c: Code) -> bool { !c.composing.is_empty() }
+
+priv fn Code.is_beside(c: Code, line: u64) -> bool {
+    for b in c.beside { if line >= b.first && line <= b.last { return true } }
+    false
+}
+
+/// Selects whole lines from the one pressed to `line`.
+priv fn Code.select_lines(mut c: Code, mut e: Edit, line: u64) {
+    let .Some(from) = c.lines_from else { return }
+    let (a, _) = e.text.unit(e.text.line_start(std.num.min(from, line)), .Line)
+    let (_, b) = e.text.unit(e.text.line_start(std.num.max(from, line)), .Line)
+    if line < from { e.select(b, a) } else { e.select(a, b) }
+}
+
+/// Follows the pointer while a button is down. Says whether it is at an edge that there is more
+/// text behind.
+priv fn Code.follow(mut c: Code, mut e: Edit) -> bool {
+    if c.lines_from is .Some(_) {
+        let (at, _) = c.hit(e, 0.0, c.y)
+        c.select_lines(mut e, e.text.line_of(at))
+    } else if c.held is .Nothing { return false } else {
+        let (at, under) = c.hit(e, c.x, c.y)
+        e.drag(mut c.held, at, under, c.x, c.y)
+        if c.held is .Holding { x: _, y: _ } { return false }
+    }
+    let down = past(c.y, c.h)
+    let across = if c.lines_from is .Some(_) { 0.0 } else { past(c.x - c.gutter(e), c.scroll.w) }
+    down < 0.0 && c.scroll.y > 0.0 || down > 0.0 && c.scroll.y < c.scroll.most_y() || across < 0.0 && c.scroll.x > 0.0 || across > 0.0 && c.scroll.x < c.scroll.most_x()
+}
+
+/// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
+/// whether to call it again.
+pub fn Code.tick(mut c: Code, mut e: Edit, seconds: f32) -> bool {
+    if c.held is .Nothing && c.lines_from is .None { return false }
+    let across = if c.lines_from is .Some(_) { 0.0 } else { past(c.x - c.gutter(e), c.scroll.w) }
+    let _ = c.scroll.by(drift(across, seconds), drift(past(c.y, c.h), seconds))
+    c.keep(e)
+    c.follow(mut e)
+}

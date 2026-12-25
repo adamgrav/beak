@@ -1,0 +1,432 @@
+/// What the mouse and the keys do to the diff.
+namespace diffview
+
+/// An event of the view, or a press on one of its controls by something that reads the screen.
+pub enum Event { Input { ev: ui.InputEvent }, Press { on: Zone } }
+
+/// What the app is to do about it, or to know.
+@derive(Copy, Eq, Show)
+pub enum Did {
+    Nothing
+    /// One of its buttons in the header of a file was pressed.
+    Button { file: u32, id: u32 }
+    /// These lines are to be written about.
+    Comment { lines: diffs.Lines }
+    /// Other lines are selected, or none.
+    Selected
+    /// A run of changed lines is to be staged, unstaged or discarded.
+    Block { file: u32, block: diffs.Block, deed: Deed }
+    /// This file is to be edited at a line, by `edit`.
+    Edit { file: u32, line: u32 }
+    /// It is being edited from now on.
+    Started { file: u32 }
+    /// Its text was changed. `Outcome.now` is its diff now.
+    Changed { file: u32 }
+    /// Escape, while a file is edited or with nothing selected.
+    Escape
+    /// Its lines were folded away, or shown again.
+    Folded { file: u32 }
+}
+
+pub struct Outcome {
+    pub did: Did = .Nothing
+    /// The event was for the view, even if there was nothing to do.
+    pub used: bool = true
+    /// To be put on the clipboard.
+    pub copy: Option<str> = .None
+    /// What is on the clipboard is wanted, by `paste`.
+    pub paste: bool = false
+    /// The button is held past an edge: call `tick` again soon.
+    pub again: bool = false
+    /// To be put in the place of the file's diff before `changed` is called.
+    pub now: Option<diffs.FileDiff> = .None
+    /// The file that is no longer edited because of this.
+    pub left: Option<u32> = .None
+}
+
+/// What the button that is down does.
+enum Held {
+    Nothing
+    Bar
+    /// Does something if it is let go in the same place.
+    Pressed { zone: Zone }
+    /// Selects lines by their numbers. What was there before comes back if this is called off.
+    /// `clears` is whether a mere click takes the selection away.
+    Numbers { file: u32, from: diffs.LineRef, clears: bool, selected: Option<diffs.Lines>, cursor: Option<Cursor> }
+    /// Selects text from what was pressed, which is from `a` to `b`.
+    Text { unit: editor.Unit, a: diffs.Point, b: diffs.Point }
+    /// Selects or moves text of the file that is edited.
+    Typing
+}
+
+/// Whether an event is for the view. The rest is left to the app, such as its own shortcuts.
+pub fn Diff.wants(d: Diff, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, clicks: _ } => button == .Left
+        .KeyUp { key: _ } | .Mods => false
+        .Key { key, repeat: _ } => {
+            if d.editing.file is .Some(_) { return !d.editing.composing.is_empty() || d.editing.edit.takes(key, ev.mods) || is_copy(key, ev.mods) }
+            d.takes(key, ev.mods)
+        }
+        .Text { text } => d.editing.file is .Some(_) || text == "j" || text == "k" || text == "[" || text == "]"
+        .Composing { text: _, caret: _ } => d.editing.file is .Some(_)
+        _ => true
+    }
+}
+
+fn is_copy(key: ui.KeyIn, mods: ui.Mods) -> bool { mods.cmd && !mods.shift && !mods.opt && !mods.ctrl && key is .Char(c) && (c == 99 || c == 67) }
+
+/// Does what an event asks for. The window must be drawn again after it.
+pub fn Diff.handle(mut d: Diff, files: [diffs.FileDiff], e: Event) -> Outcome {
+    let ev = match e {
+        .Press { on } => {
+            let out = d.act(files, on, false)
+            d.look_under(files)
+            return out
+        }
+        .Input { ev } => ev
+    }
+    let out = Outcome {}
+    match ev.kind {
+        .Down { button, clicks } => {
+            d.move_to(ev)
+            if button != .Left { return out }
+            out = d.press(files, ev, clicks)
+        }
+        .Move => {
+            d.move_to(ev)
+            out.again = d.follow(files)
+            d.look_under(files)
+        }
+        .Up { button: _ } => {
+            d.move_to(ev)
+            out = d.release(files, ev)
+            d.look_under(files)
+        }
+        .Cancel => {
+            if d.held is .Numbers { file: _, from: _, clears: _, selected, cursor } {
+                let (lines, at) = (selected, cursor)
+                d.selected = lines
+                d.cursor = at
+            }
+            d.scroll.release()
+            d.held = .Nothing
+        }
+        .Leave => {
+            d.scroll.near = false
+            d.scroll.over = false
+            d.over = Over {}
+        }
+        .Wheel { dx, dy, precise: _ } => {
+            if d.scroll.by(dx, dy) { d.keep(files) }
+            if d.scroll.near { d.look_under(files) }
+        }
+        .Key { key, repeat: _ } => {
+            out = if d.editing.file is .Some(_) { d.edit_key(files, key, ev) } else { d.key(files, key, ev.mods) }
+            if out.used && d.scroll.near { d.look_under(files) }
+        }
+        .Text { text } => {
+            if d.editing.file is .Some(_) {
+                d.pick = .None
+                out = d.change(files, ev.time_ns) { mut e =>
+                    e.composing.clear()
+                    e.edit.typed(text)
+                }
+            } else { out = d.letter(files, text) }
+        }
+        .Composing { text, caret } => {
+            out = d.change(files, ev.time_ns) { mut e =>
+                if e.edit.has_selection() && !text.is_empty() { e.edit.insert("") }
+                e.composing_at = std.num.min(caret, text.len())
+                e.composing = text.clone()
+            }
+            if out.did == .Nothing { d.reveal_caret(files) }
+        }
+        .Focus => {
+            d.focused = true
+            d.editing.blink.touch(ev.time_ns)
+        }
+        .Blur => {
+            d.focused = false
+            d.end_composing()
+        }
+        _ => out.used = false
+    }
+    out
+}
+
+fn Diff.end_composing(mut d: Diff) { d.editing.composing.clear() }
+
+priv fn Diff.move_to(mut d: Diff, ev: ui.InputEvent) {
+    d.x = ev.x
+    d.y = ev.y
+    d.scroll.near = true
+    d.scroll.over = ev.x >= d.w - kit.BAR_W && ev.x <= d.w && d.scroll.most_y() > 0.0
+}
+
+priv fn Diff.press(mut d: Diff, files: [diffs.FileDiff], ev: ui.InputEvent, clicks: u32) -> Outcome {
+    let out = Outcome {}
+    d.held = .Nothing
+    d.look_under(files)
+    let over = d.at(files, ev.x, ev.y)
+    match over.zone {
+        .Nothing => {}
+        .Bar => { if d.scroll.grab(ev.x - (d.w - d.scroll.w), ev.y) { d.held = .Bar } }
+        .Number { file, at } => { if !d.edits(file) { out = d.press_number(file, at, ev.mods.shift) } }
+        .Code { file } => { if over.spot is .Some(s) { out = d.press_code(files, file, s, over.side, ev, clicks) } }
+        _ => d.held = .Pressed { zone: over.zone }
+    }
+    out
+}
+
+priv fn Diff.press_number(mut d: Diff, file: u32, at: diffs.LineRef, shift: bool) -> Outcome {
+    let before = d.selected
+    let next = diffs.Lines.one(file, at)
+    let clears = false
+    if shift && before is .Some(l) && l.file == file && d.rows.ends(l) is .Some((a, _)) && d.rows.find(file, at) is .Some(s) {
+        // The end that is further away stays.
+        let upper = if d.rows.find(file, l.from) == .Some(a) { l.from } else { l.to }
+        let lower = if upper == l.from { l.to } else { l.from }
+        next.from = if s.is_before(a) { lower } else { upper }
+    } else { clears = before == .Some(next) }
+    d.held = .Numbers { file, from: next.from, clears, selected: before, cursor: d.cursor }
+    d.selected = .Some(next)
+    d.cursor = .Some(Cursor { file, at })
+    d.side = at.side
+    d.pick = .None
+    Outcome { did: if d.selected != before { .Selected } else { .Nothing } }
+}
+
+priv fn Diff.press_code(mut d: Diff, files: [diffs.FileDiff], file: u32, s: diffs.Spot, side: diffs.Side, ev: ui.InputEvent, clicks: u32) -> Outcome {
+    let out = Outcome {}
+    let new: Option<diffs.LineRef> = if side == .New { d.rows.line(s, .New) } else { .None }
+    if new is .Some(at) && d.editing.file is .Some(_) {
+        let other = !d.edits(file) && (if d.look(file) is .Some(look) { look.editable } else { false }) && can_edit(files[file.to_u64()])
+        if other {
+            let (byte, _) = d.byte_at(files, file, at, ev.x)
+            let y = d.rows.y(s) - d.scroll.y.to_f64()
+            out.left = d.editing.file
+            d.stop_editing(files)
+            let _ = d.edit(files, file, .Some(at.line))
+            // Other lines come and go with that, but this one stays under the pointer if it can. As
+            // it may not, the press ends here and does not select.
+            if d.rows.find(file, at) is .Some(now) { let _ = d.scroll.to(d.scroll.x, (d.rows.y(now) - y).to_f32()) }
+            d.editing.edit.set_caret(d.editing.at(at.line, byte))
+            d.editing.blink.touch(ev.time_ns)
+            d.keep(files)
+            out.did = .Started { file }
+            return out
+        }
+        if d.edits(file) {
+            d.pick = .None
+            d.end_composing()
+            let (to, under) = d.edit_place(files, ev.x, ev.y)
+            d.editing.blink.touch(ev.time_ns)
+            d.editing.held = d.editing.edit.press(to, under, ev.x, ev.y, clicks, ev.mods)
+            d.held = .Typing
+            return out
+        }
+    }
+    let on: diffs.Side = if d.rows.split { side } else if d.rows.band(s).kind == .Same { d.copies } else { side }
+    let .Some(at) = d.rows.line(s, on) else { d.pick = .None; return out }
+    let unit: editor.Unit = if clicks <= 1 { .Char } else if clicks == 2 { .Word } else { .Line }
+    let (a, b) = d.unit_at(files, file, at, ev.x, unit)
+    if ev.mods.shift && d.pick is .Some(p) && p.side == on {
+        d.held = .Text { unit: .Char, a: p.from, b: p.from }
+        d.pick = .Some(diffs.Pick { from: p.from, to: a, side: on })
+        return out
+    }
+    d.copies = on
+    d.pick = .Some(diffs.Pick { from: a, to: b, side: on })
+    d.held = .Text { unit, a, b }
+    if clicks == 2 && d.editing.file is .None && d.any_line(s) is .Some(line) && line.side == .New {
+        if d.look(file) is .Some(look) && look.editable && can_edit(files[file.to_u64()]) { out.did = .Edit { file, line: line.line } }
+    }
+    out
+}
+
+/// What a press at `x` in a line takes hold of, from its start to its end.
+priv fn Diff.unit_at(d: Diff, files: [diffs.FileDiff], file: u32, at: diffs.LineRef, x: f32, unit: editor.Unit) -> (diffs.Point, diffs.Point) {
+    let (byte, under) = d.byte_at(files, file, at, x)
+    let (from, to) = match unit {
+        .Char => (byte, byte)
+        .Word => editor.word_around(files[file.to_u64()].line(at) ?? "", under)
+        .Line => (0u64, (files[file.to_u64()].line(at) ?? "").len)
+    }
+    (diffs.Point { file, at, byte: from.to_u32() }, diffs.Point { file, at, byte: to.to_u32() })
+}
+
+/// The place in the text being edited that is nearest to a point, and the character under it.
+priv fn Diff.edit_place(d: Diff, files: [diffs.FileDiff], x: f32, y: f32) -> (u64, u64) {
+    let .Some(file) = d.editing.file else { return (0, 0) }
+    let e: view Editing = d.editing
+    let .Some(s) = d.rows.at(d.scroll.y.to_f64() + y.to_f64()) else { return (0, 0) }
+    if s.file < file { return (0, 0) }
+    if s.file > file { return (e.edit.text.len(), e.edit.text.len()) }
+    if d.rows.line(s, .New) is .Some(at) {
+        let (byte, under) = d.byte_at(files, file, at, x)
+        return (e.at(at.line, byte), e.at(at.line, under))
+    }
+    let b = d.rows.band(s)
+    let to = if b.new.to_u64() >= e.edit.text.lines() { e.edit.text.len() } else { e.at(b.new + 1, 0) }
+    (to, to)
+}
+
+priv fn Diff.is_before(d: Diff, a: diffs.Point, b: diffs.Point) -> bool {
+    if a.file == b.file && a.at == b.at { return a.byte < b.byte }
+    let .Some(s) = d.rows.find(a.file, a.at) else { return false }
+    let .Some(t) = d.rows.find(b.file, b.at) else { return false }
+    s.is_before(t)
+}
+
+/// Follows the pointer while a button is down. Says whether it is at an edge that there is more
+/// behind.
+priv fn Diff.follow(mut d: Diff, files: [diffs.FileDiff]) -> bool {
+    match d.held {
+        .Nothing | .Pressed { zone: _ } => return false
+        .Bar => {
+            d.scroll.drag(d.y)
+            d.keep(files)
+            return false
+        }
+        .Numbers { file, from, clears: _, selected: _, cursor: _ } => {
+            let (file, from) = (file, from)
+            d.drag_numbers(file, from)
+        }
+        .Text { unit, a, b } => {
+            let (unit, a, b) = (unit, a, b)
+            d.drag_text(files, unit, a, b)
+        }
+        .Typing => {
+            let (at, under) = d.edit_place(files, d.x, d.y)
+            let (x, y) = (d.x, d.y)
+            d.editing.edit.drag(mut d.editing.held, at, under, x, y)
+            if d.editing.held is .Holding { x: _, y: _ } { return false }
+        }
+    }
+    let (across, down) = d.beyond(files)
+    down < 0.0 && d.scroll.y > 0.0 || down > 0.0 && d.scroll.y < d.scroll.most_y() || across < 0.0 && d.scroll.x > 0.0 || across > 0.0 && d.scroll.x < d.scroll.most_x()
+}
+
+/// How far the pointer is past the edges of what scrolls.
+priv fn Diff.beyond(d: Diff, files: [diffs.FileDiff]) -> (f32, f32) {
+    let across: f32 = 0.0
+    let from: Option<(u32, diffs.Side)> = match d.held {
+        .Text { unit: _, a, b: _ } => .Some((a.file, a.at.side))
+        .Typing => if d.editing.file is .Some(file) { .Some((file, .New)) } else { .None }
+        _ => .None
+    }
+    if from is .Some((file, side)) {
+        let p = d.part(files, file, side)
+        across = editor.past(d.x - p.x - p.gutter, p.w - p.gutter)
+    }
+    (across, editor.past(d.y, d.h))
+}
+
+/// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
+/// whether to call it again.
+pub fn Diff.tick(mut d: Diff, files: [diffs.FileDiff], seconds: f32) -> bool {
+    let drags = match d.held { .Nothing | .Bar | .Pressed { zone: _ } => false, _ => true }
+    if !drags { return false }
+    let (across, down) = d.beyond(files)
+    let _ = d.scroll.by(editor.drift(across, seconds), editor.drift(down, seconds))
+    d.keep(files)
+    d.follow(files)
+}
+
+priv fn Diff.drag_numbers(mut d: Diff, file: u32, from: diffs.LineRef) {
+    // Past the end of the file its last line counts, and past the start its first.
+    let y = std.num.clamp(d.scroll.y.to_f64() + d.y.to_f64(), d.rows.top(file), d.rows.top(file) + d.rows.files[file.to_u64()].h.to_f64() - 0.5)
+    let .Some(s) = d.rows.at(y) else { return }
+    if !d.rows.band(s).kind.is_line() { return }
+    let half: diffs.Side = if d.x < d.w / 2.0 { .Old } else { .New }
+    let side = if d.rows.is_split(file) { half } else { from.side }
+    let at = d.rows.line(s, side)
+    if at is .None { at = d.rows.line(s, if d.rows.is_split(file) { from.side } else { side.other() }) }
+    let .Some(to) = at else { return }
+    d.selected = .Some(diffs.Lines { file, from, to })
+    d.cursor = .Some(Cursor { file, at: to })
+    if d.held is .Numbers { file: _, from: _, clears: true, selected, cursor } && to != from { d.held = .Numbers { file, from, clears: false, selected, cursor } }
+}
+
+priv fn Diff.drag_text(mut d: Diff, files: [diffs.FileDiff], unit: editor.Unit, a: diffs.Point, b: diffs.Point) {
+    let y = std.num.clamp(d.y, 0.0, std.num.max(d.h - 1.0, 0.0))
+    let .Some(s) = d.rows.at(d.scroll.y.to_f64() + y.to_f64()) else { return }
+    let side = a.at.side
+    let to = (a, a)
+    if d.rows.band(s).kind.is_line() {
+        let .Some(at) = d.line_on(s, side) else { return }
+        to = if at.side == side { d.unit_at(files, s.file, at, d.x, unit) } else {
+            let point = diffs.Point { file: s.file, at, byte: 0 }
+            (point, point)
+        }
+    } else {
+        // Between lines, the end of the one above counts.
+        let above = d.rows.line_from(s, false)
+        let .Some(t) = d.line_near(s, false) else { return }
+        let .Some(at) = d.line_on(t, side) else { return }
+        let end = if above is .Some(_) { (files[t.file.to_u64()].line(at) ?? "").len.to_u32() } else { 0 }
+        let point = diffs.Point { file: t.file, at, byte: end }
+        to = (point, point)
+    }
+    d.pick = .Some(if d.is_before(to.0, a) { diffs.Pick { from: b, to: to.0, side } } else { diffs.Pick { from: a, to: if d.is_before(to.1, b) { b } else { to.1 }, side } })
+}
+
+priv fn Diff.release(mut d: Diff, files: [diffs.FileDiff], ev: ui.InputEvent) -> Outcome {
+    d.scroll.release()
+    match std.mem.replace(mut d.held, .Nothing) {
+        .Pressed { zone } => { if d.at(files, ev.x, ev.y).zone == zone { return d.act(files, zone, ev.mods.shift) } }
+        .Numbers { file: _, from: _, clears, selected, cursor: _ } => {
+            if clears { d.selected = .None }
+            if d.selected != selected { return Outcome { did: .Selected } }
+        }
+        .Text { unit: _, a: _, b: _ } => { if d.pick is .Some(p) && p.from == p.to { d.pick = .None } }
+        .Typing => {
+            let held = std.mem.replace(mut d.editing.held, .Nothing)
+            let (at, _) = d.edit_place(files, ev.x, ev.y)
+            return d.change(files, ev.time_ns) { mut e => e.edit.release(held.clone(), at, ev.mods) }
+        }
+        _ => {}
+    }
+    Outcome {}
+}
+
+/// Does what a press on a control does. With Shift, a fold opens as a whole.
+priv fn Diff.act(mut d: Diff, files: [diffs.FileDiff], zone: Zone, shift: bool) -> Outcome {
+    let out = Outcome {}
+    match zone {
+        .Header { file } => return d.fold_file(files, file)
+        .Button { file, at } => {
+            if d.look(file) is .Some(look) && at.to_u64() < look.buttons.len() { out.did = .Button { file, id: look.buttons[at.to_u64()].id } }
+        }
+        .Fold { file, gap, how } => d.unfold(files, file, gap, if shift { .All } else { how })
+        .Words { file, gap } => d.unfold(files, file, gap, if shift { .All } else { .Around })
+        .Plus { file, at } => out.did = .Comment { lines: d.about(file, at) }
+        .Block { file, block, deed } => {
+            if d.blocks is .Some(k) && k.file == file && block.to_u64() < k.all.len() { out.did = .Block { file, block: k.all[block.to_u64()], deed } }
+        }
+        _ => out.used = false
+    }
+    out
+}
+
+priv fn Diff.unfold(mut d: Diff, files: [diffs.FileDiff], file: u32, gap: u32, how: diffs.Open) {
+    if file.to_u64() >= files.len || gap >= files[file.to_u64()].gaps() { return }
+    d.rows.open(files, file, gap, how)
+    d.keep(files)
+}
+
+/// Folds the lines of a file away, or shows them again. Editing it ends with that.
+pub fn Diff.fold_file(mut d: Diff, files: [diffs.FileDiff], file: u32) -> Outcome {
+    let out = Outcome { did: .Folded { file } }
+    let stuck = d.sticky() == .Some(file)
+    if d.edits(file) {
+        out.left = .Some(file)
+        d.stop_editing(files)
+    }
+    d.rows.set_collapsed(files, file, !d.rows.files[file.to_u64()].collapsed)
+    d.keep(files)
+    d.prune()
+    if stuck { d.scroll_to_file(files, file) }
+    out
+}

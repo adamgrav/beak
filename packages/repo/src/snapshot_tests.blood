@@ -1,0 +1,102 @@
+namespace repo
+
+test "glances" {
+    let out = "# branch.oid 1\n# branch.head a b\n# branch.upstream o/a\n# branch.ab +2 -1\n1 .M N... 1 1 1 a a x\n? new\n"
+    assert parse_glance(out) == Glance { branch: .Some("a b"), changes: 2, ahead: 2 }
+    assert parse_glance("# branch.head (detached)\n") == Glance {}
+}
+
+test "reads every kind of change" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("changes")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        put("$dir/sub dir/ä file.txt", "one\n")?
+        put("$dir/gone.txt", "bye\n")?
+        put("$dir/before.txt", "same contents, moved\n")?
+        put_bytes("$dir/image.bin", [0, 1])?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "first"])?
+        put("$dir/sub dir/ä file.txt", "two\n")?
+        std.sys.Fs.remove("$dir/gone.txt")?
+        git_run(dir, ["mv", "before.txt", "after.txt"])?
+        put_bytes("$dir/image.bin", [0, 2])?
+        put("$dir/staged.txt", "staged\n")?
+        git_run(dir, ["add", "staged.txt"])?
+        put("$dir/new.txt", "new\n")?
+
+        let s = snapshot("$dir/sub dir", .Head)?
+        assert s.git
+        assert s.root == dir
+        assert s.branch == "trunk"
+        assert files(s.root, true)? == ["after.txt", "image.bin", "new.txt", "staged.txt", "sub dir/ä file.txt"]
+        let got: Vec<str> = Vec.new()
+        for c in s.changes { got.push("${c.path}|${c.status}|${c.old}|${c.new}|${c.binary}") }
+        assert std.text.join(got, "; ") == std.text.join([
+            "after.txt|Status.Renamed|same contents, moved\n|same contents, moved\n|false",
+            "gone.txt|Status.Deleted|bye\n||false",
+            "image.bin|Status.Modified|||true",
+            "new.txt|Status.Untracked||new\n|false",
+            "staged.txt|Status.Added||staged\n|false",
+            "sub dir/ä file.txt|Status.Modified|one\n|two\n|false",
+        ], "; ")
+        assert s.changes[0].old_path == .Some("before.txt")
+        assert glance("$dir/sub dir")? == Glance { branch: .Some("trunk"), changes: 6, ahead: 0 }
+    }
+}
+
+test "links, pictures and mixed line breaks are not edited" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("kinds")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/mixed", "a\r\nb\n")?
+        put("$dir/even", "a\r\nb\r\n")?
+        put_bytes("$dir/dot.PNG", [0x89, 0, 1])?
+        std.sys.Fs.symlink("even", "$dir/link")?
+        let changes = snapshot(dir, .Stages)?.changes
+        let locks: Vec<(str, Option<str>)> = Vec.new()
+        for c in changes { locks.push((c.path.clone(), c.locked.clone())) }
+        assert locks == [
+            ("dot.PNG", .Some("it is not UTF-8 text")),
+            ("even", .None),
+            ("link", .Some("it is not a regular file")),
+            ("mixed", .Some("it mixes different line endings")),
+        ]
+        assert changes[0].new_picture == .Some([0x89, 0, 1])
+        assert changes[0].old_picture is .None
+        assert changes[2].new == "even"
+    }
+}
+
+test "lists a folder outside Git" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("folder")?
+        for name in ["z", "b/c/d", "b/a", ".DS_Store", ".git/inside"] { put("$dir/$name", "x")? }
+        remove_folder("$dir/.git/inside")
+        let s = snapshot(dir, .Stages)?
+        assert files(s.root, s.git)? == ["b/a", "b/c/d", "z"]
+        remove_folder(dir)
+        assert !s.git && s.changes.is_empty()
+        assert s.name.starts_with("beak-folder-")
+        assert (try snapshot(dir, .Stages)) is .Err(_)
+    }
+}
+
+test "tells a picture by its name" {
+    for name in ["a.png", "b/c.JPEG", "x.y.gif"] { assert is_picture(name) }
+    for name in ["png", "a.svg", "a.png/b"] { assert !is_picture(name) }
+}
+
+test "reads what a branch follows" {
+    let head = parse_status("# branch.oid 1\0# branch.head a b\0# branch.upstream o/a b\0# branch.ab +2 -11\0")
+    assert head.branch == "a b"
+    assert head.link == .Upstream { name: "o/a b", ahead: 2, behind: 11, gone: false }
+    let gone = parse_status("# branch.oid 1\0# branch.head a\0# branch.upstream o/a\0")
+    assert gone.link == .Upstream { name: "o/a", ahead: 0, behind: 0, gone: true }
+    assert !parse_status("# branch.oid (initial)\0# branch.head a\0").can_publish
+    assert !parse_status("# branch.oid 1\0# branch.head (detached)\0").can_publish
+}

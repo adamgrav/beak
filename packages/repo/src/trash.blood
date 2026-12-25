@@ -1,0 +1,53 @@
+/// The Trash of the Finder.
+namespace repo
+
+/// Moves files away so that the user can get them back.
+pub shareable service Trash {
+    /// Moves the file or folder at `path` there.
+    fn put(path: str) fails { Fault };
+}
+
+pub shareable extern service Foundation {
+    priv fn find_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn pool() -> u64 = "objc_autoreleasePoolPush";
+    priv fn drain(pool: u64) = "objc_autoreleasePoolPop";
+    priv fn send(object: u64, sel: u64) -> u64 = "objc_msgSend";
+    priv fn send1(object: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
+    priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
+    priv fn move_to_trash(manager: u64, sel: u64, url: u64, into: u64, mut error: u64) -> u8 = "objc_msgSend";
+    priv fn text_of(object: u64, sel: u64) -> Option<str> = "objc_msgSend";
+}
+
+/// The Trash itself.
+pub layer Trash.Finder: Trash needs { Foundation } {
+    fn put(path: str) fails { Fault } {
+        provide { std.mem.Arena } { move_to_trash(path)? }
+    }
+}
+
+/// A folder that plays the part of the Trash, for tests.
+pub layer Trash.Folder(move folder: str): Trash needs { std.sys.Fs } {
+    fn put(path: str) fails { Fault } {
+        io(try std.sys.Fs.make_dir_all(folder))?
+        io(try std.sys.Fs.rename(path, std.path.join(folder, folder_name(path))))?
+    }
+}
+
+priv fn move_to_trash(path: str) needs { Foundation, std.mem.Arena } fails { Fault } {
+    let text = std.ffi.CStr.from_str(path) ?? fail Fault.os(std.os.EINVAL)
+    let pool = Foundation.pool()
+    defer Foundation.drain(pool)
+    let name = Foundation.send_text(Foundation.find_class(c"NSString"), Foundation.selector(c"stringWithUTF8String:"), text)
+    let url = Foundation.send1(Foundation.find_class(c"NSURL"), Foundation.selector(c"fileURLWithPath:"), name)
+    let manager = Foundation.send(Foundation.find_class(c"NSFileManager"), Foundation.selector(c"defaultManager"))
+    let error: u64 = 0
+    if Foundation.move_to_trash(manager, Foundation.selector(c"trashItemAtURL:resultingItemURL:error:"), url, 0, mut error) != 0 { return }
+    let why = Foundation.send(error, Foundation.selector(c"localizedDescription"))
+    fail Fault { text: Foundation.text_of(why, Foundation.selector(c"UTF8String")) ?? "It could not be moved to the Trash." }
+}
+
+/// Moves files and folders of `root` to the Trash.
+pub fn trash(root: str, paths: Vec<str>) needs { Trash } fails { Fault } {
+    for path in paths { Trash.put(std.path.join(root, path))? }
+}
