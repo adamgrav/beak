@@ -1,0 +1,90 @@
+/// Nodes in ranks: where they, their edges and their frames go.
+namespace diagrams.tests
+
+const SPACE: diagrams.Spacing = diagrams.Spacing { node: 30.0, rank: 40.0, cluster: 10.0 }
+
+fn tie(from: u64, to: u64) -> diagrams.Tie {
+    diagrams.Tie { from, to, label: .None, ranks: 1, hidden: false, on_cluster: [false, false] }
+}
+
+fn graph(n: u64, ties: [(u64, u64)]) -> diagrams.Graph {
+    diagrams.Graph {
+        sizes: Vec.filled(n, diagrams.Size { w: 60.0, h: 30.0 }), edges: [tie(t.0, t.1) for t in ties], cluster_of: Vec.filled(n, .None)
+        clusters: [], across: false, flip: false, turned: false
+    }
+}
+
+fn frame() -> diagrams.Cluster {
+    diagrams.Cluster { parent: .None, lead: diagrams.Size { w: 0.0, h: 16.0 }, least: diagrams.Size { w: 0.0, h: 0.0 } }
+}
+
+test "a chain goes down in a straight line" {
+    let .Some(p) = graph(3, [(0, 1), (1, 2)]).layout(SPACE) else { assert false; return }
+    assert (p.centers[0].x - p.centers[2].x).abs() < 0.5
+    assert p.centers[1].y - p.centers[0].y == 70.0
+    assert p.centers[2].y > p.centers[1].y
+}
+
+test "a fork spreads its children below the middle of their parent" {
+    let .Some(p) = graph(3, [(0, 1), (0, 2)]).layout(SPACE) else { assert false; return }
+    let (a, b) = (p.centers[1], p.centers[2])
+    assert a.y == b.y && (a.x - b.x).abs() >= 89.99
+    assert (p.centers[0].x - (a.x + b.x) / 2.0).abs() < 1.0
+}
+
+test "an edge that goes back still runs from its own start" {
+    let .Some(p) = graph(3, [(0, 1), (1, 2), (2, 0), (1, 1)]).layout(SPACE) else { assert false; return }
+    assert p.paths.len() == 4
+    let back = p.paths[2].clone()
+    assert back[0] == p.centers[2] && back[back.len() - 1] == p.centers[0]
+}
+
+test "frames side by side never overlap, and hold only their own nodes" {
+    let g = graph(24, [
+        (2, 3), (3, 6), (8, 9), (9, 10), (9, 6), (6, 7), (5, 7), (4, 7), (10, 11), (6, 11), (10, 12), (10, 13), (12, 14), (13, 14)
+        , (14, 15), (14, 16), (15, 17), (16, 17), (6, 17), (5, 17), (17, 18), (18, 19)
+    ])
+    for _ in 0..5 { g.clusters.push(frame()) }
+    g.cluster_of = [.Some(if v < 2 { 0 } else if v < 8 { 1 } else if v < 12 { 2 } else if v < 20 { 3 } else { 4 }) for v in 0..24]
+    let .Some(p) = g.layout(SPACE) else { assert false; return }
+    for a in 0..5 {
+        for b in a + 1..5 { assert !p.clusters[a].meets(p.clusters[b]) }
+        for v in 0..24 { assert p.clusters[a].holds(p.centers[v]) == (g.cluster_of[v] == .Some(a)) }
+    }
+}
+
+test "loops go around the free sides of their node first" {
+    let g = graph(1, [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)])
+    for e in mut g.edges { e.label = .Some(diagrams.Size { w: 40.0, h: 16.0 }) }
+    let .Some(p) = g.layout(SPACE) else { assert false; return }
+    let sides: Vec<diagrams.Side> = []
+    for l in p.loops { if l is .Some(s) { sides.push(s.side) } }
+    assert sides == [.Right, .Left, .Top, .Bottom, .Right]
+    assert p.loops[4] is .Some(last) && (last.offset - 80.0).abs() < 0.01
+}
+
+test "nothing is laid out as nothing" {
+    let .Some(p) = graph(0, []).layout(SPACE) else { assert false; return }
+    assert p.centers.is_empty() && p.paths.is_empty()
+}
+
+test "dashes cover a line in turn with gaps, and go around corners" {
+    let c = diagrams.Canvas.new()
+    c.dashed([diagrams.pt(0.0, 0.0), diagrams.pt(10.0, 0.0), diagrams.pt(10.0, 10.0)], 1.0, diagrams.CLEAR, 3.0, 1.0)
+    assert c.shapes.len() == 5
+    let corner = c.shapes[2].points.clone()
+    assert corner.len() == 3
+    assert diagrams.dist(corner[0], diagrams.pt(8.0, 0.0)) < 0.001 && diagrams.dist(corner[2], diagrams.pt(10.0, 1.0)) < 0.001
+    for end in [1.0e9f32, std.f32.INFINITY, std.f32.NAN] {
+        let far = diagrams.Canvas.new()
+        far.dashed([diagrams.pt(0.0, 0.0), diagrams.pt(end, 0.0)], 1.0, diagrams.CLEAR, 4.0, 3.0)
+        assert far.shapes.len() <= 20_000
+    }
+}
+
+test "a smooth line goes through its points" {
+    let pts = [diagrams.pt(0.0, 0.0), diagrams.pt(20.0, 40.0), diagrams.pt(0.0, 80.0)]
+    let line = diagrams.smooth(pts)
+    assert line[0] == pts[0] && line[line.len() - 1] == pts[2]
+    assert line.any({ p => diagrams.dist(p, pts[1]) < 0.01 })
+}

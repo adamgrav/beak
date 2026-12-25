@@ -1,0 +1,87 @@
+namespace diagrams.tests
+
+fn painted(source: str, width: f32, scale: f32) -> diagrams.Drawing needs { vector.CoreText } fails { diagrams.Error } {
+    diagrams.render(source, width, scale)?
+}
+
+fn pixel(d: diagrams.Drawing, x: u32, y: u32) -> u32 {
+    let at = (y.to_u64() * d.w.to_u64() + x.to_u64()) * 4
+    d.pixels[at].to_u32() << 24 | d.pixels[at + 1].to_u32() << 16 | d.pixels[at + 2].to_u32() << 8 | d.pixels[at + 3].to_u32()
+}
+
+const WIDE: str = "flowchart LR\nA[A first step with a name] --> B[Another step with a name] --> C[A third step with a name] --> D[A fourth step with a name] --> E[A fifth step] --> F[The last]"
+
+test "a drawing fills its card, at any scale" {
+    provide { vector.CoreText } {
+        for scale in [1.0f32, 2.0, 1.5] {
+            let d = painted("flowchart TD\nA --> B", 400.0, scale)?
+            assert d.size.w == 400.0
+            assert d.w == (400.0 * scale).to_u32() && d.pixels.len() == d.w.to_u64() * d.h.to_u64() * 4
+            assert (d.h.to_f32() - d.size.h * scale).abs() <= 1.0
+            // Nothing is outside of the round corners, and the surface is inside.
+            assert pixel(d, 0, 0) == 0 && pixel(d, d.w - 1, d.h - 1) == 0
+            assert pixel(d, (20.0 * scale).to_u32(), (20.0 * scale).to_u32()) == 0x0a0a0aff
+        }
+    }
+}
+
+test "a title stands above the drawing" {
+    provide { vector.CoreText } {
+        let bare = painted("flowchart TD\nA --> B", 400.0, 1.0)?
+        let titled = painted("---\ntitle: Checkout\n---\nflowchart TD\nA --> B", 400.0, 1.0)?
+        assert titled.size.h > bare.size.h + 20.0
+        let any = false
+        for x in 160u32..240 { if pixel(titled, x, 25) != 0x0a0a0aff { any = true } }
+        assert any
+    }
+}
+
+test "what is too wide runs out at both sides" {
+    provide { vector.CoreText } {
+        let wide = painted("${WIDE}\nF --> G[And one more] --> H[And yet another one]", 400.0, 1.0)?
+        assert wide.size.w == 400.0
+        for y in 10..wide.h - 10 { assert pixel(wide, 1, y) == 0x0a0a0aff }
+    }
+}
+
+test "code inside prose stands on a surface of its own" {
+    provide { vector.CoreText } {
+
+        let d = painted("flowchart TD\nA[see `iiii` there]", 300.0, 2.0)?
+        let plain = painted("flowchart TD\nA[see iiii there]", 300.0, 2.0)?
+        let (lit, dark): (u64, u64) = (0, 0)
+        for y in 0..d.h { for x in 0..d.w { if pixel(d, x, y) >> 24 > 30 { lit += 1 } } }
+        for y in 0..plain.h { for x in 0..plain.w { if pixel(plain, x, y) >> 24 > 30 { dark += 1 } } }
+        assert lit > dark + 400
+    }
+}
+
+test "a reason comes instead of a drawing" {
+    provide { vector.CoreText } {
+        assert diagrams.sketch("hello", 400.0, 2.0) is .Err(why) && why == "unsupported diagram type `hello`"
+        assert diagrams.sketch("pie\n\"A\" : 1", 400.0, 2.0) is .Ok(_)
+    }
+}
+
+test "odd sizes and scales are made sound" {
+    provide { vector.CoreText } {
+        for (w, k) in [(std.f32.NAN, 1.0f32), (0.0, 1.0), (-5.0, 2.0), (400.0, 0.0), (400.0, std.f32.NAN), (400.0, 1.0e9), (1.0e9, 1.0), (std.f32.INFINITY, 1.0)] {
+            let d = painted("flowchart TD\nA --> B", w, k)?
+            assert d.w > 0 && d.h > 0 && d.pixels.len() <= 100_000_000
+        }
+    }
+}
+
+/// Seven people with long names, who can't stand below each other.
+const LANES: str = "sequenceDiagram\n  participant B as Browser on a laptop\n  participant E as Edge cache in front\n  participant A as Auth service cluster\n  participant P as Payments API server\n  participant W as Billing worker pool\n  participant S as Search index shard\n  B->>E: a request arrives at the edge"
+
+test "a drawing shrinks to fit, but not to less than it may" {
+    provide { diagrams.Type.Plain } {
+        let narrow = diagrams.Look { max_width: 420.0, ..beak() }
+        let held = diagrams.scene(LANES, narrow)?
+        assert (held.scale - 0.75).abs() < 0.0001 && held.size.w > narrow.room()
+        let free = diagrams.scene(LANES, diagrams.Look { min_scale: 0.0, ..narrow })?
+        assert free.size.w <= narrow.room() + 2.01 && free.scale < 0.75
+        assert diagrams.scene(LANES, diagrams.Look { max_width: 4000.0, ..beak() })?.scale == 1.0
+    }
+}
