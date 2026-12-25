@@ -1,0 +1,182 @@
+/// The text of a session in a language that no lexer knows, line by line.
+namespace highlights.auto
+
+priv struct Line {
+    text: str
+    ending: highlights.Ending
+    /// What the line before left open, and what this one does, when it was last read.
+    before: State = .Code
+    after: State = .Code
+    /// Not read since it changed.
+    changed: bool = true
+    /// Kept until it's read again, even if an edit above may have made them wrong.
+    spans: Vec<highlights.Span> = []
+}
+
+/// How far a line that takes more than one turn is read.
+@derive(Copy)
+priv struct Part { line: u64, stop: Stop, around: Around, before: State }
+
+pub struct Doc {
+    lines: Vec<Line> = []
+    /// The first line that isn't read, or how many lines there are.
+    next: u64 = 0
+    part: Option<Part> = .None
+    /// The spans of the line that is being read.
+    spans: Vec<highlights.Span> = []
+}
+
+pub fn Doc.none() -> Doc { Doc {} }
+
+/// Reads the text in one piece after another. A line may go over several.
+pub fn Doc.open(count: u64, piece: |u64| -> view str) -> Doc {
+    let d = Doc {}
+    let open = ""
+    let after_cr = false
+    for i in 0..count {
+        let text = piece(i)
+        let bytes: [u8] = text
+        let from: u64 = 0
+        if after_cr && text.len() > 0 {
+            after_cr = false
+            if text.byte(0) == '\n' {
+                let last = d.lines.len() - 1
+                d.lines[last].ending = .CrLf
+                from = 1
+            }
+        }
+        loop {
+            let to = from + highlights.find_line_end(bytes[from..bytes.len()])
+            open.push(text[from..to])
+            if to == text.len() { break }
+            let ending = ending_at(text, to)
+            after_cr = ending == .Cr && to + 1 == text.len()
+            d.lines.push(Line { text: std.mem.replace(mut open, ""), ending })
+            from = to + ending.len()
+        }
+    }
+    d.lines.push(Line { text: move open, ending: .None })
+    d
+}
+
+/// The line end at `at`, where there is one.
+priv fn ending_at(text: str, at: u64) -> highlights.Ending {
+    if text.byte(at) == '\n' { .Lf } else if at + 1 < text.len() && text.byte(at + 1) == '\n' { .CrLf } else { .Cr }
+}
+
+pub fn Doc.count(d: Doc) -> u64 { d.lines.len() }
+pub fn Doc.line_len(d: Doc, line: u64) -> u64 { d.lines[line].text.len() }
+pub fn Doc.part_of(d: Doc, line: u64, from: u64, to: u64) -> str { d.lines[line].text[from..to].clone() }
+pub fn Doc.ending(d: Doc, line: u64) -> highlights.Ending { d.lines[line].ending }
+
+/// Makes the changes, which are in order and of which no line has two.
+pub fn Doc.change(mut d: Doc, patches: [highlights.Patch]) {
+    if patches.is_empty() { return }
+    let first = patches[0].from
+    let fresh: Vec<Vec<Line>> = []
+    let same_places = true
+    for p in patches {
+        let lines = d.changed_lines(p)
+        same_places = same_places && lines.len() == p.to - p.from + 1
+        fresh.push(move lines)
+    }
+    if same_places {
+        let i: u64 = 0
+        for lines in move fresh {
+            let line = patches[i].from
+            for new in move lines {
+                d.lines[line] = move new
+                line += 1
+            }
+            i += 1
+        }
+    } else {
+        fresh.reverse()
+        let old = std.mem.take(mut d.lines)
+        d.lines.reserve(old.len())
+        let line: u64 = 0
+        let i: u64 = 0
+        for kept in move old {
+            if i < patches.len() && line >= patches[i].from {
+                if line == patches[i].from {
+                    let lines = fresh.try_pop() ?? []
+                    for new in move lines { d.lines.push(move new) }
+                }
+                if line == patches[i].to { i += 1 }
+            } else { d.lines.push(move kept) }
+            line += 1
+        }
+    }
+    if d.part is .Some(part) { if part.line >= first { d.part = .None } }
+    d.next = std.num.min(d.next, first)
+}
+
+/// The lines that come in place of those that `p` touches.
+priv fn Doc.changed_lines(d: Doc, p: highlights.Patch) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let open = d.lines[p.from].text[..p.from_at].clone()
+    let bytes: [u8] = p.with
+    let from: u64 = 0
+    loop {
+        let to = from + highlights.find_line_end(bytes[from..bytes.len()])
+        open.push(p.with[from..to])
+        if to == p.with.len() { break }
+        let ending = ending_at(p.with, to)
+        out.push(Line { text: std.mem.replace(mut open, ""), ending })
+        from = to + ending.len()
+    }
+    open.push(d.lines[p.to].text[p.to_at..])
+    out.push(Line { text: move open, ending: d.lines[p.to].ending })
+    out
+}
+
+/// Goes past lines that say the same after an edit above them as before it.
+priv fn Doc.skip_same(mut d: Doc) {
+    if d.part is .Some(_) { return }
+    while d.next < d.lines.len() && !d.lines[d.next].changed && d.lines[d.next].before == d.open_before(d.next) { d.next += 1 }
+}
+
+/// What the lines before `line` leave open.
+priv fn Doc.open_before(d: Doc, line: u64) -> State { if line == 0 { .Code } else { d.lines[line - 1].after } }
+
+/// Reads on up to line `end`, but no more than about `lines` lines or `bytes` bytes. The spans of
+/// a line that is longer than `longest` aren't kept.
+pub fn Doc.read(mut d: Doc, end: u64, lines: u64, bytes: u64, longest: u64) {
+    let done: u64 = 0
+    let n: u64 = 0
+    d.skip_same()
+    while d.next < end && n < lines && done < bytes {
+        let line = d.next
+        let before = d.open_before(line)
+        let len = d.lines[line].text.len()
+        let part = Part { line, stop: Stop { at: 0, state: before }, around: Around {}, before }
+        if std.mem.replace(mut d.part, .None) is .Some(p) { if p.line == line && p.before == before { part = p } }
+        if part.stop.at == 0 || len > longest { d.spans.clear() }
+        let from = part.stop.at
+        let stop = lex(d.lines[line].text, from, part.stop.state, mut part.around, bytes - done, mut d.spans)
+        done += stop.at - from
+        if stop.at < len {
+            part.stop = stop
+            d.part = .Some(part)
+            return
+        }
+        done += d.lines[line].ending.len()
+        n += 1
+        d.lines[line].spans = if len > longest { [] } else { d.spans.clone() }
+        d.lines[line].before = before
+        d.lines[line].after = stop.state
+        d.lines[line].changed = false
+        d.next += 1
+        d.skip_same()
+    }
+}
+
+/// Adds the spans of a line to `out`, with places from its start.
+pub fn Doc.spans(d: Doc, line: u64, mut out: Vec<highlights.Span>) { out.append_copy(d.lines[line].spans) }
+
+/// How much memory it takes, about.
+pub fn Doc.size(d: Doc) -> u64 {
+    let size = d.lines.cap() * 96
+    for l in d.lines { size += l.text.len() + l.spans.cap() * 12 }
+    size
+}

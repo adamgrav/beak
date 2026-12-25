@@ -1,0 +1,209 @@
+/// Where names, numbers, comments and the like end.
+///
+/// A line comes without its line end. A place past its end reads as 0.
+namespace highlights.auto
+
+@inline
+priv fn at(line: [u8], i: u64) -> u8 { if i < line.len() { line[i] } else { 0 } }
+
+priv fn is_name_start(b: u8) -> bool { b == '_' || std.text.is_ascii_alpha(b) }
+
+priv fn is_name_part(b: u8) -> bool { b == '_' || std.text.is_ascii_alnum(b) }
+
+/// Whether an expression may end in `b`.
+priv fn ends_value(b: u8) -> bool { is_name_part(b) || b == ')' || b == ']' }
+
+@derive(Copy)
+priv struct Char { code: u32, len: u64 }
+
+/// The character that starts at `i`.
+priv fn char_at(line: [u8], i: u64) -> Char {
+    let first = line[i].to_u32()
+    if first < 0x80 { return Char { code: first, len: 1 } }
+    let len: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    let code = first & (0x7fu32 >> len.to_u32())
+    for k in 1..len { code = code << 6 | (at(line, i + k) & 0x3f).to_u32() }
+    Char { code, len }
+}
+
+/// Adds a span, or makes the last one longer if it goes on from there.
+priv fn push(mut out: Vec<highlights.Span>, from: u64, to: u64, token: highlights.Token) {
+    if from >= to || token == highlights.NONE { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].to() == from && out[n - 1].token == token {
+        out[n - 1].len += (to - from).to_u32()
+        return
+    }
+    out.push(highlights.Span.of(from, to, token))
+}
+
+/// The first `a` or `b` from `i` on. Neither is ever a part of a longer character.
+priv fn find_either(line: [u8], i: u64, a: u8, b: u8) -> u64 {
+    let k = i
+    while k + 16 <= line.len() {
+        let v = std.simd.u8x16.load(line, k)
+        let found = (v == std.simd.u8x16.splat(a)) | (v == std.simd.u8x16.splat(b))
+        if found.any() { return k + found.bitmask().trailing_zeros().to_u64() }
+        k += 16
+    }
+    while k < line.len() && line[k] != a && line[k] != b { k += 1 }
+    k
+}
+
+/// Where the name that already has everything before `i` ends.
+priv fn name_end(line: [u8], i: u64) -> u64 {
+    let end = i
+    while end < line.len() {
+        if is_name_part(line[end]) {
+            end += 1
+            continue
+        }
+        if line[end] < 0x80 { break }
+        let c = char_at(line, end)
+        if !highlights.unicode.is_xid_continue(c.code) { break }
+        end += c.len
+    }
+    end
+}
+
+/// Where the first character of a name at `i` ends, or `i` if there's no name.
+priv fn name_start_end(line: [u8], i: u64) -> u64 {
+    if i >= line.len() { return i }
+    if line[i] < 0x80 { return if is_name_start(line[i]) { i + 1 } else { i } }
+    let c = char_at(line, i)
+    if highlights.unicode.is_xid_start(c.code) { i + c.len } else { i }
+}
+
+/// Where the name at `i` ends, or `i` if there's none.
+priv fn name_at(line: [u8], i: u64) -> u64 {
+    let end = name_start_end(line, i)
+    if end == i { i } else { name_end(line, end) }
+}
+
+/// Whether a name goes on up to `i`.
+priv fn is_name_before(line: [u8], i: u64) -> bool {
+    if i == 0 { return false }
+    if line[i - 1] < 0x80 { return is_name_part(line[i - 1]) }
+    let from = i - 1
+    while from > 0 && line[from] & 0xc0 == 0x80 { from -= 1 }
+    highlights.unicode.is_xid_continue(char_at(line, from).code)
+}
+
+/// Whether what comes after a name makes it something that's called.
+priv fn is_called(line: [u8], end: u64) -> bool {
+    match at(line, end) {
+        '(' => true
+        ':' => at(line, end + 1) == ':' && at(line, end + 2) == '<'
+        '!' => {
+            let b = at(line, end + 1)
+            b == '(' || b == '[' || b == '{' || b == '<'
+        }
+        _ => false
+    }
+}
+
+/// What the name `line[from..to]`, which starts with an ASCII letter or `_`, is.
+priv fn name_word(line: [u8], from: u64, to: u64, c: Around) -> Word {
+    let name = line[from..to]
+    if !c.after_dot { if look_up(name) is .Some(w) { return w } } else if std.bytes.eq(name, "await") {
+        return Word { token: KEYWORD_CONTROL, defines_function: false }
+    }
+    let called = is_called(line, to)
+    let by_case = case_token(name)
+    let token = if c.after_dot && called { FUNCTION } else if by_case != highlights.NONE { by_case } else if called || (c.after_function && !c.after_dot) { FUNCTION } else { highlights.NONE }
+    Word { token, defines_function: false }
+}
+
+/// A constant for `ALL_CAPITALS`, a type for `Capitalised`.
+priv fn case_token(name: [u8]) -> highlights.Token {
+    if name.len() < 2 { return highlights.NONE }
+    let first = std.text.is_ascii_upper(name[0])
+    if !first && name[0] != '_' { return highlights.NONE }
+    let upper = first
+    let lower = false
+    let ascii = true
+    for b in name[1..name.len()] {
+        if std.text.is_ascii_upper(b) { upper = true } else if std.text.is_ascii_lower(b) { lower = true } else if !is_name_part(b) { ascii = false }
+    }
+    if ascii && !lower && upper { CONSTANT } else if first && lower { TYPE } else { highlights.NONE }
+}
+
+priv fn skip_digits(line: [u8], i: u64, base: u64) -> u64 {
+    let end = i
+    while end < line.len() {
+        let b = line[end]
+        let is_digit = if base == 16 { std.text.is_ascii_hexdigit(b) } else { b >= '0' && b.to_u64() < 48 + base }
+        if !is_digit && b != '_' { break }
+        end += 1
+    }
+    end
+}
+
+/// Where the number that starts with the digit at `i` ends, with letters that go with it.
+priv fn number_end(line: [u8], i: u64) -> u64 {
+    let end = i
+    let kind = at(line, i + 1)
+    if line[i] == '0' && (kind == 'b' || kind == 'B') { end = skip_digits(line, i + 2, 2) } else if line[i] == '0' && (kind == 'o' || kind == 'O') { end = skip_digits(line, i + 2, 8) } else if line[i] == '0' && (kind == 'x' || kind == 'X') {
+        end = skip_digits(line, i + 2, 16)
+        if at(line, end) == '.' && std.text.is_ascii_hexdigit(at(line, end + 1)) { end = skip_digits(line, end + 1, 16) }
+        if at(line, end) == 'p' || at(line, end) == 'P' { end = exponent_end(line, end) }
+    } else {
+        end = skip_digits(line, i, 10)
+        if at(line, end) == '.' && std.text.is_ascii_digit(at(line, end + 1)) { end = skip_digits(line, end + 1, 10) }
+        if at(line, end) == 'e' || at(line, end) == 'E' { end = exponent_end(line, end) }
+    }
+    if is_name_start(at(line, end)) { while is_name_part(at(line, end)) { end += 1 } }
+    end
+}
+
+/// Where the exponent whose letter is at `i` ends, or `i` if it has no digits.
+priv fn exponent_end(line: [u8], i: u64) -> u64 {
+    let from = if at(line, i + 1) == '+' || at(line, i + 1) == '-' { i + 2 } else { i + 1 }
+    if std.text.is_ascii_digit(at(line, from)) { skip_digits(line, from, 10) } else { i }
+}
+
+/// Goes on with a `/* */` comment that `depth` more ends are missing from.
+priv fn scan_comment(line: [u8], i: u64, depth: u8, doc: bool, mut out: Vec<highlights.Span>) -> Stop {
+    let token = if doc { COMMENT_DOC } else { COMMENT }
+    let end = i
+    let open = depth
+    while end < line.len() {
+        let b = line[end]
+        let next = at(line, end + 1)
+        if b == '/' && next == '*' {
+            if open < 255 { open += 1 }
+            end += 2
+        } else if b == '*' && next == '/' {
+            end += 2
+            open -= 1
+            if open == 0 {
+                push(mut out, i, end, token)
+                return Stop { at: end, state: .Code }
+            }
+        } else { end = find_either(line, end + 1, '/', '*') }
+    }
+    push(mut out, i, line.len(), token)
+    Stop { at: line.len(), state: .Comment { depth: open, doc } }
+}
+
+/// Where the colour `#rgb`, with 3, 4, 6 or 8 digits, ends, or `i` if it isn't one.
+priv fn hex_color_end(line: [u8], i: u64) -> u64 {
+    let end = i + 1
+    while std.text.is_ascii_hexdigit(at(line, end)) { end += 1 }
+    let n = end - i - 1
+    if (n == 3 || n == 4 || n == 6 || n == 8) && !is_name_part(at(line, end)) { end } else { i }
+}
+
+/// Where the directive at `i`, a `#` and a word, ends, or `i` if the word is no directive.
+priv fn directive_end(line: [u8], i: u64) -> u64 {
+    let end = i + 1
+    while std.text.is_ascii_lower(at(line, end)) || at(line, end) == '_' || end > i + 1 && std.text.is_ascii_digit(at(line, end)) { end += 1 }
+    if end == i + 1 || is_name_part(at(line, end)) { return i }
+    let word = line[i + 1..end]
+    if is_in(DIRECTIVES, word) || is_in(HASH_ATTRIBUTES, word) { end } else { i }
+}
+
+priv fn is_in(words: [str], word: [u8]) -> bool {
+    for w in words { if std.bytes.eq(w, word) { return true } }
+    false
+}
