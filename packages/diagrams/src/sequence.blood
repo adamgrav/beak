@@ -1,0 +1,304 @@
+/// Sequence diagrams: who takes part, and what happens between them down the page.
+namespace diagrams
+
+/// How the head of a participant is drawn.
+@derive(Copy, Eq, Show)
+enum Role { Box, Actor, Boundary, Control, Entity, Database, Collections, Queue }
+
+struct Participant {
+    id: str
+    label: str
+    role: Role = .Box
+    /// The `box` it stands in.
+    group: Option<u64>
+}
+
+struct PeopleBox { title: str, color: Option<Color> }
+
+@derive(Copy, Eq, Show)
+enum Tip { None, Filled, Open, Cross }
+
+struct Message {
+    from: u64
+    to: u64
+    text: str
+    dotted: bool
+    tip: Tip
+    /// With a tip at both ends.
+    both: bool
+    activate: bool
+    deactivate: bool
+}
+
+@derive(Copy, Eq, Show)
+enum Beside { Left, Right, Over }
+
+/// A note beside `first`, or over all from `first` to `last`.
+struct Note { side: Beside, first: u64, last: u64, text: str }
+
+@derive(Copy)
+struct Count { next: u32, step: u32 }
+
+/// A frame such as a `loop`, or without a kind a band of colour.
+struct Opened { kind: Option<str>, label: str, fill: Option<Color> }
+
+enum Event {
+    Message(Message)
+    Note(Note)
+    Activate(u64)
+    Deactivate(u64)
+    /// The head of the participant is drawn here instead of at the top.
+    Create(u64)
+    /// The line of the participant ends after its next message.
+    Destroy(u64)
+    /// Messages are numbered from here on, or no longer.
+    Number(Option<Count>)
+    Open(Opened)
+    Else(str)
+    End
+}
+
+struct Sequence { title: Option<str>, people: Vec<Participant>, boxes: Vec<PeopleBox>, events: Vec<Event> }
+
+/// More participants than this are not drawn.
+priv const MOST_PEOPLE: u64 = 40
+
+/// A diagram being read: the participants by name, how many frames are open, and the open `box`.
+priv struct Script { out: Sequence, ids: Map<str, u64>, depth: u64 = 0, group: Option<u64> = .None }
+
+fn read_sequence(s: Source, most: u64) -> Sequence fails { Refusal } {
+    let p = Script { out: Sequence { title: .None, people: [], boxes: [], events: [] }, ids: Map.new() }
+    let skipped = Skipped {}
+    for l in s.body {
+        let (people, events, boxes, group) = (p.out.people.len(), p.out.events.len(), p.out.boxes.len(), p.group)
+        if !p.read(l.text) {
+            // What the line added before it failed goes too.
+            for i in people..p.out.people.len() { p.ids.remove(p.out.people[i].id) }
+            p.out.people.truncate(people)
+            p.out.events.truncate(events)
+            p.out.boxes.truncate(boxes)
+            p.group = group
+            skipped.add(l.number, l.text)
+        }
+        if p.out.people.len() > MOST_PEOPLE { fail .TooMany { limit: MOST_PEOPLE, what: "participants" } }
+        if p.out.events.len() + p.out.boxes.len() > most { fail .TooMany { limit: most, what: "items" } }
+        if p.depth > MAX_DEPTH { fail .TooDeep }
+    }
+    // Frames that are still open end here.
+    for _ in 0..p.depth { p.out.events.push(.End) }
+    if p.out.events.len() + p.out.boxes.len() > most { fail .TooMany { limit: most, what: "items" } }
+    if p.out.people.is_empty() { fail skipped.refusal() }
+    p.out
+}
+
+/// Reads one line. False when it makes no sense.
+priv fn Script.read(mut p: Script, line: str) -> bool {
+    let l = trim(line)
+    while l.ends_with(";") { l = l[0..l.len - 1] }
+    l = trim_end(l)
+    let c = cut_space(l) ?? Cut { before: l, after: "" }
+    let rest = trim(c.after)
+    let command = c.before
+    while command.ends_with(":") { command = command[0..command.len - 1] }
+    match command {
+        "participant" => { return p.declare(rest, false) is .Some(_) }
+        "actor" => { return p.declare(rest, true) is .Some(_) }
+        "create" => {
+            let k = cut_space(rest) ?? Cut { before: rest, after: "" }
+            if k.before != "participant" && k.before != "actor" { return false }
+            let before = p.out.people.len()
+            let .Some(i) = p.declare(trim(k.after), k.before == "actor") else { return false }
+            if p.out.people.len() > before { p.out.events.push(.Create(i)) }
+        }
+        "destroy" | "activate" | "deactivate" => {
+            let .Some(i) = p.person(rest) else { return false }
+            p.out.events.push(match command { "destroy" => .Destroy(i), "activate" => .Activate(i), _ => .Deactivate(i) })
+        }
+        "title" => {
+            let t = trim(l[5..l.len])
+            while t.starts_with(":") { t = t[1..t.len] }
+            let title = clean_quoted(t)
+            if title.len() > 0 { p.out.title = .Some(title) }
+        }
+        "accTitle" | "accDescr" | "link" | "links" | "properties" | "details" => {}
+        "autonumber" => {
+            if rest == "off" { p.out.events.push(.Number(.None)); return true }
+            let given = words(rest)
+            let count = Count { next: 1, step: 1 }
+            if given.len() > 0 {
+                let .Some(n) = whole(given[0]) else { return false }
+                count.next = n
+            }
+            if given.len() > 1 {
+                let .Some(n) = whole(given[1]) else { return false }
+                count.step = n
+            }
+            p.out.events.push(.Number(.Some(count)))
+        }
+        "Note" | "note" => { return p.note(rest) }
+        "loop" | "alt" | "opt" | "par" | "critical" | "break" => {
+            p.depth += 1
+            p.out.events.push(.Open(Opened { kind: .Some(command.to_owned()), label: clean(rest), fill: .None }))
+        }
+        "rect" => {
+            p.depth += 1
+            p.out.events.push(.Open(Opened { kind: .None, label: "", fill: color_of(rest) }))
+        }
+        "box" => {
+            if p.group is .Some(_) { return false }
+            p.out.boxes.push(read_box(rest))
+            p.group = .Some(p.out.boxes.len() - 1)
+        }
+        "else" | "and" | "option" => {
+            if p.depth == 0 { return false }
+            p.out.events.push(.Else(clean(rest)))
+        }
+        "end" => {
+            if p.group is .Some(_) {
+                p.group = .None
+            } else {
+                if p.depth == 0 { return false }
+                p.depth -= 1
+                p.out.events.push(.End)
+            }
+        }
+        _ => { return p.message(l) }
+    }
+    true
+}
+
+/// A whole number that fits.
+priv fn whole(s: str) -> Option<u32> {
+    let d = after(s, "+") ?? s
+    let n: u64 = 0
+    for i in 0..d.len {
+        if !is_digit(d.byte(i)) { return .None }
+        n = n * 10 + (d.byte(i) - '0').to_u64()
+        if n > 4294967295 { return .None }
+    }
+    if d.is_empty() { .None } else { .Some(n.to_u32()) }
+}
+
+/// `A`, `A as Name` or `A@{ "type": "database" }`.
+priv fn Script.declare(mut p: Script, rest: str, actor: bool) -> Option<u64> {
+    let meta = cut(rest, "@{") ?? Cut { before: rest, after: "" }
+    let c = cut(meta.before, " as ") ?? Cut { before: meta.before, after: meta.before }
+    let .Some(i) = p.person(c.before) else { return .None }
+    p.out.people[i].label = clean_quoted(c.after)
+    p.out.people[i].role = if actor { .Actor } else { role_of(meta.after) }
+    p.out.people[i].group = either(p.out.people[i].group, p.group)
+    .Some(i)
+}
+
+/// The participant with this name, which joins when it is named for the first time.
+priv fn Script.person(mut p: Script, text: str) -> Option<u64> {
+    let name = trim(text)
+    while name.starts_with("\"") { name = name[1..name.len] }
+    while name.ends_with("\"") { name = name[0..name.len - 1] }
+    if name.is_empty() || name.contains(":") || name.contains(",") { return .None }
+    if p.ids.lookup(name) is .Some(i) { return .Some(i) }
+    let i = p.out.people.len()
+    p.ids.insert(name.to_owned(), i)
+    p.out.people.push(Participant { id: name.to_owned(), label: clean(name), group: p.group })
+    .Some(i)
+}
+
+/// `left of A: text`, `right of A: text`, `over A: text` or `over A, B: text`.
+priv fn Script.note(mut p: Script, rest: str) -> bool {
+    let .Some(c) = cut(rest, ":") else { return false }
+    let place = trim(c.before)
+    let side: Beside = .Over
+    let who = place
+    if starts_with_any_case(place, 0, "left of ") {
+        side = .Left
+        who = place[8..place.len]
+    } else if starts_with_any_case(place, 0, "right of ") {
+        side = .Right
+        who = place[9..place.len]
+    } else if starts_with_any_case(place, 0, "over ") {
+        who = place[5..place.len]
+    } else {
+        return false
+    }
+    let pair = cut(who, ",") ?? Cut { before: who, after: who }
+    if side != .Over { pair = Cut { before: who, after: who } }
+    let .Some(a) = p.person(pair.before) else { return false }
+    let .Some(b) = p.person(pair.after) else { return false }
+    p.out.events.push(.Note(Note { side, first: std.num.min(a, b), last: std.num.max(a, b), text: clean_quoted(c.after) }))
+    true
+}
+
+priv struct Arrow { mark: str, dotted: bool, tip: Tip, both: bool }
+
+/// Longer marks come before those that they begin with.
+priv const ARROWS: [Arrow; 10] = [
+    Arrow { mark: "<<-->>", dotted: true, tip: .Filled, both: true }
+    Arrow { mark: "<<->>", dotted: false, tip: .Filled, both: true }
+    Arrow { mark: "-->>", dotted: true, tip: .Filled, both: false }
+    Arrow { mark: "->>", dotted: false, tip: .Filled, both: false }
+    Arrow { mark: "--x", dotted: true, tip: .Cross, both: false }
+    Arrow { mark: "-x", dotted: false, tip: .Cross, both: false }
+    Arrow { mark: "--)", dotted: true, tip: .Open, both: false }
+    Arrow { mark: "-)", dotted: false, tip: .Open, both: false }
+    Arrow { mark: "-->", dotted: true, tip: .None, both: false }
+    Arrow { mark: "->", dotted: false, tip: .None, both: false }
+]
+
+/// `A->>B: text`. A `+` or `-` before the second name starts or ends an activation.
+priv fn Script.message(mut p: Script, l: str) -> bool {
+    let c = cut(l, ":") ?? Cut { before: l, after: "" }
+    let head = c.before
+    for at in 0..head.len {
+        if head.byte(at) != '-' && head.byte(at) != '<' { continue }
+        for k in 0..10 {
+            if !stands_at(head, at, ARROWS[k].mark) { continue }
+            let rest = trim_start(head[at + ARROWS[k].mark.len()..head.len])
+            let (activate, deactivate) = (rest.starts_with("+"), rest.starts_with("-"))
+            if activate || deactivate { rest = rest[1..rest.len] }
+            let .Some(from) = p.person(head[0..at]) else { return false }
+            let .Some(to) = p.person(rest) else { return false }
+            p.out.events.push(.Message(Message {
+                from, to, text: clean(c.after), dotted: ARROWS[k].dotted, tip: ARROWS[k].tip, both: ARROWS[k].both, activate, deactivate
+            }))
+            return true
+        }
+    }
+    false
+}
+
+priv fn role_of(meta: str) -> Role {
+    let .Some(c) = cut(meta, "type") else { return .Box }
+    let s = c.after
+    let from: u64 = 0
+    while from < s.len {
+        let space = space_at(s, from)
+        if space == 0 && s.byte(from) != '"' && s.byte(from) != ':' { break }
+        from += std.num.max(space, 1)
+    }
+    let to = from
+    while to < s.len && is_letter(s.byte(to)) { to += 1 }
+    match s[from..to] {
+        "actor" => .Actor
+        "boundary" => .Boundary
+        "control" => .Control
+        "entity" => .Entity
+        "database" => .Database
+        "collections" => .Collections
+        "queue" => .Queue
+        _ => .Box
+    }
+}
+
+/// `rgb(…) Title`, `lightblue Title` or a title alone.
+priv fn read_box(text: str) -> PeopleBox {
+    let rest = trim(text)
+    if rest.starts_with("rgb(") || rest.starts_with("rgba(") {
+        if cut(rest, ")") is .Some(c) {
+            return PeopleBox { title: clean_quoted(c.after), color: color_of(rest[0..c.before.len + 1]) }
+        }
+    }
+    let c = cut_space(rest) ?? Cut { before: rest, after: "" }
+    if c.before.len == 11 && starts_with_any_case(c.before, 0, "transparent") { return PeopleBox { title: clean_quoted(c.after), color: .None } }
+    if color_of(c.before) is .Some(color) { return PeopleBox { title: clean_quoted(c.after), color: .Some(color) } }
+    PeopleBox { title: clean_quoted(rest), color: .None }
+}

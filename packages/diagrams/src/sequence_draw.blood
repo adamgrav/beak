@@ -1,0 +1,379 @@
+/// Draws sequence diagrams: participants across the top, and what happens down the page.
+namespace diagrams
+
+priv const ACTIVE_W: f32 = 10.0
+priv const THIN: f32 = 1.25
+
+/// A frame that is still open. `x0` and `x1` hold what it has to surround.
+priv struct Frame { kind: Option<Text>, label: Text, fill: Option<Color>, top: f32, dividers: Vec<(f32, Text)>, x0: f32, x1: f32 }
+
+/// A diagram being drawn from top to bottom, on layers that are put together at the end.
+priv struct Play {
+    look: Look
+    small: Font
+    /// The middle of each participant, their labels and the sizes of their heads.
+    x: Vec<f32>
+    names: Vec<Text>
+    heads: Vec<Size>
+    /// Where the next event goes.
+    y: f32
+    /// Where the line of each participant starts and ends.
+    starts: Vec<f32>
+    ends: Vec<Option<f32>>
+    /// Who ends with their next message.
+    doomed: Vec<u64>
+    /// The tops of the activations of each participant that have not ended.
+    active: Vec<Vec<f32>>
+    frames: Vec<Frame>
+    count: Option<Count> = .None
+    groups: Canvas, back: Canvas, lines: Canvas, bars: Canvas, tabs: Canvas, front: Canvas, tops: Canvas
+}
+
+fn Sequence.draw(s: Sequence, look: Look) -> Option<Scene> needs { Type } {
+    let small = look.small()
+    let n = s.people.len()
+    let names = [set_text(p.label, look.font.sound()) for p in s.people]
+    let heads = [s.people[i].role.head_size(names[i].size) for i in 0..n]
+    let titles = [set_text(b.title, small.bold()) for b in s.boxes]
+    let texts = [e.text(small) for e in s.events]
+    let head_h: f32 = 0.0
+    for h in heads { head_h = head_h.max(h.h) }
+    // Boxes have their titles above the heads.
+    let lead: f32 = if s.boxes.is_empty() { 0.0 } else if highest(titles) > 0.0 { highest(titles) + 18.0 } else { 10.0 }
+    let top = lead + head_h
+    let p = Play {
+        look, small, x: s.middles(heads, texts), names, heads, y: top + 20.0
+        starts: Vec.filled(n, top), ends: Vec.filled(n, .None), doomed: [], active: Vec.filled(n, []), frames: []
+        groups: Canvas.new(), back: Canvas.new(), lines: Canvas.new(), bars: Canvas.new(), tabs: Canvas.new(), front: Canvas.new(), tops: Canvas.new()
+    }
+    let created: Vec<bool> = Vec.filled(n, false)
+    for i in 0..s.events.len() {
+        match s.events[i] {
+            .Message(m) => p.message(m, texts[i])
+            .Note(note) => p.note(note, texts[i])
+            .Activate(a) => p.active[a].push(p.y - 8.0)
+            .Deactivate(a) => p.end_active(a, p.y - 8.0)
+            .Create(a) => {
+                created[a] = true
+                p.create(a, s.people[a].role)
+            }
+            .Destroy(a) => p.doomed.push(a)
+            .Number(count) => { p.count = count }
+            .Open(o) => p.open(o, texts[i])
+            .Else(_) => {
+                if p.frames.len() > 0 { p.frames[p.frames.len() - 1].dividers.push((p.y, texts[i].clone())) }
+                p.y += texts[i].size.h + 14.0
+            }
+            .End => p.close()
+        }
+    }
+    let end = p.y + 4.0
+    for a in 0..n { while p.active[a].len() > 0 { p.end_active(a, end - 8.0) } }
+    for b in 0..s.boxes.len() { p.group(s, b, titles[b], end + head_h + 10.0) }
+    for i in 0..n {
+        p.lines.line([pt(p.x[i], p.starts[i]), pt(p.x[i], p.ends[i] ?? end)], 1.0, look.node_border)
+        if !created[i] { p.tops.head(s.people[i].role, p.names[i], pt(p.x[i], top - p.heads[i].h), p.heads[i], look) }
+        if p.ends[i] is .None { p.tops.head(s.people[i].role, p.names[i], pt(p.x[i], end), p.heads[i], look) }
+    }
+    let Play { groups, back, lines, bars, tabs, front, tops, .. } = p
+    groups.append(back)
+    groups.append(lines)
+    groups.append(bars)
+    groups.append(tabs)
+    groups.append(front)
+    groups.append(tops)
+    groups.finish(look)
+}
+
+priv fn Event.text(e: Event, font: Font) -> Text needs { Type } {
+    match e {
+        .Message(m) => set_text(m.text, font)
+        .Note(n) => set_text(n.text, font)
+        .Open(o) => if o.label.is_empty() { no_text() } else { set_text("[${o.label}]", font) }
+        .Else(t) => if t.is_empty() { no_text() } else { set_text("[$t]", font) }
+        _ => no_text()
+    }
+}
+
+/// Two participants have to be at least `room` apart.
+@derive(Copy)
+priv struct Apart { from: u64, room: f32 }
+
+/// The middle of each participant: as close as their heads and all texts between them allow.
+priv fn Sequence.middles(s: Sequence, heads: Vec<Size>, texts: Vec<Text>) -> Vec<f32> {
+    let n = heads.len()
+    let numbered: f32 = 0.0
+    for e in s.events { if e is .Number(.Some(_)) { numbered = 20.0 } }
+    // What each one needs from those before it.
+    let apart: Vec<Vec<Apart>> = Vec.filled(n, [])
+    for i in 0..s.events.len() {
+        let w = texts[i].size.w
+        match s.events[i] {
+            .Message(m) => {
+                if m.from != m.to {
+                    apart[std.num.max(m.from, m.to)].push(Apart { from: std.num.min(m.from, m.to), room: w + 32.0 + numbered })
+                } else if m.from + 1 < n {
+                    apart[m.from + 1].push(Apart { from: m.from, room: w + 48.0 + numbered })
+                }
+            }
+            .Note(t) => {
+                let a = t.first
+                match t.side {
+                    .Right => { if a + 1 < n { apart[a + 1].push(Apart { from: a, room: w + 40.0 }) } }
+                    .Left => { if a > 0 { apart[a].push(Apart { from: a - 1, room: w + 40.0 }) } }
+                    .Over => {
+                        if a < t.last {
+                            apart[t.last].push(Apart { from: a, room: (w - 20.0).max(0.0) })
+                        } else {
+                            let half = w / 2.0 + 22.0
+                            if a > 0 { apart[a].push(Apart { from: a - 1, room: half + heads[a - 1].w / 2.0 }) }
+                            if a + 1 < n { apart[a + 1].push(Apart { from: a, room: half + heads[a + 1].w / 2.0 }) }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let x: Vec<f32> = [heads[0].w / 2.0 + (if s.people[0].group is .Some(_) { 10.0 } else { 0.0 })]
+    for j in 1..n {
+        let edge: f32 = if s.people[j - 1].group != s.people[j].group { 20.0 } else { 0.0 }
+        let at = x[j - 1] + (heads[j - 1].w + heads[j].w) / 2.0 + 24.0 + edge
+        for a in apart[j] { at = at.max(x[a.from] + a.room) }
+        x.push(at)
+    }
+    x
+}
+
+/// Where an arrow meets the line of a participant, or its activation.
+priv fn Play.side(p: Play, i: u64, right: bool) -> f32 {
+    let deep = p.active[i].len()
+    if deep == 0 { return p.x[i] }
+    p.x[i] + (deep - 1).to_f32() * 4.0 + (if right { ACTIVE_W / 2.0 } else { -ACTIVE_W / 2.0 })
+}
+
+/// Ends the innermost activation of a participant.
+priv fn Play.end_active(mut p: Play, i: u64, y: f32) {
+    let deep = p.active[i].len()
+    if deep == 0 { return }
+    let top = p.active[i][deep - 1]
+    p.active[i].truncate(deep - 1)
+    let x = p.x[i] + (deep - 1).to_f32() * 4.0
+    let bar = Rect { x0: x - ACTIVE_W / 2.0, y0: top, x1: x + ACTIVE_W / 2.0, y1: y.max(top + 8.0) }
+    p.bars.shape(rounded(bar, 1.0), p.look.node_fill, p.look.node_border, 1.0)
+}
+
+/// Makes the open frames wide enough for what is between `x0` and `x1`.
+priv fn Play.surround(mut p: Play, x0: f32, x1: f32) {
+    for i in 0..p.frames.len() {
+        p.frames[i].x0 = p.frames[i].x0.min(x0)
+        p.frames[i].x1 = p.frames[i].x1.max(x1)
+    }
+}
+
+priv fn Play.message(mut p: Play, m: Message, t: Text) needs { Type } {
+    let y = p.y
+    if m.activate { p.active[m.to].push(y + t.size.h + 6.0) }
+    let own = m.from == m.to
+    let right = own || m.to > m.from
+    let x = p.side(m.from, right)
+    let line_y = y + (if own || t.text.len() > 0 { t.size.h + 6.0 } else { 4.0 })
+    let short: f32 = if m.tip == .Filled { 8.0 } else { 0.0 }
+    if own {
+        p.front.label_at(t, pt(x + 8.0, y), p.small, p.look.muted, .Start)
+        let low = line_y + 18.0
+        p.front.arrow_line([pt(x, line_y), pt(x + 30.0, line_y), pt(x + 30.0, low), pt(x + 2.0 + short, low)], m.dotted, p.look)
+        p.front.tip(m.tip, pt(x, low), -1.0, p.look)
+        p.surround(p.x[m.from] - ACTIVE_W, (x + 30.0).max(x + 8.0 + t.size.w))
+        p.y = low + 16.0
+    } else {
+        let end = p.side(m.to, !right)
+        let way: f32 = if right { 1.0 } else { -1.0 }
+        let mid = (x + end) / 2.0
+        p.front.label(t, pt(mid, y + t.size.h / 2.0), p.small, p.look.muted, .Center)
+        let start = if m.both { x + way * short } else { x }
+        p.front.arrow_line([pt(start, line_y), pt(end - way * short, line_y)], m.dotted, p.look)
+        p.front.tip(m.tip, pt(end, line_y), way, p.look)
+        if m.both { p.front.tip(m.tip, pt(x, line_y), -way, p.look) }
+        let (lo, hi) = (p.x[m.from].min(p.x[m.to]) - ACTIVE_W, p.x[m.from].max(p.x[m.to]) + ACTIVE_W)
+        p.surround(lo.min(mid - t.size.w / 2.0), hi.max(mid + t.size.w / 2.0))
+        p.y = line_y + 16.0
+    }
+    if p.count is .Some(c) {
+        let font = Font { size: 10.0, line: 12.0, weight: 600.0, ..p.look.font.sound() }
+        let number = set_text("${c.next}", font)
+        let half = (number.size.w / 2.0 + 4.0).max(8.0)
+        p.front.shape(rounded(Rect { x0: x - half, y0: line_y - 8.0, x1: x + half, y1: line_y + 8.0 }, 8.0), p.look.line, p.look.line, 1.0)
+        p.front.label(number, pt(x, line_y), font, p.look.surface, .Center)
+        let next = c.next.to_u64() + c.step.to_u64()
+        p.count = .Some(Count { next: std.num.min(next, 4294967295).to_u32(), step: c.step })
+    }
+    if m.deactivate { p.end_active(m.from, line_y) }
+    let end_y = if own { line_y + 18.0 } else { line_y }
+    let left: Vec<u64> = []
+    for d in p.doomed.clone() {
+        if d != m.from && d != m.to { left.push(d); continue }
+        let y = end_y + 14.0
+        p.ends[d] = .Some(y)
+        p.front.line([pt(p.x[d] - 7.0, y - 7.0), pt(p.x[d] + 7.0, y + 7.0)], 2.0, p.look.line)
+        p.front.line([pt(p.x[d] - 7.0, y + 7.0), pt(p.x[d] + 7.0, y - 7.0)], 2.0, p.look.line)
+        p.y = p.y.max(end_y + 30.0)
+    }
+    p.doomed = left
+}
+
+priv fn Play.note(mut p: Play, note: Note, t: Text) {
+    let w = t.size.w + 20.0
+    let h = t.size.h + 14.0
+    let a = p.x[note.first]
+    let r = Rect { x0: a + 12.0, y0: p.y + 2.0, x1: a + 12.0 + w, y1: p.y + 2.0 + h }
+    if note.side == .Left {
+        r.x0 = a - 12.0 - w
+        r.x1 = a - 12.0
+    }
+    if note.side == .Over {
+        let b = p.x[note.last]
+        let wide = (b - a + 40.0).max(w)
+        r.x0 = (a + b) / 2.0 - wide / 2.0
+        r.x1 = (a + b) / 2.0 + wide / 2.0
+    }
+    p.front.shape(rounded(r, 2.0), p.look.note_fill, p.look.note_border, 1.0)
+    p.front.label(t, pt((r.x0 + r.x1) / 2.0, r.y0 + h / 2.0), p.small, p.look.text, .Center)
+    p.surround(r.x0, r.x1)
+    p.y = r.y0 + h + 14.0
+}
+
+priv fn Play.create(mut p: Play, a: u64, role: Role) {
+    let s = p.heads[a]
+    p.tops.head(role, p.names[a], pt(p.x[a], p.y), s, p.look)
+    p.starts[a] = p.y + s.h
+    p.surround(p.x[a] - s.w / 2.0, p.x[a] + s.w / 2.0)
+    p.y = p.y + s.h + 14.0
+}
+
+priv fn Play.open(mut p: Play, o: Opened, label: Text) needs { Type } {
+    let kind: Option<Text> = .None
+    let h: f32 = if o.fill is .Some(_) { 8.0 } else { 0.0 }
+    if o.kind is .Some(k) {
+        let t = set_text(k, p.small.bold())
+        h = t.size.h.max(label.size.h) + 14.0
+        kind = .Some(t)
+    }
+    p.frames.push(Frame { kind, label: label.clone(), fill: o.fill, top: p.y, dividers: [], x0: std.f32.MAX, x1: std.f32.MIN })
+    p.y += h
+}
+
+priv fn Play.close(mut p: Play) {
+    let .Some(f) = p.frames.try_remove(std.num.max(p.frames.len(), 1) - 1) else { return }
+    if f.x0 > f.x1 {
+        f.x0 = p.x[0]
+        f.x1 = p.x[p.x.len() - 1]
+    }
+    let border = p.look.node_border
+    let x0 = f.x0 - 12.0
+    let tab: f32 = if f.kind is .Some(k) { k.size.w + 18.0 } else { 0.0 }
+    let x1 = (f.x1 + 12.0).max(x0 + tab + f.label.size.w + 20.0)
+    let bottom = p.y - 4.0
+    if f.kind is .Some(kind) {
+        let low = f.top + (kind.size.h.max(f.label.size.h) + 6.0)
+        p.back.outline(box_outline(Rect { x0, y0: f.top, x1, y1: bottom }), 1.0, border)
+        let corner = pt(x0 + tab, low - 6.0)
+        p.tabs.shape([pt(x0, f.top), pt(x0 + tab, f.top), corner, pt(x0 + tab - 6.0, low), pt(x0, low)], p.look.node_fill, border, 1.0)
+        p.tabs.label_at(kind, pt(x0 + 9.0, f.top + 3.0), p.small.bold(), p.look.text, .Start)
+        p.tabs.label_at(f.label, pt(x0 + tab + 8.0, f.top + 3.0), p.small, p.look.muted, .Start)
+        for (y, label) in f.dividers {
+            p.back.dashed([pt(x0, y), pt(x1, y)], 1.0, border, 4.0, 3.0)
+            p.tabs.label_at(label, pt(x0 + 9.0, y + 4.0), p.small, p.look.muted, .Start)
+        }
+    } else if f.fill is .Some(fill) {
+        let band = tinted_fill(p.look.surface, fill, 0.04, 0.03).alpha(0.55)
+        p.back.fill(rounded(Rect { x0, y0: f.top - 2.0, x1, y1: bottom }, 4.0), band)
+    }
+    p.surround(x0, x1)
+    p.y = bottom + 16.0
+}
+
+/// Draws a `box` behind its participants, down to `bottom`.
+priv fn Play.group(mut p: Play, s: Sequence, b: u64, title: Text, bottom: f32) {
+    let inside = [i for i in 0..s.people.len() if s.people[i].group == .Some(b)]
+    if inside.is_empty() { return }
+    let (first, last) = (inside[0], inside[inside.len() - 1])
+    let x0 = p.x[first] - p.heads[first].w / 2.0 - 10.0
+    let x1 = p.x[last] + p.heads[last].w / 2.0 + 10.0
+    if x1 - x0 < title.size.w + 20.0 {
+        let mid = (x0 + x1) / 2.0
+        x0 = mid - title.size.w / 2.0 - 10.0
+        x1 = mid + title.size.w / 2.0 + 10.0
+    }
+    let fill = p.look.cluster_fill
+    if s.boxes[b].color is .Some(c) { fill = tinted_fill(p.look.surface, c, 0.035, 0.03) }
+    p.groups.shape(rounded(Rect { x0, y0: 0.0, x1, y1: bottom }, 6.0), fill, p.look.group_border(), 1.0)
+    p.groups.label(title, pt((x0 + x1) / 2.0, 7.0 + title.size.h / 2.0), p.small.bold(), p.look.muted, .Center)
+}
+
+priv fn Canvas.arrow_line(mut c: Canvas, move points: Vec<Pt>, dotted: bool, look: Look) {
+    if dotted { c.dashed(points, THIN, look.line, 4.0, 3.0) } else { c.line(points, THIN, look.line) }
+}
+
+/// Draws a tip that points right for a `way` of 1 and left for -1.
+priv fn Canvas.tip(mut c: Canvas, tip: Tip, at: Pt, way: f32, look: Look) {
+    match tip {
+        .None => {}
+        .Filled => { c.fill(arrowhead(at, pt(way, 0.0), 9.0, 8.0), look.line) }
+        .Open => { c.line([at.shift(-way * 8.0, way * 4.5), at, at.shift(-way * 8.0, -way * 4.5)], THIN, look.line) }
+        .Cross => {
+            c.line([at.shift(-way * 9.0, way * 4.0), at.shift(-way, -way * 4.0)], 1.5, look.line)
+            c.line([at.shift(-way * 9.0, -way * 4.0), at.shift(-way, way * 4.0)], 1.5, look.line)
+        }
+    }
+}
+
+priv fn Role.head_size(r: Role, t: Size) -> Size {
+    match r {
+        .Box => size((t.w + 24.0).max(72.0), t.h + 16.0)
+        .Actor => size(t.w.max(40.0), 40.0 + t.h)
+        .Boundary | .Control | .Entity => size(t.w.max(44.0), 36.0 + t.h)
+        .Database => Form.Cylinder.size(t)
+        .Collections => Form.StackedRect.size(t)
+        .Queue => Form.HCylinder.size(t)
+    }
+}
+
+/// Draws the head of a participant with its top centre at `top`.
+priv fn Canvas.head(mut c: Canvas, role: Role, name: Text, top: Pt, s: Size, look: Look) {
+    let Pt { x, y } = top
+    let line = look.line
+    let paint = Paint { fill: look.node_fill, border: look.node_border, text: look.text }
+    let mid = pt(x, y + s.h / 2.0)
+    let glyph: f32 = if role == .Actor { 40.0 } else { 36.0 }
+    match role {
+        .Box => {
+            c.shape(rounded(s.around(mid), 4.0), look.node_fill, look.node_border, 1.0)
+            c.label(name, mid, look.font, look.text, .Center)
+            return
+        }
+        .Database => { c.node(.Cylinder, name, mid, s, paint, look, RECT_RADIUS); return }
+        .Collections => { c.node(.StackedRect, name, mid, s, paint, look, RECT_RADIUS); return }
+        .Queue => { c.node(.HCylinder, name, mid, s, paint, look, RECT_RADIUS); return }
+        .Actor => {
+            c.shape(ellipse(pt(x, y + 7.0), 7.0, 7.0), look.node_fill, line, THIN)
+            c.line([pt(x, y + 14.0), pt(x, y + 26.0)], THIN, line)
+            c.line([pt(x - 10.0, y + 18.0), pt(x + 10.0, y + 18.0)], THIN, line)
+            c.line([pt(x - 8.0, y + 36.0), pt(x, y + 26.0), pt(x + 8.0, y + 36.0)], THIN, line)
+        }
+        .Boundary => {
+            c.shape(ellipse(pt(x + 5.0, y + 15.0), 11.0, 11.0), look.node_fill, line, THIN)
+            c.line([pt(x - 14.0, y + 4.0), pt(x - 14.0, y + 26.0)], THIN, line)
+            c.line([pt(x - 14.0, y + 15.0), pt(x - 6.0, y + 15.0)], THIN, line)
+        }
+        .Control => {
+            c.shape(ellipse(pt(x, y + 17.0), 12.0, 12.0), look.node_fill, line, THIN)
+            c.line([pt(x + 4.0, y + 1.0), pt(x - 1.0, y + 5.0), pt(x + 4.0, y + 9.0)], THIN, line)
+        }
+        .Entity => {
+            c.shape(ellipse(pt(x, y + 14.0), 12.0, 12.0), look.node_fill, line, THIN)
+            c.line([pt(x - 12.0, y + 29.0), pt(x + 12.0, y + 29.0)], THIN, line)
+        }
+    }
+    c.label(name, pt(x, y + glyph + name.size.h / 2.0), look.font, look.text, .Center)
+}
