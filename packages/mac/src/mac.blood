@@ -46,6 +46,9 @@ pub extern service Mac {
     priv fn rect_of(object: u64, sel: u64) -> Rect = "objc_msgSend";
     priv fn set_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) = "objc_msgSend";
     priv fn set_rect_now(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, display: u64) = "objc_msgSend";
+    priv fn mark(object: u64, sel: u64, text: u64, from: u64, len: u64, at: u64, over: u64) -> u64 = "objc_msgSend";
+    priv fn first_rect(object: u64, sel: u64, from: u64, len: u64, actual: u64) -> Rect = "objc_msgSend";
+    priv fn add_tip(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, owner: u64, data: u64) -> u64 = "objc_msgSend";
     priv fn set_point(object: u64, sel: u64, x: f64, y: f64) = "objc_msgSend";
     priv fn convert(object: u64, sel: u64, x: f64, y: f64, view: u64) -> Point = "objc_msgSend";
     priv fn show_menu(menu: u64, sel: u64, item: u64, x: f64, y: f64, view: u64) -> u8 = "objc_msgSend";
@@ -527,6 +530,25 @@ pub fn type_key(host: u64, chars: str, code: u16, mods: u64) needs { Mac } {
     }
 }
 
+/// Does what an input method does: shows `text` as not yet settled, or puts it in.
+pub fn input(host: u64, text: str, settled: bool) needs { Mac } {
+    let view = view_in(window_of(host))
+    let nowhere = 0x7fff_ffff_ffff_ffff
+    if settled {
+        let _ = Mac.send3(view, Mac.selector(c"insertText:replacementRange:"), native(text), nowhere, 0)
+    } else {
+        let _ = Mac.mark(view, Mac.selector(c"setMarkedText:selectedRange:replacementRange:"), native(text), text.char_count(), 0, nowhere, 0)
+    }
+}
+
+/// Where an input method shows its choices, from the top left of the window.
+pub fn input_place(host: u64) -> Rect needs { Mac } {
+    let window = window_of(host)
+    let r = Mac.first_rect(view_in(window), Mac.selector(c"firstRectForCharacterRange:actualRange:"), 0, 0, 0)
+    let f = Mac.rect_of(window, Mac.selector(c"frame"))
+    Rect { x: r.x - f.x, y: f.y + f.h - r.y - r.h, w: r.w, h: r.h }
+}
+
 /// Has the window think that the mouse was moved, with the left button held if `held`.
 pub fn move_to(host: u64, held: bool, x: f64, y: f64) needs { Mac } {
     let window = window_of(host)
@@ -603,4 +625,86 @@ pub fn closest(styles: Vec<Style>, weight: u64, italic: bool) -> Option<str> {
     }
     let (_, i) = best?
     .Some(styles[i].name.clone())
+}
+
+// ---- What is where in a window ----
+
+@derive(Copy, Eq, Show)
+pub enum Role { Button, Text, List, Other }
+
+/// Something in a window that VoiceOver knows of.
+pub struct Area {
+    pub role: Role
+    pub label: str
+    /// In points, from the top left of the window.
+    pub rect: Rect
+}
+
+/// All of them, each before what is in it and before what covers it.
+pub fn areas(host: u64) -> Vec<Area> needs { Mac } {
+    let out: Vec<Area> = []
+    let window = window_of(host)
+    if window == 0 { return out }
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let frame = Mac.rect_of(window, Mac.selector(c"frame"))
+    let children = Mac.selector(c"accessibilityChildren")
+    let (count, at) = (Mac.selector(c"count"), Mac.selector(c"objectAtIndex:"))
+    let (role, label, place, utf8) = (Mac.selector(c"accessibilityRole"), Mac.selector(c"accessibilityLabel"), Mac.selector(c"accessibilityFrame"), Mac.selector(c"UTF8String"))
+    let (title, value) = (Mac.selector(c"accessibilityTitle"), Mac.selector(c"accessibilityValue"))
+    let ahead: Vec<(u64, u64)> = [(Mac.send(view_in(window), children), 0)]
+    while !ahead.is_empty() {
+        let (list, i) = ahead[ahead.len() - 1]
+        ahead.truncate(ahead.len() - 1)
+        if i >= Mac.send(list, count) { continue }
+        ahead.push((list, i + 1))
+        let one = Mac.send1(list, at, i)
+        let f = Mac.rect_of(one, place)
+        let text = ""
+        // A button's words are its title, and those of an area may be its value.
+        for how in [label, title, value] {
+            let said = Mac.send(one, how)
+            if said == 0 || Mac.send1(said, Mac.selector(c"isKindOfClass:"), Mac.find_class(c"NSString")) & 0xff == 0 { continue }
+            text = Mac.text_of(said, utf8) ?? ""
+            break
+        }
+        out.push(Area {
+            role: match Mac.text_of(Mac.send(one, role), utf8) ?? "" { "AXButton" => .Button, "AXTextField" => .Text, "AXList" => .List, _ => .Other }
+            label: text
+            rect: Rect { x: f.x - frame.x, y: frame.y + frame.h - f.y - f.h, w: f.w, h: f.h }
+        })
+        ahead.push((Mac.send(one, children), 0))
+    }
+    out
+}
+
+/// Where the pointer is, in points from the top left of the window.
+pub fn pointer_in(host: u64) -> (f64, f64) needs { Mac } {
+    let window = window_of(host)
+    if window == 0 { return (-1.0, -1.0) }
+    let at = Mac.point_of(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseLocation"))
+    let frame = Mac.rect_of(window, Mac.selector(c"frame"))
+    (at.x - frame.x, frame.y + frame.h - at.y)
+}
+
+/// Words that show when the pointer rests on a place.
+@derive(Eq)
+pub struct Tip { pub rect: Rect, pub text: str }
+
+/// Shows these from now on, and no others.
+pub fn set_tips(host: u64, tips: Vec<Tip>) needs { Mac } {
+    let window = window_of(host)
+    if window == 0 { return }
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let view = view_in(window)
+    let _ = Mac.send(view, Mac.selector(c"removeAllToolTips"))
+    // The view does not keep the words, so they are tied to it.
+    let words = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    for t in tips {
+        let text = native(t.text)
+        let _ = Mac.send1(words, Mac.selector(c"addObject:"), text)
+        let _ = Mac.add_tip(view, Mac.selector(c"addToolTipRect:owner:userData:"), t.rect.x, t.rect.y, t.rect.w, t.rect.h, text, 0)
+    }
+    Mac.associate(view, Mac.selector(c"beakTips"), words, 0x301)
 }

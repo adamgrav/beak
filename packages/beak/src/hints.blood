@@ -1,0 +1,156 @@
+/// The shape of the pointer, and the words that show where it rests.
+namespace beak
+
+/// The pointer as it was last looked at, so that things are looked up only once it moves.
+pub struct Pointing {
+    win: u32 = 0
+    x: f64 = -1.0
+    y: f64 = -1.0
+    pressed: bool = false
+    /// The tips of each window.
+    tips: Vec<(u32, Vec<mac.Tip>)> = []
+}
+
+/// Up to this size a button is only an icon, and says in words what it does.
+priv const ICON: f64 = 32.0
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 3.5 }
+
+/// The line between two parts at a place, by the shape that says how it moves.
+priv fn Window.edge_at(s: Window, x: f32, y: f32) -> Option<ui.PointerCursor> {
+    let side = s.side_w()
+    let bottom = BAR_H + s.main_size().1
+    if s.terminals.is_open() && x >= side && near(y, bottom) { return .Some(.ResizeNS) }
+    if y < BAR_H { return .None }
+    if s.has_side() && s.sidebar_open {
+        if near(x, side) { return .Some(.ResizeEW) }
+        let line = BAR_H + 1.0 + s.changes_h(s.h - BAR_H - 2.0)
+        if s.screen is .Changes && s.edits.git && s.source.graph_open && x >= RAIL_W && x < side && near(y, line) { return .Some(.ResizeNS) }
+    }
+    if !(s.screen is .Changes) && !s.beside.is_empty() && y < bottom && near(x, side + s.left_w()) { return .Some(.ResizeEW) }
+    .None
+}
+
+/// The first of `areas` that belongs to what covers the window, or 0 if nothing does.
+priv fn Window.cover(s: Window, areas: [mac.Area]) -> u64 {
+    let title = if s.asking() is .Some(ask) { ask.title.clone() } else if s.palette is .Some(p) { p.label() } else { return 0 }
+    for i in 0..areas.len { if areas[i].label == title { return i } }
+    areas.len
+}
+
+/// The list that lies in the area called `label`.
+priv fn Window.list_called(s: Window, label: str) -> Option<view widgets.List> from { s } {
+    match label {
+        "Commits" => .Some(s.source.commits)
+        "Results" => .Some(s.search.list)
+        "Notes" => .Some(s.review.list)
+        "Folders" => .Some(s.start.list)
+        _ => .None
+    }
+}
+
+/// Whether a list lies there, and not only words that are the same.
+priv fn is_of(l: widgets.List, r: mac.Rect) -> bool { (r.w - l.scroll.w.to_f64()).abs() < 1.0 }
+
+/// The shape of the pointer at a place.
+fn Window.shape(s: Window, areas: [mac.Area], texts: [ui.Rect], x: f32, y: f32) -> ui.PointerCursor {
+    if s.grip is .Some(g) { return if g.edge is .Commits { .ResizeNS } else { .ResizeEW } }
+    if s.terminals.is_pulled() { return .ResizeNS }
+    let from = s.cover(areas)
+    if from == 0 && s.edge_at(x, y) is .Some(shape) { return shape }
+    let (px, py) = (x.to_f64(), y.to_f64())
+    let i = areas.len
+    while i > from {
+        i -= 1
+        let r = areas[i].rect
+        if px < r.x || px >= r.x + r.w || py < r.y || py >= r.y + r.h { continue }
+        if areas[i].label == "Choices" && s.palette is .Some(p) { return if p.list.over is .Some(_) { .Pointer } else { .Default } }
+        if s.list_called(areas[i].label) is .Some(list) && is_of(list, r) { return if list.over is .Some(_) { .Pointer } else { .Default } }
+        match areas[i].role {
+            .Button => return .Pointer
+            _ => if areas[i].label == "Terminal" { return .Text }
+        }
+    }
+    for t in texts { if x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h { return .Text } }
+    if from == 0 && s.screen is .Changes && s.edits.git && s.sidebar_open && x >= RAIL_W && x < s.side_w() {
+        // The title above the commits shows and hides them.
+        let title = BAR_H + 2.0 + s.changes_h(s.h - BAR_H - 2.0)
+        if y >= title && y < title + COMMITS_H { return .Pointer }
+    }
+    if from == 0 && s.screen is .Changes && x > s.side_w() && y > BAR_H && y < BAR_H + s.main_size().1 { s.changes.d.pointer() } else { .Default }
+}
+
+/// The words for all places in the window that have some.
+fn Window.tips(s: Window, areas: [mac.Area]) -> Vec<mac.Tip> {
+    let out: Vec<mac.Tip> = []
+    for i in s.cover(areas)..areas.len {
+        let a = areas[i]
+        if a.role is .Button {
+            if a.rect.w <= ICON && a.rect.h <= ICON && !a.label.is_empty() { out.push(mac.Tip { rect: a.rect, text: a.label.clone() }) }
+            if a.label == "Replace All" { out.push(mac.Tip { rect: a.rect, text: "Replace every result (⌘↩)" }) }
+        }
+        if a.label == "Changes" && s.screen is .Changes && !(a.role is .Button) { s.add_acts(a.rect, mut out); continue }
+        if a.label != "Commits" && a.label != "Notes" || a.role is .Button { continue }
+        let .Some(list) = s.list_called(a.label) else { continue }
+        if !is_of(list, a.rect) { continue }
+        for k in 0..list.len {
+            let y = list.y_of(k)
+            if y + list.row_h <= 0.0 { continue }
+            if y >= list.scroll.h { break }
+            let text = if a.label == "Notes" { s.review.words(k) } else {
+                let c = s.commits().log[k]
+                "${c.subject}\n${c.author}\n${c.id[..std.num.min(c.id.len(), 10)]}"
+            }
+            let top = std.num.max(y, 0.0)
+            out.push(mac.Tip { rect: mac.Rect { x: a.rect.x, y: a.rect.y + top.to_f64(), w: a.rect.w, h: (std.num.min(y + list.row_h, list.scroll.h) - top).to_f64() }, text })
+        }
+    }
+    out
+}
+
+/// What the buttons in the rows of the changes do, which show once the pointer is on a row.
+priv fn Window.add_acts(s: Window, r: mac.Rect, mut out: Vec<mac.Tip>) {
+    let t = s.source.tree
+    for i in 0..t.len() {
+        let row = t.row(i)
+        let (staged, path) = row_path(row.id.to_owned())
+        let what = if path.is_empty() { "all" } else { row.name.to_owned() }
+        let words: Vec<str> = if staged { ["Unstage $what"] } else { ["Discard $what", "Stage $what"] }
+        for k in 0..words.len() {
+            let .Some(at) = t.act_box(i, k, words.len()) else { continue }
+            out.push(mac.Tip { rect: mac.Rect { x: r.x + at.x.to_f64(), y: r.y + at.y.to_f64(), w: at.w.to_f64(), h: at.h.to_f64() }, text: words[k].clone() })
+        }
+    }
+}
+
+/// Looks at where the pointer is, if it moved. `at` stands in for it in a script.
+pub fn World.point(mut w: World, mut r: ui.app.Runner<u32, Msg>, at: Option<(f64, f64)> = .None) needs { ui.WindowHost, mac.Mac } {
+    let win = w.front()
+    let host = w.host(win)
+    if host == 0 { return }
+    let here = at ?? mac.pointer_in(host)
+    let pressed = mac.is_pressed()
+    if w.pointing.win == win && w.pointing.x == here.0 && w.pointing.y == here.1 && w.pointing.pressed == pressed { return }
+    w.pointing.win = win
+    w.pointing.x = here.0
+    w.pointing.y = here.1
+    w.pointing.pressed = pressed
+    let .Some(i) = w.app.at(win) else { return }
+    let zoom = w.zoom.to_f64() / 1000.0
+    let areas = mac.areas(host)
+    for k in 0..areas.len() { areas[k].rect = scaled(areas[k].rect, 1.0 / zoom) }
+    let texts = w.texts(mut r, win)
+    let shape = w.app.windows[i].shape(areas, texts, (here.0 / zoom).to_f32(), (here.1 / zoom).to_f32())
+    let _ = r.with_window(win) { mut window => let _ = window.set_cursor(shape) }
+    // A button that is down moves things, and words would be in the way.
+    if pressed { return }
+    let tips = w.app.windows[i].tips(areas)
+    for k in 0..tips.len() { tips[k].rect = scaled(tips[k].rect, zoom) }
+    let known = w.pointing.tips.find_index { t => t.0 == win }
+    if known is .Some(k) && w.pointing.tips[k].1 == tips { return }
+    mac.set_tips(host, tips)
+    w.pointing.tips.retain { t => t.0 != win && t.0 != 0 }
+    w.pointing.tips.push((win, tips))
+}
+
+priv fn scaled(r: mac.Rect, by: f64) -> mac.Rect { mac.Rect { x: r.x * by, y: r.y * by, w: r.w * by, h: r.h * by } }

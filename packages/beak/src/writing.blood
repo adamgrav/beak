@@ -1,0 +1,94 @@
+/// Where one types, for what macOS shows there: the shape of the pointer, and the choices of an input
+/// method. Accents that take two keys need it as well: macOS puts them together only once it is told
+/// that there is text.
+namespace beak
+
+/// All places with text.
+priv const WRITTEN: [Place; 12] = [.Palette, .Name, .Note, .Find, .With, .Search, .SearchWith, .Message, .Start, .Terminal, .Diff, .Editor]
+
+/// The element at a place, whether it shows or not.
+fn Window.element(s: Window, on: Place) -> ui.Id {
+    match on {
+        .Editor => text_of(s.pane.id)
+        .Diff => kit.id_of("app/window/all/body/right/main/changes/diff/input")
+        .Note => kit.id_of("app/window/all/body/right/main/changes/diff/views/clip/#1000000/note/note/card/text/field")
+        .Terminal => kit.id_of("app/window/all/body/right/panel/terminal/${terminal.SCREEN}")
+        .Tree => kit.id_of("app/window/all/body/sidebar/tree/files/rows")
+        .Palette => kit.id_of("app/window/palette/card/typed/field")
+        .Find => kit.id_of("app/window/all/body/right/main/find/card/all/fields/bar/field")
+        .With => kit.id_of("app/window/all/body/right/main/find/card/all/fields/replace/field")
+        .Search => kit.id_of("app/window/all/body/sidebar/search/fields/both/what/field")
+        .SearchWith => kit.id_of("app/window/all/body/sidebar/search/fields/both/with/field")
+        .Message => kit.id_of("app/window/all/body/sidebar/source/changes/message/text/field")
+        .Name => kit.id_of("app/window/all/body/sidebar/tree/naming/name/field")
+        .Start => kit.id_of("app/window/all/body/right/main/start/page/find/field")
+        _ => ui.Id.none()
+    }
+}
+
+/// Where the caret is in that element.
+priv fn Window.caret_at(mut s: Window, on: Place) -> Option<ui.Rect> {
+    match on {
+        .Editor => match s.pane.current() { .Some(b) => if b.shown is .Page { .None } else { .Some(b.view.caret_rect(b.edit)) }, .None => .None }
+        .Diff => s.changes.d.caret_rect(s.changes.files)
+        .Terminal => s.terminals.caret()
+        _ => {
+            let at: Option<ui.Rect> = .None
+            s.with_field(on) { mut f => at = .Some(f.page.caret_rect(f.edit)) }
+            at
+        }
+    }
+}
+
+/// Tells macOS where the caret is, once per turn: Blood takes that back whenever the focus moves.
+pub fn World.compose(mut w: World, mut r: ui.app.Runner<u32, Msg>) needs { ui.WindowHost } {
+    let win = w.front()
+    let (Option.Some(i), Option.Some(slot)) = (w.app.at(win), r.find_slot(win)) else { return }
+    let one = r.take_slot(slot)
+    if move one is .Some(open) {
+        defer r.restore_slot(slot, move open)
+        let focus = open.session.scene.focused()
+        let at: Option<ui.Rect> = .None
+        if !focus.is_none() {
+            if w.focus != focus {
+                w.focus = focus
+                w.typed_in = .Nowhere
+                for on in WRITTEN { if w.app.windows[i].element(on) == focus { w.typed_in = on } }
+            }
+            if !(w.typed_in is .Nowhere) { at = w.app.windows[i].caret_at(w.typed_in) }
+        }
+        if at is .Some(c) && open.session.scene.rect_of(focus) is .Some(within) {
+            let _ = open.sh.set_ime_cursor(ui.ImeCursor.at(ui.Rect.new(within.x + c.x, within.y + c.y, c.w, c.h), 0, 0))
+            w.composes = true
+        } else if w.composes {
+            let _ = open.sh.set_ime_cursor(ui.ImeCursor.inactive())
+            w.composes = false
+        }
+    }
+}
+
+/// Where there is text to type in or to select, besides the diff and the terminal.
+fn World.texts(w: World, mut r: ui.app.Runner<u32, Msg>, win: u32) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let (Option.Some(i), Option.Some(slot)) = (w.app.at(win), r.find_slot(win)) else { return out }
+    let one = r.take_slot(slot)
+    if move one is .Some(open) {
+        defer r.restore_slot(slot, move open)
+        let s = w.app.windows[i]
+        for on in WRITTEN {
+            if on is .Editor | .Diff | .Terminal { continue }
+            if open.session.scene.rect_of(s.element(on)) is .Some(at) { out.push(at) }
+        }
+        let panes: Vec<u64> = [s.pane.id]
+        for p in s.beside { panes.push(p.id) }
+        for id in panes {
+            // The numbers of the lines are for pressing.
+            let b = if id == s.pane.id { s.pane.current() } else { s.beside[0].current() }
+            let numbers: f32 = if b is .Some(b) && b.shown is .Source { b.view.gutter(b.edit) } else { 0.0 }
+            if open.session.scene.rect_of(text_of(id)) is .Some(at) { out.push(ui.Rect.new(at.x + numbers, at.y, at.w - numbers, at.h)) }
+        }
+    }
+    out
+}
+
+priv fn text_of(side: u64) -> ui.Id { kit.id_of("app/window/all/body/right/main/panes/pane-$side/below/buffer/text") }
