@@ -60,6 +60,28 @@ An earlier version of this page had 2,287 M instructions for scrolling a file an
 Blood. Those were too many: the clock of the measurement itself had the app draw once more for each step, and
 its window was out of view.
 
+## With Blood 0.0.23
+
+The numbers above and below are from Blood 0.0.22. With 0.0.23, which Beak uses now, it is about as fast. These
+are millions of instructions, as other work on the computer that day made cycles and times uneven:
+
+| | 0.0.22 | 0.0.23 |
+| --- | ---: | ---: |
+| Typing in a file | **725** | 750 |
+| Typing in a Markdown page | **778** | 802 |
+| Typing in a file of 100,000 lines | **6,760** | 6,765 |
+| Scrolling a file | **1,124** | 1,189 |
+| Scrolling a Markdown page | **1,096** | 1,172 |
+| Scrolling a file of 100,000 lines | **1,024** | 1,069 |
+| Scrolling the diff of 200 files | **3,669** | 3,836 |
+
+- Medians of three or four rounds, taking turns.
+- The first frame came as soon with both: after 336 and 325 ms with 4 files and 305 and 300 ms with 200, medians of
+  16 launches each. Rust took 212 and 213 ms on the same busy computer.
+- Memory did not change by more than 5%. The program went from 11.5 to 11.4 MB.
+- The benchmarks of `packages/editor` and `packages/markdown` were within 3%.
+- The changes to `ui` still help. As released it takes 1,932 M instructions to scroll a file.
+
 ## Its parts
 
 Measured on their own while they were written, 24 and 25 December 2026, in milliseconds unless it says

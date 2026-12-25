@@ -20,5 +20,5 @@ With these, all tests of `ui` in Blood's repository pass, once the two new funct
 `window_host_tests.blood` keeps. To see the changes, from the commit that took the copies in:
 
 ```sh
-git diff 104f67a -- vendor
+git diff 458ed1d -- vendor
 ```

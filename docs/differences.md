@@ -14,7 +14,7 @@ It is meant to do and look the same as Beak 0.1.2. These are the places where it
   animations, text along a curve and HTML inside. Compressed ones (`.svgz`) don't show.
 - Marks around single words in the diff have square corners.
 
-`packages/mac` changes a few things that Blood 0.0.22 does with a window on macOS, as the app runs. Its
+`packages/mac` changes a few things that Blood 0.0.23 does with a window on macOS, as the app runs. Its
 `ui` is a [changed copy](../vendor), which only draws with less work. The rest of Blood is used as it was released.
 
 - Many keys at once, and long texts that are inserted, arrive whole. Blood holds 16 texts and cuts long ones.
