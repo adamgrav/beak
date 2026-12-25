@@ -1,0 +1,58 @@
+/// Typing in several places at once, and making lines into comments.
+namespace beak
+
+/// Where another caret goes.
+@derive(Copy, Eq)
+pub enum More {
+    /// To the next place that has the selected text. With nothing selected, selects the word.
+    Next
+    /// To all of them.
+    All
+    Above
+    Below
+}
+
+pub fn Window.add_carets(mut s: Window, more: More, mut tx: Tx) {
+    let i = s.pane.active
+    if s.screen is .Changes || i >= s.pane.open.len() { return }
+    s.pane.open[i].add_carets(more)
+    tx.wish(.Focus { on: .Editor })
+}
+
+priv fn Buffer.add_carets(mut b: Buffer, more: More) {
+    let before = b.edit.carets().all.clone()
+    b.focused = true
+    match more {
+        .Next => { let _ = b.edit.add_next() }
+        .All => b.edit.select_same()
+        .Above => { let _ = b.edit.add_beside(false) }
+        .Below => { let _ = b.edit.add_beside(true) }
+    }
+    if more is .All { return }
+    for c in b.edit.carets().all.clone() {
+        if before.any({ o => o.anchor == c.anchor && o.focus == c.focus }) { continue }
+        b.view.reveal_range(b.edit, c.from(), c.to())
+        return
+    }
+}
+
+/// Makes the lines of every caret comments, or back.
+pub fn Window.toggle_comment(mut s: Window, mut tx: Tx) needs { Machine } {
+    let i = s.pane.active
+    if s.screen is .Changes || i >= s.pane.open.len() { return }
+    let b = s.pane.open[i]
+    if b.shown is .Page || b.locked is .Some(_) { return }
+    let text = b.edit.text.all()
+    let .Some(lang) = highlights.Lang.of_file(b.path, text) else { return }
+    let .Some(marks) = repo.Marks.of(lang.name()) else { return }
+    if s.pane.open[i].toggle_comment(text, marks) { s.typed(mut tx) }
+}
+
+fn Buffer.toggle_comment(mut b: Buffer, text: str, marks: repo.Marks) -> bool {
+    let carets = [repo.Span { start: c.from(), end: c.to() } for c in b.edit.carets().all]
+    let .Some(done) = repo.toggle_comments(text, carets, marks) else { return false }
+    let after = [editor.Caret.over(c.start, c.end) for c in done.carets]
+    let main = after.len() - 1
+    b.edit.change([editor.Change { from: done.range.start, to: done.range.end, with: done.with }], .Some(editor.Carets { all: after, main }))
+    true
+}
