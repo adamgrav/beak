@@ -83,14 +83,40 @@ pub fn World.shell(w: World, mut sh: ui.app.Shell<u32, Msg>) {
     sh.on_quit(Msg { win: w.front(), act: .Quit })
     if w.wake >= 0 { sh.fd(w.wake, Msg { win: 0, act: .News }) }
     if w.shells >= 0 { sh.fd(w.shells, Msg { win: 0, act: .Shells }) }
-    for s in w.app.windows { let win = s.key; if s.terminals.due() is .Some(at) { sh.at("terminal-$win", at, Msg { win, act: .Blink }) } }
-    if w.blinks() is .Some(at) { sh.at("blink", at, Msg { win: 0, act: .Blink }) }
-    if w.script.due() is .Some(at) { sh.at("script", at, Msg { win: 0, act: .Script }) }
-    for s in w.app.windows { let win = s.key; if s.colours_at(w.now) is .Some(at) { sh.at("colour-$win", at, Msg { win, act: .Colour }) } }
-    for s in w.app.windows { let win = s.key; if s.keeping.due() is .Some(at) { sh.at("keep-$win", at, Msg { win, act: .Keep }) } }
-    // The tick on the button that copied something goes.
-    for s in w.app.windows { let win = s.key; if s.copied_at + markdown.COPIED_NS > w.now { sh.at("copied-$win", s.copied_at + markdown.COPIED_NS, Msg { win, act: .Blink }) } }
-    if w.app.at(w.front()) is .Some(at) && w.app.windows[at].rolls { sh.at("roll", w.now + ROLL_MS * 1_000_000, Msg { win: w.front(), act: .Roll }) }
+    for d in w.dues() { sh.at(d.name, d.at, d.msg.clone()) }
+}
+
+/// What is to happen at a certain time, unless something else changes that.
+struct Due { name: str, at: u64, msg: Msg }
+
+fn World.dues(w: World) -> Vec<Due> {
+    let out: Vec<Due> = []
+    for s in w.app.windows {
+        let win = s.key
+        if s.terminals.due() is .Some(at) { out.push(Due { name: "terminal-$win", at, msg: Msg { win, act: .Blink } }) }
+        if s.colours_at(w.now) is .Some(at) { out.push(Due { name: "colour-$win", at, msg: Msg { win, act: .Colour } }) }
+        if s.keeping.due() is .Some(at) { out.push(Due { name: "keep-$win", at, msg: Msg { win, act: .Keep } }) }
+        // The tick on the button that copied something goes.
+        let copied = s.copied_at + markdown.COPIED_NS
+        if copied > w.now { out.push(Due { name: "copied-$win", at: copied, msg: Msg { win, act: .Blink } }) }
+    }
+    if w.blinks() is .Some(at) { out.push(Due { name: "blink", at, msg: Msg { win: 0, act: .Blink } }) }
+    if w.script.due() is .Some(at) { out.push(Due { name: "script", at, msg: Msg { win: 0, act: .Script } }) }
+    if w.app.at(w.front()) is .Some(at) && w.app.windows[at].rolls { out.push(Due { name: "roll", at: w.now + ROLL_MS * 1_000_000, msg: Msg { win: w.front(), act: .Roll } }) }
+    out
+}
+
+/// The longest rest, in case something is due that isn't known here.
+priv const REST_MOST: u64 = 1_000_000_000
+
+/// Lets the app sleep until something is due. With more than one window Blood would look for events
+/// sixty times a second, as elsewhere each window has events of its own. On macOS one wait is enough.
+fn World.rest(w: World) needs { std.sys.Clock, mac.Mac } {
+    if w.app.windows.len() < 2 { mac.rest(0); return }
+    let now = std.sys.Clock.now()
+    let until = now + REST_MOST
+    for d in w.dues() { until = std.num.min(until, d.at) }
+    mac.rest(if until > now { until - now } else { 0 })
 }
 
 /// The window used last.

@@ -45,6 +45,7 @@ pub extern service Mac {
     priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
     priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
     priv fn double_of(object: u64, sel: u64) -> f64 = "objc_msgSend";
+    priv fn date_in(object: u64, sel: u64, seconds: f64) -> u64 = "objc_msgSend";
     priv fn point_of(object: u64, sel: u64) -> Point = "objc_msgSend";
     priv fn rect_of(object: u64, sel: u64) -> Rect = "objc_msgSend";
     priv fn set_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) = "objc_msgSend";
@@ -219,14 +220,20 @@ pub fn opened() -> Vec<str> needs { Mac } {
 /// Texts that Blood holds at a time for a window. It loses any more that come.
 priv const TEXTS: u64 = 16
 
-/// Stands in for AppKit's `nextEventMatchingMask:untilDate:inMode:dequeue:`. Blood takes all events
+/// Stands in for AppKit's `nextEventMatchingMask:untilDate:inMode:dequeue:`, to wait as long as `rest`
+/// says, and to keep keys from being lost. Blood takes all events
 /// that wait before it looks at any, so of many keys at once most would be lost. This one says that
 /// there are no more when Blood has as many keys as it can hold, and the rest wait their turn.
 @c_fn("beak_next_event")
 pub fn beak_next_event(app: u64, _sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 needs { Mac } {
     let key = Mac.selector(c"beakKeys")
     let keys = Mac.associated(app, key)
-    if keys > 0 && Mac.double_of(until, Mac.selector(c"timeIntervalSinceNow")) <= 0.0 {
+    let till = until
+    let wait = Mac.double_of(until, Mac.selector(c"timeIntervalSinceNow"))
+    if wait > 0.0 {
+        let rest = Mac.associated(app, Mac.selector(c"beakRest")).to_f64() / 1_000_000_000.0
+        if rest > wait { till = Mac.date_in(Mac.find_class(c"NSDate"), Mac.selector(c"dateWithTimeIntervalSinceNow:"), rest) }
+    } else if keys > 0 {
         // Blood asks once for each window before it looks at any key, and each time may bring keys for
         // the one in front. Those that came after its own turn are still there in the next round.
         let windows = Mac.send(Mac.send(app, Mac.selector(c"windows")), Mac.selector(c"count"))
@@ -235,7 +242,7 @@ pub fn beak_next_event(app: u64, _sel: u64, mask: u64, until: u64, mode: u64, ta
             return 0
         }
     }
-    let event = Mac.next_event(app, Mac.selector(c"beakNextEvent:untilDate:inMode:dequeue:"), mask, until, mode, take)
+    let event = Mac.next_event(app, Mac.selector(c"beakNextEvent:untilDate:inMode:dequeue:"), mask, till, mode, take)
     if event == 0 {
         if keys > 0 { Mac.associate(app, key, 0, 0) }
     } else if take != 0 && Mac.send(event, Mac.selector(c"type")) == 10 {
@@ -244,6 +251,9 @@ pub fn beak_next_event(app: u64, _sel: u64, mask: u64, until: u64, mode: u64, ta
     }
     event
 }
+
+/// Has Blood wait for the next event for this many nanoseconds where it would wait for less.
+pub fn rest(ns: u64) needs { Mac } { Mac.associate(app(), Mac.selector(c"beakRest"), ns, 0) }
 
 /// The most UTF-16 units of a text that surely fit where Blood keeps one, which is 1,023 bytes.
 priv const PIECE: u64 = 340
