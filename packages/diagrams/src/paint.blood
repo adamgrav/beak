@@ -1,0 +1,141 @@
+/// Turns a scene into pixels.
+namespace diagrams
+
+/// A diagram on its card, ready to be shown.
+pub struct Drawing {
+    /// In points.
+    pub size: Size
+    pub w: u32
+    pub h: u32
+    /// RGBA in sRGB, a byte each, with straight alpha.
+    pub pixels: Vec<u8>
+}
+
+/// More pixels than this are not made: a larger drawing gets coarser instead.
+priv const MOST_PIXELS: f32 = 24_000_000.0
+/// How round the corners of the card are.
+priv const CARD_RADIUS: f32 = 6.0
+/// How far what code sits on reaches beyond it, and how round it is.
+priv const PILL_PAD: f32 = 2.5
+priv const PILL_RADIUS: f32 = 3.0
+
+/// Draws the diagram `source` in the look of Beak's pages on a card `width` points wide, with
+/// `scale` pixels to a point. It may be called on any thread.
+pub fn render(source: str, width: f32, scale: f32) -> Drawing needs { vector.CoreText } fails { Error } {
+    render_as(source, Look.beak(), "", width, scale)?
+}
+
+/// [[render]] in another look. `code_face` names the font of code as CSS does; without it that is
+/// the system's.
+pub fn render_as(source: str, look: Look, code_face: str, width: f32, scale: f32) -> Drawing needs { vector.CoreText } fails { Error } {
+    let card = if width.is_finite() { width.max(1.0) } else { look.max_width }
+    let fitting = Look { max_width: look.max_width.min(card), ..look }
+    let setter = type_setter(code_face)
+    let made = provide { Type.System(setter.share()) } { try scene(source, fitting) }
+    let drawn: Result<Drawing, Error> = match move made {
+        .Ok(s) => .Ok(setter.with_mutex { mut t => s.on_card(fitting, card, scale, mut t) })
+        .Err(e) => .Err(e)
+    }
+    close_setter(move setter)
+    drawn?
+}
+
+/// [[render]] with the reason in words when there is no drawing.
+pub fn sketch(source: str, width: f32, scale: f32) -> Result<Drawing, str> needs { vector.CoreText } {
+    match move (try render(source, width, scale)) {
+        .Ok(d) => .Ok(d)
+        .Err(e) => .Err(e.message())
+    }
+}
+
+/// The scene in the middle of a card `width` points wide.
+pub fn Scene.on_card(s: Scene, look: Look, width: f32, scale: f32, mut t: TypeSetter) -> Drawing needs { vector.CoreText } {
+    let height = s.shown().h + 2.0 * CARD_PAD
+    let k = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    k = k.min((MOST_PIXELS / (width * height)).sqrt())
+    let c = vector.Canvas.new((width * k).round().max(1.0).to_u32(), (height * k).ceil().max(1.0).to_u32())
+    let at = vector.Matrix.scale(k, k)
+    let card = vector.Path.new()
+    card.round_rect(0.0, 0.0, width, height, CARD_RADIUS)
+    c.fill(card, at, look.surface.pack(), .NonZero)
+    s.paint(mut c, at.times(vector.Matrix.translate((width - s.shown().w) / 2.0, CARD_PAD)), mut t)
+    if s.size.w > look.room() + 0.5 {
+        c.fade(0.0, CARD_PAD, height, at, look.surface)
+        c.fade(width, width - CARD_PAD, height, at, look.surface)
+    }
+    c.cut(card, at, .NonZero)
+    let edge = vector.Path.new()
+    edge.round_rect(0.25, 0.25, width - 0.5, height - 0.5, CARD_RADIUS - 0.25)
+    c.stroke(edge, at, vector.Stroke.of(0.5), look.surface_border.pack())
+    let vector.Picture { w, h, pixels } = c.into_picture()
+    Drawing { size: Size { w: width, h: height }, w, h, pixels }
+}
+
+/// Lets what is drawn run out into `color` from `to`, where it is still clear, to the edge at `from`.
+priv fn vector.Canvas.fade(mut c: vector.Canvas, from: f32, to: f32, height: f32, at: vector.Matrix, color: Color) {
+    let stops: Vec<vector.Stop> = []
+    for i in 0..9 {
+        let x = i.to_f32() / 8.0
+        stops.push(vector.Stop { at: x, color: color.alpha(1.0 - x * x * (3.0 - 2.0 * x)).pack() })
+    }
+    let side = vector.Path.new()
+    side.rect(from.min(to), 0.0, (to - from).abs(), height)
+    c.fill_with(side, at, vector.Gradient { way: .Line { x0: from, y0: 0.0, x1: to, y1: 0.0 }, spread: .Pad, stops }, .NonZero)
+}
+
+/// Draws the scene with its title at any size: `at` maps the points of [[Scene.shown]] to pixels.
+pub fn Scene.paint(s: Scene, mut c: vector.Canvas, at: vector.Matrix, mut t: TypeSetter) needs { vector.CoreText } {
+    let shown = s.shown()
+    let top: f32 = 0.0
+    if s.title is .Some(l) {
+        c.lettering(l, at.times(vector.Matrix.translate((shown.w - l.size.w) / 2.0, 0.0)), s.pill, mut t)
+        top = l.size.h + TITLE_GAP
+    }
+    let inside = at.times(vector.Matrix.translate((shown.w - s.size.w) / 2.0, top)).times(vector.Matrix.scale(s.scale, s.scale))
+    let path = vector.Path.new()
+    for shape in s.shapes {
+        if shape.points.is_empty() { continue }
+        path.clear()
+        path.move_to(shape.points[0].x, shape.points[0].y)
+        for i in 1..shape.points.len() { path.line_to(shape.points[i].x, shape.points[i].y) }
+        if shape.pen is .Some(pen) {
+            if pen.closed { path.close() }
+            let how = vector.Stroke { cap: if pen.round { .Round } else { .Butt }, join: .Round, ..vector.Stroke.of(pen.width) }
+            c.stroke(path, inside, how, shape.color.pack())
+        } else {
+            path.close()
+            c.fill(path, inside, shape.color.pack(), .NonZero)
+        }
+    }
+    for l in s.labels { c.lettering(l, inside, s.pill, mut t) }
+}
+
+/// Draws a label.
+priv fn vector.Canvas.lettering(mut c: vector.Canvas, l: Label, at: vector.Matrix, pill: Color, mut t: TypeSetter) needs { vector.CoreText } {
+    let height = l.font.line_height()
+    let face = t.fonts.measure("", t.font(l.font, false))
+    let base = (height - face.ascent - face.descent) / 2.0 + face.ascent
+    let color = l.color.pack()
+    for i in 0..l.rows.len() {
+        let row = l.rows[i]
+        let x = l.at.x + (match l.align { .Start => 0.0, .Center => (l.size.w - row.width) / 2.0, .End => l.size.w - row.width })
+        let y = l.at.y + i.to_f32() * height + base
+        // Letters are sharpest when they stand on whole pixels.
+        if at.d > 0.0 { y = ((y * at.d + at.f).round() - at.f) / at.d }
+        for p in l.code.pieces(row.from, row.to) {
+            let text = l.text[p.from..p.to].clone()
+            let font = t.font(l.font, p.code)
+            if p.code && !l.code.whole { c.pill(l.code, p, x, y, t.fonts.measure(text, font), at, pill) }
+            x += c.text(mut t.fonts, text, font, x, y, at, color).width
+        }
+    }
+}
+
+/// Draws what the code `p` sits on. Where it goes on in another row, it ends with its letters.
+priv fn vector.Canvas.pill(mut c: vector.Canvas, code: Code, p: Piece, x: f32, y: f32, size: vector.TextSize, at: vector.Matrix, color: Color) {
+    let before = if code.spans.any({ s => s.from == p.from }) { PILL_PAD } else { 0.0 }
+    let behind = if code.spans.any({ s => s.to == p.to }) { PILL_PAD } else { 0.0 }
+    let box = vector.Path.new()
+    box.round_rect(x - before, y - size.ascent, size.width + before + behind, size.ascent + size.descent, PILL_RADIUS)
+    c.fill(box, at, color.pack(), .NonZero)
+}
