@@ -18,6 +18,25 @@ Memory is what it settles at, with SF Mono; JetBrains Mono with its icons adds a
 - `Beak.app/Contents/MacOS/beak FOLDER` shows the opening screen, as macOS gives an app its folders in
   another way. Measure the app with `open -a Beak FOLDER`, or run `target/release/beak FOLDER`.
 
+## After 0.1.2
+
+What Beak spends on the same input, 25 December 2026: 105 letters, one every 40 ms, or 360 steps of the wheel in
+three seconds. Medians of three runs, one change after the other.
+
+| | Instructions | | Cycles | |
+| --- | ---: | ---: | ---: | ---: |
+| | Before | After | Before | After |
+| Typing in a file of 100,000 lines | 31.1 bn | 20.9 bn | 7.2 bn | 5.9 bn |
+| Typing in a file of 1,800 lines | 2.5 bn | 2.4 bn | 2.0 bn | 2.1 bn |
+| Scrolling the split diff of 25 files | 11.6 bn | 9.0 bn | 3.9 bn | 3.2 bn |
+
+- For the marks beside changed lines, each letter has the file compared with what it was. That is now done 64 bytes
+  at a time and not letter by letter.
+- With two sides, each line of a diff had seven to ten elements for the gaps and stripes, and the stripes were drawn
+  one by one. It has four or five now, and a picture that repeats for the stripes.
+- Without any of those elements the diff would take 7.2 bn instructions. The rest of it, and of typing in a long
+  file, is mostly Rune's.
+
 ## Earlier
 
 Release builds, 23 December 2026. Medians of three or four launches.
