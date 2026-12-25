@@ -18,7 +18,7 @@ Memory is what it settles at, with SF Mono; JetBrains Mono with its icons adds a
 - `Beak.app/Contents/MacOS/beak FOLDER` shows the opening screen, as macOS gives an app its folders in
   another way. Measure the app with `open -a Beak FOLDER`, or run `target/release/beak FOLDER`.
 
-## After 0.1.2
+## Typing and scrolling in 0.1.3
 
 What Beak spends on the same input, 25 December 2026: 105 letters, one every 40 ms, or 360 steps of the wheel in
 three seconds. Medians of three runs, one change after the other.
