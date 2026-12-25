@@ -1,0 +1,203 @@
+/// The cursor and the ways to go from place to place, with real keys.
+namespace diffview.tests
+
+/// Gives the diff the focus, without a cursor or a selection.
+fn focus(mut r: kit.Rig<Desk, Msg>) needs { ui.WindowHost } {
+    let x = r.w - 60.0
+    r.click(x, r.h - 4.0)
+    r.s.d.pick = .None
+    assert r.s.d.focused && r.s.d.cursor is .None
+}
+
+test "the cursor goes from line to line and leaves out what is none" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let changed = "${lines(1, 4)}x\n${lines(6, 34)}y\n${lines(36, 40)}"
+        let binary = file("img.png", "a", "b")
+        binary.binary = true
+        binary.hunks = []
+        let r = desk([file("a.rs", lines(1, 40), changed), move binary, file("hidden.rs", "x\n", "y\n"), file("b.rs", "old\n", "new\n")], 640.0, 500.0)
+        let _ = r.s.d.fold_file(r.s.files, 2)
+        focus(mut r)
+        r.key(kit.KEY_UP)
+        assert r.s.d.cursor == cursor(0, new(1))
+        r.key(kit.KEY_UP)
+        assert r.s.d.cursor == cursor(0, new(1))
+        let seen: Vec<Option<diffview.Cursor>> = [r.s.d.cursor]
+        for _ in 0..30u64 {
+            r.key(kit.KEY_DOWN)
+            if seen[seen.len() - 1] != r.s.d.cursor { seen.push(r.s.d.cursor) }
+        }
+        assert seen.contains(cursor(0, old(5))) && seen.contains(cursor(0, new(5))) && seen.contains(cursor(0, new(31)))
+        for c in seen { if c is .Some(at) { assert at.file == 0 || at.file == 3 } }
+        // Four lines before and after either change, and two of the last file.
+        assert seen.len() == 8 + 2 + 8 + 2 + 2
+        assert r.s.d.cursor == cursor(3, new(1))
+        r.key(kit.KEY_HOME)
+        assert r.s.d.cursor == cursor(0, new(1))
+        r.key(kit.KEY_END)
+        assert r.s.d.cursor == cursor(3, new(1))
+        r.close()
+    }
+}
+
+test "pages, changes and files move the cursor and keep it in sight" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let changed = "${lines(1, 9)}x\n${lines(11, 69)}y\n${lines(71, 129)}z\n${lines(131, 140)}"
+        let r = desk([file("first.rs", lines(1, 140), changed), file("second.rs", lines(1, 140), changed)], 640.0, 220.0)
+        focus(mut r)
+        r.text("]")
+        assert r.s.d.visible_file() == .Some(1) && r.s.d.cursor is .None
+        r.key(kit.KEY_DOWN)
+        assert r.s.d.cursor == cursor(1, new(6))
+        r.text("[")
+        assert r.s.d.visible_file() == .Some(0) && r.s.d.cursor == cursor(0, new(6))
+        // The bar above the first change, and then the one above the second.
+        r.text("j")
+        let first = r.s.d.position()
+        r.text("j")
+        assert r.s.d.cursor == cursor(0, new(66))
+        r.text("k")
+        assert r.s.d.position() == first
+        r.key(kit.KEY_HOME)
+        r.key(kit.KEY_PAGE_DOWN)
+        let far = r.s.d.cursor
+        assert far != cursor(0, new(6)) && far != cursor(0, new(7))
+        if far is .Some(c) { let y = y_of(r, c.file, c.at); assert y >= 44.0 && y < 220.0 }
+        for _ in 0..5u64 { r.key(kit.KEY_PAGE_UP) }
+        assert r.s.d.cursor == cursor(0, new(6))
+        r.key(kit.KEY_END)
+        assert r.s.d.cursor == cursor(1, new(134))
+        assert y_of(r, 1, new(134)) + 10.0 <= 220.5
+        r.close()
+    }
+}
+
+test "Shift selects from where the cursor was" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.rs", "a\nb\nc\nd\n", "a\nB\nc\nd\n"), file("b.rs", "x\ny\n", "x\nY\n")], 640.0, 500.0)
+        focus(mut r)
+        r.key(kit.KEY_DOWN)
+        r.key(kit.KEY_DOWN)
+        assert r.s.said.is_empty() && r.s.d.cursor == cursor(0, old(2))
+        r.key(kit.KEY_DOWN, kit.SHIFT)
+        assert r.s.d.selected == .Some(range(0, old(2), new(2))) && r.s.last() == .Selected
+        r.key(kit.KEY_DOWN, kit.SHIFT)
+        assert r.s.d.selected == .Some(range(0, old(2), new(3)))
+        r.key(kit.KEY_ENTER)
+        assert r.s.last() == .Comment { lines: range(0, old(2), new(3)) }
+        for _ in 0..3u64 { r.key(kit.KEY_UP, kit.SHIFT) }
+        assert r.s.d.selected == .Some(range(0, old(2), new(1)))
+        let many = r.s.said.len()
+        r.key(kit.KEY_UP, kit.SHIFT)
+        assert r.s.said.len() == many
+        // In another file it begins anew.
+        r.key(kit.KEY_END, kit.SHIFT)
+        assert r.s.d.selected == .Some(range(1, new(2), new(2)))
+        r.key(kit.KEY_ESCAPE)
+        assert r.s.d.selected is .None
+        let many = r.s.said.len()
+        r.key(kit.KEY_ESCAPE)
+        assert r.s.said.len() == many
+        r.key(kit.KEY_SPACE)
+        assert r.s.d.selected == .Some(range(1, new(2), new(2)))
+        r.key(kit.KEY_SPACE)
+        assert r.s.d.selected is .None
+        // A note about a line that is not among the selected ones is about it alone.
+        r.key(kit.KEY_ENTER)
+        assert r.s.last() == .Comment { lines: range(1, new(2), new(2)) }
+        r.s.d.notes = false
+        let many = r.s.said.len()
+        r.key(kit.KEY_ENTER)
+        assert r.s.said.len() == many
+        r.close()
+    }
+}
+
+test "with two sides the cursor keeps to one" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("s.rs", "top\ndel1\ndel2\nbot\n", "top\nadd1\nbot\n"), diffs.diff(.None, .Some("new.rs"), "", "one\ntwo\n")], 800.0, 400.0, true)
+        focus(mut r)
+        for want in [new(1), new(2), old(3), new(3)] {
+            r.key(kit.KEY_DOWN)
+            assert r.s.d.cursor == cursor(0, want)
+        }
+        r.key(kit.KEY_LEFT)
+        assert r.s.d.cursor == cursor(0, old(4))
+        r.key(kit.KEY_UP)
+        assert r.s.d.cursor == cursor(0, old(3))
+        // Nothing is beside it.
+        r.key(kit.KEY_RIGHT)
+        assert r.s.d.cursor == cursor(0, old(3))
+        r.key(kit.KEY_DOWN)
+        r.key(kit.KEY_RIGHT)
+        assert r.s.d.cursor == cursor(0, new(3))
+        r.key(kit.KEY_DOWN)
+        r.key(kit.KEY_LEFT)
+        assert r.s.d.cursor == cursor(1, new(1))
+        r.close()
+    }
+}
+
+test "files and lines are gone to, and stay when the files are read again" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let files: Vec<diffs.FileDiff> = [sample("a.txt"), sample("b.txt"), file("c.txt", "x\n", "y\n")]
+        let r = desk(move files, 640.0, 300.0)
+        r.s.d.scroll_to_file(r.s.files, 1)
+        assert r.s.d.visible_file() == .Some(1) && r.s.d.sticky() is .None
+        // The last file is too short to come to the top.
+        r.s.d.scroll_to_file(r.s.files, 2)
+        assert r.s.d.visible_file() == .Some(1) && r.s.d.scroll.y == r.s.d.scroll.most_y()
+        // A folded line is unfolded, below the header.
+        assert r.s.d.scroll_to_line(r.s.files, 0, new(20))
+        assert y_of(r, 0, new(20)) >= 54.0 && y_of(r, 0, new(20)) < 80.0
+        assert !r.s.d.scroll_to_line(r.s.files, 0, new(200))
+        let y = y_of(r, 0, new(20))
+        r.s.d.cursor = cursor(1, new(9))
+        r.s.d.selected = .Some(range(0, new(20), new(21)))
+        // The first file has two more lines at its start, another file is new and one is gone.
+        let first = file("a.txt", r.s.files[0].old.text, "p\nq\n${r.s.files[0].new.text}")
+        let now: Vec<diffs.FileDiff> = [file("0.txt", "", "1\n"), move first, sample("b.txt")]
+        let keys = [f.path().to_owned() for f in now]
+        let was = std.mem.replace(mut r.s.files, move now)
+        r.s.d.refresh(was, r.s.files, move keys)
+        refit(mut r)
+        assert (y_of(r, 1, new(22)) - y).abs() < 0.1
+        assert r.s.d.selected is .None && r.s.d.cursor == cursor(2, new(9))
+        // The other way to show them leaves the line where it is as well.
+        let seen = r.s.d.line_on_screen(1)
+        r.s.d.set_split(r.s.files, true)
+        refit(mut r)
+        assert r.s.d.line_on_screen(1) == seen
+        r.close()
+    }
+}
+
+/// Finds "ab" in a line.
+fn matches(s: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..s.len { if s[i..].starts_with("ab") { out.push((i.to_u32(), i.to_u32() + 2)) } }
+    out
+}
+
+test "matches are found once, in order, and gone through in a circle" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let far = "${lines(1, 80)}ab\n${lines(82, 90)}"
+        let r = desk([file("a.txt", "same ab\nold ab\nend\n", "same ab\nnew ab ab\nend\n"), file("b.txt", "${lines(1, 80)}x\n${lines(82, 90)}", far)], 640.0, 200.0, true)
+        r.s.d.start_find()
+        assert r.s.d.find.count() == (.None, 0)
+        r.s.d.look_for(r.s.files) { text, n => matches(text.line(n)) }
+        let want = [(new(1), 5u32), (old(2), 4), (new(2), 4), (new(2), 7), (new(81), 0)]
+        assert r.s.d.find.hits.len() == want.len()
+        for i in 0..want.len() { assert (r.s.d.find.hits[i].at, r.s.d.find.hits[i].from) == want[i] }
+        assert r.s.d.find_next(r.s.files, true) && r.s.d.find.count() == (.Some(0), 5)
+        assert r.s.d.find_next(r.s.files, false) && r.s.d.find.count() == (.Some(4), 5)
+        let y = y_of(r, 1, new(81))
+        assert y > 44.0 && y < 200.0
+        assert r.s.d.find_next(r.s.files, true) && r.s.d.find.count() == (.Some(0), 5)
+        refit(mut r)
+        picture(r.png(), "find")
+        r.s.d.stop_find()
+        assert !r.s.d.find_next(r.s.files, true)
+        r.close()
+    }
+}

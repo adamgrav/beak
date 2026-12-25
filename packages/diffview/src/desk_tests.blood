@@ -1,0 +1,115 @@
+namespace diffview.tests
+
+/// A window with a diff in it, as the app has it: it keeps the files and does what it is told.
+struct Desk {
+    files: Vec<diffs.FileDiff>
+    d: diffview.Diff
+    tints: Vec<kit.Tint> = []
+    /// What the diff said, latest last.
+    said: Vec<diffview.Did> = []
+    left: Option<u32> = .None
+    copied: str = ""
+    clip: str = ""
+    again: bool = false
+    /// Presses on the app's own view under a line, and in place of a file.
+    pressed: u64 = 0
+}
+
+enum Msg { Diff { e: diffview.Event }, Own }
+
+fn Desk.of(s: Desk) -> [kit.Tint] { s.tints }
+
+impl ui.App<Msg> for Desk {
+    fn draw(s: Desk, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            s.d.draw(s.files, mut v, "diff", true, { _file, _at => s.of() }, { mut v, _id => own(mut v) }, { mut v, _file => own(mut v) }, { move e => .Diff { e } })
+        }
+    }
+    fn on(mut s: Desk, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Own => s.pressed += 1
+            .Diff { e } => {
+                let out = s.d.handle(s.files, e)
+                s.take(move out)
+            }
+        }
+    }
+}
+
+fn own(mut v: ui.View<Msg>) {
+    v.col("own", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(0x203040)), radius: 6.0 }) }) { _v => () }
+    v.on_click(.Own)
+}
+
+/// Does what the app does with an answer.
+fn Desk.take(mut s: Desk, move out: diffview.Outcome) {
+    s.again = out.again
+    if out.left is .Some(file) { s.left = .Some(file) }
+    if out.copy is .Some(text) { s.copied = "$text" }
+    if out.did != .Nothing { s.said.push(out.did) }
+    if out.did is .Changed { file } {
+        let now = std.mem.replace(mut out.now, .None)
+        if now is .Some(f) {
+            s.files[file.to_u64()] = f.clone()
+            s.d.changed(s.files, file)
+        }
+    }
+    if out.did is .Edit { file, line } { let _ = s.d.edit(s.files, file, .Some(line)) }
+    if out.did == .Escape { s.d.stop_editing(s.files) }
+    if out.paste {
+        let clip = s.clip.clone()
+        let next = s.d.paste(s.files, clip)
+        s.take(move next)
+    }
+}
+
+fn Desk.last(s: Desk) -> diffview.Did { if s.said.is_empty() { .Nothing } else { s.said[s.said.len() - 1] } }
+
+/// A window of this size with the files, split or not.
+fn desk(move files: Vec<diffs.FileDiff>, w: f32, h: f32, split: bool = false) -> kit.Rig<Desk, Msg> needs { ui.WindowHost, kit.Fonts } {
+    let s = Desk { files: move files, d: diffview.Diff {} }
+    let keys = [f.path().to_owned() for f in s.files]
+    s.d.rows.split = split
+    s.d.show(s.files, move keys)
+    s.d.fit(s.files, w, h)
+    let r: kit.Rig<Desk, Msg> = kit.Rig.open(move s, w, h)
+    let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    kit.load_icons(mut r.run)
+    r.turn()
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    r.s.d.grid.ruler.follow(host)
+    r.s.d.grid.code = kit.Code.of(13.0, ui.WindowHost.measure_text(host, "0", 13.0, kit.FACE_CODE.to_u64(), "0"[..0]), 4)
+    refit(mut r)
+    r
+}
+
+/// As after the looks or the room were changed.
+fn refit(mut r: kit.Rig<Desk, Msg>) needs { ui.WindowHost } {
+    let (w, h) = (r.w, r.h)
+    r.s.d.fit(r.s.files, w, h)
+    if r.s.d.settle() { r.s.d.fit(r.s.files, w, h) }
+    r.turn()
+    r.turn()
+}
+
+fn file(path: str, old: str, new: str) -> diffs.FileDiff { diffs.diff(.Some(path.clone()), .Some(path.clone()), old.clone(), new.clone()) }
+
+/// Writes a picture where the environment asks for one, to be looked at.
+fn picture(png: Vec<u8>, name: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(folder) = std.sys.Env.var("DIFF_PICTURES") else { return }
+    std.sys.Fs.write("$folder/$name.png", png) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Presses the control at `path` as something does that reads the screen. Says whether it is there.
+fn press(mut r: kit.Rig<Desk, Msg>, path: str) -> bool needs { ui.WindowHost } {
+    if r.rect(path) is .None { return false }
+    let id = kit.id_of(path).bits
+    r.post(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, half(id), half(id >> 32))
+    true
+}
+
+priv fn half(bits: u64) -> i32 {
+    let low = (bits & 0xffff_ffff).to_i64()
+    (if low >= 0x8000_0000 { low - 0x1_0000_0000 } else { low }).to_i32()
+}

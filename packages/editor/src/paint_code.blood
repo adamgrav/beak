@@ -10,7 +10,8 @@ priv const BRACKET_RING: u32 = 0x2d568c
 
 /// The colours of a line with something put in at `at`, `more` bytes long, that has none.
 @derive(Copy)
-priv struct Shift { at: u64, more: u64 }
+pub struct Shift { pub at: u64, pub more: u64 }
+pub fn Shift.none() -> Shift { Shift { at: std.u64.MAX, more: 0 } }
 
 /// Draws the text with its numbers in all the room that `fit` was told of. `tints` gives the
 /// colours of a line, in order, with places from its start. `caret` is whether the caret shows
@@ -71,8 +72,9 @@ priv fn Code.paint_numbers<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u6
     }
 }
 
-/// The columns that bytes `from..to` of a line take, each stretch by itself.
-priv fn Grid.spans(g: Grid, s: str, from: u64, to: u64, left: f32, right: f32, put: |f32, f32| -> ()) {
+/// The columns that bytes `from..to` of a line take, each stretch by itself, between `left` and
+/// `right`.
+pub fn Grid.spans(g: Grid, s: str, from: u64, to: u64, left: f32, right: f32, put: |f32, f32| -> ()) {
     let col: f32 = 0.0
     let i: u64 = 0
     let open: Option<(f32, f32)> = .None
@@ -162,21 +164,27 @@ priv fn Code.paint_line<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, line: u64, t
             return
         }
     }
-    c.paint_text(mut v, s, c.top(line), tints, Shift { at: std.u64.MAX, more: 0 })
+    c.paint_text(mut v, s, c.top(line), tints, Shift.none())
 }
 
 priv fn Code.paint_text<Msg>(c: Code, mut v: ui.View<Msg>, s: str, y: f32, tints: [kit.Tint], shift: Shift) {
     let code = c.grid.code
-    let font = code.font()
-    let origin = PAD_X - c.scroll.x
     let left = std.num.max((c.scroll.x - PAD_X) / code.char_w - 1.0, 0.0)
     let right = (c.scroll.x + c.scroll.w) / code.char_w + 1.0
+    c.grid.paint(mut v, s, PAD_X - c.scroll.x, y, left, right, tints, shift) { kind, _at => (kind.color(), std.u64.MAX) }
+}
+
+/// Draws the part of a line that is between the columns `left` and `right`. Its first column is at
+/// `origin`. `ink` says which colour a kind of text has at a place, and up to where that holds.
+pub fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, s: str, origin: f32, y: f32, left: f32, right: f32, tints: [kit.Tint], shift: Shift, ink: |kit.Syntax, u64| -> (u32, u64)) {
+    let code = g.code
+    let font = code.font()
     let col: f32 = 0.0
     let i: u64 = 0
     let next: u64 = 0
     let started = false
     while i < s.len && col < right {
-        let t = c.grid.stretch(s, i, col)
+        let t = g.stretch(s, i, col)
         col += t.wide
         i = t.to
         if col < left || t.cells == .Tab { continue }
@@ -195,15 +203,17 @@ priv fn Code.paint_text<Msg>(c: Code, mut v: ui.View<Msg>, s: str, y: f32, tints
         let at = from
         while at < to {
             while next < tints.len && place(tints[next].at + tints[next].len, shift) <= at { next += 1 }
-            let color = kit.TEXT
+            let kind: kit.Syntax = .Plain
             let stop = to
             if next < tints.len {
                 let a = place(tints[next].at, shift)
                 if a > at { stop = std.num.min(stop, a) } else {
-                    color = tints[next].kind.color()
+                    kind = tints[next].kind
                     stop = std.num.min(stop, place(tints[next].at + tints[next].len, shift))
                 }
             }
+            let (color, holds) = ink(kind, at)
+            stop = std.num.min(stop, std.num.max(holds, at + 1))
             let x = match t.cells {
                 .Plain => t.col + (at - t.from).to_f32()
                 .Wide => {
@@ -222,8 +232,8 @@ priv fn Code.paint_text<Msg>(c: Code, mut v: ui.View<Msg>, s: str, y: f32, tints
         }
     }
     if shift.more > 0 {
-        let a = c.grid.column(s, shift.at)
-        let b = c.grid.column(s, shift.at + shift.more)
+        let a = g.column(s, shift.at)
+        let b = g.column(s, shift.at + shift.more)
         kit.fill(mut v, origin + a * code.char_w, y + code.line_h - 3.0, (b - a) * code.char_w, 1.0, kit.rgb(kit.TEXT))
     }
 }

@@ -1,0 +1,174 @@
+/// Going to files, lines and changes, and what is in sight.
+namespace diffview
+
+/// A place this many rows from the top still counts as where one is, as a jump may not have been able
+/// to bring it all the way up.
+priv const NEAR: u32 = 3
+
+/// The file of the first row that shows.
+pub fn Diff.visible_file(d: Diff) -> Option<u32> { if d.rows.at(d.scroll.y.to_f64()) is .Some(s) { .Some(s.file) } else { .None } }
+
+/// The file whose header stays at the top while its lines pass under it.
+pub fn Diff.sticky(d: Diff) -> Option<u32> {
+    let .Some(s) = d.rows.at(d.scroll.y.to_f64()) else { return .None }
+    if d.scroll.y.to_f64() > d.rows.top(s.file) + 0.01 { .Some(s.file) } else { .None }
+}
+
+/// The new side's first line of a file that shows, or its first line.
+pub fn Diff.line_on_screen(d: Diff, file: u32) -> u32 {
+    let found: Option<u32> = .None
+    let above = if d.sticky() is .Some(_) { HEADER_H } else { 0.0 }
+    d.each_shown() { s, b, y =>
+        if s.file == file && y >= above && found is .None && b.line(s.k, .New) is .Some(at) { found = .Some(at.line) }
+    }
+    found ?? 1
+}
+
+/// The first row that starts below the header at the top.
+fn Diff.top(d: Diff) -> Option<diffs.Spot> {
+    let .Some(s) = d.rows.at(d.scroll.y.to_f64()) else { return .None }
+    if d.sticky() is .None { return .Some(s) }
+    let y = d.scroll.y.to_f64() + HEADER_H.to_f64()
+    let .Some(t) = d.rows.at(y) else { return .Some(s) }
+    if d.rows.y(t) >= y - 0.01 { return .Some(t) }
+    d.rows.at(d.rows.y(t) + d.rows.row_height(t).to_f64() + 0.01)
+}
+
+/// Where one is: what was gone to last if it is still near the top, or else what is at the top.
+pub fn Diff.position(d: Diff) -> Option<diffs.Spot> {
+    let .Some(top) = d.top() else { return .None }
+    let .Some((nav, rev)) = d.nav else { return .Some(top) }
+    if rev != d.rows.rev { return .Some(top) }
+    let (a, b) = (d.rows.number(top), d.rows.number(nav))
+    .Some(if std.num.max(a, b) - std.num.min(a, b) <= NEAR { nav } else { top })
+}
+
+fn Diff.went(mut d: Diff, s: diffs.Spot) { d.nav = .Some((s, d.rows.rev)) }
+
+/// Brings a file's header to the top.
+pub fn Diff.scroll_to_file(mut d: Diff, files: [diffs.FileDiff], file: u32) {
+    if file.to_u64() >= files.len { return }
+    let _ = d.scroll.to(d.scroll.x, d.rows.top(file).to_f32())
+    d.went(diffs.Spot { file, band: 0 })
+    d.keep(files)
+}
+
+/// Brings a line to the top, below the header, and unfolds it if need be. Says whether there is such a
+/// line.
+pub fn Diff.scroll_to_line(mut d: Diff, files: [diffs.FileDiff], file: u32, at: diffs.LineRef) -> bool {
+    let found = d.rows.uncover(files, file, at)
+    d.keep(files)
+    let .Some(s) = found else { return false }
+    d.reveal_below_header(s)
+    d.went(s)
+    d.keep(files)
+    true
+}
+
+/// Scrolls so that a row is the first one below the header, with a whole row above it.
+fn Diff.reveal_below_header(mut d: Diff, s: diffs.Spot) {
+    let top = d.rows.top(s.file)
+    let y = d.rows.y(s) - HEADER_H.to_f64()
+    let to = if y <= top { top } else if d.rows.at(y) is .Some(above) { d.rows.y(above) } else { top }
+    let _ = d.scroll.to(d.scroll.x, to.to_f32())
+}
+
+/// Scrolls no further than it takes to see a row.
+fn Diff.reveal(mut d: Diff, s: diffs.Spot) {
+    let y = d.rows.y(s)
+    let bottom = y + d.rows.row_height(s).to_f64()
+    let now = d.scroll.y.to_f64()
+    let above = if now > d.rows.top(s.file) { HEADER_H.to_f64() } else { 0.0 }
+    if y < now + above { d.reveal_below_header(s) } else if bottom > now + d.h.to_f64() { let _ = d.scroll.to(d.scroll.x, (bottom - d.h.to_f64()).to_f32()) }
+}
+
+/// Goes to the next change or the one before. Says whether there was one.
+pub fn Diff.next_hunk(mut d: Diff, files: [diffs.FileDiff], down: bool) -> bool {
+    let .Some(from) = d.position() else { return false }
+    let .Some(s) = d.rows.next_hunk(files, from, down) else { return false }
+    d.reveal_below_header(s)
+    d.went(s)
+    if d.cursor is .Some(_) && d.rows.line_from(s, true) is .Some(line) { d.put_cursor(line) }
+    d.keep(files)
+    true
+}
+
+/// Goes to the next file or the one before.
+pub fn Diff.next_file(mut d: Diff, files: [diffs.FileDiff], down: bool) -> bool {
+    let .Some(from) = d.position() else { return false }
+    if (if down { from.file.to_u64() + 1 >= files.len } else { from.file == 0 }) { return false }
+    let file = if down { from.file + 1 } else { from.file - 1 }
+    d.scroll_to_file(files, file)
+    if d.cursor is .Some(_) && d.rows.line_from(diffs.Spot { file, band: 0 }, true) is .Some(line) && line.file == file { d.put_cursor(line) }
+    true
+}
+
+/// The line that the cursor goes to in a row: with two sides the one it keeps to, if there is one.
+fn Diff.line_for_cursor(d: Diff, s: diffs.Spot) -> Option<diffs.LineRef> {
+    if d.rows.is_split(s.file) {
+        return d.line_on(s, d.side)
+    }
+    if d.rows.split && d.rows.files[s.file.to_u64()].sole is .Some(sole) { return d.rows.line(s, sole) }
+    d.any_line(s)
+}
+
+/// The first line from there on, up or down, or else the first the other way.
+fn Diff.line_near(d: Diff, s: diffs.Spot, down: bool) -> Option<diffs.Spot> {
+    if d.rows.line_from(s, down) is .Some(line) { .Some(line) } else { d.rows.line_from(s, !down) }
+}
+
+fn Diff.put_cursor(mut d: Diff, s: diffs.Spot) { if d.line_for_cursor(s) is .Some(at) { d.cursor = .Some(Cursor { file: s.file, at }) } }
+
+/// Where the cursor is.
+fn Diff.cursor_spot(d: Diff) -> Option<diffs.Spot> { if d.cursor is .Some(c) { d.rows.find(c.file, c.at) } else { .None } }
+
+/// What a key does to the cursor.
+@derive(Copy, Eq)
+enum Go { By { n: u32, down: bool }, Edge { last: bool } }
+
+/// Moves the cursor, and what is selected with it. Says whether there was somewhere to go, and whether
+/// other lines are selected.
+fn Diff.go(mut d: Diff, files: [diffs.FileDiff], how: Go, extend: bool) -> (bool, bool) {
+    if d.rows.is_empty() { return (false, false) }
+    let start = diffs.Spot { file: 0, band: 0 }
+    let to: Option<diffs.Spot> = match how {
+        .Edge { last } => {
+            if last { d.rows.line_from(d.rows.at(d.rows.height()) ?? start, false) } else { d.rows.line_from(start, true) }
+        }
+        .By { n, down } => {
+            if d.cursor_spot() is .Some(now) { .Some(d.rows.step(now, n, down)) } else {
+                d.line_near(d.position() ?? start, down)
+            }
+        }
+    }
+    let .Some(s) = to else { return (false, false) }
+    let was = d.cursor
+    d.put_cursor(s)
+    let .Some(now) = d.cursor else { return (false, false) }
+    d.went(s)
+    d.reveal(s)
+    d.keep(files)
+    if !extend { return (true, false) }
+    let before = d.selected
+    let next = diffs.Lines.one(now.file, now.at)
+    if was is .Some(p) && p.file == now.file {
+        next.from = p.at
+        // What ends at the cursor goes on from where it began.
+        if before is .Some(l) && l.file == now.file && l.to == p.at { next.from = l.from }
+    }
+    d.selected = .Some(next)
+    (true, before != d.selected)
+}
+
+/// How many lines Page Up and Page Down go.
+fn Diff.page(d: Diff) -> u32 {
+    if d.h <= 0.0 { return 20 }
+    let y = d.scroll.y.to_f64()
+    std.num.max(d.rows.lines_between(y, y + d.h.to_f64()), 2) - 1
+}
+
+/// The lines that a note at this line is about: those selected, if it is among them.
+fn Diff.about(d: Diff, file: u32, at: diffs.LineRef) -> diffs.Lines {
+    if d.selected is .Some(l) && l.file == file && d.rows.holds(l, at) { return l }
+    diffs.Lines.one(file, at)
+}

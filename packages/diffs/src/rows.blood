@@ -1,0 +1,350 @@
+/// What a diff shows from top to bottom: for every file its header, its changes and the bars of what
+/// is folded between them.
+///
+/// Lines that follow each other are one band, so a file has about as many as it has changes, however
+/// long it is, and every place is found by a search among them. Folding or changing one file only
+/// makes its own bands again.
+namespace diffs
+
+/// How high things are, in points.
+@derive(Copy, Eq, Show)
+pub struct Heights {
+    pub line: f32 = 20.0
+    pub header: f32 = 44.0
+    /// The words in place of lines, for a file that has none to show.
+    pub note: f32 = 40.0
+    pub bar: f32 = 32.0
+    /// Around the bar of a fold, and under the last line of a file.
+    pub room: f32 = 8.0
+    /// The words under a last line that has no line break.
+    pub open: f32 = 18.0
+}
+
+/// What a band shows.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Header
+    /// What the app shows in place of the lines, such as a picture.
+    Body
+    /// A word on why there are no lines.
+    Note
+    /// The bar of the hidden lines of a gap.
+    Fold { gap: u32 }
+    /// Lines that are in both texts.
+    Same
+    /// Removed lines beside the added ones in their place, in a split diff.
+    Pairs
+    Gone
+    Come
+    /// The empty line that a text being edited ends with.
+    Tail
+    /// Says that the line above has no line break.
+    Open
+    /// What the app shows under the line above.
+    After
+    Room
+}
+
+/// `n` lines, or one thing that is no line. `old` and `new` are the lines that come next in either
+/// text, counted from 0, which are its own where it has any there.
+@derive(Copy, Eq, Show)
+pub struct Band {
+    pub kind: Kind
+    pub old: u32
+    pub new: u32
+    pub n: u32
+    /// The run of changes in `FileDiff.chunks` that the lines are of, and which of its lines is the
+    /// first here. For `After`, the first of `FileRows.placed`.
+    pub chunk: u32
+    pub skip: u32
+    /// How many rows of the file are above it. `Open`, `After` and `Room` belong to the row before.
+    pub row: u32
+    /// Where it is, from the top of the file.
+    pub y: f32
+    pub h: f32
+}
+
+pub fn Kind.has(k: Kind, side: Side) -> bool {
+    match k {
+        .Same | .Pairs => true
+        .Gone => side == .Old
+        .Come | .Tail => side == .New
+        _ => false
+    }
+}
+pub fn Kind.is_line(k: Kind) -> bool { k.has(.Old) || k.has(.New) }
+
+/// Something of the app's, `h` high, under a line.
+@derive(Copy, Eq, Show)
+pub struct Note { pub file: u32, pub at: LineRef, pub h: f32, pub id: u64 }
+
+/// Where a note is in its band.
+@derive(Copy, Eq, Show)
+pub struct Placed { pub id: u64, pub side: Side, pub y: f32, pub h: f32 }
+
+pub struct FileRows {
+    /// What the file goes by, so that it is known again when the files are read anew.
+    pub key: str
+    pub collapsed: bool = false
+    pub folds: Vec<Fold> = []
+    /// How high the app's own view of the file is, if it has one.
+    pub body: Option<f32> = .None
+    pub bands: Vec<Band> = []
+    pub placed: Vec<Placed> = []
+    pub rows: u32 = 0
+    pub h: f32 = 0.0
+    /// The side that takes the whole width in a split diff, as the other has nothing.
+    pub sole: Option<Side> = .None
+    /// The columns of the widest line that shows, or a little more.
+    pub widest: u32 = 0
+}
+
+pub struct Rows {
+    pub split: bool = true
+    pub heights: Heights = Heights {}
+    pub files: Vec<FileRows> = []
+    /// Where each file starts, and at the end where the last one does.
+    tops: Vec<f64> = [0.0]
+    /// The rows above each file.
+    counts: Vec<u32> = [0]
+    notes: Vec<Note> = []
+    /// The file that is being edited. It shows all its lines.
+    pub editing: Option<u32> = .None
+    /// Goes up whenever lines come, go or move.
+    pub rev: u64 = 0
+}
+
+/// A place in the rows: line `k` of a band.
+@derive(Copy, Eq, Show, Hash)
+pub struct Spot { pub file: u32, pub band: u32, pub k: u32 = 0 }
+
+/// Whether `a` is above `b`.
+pub fn Spot.is_before(a: Spot, b: Spot) -> bool {
+    if a.file != b.file { a.file < b.file } else if a.band != b.band { a.band < b.band } else { a.k < b.k }
+}
+
+/// All the rows of `files`, folded, with `keys` to know the files by.
+pub fn Rows.show(mut r: Rows, files: [FileDiff], move keys: Vec<str>) requires keys.len() == files.len {
+    r.files.clear()
+    for key in move keys { r.files.push(FileRows { key }) }
+    r.editing = .None
+    for i in 0..files.len {
+        r.files[i].folds = Vec.filled(files[i].gaps().to_u64(), Fold {})
+        r.build(files[i], i)
+    }
+    r.count(0)
+}
+
+pub fn Rows.set_split(mut r: Rows, files: [FileDiff], split: bool) {
+    if r.split == split { return }
+    r.split = split
+    r.build_all(files)
+}
+
+pub fn Rows.set_heights(mut r: Rows, files: [FileDiff], heights: Heights) {
+    if r.heights == heights { return }
+    r.heights = heights
+    r.build_all(files)
+}
+
+pub fn Rows.build_all(mut r: Rows, files: [FileDiff]) {
+    for i in 0..files.len { r.build(files[i], i) }
+    r.count(0)
+}
+
+/// Makes the rows of one file again.
+pub fn Rows.build_one(mut r: Rows, files: [FileDiff], file: u32) {
+    r.build(files[file.to_u64()], file.to_u64())
+    r.count(file.to_u64())
+}
+
+pub fn Rows.set_collapsed(mut r: Rows, files: [FileDiff], file: u32, collapsed: bool) {
+    if r.files[file.to_u64()].collapsed == collapsed { return }
+    r.files[file.to_u64()].collapsed = collapsed
+    r.build_one(files, file)
+}
+
+/// Gives the lines of a file their place to something of the app's, `h` high, or takes it back.
+pub fn Rows.set_body(mut r: Rows, files: [FileDiff], file: u32, h: Option<f32>) {
+    if r.files[file.to_u64()].body == h { return }
+    r.files[file.to_u64()].body = h
+    r.build_one(files, file)
+}
+
+/// Puts these under their lines, and nothing else. Of several under one line, the first is on top.
+pub fn Rows.set_notes(mut r: Rows, files: [FileDiff], move notes: Vec<Note>) {
+    if r.notes == notes { return }
+    let had = std.mem.replace(mut r.notes, move notes)
+    for i in 0..files.len {
+        if has_file(had, i) || has_file(r.notes, i) { r.build(files[i], i) }
+    }
+    r.count(0)
+}
+
+priv fn has_file(notes: [Note], file: u64) -> bool {
+    for n in notes { if n.file.to_u64() == file { return true } }
+    false
+}
+
+/// Opens some of what is folded in gap `gap` of a file.
+pub fn Rows.open(mut r: Rows, files: [FileDiff], file: u32, gap: u32, how: Open) {
+    let f = file.to_u64()
+    r.files[f].folds[gap.to_u64()].open(how, files[f].gap(gap).n, gap == 0, gap + 1 == files[f].gaps())
+    r.build_one(files, file)
+}
+
+/// Shows a file as one that is being edited, or no longer.
+pub fn Rows.set_editing(mut r: Rows, files: [FileDiff], file: Option<u32>) {
+    let was = r.editing
+    r.editing = file
+    // What an edited file had open is all of it, which stays so.
+    if was is .Some(f) && f.to_u64() < files.len {
+        for i in 0..r.files[f.to_u64()].folds.len() { r.files[f.to_u64()].folds[i].all = true }
+        r.build_one(files, f)
+    }
+    if file is .Some(f) {
+        r.files[f.to_u64()].collapsed = false
+        r.build_one(files, f)
+    }
+}
+
+/// Works out where the files from `from` on are.
+priv fn Rows.count(mut r: Rows, from: u64) {
+    r.tops.truncate(from + 1)
+    r.counts.truncate(from + 1)
+    for i in from..r.files.len() {
+        r.tops.push(r.tops[i] + r.files[i].h.to_f64())
+        r.counts.push(r.counts[i] + r.files[i].rows)
+    }
+    r.rev += 1
+}
+
+pub fn Rows.height(r: Rows) -> f64 { r.tops[r.files.len()] }
+pub fn Rows.top(r: Rows, file: u32) -> f64 { r.tops[file.to_u64()] }
+pub fn Rows.is_empty(r: Rows) -> bool { r.files.is_empty() }
+pub fn Rows.band(r: Rows, s: Spot) -> Band { r.files[s.file.to_u64()].bands[s.band.to_u64()] }
+
+/// Whether a file has both sides beside each other.
+pub fn Rows.is_split(r: Rows, file: u32) -> bool { r.split && r.files[file.to_u64()].sole is .None }
+
+/// The columns of the widest line of all.
+pub fn Rows.widest(r: Rows) -> u32 {
+    let most: u32 = 0
+    for f in r.files { if !f.collapsed && f.body is .None { most = std.num.max(most, f.widest) } }
+    most
+}
+
+// Making the bands of a file.
+
+priv struct Maker {
+    bands: Vec<Band> = []
+    placed: Vec<Placed> = []
+    notes: Vec<Note> = []
+    heights: Heights
+    split: bool
+    row: u32 = 0
+    y: f32 = 0.0
+}
+
+priv fn Maker.put(mut m: Maker, kind: Kind, old: u32, new: u32, n: u32, chunk: u32, skip: u32, h: f32) {
+    m.bands.push(Band { kind, old, new, n, chunk, skip, row: m.row, y: m.y, h })
+    m.y += h
+    match kind { .Open | .After | .Room => {}, _ => m.row += n }
+}
+
+/// Puts `n` lines there, with the notes under theirs.
+priv fn Maker.lines(mut m: Maker, f: FileDiff, kind: Kind, old: u32, new: u32, n: u32, chunk: u32 = 0, skip: u32 = 0) {
+    let (a, b, left, from) = (old, new, n, skip)
+    while left > 0 {
+        // As far as the first line with a note.
+        let many = left
+        for note in m.notes {
+            let line = note.at.line - 1
+            let first = if note.at.side == .Old { a } else { b }
+            if kind.has(note.at.side) && line >= first && line < first + many { many = line - first + 1 }
+        }
+        m.put(kind, a, b, many, chunk, from, many.to_f32() * m.heights.line)
+        if kind.has(.Old) { a += many }
+        if kind.has(.New) { b += many }
+        from += many
+        left -= many
+        if kind != .Tail && (kind.has(.Old) && f.lacks_break(.Old, a - 1) || kind.has(.New) && f.lacks_break(.New, b - 1)) {
+            m.put(.Open, a, b, 1, chunk, 0, m.heights.open)
+        }
+        m.notes_under(kind, a, b)
+    }
+}
+
+/// Places the notes of the lines just before `a` and `b`, those of the two sides beside each other.
+priv fn Maker.notes_under(mut m: Maker, kind: Kind, a: u32, b: u32) {
+    let first = m.placed.len()
+    let (left, right): (f32, f32) = (0.0, 0.0)
+    for i in 0..m.notes.len() {
+        let note = m.notes[i]
+        if !kind.has(note.at.side) || note.at.line != (if note.at.side == .Old { a } else { b }) { continue }
+        let on_left = m.split && note.at.side == .Old
+        m.placed.push(Placed { id: note.id, side: note.at.side, y: if on_left { left } else { right }, h: note.h })
+        if on_left { left += note.h } else { right += note.h }
+    }
+    let many = m.placed.len() - first
+    if many > 0 { m.put(.After, a, b, many.to_u32(), first.to_u32(), 0, std.num.max(left, right)) }
+}
+
+priv fn Rows.build(mut r: Rows, f: FileDiff, i: u64) {
+    let edited = r.editing == .Some(i.to_u32())
+    let sole = f.sole_side()
+    if edited && sole == .Some(.Old) { sole = .None }
+    let m = Maker { heights: r.heights, split: r.split && sole is .None }
+    for n in r.notes { if n.file.to_u64() == i { m.notes.push(n) } }
+    m.put(.Header, 0, 0, 1, 0, 0, r.heights.header)
+    let widest = f.widest
+    if r.files[i].collapsed {} else if r.files[i].body is .Some(h) {
+        m.put(.Body, 0, 0, 1, 0, 0, h)
+    } else if f.hunks.is_empty() && !edited {
+        m.put(.Note, 0, 0, 1, 0, 0, r.heights.note)
+    } else {
+        if f.hunks.is_empty() {
+            m.lines(f, .Same, 0, 0, f.new.len())
+            widest = f.new.widest(0, f.new.len())
+        }
+        let last = f.hunks.len().to_u32()
+        for g in 0..f.gaps() {
+            let gap = f.gap(g)
+            let fold = if edited { Fold { all: true } } else { r.files[i].folds[g.to_u64()] }
+            let (top, bottom) = fold.shown(gap.n)
+            let hidden = gap.n - top - bottom
+            m.lines(f, .Same, gap.old, gap.new, top)
+            if hidden > 0 {
+                let room = (if g == 0 { 0.0 } else { m.heights.room }) + if g == last { 0.0 } else { m.heights.room }
+                m.put(.Fold { gap: g }, gap.old + top, gap.new + top, 1, 0, 0, m.heights.bar + room)
+            }
+            m.lines(f, .Same, gap.old + top + hidden, gap.new + top + hidden, bottom)
+            if top > 0 { widest = std.num.max(widest, f.new.widest(gap.new, top)) }
+            if bottom > 0 { widest = std.num.max(widest, f.new.widest(gap.new + top + hidden, bottom)) }
+            if g < last {
+                let h = f.hunks[g.to_u64()]
+                for c in h.from..h.to { m.chunk(f, f.chunks[c.to_u64()], c) }
+            }
+        }
+        let tail: u32 = if edited && (f.new.len() == 0 || !f.new.ends_open()) { 1 } else { 0 }
+        m.lines(f, .Tail, f.old.len(), f.new.len(), tail)
+        if !(m.bands[m.bands.len() - 1].kind is .Fold { gap: _ }) { m.put(.Room, f.old.len(), f.new.len() + tail, 1, 0, 0, m.heights.room) }
+    }
+    r.files[i].bands = std.mem.replace(mut m.bands, [])
+    r.files[i].placed = std.mem.replace(mut m.placed, [])
+    r.files[i].rows = m.row
+    r.files[i].h = m.y
+    r.files[i].sole = sole
+    r.files[i].widest = widest
+}
+
+priv fn Maker.chunk(mut m: Maker, f: FileDiff, c: Chunk, at: u32) {
+    if !c.changed {
+        m.lines(f, .Same, c.old, c.new, c.old_n, at)
+        return
+    }
+    let pairs = if m.split { c.pairs() } else { 0 }
+    m.lines(f, .Pairs, c.old, c.new, pairs, at)
+    m.lines(f, .Gone, c.old + pairs, c.new + pairs, c.old_n - pairs, at, pairs)
+    m.lines(f, .Come, c.old + c.old_n, c.new + pairs, c.new_n - pairs, at, pairs)
+}
