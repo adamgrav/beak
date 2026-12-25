@@ -1,0 +1,549 @@
+/// What events do to a page.
+namespace markdown
+
+/// Where drawn block `i` is in the view, if it is drawn now.
+fn Live.place_of(l: Live, i: u64) -> Option<ui.Rect> {
+    for n in 0..l.rooms.len() { if l.rooms[n] is .Drawn { i: j } && j == i { return .Some(l.page.room(n)) } }
+    .None
+}
+
+/// The drawn block at a point, with that point from its corner. Beside and under a table are the
+/// buttons that add to it.
+priv fn Live.block_at(l: Live, x: f32, y: f32) -> Option<(u64, f32, f32)> {
+    for n in 0..l.rooms.len() {
+        if !(l.rooms[n] is .Drawn { .. }) { continue }
+        let at = l.page.room(n)
+        if at.y > y { return .None }
+        if l.rooms[n] is .Drawn { i } {
+            let below = if l.plan.drawn[i].table { RAIL } else { 0.0 }
+            if y < at.y + at.h + below && x >= at.x && x < at.x + at.w + RAIL + RAIL_GAP { return .Some((i, x - at.x, y - at.y)) }
+        }
+    }
+    .None
+}
+
+priv fn rail_at(g: Grid, x: f32, y: f32) -> Rail {
+    let (w, h) = (g.w(), g.h())
+    if x >= w && x < w + RAIL_GAP + RAIL && y >= 0.0 && y < h { return .Column }
+    if y >= h && y < h + RAIL && x >= 0.0 && x < w { return .Row }
+    .None
+}
+
+/// The character of the text that is at a point.
+priv fn Live.glyph_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Option<u64> {
+    let (_, under) = l.page.hit(x, y)
+    if under >= e.text.len() { return .None }
+    let (x0, y0, h) = l.page.place(editor.Caret.at(under))
+    let (x1, _, _) = l.page.place(editor.Caret { upper: true, ..editor.Caret.at(e.text.next(under)) })
+    if x >= std.num.min(x0, x1) && x < std.num.max(x0, x1) && y >= y0 && y < y0 + h { .Some(under) } else { .None }
+}
+
+/// Where the box of a task is in the view.
+fn Live.box_of(l: Live, t: Task) -> ui.Rect {
+    let (x, y, h) = l.page.place(editor.Caret.at(t.to))
+    ui.Rect.new(x - 14.0, y + std.num.max((h - BOX) / 2.0, 0.0), BOX, BOX)
+}
+
+/// Whether what is from `from` to `to` shows as it is written.
+priv fn shows_raw(selected: Option<(u64, u64)>, from: u64, to: u64) -> bool { if selected is .Some((a, b)) { a <= to && from <= b } else { false } }
+
+/// The lines that are in sight, as places in the text.
+fn Live.in_sight(l: Live) -> (u64, u64) {
+    let (a, _) = l.page.hit(0.0, 0.0)
+    let (b, _) = l.page.hit(l.w, l.h)
+    (line_start(l.text, std.num.min(a.focus, l.text.len())), line_end(l.text, std.num.min(b.focus, l.text.len())))
+}
+
+/// The box of a list item at a point that isn't written out now.
+priv fn Live.task_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Option<Task> {
+    let (from, to) = l.in_sight()
+    let selected = l.selected(e)
+    for t in l.plan.tasks {
+        if t.from < from { continue }
+        if t.from > to { break }
+        if shows_raw(selected, t.from, t.to) || l.is_covered(t.from, selected) { continue }
+        let at = l.box_of(t)
+        if x >= at.x - 3.0 && x < at.x + at.w + 3.0 && y >= at.y - 3.0 && y < at.y + at.h + 3.0 { return .Some(t) }
+    }
+    .None
+}
+
+/// Whether a place is in a block that is drawn instead of its source.
+fn Live.is_covered(l: Live, at: u64, selected: Option<(u64, u64)>) -> bool {
+    for d in l.plan.drawn {
+        if d.from > at { return false }
+        if at < d.to && !shows_raw(selected, d.from, d.to) { return true }
+    }
+    false
+}
+
+/// Where the button is that copies fenced code `i`.
+fn Live.copy_at(l: Live, i: u64) -> ui.Rect {
+    let (left, w) = l.column()
+    let (_, y, _) = l.page.place(editor.Caret.at(l.plan.code[i].from))
+    ui.Rect.new(left + w - 30.0, y - 20.0, 24.0, 24.0)
+}
+
+/// What the pointer is over at a point.
+priv fn Live.over_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Over {
+    if x >= l.w - kit.BAR_W || x < 0.0 || y < 0.0 || y >= l.h { return .Nothing }
+    if l.block_at(x, y) is .Some((i, dx, dy)) {
+        if l.blocks[i].grid is .Some(g) {
+            let rail = rail_at(g, dx, dy)
+            if dy < g.h() || rail != .None { return .Table { i, rail } }
+        }
+        if l.blocks[i].sheaf is .Some(s) {
+            match s.at(dx, dy, l.page.ruler) {
+                .Copy { part } => return .CopyIn { i, part },
+                .Task { .. } | .Picture { .. } => return .Link,
+                .Text { link, .. } => return if link is .Some(_) { .Link } else { .Nothing },
+                .Nothing => {},
+            }
+        }
+        return .Nothing
+    }
+    let (from, to) = l.in_sight()
+    let selected = l.selected(e)
+    for i in 0..l.plan.code.len() {
+        let c = l.plan.code[i]
+        if c.to < from { continue }
+        if c.from > to { break }
+        if l.is_covered(c.from, selected) { continue }
+        let at = l.copy_at(i)
+        if x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h { return .Copy { i } }
+    }
+    if l.task_at(e, x, y) is .Some(_) { return .Link }
+    if l.glyph_at(e, x, y) is .Some(at) { if l.plan.link_at(at) is .Some(_) { return .Link } }
+    .Nothing
+}
+
+/// Whether the pointer is over something that a press does something with.
+pub fn Live.is_over_link(l: Live) -> bool { l.over is .Link }
+
+/// Whether an event is for the page.
+pub fn Live.wants(l: Live, e: editor.Edit, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Move => l.held_cell || l.page.wants(e, ev) || l.over_at(e, ev.x, ev.y) != l.over
+        .Leave => l.over != .Nothing || l.page.wants(e, ev)
+        .Down { button, .. } => button == .Left || button == .Right && l.cell_under(ev.x, ev.y) is .Some(_)
+        .Key { key, .. } => {
+            if !l.focused { return is_undo(key, ev.mods) }
+            if l.cell is .Some(_) { return l.cell_wants(key, ev.mods) }
+            key == .Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt || l.page.wants(e, ev)
+        }
+        .Text { .. } | .Composing { .. } => l.focused
+        _ => l.page.wants(e, ev)
+    }
+}
+priv fn is_undo(key: ui.KeyIn, m: ui.Mods) -> bool { if key is .Char(c) { m.cmd && !m.ctrl && !m.opt && (c == 122 || c == 90) } else { false } }
+
+priv fn Live.cell_under(l: Live, x: f32, y: f32) -> Option<(u64, u64, u64)> {
+    let (i, dx, dy) = l.block_at(x, y)?
+    let .Some(g) = l.blocks[i].grid else { return .None }
+    let (r, c) = g.cell_at(dx, dy)?
+    .Some((l.plan.drawn[i].from, r, c))
+}
+
+/// Starts or stops typing in the page, as the app moves the focus.
+pub fn Live.focus(mut l: Live, on: bool) {
+    l.focused = on
+    if !on { l.drop_cell() }
+    l.page.focused = on && l.cell is .None
+}
+pub fn Live.is_focused(l: Live) -> bool { l.focused }
+
+/// The blinking of the caret that shows.
+pub fn Live.blink(l: Live) -> editor.Blink { if l.cell is .Some(c) { c.page.blink } else { l.page.blink } }
+
+/// The caret's rectangle in the view, which is where an input method shows its choices.
+pub fn Live.caret_rect(l: Live, e: editor.Edit) -> ui.Rect {
+    if l.cell is .Some(c) { if l.cell_rect() is .Some(at) {
+        let r = c.page.caret_rect(c.edit)
+        return ui.Rect.new(at.x + r.x, at.y + r.y, r.w, r.h)
+    } }
+    l.page.caret_rect(e)
+}
+
+/// Does what an event asks for. The window must be drawn again after it.
+pub fn Live.handle(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent) -> Outcome {
+    let out = Outcome {}
+    let was = e.rev()
+    if l.rev != .Some(was) { l.read(e, mut shelf); l.lay(e, mut shelf) }
+    match ev.kind {
+        .Down { button, clicks } => l.press(mut e, mut shelf, ev, button, clicks, mut out)
+        .Move | .Up { .. } | .Cancel => {
+            if l.held_cell { l.to_cell(mut e, mut shelf, ev, mut out) } else {
+                l.pass(mut e, ev, mut out)
+                if ev.kind is .Up { .. } { l.after(mut e, mut shelf, .None, ev) }
+            }
+            l.over = if ev.kind is .Cancel { .Nothing } else { l.over_at(e, ev.x, ev.y) }
+        }
+        .Leave => {
+            l.over = .Nothing
+            l.pass(mut e, ev, mut out)
+        }
+        .Key { key, .. } => l.key(mut e, mut shelf, ev, key, mut out)
+        .Text { .. } | .Composing { .. } => {
+            if l.focused { if l.cell is .Some(_) { l.to_cell(mut e, mut shelf, ev, mut out) } else { l.pass(mut e, ev, mut out) } }
+        }
+        .Focus => {
+            l.focused_at = ev.time_ns
+            if l.quiet { l.quiet = false } else {
+                l.focused = true
+                l.page.focused = l.cell is .None
+                l.page.blink.touch(ev.time_ns)
+            }
+        }
+        .Blur => l.focus(false)
+        _ => l.pass(mut e, ev, mut out)
+    }
+    out.changed = e.rev() != was
+    if l.rev != .Some(e.rev()) { l.read(e, mut shelf) }
+    if !(ev.kind is .Move) || out.changed || l.page.focused && !(l.held_cell) {
+        l.lay(e, mut shelf)
+        if out.changed && l.page.focused { l.page.reveal(e) }
+    }
+    out
+}
+
+/// Leaves an event to the text.
+priv fn Live.pass(mut l: Live, mut e: editor.Edit, ev: ui.InputEvent, mut out: Outcome) {
+    let o = l.page.handle(mut e, ev)
+    out.again = o.again
+    out.did = move o.did
+}
+
+/// Leaves an event to the cell that is being edited.
+priv fn Live.to_cell(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, mut out: Outcome) {
+    let at = l.cell_rect() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let changed = false
+    if std.mem.replace(mut l.cell, .None) is .Some(c) {
+        let o = c.page.handle(mut c.edit, ui.InputEvent { kind: ev.kind.clone(), x: ev.x - at.x, y: ev.y - at.y, rect: ev.rect, mods: ev.mods, time_ns: ev.time_ns })
+        out.did = move o.did
+        changed = o.changed
+        l.cell = .Some(move c)
+    }
+    if ev.kind is .Up { .. } || ev.kind is .Cancel { l.held_cell = false }
+    if changed { l.cell_typed(mut e, mut shelf) } else {
+        if l.cell is .Some(c) { if l.drawn_of(c.table) is .Some(i) { l.blocks[i].rough = true } }
+        l.lay(e, mut shelf)
+    }
+}
+
+/// A press that isn't on text: the page doesn't take the caret for it.
+priv fn Live.be_quiet(mut l: Live, ev: ui.InputEvent) {
+    if !l.focused { l.quiet = true } else if l.focused_at == ev.time_ns { l.focus(false) }
+}
+
+priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, button: ui.Button, clicks: u32, mut out: Outcome) {
+    if button == .Right {
+        if l.cell_under(ev.x, ev.y) is .Some((table, r, c)) { if !e.locked { out.menu = l.menu_of(table, r, c, ev.x, ev.y) } }
+        l.be_quiet(ev)
+        return
+    }
+    if button != .Left { return }
+    if l.page.scroll.most_y() > 0.0 && ev.x >= l.w - kit.BAR_W {
+        l.pass(mut e, ev, mut out)
+        return
+    }
+    if l.cell_rect() is .Some(at) {
+        // The room around its text belongs to the cell.
+        if ev.x >= at.x - 10.0 && ev.x < at.x + at.w + 10.0 && ev.y >= at.y - 6.0 && ev.y < at.y + at.h + 6.0 {
+            l.held_cell = true
+            l.to_cell(mut e, mut shelf, ev, mut out)
+            return
+        }
+    }
+    let over = l.over_at(e, ev.x, ev.y)
+    if over is .Copy { i } {
+        let c = l.plan.code[i]
+        out.did.copy = .Some(without_ends(l.text[c.from..c.to]))
+        l.last = .Code { i }
+        l.last_at = ev.time_ns
+        l.be_quiet(ev)
+        return
+    }
+    if l.block_at(ev.x, ev.y) is .Some((i, dx, dy)) {
+        l.press_drawn(mut e, mut shelf, ev, i, dx, dy, mut out)
+        return
+    }
+    if !ev.mods.shift && !ev.mods.opt {
+        if l.task_at(e, ev.x, ev.y) is .Some(t) {
+            if toggle(mut e, t.from) { l.read(e, mut shelf) }
+            l.be_quiet(ev)
+            return
+        }
+        if l.glyph_at(e, ev.x, ev.y) is .Some(at) { if l.plan.link_at(at) is .Some(n) {
+            let k = l.plan.links[n]
+            if ev.mods.cmd || !shows_raw(l.selected(e), k.from, k.to) {
+                out.link = .Some(copied(k.dest))
+                l.be_quiet(ev)
+                return
+            }
+        } }
+    }
+    l.drop_cell()
+    l.focused = true
+    l.quiet = false
+    l.page.focused = true
+    l.pass(mut e, ev, mut out)
+    if clicks == 1 { l.after(mut e, mut shelf, .None, ev) }
+}
+
+/// A press on something that is drawn puts the caret in its source where that is from.
+priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, i: u64, dx: f32, dy: f32, mut out: Outcome) {
+    let d = l.plan.drawn[i]
+    if d.table {
+        let hit: Option<(u64, u64, u64, Option<str>)> = .None
+        let rail: Rail = .None
+        let (rows, columns) = (0u64, 0u64)
+        if l.blocks[i].grid is .Some(g) {
+            rail = rail_at(g, dx, dy)
+            rows = g.cells.len()
+            columns = g.leans.len()
+            if g.cell_at(dx, dy) is .Some((r, c)) {
+                let at = g.inside(r, c)
+                let (near, under) = g.cells[r][c].hit(dx - at.x, dy - at.y, l.page.ruler)
+                let link: Option<str> = .None
+                if under is .Some(u) { if l.table(d.from) is .Some((t, _, _)) { link = link_in_cell(t.cell(r, c), l.plan.names, u) } }
+                hit = .Some((r, c, near, move link))
+            }
+        }
+        if rail != .None {
+            if !e.locked { l.change_table(mut e, mut shelf, d.from, if rail == .Row { .AddRow { at: rows } } else { .AddColumn { at: columns } }) }
+            return
+        }
+        let .Some((r, c, near, link)) = hit else { return }
+        if link is .Some(to) {
+            out.link = .Some(copied(to))
+            l.be_quiet(ev)
+            return
+        }
+        if l.table(d.from) is .Some((t, _, _)) { l.edit_cell(mut e, mut shelf, d.from, r, c, .At { at: cell_source(t.cell(r, c), l.plan.names, near) }) }
+        return
+    }
+    let into = d.into
+    if l.blocks[i].sheaf is .Some(s) {
+        match s.at(dx, dy, l.page.ruler) {
+            .Copy { part } => {
+                out.did.copy = .Some(s.code(part))
+                l.last = .In { i, part }
+                l.last_at = ev.time_ns
+                l.be_quiet(ev)
+                return
+            },
+            .Picture { i, .. } => {
+                out.picture = .Some(i)
+                l.be_quiet(ev)
+                return
+            },
+            .Task { at, .. } => {
+                if toggle(mut e, d.from + at) { l.read(e, mut shelf) }
+                l.be_quiet(ev)
+                return
+            },
+            .Text { at, link } => {
+                if link is .Some(to) {
+                    out.link = .Some(copied(to))
+                    l.be_quiet(ev)
+                    return
+                }
+                if s.laid.len() > 0 && !d.stays { into = std.num.min(d.from + at, d.to) }
+            },
+            .Nothing => {},
+        }
+    }
+    l.drop_cell()
+    l.focused = true
+    l.quiet = false
+    l.page.focused = true
+    e.set_caret(into)
+    l.lay(e, mut shelf)
+}
+
+/// Where a link in a cell leads, by a place in what shows of it.
+fn link_in_cell(cell: str, names: str, at: u64) -> Option<str> {
+    for p in read_cell(cell, names).pieces { if p.what is .Text { rich, .. } { return rich.link_at(at) } }
+    .None
+}
+
+priv fn Live.key(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, key: ui.KeyIn, mut out: Outcome) {
+    if !l.focused {
+        // A page that is only read can have its boxes ticked all the same.
+        if is_undo(key, ev.mods) { let _ = if ev.mods.shift { e.redo() } else { e.undo() } } else { out.did.used = false }
+        return
+    }
+    if l.cell is .Some(c) {
+        if c.page.is_composing() || !l.cell_key(mut e, mut shelf, key, ev.mods, mut out) { l.to_cell(mut e, mut shelf, ev, mut out) }
+        return
+    }
+    if l.page.is_composing() {
+        l.pass(mut e, ev, mut out)
+        return
+    }
+    let m = ev.mods
+    let bare = !m.cmd && !m.ctrl && !m.opt
+    let way: Way = match key { .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, _ => .None }
+    if !e.locked && bare && !e.has_more_carets() {
+        match key {
+            .Up | .Down => {
+                if !m.shift && l.step(mut e, mut shelf, key == .Down) { return }
+            }
+            .Enter => {
+                if m.shift && !l.plan.raw_at(e.caret().focus) {
+                    // A break that Markdown keeps.
+                    e.insert("\\\n")
+                    return
+                }
+                if !m.shift && new_line(mut e, l.plan) { return }
+            }
+            .Backspace => {
+                let was = e.rev()
+                if delete_back(mut e, l.plan) {
+                    let at = e.caret().focus
+                    if e.rev() == was { if l.plan.table_at(at) is .Some((from, to)) { if to == at { l.edit_cell(mut e, mut shelf, from, std.u64.MAX, std.u64.MAX, .End) } } }
+                    l.lay(e, mut shelf)
+                    l.page.reveal(e)
+                    return
+                }
+            }
+            .Tab => {
+                if !indent(mut e, m.shift) && !m.shift { e.insert("    ") }
+                return
+            }
+            _ => {}
+        }
+    }
+    if key == .Tab { return }
+    let was = e.rev()
+    l.pass(mut e, ev, mut out)
+    if key == .Escape && out.did.leave {
+        l.focus(false)
+        return
+    }
+    if e.rev() == was { l.after(mut e, mut shelf, way, ev) }
+}
+
+/// Goes into a drawn block that is the next line up or down, which the caret would step over.
+priv fn Live.step(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, down: bool) -> bool {
+    let (a, b) = e.range()
+    if a != b { return false }
+    let .Some(at) = l.plan.enter_drawn(l.text, a, down) else { return false }
+    l.enter(mut e, mut shelf, at)
+    true
+}
+
+priv fn Live.enter(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, at: u64) {
+    if l.plan.table_at(at) is .Some((from, to)) && !e.locked {
+        let (r, c, place) = cell_at(l.text, (from, to), at)
+        l.edit_cell(mut e, mut shelf, from, r, c, place)
+        return
+    }
+    e.set_caret(at)
+    l.lay(e, mut shelf)
+    l.page.reveal(e)
+}
+
+/// Takes the caret past lines that are only there to set blocks apart.
+priv fn Live.after(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, way: Way, ev: ui.InputEvent) {
+    // It goes on in the way it came, once for every such line.
+    for _ in 0..64u64 {
+        let (a, b) = e.range()
+        if a != b || e.has_more_carets() || l.cell is .Some(_) { return }
+        let to = l.plan.settle(l.text, a, way)
+        if l.plan.table_at(to) is .Some(_) && !e.locked {
+            l.enter(mut e, mut shelf, to)
+            return
+        }
+        if to == a { return }
+        let gap = if l.plan.gap_at(a) is .Some(g) { g.to + 1 < l.text.len() } else { false }
+        if !gap || way != .Up && way != .Down {
+            e.set_caret(to)
+            if way != .None { l.lay(e, mut shelf); l.page.reveal(e) }
+            return
+        }
+        if !e.locked && l.step(mut e, mut shelf, way == .Down) { return }
+        let _ = l.page.handle(mut e, ev)
+        if e.caret().focus == a {
+            e.set_caret(to)
+            return
+        }
+    }
+}
+
+/// Puts text in where the caret is, as from the clipboard.
+pub fn Live.paste(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, text: str) {
+    if l.cell is .Some(_) {
+        if std.mem.replace(mut l.cell, .None) is .Some(c) {
+            c.edit.paste(text)
+            l.cell = .Some(move c)
+        }
+        l.cell_typed(mut e, mut shelf)
+        return
+    }
+    e.paste(text)
+    l.read(e, mut shelf)
+    l.lay(e, mut shelf)
+    l.page.reveal(e)
+}
+
+/// Takes the last change back, or makes it again.
+pub fn Live.undo(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, redo: bool) {
+    if l.cell is .Some(_) { l.undo_cell(mut e, mut shelf, redo) } else {
+        let _ = if redo { e.redo() } else { e.undo() }
+        l.read(e, mut shelf)
+        l.lay(e, mut shelf)
+        if l.page.focused { l.page.reveal(e) }
+    }
+}
+
+/// Goes on scrolling while the button is held at an edge. Says whether to call it again.
+pub fn Live.tick(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, seconds: f32) -> bool {
+    let again = l.page.tick(mut e, seconds)
+    if again { l.lay(e, mut shelf) }
+    again
+}
+
+/// Finds out how wide the text is that was not known, and lays it out once more. The app's loop
+/// calls this for every page that shows, before it hangs the pictures of the shelf. Says whether
+/// anything is in another place now.
+pub fn Live.settle(mut l: Live, e: editor.Edit, mut shelf: Shelf) -> bool needs { ui.WindowHost } {
+    let any = false
+    for _ in 0..8u64 {
+        let moved = l.page.settle(e)
+        let widths = false
+        if std.mem.replace(mut l.cell, .None) is .Some(c) {
+            widths = c.page.settle(c.edit)
+            l.cell = .Some(move c)
+        }
+        if !moved && !widths && l.shelf_rev == shelf.rev { break }
+        any = true
+        if l.shelf_rev != shelf.rev { for i in 0..l.blocks.len() { l.blocks[i].rough = true } }
+        l.lay(e, mut shelf)
+    }
+    for i in 0..l.blocks.len() { l.keep_pictures(i, mut shelf) }
+    any
+}
+
+/// Scrolls so that the place `at` is near the top.
+pub fn Live.go_to(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, at: u64) {
+    e.set_caret(at)
+    l.lay(e, mut shelf)
+    for _ in 0..4u64 {
+        let _ = l.page.reveal_range(e, at, at)
+        let (_, y, _) = l.page.place(editor.Caret.at(at))
+        let _ = l.page.scroll.by(0.0, y - 20.0)
+        l.page.keep(e)
+    }
+}
+
+/// Goes to the heading that links call `slug`. Says whether there is one.
+pub fn Live.go_to_heading(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, slug: str) -> bool {
+    for h in headings(e.text.all()) {
+        if h.slug != slug { continue }
+        l.focus(false)
+        l.go_to(mut e, mut shelf, h.at)
+        return true
+    }
+    false
+}

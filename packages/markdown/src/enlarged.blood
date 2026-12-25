@@ -1,0 +1,245 @@
+/// A picture as large as the window allows, over everything else. It can be made larger still, and
+/// moved then.
+namespace markdown
+
+/// The room of the bar at the bottom, which is left free at the top as well.
+priv const BAND: f32 = 44.0
+priv const EDGE: f32 = 12.0
+priv const STEP: f32 = 1.4142135
+/// The most that a pixel of the picture is enlarged.
+priv const MOST: f32 = 8.0
+priv const KEY_W: f32 = 28.0
+priv const LEVEL_W: f32 = 68.0
+/// Zoom out, the level, zoom in, a line and close, with 2 between and around them.
+priv const BAR_WIDE: f32 = KEY_W * 3.0 + LEVEL_W + 5.0 + 12.0
+priv const BAR_HIGH: f32 = KEY_W + 4.0
+
+@derive(Copy, Eq, Show)
+priv enum Knob { None, Out, Fit, In, Close, Bar }
+
+pub struct Enlarged {
+    /// The picture of the shelf, and what it shows in words.
+    pub picture: u64
+    pub alt: str
+    /// How much larger than fits, and how far its middle is from that of the window.
+    scale: f32 = 1.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Its size in points if it isn't made larger or smaller.
+    own_w: f32 = 0.0
+    own_h: f32 = 0.0
+    over: Knob = .None
+    pressed: Knob = .None
+    /// Where the pointer was while the picture is dragged.
+    held: Option<(f32, f32)> = .None
+    moved: bool = false
+    /// The press was beside the picture.
+    beside: bool = false
+}
+
+pub fn Enlarged.new(picture: u64, alt: str) -> Enlarged { Enlarged { picture, alt: copied(alt) } }
+
+/// Takes the size of the window. The app calls this before it draws.
+pub fn Enlarged.fit(mut z: Enlarged, shelf: Shelf, w: f32, h: f32) {
+    z.w = w
+    z.h = h
+    if shelf.see(z.picture) is .Ready { w: pw, h: ph } {
+        z.own_w = pw
+        z.own_h = ph
+    }
+    z.go(z.scale, z.x, z.y)
+}
+
+/// The room of the picture: its corner and size.
+priv fn Enlarged.body(z: Enlarged) -> (f32, f32, f32, f32) {
+    let side = std.num.clamp(z.w * 0.03, 8.0, 36.0)
+    (side, BAND, std.num.max(z.w - 2.0 * side, 1.0), std.num.max(z.h - 2.0 * BAND, 1.0))
+}
+
+/// How much smaller the picture is if all of it shows.
+priv fn Enlarged.ratio(z: Enlarged) -> f32 {
+    let (_, _, w, h) = z.body()
+    let (pw, ph) = (z.own_w, z.own_h)
+    if pw <= 0.0 || ph <= 0.0 { return 1.0 }
+    std.num.max(std.num.min(std.num.min((w - 2.0 * EDGE) / pw, (h - 2.0 * EDGE) / ph), 1.0), 0.001)
+}
+
+/// Goes to a size and place, or as near as that is allowed.
+priv fn Enlarged.go(mut z: Enlarged, scale: f32, x: f32, y: f32) {
+    let k = z.ratio()
+    z.scale = std.num.clamp(scale, 1.0, std.num.max(MOST / k, 1.0))
+    let (_, _, w, h) = z.body()
+    let room_x = std.num.max((z.own_w * k * z.scale - w) / 2.0, 0.0)
+    let room_y = std.num.max((z.own_h * k * z.scale - h) / 2.0, 0.0)
+    z.x = std.num.clamp(x, 0.0 - room_x, room_x)
+    z.y = std.num.clamp(y, 0.0 - room_y, room_y)
+}
+
+/// Makes it another size with the point at `x`, `y` of the window staying where it is.
+priv fn Enlarged.zoom_at(mut z: Enlarged, scale: f32, x: f32, y: f32) {
+    let next = std.num.clamp(scale, 1.0, std.num.max(MOST / z.ratio(), 1.0))
+    let by = next / z.scale
+    let (ax, ay) = (x - z.w / 2.0, y - z.h / 2.0)
+    z.go(next, ax - (ax - z.x) * by, ay - (ay - z.y) * by)
+}
+
+priv fn Enlarged.zoom(mut z: Enlarged, by: f32) { z.zoom_at(z.scale * by, z.w / 2.0, z.h / 2.0) }
+priv fn Enlarged.all(mut z: Enlarged) { z.go(1.0, 0.0, 0.0) }
+
+/// How large the picture shows, in hundredths of its own size.
+pub fn Enlarged.level(z: Enlarged) -> u64 { (z.scale * z.ratio() * 100.0).round().to_u64() }
+
+/// Where the picture is: its corner and size.
+priv fn Enlarged.place(z: Enlarged) -> (f32, f32, f32, f32) {
+    let k = z.ratio() * z.scale
+    let (w, h) = (z.own_w * k, z.own_h * k)
+    (z.w / 2.0 + z.x - w / 2.0, z.h / 2.0 + z.y - h / 2.0, w, h)
+}
+
+priv fn Enlarged.bar(z: Enlarged) -> (f32, f32) { (((z.w - BAR_WIDE) / 2.0).floor(), z.h - EDGE - BAR_HIGH) }
+
+priv fn Enlarged.knob_at(z: Enlarged, x: f32, y: f32) -> Knob {
+    let (left, top) = z.bar()
+    let (dx, dy) = (x - left, y - top)
+    if dx < 0.0 || dy < 0.0 || dx >= BAR_WIDE || dy >= BAR_HIGH { return .None }
+    if dy < 2.0 || dy >= 2.0 + KEY_W { return .Bar }
+    let at: f32 = 2.0
+    for (k, w) in [(Knob.Out, KEY_W), (Knob.Fit, LEVEL_W), (Knob.In, KEY_W), (Knob.Bar, 5.0), (Knob.Close, KEY_W)] {
+        if dx >= at && dx < at + w { return k }
+        at += w + 2.0
+    }
+    .Bar
+}
+
+/// Does what an event asks for. Says whether the picture is to go.
+pub fn Enlarged.handle(mut z: Enlarged, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button != .Left { return false }
+            z.pressed = z.knob_at(ev.x, ev.y)
+            z.moved = false
+            z.beside = false
+            if z.pressed != .None { return false }
+            let (x, y, w, h) = z.place()
+            let on = ev.x >= x && ev.y >= y && ev.x < x + w && ev.y < y + h
+            z.beside = !on
+            if on && clicks == 2 {
+                let k = z.ratio()
+                let detail: f32 = if 1.0 / k >= 1.5 { 1.0 / k } else { 2.0 }
+                if z.scale > 1.0 { z.all() } else { z.zoom_at(detail, ev.x, ev.y) }
+                return false
+            }
+            if z.scale > 1.0 { z.held = .Some((ev.x, ev.y)) }
+        },
+        .Move => {
+            z.over = z.knob_at(ev.x, ev.y)
+            if z.held is .Some((x, y)) {
+                if ev.x != x || ev.y != y { z.moved = true }
+                z.go(z.scale, z.x + ev.x - x, z.y + ev.y - y)
+                z.held = .Some((ev.x, ev.y))
+            }
+        },
+        .Up { .. } => {
+            let on = z.pressed
+            let close = z.beside && !z.moved
+            z.pressed = .None
+            z.held = .None
+            z.beside = false
+            if on == .None { return close }
+            if z.knob_at(ev.x, ev.y) != on { return false }
+            match on {
+                .Out => z.zoom(1.0 / STEP),
+                .In => z.zoom(STEP),
+                .Fit => z.all(),
+                .Close => return true,
+                _ => {},
+            }
+        },
+        .Cancel => {
+            z.pressed = .None
+            z.held = .None
+            z.beside = false
+        },
+        .Leave => { z.over = .None },
+        .Wheel { dx, dy, .. } => {
+            if (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.opt {
+                z.zoom_at(z.scale * std.f32.exp(0.0 - std.num.clamp(dy, -30.0, 30.0) / 100.0), ev.x, ev.y)
+            } else if z.scale > 1.0 { z.go(z.scale, z.x - dx, z.y - dy) }
+        },
+        .Key { key, .. } => return z.key(key, ev.mods),
+        .Text { text } => {
+            match text {
+                "0" => z.all(),
+                "+" | "=" => z.zoom(STEP),
+                "-" | "_" => z.zoom(1.0 / STEP),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Does what a key asks for. The app hands its keys to this while a picture is shown large, so that
+/// they work without a press first. Says whether the picture is to go.
+pub fn Enlarged.key(mut z: Enlarged, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let far: f32 = 40.0
+    match key {
+        .Escape => {
+            if z.scale <= 1.0 { return true }
+            z.all()
+        },
+        .Left => z.go(z.scale, z.x + far, z.y),
+        .Right => z.go(z.scale, z.x - far, z.y),
+        .Up => z.go(z.scale, z.x, z.y + far),
+        .Down => z.go(z.scale, z.x, z.y - far),
+        .Char { ch } => {
+            if mods.opt || mods.ctrl { return false }
+            if ch == '0' { z.all() } else if ch == '=' || ch == '+' { z.zoom(STEP) } else if ch == '-' || ch == '_' { z.zoom(1.0 / STEP) }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Draws it into a container that fills the window, above everything else in it.
+pub fn Enlarged.draw<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, shelf: Shelf, send: |move ui.InputEvent| -> Msg) {
+    // Blood mixes light, so this is what 0.92 of the values comes out as.
+    let ground = v.style(ui.Style { bg: .Some(kit.rgba(kit.BG, 0.99)), clip_children: true })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        let (bx, by, bw, bh) = z.body()
+        let (x, y, w, h) = z.place()
+        let around = v.style(ui.Style { pad: ui.Insets { left: bx, top: by, right: 0.0, bottom: 0.0 } })
+        if shelf.image(z.picture) is .Some(id) {
+            v.col("body", ui.Box { w: .Hug, h: .Hug, style: around }) { mut v =>
+                let cut = v.style(ui.Style { clip_children: true })
+                v.stack("clip", ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: cut }) { mut v =>
+                    picture_at(mut v, "enlarged picture", id, x - bx, y - by, w, h, 0.0, z.alt)
+                }
+            }
+        }
+        v.col("controls", ui.Box { w: .Fill, h: .Fill }) { mut v => z.paint_bar(mut v) }
+    }
+    v.describe(0, if z.alt.len() == 0 { "Picture" } else { z.alt.clone() })
+    v.on_input() { move ev => if ev.kind == .Move && z.held is .None && z.knob_at(ev.x, ev.y) == z.over { .Take } else { .Send(send(move ev)) } }
+}
+
+priv fn Enlarged.paint_bar<Msg>(z: Enlarged, mut v: ui.View<Msg>) {
+    let (left, top) = z.bar()
+    kit.fill(mut v, left, top, BAR_WIDE, BAR_HIGH, kit.rgb(kit.PANEL), 8.0)
+    let at = left + 2.0
+    for (k, w) in [(Knob.Out, KEY_W), (Knob.Fit, LEVEL_W), (Knob.In, KEY_W), (Knob.Bar, 5.0), (Knob.Close, KEY_W)] {
+        if k != .Bar && z.over == k { kit.fill(mut v, at, top + 2.0, w, KEY_W, kit.rgb(kit.SEPARATOR), 6.0) }
+        let color = kit.rgb(kit.MUTED)
+        match k {
+            .Out => kit.icon(mut v, .Minus, at + 6.0, top + 8.0, 16.0, color),
+            .In => kit.icon(mut v, .Plus, at + 6.0, top + 8.0, 16.0, color),
+            .Close => kit.icon(mut v, .Close, at + 6.0, top + 8.0, 16.0, color),
+            .Bar => kit.fill(mut v, at + 2.0, top + 8.0, 1.0, 16.0, kit.rgb(kit.SEPARATOR)),
+            _ => centred(mut v, "${z.level()}%", at, top + 2.0, w, KEY_W),
+        }
+        at += w + 2.0
+    }
+}

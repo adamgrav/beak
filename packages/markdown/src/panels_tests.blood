@@ -1,0 +1,226 @@
+/// The outline, pictures and the large view of one, in a window.
+namespace markdown.tests
+
+struct Wall {
+    e: editor.Edit
+    outline: markdown.OutlinePanel = markdown.OutlinePanel {}
+    shelf: markdown.Shelf = markdown.Shelf {}
+    large: Option<markdown.Enlarged> = .None
+    change: markdown.PictureChange = markdown.PictureChange { before: .None, after: .None }
+    alone: Option<u64> = .None
+    at: u64 = 0
+    pressed: Option<u64> = .None
+    closed: bool = false
+}
+enum WallMsg { Outline { e: ui.InputEvent }, Large { e: ui.InputEvent }, Picture { i: u64 } }
+
+impl ui.App<WallMsg> for Wall {
+    fn draw(s: Wall, mut v: ui.View<WallMsg>) {
+        v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            if s.alone is .Some(i) { markdown.draw_picture(mut v, "alone", s.shelf, i, "a.png", 800.0, 600.0, { i => WallMsg.Picture { i } }) }
+            else if s.change.after is .Some(_) { s.change.draw(mut v, "change", s.shelf, "a.png", 800.0, { i => WallMsg.Picture { i } }) }
+            else { s.outline.draw(mut v, "outline", s.at, { move e => WallMsg.Outline { e } }) }
+            if s.large is .Some(z) { z.draw(mut v, "large", s.shelf, { move e => WallMsg.Large { e } }) }
+        }
+    }
+    fn on(mut s: Wall, msg: WallMsg, mut _cmds: ui.Cmds<WallMsg>) {
+        match msg {
+            .Outline { e } => { if s.outline.handle(e) is .Some(at) { s.at = at } },
+            .Large { e } => { if std.mem.replace(mut s.large, .None) is .Some(z) { if z.handle(e) { s.closed = true } else { s.large = .Some(move z) } } },
+            .Picture { i } => s.pressed = .Some(i),
+        }
+    }
+}
+
+fn wall(text: str) -> kit.Rig<Wall, WallMsg> needs { ui.WindowHost, kit.Fonts } {
+    let r: kit.Rig<Wall, WallMsg> = kit.Rig.open(Wall { e: editor.Edit.new(text, .Page) }, 800.0, 600.0)
+    kit.load_icons(mut r.run)
+    r.s.outline.fit(1, r.s.e, 600.0)
+    r.turn()
+    r
+}
+
+fn seen(mut r: kit.Rig<Wall, WallMsg>) needs { ui.WindowHost } {
+    let _ = r.run.with_window(1) { mut window => let _ = r.s.shelf.hang(mut window) }
+    r.run.invalidate_all()
+    r.turn()
+    r.turn()
+}
+
+/// A picture with a ramp over it.
+fn ramp(w: u32, h: u32) -> markdown.Raster {
+    let rgba: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        rgba.push((x * 255 / w).to_u8())
+        rgba.push((y * 255 / h).to_u8())
+        rgba.push(128)
+        rgba.push(255)
+    } }
+    markdown.Raster { w, h, rgba: move rgba, shown_w: w.to_f32(), shown_h: h.to_f32() }
+}
+
+test "the outline lists headings and goes to them" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("## One\n\ntext\n\n### Two *it*\n\n## Three with a title that is far too long to fit beside the page\n")
+        r.s.at = 10
+        r.run.invalidate_all()
+        r.turn()
+        r.move_to(60.0, 45.0)
+        picture(r.png(), "outline")
+        assert r.s.outline.current(3) == .Some(0)
+        r.click(60.0, 45.0)
+        assert r.s.at == 14
+        r.click(60.0, 70.0)
+        assert r.s.outline.current(r.s.at) == .Some(2)
+        r.close()
+    }
+}
+
+test "a long outline scrolls" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let text = ""
+        for i in 0..100u64 { text.push("# H$i\n") }
+        let r = wall(text)
+        r.wheel(60.0, 100.0, 0.0, 5000.0)
+        r.click(60.0, 585.0)
+        assert r.s.outline.current(r.s.at) == .Some(99)
+        r.close()
+        let n = wall("only text")
+        n.click(60.0, 20.0)
+        assert n.s.at == 0
+        picture(n.png(), "outline-none")
+        n.close()
+    }
+}
+
+test "two versions of a picture show alike" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("")
+        let (a, b) = (r.s.shelf.of_bytes("one"), r.s.shelf.of_bytes("two"))
+        assert a != b && r.s.shelf.of_bytes("one") == a
+        r.s.change = markdown.PictureChange { before: .Some(markdown.PictureFile { at: a, bytes: 4200 }), after: .Some(markdown.PictureFile { at: b, bytes: 12 }) }
+        assert r.s.change.height(r.s.shelf, 800.0) == 52.0
+        r.s.shelf.put(a, .Ok(ramp(100, 100)))
+        r.s.shelf.put(b, .Ok(ramp(720, 200)))
+        seen(mut r)
+        picture(r.png(), "pictures")
+        // Each has 360 points, so both are half as large.
+        assert r.s.change.height(r.s.shelf, 800.0) == 16.0 + 200.0 * 360.0 / 720.0 + 4.0 + 28.0 + 8.0
+        r.click(590.0, 60.0)
+        assert r.s.pressed == .Some(b)
+        r.s.shelf.put(b, .Err("no"))
+        seen(mut r)
+        picture(r.png(), "pictures-bad")
+        r.s.alone = .Some(a)
+        seen(mut r)
+        r.click(400.0, 280.0)
+        assert r.s.pressed == .Some(a)
+        picture(r.png(), "picture-alone")
+        r.close()
+    }
+}
+
+test "a picture is shown large, larger still, and moved" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("")
+        let a = r.s.shelf.of_bytes("one")
+        r.s.shelf.put(a, .Ok(ramp(1500, 750)))
+        r.s.large = .Some(markdown.Enlarged.new(a, "A ramp"))
+        if std.mem.replace(mut r.s.large, .None) is .Some(z) {
+            z.fit(r.s.shelf, 800.0, 600.0)
+            r.s.large = .Some(move z)
+        }
+        seen(mut r)
+        picture(r.png(), "large")
+        // 752 wide with 24 to spare.
+        assert level(r) == 49
+        r.click(400.0, 300.0)
+        r.click(400.0, 300.0)
+        assert level(r) == 100
+        r.drag(400.0, 300.0, 100.0, 300.0)
+        picture(r.png(), "large-moved")
+        r.click(330.0, 570.0)
+        assert level(r) == 71
+        r.key(kit.KEY_ESCAPE)
+        assert level(r) == 49
+        r.key('=', kit.CMD)
+        assert level(r) == 69
+        r.key('0', kit.CMD)
+        assert level(r) == 49
+        r.key(kit.KEY_ESCAPE)
+        assert r.s.closed
+        r.close()
+    }
+}
+
+fn level(r: kit.Rig<Wall, WallMsg>) -> u64 { if r.s.large is .Some(z) { z.level() } else { 0 } }
+
+test "a press beside the picture closes it" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("")
+        let a = r.s.shelf.of_bytes("one")
+        r.s.shelf.put(a, .Ok(ramp(100, 100)))
+        let z = markdown.Enlarged.new(a, "")
+        z.fit(r.s.shelf, 800.0, 600.0)
+        r.s.large = .Some(move z)
+        seen(mut r)
+        r.click(400.0, 300.0)
+        assert !r.s.closed && level(r) == 100
+        r.click(100.0, 300.0)
+        assert r.s.closed
+        r.close()
+    }
+}
+
+test "pictures that no page shows are put away when there are too many" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("")
+        let all: Vec<u64> = []
+        // Each takes 64 MB of the 192 that there are.
+        for i in 0..4u64 {
+            let at = r.s.shelf.of_bytes("$i")
+            all.push(at)
+            r.s.shelf.put(at, .Ok(markdown.Raster { w: 4096, h: 4096, rgba: std.Vec.filled(67108864, 200u8), shown_w: 9.0, shown_h: 9.0 }))
+            let _ = r.s.shelf.stay(all[0])
+            seen(mut r)
+            let _ = r.s.shelf.stay(all[0])
+            seen(mut r)
+        }
+        assert r.s.shelf.stay(all[0]) && r.s.shelf.image(all[0]) is .Some(_)
+        assert !r.s.shelf.stay(all[1]) && r.s.shelf.image(all[1]) is .None
+        assert r.s.shelf.stay(all[3])
+        r.close()
+    }
+}
+
+test "pictures are read, made smaller and put away" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let small = ramp(3, 2)
+        let png = image.png_encode(image.Image { w: 3, h: 2, pixels: small.rgba.clone() }) catch { _ => { assert false
+            return } }
+        if markdown.decode(png) is .Ok(got) { assert got.w == 3 && got.h == 2 && got.rgba == small.rgba } else { assert false }
+        let jpeg = image.jpeg_encode(image.Image { w: 3, h: 2, pixels: small.rgba.clone() }, 90) catch { _ => { assert false
+            return } }
+        if markdown.decode(jpeg) is .Ok(got) { assert got.w == 3 && got.h == 2 } else { assert false }
+        assert markdown.decode("not a picture") is .Err(_)
+        assert markdown.decode("") is .Err(_)
+        let wide = image.png_encode(image.Image { w: 5000, h: 2, pixels: ramp(5000, 2).rgba }) catch { _ => { assert false
+            return } }
+        if markdown.decode(wide) is .Ok(got) { assert got.w == 4096 && got.shown_w == 5000.0 } else { assert false }
+        assert markdown.is_svg("<?xml version=\"1.0\"?>\n<svg></svg>") && !markdown.is_svg(png)
+
+        // A file that isn't there, one that is, and a drawing.
+        let s = markdown.Shelf {}
+        let gone = s.want(.File { path: "gone.png" })
+        let here = s.want(.File { path: "here.png" })
+        let drawn = s.want(.Sketch { sketch: .Mermaid, source: "graph", w: 300.0 })
+        assert s.want(.File { path: "here.png" }) == here
+        let asked = 0u64
+        assert s.work({ path =>
+            asked += 1
+            if path == "here.png" { .Some(png.clone()) } else { .None }
+        }, { kind, source, w => if kind == .Mermaid && source == "graph" && w == 300.0 { .Ok(ramp(30, 20)) } else { .Err("wrong") } })
+        assert asked == 2 && s.see(gone) is .Bad { .. } && s.see(here) is .Ready { .. } && s.see(drawn) is .Ready { .. }
+        assert s.wanted().is_empty()
+    }
+}

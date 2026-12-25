@@ -1,0 +1,76 @@
+namespace markdown.tests
+
+/// A window with a page in it, as the app has it: it keeps the text and does what it is told.
+struct Desk {
+    e: editor.Edit
+    l: markdown.Live = markdown.Live {}
+    shelf: markdown.Shelf = markdown.Shelf {}
+    path: str = "README.md"
+    w: f32 = 0.0
+    h: f32 = 0.0
+    copied: str = ""
+    links: Vec<str> = []
+    menu: Option<markdown.TableMenu> = .None
+    picture: Option<u64> = .None
+    left: u64 = 0
+}
+
+enum Msg { Page { e: ui.InputEvent } }
+
+impl ui.App<Msg> for Desk {
+    fn draw(s: Desk, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            s.l.draw(s.e, s.shelf, mut v, "page", true, 0, { move e => Msg.Page { e } })
+        }
+    }
+    fn on(mut s: Desk, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Page { e } => {
+                let out = s.l.handle(mut s.e, mut s.shelf, e)
+                if out.did.copy is .Some(text) { s.copied = "$text" }
+                if out.link is .Some(to) { s.links.push("$to") }
+                if out.did.leave { s.left += 1 }
+                if out.picture is .Some(i) { s.picture = .Some(i) }
+                let menu = std.mem.replace(mut out.menu, .None)
+                if menu is .Some(_) { s.menu = move menu }
+            }
+        }
+    }
+}
+
+/// A window of this size with a page in it. `root` is the folder of its pictures.
+fn desk(text: str, w: f32, h: f32, root: str = "") -> kit.Rig<Desk, Msg> needs { ui.WindowHost, kit.Fonts, std.sys.Fs } {
+    let r: kit.Rig<Desk, Msg> = kit.Rig.open(Desk { e: editor.Edit.new(text, .Page), w, h }, w, h)
+    let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    let _ = r.run.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Bold", 0)
+    let _ = r.run.font(kit.FACE_ITALIC, ".AppleSystemUIFontItalic", 0)
+    let _ = r.run.font(kit.FACE_BOLD_ITALIC, ".AppleSystemUIFontEmphasizedItalic", 0)
+    kit.load_icons(mut r.run)
+    r.turn()
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    r.s.l.follow(host)
+    r.s.l.fit(r.s.e, mut r.s.shelf, r.s.path, w, h)
+    rest(mut r, root)
+    r
+}
+
+/// Does what the app's loop does after events: measures, gets pictures and hangs them.
+fn rest(mut r: kit.Rig<Desk, Msg>, root: str = "") needs { ui.WindowHost, std.sys.Fs } {
+    for _ in 0..4u64 {
+        let _ = r.s.l.settle(r.s.e, mut r.s.shelf)
+        let _ = r.s.shelf.work({ path => if root.len == 0 { .None } else { load("$root/$path") } }, { _kind, _source, _w => .Err("There is nothing here that draws this.") })
+        let _ = r.run.with_window(1) { mut window => let _ = r.s.shelf.hang(mut window) }
+    }
+    r.run.invalidate_all()
+    r.turn()
+    r.turn()
+}
+
+fn load(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { .Some(std.sys.Fs.read(path) catch { _ => return .None }) }
+
+/// Writes a picture where the environment asks for one, to be looked at.
+fn picture(png: Vec<u8>, name: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(folder) = std.sys.Env.var("MARKDOWN_PICTURES") else { return }
+    std.sys.Fs.write("$folder/$name.png", png) catch { std.sys.IoError { .. } => {} }
+}
