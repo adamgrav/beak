@@ -1,0 +1,109 @@
+/// Curves as short lines, as many as it takes to look smooth at the size at which they are drawn.
+namespace vector
+
+/// How far, in pixels, a line may stray from the curve that it stands for.
+pub const TOLERANCE: f32 = 0.02
+
+/// The most lines that one curve is cut into.
+priv const MAX_CUTS: f32 = 1024.0
+
+/// Into how many lines a curve is cut whose control points bend by `bend` pixels; `share` is how much of that the
+/// curve itself follows.
+@inline
+priv fn cuts(bend: f32, share: f32) -> u64 {
+    if !(bend * share > TOLERANCE) { return 1 }
+    std.f32.min(std.f32.ceil(std.f32.sqrt(bend * share / TOLERANCE)), MAX_CUTS).to_u64()
+}
+
+/// Lines needed for a quadratic curve, whose points are in pixels.
+@inline
+pub fn quad_cuts(p: Point, c: Point, q: Point) -> u64 {
+    let x = p.x - 2.0 * c.x + q.x
+    let y = p.y - 2.0 * c.y + q.y
+    cuts(std.f32.sqrt(x * x + y * y), 0.25)
+}
+
+/// Lines needed for a cubic curve, whose points are in pixels.
+@inline
+pub fn cubic_cuts(p: Point, a: Point, b: Point, q: Point) -> u64 {
+    let x = p.x - 2.0 * a.x + b.x
+    let y = p.y - 2.0 * a.y + b.y
+    let u = a.x - 2.0 * b.x + q.x
+    let v = a.y - 2.0 * b.y + q.y
+    cuts(std.f32.sqrt(std.f32.max(x * x + y * y, u * u + v * v)), 0.75)
+}
+
+/// Whether the shape of a curve within this box can be seen at all. A curve beyond the picture counts only for the
+/// winding, and for that its ends are enough.
+@inline
+priv fn Raster.sees(r: Raster, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    x1 > 0.0 && y1 > 0.0 && x0 < r.w.to_f32() && y0 < r.h.to_f32()
+}
+
+/// Adds the inside of a path, seen through `at`. Figures that were left open are closed.
+pub fn Raster.fill(mut r: Raster, path: Path, at: Matrix) {
+    let start = Point.at(0.0, 0.0)
+    let pen = start
+    let points = path.points.view_of()
+    let next: u64 = 0
+    for step in path.steps {
+        match step {
+            .Move => {
+                r.edge(pen, start)
+                start = at.apply(points[next])
+                pen = start
+                next += 1
+            }
+            .Line => {
+                let q = at.apply(points[next])
+                r.edge(pen, q)
+                pen = q
+                next += 1
+            }
+            .Quad => {
+                let c = at.apply(points[next])
+                let q = at.apply(points[next + 1])
+                next += 2
+                let seen = r.sees(
+                    std.f32.min(std.f32.min(pen.x, c.x), q.x), std.f32.min(std.f32.min(pen.y, c.y), q.y),
+                    std.f32.max(std.f32.max(pen.x, c.x), q.x), std.f32.max(std.f32.max(pen.y, c.y), q.y))
+                let n = if seen { quad_cuts(pen, c, q) } else { 1 }
+                let step_by = 1.0 / n.to_f32()
+                let from = pen
+                for i in 1..n {
+                    let to = quad_at(pen, c, q, i.to_f32() * step_by)
+                    r.edge(from, to)
+                    from = to
+                }
+                r.edge(from, q)
+                pen = q
+            }
+            .Cubic => {
+                let a = at.apply(points[next])
+                let b = at.apply(points[next + 1])
+                let q = at.apply(points[next + 2])
+                next += 3
+                let seen = r.sees(
+                    std.f32.min(std.f32.min(pen.x, a.x), std.f32.min(b.x, q.x)),
+                    std.f32.min(std.f32.min(pen.y, a.y), std.f32.min(b.y, q.y)),
+                    std.f32.max(std.f32.max(pen.x, a.x), std.f32.max(b.x, q.x)),
+                    std.f32.max(std.f32.max(pen.y, a.y), std.f32.max(b.y, q.y)))
+                let n = if seen { cubic_cuts(pen, a, b, q) } else { 1 }
+                let step_by = 1.0 / n.to_f32()
+                let from = pen
+                for i in 1..n {
+                    let to = cubic_at(pen, a, b, q, i.to_f32() * step_by)
+                    r.edge(from, to)
+                    from = to
+                }
+                r.edge(from, q)
+                pen = q
+            }
+            .Close => {
+                r.edge(pen, start)
+                pen = start
+            }
+        }
+    }
+    r.edge(pen, start)
+}

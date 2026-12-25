@@ -2,7 +2,7 @@
 namespace beak
 
 /// All that the running app needs.
-pub bundle Around = { Machine, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe, pty.PtySys, std.os.Libc }
+pub bundle Around = { Machine, vector.CoreText, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe, pty.PtySys, std.os.Libc }
 
 /// A window's worker. It is no part of the state, as that has to be plain data.
 linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
@@ -10,7 +10,7 @@ linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
 /// Something that a window wants to know.
 linear struct Errand { win: u32, of: Matter, asked: repo.Asked<Diff> }
 
-pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper>, hall: terminal.Hall, shells: terminal.Shells }
+pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper>, hall: terminal.Hall, shells: terminal.Shells, easel: Easel }
 
 pub fn Benches.new() -> Benches needs { repo.WakePipe, std.sys.Process, std.sys.Env } fails { repo.Fault } {
     let wake = repo.Wake.new()?
@@ -18,7 +18,7 @@ pub fn Benches.new() -> Benches needs { repo.WakePipe, std.sys.Process, std.sys.
     let hall = terminal.Hall.new()?
     let vars = repo.own_vars()
     let shells = terminal.Shells.new(hall, terminal.users_shell(vars), vars, repo.APP_VERSION)
-    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear(), hall, shells }
+    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear(), hall, shells, easel: Easel.new() }
 }
 
 /// Stops all work, so that [[repo.serve]] can end.
@@ -27,10 +27,12 @@ pub fn Benches.stop(mut b: Benches) needs { repo.WakePipe } {
     while move b.all.try_pop() is .Some(one) { one.end() }
     while move b.errands.try_pop() is .Some(one) { one.end() }
     b.desks.close()
+    b.easel.close()
     if !b.keeper.is_empty() { b.keeper[0].end() }
 }
 pub fn Benches.release(move b: Benches) needs { repo.WakePipe, std.sys.Fs, pty.PtySys, std.os.Libc } {
-    let Benches { all, errands, desks, wake, keeper, hall, shells } = move b
+    let Benches { all, errands, desks, wake, keeper, hall, shells, easel } = move b
+    easel.release()
     shells.release()
     hall.release()
     Vec.drain_with(move keeper) { move one => one.release() }
@@ -95,6 +97,7 @@ priv fn Benches.of(b: Benches, win: u32) -> Option<u64> { b.all.find_index { one
 /// Takes in what happened, and does all that follows from it.
 pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Around } {
     w.now = std.sys.Clock.now()
+    for s in mut w.app.windows { s.now = w.now }
     let win = msg.win
     match move msg.act {
         .Did { what } => {
@@ -124,6 +127,7 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
                 i += 1
                 for a in answers { w.step(win, mut benches, mut cmds) { mut s, mut tx => s.answered(a.clone(), mut tx) } }
             }
+            w.take_pictures(benches.easel)
             while move benches.reply() is .Some((win, of, r)) {
                 if r is .Update { step } { w.updated(step); continue }
                 w.step(win, mut benches, mut cmds) { mut s, mut tx => s.replied(of, r.clone(), mut tx) }
@@ -144,6 +148,15 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
     }
     benches.follow(w.app)
     w.serve_shells(mut benches, mut cmds)
+    for s in mut w.app.windows {
+        let ready = s.order(benches.easel)
+        // So that it is right the first time that it shows.
+        for _ in 0..3 {
+            s.fit()
+            if !s.settle_pages() && !ready { break }
+            ready = false
+        }
+    }
     if w.app.windows.is_empty() { cmds.quit() }
 }
 
@@ -299,7 +312,7 @@ priv fn popup(items: Vec<Entry>) needs { mac.Mac } {
     let keys = items.map { i => menu_keys(i.keys) }
     let out: Vec<mac.Item> = []
     let n = items.len()
-    for i in 0..n { out.push(mac.Item { title: items[i].title.clone(), id: CHOICE + i.to_u32(), key: keys[i].0.clone(), mods: keys[i].1, enabled: items[i].enabled, menu: "" }) }
+    for i in 0..n { out.push(mac.Item { title: items[i].title.clone(), id: CHOICE + i.to_u32(), key: keys[i].0.clone(), mods: keys[i].1, enabled: items[i].enabled, checked: items[i].checked, menu: "" }) }
     mac.popup(out)
 }
 
@@ -349,8 +362,10 @@ priv fn Window.roll(mut s: Window, seconds: f32) -> bool {
     if s.screen is .Changes { return s.changes.d.tick(s.changes.files, seconds) }
     let i = s.pane.active
     if i >= s.pane.open.len() { return false }
+    if s.pane.open[i].is_page() { return s.pane.open[i].roll_page(mut s.shelf, seconds) }
     s.pane.open[i].roll(seconds)
 }
+priv fn Buffer.roll_page(mut b: Buffer, mut shelf: markdown.Shelf, seconds: f32) -> bool { b.page.tick(mut b.edit, mut shelf, seconds) }
 priv fn Buffer.roll(mut b: Buffer, seconds: f32) -> bool { b.view.tick(mut b.edit, seconds) }
 
 /// Where a tab would go that is dropped at this point of the window.
@@ -407,12 +422,24 @@ pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>) -> bool needs {
             let s = w.app.windows[at]
             if s.host != host || s.code != w.code { again = true }
         }
+        let pixels = (match mac.placement(host) { .Some(p) => p.scale, .None => 2.0 } * w.zoom.to_f64() / 1000.0).to_f32()
         let code = w.code
         w.app.each(win) { mut s =>
             s.host = host
+            s.pixels = pixels
             s.code = code
             s.fit()
             s.settle_text()
+            if s.settle_pages() { again = true }
+        }
+        if w.app.at(win) is .Some(at) {
+            let new = false
+            let _ = r.with_window(win) { mut window => if w.app.windows[at].shelf.hang(mut window) { new = true } }
+            if new {
+                w.app.windows[at].fit()
+                let _ = w.app.windows[at].settle_pages()
+                again = true
+            }
         }
     }
     w.zoomed = w.zoom

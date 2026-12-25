@@ -1,0 +1,263 @@
+/// Reads an SVG file into a [[Doc]].
+namespace vector
+
+/// More namespaces than this are never declared at once by anything that draws.
+priv const MOST_NAMESPACES: u64 = 256
+
+@derive(Copy)
+priv struct Declared { prefix: Span, space: Space }
+
+@derive(Copy)
+priv struct Open { id: u32, name: Span, spaces: u64 }
+
+/// A piece of source that is being read: the file, or an entity that stands for elements.
+@derive(Copy)
+priv struct Piece { at: u64, to: u64 }
+
+priv struct Reader {
+    doc: Doc
+    entities: Entities
+    pieces: Vec<Piece>
+    open: Vec<Open>
+    spaces: Vec<Declared>
+    /// The bytes that entities have put in.
+    grown: u64 = 0
+    /// How many entities the running text has used.
+    used: u64 = 0
+    root: u32 = NONE
+    most_bytes: u64
+    most_depth: u64
+}
+
+/// Reads `source`. `most_bytes` also bounds what entities make of it.
+fn read_doc(source: str, most_bytes: u64, most_depth: u64, mut budget: Budget) -> Doc fails { Refused } {
+    if source.len > most_bytes { fail refused("The file is too large") }
+    let r = Reader {
+        doc: Doc { text: source.clone(), nodes: Vec.with_capacity(source.len / 64), attrs: Vec.with_capacity(source.len / 32), root: 0 }
+        entities: Entities.none(), pieces: [Piece { at: 0, to: source.len }], open: [], spaces: [], most_bytes, most_depth
+    }
+    if starts(source, 0, "\u{feff}") { r.pieces[0].at = 3 }
+    while (try r.pieces.pop()) is .Ok(piece) {
+        if r.pieces.is_empty() { r.used = 0 }
+        if piece.at < piece.to { r.step(source, piece, mut budget)? }
+    }
+    if !r.open.is_empty() { fail refused("An element does not end") }
+    if r.root == NONE { fail refused("The file is empty") }
+    let Reader { doc, root, .. } = move r
+    doc.root = root
+    doc
+}
+
+/// Reads one thing at the start of `piece`, and puts back what is left of it.
+priv fn Reader.step(mut r: Reader, source: str, piece: Piece, mut budget: Budget) fails { Refused } {
+    let b: [u8] = source
+    let Piece { at, to } = piece
+    if b[at] != 60 { return r.read_text(source, piece, mut budget)? }
+    let c: u8 = if at + 1 < to { b[at + 1] } else { 0 }
+    if c == 47 {
+        let next = r.close_tag(source, at + 2, to)?
+        r.pieces.push(Piece { at: next, to })
+        return
+    }
+    if c != 33 && c != 63 {
+        let next = r.open_tag(source, at + 1, to, mut budget)?
+        r.pieces.push(Piece { at: next, to })
+        return
+    }
+    let next: u64 = 0
+    if starts(b, at, "<!--") {
+        next = behind(b, at + 4, to, "-->")?
+    } else if starts(b, at, "<![CDATA[") {
+        next = behind(b, at + 9, to, "]]>")?
+        r.add_text(span(at + 9, next - 3), mut budget)?
+    } else if c == 63 {
+        next = behind(b, at + 2, to, "?>")?
+    } else if starts(b, at, "<!DOCTYPE") && r.pieces.is_empty() {
+        next = r.entities.read(source, at + 9)?
+    } else {
+        next = behind(b, at + 2, to, ">")?
+    }
+    r.pieces.push(Piece { at: next, to })
+}
+
+priv fn behind(b: [u8], at: u64, to: u64, mark: str) -> u64 fails { Refused } {
+    let m: [u8] = mark
+    let i = if at <= to { std.bytes.find(b, at, to, m) } else { to }
+    if i >= to { fail refused("The file ends too early") }
+    i + m.len
+}
+
+/// Reads text up to the next element, or up to an entity that stands for more.
+priv fn Reader.read_text(mut r: Reader, source: str, piece: Piece, mut budget: Budget) fails { Refused } {
+    let b: [u8] = source
+    let Piece { at: start, to } = piece
+    let end = start
+    let marked = false
+    while true {
+        end = std.bytes.find_byte2(b, end, to, 60, 38)
+        if end >= to || b[end] == 60 { break }
+        if !r.entities.are_none() && r.entities.at(source, end, to)? is .Some(e) {
+            r.grown += (e.value.to - e.value.from).to_u64()
+            r.used += 1
+            if r.pieces.len() >= 10 || r.used > 255 { fail refused("Entities are nested too deeply") }
+            if r.grown > r.most_bytes { fail refused("Entities stand for too much text") }
+            r.pieces.push(Piece { at: e.end, to })
+            r.pieces.push(Piece { at: e.value.from.to_u64(), to: e.value.to.to_u64() })
+            if end > start {
+                let s = r.plain(source, start, end, marked)?
+                r.add_text(s, mut budget)?
+            }
+            return
+        }
+        marked = true
+        end += 1
+    }
+    r.pieces.push(Piece { at: end, to })
+    let s = r.plain(source, start, end, marked)?
+    r.add_text(s, mut budget)?
+}
+
+/// The text at `from..to` without entities: that very place, or a copy when it has any.
+priv fn Reader.plain(mut r: Reader, source: str, from: u64, to: u64, marked: bool) -> Span fails { Refused } {
+    if !marked { return span(from, to) }
+    let start = r.doc.text.len
+    r.entities.decode(source, from, to, r.most_bytes, mut r.grown, mut r.doc.text)?
+    if r.doc.text.len > 0x7fff_ffff { fail refused("The file is too large") }
+    span(start, r.doc.text.len)
+}
+
+priv fn Reader.add_text(mut r: Reader, s: Span, mut budget: Budget) fails { Refused } {
+    if r.open.is_empty() {
+        if !is_blank(r.doc.of(s)) { fail refused("There is text outside the picture") }
+        return
+    }
+    if s.is_empty() { return }
+    budget.take_nodes(1)?
+    let _ = r.add(.Characters, .Svg, s, 0, 0)?
+}
+
+/// Adds a node below the element that is open.
+priv fn Reader.add(mut r: Reader, tag: Tag, space: Space, name: Span, attrs: u64, attrs_end: u64) -> u32 fails { Refused } {
+    let id = r.doc.nodes.len().to_u32()
+    let parent = if r.open.is_empty() { NONE } else { r.open[r.open.len() - 1].id }
+    let prev = NONE
+    if parent != NONE {
+        let last = r.doc.nodes[parent.to_u64()].last
+        if last == NONE { r.doc.nodes[parent.to_u64()].first = id } else { r.doc.nodes[last.to_u64()].next = id }
+        r.doc.nodes[parent.to_u64()].last = id
+        prev = if last != NONE && r.doc.is_text(last) { r.doc.node(last).prev } else { last }
+    } else if r.root != NONE {
+        fail refused("The file has more than one picture")
+    } else {
+        r.root = id
+    }
+    r.doc.nodes.push(Node { tag, space, name, attrs: attrs.to_u32(), attrs_end: attrs_end.to_u32(), parent, prev })
+    id
+}
+
+/// Splits `a:b`. Without a colon the first part is empty.
+priv fn split_name(b: [u8], from: u64, to: u64) -> (Span, Span) {
+    let colon = std.bytes.find_byte(b, from, to, 58)
+    if colon >= to { (span(from, from), span(from, to)) } else { (span(from, colon), span(colon + 1, to)) }
+}
+
+priv fn Reader.space_of(r: Reader, source: str, prefix: Span) -> Option<Space> {
+    let name = cut_of(source, prefix)
+    let i = r.spaces.len()
+    while i > 0 {
+        i -= 1
+        if cut_of(source, r.spaces[i].prefix) == name { return .Some(r.spaces[i].space) }
+    }
+    .None
+}
+
+priv fn space_named(uri: str) -> Space {
+    match uri {
+        "http://www.w3.org/2000/svg" => .Svg
+        "http://www.w3.org/1999/xlink" => .Xlink
+        "http://www.w3.org/XML/1998/namespace" => .Xml
+        _ => .Other
+    }
+}
+
+/// Reads an opening tag from behind its `<`, and returns where it ends.
+priv fn Reader.open_tag(mut r: Reader, source: str, start: u64, to: u64, mut budget: Budget) -> u64 fails { Refused } {
+    let b: [u8] = source
+    let i = start
+    while i < to && is_name(b[i]) { i += 1 }
+    if i == start { fail refused("An element has no name") }
+    let (prefix, local) = split_name(b, start, i)
+    let whole = span(start, i)
+    let spaces = r.spaces.len()
+    let attrs = r.doc.attrs.len()
+    let alone = false
+    while true {
+        while i < to && is_space(b[i]) { i += 1 }
+        if i >= to { fail refused("An element does not end") }
+        if b[i] == 62 { i += 1; break }
+        if b[i] == 47 && i + 1 < to && b[i + 1] == 62 { alone = true; i += 2; break }
+        i = r.read_attr(source, i, to)?
+    }
+    // Only now all prefixes are known.
+    for k in attrs..r.doc.attrs.len() {
+        let a = r.doc.attrs[k]
+        if !(a.space is .Other) { continue }
+        // Until here the name held the prefix as well.
+        let (p, name) = split_name(b, a.name.from.to_u64(), a.name.to.to_u64())
+        let space = if cut_of(source, p) == "xml" { Space.Xml } else { r.space_of(source, p) ?? .Other }
+        r.doc.attrs[k] = Attr { space, name, value: a.value, prop: if space is .Svg { prop_of(cut_of(source, name)) } else { .None } }
+    }
+    let space = r.space_of(source, prefix) ?? (if prefix.is_empty() { Space.Svg } else { .Other })
+    // Closed elements may stand one deeper, since nothing can be inside.
+    if r.open.len() > r.most_depth + (if alone { 1 } else { 0 }) { fail refused("Elements are nested too deeply") }
+    budget.take_nodes(1)?
+    let tag = if space is .Svg { tag_of(cut_of(source, local)) } else { Tag.Unknown }
+    let id = r.add(tag, space, local, attrs, r.doc.attrs.len())?
+    if alone { r.spaces.truncate(spaces) } else { r.open.push(Open { id, name: whole, spaces }) }
+    i
+}
+
+/// Reads one attribute, and returns where it ends. One with a prefix stays in the space `Other` for now.
+priv fn Reader.read_attr(mut r: Reader, source: str, start: u64, to: u64) -> u64 fails { Refused } {
+    let b: [u8] = source
+    let i = start
+    let prefixed = false
+    while i < to && is_name(b[i]) { prefixed = prefixed || b[i] == 58; i += 1 }
+    if i == start { fail refused("An element is not well formed") }
+    let name = span(start, i)
+    while i < to && is_space(b[i]) { i += 1 }
+    if i >= to || b[i] != 61 { fail refused("An attribute has no value") }
+    i += 1
+    while i < to && is_space(b[i]) { i += 1 }
+    if i >= to || (b[i] != 34 && b[i] != 39) { fail refused("The value of an attribute has no quotes") }
+    let end = std.bytes.find_byte(b, i + 1, to, b[i])
+    if end >= to { fail refused("The value of an attribute does not end") }
+    let value = r.plain(source, i + 1, end, std.bytes.find_byte(b, i + 1, end, 38) < end)?
+    let word = cut_of(source, name)
+    let declares = if prefixed { word.starts_with("xmlns:") } else { word == "xmlns" }
+    if declares {
+        if r.spaces.len() >= MOST_NAMESPACES { fail refused("The file has too many namespaces") }
+        let prefix = if prefixed { span(start + 6, name.to.to_u64()) } else { span(start, start) }
+        r.spaces.push(Declared { prefix, space: space_named(r.doc.of(value)) })
+    } else if prefixed {
+        r.doc.attrs.push(Attr { space: .Other, name, value, prop: .None })
+    } else {
+        r.doc.attrs.push(Attr { space: .Svg, name, value, prop: prop_of(word) })
+    }
+    end + 1
+}
+
+/// Reads a closing tag from behind its `</`, and returns where it ends.
+priv fn Reader.close_tag(mut r: Reader, source: str, start: u64, to: u64) -> u64 fails { Refused } {
+    let b: [u8] = source
+    let from = skip_space(b, start)
+    let i = from
+    while i < to && is_name(b[i]) { i += 1 }
+    let name = span(from, i)
+    i = skip_space(b, i)
+    if name.is_empty() || i >= to || b[i] != 62 { fail refused("A closing tag is not well formed") }
+    let .Ok(open) = try r.open.pop() else { fail refused("A closing tag has nothing to close") }
+    if cut_of(source, open.name) != cut_of(source, name) { fail refused("A closing tag does not fit") }
+    r.spaces.truncate(open.spaces)
+    i + 1
+}

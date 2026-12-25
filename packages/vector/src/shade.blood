@@ -1,0 +1,179 @@
+/// Gradients: colours that change along a line or outwards from a point.
+namespace vector
+
+/// What comes before the first colour and after the last one.
+@derive(Copy, Eq, Show)
+pub enum Spread { Pad, Reflect, Repeat }
+
+/// A colour, `0xRRGGBBAA`, and where on the way from 0 to 1 it stands.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f32, pub color: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Way {
+    Line { x0: f32, y0: f32, x1: f32, y1: f32 }
+    /// From the circle around (`fx`, `fy`) with the radius `fr` to the one around (`cx`, `cy`) with the radius `r`.
+    Circle { cx: f32, cy: f32, r: f32, fx: f32, fy: f32, fr: f32 }
+}
+
+pub struct Gradient {
+    pub way: Way
+    pub spread: Spread = .Pad
+    /// In the order in which they stand on the way.
+    pub stops: Vec<Stop>
+}
+
+/// How finely the colours between two stops are told apart.
+priv const STEPS: u64 = 1024
+
+@derive(Copy)
+priv enum Shape {
+    /// Nowhere to go: the last colour is everywhere.
+    Still
+    Line { x: f64, y: f64, dx: f64, dy: f64 }
+    Round { x: f64, y: f64, by: f64 }
+    Cone { x: f64, y: f64, r: f64, dx: f64, dy: f64, dr: f64, a: f64 }
+}
+
+/// A gradient that has been laid out over the pixels.
+@derive(Copy)
+struct Shade { priv shape: Shape, priv spread: Spread, priv back: Matrix, priv last: u32 }
+
+/// The colours on the way, premultiplied.
+fn color_table(stops: [Stop]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(STEPS)
+    let n = stops.len
+    let i: u64 = 0
+    for step in 0..STEPS {
+        let t = step.to_f32() / (STEPS - 1).to_f32()
+        while i + 1 < n && t > stops[i + 1].at { i += 1 }
+        let color = if t <= stops[0].at { stops[0].color } else if i + 1 >= n { stops[n - 1].color } else { between(stops[i], stops[i + 1], t) }
+        out.push(pixel_of(color))
+    }
+    out
+}
+
+priv fn between(a: Stop, b: Stop, t: f32) -> u32 {
+    let way = b.at - a.at
+    if way <= 1.0e-6 { return b.color }
+    let part = ((t - a.at) / way).max(0.0).min(1.0)
+    let out: u32 = 0
+    for i in 0u32..4u32 {
+        let (p, q) = (((a.color >> (i * 8)) & 255).to_f32(), ((b.color >> (i * 8)) & 255).to_f32())
+        out |= (p + (q - p) * part + 0.5).to_u32() << (i * 8)
+    }
+    out
+}
+
+/// Lays a gradient out. `at` maps the space of its numbers to pixels.
+fn Shade.of(way: Way, spread: Spread, at: Matrix, last: u32) -> Shade {
+    let still = Shade { shape: .Still, spread, back: Matrix.identity(), last }
+    let .Some(back) = at.inverse() else { return still }
+    let shape: Shape = match way {
+        .Line { x0, y0, x1, y1 } => line_shape(x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64())
+        .Circle { cx, cy, r, fx, fy, fr } => cone_shape(cx.to_f64(), cy.to_f64(), r.to_f64(), fx.to_f64(), fy.to_f64(), fr.max(0.0).to_f64())
+    }
+    Shade { shape, spread, back, last }
+}
+
+priv fn line_shape(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let len = dx * dx + dy * dy
+    if !(len > 1.0e-12) || !len.is_finite() || !(1.0 / len).is_finite() { return .Still }
+    .Line { x: x0, y: y0, dx: dx / len, dy: dy / len }
+}
+
+priv fn cone_shape(cx: f64, cy: f64, r: f64, fx: f64, fy: f64, fr: f64) -> Shape {
+    if !(r > 0.0) || !(cx + cy + r + fx + fy + fr).is_finite() { return .Still }
+    let (x, y) = (fx, fy)
+    if fr == 0.0 {
+        // A focus outside of the circle moves to its edge.
+        let far = std.f64.sqrt((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy))
+        if far > r {
+            x = cx + (fx - cx) * r * 0.99999 / far
+            y = cy + (fy - cy) * r * 0.99999 / far
+        }
+    }
+    let (dx, dy, dr) = (cx - x, cy - y, r - fr)
+    let a = dx * dx + dy * dy - dr * dr
+    if !a.is_finite() { return .Still }
+    if dx == 0.0 && dy == 0.0 && fr == 0.0 { return .Round { x, y, by: 1.0 / r } }
+    .Cone { x, y, r: fr, dx, dy, dr, a }
+}
+
+/// The colours of the pixels from (`x`, `y`) to the right, `n` of them.
+@inline
+fn Shade.row(s: Shade, table: [u32], x: i32, y: i32, mut out: [u32], n: u64) {
+    if table.len != STEPS { return }
+    let start = s.back.apply(Point.at(x.to_f32() + 0.5, y.to_f32() + 0.5))
+    let (sx, sy) = (s.back.a.to_f64(), s.back.b.to_f64())
+    let (gx, gy) = (start.x.to_f64(), start.y.to_f64())
+    match s.shape {
+        .Still => { for i in 0..n { out[i] = s.last } }
+        .Line { x: x0, y: y0, dx, dy } => {
+            // Along a row the way grows evenly.
+            let t = ((gx - x0) * dx + (gy - y0) * dy).to_f32()
+            let step = (sx * dx + sy * dy).to_f32()
+            if step == 0.0 {
+                let color = table[s.place(t)]
+                for i in 0..n { out[i] = color }
+                return
+            }
+            for i in 0..n { out[i] = table[s.place(t + step * i.to_f32())] }
+        }
+        .Round { x: x0, y: y0, by } => {
+            let (px, py) = (((gx - x0) * by).to_f32(), ((gy - y0) * by).to_f32())
+            let (dx, dy) = ((sx * by).to_f32(), (sy * by).to_f32())
+            for i in 0..n {
+                let k = i.to_f32()
+                let (u, v) = (px + dx * k, py + dy * k)
+                out[i] = table[s.place(std.f32.sqrt(u * u + v * v))]
+            }
+        }
+        .Cone { x: x0, y: y0, r, dx, dy, dr, a } => {
+            for i in 0..n {
+                let k = i.to_f64()
+                let (px, py) = (gx - x0 + sx * k, gy - y0 + sy * k)
+                let b = px * dx + py * dy + r * dr
+                out[i] = match on_cone(a, b, px * px + py * py - r * r, r, dr) {
+                    .Some(t) => table[s.place(t.to_f32())]
+                    .None => 0
+                }
+            }
+        }
+    }
+}
+
+/// The greater way at which a circle between both runs through a point, unless its radius would be negative there.
+@inline
+priv fn on_cone(a: f64, b: f64, c: f64, r: f64, dr: f64) -> Option<f64> {
+    if a.abs() < 1.0e-12 {
+        if b.abs() < 1.0e-12 { return .None }
+        let t = c / (2.0 * b)
+        return if r + t * dr >= 0.0 { .Some(t) } else { .None }
+    }
+    let root = b * b - a * c
+    if !(root >= 0.0) { return .None }
+    let s = std.f64.sqrt(root)
+    let (p, q) = ((b + s) / a, (b - s) / a)
+    let (hi, lo) = (p.max(q), p.min(q))
+    if r + hi * dr >= 0.0 { return .Some(hi) }
+    if r + lo * dr >= 0.0 { .Some(lo) } else { .None }
+}
+
+/// Where in the table the way `t` is.
+@inline(always)
+priv fn Shade.place(s: Shade, t: f32) -> u64 {
+    let u = match s.spread {
+        .Pad => t
+        .Repeat => t - std.f32.floor(t)
+        .Reflect => {
+            let m = t - 2.0 * std.f32.floor(t * 0.5)
+            if m > 1.0 { 2.0 - m } else { m }
+        }
+    }
+    // What is no number falls to the start here.
+    let v = if u > 0.0 { u } else { 0.0 }
+    let w = if v < 1.0 { v } else { 1.0 }
+    (w * (STEPS - 1).to_f32() + 0.5).to_u64()
+}

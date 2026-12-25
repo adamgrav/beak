@@ -1,0 +1,108 @@
+/// The reader of files.
+namespace vector.tests
+
+fn read(source: str) -> vector.Doc fails { vector.Refused } {
+    let b = vector.Budget {}
+    vector.read_doc(source, 1 << 20, 512, mut b)?
+}
+
+/// Writes a tree down again: elements with their attributes, and texts in brackets.
+fn show(d: vector.Doc) -> str {
+    let out = ""
+    let at = d.root
+    while at != vector.NONE {
+        let n = d.node(at)
+        if at != d.root { out.push(" ") }
+        if d.is_text(at) {
+            out.push("[${d.of(n.name)}]")
+        } else {
+            out.push(d.of(n.name))
+            for i in n.attrs.to_u64()..n.attrs_end.to_u64() {
+                let a = d.attrs[i]
+                out.push("(${d.of(a.name)}=${d.of(a.value)})")
+            }
+        }
+        at = d.after(at, d.root, true)
+    }
+    out
+}
+
+fn shown(source: str) -> str { show(read(source) catch { vector.Refused { why } => return "refused: $why" }) }
+
+fn is_refused(source: str) -> bool { shown(source).starts_with("refused") }
+
+test "elements, attributes, text and what is no content" {
+    let file = r#"<?xml version="1.0" encoding="UTF-8"?><!-- a comment --><!ELEMENT svg ANY><svg viewBox="0 0 24 24"><path d="M0 0" fill='none' data-note="a
+b"/><![CDATA[a < b & "é"]]><text title="a &amp; &#65; &#x42;">hello 🚀</text></svg>"#
+    assert shown(file) == r#"svg(viewBox=0 0 24 24) path(d=M0 0)(fill=none)(data-note=a
+b) [a < b & "é"] text(title=a & A B) [hello 🚀]"#
+    assert shown("\u{feff}<svg/>") == "svg"
+}
+
+test "what is not well formed is refused" {
+    let accepted = ""
+    for bad in ["", "   ", "<!-- open", "<svg><![CDATA[open</svg>", "<?open", "<!ELEMENT open", "<svg a=\"open>", "<svg a=1/>", "<svg a/>", "<svg", "< svg/>", "<svg></g>", "<svg><g></svg>", "<svg/><svg/>", "<svg/>text", "text<svg/>", "</svg>", "<svg>&nope;</svg>", "<svg>&#0;</svg>", "<svg>&#xd800;</svg>", "<svg>&#x110000;</svg>", "<svg>&amp</svg>", "<svg>&;</svg>", "<svg></svg", "<!DOCTYPE svg [<svg/>"] {
+        if !is_refused(bad) { accepted = bad.clone() }
+    }
+    assert accepted == ""
+}
+
+test "entities of the file stand for text, attributes and elements" {
+    let file = r#"<!DOCTYPE svg [<!ENTITY box "<rect w='10'/>"><!ENTITY box "<ignored/>"><!ENTITY label "café &amp; tea"><!-- ]> --><!ATTLIST a b ">">]><svg title="&label;">&box;pre&amp;mid&label;post</svg>"#
+    assert shown(file) == "svg(title=café & tea) rect(w=10) [pre&mid] [café & tea] [post]"
+    assert shown("<!DOCTYPE svg [<!ENTITY x \"ab\">]><svg>0&amp;1&x;2&amp;&x;&amp;3</svg>") == "svg [0&1] [ab] [2&] [ab] [&3]"
+    assert shown("<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://x/svg.dtd\"><svg/>") == "svg"
+}
+
+fn chain(depth: u64, use: str) -> str {
+    let s = "<!DOCTYPE svg ["
+    for i in 0..depth { s.push(if i + 1 == depth { "<!ENTITY e$i \"ok\">" } else { "<!ENTITY e$i \"&e${i + 1};\">" }) }
+    s.push("]>")
+    s.push(use)
+    s
+}
+
+test "entities cannot be nested without end, or stand for too much" {
+    assert shown(chain(9, "<svg>&e0;</svg>")).ends_with("[ok]")
+    assert is_refused(chain(12, "<svg>&e0;</svg>"))
+    assert is_refused(chain(12, "<svg a=\"&e0;\"/>"))
+    assert is_refused("<!DOCTYPE svg [<!ENTITY a \"&a;\">]><svg>&a;</svg>")
+    let bomb = "<!DOCTYPE svg [<!ENTITY a0 \"0123456789012345678901234567890123456789\">"
+    for i in 1..9 {
+        bomb.push("<!ENTITY a$i \"")
+        for _ in 0..10 { bomb.push("&a${i - 1};") }
+        bomb.push("\">")
+    }
+    assert is_refused("$bomb]><svg>&a8;</svg>")
+    assert is_refused("$bomb]><svg a=\"&a8;\"/>")
+    let long = "<!DOCTYPE svg [<!ENTITY x \"a\">]><svg>${"&x;".repeat(2000)}</svg>"
+    let words = ""
+    let d = read(long)?
+    assert d.words(d.root, 5000, mut words)
+    assert words == "a".repeat(2000)
+    assert !d.words(d.root, 1999, mut words)
+}
+
+test "namespaces tell elements and links apart" {
+    let d = read(r##"<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink" xmlns:o="urn:other"><o:rect/><rect/><s:rect l:href="#a" o:href="#b" href="#c" xml:space="preserve" o:fill="red" fill="blue"/><use l:href="#a" xmlns="urn:x"/></s:svg>"##)?
+    let root = d.node(d.root)
+    assert root.tag is .Svg
+    let other = d.node(root.first)
+    assert other.tag is .Unknown
+    assert d.node(other.next).tag is .Rect
+    let r = d.node(other.next).next
+    assert d.node(r).tag is .Rect
+    assert d.of(d.href(r) ?? vector.Span {}) == "#c"
+    assert d.of(d.attr_span(r, .Xml, "space") ?? vector.Span {}) == "preserve"
+    assert (d.attr(r, "fill") ?? "") == "blue"
+    let use = d.node(r).next
+    assert d.node(use).tag is .Unknown
+    assert d.of(d.href(use) ?? vector.Span {}) == "#a"
+}
+
+test "how deep and how many" {
+    assert !is_refused("${"<g>".repeat(512)}${"</g>".repeat(512)}")
+    assert is_refused("${"<g>".repeat(514)}${"</g>".repeat(514)}")
+    assert is_refused("<svg>${"<a/>".repeat(100_001)}</svg>")
+    assert is_refused("<svg>${" ".repeat(1 << 20)}</svg>")
+}

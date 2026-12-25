@@ -1,0 +1,299 @@
+/// Lines with a width: their edges, joins, caps and dashes.
+///
+/// A stroke is drawn as the union of simple pieces that all wind the same way: a rectangle for every line, a wedge at
+/// the outside of every join, and the caps. Edges that two pieces share cancel out, so only the outline is left, and a
+/// line wider than its own bends has no holes.
+namespace vector
+
+@derive(Copy, Eq, Show)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq, Show)
+pub enum Join { Miter, Round, Bevel }
+
+pub struct Stroke {
+    pub width: f32 = 1.0
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    /// How many times longer than the line is wide a miter may get before it is cut off to a bevel.
+    pub miter: f32 = 4.0
+    /// Lengths of dashes and gaps in turn. Empty for a line without gaps.
+    pub dashes: Vec<f32> = []
+    /// Where in the pattern of dashes the line begins.
+    pub offset: f32 = 0.0
+}
+
+pub fn Stroke.of(width: f32) -> Stroke {
+    Stroke { width, cap: .Butt, join: .Miter, miter: 4.0, dashes: [], offset: 0.0 }
+}
+
+/// A corner of a line. `smooth` is one that only stands for a curve, and so is rounded whatever the join.
+@derive(Copy)
+priv struct Knot { at: Point, smooth: bool }
+
+/// More dashes than this in one shape are not told apart; it is drawn without gaps.
+priv const MAX_DASHES: f32 = 100_000.0
+
+/// Works out strokes, and keeps its lists for the next one.
+pub struct Stroker {
+    /// The corners of the figure that is being followed.
+    priv knots: Vec<Knot>
+    /// Those of the dash that is being drawn.
+    priv dash: Vec<Knot>
+    priv at: Matrix
+    /// Half of the width.
+    priv half: f32
+    priv cap: Cap
+    priv join: Join
+    priv miter: f32
+    /// The angle between two points of a round join or cap that still looks round.
+    priv turn: f32
+}
+
+pub fn Stroker.new() -> Stroker {
+    Stroker { knots: [], dash: [], at: Matrix.identity(), half: 0.0, cap: .Butt, join: .Miter, miter: 4.0, turn: 1.0 }
+}
+
+/// Adds the stroke of `path` to `r`. The line is as wide as `how` says in the path's own space, and `at` maps it into
+/// the picture, so that an uneven scale makes an uneven line.
+pub fn Raster.stroke(mut r: Raster, mut s: Stroker, path: Path, at: Matrix, how: Stroke) {
+    if !(how.width > 0.0) || !std.f32.is_finite(how.width) || !at.is_finite() { return }
+    s.at = at
+    s.half = how.width * 0.5
+    s.cap = how.cap
+    s.join = how.join
+    s.miter = std.f32.max(how.miter, 1.0)
+    let radius = s.half * at.stretch()
+    // Small circles are all edge, so that their arcs have to be closer than other curves.
+    let stray = TOLERANCE * 0.25
+    s.turn = if radius > stray { 2.0 * std.f32.acos(1.0 - stray / radius) } else { std.f32.HALF_PI }
+    let dashed = dash_total(how) > 0.0
+    s.knots.clear()
+    let start = Point.at(0.0, 0.0)
+    let pen = start
+    let drawn = false
+    let points = path.points.view_of()
+    let next: u64 = 0
+    for step in path.steps {
+        match step {
+            .Move => {
+                if drawn { s.finish(mut r, how, dashed, false) }
+                start = points[next]
+                pen = start
+                drawn = false
+                s.knots.clear()
+                next += 1
+            }
+            .Line => {
+                if !drawn { s.knot(pen, false) }
+                pen = points[next]
+                s.knot(pen, false)
+                drawn = true
+                next += 1
+            }
+            .Quad => {
+                if !drawn { s.knot(pen, false) }
+                let (c, q) = (points[next], points[next + 1])
+                let n = quad_cuts(at.apply(pen), at.apply(c), at.apply(q))
+                for i in 1..n { s.knot(quad_at(pen, c, q, i.to_f32() / n.to_f32()), true) }
+                s.knot(q, false)
+                pen = q
+                drawn = true
+                next += 2
+            }
+            .Cubic => {
+                if !drawn { s.knot(pen, false) }
+                let (a, b, q) = (points[next], points[next + 1], points[next + 2])
+                let n = cubic_cuts(at.apply(pen), at.apply(a), at.apply(b), at.apply(q))
+                for i in 1..n { s.knot(cubic_at(pen, a, b, q, i.to_f32() / n.to_f32()), true) }
+                s.knot(q, false)
+                pen = q
+                drawn = true
+                next += 3
+            }
+            .Close => {
+                if !drawn { s.knot(pen, false) }
+                s.finish(mut r, how, dashed, true)
+                pen = start
+                drawn = false
+                s.knots.clear()
+            }
+        }
+    }
+    if drawn { s.finish(mut r, how, dashed, false) }
+}
+
+/// Adds a corner, unless the line hasn't moved.
+@inline
+priv fn Stroker.knot(mut s: Stroker, p: Point, smooth: bool) {
+    if !p.is_finite() { return }
+    let n = s.knots.len()
+    if n > 0 && s.knots[n - 1].at == p { return }
+    s.knots.push(Knot { at: p, smooth })
+}
+
+/// Draws the figure whose corners were collected.
+priv fn Stroker.finish(mut s: Stroker, mut r: Raster, how: Stroke, dashed: bool, closed: bool) {
+    let n = s.knots.len()
+    if closed && n > 1 && s.knots[0].at == s.knots[n - 1].at { s.knots.truncate(n - 1) }
+    if dashed && s.knots.len() > 1 { s.draw_dashes(mut r, how, closed); return }
+    let line = std.mem.take(mut s.knots)
+    s.draw_line(mut r, line, closed && line.len() > 1, 1.0, 0.0)
+    s.knots = move line
+}
+
+/// Which way a line goes, as a vector of length 1, and how long it is.
+@inline
+priv fn direction(p: Point, q: Point) -> (f32, f32, f32) {
+    let x = q.x.to_f64() - p.x.to_f64()
+    let y = q.y.to_f64() - p.y.to_f64()
+    let long = std.f64.sqrt(x * x + y * y)
+    if !(long > 0.0) { return (1.0, 0.0, 0.0) }
+    ((x / long).to_f32(), (y / long).to_f32(), long.to_f32())
+}
+
+/// Where the two sides of a line end at a corner, and where those of the next one begin.
+@derive(Copy)
+priv struct Corner { left_end: Point, left: Point, right_end: Point, right: Point }
+
+/// Draws one line through the corners, with its joins and, where it is open, its caps. A line without length faces
+/// (`x`, `y`).
+fn Stroker.draw_line(s: Stroker, mut r: Raster, line: Vec<Knot>, closed: bool, x: f32, y: f32) {
+    let n = line.len()
+    if n == 0 { return }
+    if n == 1 {
+        if s.cap != .Butt {
+            s.draw_cap(mut r, line[0].at, -x, -y)
+            s.draw_cap(mut r, line[0].at, x, y)
+        }
+        return
+    }
+    let lines = if closed { n } else { n - 1 }
+    let (dx, dy, long) = direction(line[0].at, line[1].at)
+    // Where the sides of the line begin that is being drawn, and where those of the last one end.
+    let left = s.beside(line[0].at, dx, dy, 1.0)
+    let right = s.beside(line[0].at, dx, dy, -1.0)
+    let last_left = left
+    let last_right = right
+    if closed {
+        let before = direction(line[n - 1].at, line[0].at)
+        let c = s.draw_join(mut r, line[0], before.0, before.1, dx, dy, std.f32.min(before.2, long))
+        left = c.left
+        right = c.right
+        last_left = c.left_end
+        last_right = c.right_end
+    } else {
+        s.draw_cap(mut r, line[0].at, -dx, -dy)
+    }
+    for i in 1..lines {
+        let (u, v, next) = direction(line[i].at, line[if i + 1 == n { 0 } else { i + 1 }].at)
+        let c = s.draw_join(mut r, line[i], dx, dy, u, v, std.f32.min(long, next))
+        s.edge(mut r, left, c.left_end)
+        s.edge(mut r, c.right_end, right)
+        left = c.left
+        right = c.right
+        dx = u
+        dy = v
+        long = next
+    }
+    if !closed {
+        let end = line[n - 1].at
+        last_left = s.beside(end, dx, dy, 1.0)
+        last_right = s.beside(end, dx, dy, -1.0)
+        s.draw_cap(mut r, end, dx, dy)
+    }
+    s.edge(mut r, left, last_left)
+    s.edge(mut r, last_right, right)
+}
+
+/// The point at one side of `p` on a line in the direction (`x`, `y`): 1 is the left one, -1 the right one.
+@inline
+priv fn Stroker.beside(s: Stroker, p: Point, x: f32, y: f32, side: f32) -> Point {
+    Point { x: p.x - y * s.half * side, y: p.y + x * s.half * side }
+}
+
+/// Adds an edge that is given in the path's space.
+@inline
+priv fn Stroker.edge(s: Stroker, mut r: Raster, p: Point, q: Point) { r.edge(s.at.apply(p), s.at.apply(q)) }
+
+/// Closes the end of a line that arrives at `p` in the direction (`x`, `y`): from its one side to the other.
+priv fn Stroker.draw_cap(s: Stroker, mut r: Raster, p: Point, x: f32, y: f32) {
+    let (ox, oy) = (-y * s.half, x * s.half)
+    let from = Point.at(p.x + ox, p.y + oy)
+    let to = Point.at(p.x - ox, p.y - oy)
+    match s.cap {
+        .Butt => s.edge(mut r, from, to)
+        .Round => s.draw_arc(mut r, p, from, to, -std.f32.PI)
+        .Square => {
+            let (fx, fy) = (x * s.half, y * s.half)
+            let a = Point.at(from.x + fx, from.y + fy)
+            let b = Point.at(to.x + fx, to.y + fy)
+            s.edge(mut r, from, a)
+            s.edge(mut r, a, b)
+            s.edge(mut r, b, to)
+        }
+    }
+}
+
+/// Follows a circle around `p` from `from` by `sweep` radians and ends exactly at `to`.
+priv fn Stroker.draw_arc(s: Stroker, mut r: Raster, p: Point, from: Point, to: Point, sweep: f32) {
+    let n = std.f32.min(std.f32.ceil(std.f32.abs(sweep) / s.turn), 1024.0).to_u64()
+    let pen = from
+    if n > 1 {
+        let (sin, cos) = std.f32.sin_cos(sweep / n.to_f32())
+        let (x, y) = (from.x - p.x, from.y - p.y)
+        for i in 1..n {
+            let turned = x * cos - y * sin
+            y = x * sin + y * cos
+            x = turned
+            let q = Point.at(p.x + x, p.y + y)
+            s.edge(mut r, pen, q)
+            pen = q
+        }
+    }
+    s.edge(mut r, pen, to)
+}
+
+/// Joins a line that arrives in the direction (`x`, `y`) to one that leaves in the direction (`u`, `v`). `short` is
+/// the length of the shorter one. Draws the edges that belong to neither.
+priv fn Stroker.draw_join(s: Stroker, mut r: Raster, knot: Knot, x: f32, y: f32, u: f32, v: f32, short: f32) -> Corner {
+    let p = knot.at
+    let cross = x * v - y * u
+    let dot = x * u + y * v
+    let c = Corner {
+        left_end: s.beside(p, x, y, 1.0)
+        left: s.beside(p, u, v, 1.0)
+        right_end: s.beside(p, x, y, -1.0)
+        right: s.beside(p, u, v, -1.0)
+    }
+    if cross == 0.0 && dot > 0.0 { return c }
+    // The point where both sides meet, on the inside of the bend as on the outside, seen from the corner.
+    let k = if dot > -0.99999 { 1.0 / (1.0 + dot) } else { 0.0 }
+    let mx = (c.left_end.x - p.x + (c.left.x - p.x)) * k
+    let my = (c.left_end.y - p.y + (c.left.y - p.y)) * k
+    let right_outside = cross >= 0.0
+    let inner = if right_outside { Point.at(p.x + mx, p.y + my) } else { Point.at(p.x - mx, p.y - my) }
+    let outer = if right_outside { Point.at(p.x - mx, p.y - my) } else { Point.at(p.x + mx, p.y + my) }
+    // On the inside the sides are cut where they meet. If one of them ends before that, both pieces stay whole and
+    // meet at the corner, which covers the same area.
+    if k > 0.0 && short * (1.0 + dot) >= 2.0 * s.half * std.f32.abs(cross) {
+        if right_outside { c.left_end = inner; c.left = inner } else { c.right_end = inner; c.right = inner }
+    } else if right_outside {
+        s.edge(mut r, c.left_end, p)
+        s.edge(mut r, p, c.left)
+    } else {
+        s.edge(mut r, c.right, p)
+        s.edge(mut r, p, c.right_end)
+    }
+    let angle = std.f32.atan2(std.f32.abs(cross), dot)
+    // In a curve the sides go on to where they meet, as long as nobody can tell that from an arc.
+    let pointed = if knot.smooth { angle <= s.turn } else { s.join == .Miter && 2.0 * k <= s.miter * s.miter }
+    if k > 0.0 && pointed {
+        if right_outside { c.right_end = outer; c.right = outer } else { c.left_end = outer; c.left = outer }
+        return c
+    }
+    let from = if right_outside { c.right } else { c.left_end }
+    let to = if right_outside { c.right_end } else { c.left }
+    if knot.smooth || s.join == .Round { s.draw_arc(mut r, p, from, to, -angle) } else { s.edge(mut r, from, to) }
+    c
+}

@@ -1,0 +1,269 @@
+/// Doing what the steps of a filter say.
+namespace vector
+
+/// Colours as light: what a premultiplied channel becomes at every alpha, in both directions.
+priv struct Lights { to: Vec<u8>, back: Vec<u8> }
+
+/// Where the values of alpha `a` begin; there are `a` + 1 of them.
+@inline(always)
+priv fn lights_from(a: u64) -> u64 { a * (a + 1) / 2 }
+
+priv fn Lights.new() -> Lights {
+    let l = Lights { to: Vec.zeroed_u8(lights_from(256)), back: Vec.zeroed_u8(lights_from(256)) }
+    for a in 1u64..256u64 {
+        for c in 0..=a {
+            let v = c.to_f64() / a.to_f64()
+            l.to[lights_from(a) + c] = (to_linear(v) * a.to_f64()).round().to_u8()
+            l.back[lights_from(a) + c] = (from_linear(v) * a.to_f64()).round().to_u8()
+        }
+    }
+    l
+}
+
+@overflow(wrap)
+priv fn relight(mut pixels: Vec<u8>, table: Vec<u8>) {
+    let i: u64 = 0
+    let n = pixels.len()
+    let b = pixels.view_of_mut()
+    while i + 4 <= n {
+        let a = b[i + 3].to_u64()
+        if a != 0 {
+            let from = lights_from(a)
+            for k in 0u64..3u64 { b[i + k] = table[from + std.num.min(b[i + k].to_u64(), a)] }
+        }
+        i += 4
+    }
+}
+
+/// The pictures that the steps have made so far.
+priv struct Bench { layer: Vec<u8>, made: Vec<Vec<u8>>, w: u32, h: u32, lights: Option<Lights> }
+
+/// A picture for step `at` to change. Those that nobody needs any more are handed over, and others copied.
+priv fn Bench.take(mut b: Bench, from: From, steps: Vec<EffectStep>, at: u64, again: bool) -> Vec<u8> {
+    match from {
+        .Layer => b.layer.clone()
+        .Alpha => {
+            let out = b.layer.clone()
+            let i: u64 = 0
+            for p in mut out { if i & 3 != 3 { p = 0 }; i += 1 }
+            out
+        }
+        .Step(n) => {
+            let i = n.to_u64()
+            if again || steps[i].last_use.to_u64() != at { return b.made[i].clone() }
+            let out: Vec<u8> = []
+            std.mem.swap(mut out, mut b.made[i])
+            out
+        }
+    }
+}
+
+priv fn Bench.lit(mut b: Bench, move pixels: Vec<u8>, back: bool) -> Vec<u8> {
+    let out = move pixels
+    if b.lights is .None { b.lights = .Some(Lights.new()) }
+    if b.lights is .Some(l) { relight(mut out, if back { l.back } else { l.to }) }
+    out
+}
+
+/// Runs the steps of `e` on the layer `on`, which then holds what the last one made.
+fn Effect.run(e: Effect, scene: Scene, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
+    let (w, h) = (on.w, on.h)
+    let b = Bench { layer: [], made: [], w, h, lights: .None }
+    std.mem.swap(mut b.layer, mut on.pixels)
+    let steps = e.steps
+    let held: u64 = 0
+    for i in 0..steps.len() {
+        budget.take_layer(w, h)?
+        held += 1
+        let made = b.step(e, scene, i, on, mut tools, mut budget)?
+        b.made.push(made)
+        // Room that a step has given up is free again.
+        for n in 0..i { if steps[n].last_use.to_u64() == i || (steps[n].last_use == 0 && n + 1 == i) { budget.give_back(w, h); held -= 1; b.made[n] = [] } }
+    }
+    for _ in 0..held { budget.give_back(w, h) }
+    let n = b.made.len()
+    std.mem.swap(mut on.pixels, mut b.made[n - 1])
+}
+
+priv fn Bench.step(
+    mut b: Bench, e: Effect, scene: Scene, i: u64, on: Surface, mut tools: Tools, mut budget: Budget
+) -> Vec<u8> fails { Refused } {
+    let step = e.steps[i]
+    let light = step.linear
+    match step.work {
+        .Blur { from, x, y } => {
+            let p = b.take(from, e.steps, i, false)
+            if light { p = b.lit(move p, false) }
+            blur(mut p, b.w, b.h, x * e.sx, y * e.sy)
+            if light { b.lit(move p, true) } else { move p }
+        }
+        .Shadow { from, dx, dy, x, y, color } => {
+            let p = b.take(from, e.steps, i, false)
+            let shade = moved(p.view_of(), b.w, b.h, dx * e.sx, dy * e.sy)
+            tint(mut shade, pixel_of(color))
+            blur(mut shade, b.w, b.h, x * e.sx, y * e.sy)
+            lay_all(mut shade, p)
+            move shade
+        }
+        .Move { from, dx, dy } => {
+            let p = b.take(from, e.steps, i, false)
+            moved(p.view_of(), b.w, b.h, dx * e.sx, dy * e.sy)
+        }
+        .Flood(color) => {
+            let out = Vec.zeroed_u8(b.w.to_u64() * b.h.to_u64() * 4)
+            let (x0, y0, x1, y1) = on.inside(e.area)
+            for y in y0..y1 { lay(mut out.view_of_mut(), y * b.w.to_u64() + x0, y * b.w.to_u64() + x1, pixel_of(color)) }
+            move out
+        }
+        .Recolor { from, by } => {
+            let p = b.take(from, e.steps, i, false)
+            if light { p = b.lit(move p, false) }
+            recolor(mut p, by)
+            if light { b.lit(move p, true) } else { move p }
+        }
+        .Curve { from, tables } => {
+            let p = b.take(from, e.steps, i, false)
+            if light { p = b.lit(move p, false) }
+            curve(mut p, tables)
+            if light { b.lit(move p, true) } else { move p }
+        }
+        .Blend { top, below, how } => {
+            let under = b.take(below, e.steps, i, below == top)
+            let over = b.take(top, e.steps, i, false)
+            if light { under = b.lit(move under, false); over = b.lit(move over, false) }
+            let n = under.len()
+            let at: u64 = 0
+            let to = under.view_of_mut()
+            while at < n {
+                std.bytes.store_u32_le_slice(mut to, at, blend_pixel(std.bytes.load_u32_le(to, at), std.bytes.load_u32_le(over, at), how))
+                at += 4
+            }
+            if light { b.lit(move under, true) } else { move under }
+        }
+        .Compose { first, second, how } => {
+            let p = b.take(first, e.steps, i, first == second)
+            let q = b.take(second, e.steps, i, false)
+            if light { p = b.lit(move p, false); q = b.lit(move q, false) }
+            let n = p.len()
+            let at: u64 = 0
+            let to = p.view_of_mut()
+            while at < n {
+                std.bytes.store_u32_le_slice(mut to, at, compose(std.bytes.load_u32_le(to, at), std.bytes.load_u32_le(q, at), how))
+                at += 4
+            }
+            if light { b.lit(move p, true) } else { move p }
+        }
+        .Merge(all) => {
+            let out = Vec.zeroed_u8(b.w.to_u64() * b.h.to_u64() * 4)
+            for from in all {
+                let p = b.take(from, e.steps, i, true)
+                if light { p = b.lit(move p, false) }
+                lay_all(mut out, p)
+            }
+            if light { b.lit(move out, true) } else { move out }
+        }
+        .Draw(part) => {
+            let blank = Surface.new(on.x, on.y, on.w, on.h)
+            let drawn = play(scene, part, move blank, mut tools, mut budget)?
+            let Surface { pixels, .. } = move drawn
+            move pixels
+        }
+    }
+}
+
+priv fn lay_all(mut below: Vec<u8>, top: Vec<u8>) {
+    let n = below.len()
+    let at: u64 = 0
+    let to = below.view_of_mut()
+    while at < n {
+        let p = std.bytes.load_u32_le(top, at)
+        if p != 0 { std.bytes.store_u32_le_slice(mut to, at, over(std.bytes.load_u32_le(to, at), p)) }
+        at += 4
+    }
+}
+
+/// Pixels moved by whole steps. What leaves the layer is gone.
+priv fn moved(from: [u8], w: u32, h: u32, dx: f32, dy: f32) -> Vec<u8> {
+    let out = Vec.zeroed_u8(from.len)
+    let (wide, high) = (w.to_i64(), h.to_i64())
+    let limit = 20_000.0f32
+    let x = dx.max(-limit).min(limit).round().to_i64()
+    let y = dy.max(-limit).min(limit).round().to_i64()
+    let (x0, x1) = (std.num.max(x, 0), std.num.min(wide + x, wide))
+    if x0 >= x1 { return out }
+    for row in std.num.max(y, 0)..std.num.min(high + y, high) {
+        let to = ((row * wide + x0) * 4).to_u64()
+        let at = (((row - y) * wide + x0 - x) * 4).to_u64()
+        let n = ((x1 - x0) * 4).to_u64()
+        out.copy_from_slice(to, from, at, n)
+    }
+    out
+}
+
+/// Keeps only how opaque each pixel is, in the colour of `px`.
+priv fn tint(mut pixels: Vec<u8>, px: u32) {
+    let n = pixels.len()
+    let at: u64 = 0
+    let to = pixels.view_of_mut()
+    while at < n {
+        std.bytes.store_u32_le_slice(mut to, at, scale_pixel(px, to[at + 3].to_u32()))
+        at += 4
+    }
+}
+
+priv fn recolor(mut pixels: Vec<u8>, m: [f32; 20]) {
+    let n = pixels.len()
+    let at: u64 = 0
+    let to = pixels.view_of_mut()
+    // Unless something is added to the alpha, clear pixels stay clear.
+    let clear_stays = m[19] <= 0.0
+    while at < n {
+        let p = std.bytes.load_u32_le(to, at)
+        if p != 0 || !clear_stays {
+            let q = straight(p)
+            let (r, g, b, a) = (channel(q, 0), channel(q, 1), channel(q, 2), channel(q, 3))
+            let alpha = (m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]).max(0.0).min(1.0)
+            let red = (m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]).max(0.0).min(1.0)
+            let green = (m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]).max(0.0).min(1.0)
+            let blue = (m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]).max(0.0).min(1.0)
+            let px = byte_from(red * alpha) | (byte_from(green * alpha) << 8) | (byte_from(blue * alpha) << 16) | (byte_from(alpha) << 24)
+            std.bytes.store_u32_le_slice(mut to, at, px)
+        }
+        at += 4
+    }
+}
+
+@overflow(wrap)
+priv fn compose(a: u32, b: u32, how: Compose) -> u32 {
+    let (na, nb) = (255 - (a >> 24), 255 - (b >> 24))
+    match how {
+        .Over => over(b, a)
+        .In => scale_pixel(a, b >> 24)
+        .Out => scale_pixel(a, nb)
+        .Atop => plus(scale_pixel(a, b >> 24), scale_pixel(b, na))
+        .Xor => plus(scale_pixel(a, nb), scale_pixel(b, na))
+        .Lighter => plus(a, b)
+        .Sum { both, first, second, more } => {
+            let out: u32 = 0
+            let alpha: f32 = 0.0
+            // The alpha first, since no colour may be more than it.
+            for k in 0u32..4u32 {
+                let i = 3 - k
+                let (p, q) = (channel(a, i), channel(b, i))
+                let v = (both * p * q + first * p + second * q + more).max(0.0).min(1.0)
+                if i == 3 { alpha = v } else { v = v.min(alpha) }
+                out |= byte_from(v) << (i * 8)
+            }
+            out
+        }
+    }
+}
+
+/// The sum of two pixels, with no channel above 255.
+@inline
+@overflow(wrap)
+priv fn plus(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0u32..4u32 { out |= std.num.min(((a >> (i * 8)) & 255) + ((b >> (i * 8)) & 255), 255) << (i * 8) }
+    out
+}

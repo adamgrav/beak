@@ -1,8 +1,11 @@
 # Beak
 
-A small, native code editor for macOS, built around reading diffs. It is written in Rust with
-[Rune](https://github.com/anomalyco/rune), and has the colours and icons of
-[Pierre](https://pierre.computer)'s Diffs and Trees.
+A small, native code editor for macOS, built around reading diffs. This branch is Beak written
+again from the ground up in [Blood](https://blood-lang.org), with the looks of the first one and the
+colours and icons of [Pierre](https://pierre.computer)'s Diffs and Trees. It takes no libraries but Blood's
+own and one for syntax colours: the lexers that Rune and Pierre's highlighter use as well, translated
+from WebAssembly to Blood. [How it compares](docs/measurements.md)
+with the one in Rust is measured.
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 
@@ -25,22 +28,19 @@ There are no language servers, extensions or tools for merge conflicts, and only
 
 ## Installing
 
-Beak needs a Mac with Apple silicon and macOS 14 or later. Download the disk image of the
-[latest release](https://github.com/adamgrav/beak/releases/latest), open it, and drag Beak to
-Applications. "Install beak Command" in the Beak menu adds the `beak` command, and "Check for Updates" gets
-later versions.
-
-### From source
+It needs a Mac with Apple silicon and macOS 15 or later, and has to be built from source. It is called
+"Beak Blood" and keeps its windows, settings and unsaved text apart from those of the Beak in Rust, so both
+can be installed.
 
 With [Nix](https://nixos.org) and [direnv](https://direnv.net):
 
 ```sh
 direnv allow
 just install
-beak .
+beak-blood .
 ```
 
-That puts `Beak.app` in `/Applications` and the `beak` command in `/usr/local/bin`; name another
+That puts `Beak Blood.app` in `/Applications` and the `beak-blood` command in `/usr/local/bin`; name another
 folder with `just install ~/bin`. The app is signed for your own computer only, unless
 `CODESIGN_IDENTITY` names a certificate. Without direnv, run `nix develop` first.
 
@@ -51,18 +51,21 @@ just run ~/some/repo
 just check
 ```
 
-- `crates/beak`: the app.
-- `crates/repo`: reading Git repositories, and saving files.
-- `crates/update-sign`: signs releases for the updater.
-- `scripts/icons`: `just icons` copies the icons from Pierre's packages again. File types that Pierre has
-  none for are in `crates/beak/src/icons/mod.rs`.
+- `packages/beak`: the app. `just simulate` uses it at random and checks that no text is lost.
+- `packages/repo`: Git repositories, files, search, settings, windows that are kept, and updates.
+- `packages/diffs`, `packages/diffview`: finding what differs, and showing it.
+- `packages/editor`: the text editor. `packages/highlights`: its syntax colours.
+- `packages/markdown`: Markdown as a page to type in, `packages/vector`: SVG files, `packages/diagrams`: Mermaid.
+- `packages/terminal`: the terminal and the shells in it.
+- `packages/kit`, `packages/widgets`, `packages/mac`: fonts and icons, lists and trees, and what only macOS has.
+- `packages/update-sign`: signs releases for the updater.
+- `scripts/icons`: `just icons` copies the icons from Pierre's packages again.
 - `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
-- `just release` makes the files of a release, `just publish` puts them on GitHub, and `docs/releases` has
-  the notes for them.
-- [Measurements](docs/measurements.md) of startup, memory and scrolling.
+- `just release` makes the files of a release, and `docs/releases` has the notes for them.
+- [Measurements](docs/measurements.md) of startup, memory, scrolling and the rest, next to the Beak in Rust.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change.
 
 ## Licence
 
-MIT. Icons taken from Pierre keep their own terms: see `crates/beak/src/icons/LICENSES.md`.
+MIT. Icons taken from Pierre keep their own terms: see `packages/kit/LICENSES.md`.
