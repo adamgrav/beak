@@ -603,7 +603,7 @@ impl State {
             b.shown = As::Source;
         }
         b.edit.set_caret(floor(&b.edit.text, tab.caret));
-        b.scroll.set_scroll_offset(tab.scroll);
+        b.scroll.set(tab.scroll[1]);
         b.live_scroll.set(tab.page_scroll);
         Some(b)
     }
@@ -625,7 +625,7 @@ impl Tab {
             source: b.shown == As::Source,
             preview: b.preview,
             caret: b.edit.focus,
-            scroll: b.scroll.scroll_offset(),
+            scroll: [0.0, b.scroll.get()],
             page_scroll: b.live_scroll.get(),
         }
     }

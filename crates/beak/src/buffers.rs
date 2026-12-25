@@ -6,8 +6,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune::{El, Key, MultiCaretClick, TextEdit, Tx, col, row, text};
-use rune_kit::{CodeEditor, CodeLayoutHandle, IndentStyle, Kit};
+use rune::{El, Key, MultiCaretClick, ScrollPos, TextEdit, Tx, col, el, row, text};
+use rune_kit::{CodeEditor, IndentStyle, Kit};
 
 use crate::edit::Edits;
 use crate::files::{self, is_untitled, shown};
@@ -31,7 +31,8 @@ pub struct Buffer {
     pub locked: Option<&'static str>,
     /// Opened with one click: the next file opened that way takes its place.
     pub preview: bool,
-    pub scroll: CodeLayoutHandle,
+    /// How far the source is scrolled down.
+    pub scroll: Rc<Cell<f32>>,
     /// How the text differs from what is staged.
     pub since: gutter::Since,
     pub shown: As,
@@ -67,7 +68,7 @@ impl Buffer {
             indent: indent(text),
             locked,
             preview,
-            scroll: CodeLayoutHandle::new(),
+            scroll: Rc::default(),
             since: gutter::Since::default(),
             shown: if markdown::is_markdown(path) {
                 As::Page
@@ -123,7 +124,7 @@ impl Buffer {
         let mut b = Buffer::new(&self.path, &self.text(), self.locked, false);
         b.shown = self.shown;
         b.edit.set_caret(self.edit.focus);
-        b.scroll.set_scroll_offset(self.scroll.scroll_offset());
+        b.scroll.set(self.scroll.get());
         b.live_scroll.set(self.live_scroll.get());
         b.since = self.since.again();
         b
@@ -148,15 +149,14 @@ impl Buffer {
         self.edit.set_caret(self.line(line).start);
         // A few lines down from the top, for some context.
         let above = line.saturating_sub(6) as f32;
-        self.scroll
-            .set_scroll_offset([0.0, above * settings::line_h()]);
+        self.scroll.set(above * settings::line_h());
     }
 
     /// Scrolls to `range` if it is out of sight in a `view` this wide and high.
     pub fn reveal(&self, range: Range<usize>, view: [f32; 2], tx: &mut Tx) {
         let before = &self.edit.text[..range.start];
         let y = before.matches('\n').count() as f32 * settings::line_h();
-        let [_, top] = self.scroll.scroll_offset();
+        let top = self.scroll.get();
         // The find bar may cover the first lines.
         let margin = 2.0 * settings::line_h();
         if (y < top + margin && top > 0.0) || y + margin > top + view[1] {
@@ -183,8 +183,28 @@ impl Buffer {
 
     /// The editor's viewport, inside the box Rune puts around it for the scroll bar.
     pub fn scroll_key(&self) -> String {
-        format!("{}/scroll-scroll-area/scroll", self.key())
+        format!("{}/{}", self.key(), VIEWPORT.join("/"))
     }
+}
+
+/// Where Rune puts the viewport in an editor with a scroll bar.
+const VIEWPORT: [&str; 2] = ["scroll-scroll-area", "scroll"];
+
+/// Keeps how far the editor `code` is scrolled in `to`.
+///
+/// Rune's `layout_handle` tells this too, but goes through all lines for each letter that is typed
+/// to do so, and draws a second time when that made the longest line longer.
+fn scrolls(mut code: El, to: &Rc<Cell<f32>>) -> El {
+    let to = to.clone();
+    let viewport = VIEWPORT.iter().try_fold(&mut code, |at, key| {
+        at.children.iter_mut().find(|c| c.key_ref() == Some(key))
+    });
+    debug_assert!(viewport.is_some(), "Rune builds its editor differently");
+    if let Some(viewport) = viewport {
+        *viewport = std::mem::replace(viewport, el())
+            .chain_scroll_offset(move |at: ScrollPos| to.set(at.offset[1].max(0.0)));
+    }
+    code
 }
 
 /// The last character boundary of `text` at or before `at`.
@@ -287,8 +307,7 @@ impl Buffers {
                 tx.scroll_to_instant(live::scroll_key(b.id), 0.0, b.live_scroll.get());
             }
             As::Source => {
-                let [x, y] = b.scroll.scroll_offset();
-                tx.scroll_to_instant(b.scroll_key(), x, y);
+                tx.scroll_to_instant(b.scroll_key(), 0.0, b.scroll.get());
             }
         }
     }
@@ -518,7 +537,6 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
             .indent(b.indent)
             .read_only(b.locked.is_some())
             .multi_caret_click(MultiCaretClick::Alt)
-            .layout_handle(&b.scroll)
             .text_highlights(p.marks.highlights(b.edit.range(), k))
             .cache_key(b.key())
             .gutter_line_fills(gutter::fills(b))
@@ -562,6 +580,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
                     As::Page => live::view(s, p, b, height, k),
                     As::Source => {
                         let code = code().height(height).build(k).key(b.key());
+                        let code = scrolls(code, &b.scroll);
                         if s.peek.is_some() {
                             // It would stay behind where it is.
                             code.on_wheel(|s: &mut State, _, _: &mut Tx| {
@@ -610,6 +629,20 @@ mod tests {
             b.go_to_line(line);
             assert_eq!(b.edit.focus, at);
         }
+    }
+
+    #[test]
+    fn keeps_how_far_a_file_is_scrolled() {
+        let view = |b: &Buffer, _: &mut rune::Cx<Buffer>| {
+            let code = CodeEditor::new(&b.edit).scroll_bar(true).height(100.0);
+            scrolls(code.build(&theme::kit()).key(b.key()), &b.scroll)
+        };
+        let b = Buffer::new("a", &"line\n".repeat(99), None, false);
+        let mut rt = rune::Runtime::new(b, view, (200.0, 100.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|b, tx| tx.scroll_to_instant(b.scroll_key(), 0.0, 55.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.scroll.get(), 55.0);
     }
 
     #[test]

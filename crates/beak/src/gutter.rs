@@ -269,7 +269,7 @@ pub fn peek(s: &State, b: &Buffer, height: f32, k: &Kit) -> Option<El> {
             )
     });
     let high = 36.0 + if old.is_empty() { 0.0 } else { shown + 12.0 };
-    let below = marked(block).end as f32 * settings::line_h() - b.scroll.scroll_offset()[1];
+    let below = marked(block).end as f32 * settings::line_h() - b.scroll.get();
     // Below the block if there is room for it, or else at the bottom.
     let top = below.min(height - high - 12.0).max(0.0);
     Some(
