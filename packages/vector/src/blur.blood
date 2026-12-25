@@ -18,35 +18,17 @@ fn blur(mut pixels: Vec<u8>, w: u32, h: u32, across: f32, down: f32) {
     let (wide, high) = (w.to_u64(), h.to_u64())
     let dx = width_of(across, wide)
     let dy = width_of(down, high)
-    if dx <= 1 && dy <= 1 { return }
-    // Rows are blurred and turned into columns, so that both ways run along memory.
-    let turned = Vec.zeroed_u8(pixels.len())
-    if dx > 1 {
-        blur_rows(mut pixels.view_of_mut(), wide, high, dx)
-    }
-    if dy > 1 {
-        turn(pixels.view_of(), wide, high, mut turned.view_of_mut())
-        blur_rows(mut turned.view_of_mut(), high, wide, dy)
-        turn(turned.view_of(), high, wide, mut pixels.view_of_mut())
-    }
+    if dx > 1 { blur_lines(mut pixels.view_of_mut(), high, wide, wide, 1, dx) }
+    if dy > 1 { blur_lines(mut pixels.view_of_mut(), wide, high, 1, wide, dy) }
 }
 
-/// Swaps rows and columns, a few at a time to stay within what the caches hold.
+/// How many lines are blurred side by side, which makes full use of the processor's wide numbers.
+priv const LINES: u64 = 8
+
+/// Blurs `lines` lines of `n` pixels. From one line to the next it is `apart` pixels, and `step` from one pixel of a
+/// line to the next.
 @overflow(wrap)
-priv fn turn(from: [u8], w: u64, h: u64, mut to: [u8]) {
-    let y: u64 = 0
-    while y < h {
-        let bottom = std.num.min(y + 16, h)
-        for x in 0..w {
-            for j in y..bottom {
-                std.bytes.store_u32_le_slice(mut to, (x * h + j) * 4, std.bytes.load_u32_le(from, (j * w + x) * 4))
-            }
-        }
-        y = bottom
-    }
-}
-
-priv fn blur_rows(mut pixels: [u8], w: u64, h: u64, d: u64) {
+priv fn blur_lines(mut pixels: [u8], lines: u64, n: u64, apart: u64, step: u64, d: u64) {
     let half = d / 2
     // An even width leans to one side in the first pass, back in the second, and is one wider in the third.
     let (a, b, c): ((u64, u64), (u64, u64), (u64, u64)) = if d % 2 == 1 {
@@ -54,48 +36,73 @@ priv fn blur_rows(mut pixels: [u8], w: u64, h: u64, d: u64) {
     } else {
         ((half, half - 1), (half - 1, half), (half, half))
     }
-    let one: Vec<u32> = Vec.filled(w, 0)
-    let two: Vec<u32> = Vec.filled(w, 0)
-    for y in 0..h {
-        let from = y * w * 4
+    let one: Vec<u32> = Vec.filled(n * LINES, 0)
+    let two: Vec<u32> = Vec.filled(n * LINES, 0)
+    let line: u64 = 0
+    while line < lines {
+        let count = std.num.min(LINES, lines - line)
         let any: u32 = 0
-        for x in 0..w {
-            let px = std.bytes.load_u32_le(pixels, from + x * 4)
-            one[x] = px
-            any |= px
+        for x in 0..n {
+            let from = (line * apart + x * step) * 4
+            if apart == 1 && count == LINES {
+                put_eight(mut one.view_of_mut(), x * LINES, std.simd.u32x8.load(pixels, from))
+                any |= std.simd.u32x8.reduce_max(std.simd.u32x8.load(pixels, from))
+                continue
+            }
+            for k in 0..count {
+                let px = std.bytes.load_u32_le(pixels, from + k * apart * 4)
+                one[x * LINES + k] = px
+                any |= px
+            }
+            for k in count..LINES { one[x * LINES + k] = 0 }
         }
-        if any == 0 { continue }
-        mean(one.view_of(), mut two.view_of_mut(), a.0, a.1)
-        mean(two.view_of(), mut one.view_of_mut(), b.0, b.1)
-        mean(one.view_of(), mut two.view_of_mut(), c.0, c.1)
-        for x in 0..w { std.bytes.store_u32_le_slice(mut pixels, from + x * 4, two[x]) }
+        if any != 0 {
+            mean(one.view_of(), mut two.view_of_mut(), n, a.0, a.1)
+            mean(two.view_of(), mut one.view_of_mut(), n, b.0, b.1)
+            mean(one.view_of(), mut two.view_of_mut(), n, c.0, c.1)
+            for x in 0..n {
+                let to = (line * apart + x * step) * 4
+                if apart == 1 && count == LINES {
+                    std.simd.u32x8.store(std.simd.u32x8.load_slice(two.view_of(), x * LINES), mut pixels, to)
+                    continue
+                }
+                for k in 0..count { std.bytes.store_u32_le_slice(mut pixels, to + k * apart * 4, two[x * LINES + k]) }
+            }
+        }
+        line += count
     }
 }
 
-/// Sets every pixel to the mean of itself, the `left` before it and the `right` after it. Beyond the ends all is clear.
-@overflow(wrap)
-priv fn mean(from: [u32], mut to: [u32], left: u64, right: u64) {
-    let n = from.len
-    let k = left + right + 1
-    // Rounded up, it divides every sum that can come up exactly.
-    let by = ((1u64 << 32) + k - 1) / k
-    let half = k / 2
-    // Two sums share a number, as they are far from reaching into each other: red and blue, green and alpha.
-    let (rb, ga): (u64, u64) = (0, 0)
-    for i in 0..std.num.min(right, n) { rb += spread(from[i]); ga += spread(from[i] >> 8) }
-    for x in 0..n {
-        if x + right < n { let p = from[x + right]; rb += spread(p); ga += spread(p >> 8) }
-        if x > left { let p = from[x - left - 1]; rb -= spread(p); ga -= spread(p >> 8) }
-        if (rb | ga) == 0 { to[x] = 0; continue }
-        let r = (((rb & 0xffff_ffff) + half) * by) >> 32
-        let b = (((rb >> 32) + half) * by) >> 32
-        let g = (((ga & 0xffff_ffff) + half) * by) >> 32
-        let a = (((ga >> 32) + half) * by) >> 32
-        to[x] = (r | (g << 8) | (b << 16) | (a << 24)).to_u32()
-    }
-}
-
-/// The first and the third byte, each in half of a number.
 @inline(always)
+priv fn put_eight(mut to: [u32], at: u64, v: simd<u32, 8>) { std.simd.u32x8.store_slice(v, mut to, at) }
+
+/// Sets every pixel of [[LINES]] lines to the mean of itself, the `left` before it and the `right` after it. Beyond
+/// the ends all is clear.
 @overflow(wrap)
-priv fn spread(p: u32) -> u64 { (p & 255).to_u64() | (((p >> 16) & 255).to_u64() << 32) }
+priv fn mean(from: [u32], mut to: [u32], n: u64, left: u64, right: u64) {
+    let by = std.simd.f32x8.splat(1.0 / (left + right + 1).to_f32())
+    let half = std.simd.f32x8.splat(0.5)
+    let low = std.simd.u32x8.splat(255)
+    let none = std.simd.u32x8.splat(0)
+    let (r, g, b, a) = (none, none, none, none)
+    for i in 0..std.num.min(right, n) {
+        let p = std.simd.u32x8.load_slice(from, i * LINES)
+        r = r + (p & low)
+        g = g + ((p >> 8u32) & low)
+        b = b + ((p >> 16u32) & low)
+        a = a + (p >> 24u32)
+    }
+    for x in 0..n {
+        let p = if x + right < n { std.simd.u32x8.load_slice(from, (x + right) * LINES) } else { none }
+        let q = if x > left { std.simd.u32x8.load_slice(from, (x - left - 1) * LINES) } else { none }
+        r = r + (p & low) - (q & low)
+        g = g + ((p >> 8u32) & low) - ((q >> 8u32) & low)
+        b = b + ((p >> 16u32) & low) - ((q >> 16u32) & low)
+        a = a + (p >> 24u32) - (q >> 24u32)
+        let out = std.simd.f32x8.to_u32(std.simd.f32x8.fma(std.simd.u32x8.to_f32(r), by, half))
+            | (std.simd.f32x8.to_u32(std.simd.f32x8.fma(std.simd.u32x8.to_f32(g), by, half)) << 8u32)
+            | (std.simd.f32x8.to_u32(std.simd.f32x8.fma(std.simd.u32x8.to_f32(b), by, half)) << 16u32)
+            | (std.simd.f32x8.to_u32(std.simd.f32x8.fma(std.simd.u32x8.to_f32(a), by, half)) << 24u32)
+        std.simd.u32x8.store_slice(out, mut to, x * LINES)
+    }
+}
