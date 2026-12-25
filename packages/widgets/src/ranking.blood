@@ -1,0 +1,173 @@
+/// The best of many names for what was typed, for the palette.
+namespace widgets
+
+/// As many as the palette shows.
+pub const SHOWN: u64 = 50
+
+/// This many names are looked at at a time by one thread.
+priv const AT_A_TIME: u64 = 2048
+
+@derive(Eq, Show)
+pub struct Match {
+    /// The place of the name among all that were ranked.
+    pub at: u64
+    pub name: str
+    /// The bytes of `name` where the characters that were typed start.
+    pub marks: Vec<u64>
+}
+
+/// A name that matches. `points` is the score, above it a bit if the file's name holds all.
+@derive(Copy)
+priv struct Hit { points: u32, len: u32, at: u64 }
+
+priv const IN_FILE_NAME: u32 = 0x8000_0000
+
+/// Where the name of the file starts in `path`.
+fn file_name_at(path: [u8]) -> u64 {
+    let at = path.len()
+    while at > 0 && path[at - 1] != 47 { at -= 1 }
+    at
+}
+
+/// Names to choose from, with what makes it quick to look through many for each key.
+pub struct Names {
+    all: Vec<str>
+    /// The letters in each name, and those after its last `/`.
+    letters: Vec<u64>
+    in_file: Vec<u64>
+    /// Where the name of the file starts.
+    file_at: Vec<u32>
+    /// Whether they are paths, in which `,`, `:`, `;` and `|` don't separate words.
+    are_paths: bool
+}
+
+pub fn Names.new(move all: Vec<str>, are_paths: bool) -> Names {
+    let count = all.len()
+    let letters = Vec.with_capacity<u64>(count)
+    let in_file = Vec.with_capacity<u64>(count)
+    let file_at = Vec.with_capacity<u32>(count)
+    for name in all {
+        let bytes: [u8] = name
+        let from = file_name_at(bytes)
+        let seen = letters_of(bytes[from..])
+        in_file.push(seen)
+        letters.push(seen | letters_of(bytes[0..from]))
+        file_at.push(from.to_u32())
+    }
+    Names { all, letters, in_file, file_at, are_paths }
+}
+
+pub fn Names.len(n: Names) -> u64 { n.all.len() }
+
+/// The names as they were given.
+pub fn Names.view_all(n: Names) -> [str] { n.all }
+
+/// Those that hold what was typed, best first: the ones that hold it after their last `/` lead,
+/// and among equals the shorter, then the alphabet.
+pub fn Names.rank(n: Names, typed: str) -> Vec<Match> {
+    let pattern = Pattern.new(typed)
+    n.marked(n.best_of(0, n.all.len(), pattern), pattern)
+}
+
+/// As `rank`, on all cores, for whoever has threads at hand.
+pub fn Names.rank_on_threads(n: Names, typed: str) -> Vec<Match> needs { std.tasks.Tasks } {
+    let pattern = Pattern.new(typed)
+    let count = n.all.len()
+    let starts: Vec<u64> = [i * AT_A_TIME for i in 0..(count + AT_A_TIME - 1) / AT_A_TIME]
+    let best: Vec<Hit> = []
+    for part in std.tasks.par_map_dynamic(starts, 1, { from =>
+        n.best_of(from, std.num.min(from + AT_A_TIME, count), pattern)
+    }) { best.append_copy(part) }
+    keep_best(n.all, mut best)
+    n.marked(best, pattern)
+}
+
+priv fn Names.marked(n: Names, hits: Vec<Hit>, pattern: Pattern) -> Vec<Match> {
+    let m = Matcher.new(n.are_paths)
+    let found: Vec<Match> = Vec.with_capacity<Match>(hits.len())
+    for hit in hits {
+        let name: view str = n.all[hit.at]
+        let from: u64 = if hit.points >= IN_FILE_NAME { n.file_at[hit.at].to_u64() } else { 0 }
+        let marks = m.marks(pattern, name[from..])
+        for i in 0..marks.len() { marks[i] += from }
+        found.push(Match { at: hit.at, name: name.to_owned(), marks })
+    }
+    found
+}
+
+/// The best among the names between `from` and `to`.
+priv fn Names.best_of(n: Names, from: u64, to: u64, pattern: Pattern) -> Vec<Hit> {
+    let m = Matcher.new(n.are_paths)
+    let best: Vec<Hit> = Vec.with_capacity<Hit>(SHOWN * 4)
+    // What the last one that is shown has: names that can't do better need no closer look.
+    let least: u32 = 0
+    let longest: u32 = 0
+    let most = m.most(pattern) | IN_FILE_NAME
+    for at in from..to {
+        // Once enough files hold it in their names, the folders of the others don't matter.
+        let anywhere = least < IN_FILE_NAME && pattern.may_be_in(n.letters[at])
+        let in_file = pattern.may_be_in(n.in_file[at])
+        if !anywhere && !in_file { continue }
+        let name: view str = n.all[at]
+        if least == most && name.len.to_u32() > longest { continue }
+        let points: u32 = 0
+        let score: Option<u32> = if in_file { m.score(pattern, name[n.file_at[at].to_u64()..]) } else { .None }
+        if score is .Some(found) {
+            points = found | IN_FILE_NAME
+        } else {
+            if !anywhere { continue }
+            let .Some(found) = m.score(pattern, name) else { continue }
+            points = found
+        }
+        if points < least { continue }
+        best.push(Hit { points, len: name.len.to_u32(), at })
+        if best.len() == SHOWN * 4 {
+            keep_best(n.all, mut best)
+            least = best[SHOWN - 1].points
+            longest = best[SHOWN - 1].len
+        }
+    }
+    keep_best(n.all, mut best)
+    best
+}
+
+/// Sorts the hits and drops those that are not shown.
+priv fn keep_best(paths: [str], mut hits: Vec<Hit>) {
+    hits.sort_by({ a, b =>
+        if a.points != b.points { return b.points.cmp(a.points) }
+        if a.len != b.len { return a.len.cmp(b.len) }
+        let names = paths[a.at].cmp(paths[b.at])
+        if names == .Equal { a.at.cmp(b.at) } else { names }
+    })
+    hits.truncate(SHOWN)
+}
+
+/// Those of `names` that hold what was typed, best first, or the first ones if nothing was.
+pub fn among(names: [str], typed: str) -> Vec<Match> {
+    if typed.trim().is_empty() {
+        return [Match { at: i, name: names[i].clone(), marks: [] } for i in 0..std.num.min(names.len(), SHOWN)]
+    }
+    Names.new(names.to_vec(), false).rank(typed)
+}
+
+/// A name for a branch from what was typed: Git allows no spaces.
+pub fn branch_name(typed: str) -> str { std.text.join(std.text.split_whitespace(typed), "-") }
+
+/// Splits `name:12` into the name and the line, of which the first is 1.
+pub fn split_line(typed: str) -> (str, Option<u32>) {
+    let bytes: [u8] = typed
+    let colon = bytes.len()
+    while colon > 0 && bytes[colon - 1] != 58 { colon -= 1 }
+    if colon == 0 { return (typed.clone(), .None) }
+    let name = typed[0..colon - 1].clone()
+    if colon == bytes.len() { return (name, .None) }
+    let line: u64 = 0
+    let digits = if bytes[colon] == 43 && colon + 1 < bytes.len() { colon + 1 } else { colon }
+    for i in digits..bytes.len() {
+        let c = bytes[i]
+        if c < 48 || c > 57 { return (typed.clone(), .None) }
+        line = line * 10 + (c - 48).to_u64()
+        if line > 0xFFFF_FFFF { return (typed.clone(), .None) }
+    }
+    (name, .Some(std.num.max(line, 1).to_u32()))
+}

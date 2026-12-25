@@ -1,0 +1,122 @@
+/// Attributes: `#[...]` and `#![...]`.
+namespace highlights.auto
+
+/// How far to look for an attribute's end, and how many brackets it may have inside each other.
+const FARTHEST: u64 = 512
+const DEEPEST: u64 = 8
+
+/// Where the attribute at `i` ends, or `i` if there's none. One that isn't closed on this line
+/// goes as far as its name.
+priv fn attribute_end(line: [u8], i: u64, mut c: Around) -> u64 {
+    let bracket = if at(line, i + 1) == '[' { i + 1 } else if at(line, i + 1) == '!' && at(line, i + 2) == '[' { i + 2 } else { return i }
+    let limit = std.num.min(line.len(), i + FARTHEST)
+    // Where there's no `]` is remembered, so that a line full of `#[` is still read only once.
+    let close = std.num.max(c.no_bracket_before, bracket + 1)
+    while close < limit && line[close] != ']' { close += 1 }
+    c.no_bracket_before = std.num.max(c.no_bracket_before, close)
+    if c.no_bracket_before < limit {
+        let end = closing_bracket(line, bracket, limit)
+        if end > 0 { return end }
+    }
+    let end = bracket + 1
+    let name_limit = std.num.min(line.len(), bracket + 1 + FARTHEST)
+    while end < name_limit && (is_name_part(line[end]) || line[end] == ':') { end += 1 }
+    end
+}
+
+/// Past the `]` that belongs to the `[` at `bracket`, not looking inside strings and comments.
+/// 0 if there's none before `limit`.
+priv fn closing_bracket(line: [u8], bracket: u64, limit: u64) -> u64 {
+    let depth: u64 = 1
+    let in_string = false
+    let j = bracket + 1
+    while j < limit {
+        let b = line[j]
+        if in_string {
+            if b == '\\' {
+                j += 2
+                continue
+            }
+            if b == '"' { in_string = false }
+            j += 1
+            continue
+        }
+        match b {
+            '"' => { in_string = true }
+            '/' if j + 1 < limit && line[j + 1] == '/' => { return 0 }
+            '/' if j + 1 < limit && line[j + 1] == '*' => {
+                j = comment_end(line, j + 2, limit)
+                if j == 0 { return 0 }
+                continue
+            }
+            '\'' => {
+                let end = char_literal_end(line, j)
+                if end > 0 && end <= limit {
+                    j = end
+                    continue
+                }
+            }
+            'r' if starts_raw_string(line, j) => {
+                let end = raw_string_end(line, j, limit)
+                if end > 0 {
+                    j = end
+                    continue
+                }
+            }
+            '#' if at(line, j + 1) == '[' => { return 0 }
+            '[' => {
+                depth += 1
+                if depth > DEEPEST { return 0 }
+            }
+            ']' => {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            _ => {}
+        }
+        j += 1
+    }
+    0
+}
+
+/// Past the end of the comment whose inside starts at `i`, or 0.
+priv fn comment_end(line: [u8], i: u64, limit: u64) -> u64 {
+    let depth: u64 = 1
+    let j = i
+    while j + 1 < limit {
+        if line[j] == '/' && line[j + 1] == '*' {
+            depth += 1
+            j += 2
+        } else if line[j] == '*' && line[j + 1] == '/' {
+            depth -= 1
+            j += 2
+            if depth == 0 { return j }
+        } else { j += 1 }
+    }
+    0
+}
+
+/// Whether the `r` at `i` isn't the end of a name, or only of `br` or `cr`.
+priv fn starts_raw_string(line: [u8], i: u64) -> bool {
+    if !is_name_before(line, i) { return true }
+    (line[i - 1] == 'b' || line[i - 1] == 'c') && !is_name_before(line, i - 1)
+}
+
+/// Past the raw string whose `r` is at `i`: `limit` if it isn't closed, 0 if it isn't one.
+priv fn raw_string_end(line: [u8], i: u64, limit: u64) -> u64 {
+    let hashes: u64 = 0
+    while hashes <= 255 && i + 1 + hashes < limit && line[i + 1 + hashes] == '#' { hashes += 1 }
+    if hashes > 255 || i + 1 + hashes >= limit || line[i + 1 + hashes] != '"' { return 0 }
+    let k = i + 2 + hashes
+    while k < limit {
+        if line[k] != '"' {
+            k += 1
+            continue
+        }
+        let got: u64 = 0
+        while got < hashes && k + 1 + got < limit && line[k + 1 + got] == '#' { got += 1 }
+        if got == hashes { return k + 1 + hashes }
+        k += 1 + got
+    }
+    limit
+}

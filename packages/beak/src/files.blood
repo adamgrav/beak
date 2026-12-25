@@ -1,0 +1,192 @@
+/// Choosing folders, making new files, and saving them where the user says.
+namespace beak
+
+const UNTITLED: str = "/Untitled-"
+
+/// Whether a tab's file has no place on disk yet.
+pub fn is_untitled(path: str) -> bool { path.starts_with(UNTITLED) }
+
+/// What the file at `path` is called on screen.
+pub fn shown(path: str) -> view str { if is_untitled(path) { path[1..] } else { path[..] } }
+
+/// The last part of a path.
+pub fn name_of(path: str) -> view str {
+    let at = std.text.rfind(path, "/") ?? return path[..]
+    path[at + 1..]
+}
+
+/// The folder that `path` is in, or nothing at the top.
+pub fn folder_part(path: str) -> view str {
+    let at = std.text.rfind(path, "/") ?? return path[0..0]
+    path[0..at]
+}
+
+/// How the file at `target` is called in the folder `root`: by its path in there if it is, or else
+/// by its whole path.
+pub fn path_in(root: str, target: str) -> str needs { std.sys.Fs } {
+    // The folder may be reached through a link.
+    let real = target.clone()
+    let folder = std.path.parent(target) ?? ""
+    if (try std.sys.Fs.resolve(folder)) is .Ok(dir) { real = std.path.join(dir, name_of(target).to_owned()) }
+    if root.is_empty() { return real }
+    if root == "/" { return real[1..].clone() }
+    if real.starts_with(root) && real.len > root.len && std.text.byte(real, root.len) == '/' { real[root.len + 1..].clone() } else { real }
+}
+
+/// Where the file at `path` is once `old`, which it is or is in, is called `new`.
+pub fn after_move(path: str, old: str, new: str) -> Option<str> {
+    if !path.starts_with(old) { return .None }
+    let rest = path[old.len..]
+    if rest.is_empty() || rest.starts_with("/") { .Some("$new$rest") } else { .None }
+}
+
+/// What a file is called that has no name yet.
+pub fn Window.free_name(s: Window) -> str {
+    let n: u64 = 1
+    while s.has("$UNTITLED$n") { n += 1 }
+    "$UNTITLED$n"
+}
+
+/// Opens a tab for a file that has no name yet.
+pub fn Window.new_tab(mut s: Window, mut tx: Tx) needs { Machine } {
+    let path = s.free_name()
+    if s.screen is .Changes { s.show(.Files, mut tx) }
+    s.edits.opened(path, "")
+    let at = std.num.min(s.pane.open.len(), s.pane.active + 1)
+    let _ = try s.pane.open.insert(at, Buffer.new(tx.number(), path, "", .None, false, s.tab_width))
+    s.activate(at)
+    s.pane.focus()
+    tx.wish(.Focus { on: .Editor })
+}
+
+/// Asks for a file or folder to open in this window.
+pub fn Window.choose_what_to_open(s: Window, mut tx: Tx) { tx.wish(.AskOpen { folder: s.edits.root.clone() }) }
+
+/// Opens what was chosen.
+pub fn Window.open_chosen(mut s: Window, path: str, mut tx: Tx) needs { Machine } {
+    if is_folder(path) {
+        // A folder is not for a small window.
+        if s.ask_owner(.Open { path: path.clone() }, mut tx) { return }
+        let unsaved = s.edits.unsaved()
+        s.leave(unsaved, .Folder { path: path.clone() }, mut tx)
+    } else {
+        s.open(path_in(s.edits.root, path), .None, true, mut tx)
+    }
+}
+
+pub fn Window.choose_for_new_window(s: Window, mut tx: Tx) { tx.wish(.AskFolder { folder: s.edits.root.clone() }) }
+
+/// Opens `folder` in place of what the window shows.
+pub fn Window.change_folder(mut s: Window, folder: str, mut tx: Tx) needs { Machine } {
+    let new = Window.load(s.key, .Some(folder.clone()), mut tx)
+    if new.error is .Some(e) {
+        s.notice("Can’t open", "$folder: $e")
+        return
+    }
+    new.note_folder()
+    new.sidebar = s.sidebar
+    new.sidebar_open = true
+    new.tab_width = s.tab_width
+    // What runs in them goes on.
+    new.keep_terminals(mut s)
+    s = new
+    tx.wish(.Read)
+    s.focus_editor(mut tx)
+}
+
+/// Nothing says when a file outside the folder changes, so that is looked up now and then.
+pub fn Window.look_outside(mut s: Window) needs { Machine } { if s.open_paths().any({ p => p.starts_with("/") }) { s.refresh() } }
+
+pub fn Window.notice(mut s: Window, title: str, message: str) { s.edits.ask = .Some(.Notice { title: title.clone(), message: message.clone() }) }
+
+/// Asks where to save the open file at `path`. Then saves `rest` and goes on with `then`.
+pub fn Window.save_as(mut s: Window, path: str, move rest: Vec<str>, move then: Then, mut tx: Tx) needs { Machine } {
+    s.use_pane_of(path)
+    // So that it can be seen which one is meant.
+    if s.pane.find(path) is .Some(at) { s.activate(at) }
+    if is_untitled(path) {
+        let folder = whole(s.edits.root, s.chosen_folder())
+        // Without an extension, as it would stay behind the one that is typed.
+        tx.wish(.AskSave { path: path.clone(), rest, then, title: .Some("Save ${shown(path)} as"), name: "Untitled", folder })
+    } else {
+        let old = whole(s.edits.root, path)
+        tx.wish(.AskSave { path: path.clone(), rest, then, title: .None, name: name_of(old).to_owned(), folder: folder_part(old).to_owned() })
+    }
+}
+
+/// Goes on once it is known where to save the file at `path`, if anywhere.
+pub fn Window.save_chosen(mut s: Window, path: str, move rest: Vec<str>, move then: Then, target: Option<str>, mut tx: Tx) needs { Machine } {
+    let .Some(target) = target else {
+        tx.wish(.Stay)
+        s.focus_editor(mut tx)
+        return
+    }
+    match (try s.write_as(path, target, mut tx)) {
+        .Ok(new) => {
+            if then is .Close { paths } { then = .Close { paths: paths.map { p => if p == path { new.clone() } else { p.clone() } } } }
+            s.save(move rest, false, move then, mut tx)
+        }
+        .Err(why) => {
+            s.notice("Couldn’t save", "$target: ${why.text}")
+            tx.wish(.Stay)
+        }
+    }
+}
+
+/// Writes the open file at `path` to `target`, which its tab shows from then on. The dialog has
+/// asked already whether to replace a file there.
+priv fn Window.write_as(mut s: Window, path: str, target: str, mut tx: Tx) -> str needs { Machine } fails { repo.Fault } {
+    let text = (s.edits.text(path) ?? "").to_owned()
+    try { repo.save(target, .None, text)? } catch {
+        repo.SaveError.Failed { why } => fail why
+        repo.SaveError.Changed => fail repo.Fault.new("it changed on disk")
+    }
+    let new = path_in(s.edits.root, target)
+    s.edits.forget(path)
+    s.edits.forget(new)
+    s.edits.opened(new, text)
+    if new != path {
+        // Its text was just replaced.
+        s.pane.open.retain { b => b.path != new }
+        for p in mut s.beside {
+            p.open.retain { b => b.path != new }
+            if p.active >= p.open.len() { p.active = if p.open.is_empty() { 0 } else { p.open.len() - 1 } }
+        }
+    }
+    for p in mut s.beside { for b in mut p.open { if b.path == path { b.path = new.clone(); b.locked = .None } } }
+    if s.pane.find(path) is .Some(at) {
+        s.pane.open[at].path = new.clone()
+        s.pane.open[at].locked = .None
+        s.activate(at)
+        s.pane.focus()
+    }
+    s.settle()
+    s.list_file(new)
+    tx.wish(.Saved)
+    s.reveal(new)
+    new
+}
+
+/// Lists the new file at `path` without waiting for the folder to be read again.
+pub fn Window.list_file(mut s: Window, path: str) {
+    if path.starts_with("/") { return }
+    let (at, there) = place_among(s.paths, path)
+    if there { return }
+    let paths = std.mem.take(mut s.paths)
+    let _ = try paths.insert(at, path.clone())
+    s.list_files(move paths)
+}
+
+/// Where `path` is in the sorted `paths`, or would be.
+pub fn place_among(paths: Vec<str>, path: str) -> (u64, bool) {
+    let (low, high): (u64, u64) = (0, paths.len())
+    while low < high {
+        let mid = (low + high) / 2
+        match paths[mid].cmp(path) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return (mid, true)
+        }
+    }
+    (low, false)
+}

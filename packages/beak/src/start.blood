@@ -1,0 +1,270 @@
+/// The page of a window without a folder: the folders that were open before, and those pinned.
+namespace beak
+
+/// How many of the folders opened last show before anything is typed.
+priv const SHOWN_FIRST: u64 = 8
+priv const FOLDER_H: f32 = 44.0
+priv const START_W: f32 = 640.0
+priv const START_FIELD_H: f32 = 40.0
+/// Above the page, below it, and between its parts.
+priv const START_TOP: f32 = 56.0
+priv const START_BOTTOM: f32 = 32.0
+priv const START_GAP: f32 = 16.0
+priv const START_BUTTONS_H: f32 = 24.0
+/// A heading, the room below it, and that above any but the first.
+priv const HEADING_H: f32 = 12.0
+priv const BELOW_HEADING: f32 = 6.0
+priv const ABOVE_HEADING: f32 = 14.0
+/// How high the list is when it only says that there is nothing.
+priv const NONE_H: f32 = 56.0
+/// The buttons at the end of a line, and where the last ends.
+priv const FOLDER_ACT: f32 = 24.0
+priv const FOLDER_END: f32 = 8.0
+
+/// Where the user's own things are. A test has none, and then nothing is kept.
+pub struct Dirs {
+    pub home: Option<str> = .None
+    /// Where the app remembers things.
+    pub state: Option<str> = .None
+}
+
+pub struct Start {
+    pub field: editor.Field
+    pub folders: repo.Folders = repo.Folders {}
+    /// Repositories beside those that are kept.
+    pub nearby: Vec<str> = []
+    /// How each folder is. One that is no longer there has nothing to say.
+    pub seen: Vec<(str, Option<repo.Glance>)> = []
+    pub lines: Vec<StartLine> = []
+    pub at: u64 = 0
+    pub list: widgets.List = widgets.List { row_h: FOLDER_H }
+    /// Whether it was on show after the last step.
+    pub shows: bool = false
+}
+
+/// A folder in the list. The bytes of `name`, its path as it shows, at `marks` were typed.
+pub struct StartLine { pub path: str, pub name: str, pub marks: Vec<u64> = [], pub group: str }
+
+pub fn Start.new() -> Start { Start { field: editor.Field.line("", "Find a folder, or type a path") } }
+
+priv fn start_line(path: str, group: str, home: Option<str>) -> StartLine { StartLine { path: path.clone(), name: repo.short_path(path, home), group: group.clone() } }
+
+/// Finds the folders to list for what is typed.
+pub fn Start.lines_for(s: Start, home: Option<str>) -> Vec<StartLine> needs { std.sys.Fs } {
+    let recent = [p.clone() for p in s.folders.recent if !s.folders.pinned.contains(p)]
+    let typed = s.field.text().trim().clone()
+    let out: Vec<StartLine> = []
+    if typed.is_empty() {
+        for p in s.folders.pinned { out.push(start_line(p, "Pinned", home)) }
+        for i in 0..std.num.min(recent.len(), SHOWN_FIRST) { out.push(start_line(recent[i], "Recent", home)) }
+        return out
+    }
+    for (paths, group) in [(s.folders.all(), "Opened before"), (s.nearby.clone(), "Nearby")] {
+        let names = [repo.short_path(p, home) for p in paths]
+        for m in widgets.Names.new(names, true).rank(typed) {
+            // Letters from here and there on the way to a folder say little.
+            let from = name_from(m.name)
+            if !typed.contains("/") && m.marks.any({ at => at < from }) { continue }
+            out.push(StartLine { path: paths[m.at].clone(), name: m.name.clone(), marks: m.marks.clone(), group: group.clone() })
+        }
+    }
+    if repo.typed_folder(typed, home) is .Some(path) && !out.any({ l => l.path == path }) {
+        let all = [start_line(path, "Folder", home)].to_vec()
+        all.append_move(out)
+        return all
+    }
+    out
+}
+
+/// Where the name of the folder itself starts.
+priv fn name_from(shown: str) -> u64 { let n = folder_part(shown).len; if n > 0 || shown.starts_with("/") { n + 1 } else { 0 } }
+
+/// Lists the folders again, from the top if something else was typed.
+pub fn Window.list_folders(mut s: Window, afresh: bool) needs { std.sys.Fs } {
+    s.start.lines = s.start.lines_for(s.dirs.home)
+    let gaps: Vec<(u64, f32)> = []
+    for i in 0..s.start.lines.len() {
+        if i == 0 { gaps.push((0, HEADING_H + BELOW_HEADING)) } else if s.start.lines[i].group != s.start.lines[i - 1].group { gaps.push((i, ABOVE_HEADING + HEADING_H + BELOW_HEADING)) }
+    }
+    s.start.list.gaps = gaps
+    s.start.list.len = s.start.lines.len()
+    if afresh { s.start.at = 0; s.start.list.to_top() }
+    s.start.at = std.num.min(s.start.at, s.start.lines.len().saturating_sub(1))
+}
+
+/// Gets the page ready when it comes on show. To be called after each step.
+pub fn Window.settle_start(mut s: Window, mut tx: Tx) needs { std.sys.Fs } {
+    let shows = s.is_blank()
+    if shows && !s.start.shows {
+        s.start.shows = true
+        tx.wish(.Focus { on: .Start })
+        s.refresh_start(mut tx)
+    }
+    s.start.shows = shows
+}
+
+/// Reads the folders again, and how each of them is.
+pub fn Window.refresh_start(mut s: Window, mut tx: Tx) needs { std.sys.Fs } {
+    if !s.is_blank() { return }
+    if s.dirs.state is .Some(state) { s.start.folders = repo.read_folders(state) }
+    s.list_folders(false)
+    tx.wish(.Ask { question: .Folders { folders: s.start.folders.all(), home: s.dirs.home.clone() } })
+}
+
+pub fn Window.folder_seen(mut s: Window, move folder: str, move glance: Option<repo.Glance>) {
+    if s.start.seen.find_index({ one => one.0 == folder }) is .Some(i) { s.start.seen[i].1 = glance } else { s.start.seen.push((folder, glance)) }
+}
+
+pub fn Window.found_nearby(mut s: Window, move folders: Vec<str>) needs { std.sys.Fs } {
+    s.start.nearby = folders
+    s.list_folders(false)
+}
+
+/// Remembers that this folder was open. It is not worth a question if that fails.
+pub fn Window.note_folder(s: Window) needs { std.sys.Fs } {
+    if s.edits.root.is_empty() || s.error is .Some(_) { return }
+    if s.dirs.state is .Some(state) { let _ = try repo.change_folders(state, .Opened { path: s.edits.root.clone() }) }
+}
+
+priv fn Window.open_folder_line(mut s: Window, path: str, apart: bool, mut tx: Tx) needs { Machine } {
+    if !is_folder(path) {
+        s.notice("Can’t open", "$path is no longer there.")
+    } else if apart {
+        tx.wish(.Open { folder: .Some(path.clone()), kept: .None })
+    } else {
+        s.open_from_outside([path.clone()], mut tx)
+    }
+}
+
+priv fn Window.change_folder_list(mut s: Window, how: repo.FolderChange, mut tx: Tx) needs { Machine } {
+    let .Some(state) = s.dirs.state else { return }
+    try { s.start.folders = repo.change_folders(state, how)? } catch { repo.Fault { text } => s.notice("Couldn’t save", "The list of folders can’t be kept: $text.") }
+    s.list_folders(false)
+    tx.wish(.Focus { on: .Start })
+}
+
+pub fn Window.start_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods, mut tx: Tx) -> bool needs { Machine } {
+    let count = s.start.lines.len()
+    let at = s.start.at
+    let plain = mods == ui.Mods {}
+    match key {
+        .Enter => if at < count { let path = s.start.lines[at].path.clone(); s.open_folder_line(path, mods.cmd, mut tx) }
+        .Escape => {
+            if s.start.field.edit.text.is_empty() { return false }
+            s.start.field.set("")
+            s.list_folders(true)
+        }
+        .Up | .Down => {
+            if !plain || count == 0 { return false }
+            s.start.at = if key is .Down { (at + 1) % count } else { (at + count - 1) % count }
+            s.start.list.reveal(s.start.at)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Which button of a line is at `x`: the one that takes it from the list, or the one that pins it.
+priv fn Start.act_at(s: Start, row: u64, x: f32) -> Option<bool> {
+    let from_end = s.list.scroll.w - FOLDER_END - x
+    if from_end < 0.0 { return .None }
+    if from_end < FOLDER_ACT { return .Some(true) }
+    if from_end < 2.0 * FOLDER_ACT && s.is_known(s.lines[row].path) { .Some(false) } else { .None }
+}
+
+priv fn Start.is_known(s: Start, path: str) -> bool { s.folders.pinned.contains(path) || s.folders.recent.contains(path) }
+
+pub fn Window.on_folders(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
+    let .Some(p) = s.start.list.handle(e) else { return }
+    let .Some(row) = p.row else { return }
+    if p.right || row >= s.start.lines.len() { return }
+    let path = s.start.lines[row].path.clone()
+    match s.start.act_at(row, p.x) {
+        .Some(true) => { let on = !s.start.folders.pinned.contains(path); s.change_folder_list(.Pin { path, on }, mut tx) }
+        .Some(false) => s.change_folder_list(.Forget { path }, mut tx)
+        .None => s.open_folder_line(path, false, mut tx)
+    }
+}
+
+priv fn Window.start_w(s: Window) -> f32 { std.num.min(s.w - 48.0, START_W) }
+
+pub fn Window.fit_start(mut s: Window) {
+    let w = s.start_w()
+    s.start.field.fit(w - 50.0, START_FIELD_H - 2.0)
+    let room = s.h - BAR_H - START_TOP - START_BOTTOM - START_FIELD_H - START_BUTTONS_H - 2.0 * START_GAP
+    let need = if s.start.lines.is_empty() { NONE_H } else { s.start.list.full_h() }
+    s.start.list.fit(w, std.num.max(std.num.min(need, room), 0.0))
+}
+
+pub fn Window.draw_start(s: Window, mut v: ui.View<What>, caret: bool) {
+    let w = s.start_w()
+    let around = v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: START_TOP, bottom: 0.0 } })
+    v.col("start", ui.Box { w: .Fill, h: .Fill, align: .Center, style: around }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(w), gap: START_GAP }) { mut v =>
+            let frame = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 10.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), pad: ui.Insets { left: 12.0, right: 5.0, top: 0.0, bottom: 0.0 } })
+            v.row("find", ui.Box { w: .Fixed(w), h: .Fixed(START_FIELD_H), gap: 8.0, align: .Center, style: frame }) { mut v =>
+                v.stack("icon", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => kit.icon(mut v, .Search, 0.0, 0.0, 16.0, kit.rgb(kit.MUTED)) }
+                draw_field(s.start.field, mut v, .Start, caret)
+            }
+            if s.start.lines.is_empty() {
+                v.stack("none", ui.Box { w: .Fixed(w), h: .Fixed(NONE_H) }) { mut v =>
+                    let text = if s.start.field.text().trim().is_empty() { "The folders you open will be listed here." } else { "No folders match." }
+                    kit.put(mut v, text, 12.0, 0.0, w - 24.0, NONE_H, kit.rgb(kit.MUTED), kit.face(11.0))
+                }
+            } else {
+                v.scope("list", |move e: widgets.ListEvent| -> What { .List { on: .Start, e } }, |mut v| {
+                    s.start.list.draw(mut v, "folders", "Folders") { mut v, i, y => s.start.paint(mut v, i, y) }
+                })
+            }
+            v.row("buttons", ui.Box { w: .Fixed(w), h: .Fixed(START_BUTTONS_H), gap: 8.0, align: .Center }) { mut v =>
+                widgets.button(mut v, "open", "Open…", .Submit, .Run { what: .Open })
+                widgets.button(mut v, "new", "New File", .Neutral, .Run { what: .NewFile })
+                v.space()
+                words(mut v, "keys", "↩ opens, ⌘↩ in a new window", kit.MUTED, kit.face(11.0))
+            }
+        }
+    }
+}
+
+priv fn Start.paint(s: Start, mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+    let l = s.lines[i]
+    let w = s.list.scroll.w
+    let small = kit.face(11.0)
+    if i == 0 || l.group != s.lines[i - 1].group { kit.put(mut v, l.group, 12.0, y - BELOW_HEADING - HEADING_H, w, HEADING_H, kit.rgb(kit.MUTED), small) }
+    let over = s.list.over == .Some(i)
+    if i == s.at { kit.fill(mut v, 0.0, y, w, FOLDER_H, kit.rgb(0x19283c), 8.0) } else if over { kit.fill(mut v, 0.0, y, w, FOLDER_H, kit.rgb(kit.PANEL), 8.0) }
+    // The buttons, which keep their place when they don't show.
+    let right = w - FOLDER_END - FOLDER_ACT
+    let pinned = s.folders.pinned.contains(l.path)
+    let act: Option<bool> = if over { s.act_at(i, s.list.x) } else { .None }
+    if act == .Some(true) { kit.fill(mut v, right, y + 10.0, FOLDER_ACT, FOLDER_ACT, kit.rgb(kit.SEPARATOR), 5.0) }
+    if over || pinned { kit.icon(mut v, if pinned { .Pinned } else { .Pin }, right + 4.0, y + 14.0, 16.0, kit.rgb(if pinned { kit.TEXT } else { kit.MUTED })) }
+    if s.is_known(l.path) {
+        right -= FOLDER_ACT
+        if act == .Some(false) { kit.fill(mut v, right, y + 10.0, FOLDER_ACT, FOLDER_ACT, kit.rgb(kit.SEPARATOR), 5.0) }
+        if over { kit.icon(mut v, .Close, right + 4.0, y + 14.0, 16.0, kit.rgb(kit.MUTED)) }
+    }
+    // Its branch, what is to be pushed, and how much was changed.
+    let notes: Vec<(str, u32)> = []
+    match s.seen.find_index({ one => one.0 == l.path }) {
+        .Some(at) => match s.seen[at].1 {
+            .Some(g) => {
+                if g.branch is .Some(b) { notes.push((kit.cut(mut v, b, 160.0, small), kit.MUTED)) }
+                if g.ahead > 0 { notes.push(("↑${g.ahead}", kit.ADDED)) }
+                if g.changes > 0 { notes.push((if g.changes == 1 { "1 change" } else { "${g.changes} changes" }, kit.MODIFIED)) }
+            }
+            .None => notes.push(("Not found", kit.RENAMED))
+        }
+        .None => {}
+    }
+    right -= 10.0
+    for (text, color) in notes {
+        let wide = v.measure_text(text, small)
+        kit.put(mut v, text, right - wide, y, wide + 2.0, FOLDER_H, kit.rgb(color), small)
+        right -= wide + 10.0
+    }
+    let from = name_from(l.name)
+    let own = [m - from for m in l.marks if m >= from]
+    let _ = widgets.marked(mut v, l.name[from..], own, 12.0, y + 7.0, 18.0, kit.TEXT, 13.0, true)
+    if from > 1 { marked_folder(mut v, l.name[..from - 1].clone(), l.marks, 12.0, y + 25.0, right - 12.0, 14.0) }
+}

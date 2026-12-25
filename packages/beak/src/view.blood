@@ -1,0 +1,312 @@
+/// The window as it shows.
+namespace beak
+
+/// What was done to a window with the mouse and the keys.
+pub enum What {
+    Nothing
+    Size { w: f32, h: f32 }
+    Run { what: Do }
+    Go { screen: Screen }
+    /// A press on the bar at the top, to move the window or make it larger.
+    Bar { twice: bool }
+    Tree { e: widgets.TreeEvent }
+    /// The same in the tree of changes.
+    Changes { e: widgets.TreeEvent }
+    /// To show this commit, or the commits of this file.
+    Commit { id: str }
+    History { path: str }
+    Tabs { side: u64, e: TabEvent }
+    Text { side: u64, e: ui.InputEvent }
+    Grab { edge: Edge, x: f32 }
+    Pull { x: f32 }
+    LetGo
+    Show { how: As }
+    Pages { on: bool }
+    Modes { split: bool }
+    Answer { answer: Answer }
+    /// Something in a field, or in a list.
+    Field { on: Place, e: ui.InputEvent }
+    List { on: Place, e: widgets.ListEvent }
+    Press { what: Press }
+    /// What was on the clipboard, for where it was asked for.
+    Pasted { on: Place, text: str }
+}
+
+/// The buttons that belong to one part of the window.
+pub enum Press {
+    Match { on: Place, how: Match }
+    Find { what: FindPress }
+    Source { what: SourcePress }
+    WholeCommit
+    CloseCommit
+    ClosePalette
+    /// Shows or hides the field for what replaces the results of a search.
+    Replacing
+    ReplaceAll
+    UndoReplace
+}
+
+pub fn Window.draw(s: Window, mut v: ui.View<What>, caret: bool) {
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+        v.col("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            s.draw_bar(mut v)
+            v.on_input() { move e =>
+                match e.kind {
+                    .Down { button: .Left, clicks } => .Send(.Bar { twice: clicks == 2 })
+                    _ => .Pass
+                }
+            }
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if s.has_side() {
+                    s.draw_rail(mut v)
+                    if s.sidebar_open { s.draw_sidebar(mut v, caret) }
+                }
+                let (w, h) = s.main_size()
+                v.stack("main", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                    s.draw_main(mut v, w, h, caret)
+                    s.draw_find(mut v, caret)
+                }
+            }
+        }
+        if s.has_side() && s.sidebar_open { grip(mut v, "edge", .Sidebar, s.side_w(), BAR_H, s.h - BAR_H) }
+        if s.has_side() && s.sidebar_open && s.screen is .Changes && s.edits.git && s.source.graph_open {
+            let h = s.h - BAR_H - 2.0
+            level_grip(mut v, "commits-edge", .Commits, RAIL_W, BAR_H + 1.0 + s.changes_h(h), s.sidebar)
+        }
+        s.draw_palette(mut v, caret)
+        s.draw_ask(mut v)
+    }
+}
+
+/// A strip 7 points wide over the line between two parts, by which it can be moved.
+priv fn grip(mut v: ui.View<What>, key: str, edge: Edge, x: f32, y: f32, h: f32) {
+    v.row(key, ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x - 3.0, top: y, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.rect("grip", ui.Box { w: .Fixed(7.0), h: .Fixed(h) })
+        v.on_input() { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => .Send(.Grab { edge, x: e.x + e.rect.x })
+                .Move => .Send(.Pull { x: e.x + e.rect.x })
+                .Up { .. } | .Cancel => .Send(.LetGo)
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// The same for a line that lies.
+priv fn level_grip(mut v: ui.View<What>, key: str, edge: Edge, x: f32, y: f32, w: f32) {
+    v.row(key, ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x, top: y - 3.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.rect("grip", ui.Box { w: .Fixed(w), h: .Fixed(7.0) })
+        v.on_input() { move e =>
+            match e.kind {
+                .Down { button: .Left, clicks } => if clicks == 2 { .Send(.Press { what: .Source { what: .EvenShare } }) } else { .Send(.Grab { edge, x: e.y + e.rect.y }) }
+                .Move => .Send(.Pull { x: e.y + e.rect.y })
+                .Up { .. } | .Cancel => .Send(.LetGo)
+                _ => .Pass
+            }
+        }
+    }
+}
+
+fn words(mut v: ui.View<What>, key: str, text: str, color: u32, font: ui.Font) {
+    v.text(key, text, v.style(ui.Style { color: .Some(kit.rgb(color)), font }))
+}
+
+priv fn Window.draw_bar(s: Window, mut v: ui.View<What>) {
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets { left: 84.0, right: 10.0, top: 0.0, bottom: 0.0 } })
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), gap: 10.0, align: .Center, style }) { mut v =>
+        words(mut v, "title", s.title, kit.TEXT, kit.strong(13.0))
+        let branch = s.snapshot.branch
+        if s.edits.git && !branch.is_empty() {
+            let look = v.style(ui.Style { radius: 5.0, hover_bg: .Some(kit.rgb(0x262626)), pad: ui.Insets.xy(6.0, 0.0) })
+            v.row("branch", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 4.0, align: .Center, style: look }) { mut v =>
+                v.on_click(.Run { what: .SwitchBranch })
+                v.describe(0, "Branch $branch")
+                v.stack("icon", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, 14.0, kit.rgb(kit.MUTED)) }
+                words(mut v, "name", branch, kit.MUTED, kit.face(13.0))
+            }
+        }
+        if s.is_small() {
+            widgets.icon_button(mut v, "back", .Undo, "Move Back to Main Window", widgets.Face {}, .Run { what: .MoveTabsBackToMainWindow })
+        } else if !s.summary.is_empty() {
+            words(mut v, "summary", s.summary, kit.MUTED, kit.face(13.0))
+        }
+        v.space()
+        if s.screen is .Changes {
+            if !s.diffs.is_empty() {
+                widgets.switch(mut v, "modes") { mut v =>
+                    widgets.choice(mut v, "Unified", !s.split_diff, .Modes { split: false })
+                    widgets.choice(mut v, "Split", s.split_diff, .Modes { split: true })
+                }
+            }
+            return
+        }
+        let .Some(b) = s.pane.current() else { return }
+        let font = kit.face(13.0)
+        let taken = 84.0 + v.measure_text(s.title, kit.strong(13.0)) + v.measure_text(branch, font) + v.measure_text(s.summary, font) + if is_markdown(b.path) { 240.0 } else { 80.0 }
+        let path = kit.cut_head(mut v, shown(b.path).to_owned(), std.num.max(s.w - taken, 60.0), font)
+        words(mut v, "path", path, kit.MUTED, font)
+        if is_markdown(b.path) {
+            widgets.icon_button(mut v, "outline", .Outline, if s.outline { "Hide Outline" } else { "Show Outline" }, widgets.Face {}, .Run { what: .ShowOrHideOutline })
+            widgets.switch(mut v, "markdown") { mut v =>
+                widgets.choice(mut v, "Source", b.shown is .Source, .Show { how: .Source })
+                widgets.choice(mut v, "Page", b.shown is .Page, .Show { how: .Page })
+            }
+        }
+    }
+}
+
+priv fn Window.draw_rail(s: Window, mut v: ui.View<What>) {
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 } })
+    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, gap: 4.0, align: .Center, style }) { mut v =>
+        for (screen, icon, label, keys) in [(Screen.Files, kit.Icon.Files, "Files", "mod+shift+e"), (.Search, .Search, "Search", "mod+shift+f"), (.Changes, .Changes, "Changes", "ctrl+shift+g")] {
+            let on = s.screen == screen && s.sidebar_open
+            v.stack(label, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+                widgets.icon_button(mut v, "button", icon, "$label   ${symbols(keys)}", widgets.Face { size: 32.0, glyph: 20.0, radius: 6.0, on, hover: 0x222222 }, .Go { screen })
+                let count = s.statuses.len()
+                if screen is .Changes && count > 0 {
+                    let text = if count > 99 { "99+" } else { "$count" }
+                    let font = ui.Font.sized(9.0, ui.FACE_SEMIBOLD)
+                    let wide = v.measure_text(text, font)
+                    let w = std.num.max(wide + 6.0, 14.0)
+                    v.stack("count", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        kit.fill(mut v, 33.0 - w, 19.0, w, 14.0, kit.rgb(kit.MODIFIED), 7.0)
+                        kit.put(mut v, text, 33.0 - w + (w - wide) / 2.0, 19.0, wide + 2.0, 14.0, kit.rgb(kit.BG), font)
+                    }
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
+priv fn Window.draw_sidebar(s: Window, mut v: ui.View<What>, caret: bool) {
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(10.0, 1.0) })
+    v.col("sidebar", ui.Box { w: .Fixed(s.sidebar), h: .Fill, style }) { mut v =>
+        match s.screen { .Files => s.draw_files(mut v, caret), .Search => s.draw_search(mut v, caret), .Changes => s.draw_source(mut v, caret) }
+    }
+}
+
+/// The letter that says what became of a file, and its colour.
+pub fn letter_of(s: repo.Status) -> (str, u32) {
+    match s {
+        .Added => ("A", kit.ADDED)
+        .Untracked => ("U", kit.ADDED)
+        .Modified => ("M", kit.MODIFIED)
+        .Renamed => ("R", kit.RENAMED)
+        .Deleted => ("D", kit.DELETED)
+        .Conflicted => ("!", kit.DELETED)
+    }
+}
+
+priv fn Window.draw_files(s: Window, mut v: ui.View<What>, caret: bool) {
+    if !s.edits.has_folder() {
+        v.col("none", ui.Box { w: .Fill, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { mut v =>
+            words(mut v, "note", "No folder is open.", kit.MUTED, kit.face(13.0))
+            widgets.button(mut v, "open", "Open…", .Submit, .Run { what: .Open })
+        }
+        return
+    }
+    s.draw_tree(mut v, caret)
+}
+
+fn Window.look_of(s: Window, row: widgets.Row) -> widgets.Look {
+    let path = row.id.to_owned()
+    if row.folder { return widgets.Look { dot: if s.has_changes_in(path) { .Some(kit.mix(kit.MODIFIED, 0.5, kit.PANEL)) } else { .None } } }
+    let out = widgets.Look { icon: .Some(kit.icon_for(row.name)) }
+    if s.status(path) is .Some(status) {
+        let (letter, color) = letter_of(status)
+        out.color = .Some(color)
+        out.letter = .Some((letter, color))
+    }
+    if s.edits.is_unsaved(path) {
+        out.letter = .None
+        out.dot = .Some(kit.rgb(kit.MODIFIED))
+    }
+    out
+}
+
+/// What there is to say in place of the editor, if anything.
+priv fn Window.message(s: Window) -> Option<str> {
+    if s.error is .Some(e) { return .Some(e.clone()) }
+    if !(s.screen is .Changes) || !s.diffs.is_empty() { return .None }
+    .Some(if s.loading { "Reading the changes…" } else if !s.edits.has_folder() { "Open a folder to see its changes." } else if s.edits.git { "No changes in the working tree." } else { "This folder is not in a Git repository, so there are no changes to show." })
+}
+
+priv fn Window.draw_main(s: Window, mut v: ui.View<What>, w: f32, h: f32, caret: bool) {
+    if s.is_blank() { s.draw_start(mut v, caret); return }
+    if s.message() is .Some(text) {
+        v.col("message", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let font = kit.face(13.0)
+            let wide = std.num.min(v.measure_text(text, font).ceil() + 1.0, w - 96.0)
+            widgets.lines(mut v, "text", text, wide, kit.MUTED)
+        }
+        return
+    }
+    if s.screen is .Changes { return }
+    v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.beside.is_empty() { s.draw_pane(s.pane, mut v, w, h, caret); return }
+        let left = s.left_w()
+        let (one, two): (view Pane, view Pane) = if s.right { (s.beside[0], s.pane) } else { (s.pane, s.beside[0]) }
+        s.draw_pane(one, mut v, left, h, caret)
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.SEPARATOR)) }) })
+        s.draw_pane(two, mut v, w - 1.0 - left, h, caret)
+    }
+    if !s.beside.is_empty() { grip(mut v, "split", .Split, s.left_w(), 0.0, h) }
+}
+
+priv fn Window.draw_pane(s: Window, p: Pane, mut v: ui.View<What>, w: f32, h: f32, caret: bool) {
+    let side = p.id
+    v.col("pane-$side", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.scope("row", |move e: TabEvent| -> What { .Tabs { side, e } }, |mut v| { s.draw_tabs(p, mut v, w) })
+        v.stack("below", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if p.current() is .Some(b) { s.draw_buffer(b, side, mut v, w, caret) } else { nothing_open(mut v) }
+            if s.spot is .Some(.Text { side: over, to }) && over == side {
+                let half = (w / 2.0).round()
+                let (from, wide): (f32, f32) = match to { .Side { right } => if right { (half, w - half) } else { (0.0, half) }, .In { .. } => (0.0, w) }
+                let style = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: from, top: 0.0, right: 0.0, bottom: 0.0 } })
+                v.row("spot", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+                    v.rect("there", ui.Box { w: .Fixed(wide), h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgba(kit.MODIFIED, 0.03)), border_w: 1.0, border: .Some(kit.rgba(kit.MODIFIED, 0.2)) }) })
+                }
+            }
+        }
+    }
+}
+
+priv fn Window.draw_buffer(s: Window, b: Buffer, side: u64, mut v: ui.View<What>, w: f32, caret: bool) {
+    v.col("buffer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if b.locked is .Some(why) {
+            v.row("locked", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
+                words(mut v, "why", "Read-only, because $why.", kit.MUTED, kit.face(13.0))
+            }
+        }
+        b.view.draw(b.edit, mut v, "text", caret, { i => b.tints_of(i) }, { move e => .Text { side, e } })
+        s.draw_blame(mut v, side, b, w)
+    }
+}
+
+/// Stands in for the editor.
+priv fn nothing_open(mut v: ui.View<What>) {
+    v.col("nothing", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        for (title, keys) in [("Go to File", "mod+p"), ("Search in All Files", "mod+shift+f"), ("Changes", "ctrl+shift+g"), ("Terminal", "mod+j"), ("All Commands", "mod+shift+p")] {
+            v.row(title, ui.Box { w: .Fixed(240.0), h: .Fixed(26.0), align: .Center }) { mut v =>
+                words(mut v, "title", title, kit.MUTED, kit.face(13.0))
+                v.space()
+                words(mut v, "keys", symbols(keys), kit.MUTED, kit.face(13.0))
+            }
+        }
+    }
+}
+
+/// The question that waits for an answer.
+priv fn Window.draw_ask(s: Window, mut v: ui.View<What>) {
+    let .Some(ask) = s.asking() else { return }
+    widgets.dialog(mut v, ask.title, .Answer { answer: .Cancel }, { mut v => widgets.lines(mut v, "message", ask.message, 448.0) }, { mut v =>
+        let gone = false
+        for c in ask.choices {
+            if !c.left && !gone { v.space(); gone = true }
+            let weight: widgets.Weight = match c.weight { .Neutral => .Neutral, .Danger => .Danger, .Submit => .Submit }
+            widgets.button(mut v, c.label, c.label, weight, .Answer { answer: c.answer })
+        }
+    })
+}

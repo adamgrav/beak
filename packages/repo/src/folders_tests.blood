@@ -1,0 +1,51 @@
+namespace repo
+
+test "keeps folders" {
+    let all = Folders.parse("recent\t/a\nrecent\t/b c\nother\t/x\njunk\npinned\t/d\n")
+    assert all.recent == ["/a", "/b c"]
+    all.opened("/b c")
+    all.pin("/a", true)
+    assert all.recent == ["/b c", "/a"]
+    assert all.pinned == ["/d", "/a"]
+    assert all.all() == ["/d", "/a", "/b c"]
+    assert Folders.parse(all.print()) == all
+    all.pin("/a", false)
+    assert all.recent == ["/b c", "/a"]
+    all.forget("/a")
+    all.forget("/d")
+    assert all.print() == "recent\t/b c\n"
+    for i in 0..KEPT_FOLDERS + 5 { all.opened("/$i") }
+    assert all.recent.len() == KEPT_FOLDERS
+}
+
+test "shortens paths" {
+    let home: Option<str> = .Some("/home/me")
+    assert short_path("/home/me/a/b", home) == "~/a/b"
+    assert short_path("/home/me", home) == "~"
+    assert short_path("/home/meet", home) == "/home/meet"
+    assert short_path("/home/me", .None) == "/home/me"
+}
+
+test "finds folders that are typed, and those beside others" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("folders")?
+        defer remove_folder(dir)
+        put("$dir/work/a/.git/HEAD", "")?
+        put("$dir/work/b/.git", "gitdir: x")?
+        put("$dir/work/c/file", "")?
+        let home: Option<str> = .Some(dir.clone())
+        assert typed_folder(" ~ ", home) == home
+        assert typed_folder("~/work//a/", home) == .Some("$dir/work/a")
+        assert typed_folder("~work", home) is .None
+        assert typed_folder("work", home) is .None
+        assert typed_folder("$dir/work/c/file", home) is .None
+        assert typed_folder("/", home) == .Some("/")
+        assert beside(["$dir/work/a", "$dir/x"], home) == ["$dir/work/b"]
+        assert change_folders("$dir/state", .Opened { path: "/a" })?.recent == ["/a"]
+        let _ = change_folders("$dir/state", .Pin { path: "/b", on: true })?
+        assert read_folders("$dir/state") == Folders { pinned: ["/b"], recent: ["/a"] }
+        put_bytes("$dir/state/folders", [0xff])?
+        assert why(try change_folders("$dir/state", .Forget { path: "/a" })) != ""
+    }
+}

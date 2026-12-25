@@ -1,0 +1,202 @@
+/// The colours of a text that is edited, or that is too long to colour in one go.
+///
+/// A session keeps a text of its own, and is told of every edit. After one it reads only the lines
+/// that changed, and those after them until all is as it was before. It does so in small parts
+/// whenever `step` is called, those in sight first, so that a long text never holds up typing.
+///
+/// It is plain data: it can be kept anywhere, and handed to another thread and back.
+///
+/// Lines end with `\n`, `\r\n` or `\r`. Places are in bytes.
+namespace highlights
+
+/// How much `step` reads at once unless told otherwise.
+pub const STEP_LINES: u64 = 256
+pub const STEP_BYTES: u64 = 64 * 1024
+
+/// Lines longer than this have no colours. What they leave open still counts for the next ones.
+pub const LONGEST_LINE: u64 = 20 * 1024
+
+pub struct Session {
+    lang: Lang
+    live: Live
+    auto: highlights.auto.Doc
+    /// How long the text is.
+    size: u64
+    /// Where the line starts that was looked for last: the next one is mostly close by.
+    near: Near
+}
+
+@derive(Copy)
+priv struct Near { line: u64 = 0, at: u64 = 0 }
+
+/// A session with `text`, none of which is read yet.
+pub fn Session.new(lang: Lang, text: str) -> Session { Session.open(lang, text.len(), 1) { _i => text } }
+
+/// `new` for a text that is in `count` pieces, together `size` bytes long.
+pub fn Session.open(lang: Lang, size: u64, count: u64, piece: |u64| -> view str) -> Session {
+    let s = Session { lang: if is_disabled(lang.id) { PLAIN } else { lang }, live: Live.none(), auto: highlights.auto.Doc.none(), size, near: Near {} }
+    if size > std.i32.MAX.to_u64() {
+        s.live.failed = true
+    } else if s.lang == AUTO { s.auto = highlights.auto.Doc.open(count, piece) } else if s.lang != PLAIN { s.live = Live.open(lang, size, count, piece) }
+    s.forget_failed()
+    s
+}
+
+pub fn Session.lang(s: Session) -> Lang { s.lang }
+
+/// How long the text is that it knows of.
+pub fn Session.len(s: Session) -> u64 { s.size }
+
+/// How many lines there are, or 0 for `PLAIN`, for which nothing is kept.
+pub fn Session.lines(s: Session) -> u64 { if s.lang == AUTO { s.auto.count() } else { s.live.lines } }
+
+/// The first line that is still to be read, or none.
+pub fn Session.next(s: Session) -> Option<u64> {
+    let next = if s.lang == AUTO { s.auto.next } else { s.live.next }
+    if next < s.lines() { .Some(next) } else { .None }
+}
+
+/// Whether there is something for `step` to do.
+pub fn Session.is_pending(s: Session) -> bool { s.next() is .Some(_) }
+
+/// Whether it lost track: a lexer went wrong, or an edit didn't fit the text. It has no colours
+/// and no lines any more. A new session is the way on.
+pub fn Session.is_lost(s: Session) -> bool { s.live.failed }
+
+/// How much memory it takes, about.
+pub fn Session.memory(s: Session) -> u64 { s.live.memory.bytes.cap() + s.auto.size() }
+
+/// Lets go of everything once something went wrong.
+priv fn Session.forget_failed(mut s: Session) {
+    if !s.live.failed { return }
+    s.live = Live { failed: true, ..Live.none() }
+    s.auto = highlights.auto.Doc.none()
+}
+
+/// Reads on: up to line `end`, where what's in sight ends, or if all before that is read, to the
+/// end of the text; but no more than about `lines` lines or `bytes` bytes. Gives the lines that it
+/// got done, from the first to before the second, which are the same if there's none.
+pub fn Session.step(mut s: Session, end: u64, lines: u64 = STEP_LINES, bytes: u64 = STEP_BYTES) -> (u64, u64) {
+    let .Some(from) = s.next() else { return (0, 0) }
+    let count = s.lines()
+    let to = if from < end { std.num.min(end, count) } else { count }
+    if s.lang == AUTO { s.auto.read(to, lines, bytes, LONGEST_LINE) } else { s.live.read(to, lines, bytes, s.size) }
+    s.forget_failed()
+    (from, s.next() ?? s.lines())
+}
+
+/// Reads all that is left.
+pub fn Session.finish(mut s: Session) { while s.is_pending() { let _ = s.step(0, std.u64.MAX, std.u64.MAX) } }
+
+/// Puts the spans of `line`, which counts from 0, in `out`, with places from its start and without
+/// text that is nothing special. False if the line isn't read since the last edit: then they are
+/// what they were before, for a line that the edit was above of, and none for one that it was in.
+pub fn Session.spans(mut s: Session, line: u64, mut out: Vec<Span>) -> bool {
+    out.clear()
+    if line >= s.lines() { return true }
+    if s.lang == AUTO {
+        s.auto.spans(line, mut out)
+        return line < s.auto.next
+    }
+    if s.live.line_len(line) <= LONGEST_LINE { s.live.spans(line, mut out) }
+    line < s.live.next
+}
+
+/// Takes in that `with` came in place of the `removed` bytes at `at`.
+pub fn Session.edit(mut s: Session, at: u64, removed: u64, with: str) {
+    s.follow([Change { at, removed, added: with.len() }]) { from, to => with[from - at..to - at].clone() }
+}
+
+/// Takes in several edits at once, of which each is of the text that the one before it left.
+/// `read` gives what is between two places in the text as it is after all of them.
+pub fn Session.follow(mut s: Session, edits: [Change], read: |u64, u64| -> str) {
+    let changes = as_one(edits)
+    if changes.is_empty() || s.is_lost() { return }
+    let patches: Vec<Patch> = []
+    let first = Near {}
+    let size = s.size
+    // How much further a place is in the new text. Differences wrap below 0 and come back.
+    let moved: u64 = 0
+    for c in changes {
+        if c.at + c.removed > s.size {
+            s.live.failed = true
+            s.forget_failed()
+            return
+        }
+        size = size + c.added - c.removed
+        if s.lang == PLAIN { continue }
+        let new_at = c.at.wrapping_add(moved)
+        moved = moved.wrapping_add(c.added).wrapping_sub(c.removed)
+        let p = s.patch(c, read(new_at, new_at + c.added), patches.is_empty(), mut first)
+        // The lexers want no line with two changes.
+        let n = patches.len()
+        if n > 0 && patches[n - 1].to == p.from {
+            let between = s.part_of(p.from, patches[n - 1].to_at, p.from_at)
+            patches[n - 1].with.push(between)
+            patches[n - 1].with.push(p.with)
+            patches[n - 1].to = p.to
+            patches[n - 1].to_at = p.to_at
+        } else { patches.push(move p) }
+    }
+    s.size = size
+    if patches.is_empty() { return }
+    // Nothing before the first change has moved.
+    s.near = first
+    if s.lang == AUTO { s.auto.change(patches) } else { s.live.change(s.lang, patches, size) }
+    s.forget_failed()
+}
+
+/// Says a change in lines. It takes a `\r` before it and a `\n` after it along where the two could
+/// come to be one line end, or stop being one. `near` is set to the line that it starts in if it's
+/// the first.
+priv fn Session.patch(mut s: Session, c: Change, move with: str, is_first: bool, mut near: Near) -> Patch {
+    let (from, from_at) = s.find(c.at)
+    if from_at > s.line_len(from) || from_at == 0 && from > 0 && s.ending(from - 1) == .Cr {
+        let start = s.find(c.at - 1)
+        from = start.0
+        from_at = start.1
+        let text = "\r"
+        text.push(with)
+        with = move text
+    }
+    if is_first { near = s.near }
+    let (to, to_at) = s.find(c.at + c.removed)
+    let len = s.line_len(to)
+    if to_at > len || to_at == len && s.ending(to) == .Lf && with.ends_with("\r") {
+        with.push("\n")
+        to += 1
+        to_at = 0
+    }
+    Patch { from, from_at, to, to_at, with: move with }
+}
+
+/// The line that a byte is in, and where in it. A line's end belongs to the line.
+priv fn Session.find(mut s: Session, at: u64) -> (u64, u64) {
+    if at < s.near.at / 2 { s.near = Near {} }
+    let (line, start) = (s.near.line, s.near.at)
+    while line > 0 && at < start {
+        line -= 1
+        start -= s.line_len(line) + s.ending(line).len()
+    }
+    let last = s.lines() - 1
+    while line < last {
+        let end = start + s.line_len(line) + s.ending(line).len()
+        if at < end { break }
+        start = end
+        line += 1
+    }
+    s.near = Near { line, at: start }
+    (line, at - start)
+}
+
+priv fn Session.line_len(mut s: Session, line: u64) -> u64 { if s.lang == AUTO { s.auto.line_len(line) } else { s.live.line_len(line) } }
+
+priv fn Session.ending(mut s: Session, line: u64) -> Ending { if s.lang == AUTO { s.auto.ending(line) } else { s.live.ending(line) } }
+
+/// A copy of a part of a line.
+priv fn Session.part_of(mut s: Session, line: u64, from: u64, to: u64) -> str {
+    if s.lang == AUTO { return s.auto.part_of(line, from, to) }
+    let (at, end) = s.live.place(line)
+    if at + to > end { return "" }
+    std.text.from_utf8_slice(s.live.memory.bytes.view_of()[at + from..at + to]) ?? ""
+}

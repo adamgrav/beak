@@ -1,0 +1,88 @@
+/// What can be set in a file, and how large the windows show everything.
+namespace repo
+
+/// What a file with settings begins as.
+const USUAL: str = "{\n  \"font\": \"\",\n  \"size\": 13,\n  \"tabWidth\": 4\n}\n"
+
+/// How many times their size the windows can show everything.
+pub const ZOOMS: [f32; 9] = [0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Settings {
+    /// The face of code and of the terminal. Empty for the one that comes with the app.
+    pub font: str = ""
+    pub size: f32 = 13.0
+    /// How many spaces a level of indentation has, in a file that doesn't show it.
+    @std.Json(rename: "tabWidth")
+    pub tab_width: u64 = 4
+}
+
+pub fn Settings.parse(text: str) -> Settings fails { Fault } {
+    if text.trim().is_empty() { return Settings {} }
+    let set = try { std.json.decode<Settings>(text)? } catch { e => fail Fault { text: wrong_json(text, e) } }
+    if !(set.size >= 6.0 && set.size <= 40.0) { fail Fault.new("size has to be from 6 to 40") }
+    if set.tab_width < 1 || set.tab_width > 16 { fail Fault.new("tabWidth has to be from 1 to 16") }
+    set
+}
+
+/// What is wrong, and where.
+priv fn wrong_json(text: str, e: std.json.Bad) -> str {
+    let counter = Counter.new()
+    let place = counter.of(text, text.floor_char_boundary(std.num.min(e.at, text.len)))
+    "$e at line ${place.line} column ${place.byte + 1}"
+}
+
+/// Reads the settings in `file`, which need not be there, if they changed since `last`, which is then
+/// what the file says. Whoever asked goes on with what was set before if this fails.
+pub fn read_settings(file: str, mut last: Option<str>) -> Option<Settings> needs { std.sys.Fs } fails { Fault } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => ""
+        std.sys.IoError { path, kind } => fail Fault { text: "$file: ${Fault.io(std.sys.IoError { path, kind }).text}" }
+        std.Malformed { .. } => fail Fault { text: "$file: it is not UTF-8 text" }
+    }
+    if last is .Some(before) && before == text { return .None }
+    let read = try Settings.parse(text)
+    last = .Some(text)
+    match move read {
+        .Ok(set) => .Some(set)
+        .Err(e) => fail Fault { text: "$file: ${e.text}" }
+    }
+}
+
+/// Makes the file with the settings, with those that count without one, if there is none.
+pub fn make_settings(file: str) needs { std.sys.Fs } fails { Fault } {
+    io(try std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/"))?
+    let new = try { std.sys.Fs.open(file, .CreateNew)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => return
+        e => fail Fault.io(e)
+    }
+    let wrote = try std.sys.Fs.write_all(new, USUAL)
+    std.sys.Fs.close_quiet(move new)
+    io(move wrote)?
+}
+
+/// How many times their size the windows showed everything last.
+pub fn read_zoom(state: str) -> f32 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$state/zoom") ?? return 1.0
+    let kept = (std.num.parse_f64(text.trim()) ?? return 1.0).to_f32()
+    for z in ZOOMS { if z == kept { return kept } }
+    1.0
+}
+
+/// The zoom a step larger or smaller than `now`, if there is one, or with neither the usual one.
+pub fn next_zoom(now: f32, larger: Option<bool>) -> Option<f32> {
+    let .Some(larger) = larger else { return .Some(1.0) }
+    let found: Option<f32> = .None
+    for z in ZOOMS {
+        if larger && z > now && found is .None { found = .Some(z) }
+        if !larger && z < now { found = .Some(z) }
+    }
+    found
+}
+
+pub fn keep_zoom(state: str, zoom: f32) needs { std.sys.Fs } {
+    // It is not worth a question if this fails.
+    let _ = try std.sys.Fs.make_dir_all(state)
+    let _ = try put_whole("$state/zoom", "$zoom", false)
+}

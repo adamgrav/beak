@@ -1,0 +1,175 @@
+namespace repo
+
+/// What to put in place of each match.
+pub struct Replacement { parts: Vec<Part> }
+
+@derive(Eq, Show)
+enum Part {
+    Text { text: str },
+    Group { number: u64 },
+}
+
+/// A line, counted from 1, and a byte in it.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub line: u32,
+    pub byte: u64,
+}
+
+fn Place.compare(a: Place, b: Place) -> std.Ordering {
+    if a.line == b.line { a.byte.cmp(b.byte) } else { a.line.cmp(b.line) }
+}
+
+/// A match and what takes its place.
+@derive(Eq, Show)
+pub struct Swap {
+    pub at: Span,
+    pub new: str,
+}
+
+/// A text after its matches were replaced, and how many were.
+@derive(Eq, Show)
+pub struct NewText {
+    pub text: str,
+    pub count: u64,
+}
+
+/// Reads `with` as what to replace matches with. For an expression, `$1` and `${name}` stand for
+/// what its groups matched, `$0` or `$&` for the whole match, `$$` for a dollar sign, and `\n`,
+/// `\t` and `\\` for a line break, a tab and a backslash. Anything else is as written.
+pub fn Matcher.replacement(m: Matcher, with: str) -> Replacement {
+    if m.groups is .None { return Replacement { parts: [Part.Text { text: with.clone() }] } }
+    let parts: Vec<Part> = Vec.new()
+    let (plain, at, copied) = ("", 0u64, 0u64)
+    while at < with.len {
+        let b = with.byte(at)
+        if b != '$' && b != '\\' {
+            at += 1
+            continue
+        }
+        plain.push(with[copied..at])
+        let next: u8 = if at + 1 < with.len { with.byte(at + 1) } else { 0 }
+        let (group, length) = m.group_at(with, at)
+        if b == '\\' && (next == 'n' || next == 't' || next == '\\') {
+            plain.push(if next == 'n' { "\n" } else if next == 't' { "\t" } else { "\\" })
+            at += 2
+        } else if b == '$' && next == '$' {
+            plain.push("$")
+            at += 2
+        } else if length > 0 {
+            if !plain.is_empty() { parts.push(.Text { text: plain }) }
+            plain = ""
+            parts.push(.Group { number: group })
+            at += length
+        } else {
+            plain.push(with[at..at + 1])
+            at += 1
+        }
+        copied = at
+    }
+    plain.push(with[copied..])
+    if !plain.is_empty() { parts.push(.Text { text: plain }) }
+    Replacement { parts }
+}
+
+/// The group that `text` names at `at`, and how long its name is: 0 if it names none.
+fn Matcher.group_at(m: Matcher, text: str, at: u64) -> (u64, u64) {
+    let groups = m.names.len() + 1
+    let start = at + 1
+    if text.byte(at) != '$' || start >= text.len { return (0, 0) }
+    if text.byte(start) == '&' { return (0, 2) }
+    if text.byte(start) == '{' {
+        let .Some(length) = std.bytes.find_byte_opt(text[start..], '}') else { return (0, 0) }
+        let name = text[start + 1..start + length].clone()
+        for i in 0..m.names.len() {
+            if !name.is_empty() && m.names[i] == name { return (i + 1, length + 2) }
+        }
+        let digits = if name.starts_with("+") { name[1..].clone() } else { name }
+        let number = std.text.parse_u64(digits) ?? return (0, 0)
+        return if number < groups { (number, length + 2) } else { (0, 0) }
+    }
+    // `$12` is the first group and a 2 when there is no twelfth.
+    let (number, length, best) = (0u64, 1u64, (0u64, 0u64))
+    while length < 3 && at + length < text.len {
+        let b = text.byte(at + length)
+        if b < '0' || b > '9' { break }
+        number = number * 10 + (b - '0').to_u64()
+        length += 1
+        if number < groups { best = (number, length) }
+    }
+    best
+}
+
+/// The matches in `text`, as [[Matcher.find]] has them, and what takes the place of each: up to
+/// `limit` of them.
+pub fn Matcher.replacements(m: Matcher, text: str, with: Replacement, limit: u64, mut scratch: Scratch) -> Vec<Swap> {
+    let out: Vec<Swap> = Vec.new()
+    let at = 0u64
+    let grouped = with.parts.any { p => p is .Group { .. } }
+    while out.len() < limit && at <= text.len {
+        let .Some(found) = m.next(text, at, mut scratch) else { break }
+        at = after_match(text, found)
+        if found.end == found.start { continue }
+        let new = ""
+        if grouped && m.groups is .Some(pike) {
+            let .Some(groups) = regex.captures_bytes(pike, mut scratch.groups[0], text, found.start) else { break }
+            for part in with.parts {
+                match part {
+                    .Text { text } => new.push(text),
+                    .Group { number } => if groups.group(number) is .Some((start, end)) { new.push(text[start..end]) },
+                }
+            }
+        } else {
+            for part in with.parts {
+                if part is .Text { text } { new.push(text) }
+            }
+        }
+        out.push(Swap { at: found, new })
+    }
+    out
+}
+
+/// Replaces the matches in `text` that start at one of `places`, or all of them. Returns how many
+/// as well. The line breaks stay what they are in `text`.
+pub fn Matcher.replace(m: Matcher, text: str, with: Replacement, places: Option<Vec<Place>>) -> NewText {
+    let wanted: Vec<Place> = if places is .Some(some) { some.clone() } else { Vec.new() }
+    let next = 0u64
+    wanted.sort_by { a, b => a.compare(b) }
+    let breaks = text.contains("\r\n")
+    let plain = if breaks { text.replace("\r\n", "\n") } else { text.clone() }
+    let (out, done, count) = ("", 0u64, 0u64)
+    let counter = Counter.new()
+    for swap in m.replacements(plain, with, 0xffff_ffff_ffff, mut m.scratch()) {
+        let here = counter.of(plain, swap.at.start)
+        if places is .Some(_) {
+            while next < wanted.len() && wanted[next].compare(here) is .Less { next += 1 }
+            if next == wanted.len() || wanted[next] != here { continue }
+        }
+        out.push(plain[done..swap.at.start])
+        out.push(swap.new)
+        done = swap.at.end
+        count += 1
+    }
+    out.push(plain[done..])
+    NewText { text: if breaks { out.replace("\n", "\r\n") } else { out }, count }
+}
+
+/// Turns places in a text, asked for from its start to its end, into lines.
+struct Counter {
+    line: u32,
+    start: u64,
+    at: u64,
+}
+
+fn Counter.new() -> Counter { Counter { line: 1, start: 0, at: 0 } }
+
+fn Counter.of(mut c: Counter, text: str, at: u64) -> Place {
+    let before = text[c.at..at]
+    let breaks = std.bytes.count_byte(before, 10)
+    if breaks > 0 {
+        c.line += breaks.to_u32()
+        c.start = c.at + (std.bytes.rfind_byte(before, 10) ?? 0) + 1
+    }
+    c.at = at
+    Place { line: c.line, byte: at - c.start }
+}

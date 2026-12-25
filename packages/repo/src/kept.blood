@@ -1,0 +1,143 @@
+/// What is kept of each window while it is open, unsaved text included, so that quitting or a
+/// crash loses nothing: the next start brings the windows back.
+///
+/// Each window is a file of JSON. Its fields are named as they are here, tuples are lists, and what is
+/// missing has the value given here, so that a file of an earlier version still makes sense:
+///
+///     {"root":"/a/b","id":1,"owner":null,"used":1700000000000,
+///      "frame":{"position":[0,0],"content_position":[0,0],"content_size":[800,600],"scale":2.0,
+///               "maximized":false,"full_screen":false,"display":[[0,0],[1600,1000]]},
+///      "screen":"files","sidebar":[260.0,true],"unified":false,"pages":false,"blame":false,
+///      "outline":false,"message":"","note":null,
+///      "tabs":[{"path":"c","source":false,"preview":false,"caret":0,"scroll":[0.0,0.0],"page_scroll":0.0}],
+///      "active":0,"beside":null,"drafts":[{"path":"c","disk":"old","text":"new"}]}
+namespace repo
+
+/// A window as it was.
+@derive(Eq, std.Json)
+pub struct Kept {
+    /// Empty when no folder was open.
+    pub root: str = ""
+    /// What the window is called from one run to the next, and the one it belongs to if it is small.
+    pub id: u64 = 0
+    pub owner: Option<u64> = .None
+    /// When the window was used last, in milliseconds since 1970.
+    pub used: u64 = 0
+    pub frame: Option<Frame> = .None
+    /// "files", "search" or "changes".
+    pub screen: str = ""
+    /// How wide it is, and whether it shows.
+    pub sidebar: Option<Pair<f32, bool>> = .None
+    pub unified: bool = false
+    pub pages: bool = false
+    pub blame: bool = false
+    pub outline: bool = false
+    /// The commit message being written.
+    pub message: str = ""
+    pub note: Option<Writing> = .None
+    pub tabs: Vec<KeptTab> = []
+    pub active: u64 = 0
+    /// The other side of a split editor.
+    pub beside: Option<KeptSide> = .None
+    pub drafts: Vec<KeptDraft> = []
+}
+
+@derive(Eq, std.Json)
+pub struct KeptSide {
+    pub tabs: Vec<KeptTab> = []
+    pub active: u64 = 0
+    /// Whether this is the right one.
+    pub right: bool = false
+    /// The part of the width that the left one takes.
+    pub share: f32 = 0.0
+}
+
+@derive(Eq, std.Json)
+pub struct KeptTab {
+    pub path: str = ""
+    pub source: bool = false
+    pub preview: bool = false
+    pub caret: u64 = 0
+    /// How far the source is scrolled, and the page.
+    pub scroll: Pair<f32, f32> = unscrolled()
+    pub page_scroll: f32 = 0.0
+}
+
+/// Text that was not saved, and what the file held on disk.
+@derive(Eq, std.Json)
+pub struct KeptDraft {
+    pub path: str = ""
+    pub disk: str = ""
+    pub text: str = ""
+}
+
+/// Where a window stood, in physical pixels.
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub position: Pair<i32, i32> = corner()
+    pub content_position: Pair<i32, i32> = corner()
+    pub content_size: Pair<u32, u32> = nowhere()
+    pub scale: f64 = 0.0
+    pub maximized: bool = false
+    pub full_screen: bool = false
+    pub display: Option<Pair<Pair<i32, i32>, Pair<u32, u32>>> = .None
+}
+
+priv fn unscrolled() -> Pair<f32, f32> { pair(0.0, 0.0) }
+priv fn corner() -> Pair<i32, i32> { pair(0, 0) }
+
+/// Whether there is nothing to bring back.
+pub fn Kept.is_empty(k: Kept) -> bool { k.root.is_empty() && k.tabs.is_empty() && k.drafts.is_empty() }
+
+pub fn Kept.folder(k: Kept) -> Option<str> { if k.root.is_empty() { .None } else { .Some(k.root.clone()) } }
+
+/// Whether it is one with nothing but a file, which belongs to another.
+pub fn Kept.is_small(k: Kept) -> bool { k.owner is .Some(_) }
+
+/// Where it stood, unless that makes no sense.
+pub fn Kept.stood(k: Kept) -> Option<Frame> {
+    let frame = k.frame.clone()?
+    if frame.content_size.a > 0 { .Some(frame) } else { .None }
+}
+
+/// For another window with the same files open, a little below this one. What was not saved stays
+/// with this one, and so do the files for which `is_untitled` says that they are not on disk.
+pub fn Kept.twin(k: Kept, now: u64, is_untitled: |str| -> bool) -> Kept {
+    let twin = Kept { id: 0, used: now, drafts: [], message: "", note: .None, ..k.clone() }
+    twin.tabs.retain { t => !is_untitled(t.path) }
+    if twin.beside is .Some(side) {
+        let other = side.clone()
+        other.tabs.retain { t => !is_untitled(t.path) }
+        twin.beside = .Some(other)
+    }
+    if twin.frame is .Some(f) {
+        let by = (f.scale * 30.0).to_i32()
+        twin.frame = .Some(Frame { maximized: false, full_screen: false, ..f.moved(by, by) })
+    }
+    twin
+}
+
+priv fn Frame.moved(f: Frame, dx: i32, dy: i32) -> Frame {
+    Frame {
+        position: pair(f.position.a + dx, f.position.b + dy)
+        content_position: pair(f.content_position.a + dx, f.content_position.b + dy)
+        ..f.clone()
+    }
+}
+
+/// Where a small window goes that is made of a tab of this one, at this point of the screen if given.
+pub fn Frame.of_tab(f: Frame, at: Option<(i32, i32)>) -> Frame {
+    let whole = f.scale.to_i32() * 30
+    let (dx, dy) = (whole, whole)
+    if at is .Some((x, y)) {
+        // The tab is a little right of the corner, below the title.
+        dx = x - f.position.a - (f.scale * 110.0).to_i32()
+        dy = y - f.position.b - (f.scale * 58.0).to_i32()
+    }
+    let (width, height) = (f.content_size.a, f.content_size.b)
+    Frame {
+        content_size: pair(std.num.min(width, (f.scale * 1000.0).to_u32()), std.num.min(height, (f.scale * 800.0).to_u32()))
+        maximized: false, full_screen: false, display: .None
+        ..f.moved(dx, dy)
+    }
+}

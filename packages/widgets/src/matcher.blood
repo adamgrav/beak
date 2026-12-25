@@ -1,0 +1,571 @@
+/// Finds what was typed inside names and says how well each fits. The letters typed have to appear
+/// in the name in their order, with anything between them. Letters score more next to each other
+/// and at the starts of words; the place chosen for them is the one that scores most.
+namespace widgets
+
+priv const MATCH: u32 = 16
+priv const GAP_START: u32 = 3
+priv const GAP_MORE: u32 = 1
+/// For a letter at the start of a word.
+priv const BOUNDARY: u32 = 8
+/// For a capital after a small letter, and a number after anything else.
+priv const HUMP: u32 = 5
+/// The least that a letter right after the one before gets.
+priv const NEXT_TO: u32 = 4
+/// The first letter typed says the most.
+priv const FIRST_COUNTS: u32 = 2
+
+/// Beyond these sizes the best place takes too long to find, and the first good one has to do.
+priv const MOST_CELLS: u64 = 100 * 1024
+priv const MOST_BYTES: u64 = 133_120
+priv const LONGEST_TYPED: u64 = 2048
+
+/// A cell of the row that is worked on: the score times 65536, the bonus that the letters after it
+/// inherit times 256, and whether it follows right after the letter before.
+priv const NO_CELL: u32 = 1
+
+/// One of the parts of what was typed, which are separated by spaces.
+priv struct Atom {
+    letters: Vec<u32>
+    ascii: bool
+    /// A small letter finds a capital too, unless a capital was typed.
+    any_case: bool
+    /// A letter without marks finds one with marks too, unless one with marks was typed.
+    any_marks: bool
+}
+
+/// What was typed, ready to be looked for.
+pub struct Pattern {
+    atoms: Vec<Atom>
+    /// The letters that a name needs to match, as `letters_of` puts them.
+    needs: u64
+}
+
+/// The pattern for what was typed. A space separates two parts, which may match in any order;
+/// `\ ` stands for a space that is to be found.
+pub fn Pattern.new(typed: str) -> Pattern {
+    let atoms: Vec<Atom> = []
+    let bytes: [u8] = typed
+    let from: u64 = 0
+    let escaped = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 32 && !escaped {
+            atom_into(typed[from..i], mut atoms)
+            from = i + 1
+        } else {
+            escaped = c == 92
+        }
+    }
+    atom_into(typed[from..], mut atoms)
+    let needs: u64 = 0
+    for atom in atoms {
+        for c in atom.letters { needs |= if c < 128 { letter_bit(c.to_u8()) } else { WIDE } }
+    }
+    Pattern { atoms, needs }
+}
+
+/// Stands in the letters of a name for all that are not ASCII.
+priv const WIDE: u64 = 1 << 63
+
+/// The bit of a character of ASCII: one for each letter and digit, the others share some.
+@inline
+priv fn letter_bit(c: u8) -> u64 {
+    if c >= 97 && c <= 122 { return 1u64 << (c - 97).to_u64() }
+    if c >= 65 && c <= 90 { return 1u64 << (c - 65).to_u64() }
+    if c >= 48 && c <= 57 { return 1u64 << (c - 22).to_u64() }
+    1u64 << (36 + (c % 26).to_u64())
+}
+
+/// Which letters are in `name`, to tell quickly that something isn't. A name that is not ASCII
+/// may read as anything, so it has all.
+fn letters_of(name: [u8]) -> u64 {
+    let seen: u64 = 0
+    for c in name {
+        if c >= 128 { return ~0u64 }
+        seen |= letter_bit(c)
+    }
+    seen
+}
+
+/// Whether a name with these letters can match.
+@inline
+fn Pattern.may_be_in(p: Pattern, letters: u64) -> bool { (p.needs & ~letters) == 0 }
+
+priv fn atom_into(part: str, mut atoms: Vec<Atom>) {
+    if part.is_empty() { return }
+    let ascii = part.is_ascii()
+    let letters: Vec<u32> = Vec.with_capacity<u32>(part.len())
+    let any_case = true
+    let any_marks = true
+    let escaped = false
+    let at: u64 = 0
+    while at < part.len() {
+        let c: u32 = std.text.decode_char(part, at).c
+        // A letter counts once, whatever is combined with it.
+        at = if ascii { at + 1 } else { std.text.next_grapheme(part, at) }
+        if escaped && c == 32 {
+            if ascii { letters[letters.len() - 1] = 32 } else { letters.push(32) }
+            escaped = false
+            continue
+        }
+        if escaped && !ascii { letters.push(92) }
+        escaped = c == 92
+        if small(c) != c { any_case = false }
+        if !ascii && plain(c) != c { any_marks = false }
+        letters.push(c)
+    }
+    atoms.push(Atom { letters, ascii, any_case, any_marks })
+}
+
+/// The matcher with the memory that it works in, which it keeps from one name to the next.
+pub struct Matcher {
+    /// By character of ASCII.
+    kinds: [u8; 128]
+    /// By the kind of the character before times 8 plus the character's own.
+    bonuses: [u8; 64]
+    /// More than this no letter can get, so looking on is of no use.
+    top: u32
+    /// The kind that stands before the first character.
+    before: u8
+    /// The characters of a name that is not ASCII.
+    wide: Vec<u32>
+    /// The part of the name that is looked at, as it is compared, and the bonus of each character.
+    text: Vec<u32>
+    bonus: Vec<u8>
+    /// Per letter typed, where it can be at the earliest.
+    earliest: Vec<u64>
+    cells: Vec<u32>
+    /// For the way back: how each cell was reached, and where the row of each letter starts.
+    steps: Vec<u8>
+    rows: Vec<u64>
+    found: Vec<u64>
+}
+
+/// A matcher for paths, or for other names, in which `,`, `:`, `;` and `|` separate words too.
+pub fn Matcher.new(paths: bool) -> Matcher {
+    let kinds: [u8; 128] = [0; 128]
+    for c in 0u64..128 { kinds[c] = ascii_kind(c.to_u32(), paths) }
+    let white = if paths { BOUNDARY } else { BOUNDARY + 2 }
+    let bonuses: [u8; 64] = [0; 64]
+    for before in 0..KINDS {
+        for kind in 0..KINDS { bonuses[before * 8 + kind] = bonus_of(before.to_u8(), kind.to_u8(), white).to_u8() }
+    }
+    Matcher {
+        kinds, bonuses, top: white, before: if paths { DELIMITER } else { SPACE },
+        wide: [], text: [], bonus: [], earliest: [], cells: [], steps: [], rows: [], found: [],
+    }
+}
+
+priv fn bonus_of(before: u8, kind: u8, white: u32) -> u32 {
+    if kind > DELIMITER {
+        if before == SPACE { return white }
+        if before == DELIMITER { return BOUNDARY + 1 }
+        if before == OTHER { return BOUNDARY }
+    }
+    if before == SMALL && kind == CAPITAL { return HUMP }
+    if before != NUMBER && kind == NUMBER { return HUMP }
+    if kind == SPACE { return white }
+    if kind == OTHER { return BOUNDARY }
+    0
+}
+
+/// What no name scores more than.
+fn Matcher.most(m: Matcher, p: Pattern) -> u32 {
+    let bonus = std.num.max(m.top, BOUNDARY + 1)
+    let sum: u32 = 0
+    for atom in p.atoms {
+        let count = atom.letters.len().to_u32()
+        sum += count * (MATCH + bonus) + (FIRST_COUNTS - 1) * bonus
+    }
+    sum
+}
+
+/// How well `name` fits, or nothing if it doesn't hold what was typed.
+pub fn Matcher.score(mut m: Matcher, p: Pattern, name: str) -> Option<u32> {
+    m.run(p, name, false)
+}
+
+/// The bytes at which the characters of `name` that match start, in order and each once.
+pub fn Matcher.marks(mut m: Matcher, p: Pattern, name: str) -> Vec<u64> {
+    m.found.clear()
+    if m.run(p, name, true) is .None { return [] }
+    let found = std.mem.take(mut m.found)
+    found.sort()
+    found.dedup()
+    let marks: Vec<u64> = Vec.with_capacity<u64>(found.len())
+    let at: u64 = 0
+    let count: u64 = 0
+    for place in found {
+        while count < place {
+            at += std.text.decode_char(name, at).len
+            count += 1
+        }
+        marks.push(at)
+    }
+    marks
+}
+
+priv fn Matcher.run(mut m: Matcher, p: Pattern, name: str, keep: bool) -> Option<u32> {
+    let ascii = name.is_ascii()
+    if !ascii {
+        m.wide.clear()
+        let at: u64 = 0
+        while at < name.len() {
+            let next = std.text.decode_char(name, at)
+            let c: u32 = next.c
+            m.wide.push(c)
+            at += next.len
+        }
+    }
+    let sum: u32 = 0
+    for atom in p.atoms {
+        let score = if ascii { m.in_ascii(atom, name, keep) } else { m.in_wide(atom, keep) }
+        let .Some(points) = score else { return .None }
+        sum += points
+    }
+    .Some(sum)
+}
+
+/// The score of one part in a name of ASCII.
+@overflow(wrap)
+priv fn Matcher.in_ascii(mut m: Matcher, atom: Atom, name: [u8], keep: bool) -> Option<u32> {
+    let letters: [u32] = atom.letters
+    let count = letters.len()
+    if count > name.len() || !atom.ascii { return .None }
+    let any_case = atom.any_case
+    let start: u64 = 0
+    let first = letters[0]
+    while start < name.len() && folded(name[start], any_case) != first { start += 1 }
+    if start == name.len() { return .None }
+    let after = start + 1
+    for k in 1..count {
+        let c = letters[k]
+        while after < name.len() && folded(name[after], any_case) != c { after += 1 }
+        if after == name.len() { return .None }
+        after += 1
+    }
+    if count == 1 && name.len() > 1 { return m.one_in_ascii(first, name, start, any_case, keep) }
+    let end = name.len()
+    let last = letters[count - 1]
+    while end > after && folded(name[end - 1], any_case) != last { end -= 1 }
+
+    m.text.clear()
+    m.bonus.clear()
+    let before = if start == 0 { m.before } else { m.kinds[name[start - 1].to_u64()] }
+    for i in start..end {
+        let c = name[i]
+        let kind = m.kinds[c.to_u64()]
+        m.text.push(folded(c, any_case))
+        m.bonus.push(m.bonuses[before.to_u64() * 8 + kind.to_u64()])
+        before = kind
+    }
+    let size = end - start
+    if count == size { return .Some(m.score_at(letters, start, 0, size, keep)) }
+    if too_much(size, count, 1) {
+        return .Some(m.shortest(letters, start, after - start, keep))
+    }
+    m.best(letters, start, keep)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn folded(c: u8, any_case: bool) -> u32 {
+    if any_case && c >= 65 && c <= 90 { (c + 32).to_u32() } else { c.to_u32() }
+}
+
+/// The score of a single letter, which is looked for from `start` on.
+priv fn Matcher.one_in_ascii(mut m: Matcher, letter: u32, name: [u8], start: u64, any_case: bool, keep: bool) -> Option<u32> {
+    let best: u32 = 0
+    let place: u64 = 0
+    for i in start..name.len() {
+        if folded(name[i], any_case) != letter { continue }
+        let before = if i == 0 { m.before } else { m.kinds[name[i - 1].to_u64()] }
+        let bonus = m.bonuses[before.to_u64() * 8 + m.kinds[name[i].to_u64()].to_u64()].to_u32()
+        let score = bonus * FIRST_COUNTS + MATCH
+        if score > best {
+            best = score
+            place = i
+            if bonus >= m.top { break }
+        }
+    }
+    if keep { m.found.push(place) }
+    .Some(best)
+}
+
+/// The score of one part in the name whose characters are in `m.wide`.
+priv fn Matcher.in_wide(mut m: Matcher, atom: Atom, keep: bool) -> Option<u32> {
+    let letters: [u32] = atom.letters
+    let count = letters.len()
+    let all = m.wide.len()
+    if count > all { return .None }
+    let start: u64 = 0
+    let end = all
+    if count < all {
+        while start <= all - count && !m.is_at(start, letters[0], atom) { start += 1 }
+        if start > all - count { return .None }
+        if count == 1 { return .Some(m.one_in_wide(letters[0], atom, start, keep)) }
+        while end > start + 1 && !m.is_at(end - 1, letters[count - 1], atom) { end -= 1 }
+        if end == start + 1 || end - start < count { return .None }
+    }
+    let size = end - start
+    if count == size {
+        for i in 0..count {
+            if !m.is_at(start + i, letters[i], atom) { return .None }
+        }
+        m.take_wide(atom, start, end)
+        return .Some(m.score_at(letters, start, 0, size, keep))
+    }
+    if too_much(size, count, 4) {
+        let k: u64 = 1
+        let after = start + 1
+        while k < count && after < all {
+            if m.is_at(after, letters[k], atom) { k += 1 }
+            after += 1
+        }
+        if k < count { return .None }
+        m.take_wide(atom, start, after)
+        return .Some(m.shortest(letters, start, after - start, keep))
+    }
+    m.take_wide(atom, start, end)
+    m.best(letters, start, keep)
+}
+
+/// Whether the character at `i` of the name reads as `letter`.
+priv fn Matcher.is_at(m: Matcher, i: u64, letter: u32, atom: Atom) -> bool {
+    let c = m.wide[i]
+    if atom.any_marks { c = plain(c) }
+    if atom.any_case { c = small(c) }
+    c == letter
+}
+
+priv fn Matcher.kind_of(m: Matcher, c: u32) -> u8 {
+    if c < 128 { m.kinds[c.to_u64()] } else { wide_kind(c) }
+}
+
+/// Takes the characters from `start` to `end` as the part that is looked at.
+priv fn Matcher.take_wide(mut m: Matcher, atom: Atom, start: u64, end: u64) {
+    m.text.clear()
+    m.bonus.clear()
+    let before = if start == 0 { m.before } else { m.kind_of(m.wide[start - 1]) }
+    for i in start..end {
+        let c = m.wide[i]
+        let kind = m.kind_of(c)
+        m.text.push(as_compared(c, kind, atom))
+        m.bonus.push(m.bonuses[before.to_u64() * 8 + kind.to_u64()])
+        before = kind
+    }
+}
+
+/// `c` without its case and marks as far as `atom` allows. A small letter that has a plainer form,
+/// as `ς` has `σ`, stays what it is when marks count.
+priv fn as_compared(c: u32, kind: u8, atom: Atom) -> u32 {
+    if c < 128 { return if atom.any_case && kind == CAPITAL { c + 32 } else { c } }
+    let bare = if atom.any_marks { plain(c) } else { c }
+    if atom.any_case && (kind == CAPITAL || atom.any_marks) { small(bare) } else { bare }
+}
+
+/// The score of a single letter from `start` on in the name in `m.wide`.
+priv fn Matcher.one_in_wide(mut m: Matcher, letter: u32, atom: Atom, start: u64, keep: bool) -> u32 {
+    let best: u32 = 0
+    let place = start
+    let before = if start == 0 { m.before } else { m.kind_of(m.wide[start - 1]) }
+    for i in start..m.wide.len() {
+        let c = m.wide[i]
+        let kind = m.kind_of(c)
+        if as_compared(c, kind, atom) != letter { continue }
+        // Only the places of the letter itself are compared, not what stands between them.
+        let bonus = m.bonuses[before.to_u64() * 8 + kind.to_u64()].to_u32()
+        before = kind
+        let score = bonus * FIRST_COUNTS + MATCH
+        if score > best {
+            best = score
+            place = i
+            if bonus >= m.top { break }
+        }
+    }
+    if keep { m.found.push(place) }
+    best
+}
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Whether the best place takes too much memory to find, for characters of `width` bytes.
+priv fn too_much(size: u64, count: u64, width: u64) -> bool {
+    if size * count > MOST_CELLS || size > 65535 || count > LONGEST_TYPED { return true }
+    let columns = size + 1 - count
+    let rows = round_up((width + 1) * size, 2) + 2 * count
+    round_up(rows, 8) + 8 * columns + columns * count > MOST_BYTES
+}
+
+/// The score of the letters in the part from `from` to `to`, each taken where it comes first.
+/// `start` is where the part begins in the name.
+@overflow(wrap)
+priv fn Matcher.score_at(mut m: Matcher, letters: [u32], start: u64, from: u64, to: u64, keep: bool) -> u32 {
+    let count = letters.len()
+    if keep { m.found.push(start + from) }
+    let first = m.bonus[from].to_u32()
+    let score = MATCH + first * FIRST_COUNTS
+    let k: u64 = 1
+    let letter = if count > 1 { letters[1] } else { letters[0] }
+    let in_gap = false
+    let in_row = true
+    for i in from + 1..to {
+        if m.text[i] == letter {
+            if keep { m.found.push(start + i) }
+            let bonus = m.bonus[i].to_u32()
+            if in_row {
+                if bonus >= BOUNDARY && bonus > first { first = bonus }
+                bonus = std.num.max(std.num.max(bonus, first), NEXT_TO)
+            } else {
+                first = bonus
+            }
+            score += MATCH + bonus
+            in_gap = false
+            in_row = true
+            k += 1
+            if k < count { letter = letters[k] }
+        } else {
+            let less = if in_gap { GAP_MORE } else { GAP_START }
+            score = if score > less { score - less } else { 0 }
+            in_gap = true
+            in_row = false
+        }
+    }
+    score
+}
+
+/// The score of a place that is found quickly: the first end, and from there back to the last start.
+priv fn Matcher.shortest(mut m: Matcher, letters: [u32], start: u64, to: u64, keep: bool) -> u32 {
+    let k = letters.len()
+    let from = to
+    while k > 0 && from > 0 {
+        from -= 1
+        if m.text[from] == letters[k - 1] { k -= 1 }
+    }
+    m.score_at(letters, start, from, to, keep)
+}
+
+/// The score of the best place for the letters, of which there are two or more, in the part.
+/// Row by row, one per letter, each cell holds the best score with the letter at that character.
+@overflow(wrap)
+priv fn Matcher.best(mut m: Matcher, letters: [u32], start: u64, keep: bool) -> Option<u32> {
+    let count = letters.len()
+    let size = m.text.len()
+    m.earliest.clear()
+    for i in 0..size {
+        if m.text[i] == letters[m.earliest.len()] {
+            m.earliest.push(i)
+            if m.earliest.len() == count { break }
+        }
+    }
+    if m.earliest.len() < count { return .None }
+    let columns = size + 1 - count
+    if m.cells.len() < columns { m.cells = Vec.filled(columns * 2, NO_CELL) }
+    if keep {
+        m.rows.clear()
+        let room = columns * count
+        if m.steps.len() < room { m.steps.resize_u8(room, 0) }
+    }
+    let base: u64 = 0
+    for k in 0..count - 1 {
+        if keep { m.rows.push(base) }
+        if k == 0 { m.first_row(letters, columns, keep) } else { m.next_row(letters, k, columns, base, keep) }
+        base += columns + k - m.earliest[k]
+    }
+    let last = m.earliest[count - 1]
+    let best: u32 = 0
+    let place: u64 = 0
+    for column in last + 1 - count..columns {
+        let score = m.cells[column] >> 16
+        if score >= best {
+            best = score
+            place = column
+        }
+    }
+    if keep { m.way_back(start, count, place) }
+    .Some(best)
+}
+
+/// The best score with the letter somewhere before, and whether it was at the character before.
+@inline(always)
+@overflow(wrap)
+priv fn apart(before: u32, score: u32) -> (u32, u8) {
+    let from_match = if score > GAP_START { score - GAP_START } else { 0 }
+    let from_gap = if before > GAP_MORE { before - GAP_MORE } else { 0 }
+    if from_match > from_gap { (from_match, 1) } else { (from_gap, 0) }
+}
+
+/// The cell for a letter with this bonus, after the cell of the letter before one character back.
+@inline(always)
+@overflow(wrap)
+priv fn cell_after(gap: u32, bonus: u32, cell: u32) -> u32 {
+    if cell == NO_CELL { return ((gap + bonus + MATCH) << 16) | (bonus << 8) }
+    let run = std.num.max((cell >> 8) & 255, NEXT_TO)
+    if bonus >= BOUNDARY && bonus > run { run = bonus }
+    let next_to = (cell >> 16) + std.num.max(run, bonus)
+    let alone = gap + bonus
+    if next_to > alone { ((next_to + MATCH) << 16) | (run << 8) | 1 } else { ((alone + MATCH) << 16) | (bonus << 8) }
+}
+
+@overflow(wrap)
+priv fn Matcher.first_row(mut m: Matcher, letters: [u32], columns: u64, keep: bool) {
+    let letter = letters[0]
+    let next = letters[1]
+    let from = m.earliest[1] - 1
+    let gap: u32 = 0
+    let score: u32 = 0
+    for i in 0..columns {
+        let (now, came) = apart(gap, score)
+        let cell = NO_CELL
+        if m.text[i] == letter {
+            let bonus = m.bonus[i].to_u32()
+            cell = ((bonus * FIRST_COUNTS + MATCH) << 16) | (bonus << 8)
+        }
+        if i >= from {
+            m.cells[i] = if m.text[i + 1] == next { cell_after(now, m.bonus[i + 1].to_u32(), cell) } else { NO_CELL }
+        }
+        if keep { m.steps[i] = came | ((cell & 1).to_u8() << 1) }
+        gap = now
+        score = cell >> 16
+    }
+}
+
+@overflow(wrap)
+priv fn Matcher.next_row(mut m: Matcher, letters: [u32], k: u64, columns: u64, base: u64, keep: bool) {
+    let next = letters[k + 1]
+    let start = m.earliest[k]
+    let from = m.earliest[k + 1] - 1
+    let gap: u32 = 0
+    let score: u32 = 0
+    for i in start..columns + k {
+        let (now, came) = apart(gap, score)
+        let cell = m.cells[i - k]
+        if i >= from {
+            m.cells[i - k] = if m.text[i + 1] == next { cell_after(now, m.bonus[i + 1].to_u32(), cell) } else { NO_CELL }
+        }
+        if keep { m.steps[base + i - start] = came | ((cell & 1).to_u8() << 1) }
+        gap = now
+        score = cell >> 16
+    }
+}
+
+/// Follows the cells from the last letter, in `column`, back to the first and notes the characters.
+priv fn Matcher.way_back(mut m: Matcher, start: u64, count: u64, column: u64) {
+    let at = column + count - 1
+    m.found.push(start + at)
+    let matched = (m.cells[column] & 1) == 1
+    let k = count - 1
+    loop {
+        // `at` is where the letter `k` stands or, in a gap, a character after the letter before it.
+        at -= 1
+        if matched { m.found.push(start + at) }
+        let step = m.steps[m.rows[k - 1] + at - m.earliest[k - 1]]
+        let was = if matched { (step >> 1) & 1 } else { step & 1 }
+        if matched {
+            k -= 1
+            if k == 0 { break }
+        }
+        matched = was == 1
+    }
+}

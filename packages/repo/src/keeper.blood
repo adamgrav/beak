@@ -1,0 +1,214 @@
+/// Keeps windows on disk from one run to the next.
+///
+/// Every run of the app keeps its windows in a folder of its own, which it holds locked. A folder
+/// that nobody holds is of a run that ended, and the next one takes its windows over.
+namespace repo
+
+/// How long after something happened the window is kept as it is then, in nanoseconds.
+pub const KEEP_AFTER_NS: u64 = 700_000_000
+
+/// A window of a run that ended.
+@derive(Eq)
+pub struct Ended {
+    pub kept: Kept
+    priv file: str
+}
+
+/// The folder of this run, and the lock on it. Files are written by [[write_kept]], which has to run
+/// with `jobs` on another thread, one after the other.
+pub linear struct Keeper {
+    pub jobs: std.sync.Channel<KeepJob>
+    priv dir: str
+    priv lock: std.os.Fd
+}
+
+pub linear enum KeepJob {
+    Write { file: str, kept: Kept }
+    Remove { file: str }
+    /// Says whether everything before it since the last such question worked.
+    Reached { done: std.sync.Sink<bool> }
+}
+
+/// Starts keeping windows in the folder `state`, and returns those of runs that ended, the one used
+/// last at the end. If it fails, windows are not kept, and quitting has to ask about unsaved text.
+pub fn Keeper.begin(state: str) -> (Keeper, Vec<Ended>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let all = "$state/windows"
+    make_private(all)?
+    // One at a time, so that nobody takes a folder for abandoned that is being made.
+    let turn = lock_file(all)?
+    defer std.sys.Fs.close_quiet(move turn)
+    io(try std.sys.Fs.lock(turn, .Exclusive))?
+    let found: Vec<Ended> = []
+    for entry in io(try std.sys.Fs.list(all))? {
+        if entry.kind is .Dir { take_over("$all/${entry.name}", mut found)? }
+    }
+    found.sort_by { a, b => a.kept.used.cmp(b.kept.used) }
+    let dir = "$all/${now_ms()}-${std.sys.Process.pid()}"
+    make_private(dir)?
+    let lock = lock_file(dir)?
+    if (try std.sys.Fs.lock(lock, .Exclusive)) is .Err(e) {
+        std.sys.Fs.close_quiet(move lock)
+        fail Fault.io(e)
+    }
+    (Keeper { jobs: std.sync.Channel.unbounded(), dir, lock }, found)
+}
+
+priv fn lock_file(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
+    io(try std.sys.Fs.open("$dir/lock", .ReadWriteCreate))?
+}
+
+/// Adds the windows in `dir` to `found`, unless a run that goes on holds it.
+priv fn take_over(dir: str, mut found: Vec<Ended>) needs { std.sys.Fs } fails { Fault } {
+    let lock = lock_file(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        e => fail Fault.io(e)
+    }
+    let any = false
+    for entry in io(try std.sys.Fs.list(dir))? {
+        if !entry.name.ends_with(".json") { continue }
+        any = true
+        let file = "$dir/${entry.name}"
+        // Perhaps of a later version: that one may still want it.
+        let text = std.sys.Fs.read_text(file) ?? continue
+        let kept = std.json.decode<Kept>(text) ?? continue
+        found.push(Ended { kept, file })
+    }
+    if !any { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+/// Makes `found` the window `key` of this run.
+pub fn Keeper.claim(k: Keeper, move found: Ended, key: str) -> Kept needs { std.sys.Fs } {
+    let Ended { kept, file } = move found
+    // If it can't be moved, the window is written anew, and comes back twice next time.
+    let _ = try std.sys.Fs.rename(file, k.file(key))
+    kept
+}
+
+fn Keeper.file(k: Keeper, key: str) -> str { "${k.dir}/$key.json" }
+
+/// Whether it can be brought back: there is unsaved text, or its folder or files are there.
+pub fn Ended.is_useful(f: Ended) -> bool needs { std.sys.Fs } {
+    let k = f.kept
+    if !k.drafts.is_empty() || (!k.root.is_empty() && is_there(k.root)) { return true }
+    for t in k.tabs {
+        let path = std.path.join(k.root, t.path)
+        if !path.is_empty() && is_there(path) { return true }
+    }
+    false
+}
+
+pub fn Ended.forget(move f: Ended) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(f.file) }
+
+/// Puts the small windows after the ones that they belong to. Without that one, they are no longer
+/// small.
+pub fn sort_ended(mut found: Vec<Ended>) {
+    let full: Vec<u64> = []
+    for f in found { if !f.kept.is_small() { full.push(f.kept.id) } }
+    for i in 0..found.len() {
+        if found[i].kept.owner is .Some(id) && !full.contains(id) { found[i].kept.owner = .None }
+    }
+    found.sort_by { a, b => rank(a).cmp(rank(b)) }
+}
+
+priv fn rank(f: Ended) -> u8 { if f.kept.is_small() { 1 } else { 0 } }
+
+/// Writes and removes files until [[Keeper.end]], one thing after the other.
+pub fn write_kept(jobs: std.sync.Channel<KeepJob>) needs { std.sys.Fs } {
+    let (fine, open) = (true, true)
+    while open {
+        match move (try jobs.recv()) {
+            .Ok(.Write { file, kept }) => if (try put_whole(file, std.json.encode(kept), true)) is .Err(_) { fine = false }
+            .Ok(.Remove { file }) => { let _ = try std.sys.Fs.remove(file) }
+            .Ok(.Reached { done }) => {
+                // Nobody may wait for it.
+                let _ = done.send(fine)
+                std.sync.Sink.release(move done)
+                fine = true
+            }
+            .Err(_) => open = false
+        }
+    }
+}
+
+priv fn KeepJob.refuse(move job: KeepJob) {
+    match move job {
+        .Reached { done } => std.sync.Sink.release(move done)
+        .Write { .. } | .Remove { .. } => {}
+    }
+}
+
+priv fn Keeper.give(k: Keeper, move job: KeepJob) -> bool {
+    match move k.jobs.send(move job) {
+        .Ok(_) => true
+        .Err(.Full { item }) => {
+            item.refuse()
+            false
+        }
+        .Err(.Closed { item }) => {
+            item.refuse()
+            false
+        }
+    }
+}
+
+/// Waits until all that was given to it so far is on disk. Says whether that worked.
+priv fn Keeper.settled(k: Keeper) -> bool {
+    let answer: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let given = k.give(.Reached { done: answer.sink() })
+    let fine = given && (answer.recv() ?? false)
+    std.sync.Channel.release(move answer)
+    fine
+}
+
+/// Ends [[write_kept]] once it has done what it was given.
+pub fn Keeper.end(k: Keeper) { k.jobs.close() }
+
+pub fn Keeper.release(move k: Keeper) needs { std.sys.Fs } {
+    let Keeper { jobs, dir: _, lock } = move k
+    jobs.close_drain() { move job => job.refuse() }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// What a window knows of how it is kept. It is part of its state.
+@derive(Eq)
+pub struct Keeping {
+    /// What the window is called in this run.
+    pub key: str
+    /// When the window was used last, in milliseconds since 1970.
+    pub used: u64 = 0
+    pub frame: Option<Frame> = .None
+    /// As it was kept last.
+    priv last: Kept = Kept {}
+    /// When it is to be looked at again, on the clock that measures time.
+    priv due: Option<u64> = .None
+    priv closed: bool = false
+}
+
+pub fn Keeping.new(key: str) -> Keeping { Keeping { key: key.clone() } }
+
+/// Has the window kept as it is a little after `now`.
+pub fn Keeping.soon(mut w: Keeping, now: u64) { if w.due is .None { w.due = .Some(now + KEEP_AFTER_NS) } }
+
+/// When to call [[Keeping.keep]], if at all.
+pub fn Keeping.due(w: Keeping) -> Option<u64> { w.due }
+
+/// Keeps the window as it is now. Says whether that is certain, if `wait`ed for. When it isn't, it is
+/// tried again when something else happens.
+pub fn Keeping.keep(mut w: Keeping, k: Keeper, kept: Kept, wait: bool) -> bool {
+    w.due = .None
+    if w.closed { return false }
+    if kept == w.last && !wait { return true }
+    let file = k.file(w.key)
+    let given = k.give(if kept.is_empty() { .Remove { file } } else { .Write { file, kept: kept.clone() } })
+    w.last = kept.clone()
+    given && (!wait || k.settled())
+}
+
+/// Forgets the window, which the user closed. The app may end with its last window, so this waits.
+pub fn Keeping.no_more(mut w: Keeping, k: Keeper) {
+    w.closed = true
+    w.due = .None
+    if k.give(.Remove { file: k.file(w.key) }) { let _ = k.settled() }
+}

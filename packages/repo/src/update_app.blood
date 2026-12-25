@@ -1,0 +1,118 @@
+/// The app on disk: whether it is ours, and whether it can be replaced.
+namespace repo
+
+const TEAM: str = "RB42W3E6T3"
+
+/// Which copy of the app this is, and where new ones come from.
+@derive(Eq)
+pub struct Site {
+    /// The program that runs.
+    pub exe: str
+    pub version: str
+    /// Where updates are kept.
+    pub dir: str
+    pub key: str = UPDATE_KEY
+    pub fetch: Fetch
+    /// Whether Apple has to have checked the app.
+    pub notarized: bool = true
+}
+
+/// The site of the program `exe` of version `version`, which keeps its things in `home`.
+pub fn Site.new(exe: str, version: str, home: Home) -> Site {
+    Site { exe: exe.clone(), version: version.clone(), dir: "${home.state}/Updates", fetch: Fetch.live() }
+}
+
+/// What a check found.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// There is nothing newer.
+    Current
+    Newer(Offer)
+    /// There is, but this copy can't be replaced, or shouldn't.
+    ByHand(str)
+}
+
+pub const BUILT_HERE: str = "This copy was not downloaded as a release, so it can\u{2019}t replace itself."
+const NO_PLACE: str = "Beak can\u{2019}t replace itself where it is. Move it to the Applications folder, or download the new version."
+
+/// Runs a program of the system. Fails with what it says if that goes wrong.
+fn tool(program: str, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Fault } {
+    let ran = run(std.sys.Command { args: args.clone(), ..std.sys.command(program) }, .None)?
+    if !ran.ok() {
+        let said = lossy(ran.err.clone()).trim()
+        fail Fault { text: if said.is_empty() { "${folder_name(program)} failed" } else { said } }
+    }
+    ran
+}
+
+/// The app that the program `exe` is in.
+pub fn app_of(exe: str) -> Option<str> {
+    let inside = "/$APP_PROGRAM"
+    if exe.ends_with(".app$inside") { .Some(exe[0..exe.len() - inside.len()].clone()) } else { .None }
+}
+
+/// The app's id and version, as it gives them itself.
+priv fn identity(app: str) -> (str, str) needs { std.sys.Process } fails { Fault } {
+    let ran = tool("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", "$app/Contents/Info.plist"])?
+    try {
+        let doc = std.json.Cursor.new(ran.out)
+        (doc.str_or("CFBundleIdentifier", "")?, doc.str_or("CFBundleShortVersionString", "")?)
+    } catch { std.json.Bad { .. } => fail Fault.new("Cannot read Info.plist") }
+}
+
+/// Checks that `app` is signed by the developer, whole, and with `notarized` also known to Apple.
+/// Returns its version.
+fn verify_app(app: str, notarized: bool) -> str needs { std.sys.Process } fails { Fault } {
+    let (id, version) = identity(app)?
+    if id != BUNDLE_ID { fail Fault.new(NOT_SIGNED) }
+    // The two fields mark certificates of the kind "Developer ID".
+    let rule = "=anchor apple generic and identifier \"$BUNDLE_ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM\"${if notarized { " and notarized" } else { "" }}"
+    let signed = try {
+        let _ = tool("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R$rule", app.clone()])?
+        if notarized { let _ = tool("/usr/sbin/spctl", ["--assess", "--type", "execute", app.clone()])? }
+    }
+    if signed is .Err(_) { fail Fault.new(NOT_SIGNED) }
+    version
+}
+
+/// Whether whoever manages this Mac turned updates off, with `DisableUpdates`.
+priv fn is_turned_off() -> bool needs { std.sys.Process } {
+    [BUNDLE_ID, "/Library/Preferences/$BUNDLE_ID", "/Library/Managed Preferences/$BUNDLE_ID"].any { domain =>
+        match move (try tool("/usr/bin/defaults", ["read", domain.clone(), "DisableUpdates"])) {
+            .Ok(ran) => {
+                let said = lossy(ran.out.clone()).trim()
+                said == "1" || said == "true" || said == "yes"
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+/// Whether another app can be put where `app` is.
+fn is_replaceable(app: str) -> bool needs { FileCalls } {
+    stays(app) && may_write(std.path.parent(app) ?? "") && may_write(app)
+}
+
+/// The app that runs, without links on the way to it. None if it isn't one that updates itself.
+fn installed_app(site: Site) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(exe) = (try std.sys.Fs.resolve(site.exe)) else { return .None }
+    let app = app_of(exe)?
+    let .Ok((id, _)) = (try identity(app)) else { return .None }
+    if id == BUNDLE_ID && !is_turned_off() { .Some(app) } else { .None }
+}
+
+/// Looks for a newer version, and whether this copy can be replaced by it.
+pub fn check_update(site: Site, stop: Stop) -> Verdict needs { Machine, std.sys.Clock } fails { Fault } {
+    let .Some(app) = installed_app(site) else { return .ByHand(BUILT_HERE) }
+    if (try verify_app(app, site.notarized)) is .Err(_) { return .ByHand(BUILT_HERE) }
+    find_update(site, app, stop)?
+}
+
+/// Does that for an `app` that is known to be ours.
+fn find_update(site: Site, app: str, stop: Stop) -> Verdict needs { Machine, std.sys.Clock } fails { Fault } {
+    let .Some(key) = parse_key(site.key) else { fail Fault.new("There is no key to check releases with.") }
+    make_private(site.dir)?
+    sweep(site.dir, app)
+    let .Some(offer) = poll_feed(site.fetch, site.dir, site.version, key, installed_checksum(site), stop)? else { return .Current }
+    if is_replaceable(app) { .Newer(offer) } else { .ByHand(NO_PLACE) }
+}

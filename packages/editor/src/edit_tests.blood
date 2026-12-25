@@ -1,0 +1,388 @@
+namespace editor
+
+priv const NO: ui.Mods = ui.Mods {}
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+priv const CMD: ui.Mods = ui.Mods { cmd: true }
+priv const OPT: ui.Mods = ui.Mods { opt: true }
+priv const CTRL: ui.Mods = ui.Mods { ctrl: true }
+
+/// A text in which `|` is a caret and `[a|` or `|a]` a selection with its caret.
+fn of(marked: str, style: Style = .Code) -> Edit {
+    let text = ""
+    let all: Vec<Caret> = []
+    let open: Option<u64> = .None
+    for ch in marked.chars() {
+        if ch == 91 { open = .Some(text.len()) } else if ch == 93 {
+            all[all.len() - 1].anchor = text.len()
+        } else if ch == 124 {
+            all.push(Caret.over(open ?? text.len(), text.len()))
+            open = .None
+        } else { std.text.push_char(mut text, ch) }
+    }
+    let e = Edit.new(text, style)
+    e.set_carets(Carets { all: move all })
+    e
+}
+
+fn shown(e: Edit) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in e.carets.all {
+        out.push(e.text.slice(at, c.from()))
+        if c.is_empty() { out.push("|") } else if c.is_forward() { out.push("[${e.text.slice(c.from(), c.to())}|") } else { out.push("|${e.text.slice(c.from(), c.to())}]") }
+        at = c.to()
+    }
+    out.push(e.text.slice(at, e.text.len()))
+    out
+}
+
+fn press(mut e: Edit, key: ui.KeyIn, mods: ui.Mods = NO) { let _ = e.key(mut Grid {}, key, mods) }
+fn letter(mut e: Edit, c: str, mods: ui.Mods) { let _ = e.key(mut Grid {}, .Char(c.byte(0).to_u32()), mods) }
+
+fn after_key(marked: str, key: ui.KeyIn, mods: ui.Mods = NO) -> str {
+    let e = of(marked)
+    press(mut e, key, mods)
+    shown(e)
+}
+fn after_ctrl(marked: str, c: str) -> str {
+    let e = of(marked)
+    letter(mut e, c, CTRL)
+    shown(e)
+}
+
+test "arrows go by characters, words and lines" {
+    assert after_key("a|b", .Left) == "|ab"
+    assert after_key("|ab", .Left) == "|ab"
+    assert after_key("ab|\ncd", .Right) == "ab\n|cd"
+    assert after_key("a|👨‍👩‍👧b", .Right) == "a👨‍👩‍👧|b"
+    assert after_key("a👨‍👩‍👧|b", .Left) == "a|👨‍👩‍👧b"
+    assert after_key("one two|", .Left, OPT) == "one |two"
+    assert after_key("one\n\n  |two", .Left, OPT) == "one\n\n|  two"
+    assert after_key("one\n\n|two", .Left, OPT) == "|one\n\ntwo"
+    assert after_key("one|\n\n  two", .Right, OPT) == "one\n\n  two|"
+    assert after_key("one t|wo\nx", .Left, CMD) == "|one two\nx"
+    assert after_key("one t|wo\nx", .Right, CMD) == "one two|\nx"
+    assert after_key("one t|wo\nx", .Right, ui.Mods { cmd: true, shift: true }) == "one t[wo|\nx"
+    assert after_key("a\nb|c\nd", .Up, CMD) == "|a\nbc\nd"
+    assert after_key("a\nb|c\nd", .Down, CMD) == "a\nbc\nd|"
+    assert after_key("a\nb|c\nd", .Up, OPT) == "a\n|bc\nd"
+    assert after_key("a\n|bc\nd", .Up, OPT) == "|a\nbc\nd"
+    assert after_key("a\nbc|\nde", .Down, OPT) == "a\nbc\nde|"
+    assert after_key("a\n  b|c\nd", .Home) == "a\n|  bc\nd"
+    assert after_key("a\nb|c\nd", .End) == "a\nbc|\nd"
+}
+
+test "an arrow lets go of a selection at the end it points to" {
+    assert after_key("a[bc|d", .Left) == "a|bcd"
+    assert after_key("a|bc]d", .Right) == "abc|d"
+    assert after_key("a[bc|d", .Right, OPT) == "abc|d"
+    assert after_key("a[bc|d", .Right, SHIFT) == "a[bcd|"
+    assert after_key("a|bc]d", .Right, SHIFT) == "ab|c]d"
+}
+
+test "up and down keep the column through shorter lines" {
+    let e = of("one tw|o\nx\n\ta long line")
+    press(mut e, .Down)
+    assert shown(e) == "one two\nx|\n\ta long line"
+    press(mut e, .Down)
+    assert shown(e) == "one two\nx\n\ta |long line"
+    press(mut e, .Up)
+    press(mut e, .Up)
+    assert shown(e) == "one tw|o\nx\n\ta long line"
+    press(mut e, .Up)
+    assert shown(e) == "|one two\nx\n\ta long line"
+    let _ = e.key(mut Grid {}, .PageDown, SHIFT, 2)
+    assert shown(e) == "[one two\nx\n|\ta long line"
+    let did = e.key(mut Grid {}, .PageDown, NO, 2)
+    assert did.pages == 1
+}
+
+test "backspace and delete take characters, words and lines" {
+    assert after_key("ab|c", .Backspace) == "a|c"
+    assert after_key("|abc", .Backspace) == "|abc"
+    assert after_key("a\n|b", .Backspace) == "a|b"
+    assert after_key("a👍🏽|", .Backspace) == "a|"
+    assert after_key("ae\u{301}|", .Backspace) == "ae|"
+    assert after_key("a|e\u{301}b", .Delete) == "a|b"
+    assert after_key("one two|", .Backspace, OPT) == "one |"
+    assert after_key("one| two x", .Delete, OPT) == "one| x"
+    assert after_key("x\none two|", .Backspace, CMD) == "x\n|"
+    assert after_key("x\n|one", .Backspace, CMD) == "x\n|one"
+    assert after_key("on|e\nx", .Delete, CMD) == "on|\nx"
+    assert after_key("a[bc|d", .Backspace, OPT) == "a|d"
+    assert after_key("ab|c\nab|", .Backspace) == "a|c\na|"
+    assert after_key("ab||c", .Backspace) == "a|c"
+}
+
+test "Control and a letter do as in Emacs" {
+    assert after_ctrl("x\nab|c", "a") == "x\n|abc"
+    assert after_ctrl("a|bc\nx", "e") == "abc|\nx"
+    assert after_ctrl("a|bc", "b") == "|abc"
+    assert after_ctrl("a|bc", "f") == "ab|c"
+    assert after_ctrl("a|b\ncd", "n") == "ab\nc|d"
+    assert after_ctrl("ab\nc|d", "p") == "a|b\ncd"
+    assert after_ctrl("a|bc", "d") == "a|c"
+    assert after_ctrl("a|bc", "h") == "|bc"
+    assert after_ctrl("a|bc\nd", "k") == "a|\nd"
+    assert after_ctrl("a|\nd", "k") == "a|d"
+    assert after_ctrl("a|b", "o") == "a|\nb"
+    assert after_ctrl("a|bc", "t") == "ba|c"
+    assert after_ctrl("abc|\nd", "t") == "acb|\nd"
+    let e = of("one |two\nx")
+    letter(mut e, "k", CTRL)
+    press(mut e, .Down)
+    letter(mut e, "y", CTRL)
+    assert shown(e) == "one \nxtwo|"
+}
+
+test "typing is one step, and what follows another" {
+    let e = Edit.new("", .Page)
+    for s in ["a", "b", " ", "c"] { e.typed(s) }
+    press(mut e, .Enter)
+    e.typed("d")
+    assert e.text.same("ab c\nd")
+    let _ = e.undo()
+    assert e.text.is_empty() && !e.can_undo()
+    let _ = e.redo()
+    assert shown(e) == "ab c\nd|"
+    press(mut e, .Left)
+    e.typed("x")
+    press(mut e, .Backspace)
+    press(mut e, .Backspace)
+    assert shown(e) == "ab c|d"
+    let _ = e.undo()
+    assert shown(e) == "ab c\nx|d"
+    let _ = e.undo()
+    assert shown(e) == "ab c\n|d"
+    e.typed("y")
+    assert !e.can_redo() && !e.redo()
+}
+
+test "undo gives the selection back" {
+    let e = of("a [word| b [word| c")
+    e.typed("x")
+    e.typed("y")
+    assert shown(e) == "a xy| b xy| c"
+    let _ = e.undo()
+    assert shown(e) == "a [word| b [word| c"
+    let _ = e.redo()
+    assert shown(e) == "a xy| b xy| c"
+}
+
+test "a group is one step" {
+    let e = of("ab|")
+    e.group() { mut e =>
+        e.insert("1")
+        e.group() { mut e => e.insert("2") }
+        e.set_caret(0)
+        e.insert("3")
+        assert !e.undo()
+    }
+    e.typed("4")
+    assert shown(e) == "34|ab12"
+    let _ = e.undo()
+    let _ = e.undo()
+    assert shown(e) == "ab|"
+    let _ = e.redo()
+    assert shown(e) == "3|ab12"
+    e.group() { mut e => e.set_caret(2) }
+    let _ = e.undo()
+    assert shown(e) == "ab|"
+}
+
+test "only so many steps are kept" {
+    let e = Edit.new("")
+    for _ in 0..200u64 { e.insert("x") }
+    let many: u64 = 0
+    while e.undo() { many += 1 }
+    assert many == 128 && e.text.len() == 72
+}
+
+test "carets that meet become one" {
+    let e = of("a|b|c")
+    press(mut e, .Left, CMD)
+    assert shown(e) == "|abc"
+    let e = Edit.new("abcdef")
+    e.set_carets(Carets { all: [Caret.over(3, 1), Caret.over(2, 5)] })
+    assert shown(e) == "a|bcde]f"
+    e.set_carets(Carets { all: [Caret.over(1, 2), Caret.over(2, 3)], main: 1 })
+    assert e.carets().all.len() == 2 && e.range() == (2, 3)
+    e.set_carets(Carets { all: [Caret.at(99), Caret.over(1, 2)] })
+    assert e.caret().focus == 6
+}
+
+test "more carets go to the same text and beside" {
+    let e = of("fo|o bar foo\nfoo")
+    assert e.add_next() && shown(e) == "[foo| bar foo\nfoo"
+    assert e.add_next() && e.add_next()
+    assert shown(e) == "[foo| bar [foo|\n[foo|"
+    assert !e.add_next()
+    e.typed("x")
+    assert shown(e) == "x| bar x|\nx|"
+    let e = of("foo x foo [foo|")
+    assert e.add_next()
+    assert shown(e) == "[foo| x foo [foo|"
+    let e = of("ab x a|b yab")
+    e.select_same()
+    e.typed("c")
+    assert e.text.same("c x c yc")
+    let _ = e.undo()
+    assert e.text.same("ab x ab yab")
+    let e = of("aéb|c\nxy\nabcd")
+    assert e.add_beside(true) && e.add_beside(true) && !e.add_beside(true)
+    assert shown(e) == "aéb|c\nxy|\nab|cd"
+    let did = e.key(mut Grid {}, .Escape, NO)
+    assert !did.leave && shown(e) == "aéb|c\nxy\nabcd"
+    assert e.key(mut Grid {}, .Escape, NO).leave
+}
+
+test "copies, cuts and pastes at every caret" {
+    let e = of("[ab| cd [ef|")
+    assert e.copied() == .Some("ab\nef")
+    e.paste("1\n2")
+    assert shown(e) == "1| cd 2|"
+    e.paste("x\r\ny\r\nz")
+    assert e.text.same("1x\ny\nz cd 2x\ny\nz")
+    let e = of("a|b")
+    assert e.copied() is .None && e.cut() is .None
+    let e = of("a[b|")
+    let did = e.key(mut Grid {}, .Char(120), CMD)
+    assert did.copy == .Some("b") && e.text.same("a")
+    assert e.key(mut Grid {}, .Char(118), CMD).paste
+    let line = Edit.new("ab", .Line)
+    line.paste("x\r\ny")
+    assert line.text.same("xyab")
+}
+
+test "Tab goes to the next stop or takes lines further in" {
+    assert after_key("ab|c", .Tab) == "ab  |c"
+    assert after_key("\t|c", .Tab) == "\t    |c"
+    assert after_key("a|b\ncd|", .Tab) == "a   |b\ncd  |"
+    assert after_key("[ab\nc|d\nx", .Tab) == "[    ab\n    c|d\nx"
+    assert after_key("a[b\n\ncd\n|x", .Tab) == "    a[b\n    \n    cd\n|x"
+    assert after_key("a|b|", .Tab) == "    a|b|"
+    assert after_key("    a[b\n  c|\n\td", .Tab, SHIFT) == "a[b\nc|\n\td"
+    assert after_key("  |  a", .Tab, SHIFT) == "|a"
+    assert after_key("\tx|", .Tab, SHIFT) == "x|"
+    let e = of("|a")
+    e.indent = .Tabs
+    press(mut e, .Tab)
+    assert shown(e) == "\t|a"
+    e.indent = .Spaces(2)
+    press(mut e, .Tab)
+    assert e.text.same("\t  a")
+}
+
+test "Enter keeps the indentation and opens blocks" {
+    assert after_key("  ab|", .Enter) == "  ab\n  |"
+    assert after_key("  a {|", .Enter) == "  a {\n      |"
+    assert after_key("  a { | }", .Enter) == "  a { \n      |\n   }"
+    assert after_key("if x:|", .Enter) == "if x:\n    |"
+    assert after_key("f(|)", .Enter) == "f(\n    |\n)"
+    assert after_key("f(|}", .Enter) == "f(\n    |}"
+    assert after_key("  a|b\n c|", .Enter) == "  a\n  |b\n c\n |"
+    assert after_key("  ab|", .Enter, SHIFT) == "  ab\n|"
+    let e = of(" x|")
+    press(mut e, .Enter)
+    let _ = e.undo()
+    assert shown(e) == " x|"
+    let note = Edit.new("", .Note)
+    assert note.key(mut Grid {}, .Enter, NO).submit
+    assert e.key(mut Grid {}, .Enter, CMD).submit
+}
+
+test "a locked text can be read and not changed" {
+    let e = of("a[bc|d")
+    e.locked = true
+    e.typed("x")
+    for k in [ui.KeyIn.Backspace, .Delete, .Enter, .Tab] { press(mut e, k) }
+    for c in ["k", "d", "h", "o", "t", "y"] { letter(mut e, c, CTRL) }
+    e.paste("x")
+    assert e.cut() == .Some("bc") && shown(e) == "a[bc|d" && e.rev() == 0
+}
+
+test "takes in another text as one step that keeps the caret" {
+    let e = of("one two th|ree")
+    assert e.replace_all("one 2 three") && shown(e) == "one 2 th|ree"
+    assert !e.replace_all("one 2 three")
+    let _ = e.undo()
+    assert shown(e) == "one two th|ree"
+    assert Text.new("a\u{e9}b").difference("a\u{e8}b") == (1, 3, 1, 3)
+    assert Text.new("aa").difference("aaa") == (2, 2, 2, 3)
+    assert Text.new("abc").difference("abxc") == (2, 2, 2, 3)
+}
+
+test "finds text over the ends of lines" {
+    let long = std.text.repeat("some line of text\n", 1000)
+    let t = Text.new("${long}needle\nin hay\n${long}")
+    assert t.find("needle\nin", 0) == .Some(long.len()) && t.find("needle", long.len() + 1) is .None
+    assert t.find("text\nneedle", 0) == .Some(long.len() - 5)
+}
+
+test "pressing twice takes a word and three times a line" {
+    let t = Text.new("one  two\nx")
+    assert t.unit(1, .Word) == (0, 3) && t.unit(3, .Word) == (3, 5) && t.unit(8, .Word) == (5, 8)
+    assert t.unit(5, .Word) == (5, 8) && t.unit(2, .Line) == (0, 9) && t.unit(9, .Line) == (9, 10)
+    assert Text.new("a (b)").unit(2, .Word) == (2, 3)
+}
+
+/// Goes through many edits beside a string and a list of places that are changed the slow way.
+test "does what a string would" (seed: u64) {
+    let r = std.rand.seeded(seed + 77)
+    let e = Edit.new("one two\n\tthree é 漢字\n\nfour", .Page)
+    let model = e.text.all()
+    let steps: Vec<str> = []
+    let copy = Text.new(model)
+    let seen: u64 = 0
+    for _ in 0..600u64 {
+        let what = r.below(10)
+        if what < 3 {
+            let all: Vec<Caret> = []
+            for _ in 0..1 + r.below(4) {
+                let a = r.below(model.len + 1)
+                all.push(if r.below(3) == 0 { Caret.over(a, r.below(model.len + 1)) } else { Caret.at(a) })
+            }
+            let n = all.len()
+            e.set_carets(Carets { all: move all, main: r.below(n) })
+        } else if what < 8 {
+            let with: str = match r.below(5) { 0 => "", 1 => "é", 2 => "a\nb", 3 => "longer text ", _ => "x" }
+            let out = ""
+            let at: u64 = 0
+            for c in e.carets.all {
+                out.push(model[at..c.from()])
+                out.push(with)
+                at = c.to()
+            }
+            out.push(model[at..])
+            steps.push(std.mem.replace(mut model, move out))
+            let was = e.rev()
+            e.insert(with)
+            if e.rev() == was { steps.truncate(steps.len() - 1) }
+        } else {
+            let many = std.num.min(r.below(4), std.num.min(steps.len(), e.undo.len()))
+            let latest = model.clone()
+            for _ in 0..many {
+                assert e.undo()
+                latest = model.clone()
+                model = steps.pop() catch { NotFound => "" }
+            }
+            if many > 0 && r.below(2) == 0 {
+                steps.push(model.clone())
+                assert e.redo()
+                model = move latest
+            }
+        }
+        assert e.text.same(model)
+        let last: u64 = 0
+        for i in 0..e.carets.all.len() {
+            let c = e.carets.all[i]
+            assert model.is_char_boundary(c.anchor) && model.is_char_boundary(c.focus)
+            assert i == 0 || c.from() >= last
+            last = c.to()
+        }
+        // The deltas tell another copy all that it needs.
+        for d in e.since(seen) ?? [] { copy.replace(d.at, d.at + d.removed, std.text.repeat("?", d.inserted)) }
+        seen = e.rev()
+        assert copy.len() == e.text.len()
+    }
+}

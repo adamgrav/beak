@@ -1,0 +1,89 @@
+/// Uses the app the way a person does, through macOS, as a list of steps says. It is no part of the
+/// app that people get.
+namespace beak
+
+/// Steps are lines such as `wait 200` (milliseconds), `click 40 300`, `menu 10 20 125 36` for the right
+/// button and then keys by number, `move X Y`, `drag X Y X Y`, `type text`, `key 53 cmd` with the number of a key, `run title`
+/// of a menu, `shot path` and `quit`.
+pub struct Script {
+    lines: Vec<str> = []
+    at: u64 = 0
+    /// When the next one is due.
+    next: u64 = 0
+}
+
+pub fn Script.read(path: str) -> Script needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let lines: Vec<str> = []
+    for line in text.split_views("\n") { if !line.is_empty() && !line.starts_with("#") { lines.push(line.to_owned()) } }
+    Script { lines }
+}
+
+pub fn Script.due(s: Script) -> Option<u64> { if s.at < s.lines.len() { .Some(s.next) } else { .None } }
+
+/// How long something takes to show, unless the step says so itself.
+priv const SETTLE_NS: u64 = 60_000_000
+
+pub fn World.play(mut w: World, mut r: ui.app.Runner<u32, Msg>) needs { mac.Mac, ui.WindowHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(due) = w.script.due() else { return }
+    if w.ready.is_empty() || now < due { return }
+    let line = w.script.lines[w.script.at].clone()
+    w.script.at += 1
+    w.script.next = now + SETTLE_NS
+    let win = w.front()
+    let host = r.window_handle(win)
+    let gap = line.find(" ") ?? line.len()
+    let what = line[..gap]
+    let rest = line[std.num.min(gap + 1, line.len())..].clone()
+    let n: Vec<f64> = []
+    for word in rest.split_views(" ") { n.push(std.num.parse_f64(word) ?? 0.0) }
+    match what {
+        "wait" => w.script.next = now + (n[0] * 1_000_000.0).to_u64()
+        "click" => { mouse(mut r, win, ui.engine.EV_MOVE, n[0], n[1]); mouse(mut r, win, ui.engine.EV_DOWN, n[0], n[1]); mouse(mut r, win, ui.engine.EV_UP, n[0], n[1]) }
+        "menu" => {
+            mac.press(host, 1, true, n[0], n[1])
+            mac.press(host, 1, false, n[0], n[1])
+            // A menu that is open holds up everything else, these keys included unless they are sent now.
+            for i in 2..n.len() { mac.type_key(host, "", n[i].to_u16(), 0) }
+        }
+        "down" => mouse(mut r, win, ui.engine.EV_DOWN, n[0], n[1])
+        "up" => mouse(mut r, win, ui.engine.EV_UP, n[0], n[1])
+        "move" => mouse(mut r, win, ui.engine.EV_MOVE, n[0], n[1])
+        "drag" => {
+            mouse(mut r, win, ui.engine.EV_DOWN, n[0], n[1])
+            for i in 1..9 {
+                let part = i.to_f64() / 8.0
+                mouse(mut r, win, ui.engine.EV_MOVE, n[0] + (n[2] - n[0]) * part, n[1] + (n[3] - n[1]) * part)
+            }
+            mouse(mut r, win, ui.engine.EV_UP, n[2], n[3])
+        }
+        "type" => for i in 0..rest.len() {
+            let c = rest[i..i + 1].clone()
+            mac.type_key(host, c, key_of(c), if ">?:\"_+(){}<|~!@#$%^&*ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(c) { mac.SHIFT } else { 0 })
+        }
+        "key" => {
+            let mods: u64 = 0
+            if rest.contains("cmd") { mods = mods | mac.CMD }
+            if rest.contains("shift") { mods = mods | mac.SHIFT }
+            if rest.contains("alt") { mods = mods | mac.OPT }
+            if rest.contains("ctrl") { mods = mods | mac.CTRL }
+            mac.type_key(host, if n.len() > 1 { rest.split(" ")[1] } else { "" }, n[0].to_u16(), mods)
+        }
+        "run" => for i in 0..COMMANDS.len() { if COMMANDS[i].title == rest { let _ = mac.choose(i.to_u32() + 1) } }
+        "shot" => { let _ = r.with_window(win) { mut window => let _ = window.screenshot(rest) } }
+        "quit" => r.request_quit()
+        _ => {}
+    }
+}
+
+/// Tells the window about the mouse, at a place in points. This works behind other apps too.
+priv fn mouse(mut r: ui.app.Runner<u32, Msg>, win: u32, kind: u32, x: f64, y: f64) needs { ui.WindowHost } {
+    let _ = r.with_window(win) { mut window => let _ = window.post_event(kind, 0, (x * 16.0).to_i32(), (y * 16.0).to_i32()) }
+}
+
+/// The numbers of the keys of an American keyboard, in order, as macOS has them.
+priv const KEYS: str = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.\0 `"
+priv const SHIFTED: str = "ASDFHGZXCV\0BQWERYT!@#$^%+(&_*)}OU{IP\0LJ\"K:|<?NM>\0 ~"
+
+priv fn key_of(c: str) -> u16 { (KEYS.find(c) ?? SHIFTED.find(c) ?? 0).to_u16() }

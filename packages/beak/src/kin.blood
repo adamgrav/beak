@@ -1,0 +1,256 @@
+/// What the windows of the app know of each other: which one opens what the Finder, the Dock or the
+/// `beak` command hands to the app, and which small windows belong to which.
+///
+/// A small window has tabs and nothing else. It belongs to the window that they were dragged out of,
+/// and a file is open in only one of those that belong together.
+namespace beak
+
+/// What a window is called from one run to the next, and which one it belongs to if it is small.
+@derive(Copy, Eq, Show)
+pub struct Kin { pub id: u64 = 0, pub owner: Option<u64> = .None }
+
+/// The window that this one and the small ones around it belong to.
+pub fn Kin.family(k: Kin) -> u64 { k.owner ?? k.id }
+
+/// What a window asks of another.
+pub enum Note {
+    Open { path: str }
+    /// Goes to the tab of this file, and to a line.
+    Go { path: str, line: Option<u64> }
+    /// Runs the command at this place among all.
+    Command { at: u64 }
+    /// Does this with the file at this path.
+    Tab { act: Act, path: str }
+    Commit { id: str }
+    /// Takes these tabs, of which the one at this path shows.
+    Take { tabs: Vec<Taken>, current: Option<str> }
+    /// Gives its tabs to the window that it belongs to.
+    Return
+    /// The tabs that were to come stay where they are.
+    Stay
+    Close
+    /// A file or folder has another name.
+    Moved { old: str, new: str }
+    /// These went to the Trash.
+    Gone { paths: Vec<str> }
+    /// The tab of this file is in another window now.
+    LetGo { side: u64, path: str }
+}
+
+/// A tab on its way to another window.
+pub struct Taken { pub tab: Buffer, pub disk: str, pub unsaved: Option<str> }
+
+/// Which of the windows on `roots` is to open `path`: the one that shows that folder, or the
+/// innermost folder with that file, or else the one used last.
+pub fn pick(roots: [str], path: str, folder: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..roots.len {
+        let root = roots[i]
+        if root.is_empty() || !(path == root || (!folder && after_move(path, root, "") is .Some(_))) { continue }
+        let deep = std.bytes.count_byte(root, '/')
+        if best is .None || deep >= depth { best = .Some(i); depth = deep }
+    }
+    if best is .None && roots.len > 0 { .Some(roots.len - 1) } else { best }
+}
+
+/// Whether this window has tabs and nothing else, and belongs to another.
+pub fn Window.is_small(s: Window) -> bool { s.kin.owner is .Some(_) }
+
+/// The window that this one belongs to.
+priv fn Window.owner(s: Window, tx: Tx) -> Option<u32> {
+    let id = s.kin.owner?
+    for p in tx.peers { if p.kin.id == id { return .Some(p.key) } }
+    .None
+}
+
+/// Asks this of the window that this one belongs to. Says whether there is one.
+pub fn Window.ask_owner(s: Window, move note: Note, mut tx: Tx) -> bool {
+    let .Some(win) = s.owner(tx) else { return false }
+    tx.wish(.Tell { win, note })
+    true
+}
+
+/// Tells the others that belong together with this one.
+pub fn Window.tell_family(s: Window, note: Note, mut tx: Tx) {
+    let to: Vec<u32> = []
+    for p in tx.peers { if p.key != s.key && p.kin.family() == s.kin.family() { to.push(p.key) } }
+    for win in to { tx.wish(.Tell { win, note: note.clone() }) }
+}
+
+/// The other window that has the file at `path` open, if one does that belongs together with this
+/// one.
+pub fn Window.elsewhere(s: Window, path: str, tx: Tx) -> Option<u32> {
+    if is_untitled(path) { return .None }
+    for p in tx.peers {
+        if p.key != s.key && p.kin.family() == s.kin.family() && p.open.contains(path) { return .Some(p.key) }
+    }
+    .None
+}
+
+/// Goes to that file in the other window, if there is one.
+pub fn Window.go_elsewhere(s: Window, path: str, line: Option<u64>, mut tx: Tx) -> bool {
+    let .Some(win) = s.elsewhere(path, tx) else { return false }
+    tx.wish(.Tell { win, note: .Go { path: path.clone(), line } })
+    true
+}
+
+/// Opens `paths`, each in the window that suits it.
+pub fn Window.open_from_outside(mut s: Window, paths: Vec<str>, mut tx: Tx) needs { Machine } {
+    for path in paths {
+        let folder = is_folder(path)
+        let real = if folder {
+            match (try repo.open(path)) { .Ok((root, _)) => root, .Err(_) => path.clone() }
+        } else {
+            std.sys.Fs.resolve(path) ?? path.clone()
+        }
+        let keys: Vec<u32> = []
+        let roots: Vec<str> = []
+        for p in tx.peers { if p.kin.owner is .None { keys.push(p.key); roots.push(p.root.clone()) } }
+        let there = pick(roots.view_of(), real, folder)
+        if there is .Some(i) && keys[i] != s.key {
+            tx.wish(.Tell { win: keys[i], note: .Open { path: real } })
+        } else {
+            s.open_here(real, mut tx)
+        }
+    }
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.kind is .Dir, .Err(_) => false }
+}
+
+/// Sees to what follows from the other windows once a step is over.
+pub fn Window.settle_kin(mut s: Window, mut tx: Tx) needs { Machine } {
+    if s.kin.owner is .Some(_) && s.owner(tx) is .None {
+        // It gave up what this one belonged to.
+        s.kin.owner = .None
+    }
+    if s.closing && !s.waits_for_small(tx) {
+        s.closing = false
+        s.close_window(mut tx)
+    }
+    let empty = s.pane.open.is_empty() && s.beside.is_empty()
+    if s.is_small() && empty && s.edits.ask is .None && s.leaving is .None { s.give_up(.CloseWindow, mut tx) }
+}
+
+pub fn Window.on_note(mut s: Window, move note: Note, mut tx: Tx) needs { Machine } {
+    match move note {
+        .Open { path } => { s.open_here(path, mut tx); return }
+        .Go { path, line } => {
+            s.use_pane_of(path)
+            s.open_in_window(path, line, true, mut tx)
+        }
+        .Command { at } => s.run_for_other(at, mut tx)
+        .Tab { act, path } => s.on_tab(act, path, mut tx)
+        .Commit { id } => s.go_to_commit(id, mut tx)
+        .Take { tabs, current } => s.take_tabs(move tabs, current, mut tx)
+        .Return => { s.return_tabs(mut tx); return }
+        .Stay => { s.closing = false; return }
+        .Close => { s.close_window(mut tx); return }
+        .Moved { old, new } => { s.follow_move(old, new); return }
+        .LetGo { side, path } => { s.use_pane(side); s.let_go(path); return }
+        .Gone { paths } => {
+            // Text that is not saved is the last there is.
+            let open = s.open_paths()
+            open.retain { p => !s.edits.is_unsaved(p) && paths.any { g => after_move(p, g, "") is .Some(_) } }
+            s.drop_tabs(open)
+            return
+        }
+    }
+    tx.wish(.FocusWindow)
+}
+
+priv fn Window.open_here(mut s: Window, path: str, mut tx: Tx) needs { Machine } {
+    if is_folder(path) {
+        if !s.edits.has_folder() && s.pane.open.is_empty() {
+            s.change_folder(path, mut tx)
+        } else if s.edits.root != path {
+            tx.wish(.Open { folder: .Some(path.clone()), kept: .None })
+            return
+        }
+    } else {
+        let path = path_in(s.edits.root, path)
+        if !s.has(path) && s.go_elsewhere(path, .None, mut tx) { return }
+        s.open(path, .None, true, mut tx)
+    }
+    tx.wish(.FocusWindow)
+}
+
+/// Whether unsaved text in small windows is still to be brought here.
+priv fn Window.waits_for_small(s: Window, tx: Tx) -> bool { tx.peers.any { p => p.kin.owner == .Some(s.kin.id) && !p.unsaved.is_empty() } }
+
+/// Closes the window, after asking about what is not saved in it and those that belong to it.
+pub fn Window.close_window(mut s: Window, mut tx: Tx) needs { Machine } {
+    if s.waits_for_small(tx) {
+        // One question for all is asked here, once they gave their tabs back.
+        s.closing = true
+        let to: Vec<u32> = []
+        for p in tx.peers { if p.kin.owner == .Some(s.kin.id) && !p.unsaved.is_empty() { to.push(p.key) } }
+        for win in to { tx.wish(.Tell { win, note: .Return }) }
+        return
+    }
+    let unsaved = s.edits.unsaved()
+    s.leave(unsaved, .CloseWindow, mut tx)
+}
+
+/// Closes the small windows of this one, which has closed.
+pub fn Window.close_small(s: Window, mut tx: Tx) {
+    let to: Vec<u32> = []
+    for p in tx.peers { if p.kin.owner == .Some(s.kin.id) { to.push(p.key) } }
+    for win in to { tx.wish(.Tell { win, note: .Close }) }
+}
+
+/// Gives the tabs to the window that this one belongs to. Without any, this one closes.
+pub fn Window.return_tabs(mut s: Window, mut tx: Tx) needs { Machine } {
+    let open = s.open_paths()
+    for path in open {
+        if is_untitled(path) { continue }
+        if !tx.peers.any({ p => s.kin.owner == .Some(p.kin.id) && p.unsaved.contains(path) }) { continue }
+        let _ = s.ask_owner(.Stay, mut tx)
+        s.notice("Can’t move back", "$path has other changes in the main window. Save them first.")
+        return
+    }
+    let tabs: Vec<Taken> = []
+    for b in s.pane.open { tabs.push(s.taken(b, mut tx)) }
+    // What is on both sides goes there once.
+    for p in s.beside { for b in p.open { if !s.pane.has(b.path) { tabs.push(s.taken(b, mut tx)) } } }
+    if !s.ask_owner(.Take { tabs, current: s.pane.path() }, mut tx) { return }
+    for path in open { s.edits.forget(path) }
+    // Whatever was asked about them no longer is for this window.
+    s.edits.ask = .None
+    s.drop_tabs(open)
+}
+
+pub fn Window.taken(s: Window, b: Buffer, mut tx: Tx) -> Taken {
+    let unsaved: Option<str> = if s.edits.draft(b.path) is .Some(text) { .Some(text.to_owned()) } else { .None }
+    Taken { tab: b.again(tx.number()), disk: (s.edits.disk(b.path) ?? "").to_owned(), unsaved }
+}
+
+priv fn Window.take_tabs(mut s: Window, move tabs: Vec<Taken>, current: Option<str>, mut tx: Tx) needs { Machine } {
+    if s.screen is .Changes { s.show(.Files, mut tx) }
+    let shown = s.pane.active
+    tabs.drain_with { move t =>
+        let Taken { tab, disk, unsaved } = move t
+        let on = current is .Some(c) && c == tab.path
+        if is_untitled(tab.path) { tab.path = s.free_name() }
+        let path = tab.path.clone()
+        s.edits.opened(path, disk)
+        if unsaved is .Some(text) { s.edits.changed(path, text.clone()) }
+        let at = match s.pane.find(path) { .Some(i) => i, .None => { s.pane.open.push(move tab); s.pane.open.len() - 1 } }
+        if on { shown = at }
+    }
+    s.refresh()
+    s.stale = true
+    s.activate(shown)
+    s.pane.focus()
+}
+
+/// Has the tabs of what was `old` go by its new name.
+pub fn Window.follow_move(mut s: Window, old: str, new: str) {
+    s.edits.moved(old, new)
+    s.move_notes(old, new)
+    for b in mut s.pane.open { if after_move(b.path, old, new) is .Some(path) { b.path = path } }
+    for p in mut s.beside { for b in mut p.open { if after_move(b.path, old, new) is .Some(path) { b.path = path } } }
+    for i in 0..s.recent.len() { if after_move(s.recent[i], old, new) is .Some(path) { s.recent[i] = path } }
+}

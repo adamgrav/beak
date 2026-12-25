@@ -1,0 +1,260 @@
+namespace highlights.tests
+
+fn lang(name: str) -> highlights.Lang { highlights.Lang.from_tag(name) }
+
+/// All spans of a text that is read to its end, a line for each of its own.
+fn all(mut s: highlights.Session) -> str {
+    let out = ""
+    let spans: Vec<highlights.Span> = []
+    for i in 0..s.lines() {
+        if !s.spans(i, mut spans) { out.push("unread ") }
+        out.push(show(spans))
+        out.push("\n")
+    }
+    out
+}
+
+fn fresh(name: str, text: str) -> str {
+    let s = highlights.Session.new(lang(name), text)
+    s.finish()
+    all(mut s)
+}
+
+/// What is left of `text` once `with` comes in place of `removed` bytes at `at`.
+fn changed(text: str, at: u64, removed: u64, with: str) -> str {
+    let out = text[..at].clone()
+    out.push(with)
+    out.push(text[at + removed..])
+    out
+}
+
+test "a session says what one go over the text does" {
+    let text = "/* one\ntwo */ fn a() -> &'static str {\r\n    \"é\" // 日本\n}\n"
+    let rust = lang("rust")
+    let s = highlights.Session.new(rust, text)
+    s.finish()
+    assert s.lines() == 5 && s.len() == text.len() && !s.is_pending()
+    let h = highlights.Highlighter.new()
+    let joined: Vec<highlights.Span> = []
+    let spans: Vec<highlights.Span> = []
+    let starts: [u64; 5] = [0, 7, 40, 59, 61]
+    for i in 0u64..5 {
+        assert s.spans(i, mut spans)
+        for x in spans { joined.push(highlights.Span { at: x.at + starts[i].to_u32(), ..x }) }
+    }
+    assert joined == h.highlight(rust, text)
+}
+
+test "typing something that opens a comment changes what comes after it" {
+    for name in ["rust", "auto"] {
+        let text = std.text.repeat("let a = \"b\";\n", 40)
+        let s = highlights.Session.new(if name == "auto" { highlights.AUTO } else { lang(name) }, text)
+        s.finish()
+        s.edit(13, 0, "/*")
+        assert s.next() == Option.Some(1)
+        let spans: Vec<highlights.Span> = []
+        // What was below stays coloured as it was until it's read again.
+        assert !s.spans(20, mut spans) && !spans.is_empty()
+        assert !s.spans(1, mut spans) && spans.is_empty()
+        assert s.spans(0, mut spans)
+        s.finish()
+        assert s.spans(39, mut spans) && spans == [highlights.Span { at: 0, len: 12, token: highlights.Token.from_name("comment") ?? highlights.NONE }]
+        s.edit(13, 2, "")
+        s.finish()
+        assert s.spans(39, mut spans) && spans.len() > 3
+    }
+}
+
+test "an edit that changes nothing further on is read at once" {
+    let text = std.text.repeat("let a = \"b\";\n", 10_000)
+    let s = highlights.Session.new(lang("rust"), text)
+    s.finish()
+    s.edit(13 * 5000, 0, "x")
+    assert s.step(5040) == (5000, 10_001)
+    assert !s.is_pending()
+}
+
+test "a step reads what is in sight first, and only so much" {
+    let text = std.text.repeat("let a = \"b\";\n", 10_000)
+    for name in ["rust", "auto"] {
+        let s = highlights.Session.new(if name == "auto" { highlights.AUTO } else { lang(name) }, text)
+        assert s.next() == Option.Some(0)
+        assert s.step(50) == (0, 50)
+        assert s.step(50) == (50, 306)
+        assert s.step(50, 10) == (306, 316)
+        assert s.step(50, 1000, 130) == (316, 326)
+        s.finish()
+        assert s.step(50) == (0, 0)
+    }
+}
+
+test "a very long line is read in parts, has no colours, and counts for the next" {
+    for l in [lang("js"), highlights.AUTO] {
+        let long = std.text.repeat("'a' + ", 20_000)
+        let s = highlights.Session.new(l, "a = 1\n$long /*\nb = 2 */ 3")
+        let steps: u64 = 0
+        while s.is_pending() {
+            let _ = s.step(0, 256, 10_000)
+            steps += 1
+        }
+        assert steps > 5
+        let spans: Vec<highlights.Span> = []
+        assert s.spans(0, mut spans) && spans.len() > 0
+        assert s.spans(1, mut spans) && spans.is_empty()
+        assert s.spans(2, mut spans) && spans.len() == 2 && spans[0].len >= 8
+    }
+}
+
+test "line ends that come together or fall apart" {
+    for l in ["rust", "auto"] {
+        let l2 = if l == "auto" { highlights.AUTO } else { lang(l) }
+        for e in [
+            ("a\r\nb", 2u64, 0u64, "x"), ("a\r\nb", 2, 1, ""), ("a\r\nb", 1, 1, ""), ("a\rb\nc", 2, 1, ""),
+            ("a\rb", 2, 0, "\n"), ("a\nb", 1, 0, "\r"), ("a\r", 2, 0, "\n"), ("\n", 0, 0, "\r"),
+            ("a\r\r\nb", 1, 1, ""), ("a\r\n\nb", 2, 1, ""), ("a\r\nb", 0, 4, "\r"), ("", 0, 0, "\r\n"), ("a\r\nb\r", 1, 4, "\r\r\n\n"),
+        ] {
+            let s = highlights.Session.new(l2, e.0)
+            let new = changed(e.0, e.1, e.2, e.3)
+            s.edit(e.1, e.2, e.3)
+            s.finish()
+            let whole = highlights.Session.new(l2, new)
+            whole.finish()
+            assert s.lines() == whole.lines() && s.len() == new.len()
+            assert all(mut s) == all(mut whole)
+        }
+    }
+}
+
+test "after any edits it's as if the text was new" (seed: u64) {
+    let rng = std.rand.seeded(seed + 1)
+    let bits: [str; 20] = ["\"", "'", "/*", "*/", "\n", "\r\n", "\r", "`", "x", " ", "é", "🎉", "{", "}", "<script>", "</script>", "```js\n", "r#\"", "// ", "0x1f"]
+    for name in ["rust", "html", "markdown", "python", "none of them"] {
+        let l = lang(name)
+        let text = ""
+        for _i in 0..60u64 { text.push(bits[rng.below(20)]) }
+        let s = highlights.Session.new(l, text)
+        for _round in 0..12u64 {
+            let edits: Vec<highlights.Change> = []
+            for _i in 0..1 + rng.below(4) {
+                let at = std.text.floor_char_boundary(text, rng.below(text.len() + 1))
+                let to = std.text.floor_char_boundary(text, std.num.min(text.len(), at + rng.below(6)))
+                let with = bits[rng.below(20)]
+                text = changed(text, at, to - at, with)
+                edits.push(highlights.Change { at, removed: to - at, added: with.len() })
+            }
+            s.follow(edits) { from, to => text[from..to].clone() }
+            assert s.len() == text.len()
+            if rng.below(2) == 0 { let _ = s.step(3, 2, 20) } else {
+                s.finish()
+                assert all(mut s) == fresh(name, text)
+            }
+        }
+        s.finish()
+        assert all(mut s) == fresh(name, text)
+    }
+}
+
+test "a text in pieces" {
+    let pieces: [str; 5] = ["/* a\r", "\nb", "", " */ fn\rx", "() {}\n"]
+    for name in ["rust", "none of them"] {
+        let s = highlights.Session.open(lang(name), 21, 5) { i => pieces[i] }
+        assert s.lines() == 4
+        s.finish()
+        assert all(mut s) == fresh(name, "/* a\r\nb */ fn\rx() {}\n")
+    }
+}
+
+test "many small edits don't make the memory grow without end" {
+    let text = std.text.repeat("let a = \"b\";\n", 2000)
+    let s = highlights.Session.new(lang("rust"), text)
+    s.finish()
+    let paste = std.text.repeat("fn b() { 1 }\n", 20_000)
+    for _i in 0..12u64 {
+        s.edit(0, 0, paste)
+        s.finish()
+        s.edit(0, paste.len(), "")
+        s.finish()
+    }
+    assert s.memory() < 4 * 1024 * 1024
+    assert all(mut s) == fresh("rust", text)
+}
+
+test "an edit that can't be of this text loses the session, and nothing else" {
+    let s = highlights.Session.new(lang("rust"), "fn a() {}")
+    s.edit(5, 10, "x")
+    assert s.is_lost() && s.lines() == 0 && !s.is_pending()
+    s.edit(0, 0, "x")
+    let spans: Vec<highlights.Span> = []
+    let _ = s.spans(0, mut spans)
+    assert spans.is_empty() && s.step(10) == (0, 0)
+}
+
+test "plain text needs nothing" {
+    let s = highlights.Session.new(highlights.PLAIN, "a\nb")
+    assert !s.is_pending() && !s.is_lost() && s.memory() == 0
+    s.edit(0, 1, "xyz")
+    assert s.len() == 5 && !s.is_pending()
+}
+
+test "the colours of all lines" {
+    let l = highlights.Lines.of(lang("rust"), "/* one\ntwo */\n\nfn a() {}")
+    assert l.count() == 4
+    assert show(l.line(0)) == "0 6 4" && show(l.line(1)) == "0 6 4"
+    assert l.line(2).len() == 0 && l.line(3).len() > 2 && l.line(4).len() == 0
+}
+
+test "edits put as one" {
+    let edits: Vec<highlights.Change> = [
+        highlights.Change { at: 10, removed: 0, added: 1 }, highlights.Change { at: 11, removed: 0, added: 1 },
+        highlights.Change { at: 3, removed: 2, added: 0 }, highlights.Change { at: 20, removed: 1, added: 1 },
+    ]
+    assert highlights.as_one(edits) == [
+        highlights.Change { at: 3, removed: 2, added: 0 }, highlights.Change { at: 10, removed: 0, added: 2 },
+        highlights.Change { at: 20, removed: 1, added: 1 },
+    ]
+    assert highlights.as_one([highlights.Change { at: 4, removed: 0, added: 0 }]).is_empty()
+}
+
+/// Edits of a text with numbers for letters, made one after another and as one.
+test "edits put as one do the same as one after another" (seed: u64) {
+    let rng = std.rand.seeded(seed + 99)
+    for _round in 0..50u64 {
+        let old: Vec<u64> = [i for i in 0u64..30]
+        let new = old.clone()
+        let next: u64 = 1000
+        let edits: Vec<highlights.Change> = []
+        for _i in 0..rng.below(8) {
+            let at = rng.below(new.len() + 1)
+            let removed = rng.below(std.num.min(5, new.len() - at + 1))
+            let added = rng.below(4)
+            let out = new.view_of()[..at].to_vec()
+            for _k in 0..added {
+                out.push(next)
+                next += 1
+            }
+            out.append_copy(new.view_of()[at + removed..new.len()].to_vec())
+            new = move out
+            edits.push(highlights.Change { at, removed, added })
+        }
+        let made: Vec<u64> = []
+        let from: u64 = 0
+        let last_end: Option<u64> = .None
+        for c in highlights.as_one(edits) {
+            if last_end is .Some(end) { assert c.at > end }
+            made.append_copy(old.view_of()[from..c.at].to_vec())
+            made.append_copy(new.view_of()[made.len()..made.len() + c.added].to_vec())
+            from = c.at + c.removed
+            last_end = .Some(from)
+        }
+        made.append_copy(old.view_of()[from..old.len()].to_vec())
+        assert made == new
+    }
+}
+
+fn kept<T: std.Storable + std.Portable>(move x: T) -> T { x }
+
+test "a session can be kept in a state and handed to a thread" {
+    let s = kept(highlights.Session.new(lang("rust"), "fn a() {}"))
+    s.finish()
+    assert s.lines() == 1 && kept(highlights.Lines.of(lang("rust"), "a")).count() == 1
+}

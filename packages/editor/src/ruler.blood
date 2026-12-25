@@ -1,0 +1,66 @@
+/// How wide text is when it is drawn, asked of the window once for every piece of text. Only the
+/// app's loop can ask it, so what isn't known is guessed and noted, and `settle` then finds out.
+namespace editor
+
+pub struct Ruler {
+    /// The window that the text is drawn in.
+    host: u64 = 0
+    widths: Map<u64, f32> = Map.new()
+    missed: Vec<Missed> = []
+}
+
+priv struct Missed { name: u64, text: str, size: f32, face: u8 }
+
+/// More widths than this are not kept.
+priv const MOST: u64 = 60_000
+
+/// Goes by the fonts of another window from now on, or of the same after they have changed.
+/// `host` is `Window.core.host_handle()`.
+pub fn Ruler.follow(mut r: Ruler, host: u64) {
+    r.host = host
+    r.widths = Map.new()
+    r.missed.clear()
+}
+pub fn Ruler.host(r: Ruler) -> u64 { r.host }
+
+@overflow(wrap)
+priv fn name_of(text: str, font: ui.Font) -> u64 {
+    let h: u64 = ((0xcbf29ce484222325 ^ font.effective_pt().to_bits().to_u64()) * 0x100000001b3 ^ font.face.to_u64()) * 0x9e3779b97f4a7c15
+    let bytes: [u8] = text
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h ^ h >> 29
+}
+
+priv fn guess(text: str, size: f32) -> f32 { std.text.str_width(text).to_f32() * size * 0.6 }
+
+/// The width of `text` in points, or a guess as long as it has not been measured.
+pub fn Ruler.known(r: Ruler, text: str, font: ui.Font) -> f32 { r.widths.lookup(name_of(text, font)) ?? guess(text, font.effective_pt()) }
+
+/// As `known`, but what is not known will be.
+pub fn Ruler.width(mut r: Ruler, text: str, font: ui.Font) -> f32 {
+    if text.is_empty() { return 0.0 }
+    let name = name_of(text, font)
+    if r.widths.lookup(name) is .Some(w) { return w }
+    if r.host != 0 { r.miss(name, "$text", font) }
+    guess(text, font.effective_pt())
+}
+
+priv fn Ruler.miss(mut r: Ruler, name: u64, move text: str, font: ui.Font) {
+    r.missed.push(Missed { name, text: move text, size: font.effective_pt(), face: font.face })
+}
+
+/// Measures what was missed. Says whether there was anything, so that it is worth laying out again.
+pub fn Ruler.settle(mut r: Ruler) -> bool needs { ui.WindowHost } {
+    if r.missed.is_empty() { return false }
+    if r.widths.len() + r.missed.len() > MOST { r.widths = Map.new() }
+    for m in r.missed {
+        if r.widths.contains(m.name) { continue }
+        let w = ui.WindowHost.measure_text(r.host, m.text, m.size, m.face.to_u64(), m.text[..0])
+        r.widths.insert(m.name, if std.f32.is_finite(w) && w > 0.0 { w } else { guess(m.text, m.size) })
+    }
+    r.missed.clear()
+    true
+}
+
+/// How many pieces of text wait to be measured.
+fn Ruler.waits(r: Ruler) -> u64 { r.missed.len() }

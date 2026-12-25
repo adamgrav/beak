@@ -1,0 +1,52 @@
+namespace update_sign
+
+/// A key for tests, with which nothing is ever released.
+fn test_seed() -> std.crypto.Secret<[u8; 32]> {
+    let seed: [u8; 32] = [7; 32]
+    std.crypto.Secret.from_mut(mut seed)
+}
+
+test "numbers versions in order" {
+    assert (sequence("0.1.0") ?? 0) < (sequence("0.1.1") ?? 0)
+    assert (sequence("0.1.99") ?? 0) < (sequence("0.2.0") ?? 0)
+    assert (sequence("0.99.9") ?? 0) < (sequence("1.0.0") ?? 0)
+    for wrong in ["0.0.0", "1.2", "1.2.3.4", "1.2.3-beta", "1.1000.0", ""] { assert sequence(wrong) is .None }
+}
+
+test "the app takes what is signed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("beak-sign")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let version = "0.2.0"
+        std.sys.Fs.write("${dir.path()}/${repo.release_archive(version)}", b"not much of an app")?
+        let offer = offer_of(dir.path(), version)?
+        assert offer.size == 18
+        assert offer.sequence == 2000
+        let seed = test_seed()
+        defer seed.wipe()
+        let text = manifest(offer, seed)?
+        std.sys.Fs.write("${dir.path()}/latest.json", std.bytes.of_str(text))?
+        assert repo.accepts(std.bytes.of_str(text), "0.1.0", seed.ed25519_public())? == .Some(offer)
+        assert (try repo.accepts(std.bytes.of_str(text), "0.1.0", [1; 32])) is .Err(_)
+    }
+}
+
+test "a key survives the form it is kept in" {
+    let seed = test_seed()
+    defer seed.wipe()
+    let again = seed_from(std.bytes.of_str(std.enc.base64_str(seed.expose_bytes(), .Standard)))?
+    let same = again.ed25519_public() == seed.ed25519_public()
+    again.wipe()
+    assert same
+    let short = match move (try seed_from(b"AAAA")) {
+        .Ok(s) => { s.wipe(); false }
+        .Err(_) => true
+    }
+    assert short
+}
+
+test "makes no second key" {
+    may_make_key("")?
+    let refused = try may_make_key(repo.UPDATE_KEY)
+    assert refused is .Err(e) && e.text.starts_with("Beak has a key already")
+}

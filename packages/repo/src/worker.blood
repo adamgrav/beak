@@ -1,0 +1,187 @@
+/// How windows have their folders worked on, away from their own thread.
+namespace repo
+
+/// Where work is given to other threads. One is enough for all windows: [[serve]] has to run with its
+/// `jobs` on some thread meanwhile, and gives each folder threads of its own. Only a view of the
+/// field can go to that thread: `let jobs = desks.jobs`, then `fork { serve(jobs) }`.
+pub linear struct Desks<D> { pub jobs: std.sync.Channel<Job<D>> }
+
+pub linear enum Job<D> {
+    /// Work on this folder until its worker is closed.
+    Open { root: str, git: bool, inbox: std.sync.Channel<Ask>, asks: std.sync.Sink<Ask>, out: Outbox<D> }
+    Sync { root: str, sync: Sync, out: Outbox<D> }
+    Question { question: Question, out: Asker<D> }
+}
+
+pub fn Desks.new<D: Diffed + std.Portable + std.Storable>() -> Desks<D> { Desks { jobs: std.sync.Channel.unbounded() } }
+
+/// Lets [[serve]] end once all workers are closed.
+pub fn Desks.close<D: Diffed + std.Portable + std.Storable>(d: Desks<D>) { d.jobs.close() }
+
+pub fn Desks.release<D: Diffed + std.Portable + std.Storable>(move d: Desks<D>) {
+    let Desks { jobs } = move d
+    jobs.close_drain() { move job => job.refuse() }
+}
+
+/// Does the work, until [[Desks.close]].
+pub fn serve<D: Diffed + std.Portable + std.Storable>(jobs: std.sync.Channel<Job<D>>) needs { Office } {
+    // From here to the thread that does it.
+    let begun: std.sync.Channel<Job<D>> = std.sync.Channel.unbounded()
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let open = true
+        while open {
+            match move (try jobs.recv()) {
+                .Ok(job) => {
+                    give(begun, move job)
+                    running.push_linear(fork { work_next(begun) })
+                }
+                .Err(_) => open = false
+            }
+        }
+        Vec.drain_with(move running) { move task => task.join_ok() }
+    }
+    begun.close_drain() { move job => job.refuse() }
+}
+
+fn work_next<D: Diffed + std.Portable + std.Storable>(begun: std.sync.Channel<Job<D>>) needs { Office } {
+    if move (try begun.recv()) is .Ok(job) { job.work() }
+}
+
+fn Job.refuse<D: Diffed + std.Portable + std.Storable>(move job: Job<D>) {
+    match move job {
+        .Open { inbox, asks, out, .. } => {
+            std.sync.Sink.release(move asks)
+            std.sync.Channel.release(move inbox)
+            out.release()
+        }
+        .Sync { out, .. } => out.release()
+        .Question { out, .. } => out.release()
+    }
+}
+
+fn Job.work<D: Diffed + std.Portable + std.Storable>(move job: Job<D>) needs { Office } {
+    match move job {
+        .Open { root, git, inbox, asks, out } => {
+            let desk = Desk.new(root, git)
+            let ended = std.sync.WaitFlag.new()
+            scope {
+                let watching = fork { desk.watch(asks, ended) }
+                desk.work(inbox, out)
+                ended.notify_all()
+                watching.join_ok()
+                std.sync.Channel.close(inbox)
+            }
+            std.sync.WaitFlag.close(move ended)
+            std.sync.Sink.release(move asks)
+            std.sync.Channel.release(move inbox)
+            out.release()
+        }
+        .Sync { root, sync, out } => {
+            let _ = out.send(synced(root, sync))
+            out.release()
+        }
+        .Question { question, out } => {
+            question.work(out)
+            out.release()
+        }
+    }
+}
+
+/// Works on one folder. It is the window's end, and not part of its state.
+pub linear struct Worker<D> {
+    asks: std.sync.Sink<Ask>
+    answers: std.sync.Channel<Answer<D>>
+    out: Outbox<D>
+    /// What is asked goes here when nobody works on it by themselves.
+    held: Option<Held>
+    root: str
+}
+
+linear struct Held { inbox: std.sync.Channel<Ask>, desk: Desk }
+
+/// Starts to work on `root`, first by reading it. What comes of it is there for
+/// [[Worker.answer]] whenever `wake` wakes.
+pub fn Desks.open<D: Diffed + std.Portable + std.Storable>(d: Desks<D>, root: str, git: bool, wake: Wake) -> Worker<D> {
+    let inbox: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Answer<D>> = std.sync.Channel.unbounded()
+    let out = Outbox { answers: answers.sink(), wake }
+    let worker = Worker { asks: inbox.sink(), answers, out: out.share(), held: .None, root: root.clone() }
+    let asks = inbox.sink()
+    give(d.jobs, .Open { root: root.clone(), git, inbox, asks, out })
+    worker
+}
+
+fn give<D: Diffed + std.Portable + std.Storable>(jobs: std.sync.Channel<Job<D>>, move job: Job<D>) {
+    match move jobs.send(move job) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.refuse()
+        .Err(.Closed { item }) => item.refuse()
+    }
+}
+
+/// One that works when it is told to with [[Worker.deliver]], for tests and simulations.
+pub fn Worker.hold<D: Diffed + std.Portable + std.Storable>(root: str, git: bool, wake: Wake) -> Worker<D> needs { Machine } {
+    let inbox: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Answer<D>> = std.sync.Channel.unbounded()
+    let out = Outbox { answers: answers.sink(), wake }
+    let asks = inbox.sink()
+    Worker { asks, answers, out, held: .Some(Held { inbox, desk: Desk.new(root, git) }), root: root.clone() }
+}
+
+/// Does what was asked for first of a worker that is held, and returns it if it was an [[Op]].
+/// Reads everything again in any case.
+pub fn Worker.deliver<D: Diffed + std.Portable + std.Storable>(w: Worker<D>) -> Option<Op> needs { Machine, Trash, WakePipe, std.tasks.Tasks } {
+    let .Some(held) = w.held else { return .None }
+    let ask: Option<Ask> = match move held.inbox.try_recv() {
+        .Ok(ask) => .Some(ask)
+        .Err(_) => .None
+    }
+    let (did, done): (Option<Op>, Option<Answer<D>>) = match move ask {
+        .Some(.Run { op }) => (.Some(op.clone()), .Some(held.desk.run(op)))
+        .Some(.Sync { sync }) => (.None, .Some(synced(w.root, sync)))
+        _ => (.None, .None)
+    }
+    let _ = w.out.send(held.desk.read())
+    if move done is .Some(answer) { let _ = w.out.send(answer) }
+    did
+}
+
+priv fn Worker.ask<D: Diffed + std.Portable + std.Storable>(w: Worker<D>, move ask: Ask) { let _ = w.asks.send(move ask) }
+
+/// Reads everything again.
+pub fn Worker.read<D: Diffed + std.Portable + std.Storable>(w: Worker<D>) { w.ask(.Read) }
+
+/// Reads everything again after a save, unless the watcher will see to it.
+pub fn Worker.saved<D: Diffed + std.Portable + std.Storable>(w: Worker<D>) { w.ask(.Saved) }
+
+/// Does `op` once all that was asked for before is done.
+pub fn Worker.run<D: Diffed + std.Portable + std.Storable>(w: Worker<D>, move op: Op) { w.ask(.Run { op }) }
+
+/// Does `sync` next to everything else.
+pub fn Worker.sync<D: Diffed + std.Portable + std.Storable>(w: Worker<D>, d: Desks<D>, move sync: Sync) {
+    if w.held is .Some(_) { return w.ask(.Sync { sync }) }
+    give(d.jobs, .Sync { root: w.root.clone(), sync, out: w.out.share() })
+}
+
+/// The next of what came of it, if there is any.
+pub fn Worker.answer<D: Diffed + std.Portable + std.Storable>(w: Worker<D>) -> Option<Answer<D>> {
+    match move w.answers.try_recv() {
+        .Ok(answer) => .Some(answer)
+        .Err(_) => .None
+    }
+}
+
+/// Ends the work after what is being done. What was asked for but not begun is dropped.
+pub fn Worker.close<D: Diffed + std.Portable + std.Storable>(move w: Worker<D>) {
+    let Worker { asks, answers, out, held, root: _ } = move w
+    asks.close()
+    std.sync.Sink.release(move asks)
+    answers.close()
+    std.sync.Channel.release(move answers)
+    out.release()
+    if move held is .Some(h) {
+        let Held { inbox, desk: _ } = move h
+        std.sync.Channel.release(move inbox)
+    }
+}

@@ -1,0 +1,250 @@
+/// Which words of a line changed: one stretch per side, from its first changed word to its last.
+namespace diffs
+
+/// Lines with more UTF-16 units than this get no words marked.
+priv const LONGEST_LINE: u64 = 1000
+/// No word, or a word that the other line doesn't have.
+priv const NO_WORD: u16 = 0xffff
+priv const NO_WAY: i32 = -2
+
+@derive(Copy)
+priv struct Token { from: u16, to: u16 }
+
+/// The furthest way along a diagonal, and the first and last words that went or came on it.
+@derive(Copy)
+priv struct Way { old_at: i32, first_gone: u16, last_gone: u16, first_come: u16, last_come: u16 }
+
+/// What the comparison of two lines needs, kept from one to the next.
+priv struct WordScratch {
+    old: Vec<Token>
+    new: Vec<Token>
+    old_ids: Vec<u16>
+    new_ids: Vec<u16>
+    slots: Vec<u16>
+    firsts: Vec<u16>
+    ways: Vec<Way>
+    /// Lines without their spaces, and where each of them is.
+    stripped: Vec<u16>
+    spans: Vec<(u32, u32)>
+}
+
+priv fn word_scratch() -> WordScratch {
+    WordScratch { old: [], new: [], old_ids: [], new_ids: [], slots: [], firsts: [], ways: [], stripped: [], spans: [] }
+}
+
+/// Spaces as JavaScript has them.
+priv fn is_space(c: u32) -> bool {
+    match c {
+        0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff => true
+        _ => c >= 0x2000 && c <= 0x200a
+    }
+}
+
+/// Letters of words, digits among them. Greek, Cyrillic and others aren't, so each is a word of its own.
+priv fn is_word(c: u32) -> bool {
+    if c < 0x80 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+    c == 0xad || (c >= 0xc0 && c <= 0x2ff && c != 0xd7 && c != 0xf7 && c != 0x2c7 && (c < 0x2d8 || c > 0x2dd))
+        || (c >= 0x1e00 && c <= 0x1eff)
+}
+
+@derive(Copy, Eq)
+priv enum Class { Other, Word, Space }
+
+priv fn class_of(c: u32) -> Class { if is_word(c) { .Word } else if is_space(c) { .Space } else { .Other } }
+
+/// Splits a line into runs of word letters, runs of spaces, and all other characters one by one.
+priv fn tokenize(line: str, mut out: Vec<Token>) {
+    out.clear()
+    let bytes: [u8] = line
+    let last: Class = .Other
+    let i: u64 = 0
+    while i < bytes.len {
+        let from = i
+        let b = bytes[i]
+        let class: Class = .Other
+        if b < 0x80 {
+            i += 1
+            // A break inside a line is one of its own, and one after a return belongs to it.
+            if b == '\r' || b == '\n' {
+                if b == '\r' && i < bytes.len && bytes[i] == '\n' { i += 1 }
+            } else {
+                class = class_of(b.to_u32())
+                if class != .Other {
+                    while i < bytes.len && bytes[i] < 0x80 && bytes[i] != '\r' && bytes[i] != '\n' && class_of(bytes[i].to_u32()) == class { i += 1 }
+                }
+            }
+        } else {
+            let c = std.text.decode_char(line, i)
+            i += c.len
+            class = class_of(c.c)
+        }
+        if class != .Other && class == last {
+            out[out.len() - 1].to = i.to_u16()
+        } else {
+            out.push(Token { from: from.to_u16(), to: i.to_u16() })
+        }
+        last = class
+    }
+}
+
+priv fn too_long(line: str) -> bool {
+    if line.len <= LONGEST_LINE { return false }
+    if line.len > 3 * LONGEST_LINE { return true }
+    let units: u64 = 0
+    let bytes: [u8] = line
+    for b in bytes {
+        if b & 0xc0 != 0x80 { units += if b >= 0xf0 { 2 } else { 1 } }
+    }
+    units > LONGEST_LINE
+}
+
+@inline
+priv fn same(a: [u8], s: Token, b: [u8], t: Token) -> bool {
+    a[s.from.to_u64()..s.to.to_u64()].eq(b[t.from.to_u64()..t.to.to_u64()])
+}
+
+priv fn has(line: [u8], tokens: [Token], from: u64, to: u64, other: [u8], word: Token) -> bool {
+    for i in from..to {
+        if same(line, tokens[i], other, word) { return true }
+    }
+    false
+}
+
+priv const NO_WORDS: Words = Words { from: 0, to: 0 }
+
+priv fn stretch(tokens: [Token], from: u64, to: u64) -> Words {
+    if from >= to { NO_WORDS } else { Words { from: tokens[from].from, to: tokens[to - 1].to } }
+}
+
+/// The parts of two lines that differ.
+pub fn word_diff(old: str, new: str) -> (Words, Words) {
+    let pair = diff_words(old, new, mut word_scratch())
+    (pair.old, pair.new)
+}
+
+priv fn diff_words(old: str, new: str, mut s: WordScratch) -> Pair {
+    if old == new || too_long(old) || too_long(new) { return Pair { old: NO_WORDS, new: NO_WORDS } }
+    tokenize(old, mut s.old)
+    tokenize(new, mut s.new)
+    let a: [u8] = old
+    let b: [u8] = new
+    let from: u64 = 0
+    let (a_to, b_to) = (s.old.len(), s.new.len())
+    while from < a_to && from < b_to && same(a, s.old[from], b, s.new[from]) { from += 1 }
+    while a_to > from && b_to > from && same(a, s.old[a_to - 1], b, s.new[b_to - 1]) {
+        a_to -= 1
+        b_to -= 1
+    }
+    // The search prefers the first of equal words, so an equal end is only left out if its first
+    // word isn't among those in the middle, too.
+    if a_to < s.old.len() {
+        let word = s.old[a_to]
+        if has(a, s.old, from, a_to, a, word) || has(b, s.new, from, b_to, a, word) {
+            a_to = s.old.len()
+            b_to = s.new.len()
+        }
+    }
+    if from == a_to || from == b_to || (a_to - from == 1 && b_to - from == 1) || ends_differ(a, s.old, b, s.new, from, a_to, b_to) {
+        return Pair { old: stretch(s.old, from, a_to), new: stretch(s.new, from, b_to) }
+    }
+    number_words(a, b, from, a_to, b_to, mut s)
+    let way = shortest_way(s.old_ids, s.new_ids, mut s.ways)
+    Pair {
+        old: if way.first_gone == NO_WORD { NO_WORDS } else { stretch(s.old, from + way.first_gone.to_u64(), from + way.last_gone.to_u64() + 1) }
+        new: if way.first_come == NO_WORD { NO_WORDS } else { stretch(s.new, from + way.first_come.to_u64(), from + way.last_come.to_u64() + 1) }
+    }
+}
+
+/// Whether neither line has the other's first or last word: then all of both changed.
+priv fn ends_differ(a: [u8], old: [Token], b: [u8], new: [Token], from: u64, a_to: u64, b_to: u64) -> bool {
+    !has(b, new, from, b_to, a, old[from]) && !has(b, new, from, b_to, a, old[a_to - 1])
+        && !has(a, old, from, a_to, b, new[from]) && !has(a, old, from, a_to, b, new[b_to - 1])
+}
+
+/// Gives equal words the same number. Those only the new line has get `NO_WORD`.
+priv fn number_words(a: [u8], b: [u8], from: u64, a_to: u64, b_to: u64, mut s: WordScratch) {
+    let size: u64 = 16
+    while size < 2 * (a_to - from) { size = size * 2 }
+    s.slots.clear()
+    for _ in 0..size { s.slots.push(NO_WORD) }
+    s.firsts.clear()
+    s.old_ids.clear()
+    s.new_ids.clear()
+    for i in from..a_to {
+        let word = s.old[i]
+        let slot = std.hash.wyhash(a[word.from.to_u64()..word.to.to_u64()], 0) & (size - 1)
+        while s.slots[slot] != NO_WORD && !same(a, s.old[s.firsts[s.slots[slot].to_u64()].to_u64()], a, word) { slot = (slot + 1) & (size - 1) }
+        if s.slots[slot] == NO_WORD {
+            s.slots[slot] = s.firsts.len().to_u16()
+            s.firsts.push(i.to_u16())
+        }
+        s.old_ids.push(s.slots[slot])
+    }
+    for i in from..b_to {
+        let word = s.new[i]
+        let slot = std.hash.wyhash(b[word.from.to_u64()..word.to.to_u64()], 0) & (size - 1)
+        while s.slots[slot] != NO_WORD && !same(a, s.old[s.firsts[s.slots[slot].to_u64()].to_u64()], b, word) { slot = (slot + 1) & (size - 1) }
+        s.new_ids.push(s.slots[slot])
+    }
+}
+
+/// Follows equal words along diagonal `d` and answers how far that is in the new line.
+priv fn Way.follow(mut w: Way, old: [u16], new: [u16], d: i32) -> i32 {
+    let (i, j) = (w.old_at, w.old_at - d)
+    while (j + 1).to_i64() < new.len.to_i64() && (i + 1).to_i64() < old.len.to_i64() && old[(i + 1).to_u64()] == new[(j + 1).to_u64()] {
+        i += 1
+        j += 1
+    }
+    w.old_at = i
+    j
+}
+
+/// Myers' search, greedy from the start: it continues the way that is furthest along the old line,
+/// takes a word away if both are as far, and leaves diagonals that reached an edge.
+priv fn shortest_way(old: [u16], new: [u16], mut ways: Vec<Way>) -> Way {
+    let (old_n, new_n) = (old.len.to_i32(), new.len.to_i32())
+    let none = Way { old_at: NO_WAY, first_gone: NO_WORD, last_gone: NO_WORD, first_come: NO_WORD, last_come: NO_WORD }
+    let first = Way { old_at: -1, ..none }
+    let at = first.follow(old, new, 0)
+    if first.old_at + 1 >= old_n && at + 1 >= new_n { return first }
+    let zero = old_n + new_n + 1
+    ways.clear()
+    for _ in 0..(2 * zero + 1).to_u64() { ways.push(none) }
+    ways[zero.to_u64()] = first
+    let (least, most) = (-zero, zero)
+    for edits in 1..old_n + new_n + 1 {
+        let d = std.num.max(least, -edits)
+        while d <= std.num.min(most, edits) {
+            let i = (d + zero).to_u64()
+            let take = ways[i - 1]
+            ways[i - 1] = none
+            let add = ways[i + 1]
+            let can_add = add.old_at != NO_WAY && add.old_at - d >= 0 && add.old_at - d < new_n
+            let can_take = take.old_at != NO_WAY && take.old_at + 1 < old_n
+            if !can_add && !can_take {
+                ways[i] = none
+                d += 2
+                continue
+            }
+            let way = add
+            if can_add && (!can_take || take.old_at < add.old_at) {
+                let word = (add.old_at - d).to_u16()
+                if way.first_come == NO_WORD { way.first_come = word }
+                way.last_come = word
+            } else {
+                way = take
+                way.old_at += 1
+                let word = way.old_at.to_u16()
+                if way.first_gone == NO_WORD { way.first_gone = word }
+                way.last_gone = word
+            }
+            let j = way.follow(old, new, d)
+            if way.old_at + 1 >= old_n && j + 1 >= new_n { return way }
+            ways[i] = way
+            if way.old_at + 1 >= old_n { most = std.num.min(most, d - 1) }
+            if j + 1 >= new_n { least = std.num.max(least, d + 1) }
+            d += 2
+        }
+    }
+    first
+}

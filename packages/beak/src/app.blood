@@ -1,0 +1,153 @@
+/// All windows of the app, and what they ask of each other.
+namespace beak
+
+pub struct App {
+    /// The one used last comes last.
+    pub windows: Vec<Window>
+    /// The number that the next window or tab goes by.
+    pub next: u64 = 1
+    pub keys: u32 = 0
+    pub dirs: Dirs = Dirs {}
+    /// How each window was seen by the others after the last step, in the same order.
+    peers: Vec<Peer> = []
+}
+
+/// Something that a window asked of the world outside the app.
+pub struct Asked { pub win: u32, pub wish: Wish }
+
+/// `seed` keeps the names of windows apart from those of earlier runs.
+pub fn App.new(seed: u64) -> App { App { windows: [], next: std.num.max(seed, 1) } }
+
+pub fn App.at(a: App, win: u32) -> Option<u64> { a.windows.find_index({ s => s.key == win }) }
+
+/// Opens a window on `folder`, or an empty one, and returns its key.
+pub fn App.open(mut a: App, folder: Option<str>, owner: Option<u64>) -> u32 needs { Machine } {
+    a.keys += 1
+    let key = a.keys
+    let tx = Tx { next: a.next, dirs: a.dirs.clone() }
+    let s = Window.load(key, folder, mut tx)
+    if owner is .None { s.note_folder() }
+    s.kin.owner = owner
+    a.next = tx.next
+    a.windows.push(move s)
+    let _ = a.see()
+    key
+}
+
+/// Notes that this window is the one in front.
+pub fn App.used(mut a: App, win: u32) {
+    let .Some(i) = a.at(win) else { return }
+    if i + 1 == a.windows.len() { return }
+    let .Some(s) = a.windows.try_remove(i) else { return }
+    a.windows.push(move s)
+    let _ = a.see()
+}
+
+/// Has the window `win` do this, and all windows what follows from it. Returns what is left to ask of
+/// the world outside.
+pub fn App.step(mut a: App, win: u32, f: |mut Window, mut Tx|) -> Vec<Asked> needs { Machine } {
+    let out: Vec<Asked> = []
+    let notes: Vec<(u32, Note)> = []
+    if a.at(win) is .Some(i) { a.turn(i, mut out, mut notes, f) }
+    a.settle(mut out, move notes)
+    out
+}
+
+/// Hands on what the windows ask of each other until nothing is left.
+priv fn App.settle(mut a: App, mut out: Vec<Asked>, move notes: Vec<(u32, Note)>) needs { Machine } {
+    // Each window sees to what became of the others, which may ask for more.
+    let left: u64 = 100
+    while left > 0 {
+        left -= 1
+        let now = std.mem.take(mut notes)
+        let seen = a.see()
+        if now.is_empty() && !seen { return }
+        now.drain_with { move n =>
+            let (win, note) = move n
+            if a.at(win) is .Some(i) { a.turn(i, mut out, mut notes, { mut s, mut tx => s.on_note(note.clone(), mut tx) }) }
+        }
+        let _ = a.see()
+        // A window that is still to get its tabs has not closed for want of them.
+        if !notes.is_empty() { continue }
+        let keys = a.windows.map { s => s.key }
+        for win in keys { if a.at(win) is .Some(i) { a.turn(i, mut out, mut notes, { mut s, mut tx => s.settle_kin(mut tx) }) } }
+    }
+}
+
+/// One step of one window, and what it asked for that is not of the outside.
+priv fn App.turn(mut a: App, i: u64, mut out: Vec<Asked>, mut notes: Vec<(u32, Note)>, f: |mut Window, mut Tx|) needs { Machine } {
+    let win = a.windows[i].key
+    let tx = Tx { next: a.next, peers: std.mem.take(mut a.peers), dirs: a.dirs.clone() }
+    f(mut a.windows[i], mut tx)
+    a.next = tx.next
+    a.peers = std.mem.take(mut tx.peers)
+    let wishes = std.mem.take(mut tx.wishes)
+    wishes.drain_with { move w =>
+        match move w {
+            .Tell { win: to, note } => notes.push((to, note))
+            .CloseWindow => a.close(win, mut notes)
+            .Open { folder, kept } => {
+                let _ = kept
+                let new = a.open(folder, .None)
+                out.push(Asked { win: new, wish: .FocusWindow })
+            }
+            .Detach { tabs, current, at } => {
+                let owner = match a.at(win) { .Some(i) => a.windows[i].kin.family(), .None => 0 }
+                let root = match a.at(win) { .Some(i) => a.windows[i].edits.root.clone(), .None => "" }
+                let new = a.open(if root.is_empty() { .None } else { .Some(root) }, .Some(owner))
+                notes.push((new, .Take { tabs, current }))
+                if at is .Some(at) { out.push(Asked { win: new, wish: .PlaceAt { at } }) }
+            }
+            other => out.push(Asked { win, wish: other })
+        }
+    }
+}
+
+/// Forgets the window, and has those that belong to it close too.
+priv fn App.close(mut a: App, win: u32, mut notes: Vec<(u32, Note)>) {
+    let .Some(i) = a.at(win) else { return }
+    let tx = Tx { peers: std.mem.take(mut a.peers) }
+    a.windows[i].close_small(mut tx)
+    tx.wishes.drain_with { move w => if w is .Tell { win: to, note } { notes.push((to, note)) } }
+    let _ = a.windows.try_remove(i)
+    let _ = a.see()
+}
+
+/// Has every window show the others as they are now. Says whether anything changed.
+priv fn App.see(mut a: App) -> bool {
+    let same = a.peers.len() == a.windows.len()
+    if same {
+        for i in 0..a.peers.len() { if !a.peers[i].is_of(a.windows[i]) { same = false; break } }
+    }
+    if same { return false }
+    a.peers = a.windows.map { s => s.as_peer() }
+    true
+}
+
+fn Window.as_peer(s: Window) -> Peer {
+    Peer { key: s.key, kin: s.kin, root: s.edits.root.clone(), open: s.open_paths(), unsaved: s.edits.unsaved() }
+}
+
+fn Peer.is_of(p: Peer, s: Window) -> bool {
+    if p.key != s.key || p.kin != s.kin || p.root != s.edits.root || !s.edits.unsaved_are(p.unsaved) { return false }
+    let n: u64 = 0
+    for b in s.pane.open { if n >= p.open.len() || p.open[n] != b.path { return false }; n += 1 }
+    for side in s.beside { for b in side.open { if n >= p.open.len() || p.open[n] != b.path { return false }; n += 1 } }
+    n == p.open.len()
+}
+
+/// Drops the tab `d` on this place of the window `to`, or where new tabs go. The window that it came
+/// from gives it up if it was taken.
+pub fn App.drop(mut a: App, d: Dragged, to: u32, target: Option<Target>) -> Vec<Asked> needs { Machine } {
+    let taken = false
+    let out = a.step(to, { mut s, mut tx =>
+        let at: Target = target ?? .In { side: s.pane.id, at: .None }
+        if d.win == s.key { s.send_tab(d.path, d.side, at, false, mut tx) } else { taken = s.dropped(d, at, mut tx) }
+        // It is to hear of it before anything else happens.
+        if taken { tx.wish(.Tell { win: d.win, note: .LetGo { side: d.side, path: d.path.clone() } }) }
+    })
+    out
+}
+
+/// Changes something in the window `win` that no other one cares about.
+pub fn App.each(mut a: App, win: u32, f: |mut Window|) { if a.at(win) is .Some(i) { f(mut a.windows[i]) } }

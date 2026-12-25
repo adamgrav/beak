@@ -1,0 +1,74 @@
+/// Drawing icons, and which one a file gets.
+namespace kit
+
+/// The font slot of the icons, filled by `load_icons`.
+pub const FACE_ICONS: u8 = 22
+
+/// The parts of macOS that take a font from memory.
+pub extern service Fonts {
+    priv fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate";
+    priv fn provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData";
+    priv fn font(provider: u64) -> u64 = "CGFontCreateWithDataProvider";
+    priv fn register(font: u64, error: u64) -> u8 = "CTFontManagerRegisterGraphicsFont";
+    priv fn release(object: u64) = "CFRelease";
+}
+
+/// Makes the icons known to every window of `run`. Call it once, before the first one opens.
+pub fn load_icons<WinId, Msg>(mut run: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost, Fonts } {
+    add_icon_font()
+    run.font(FACE_ICONS, FAMILY)
+}
+
+/// Gives the font to the process. A second time, macOS says no and keeps the first.
+priv fn add_icon_font() needs { Fonts } {
+    let bytes = icon_font()
+    let data = Fonts.data(0, bytes)
+    if data == 0 { return }
+    let provider = Fonts.provider(data)
+    if provider != 0 {
+        let font = Fonts.font(provider)
+        if font != 0 {
+            let _ = Fonts.register(font, 0)
+            Fonts.release(font)
+        }
+        Fonts.release(provider)
+    }
+    Fonts.release(data)
+}
+
+/// Draws an icon on the open container, `size` wide and high, with its top left corner at `x`, `y`.
+pub fn icon<Msg>(mut v: ui.View<Msg>, icon: Icon, x: f32, y: f32, size: f32, color: ui.Color) {
+    let span = shapes_of(icon)
+    let font = ui.Font.sized(size, FACE_ICONS)
+    for k in span.at.to_u64()..(span.at + span.len).to_u64() {
+        let a = color.a * ART[k].alpha
+        put(mut v, glyph(FIRST_CHAR + k.to_u32()), x, y, size, size, ui.Color { a, ..color }, font)
+    }
+}
+
+priv fn glyph(char: u32) -> str {
+    let s = ""
+    std.text.push_char(mut s, std.text.Char(char))
+    s
+}
+
+/// An icon for a file, and its colour as 0xRRGGBB.
+@derive(Copy, Eq, Show)
+pub struct FileIcon { pub icon: Icon, pub color: u32 }
+
+priv const GRAY: u32 = 0xadadb1
+
+/// The icon for the file at `path`.
+pub fn icon_for(path: str) -> FileIcon {
+    let from = path.len
+    let b: [u8] = path
+    while from > 0 && b[from - 1] != '/' { from -= 1 }
+    let name = std.text.lower(path[from..])
+    if icon_by_name(name) is .Some(found) { return found }
+    // The longest extension first, so `a.test.ts` is a test before it is TypeScript.
+    let n: [u8] = name
+    for i in 0..n.len {
+        if n[i] == '.' && icon_by_extension(name[i + 1..]) is .Some(found) { return found }
+    }
+    FileIcon { icon: .Default, color: GRAY }
+}

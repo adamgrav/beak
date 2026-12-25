@@ -1,0 +1,86 @@
+namespace repo
+
+/// All that comes of a question.
+fn replies(desks: Desks<Size>, question: Question, wake: Wake) -> Vec<Reply<Size>> needs { WakePipe, std.sys.Clock } {
+    let asked = desks.ask(question.clone(), wake)
+    let out: Vec<Reply<Size>> = []
+    let end = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        wake.clear()
+        let done = asked.is_done()
+        while asked.reply() is .Some(reply) { out.push(reply) }
+        if done { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    asked.close()
+    out
+}
+
+/// The first of `replies` in short.
+fn told(replies: Vec<Reply<Size>>) -> str {
+    if replies.len() != 1 { return "${replies.len()} replies" }
+    match replies[0] {
+        .Found { found } => std.text.join(found.files.map { f => "${f.path} ${f.hits[0].new ?? "-"}" }, ", ")
+        .Branches { branches } => std.text.join(branches.map { b => b.name.clone() }, ", ")
+        .Commit { commit, changes, diffs } => "${commit.subject}: ${changes[0].path} ${diffs[0].len}"
+        .History { history } => "${history.path}: ${history.graph.log.len()}"
+        .Blame { blame } => "blame"
+        .Seen { folder, .. } => folder.clone()
+        .Nearby { folders } => std.text.join(folders, ", ")
+        .Update { step } => std.text.show(step)
+        .Failed { why } => "failed: $why"
+    }
+}
+
+test "answers questions" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("questions")?
+        defer remove_folder(dir)
+        let root = "$dir/a"
+        put("$root/file", "one two\n")?
+        put("$dir/b/.git/HEAD", "")?
+        git_run(root, ["init", "-q", "-b", "trunk"])?
+        git_run(root, ["add", "."])?
+        git_run(root, ["commit", "-qm", "first"])?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let said: Vec<str> = []
+        scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let (query, drafts): (Query, Map<str, str>) = (Query { text: "(two)", regex: true }, Map.new())
+            let find = Question.Search { root: root.clone(), git: true, query, with: .Some("$$1!"), drafts, limit: 9 }
+            said.push(told(replies(desks, find, wake)))
+            let wrong = Question.Search { root: root.clone(), git: true, query: Query { text: "(", regex: true }, with: .None, drafts: Map.new(), limit: 9 }
+            said.push(told(replies(desks, wrong, wake)))
+            said.push(told(replies(desks, .Branches { root: root.clone() }, wake)))
+            said.push(told(replies(desks, .Commit { root: root.clone(), id: "HEAD" }, wake)))
+            said.push(told(replies(desks, .History { root: root.clone(), path: "file" }, wake)))
+            said.push(told(replies(desks, .Blame { root: root.clone(), path: "file" }, wake)))
+            let all = replies(desks, .Folders { folders: [root.clone(), "$dir/gone"], home: .None }, wake)
+            for reply in all {
+                match reply {
+                    .Seen { folder, glance: .Some(g) } => said.push("${folder_name(folder)} ${g.branch ?? ""} ${g.changes}")
+                    .Seen { folder, glance: .None } => said.push("${folder_name(folder)} is gone")
+                    .Nearby { folders } => said.push(std.text.join(folders.map(folder_name), ", "))
+                    _ => said.push("?")
+                }
+            }
+            desks.close()
+            serving.join_ok()
+        }
+        desks.release()
+        assert said.len() == 9
+        assert said[0] == "file two!"
+        assert said[1] == "failed: unclosed group"
+        assert said[2] == "trunk"
+        assert said[3] == "first: file 8"
+        assert said[4] == "file: 1"
+        assert said[5] == "blame"
+        assert said.contains("a trunk 0")
+        assert said.contains("gone is gone")
+        assert said[8] == "b"
+    }
+}

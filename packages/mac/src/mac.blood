@@ -1,0 +1,567 @@
+/// The parts of macOS that Blood's UI doesn't reach.
+///
+/// AppKit calls back on the main thread, inside `poll`. A callback only posts an event to a window,
+/// so none of the app runs inside AppKit. Such an event arrives as `ui.KeyIn.Hotkey` with one of
+/// the numbers below.
+namespace mac
+
+/// The app was asked to open files. `opened` returns them.
+pub const OPEN_FILES: u32 = 100001
+/// The window moved, or went in or out of full screen.
+pub const PLACED: u32 = 100002
+/// Choices in a menu are below this.
+pub const LAST_CHOICE: u32 = 100000
+
+@derive(Copy)
+@repr(C)
+priv struct Point { x: f64, y: f64 }
+
+/// A rectangle as AppKit has it, with the origin at the bottom left.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+// A structure among other arguments arrives garbled with Blood 0.0.22, so its numbers go one by one,
+// which is the same to the processor.
+pub extern service Mac {
+    priv fn find_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn class_of(object: u64) -> u64 = "object_getClass";
+    priv fn allocate_class(parent: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair";
+    priv fn register_class(cls: u64) = "objc_registerClassPair";
+    priv fn add_method(cls: u64, sel: u64, body: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    priv fn associate(object: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject";
+    priv fn associated(object: u64, key: u64) -> u64 = "objc_getAssociatedObject";
+    priv fn release(object: u64) = "objc_release";
+    priv fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    priv fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
+    priv fn send(object: u64, sel: u64) -> u64 = "objc_msgSend";
+    priv fn send1(object: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
+    priv fn send2(object: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
+    priv fn send3(object: u64, sel: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend";
+    priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
+    priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
+    priv fn double_of(object: u64, sel: u64) -> f64 = "objc_msgSend";
+    priv fn point_of(object: u64, sel: u64) -> Point = "objc_msgSend";
+    priv fn rect_of(object: u64, sel: u64) -> Rect = "objc_msgSend";
+    priv fn set_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) = "objc_msgSend";
+    priv fn set_rect_now(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, display: u64) = "objc_msgSend";
+    priv fn set_point(object: u64, sel: u64, x: f64, y: f64) = "objc_msgSend";
+    priv fn convert(object: u64, sel: u64, x: f64, y: f64, view: u64) -> Point = "objc_msgSend";
+    priv fn show_menu(menu: u64, sel: u64, item: u64, x: f64, y: f64, view: u64) -> u8 = "objc_msgSend";
+    priv fn mouse(object: u64, sel: u64, kind: u64, x: f64, y: f64, flags: u64, time: f64, window: u64, context: u64, number: u64, clicks: u64, pressure: f32) -> u64 = "objc_msgSend";
+    priv fn key_event(object: u64, sel: u64, kind: u64, x: f64, y: f64, flags: u64, time: f64, window: u64, context: u64, chars: u64, plain: u64, again: u8, code: u16) -> u64 = "objc_msgSend";
+    priv fn text_of(object: u64, sel: u64) -> Option<str> = "objc_msgSend";
+    priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
+    @c_symbol("beak_mouse_down")
+    priv fn mouse_down() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_mouse_up")
+    priv fn mouse_up() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_stays_put")
+    priv fn stays_put() -> std.ffi.CFn<fn(u64, u64) -> u8>;
+    @c_symbol("beak_picked")
+    priv fn picked() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_placed")
+    priv fn placed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_open_urls")
+    priv fn open_urls() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+}
+
+priv const EV_HOTKEY: u64 = 11
+priv const FULL_SCREEN: u64 = 1 << 14
+
+priv fn app() -> u64 needs { Mac } { Mac.send(Mac.find_class(c"NSApplication"), Mac.selector(c"sharedApplication")) }
+
+priv fn native(text: str) -> u64 needs { Mac } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+        Mac.send_text(Mac.find_class(c"NSString"), Mac.selector(c"stringWithUTF8String:"), c)
+    }
+}
+
+/// Blood's view in `window`, or zero.
+priv fn view_in(window: u64) -> u64 needs { Mac } {
+    let ours = Mac.find_class(c"UiMetalView")
+    let views = Mac.send(Mac.send(window, Mac.selector(c"contentView")), Mac.selector(c"subviews"))
+    for i in 0..Mac.send(views, Mac.selector(c"count")) {
+        let view = Mac.send1(views, Mac.selector(c"objectAtIndex:"), i)
+        if Mac.class_of(view) == ours { return view }
+    }
+    0
+}
+
+/// What Blood calls the window, or zero if it is none of its own.
+priv fn host_of(window: u64) -> u64 needs { Mac } {
+    let view = if window == 0 { 0 } else { view_in(window) }
+    if view == 0 { 0 } else { Mac.send(view, Mac.selector(c"shellHandle")) }
+}
+
+/// The `NSWindow` that Blood calls `host`, or zero.
+priv fn window_of(host: u64) -> u64 needs { Mac } {
+    if host == 0 { return 0 }
+    let all = Mac.send(app(), Mac.selector(c"windows"))
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let window = Mac.send1(all, Mac.selector(c"objectAtIndex:"), i)
+        if host_of(window) == host { return window }
+    }
+    0
+}
+
+/// The window in front, or else any.
+priv fn front() -> u64 needs { Mac } {
+    let key = host_of(Mac.send(app(), Mac.selector(c"keyWindow")))
+    if key != 0 { return key }
+    let all = Mac.send(app(), Mac.selector(c"orderedWindows"))
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let host = host_of(Mac.send1(all, Mac.selector(c"objectAtIndex:"), i))
+        if host != 0 { return host }
+    }
+    let all = Mac.send(app(), Mac.selector(c"windows"))
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let host = host_of(Mac.send1(all, Mac.selector(c"objectAtIndex:"), i))
+        if host != 0 { return host }
+    }
+    0
+}
+
+priv fn tell(host: u64, id: u64) needs { Mac } {
+    if host != 0 { let _ = Mac.post_event(host, EV_HOTKEY, 0, id.to_i64(), 0) }
+}
+
+/// Passes on a press of the right or the middle button, which Blood's view leaves out though its
+/// events have room for them: `kind` 4 is down and 5 is up, in sixteenths of a point.
+priv fn pass_on(view: u64, event: u64, kind: u64) needs { Mac } {
+    let what = Mac.send(event, Mac.selector(c"type"))
+    let right = what == 3 || what == 4
+    if !right && Mac.send(event, Mac.selector(c"buttonNumber")) != 2 { return }
+    let button: u64 = if right { 1 } else { 2 }
+    let flags = Mac.send(event, Mac.selector(c"modifierFlags"))
+    let mods: u64 = 0
+    if flags & 0x10_0000 != 0 { mods = mods | 1 }
+    if flags & 0x2_0000 != 0 { mods = mods | 2 }
+    if flags & 0x8_0000 != 0 { mods = mods | 4 }
+    if flags & 0x4_0000 != 0 { mods = mods | 8 }
+    let place = Mac.point_of(event, Mac.selector(c"locationInWindow"))
+    let at = Mac.convert(view, Mac.selector(c"convertPoint:fromView:"), place.x, place.y, 0)
+    // Blood has points of its own when it is zoomed.
+    let zoom = zoom_of(view)
+    let host = Mac.send(view, Mac.selector(c"shellHandle"))
+    let _ = Mac.post_event(host, kind, mods | (button << 16), (at.x / zoom * 16.0).round().to_i64(), (at.y / zoom * 16.0).round().to_i64())
+}
+
+priv fn zoom_of(view: u64) -> f64 needs { Mac } {
+    let kept = Mac.associated(view, Mac.selector(c"beakZoom"))
+    if kept == 0 { 1.0 } else { kept.to_f64() / 1000.0 }
+}
+
+/// Notes how much Blood enlarges what is in the window, in thousandths.
+pub fn zoomed(host: u64, thousandths: u64) needs { Mac } {
+    let window = window_of(host)
+    if window == 0 { return }
+    // Assign policy: the value is a plain number that is never retained.
+    Mac.associate(view_in(window), Mac.selector(c"beakZoom"), thousandths, 0)
+}
+
+@c_fn("beak_mouse_down")
+pub fn beak_mouse_down(view: u64, _sel: u64, event: u64) needs { Mac } { pass_on(view, event, 4) }
+
+@c_fn("beak_mouse_up")
+pub fn beak_mouse_up(view: u64, _sel: u64, event: u64) needs { Mac } { pass_on(view, event, 5) }
+
+/// Otherwise the title bar drags the window from under what is drawn there.
+@c_fn("beak_stays_put")
+pub fn beak_stays_put(_view: u64, _sel: u64) -> u8 { 0 }
+
+@c_fn("beak_picked")
+pub fn beak_picked(_target: u64, _sel: u64, item: u64) needs { Mac } { tell(front(), Mac.send(item, Mac.selector(c"tag"))) }
+
+@c_fn("beak_placed")
+pub fn beak_placed(_delegate: u64, _sel: u64, note: u64) needs { Mac } {
+    let window = Mac.send(note, Mac.selector(c"object"))
+    place_lights(window)
+    tell(host_of(window), PLACED.to_u64())
+}
+
+@c_fn("beak_open_urls")
+pub fn beak_open_urls(_delegate: u64, _sel: u64, app: u64, urls: u64) needs { Mac } {
+    let paths = Mac.send1(urls, Mac.selector(c"valueForKey:"), native("path"))
+    let key = Mac.selector(c"beakOpened")
+    let before = Mac.associated(app, key)
+    let all = if before == 0 { paths } else { Mac.send1(before, Mac.selector(c"arrayByAddingObjectsFromArray:"), paths) }
+    Mac.associate(app, key, all, 0x301) // retained
+    tell(front(), OPEN_FILES.to_u64())
+}
+
+/// Takes the files that the app was asked to open since the last call.
+pub fn opened() -> Vec<str> needs { Mac } {
+    let key = Mac.selector(c"beakOpened")
+    let all = Mac.associated(app(), key)
+    let out: Vec<str> = []
+    if all == 0 { return out }
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let text = Mac.send1(all, Mac.selector(c"objectAtIndex:"), i)
+        if Mac.text_of(text, Mac.selector(c"UTF8String")) is .Some(path) { out.push(path.clone()) }
+    }
+    Mac.associate(app(), key, 0, 0x301)
+    out
+}
+
+/// Teaches Blood's classes what they leave out. Has to come before the first window.
+pub fn prepare() needs { Mac } {
+    let view = Mac.find_class(c"UiMetalView")
+    let (down, up) = (Mac.mouse_down().raw(), Mac.mouse_up().raw())
+    let _ = Mac.add_method(view, Mac.selector(c"rightMouseDown:"), down, c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"otherMouseDown:"), down, c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"rightMouseUp:"), up, c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"otherMouseUp:"), up, c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"mouseDownCanMoveWindow"), Mac.stays_put().raw(), c"B@:")
+    let window = Mac.find_class(c"UiWinDelegate")
+    let placed = Mac.placed().raw()
+    for name in [c"windowDidMove:", c"windowDidResize:", c"windowDidEndLiveResize:", c"windowDidEnterFullScreen:", c"windowDidExitFullScreen:", c"windowDidDeminiaturize:"] {
+        let _ = Mac.add_method(window, Mac.selector(name), placed, c"v@:@")
+    }
+    let _ = Mac.add_method(Mac.find_class(c"UiAppDelegate"), Mac.selector(c"application:openURLs:"), Mac.open_urls().raw(), c"v@:@@")
+}
+
+// ---- The title bar ----
+
+priv const LIGHTS_X: f64 = 14.0
+priv const LIGHTS_Y: f64 = 12.0
+priv const BAR_H: f64 = 40.0
+
+/// Puts the three buttons of the window where they belong in a bar of 40 points. AppKit puts them
+/// back whenever it lays out the title bar.
+priv fn place_lights(window: u64) needs { Mac } {
+    if window == 0 || Mac.send(window, Mac.selector(c"styleMask")) & FULL_SCREEN != 0 { return }
+    let close = Mac.send1(window, Mac.selector(c"standardWindowButton:"), 0)
+    if close == 0 { return }
+    let bar = Mac.send(Mac.send(close, Mac.selector(c"superview")), Mac.selector(c"superview"))
+    if bar == 0 { return }
+    let (frame, set) = (Mac.selector(c"frame"), Mac.selector(c"setFrameOrigin:"))
+    let outer = Mac.rect_of(window, frame)
+    let now = Mac.rect_of(bar, frame)
+    if now.h != BAR_H || now.y != outer.h - BAR_H {
+        Mac.set_rect(bar, Mac.selector(c"setFrame:"), 0.0, outer.h - BAR_H, outer.w, BAR_H)
+    }
+    let first = Mac.rect_of(close, frame)
+    let pitch = Mac.rect_of(Mac.send1(window, Mac.selector(c"standardWindowButton:"), 1), frame).x - first.x
+    for i in 0..3u64 {
+        let button = Mac.send1(window, Mac.selector(c"standardWindowButton:"), i)
+        Mac.set_point(button, set, LIGHTS_X + pitch * i.to_f64(), BAR_H - LIGHTS_Y - first.h)
+    }
+}
+
+/// Puts the buttons of the window in their place.
+pub fn dress(host: u64) needs { Mac } { place_lights(window_of(host)) }
+
+/// Has the pointer, whose button is down, move the window.
+pub fn drag_window(host: u64) needs { Mac } {
+    let window = window_of(host)
+    if window == 0 || Mac.send(Mac.find_class(c"NSEvent"), Mac.selector(c"pressedMouseButtons")) & 1 == 0 { return }
+    let event = Mac.send(app(), Mac.selector(c"currentEvent"))
+    if event != 0 { let _ = Mac.send1(window, Mac.selector(c"performWindowDragWithEvent:"), event) }
+}
+
+/// Does what System Settings say that a double click on a title bar does.
+pub fn double_click(host: u64) needs { Mac } {
+    let window = window_of(host)
+    let defaults = Mac.send(Mac.find_class(c"NSUserDefaults"), Mac.selector(c"standardUserDefaults"))
+    let said = Mac.send1(defaults, Mac.selector(c"stringForKey:"), native("AppleActionOnDoubleClick"))
+    let action = if said == 0 { "Maximize" } else { Mac.text_of(said, Mac.selector(c"UTF8String")) ?? "" }
+    if action == "None" { return }
+    let what = if action == "Minimize" { Mac.selector(c"performMiniaturize:") } else { Mac.selector(c"performZoom:") }
+    let _ = Mac.send1(window, what, 0)
+}
+
+// ---- Where windows stand ----
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    /// The frame of the window in points, from the top left of the main screen.
+    pub frame: Rect
+    pub scale: f64
+    pub full_screen: bool = false
+    pub maximized: bool = false
+    pub minimized: bool = false
+}
+
+/// The height of the main screen, from whose bottom AppKit counts.
+priv fn main_height() -> f64 needs { Mac } {
+    let screens = Mac.send(Mac.find_class(c"NSScreen"), Mac.selector(c"screens"))
+    if Mac.send(screens, Mac.selector(c"count")) == 0 { return 0.0 }
+    Mac.rect_of(Mac.send1(screens, Mac.selector(c"objectAtIndex:"), 0), Mac.selector(c"frame")).h
+}
+
+pub fn placement(host: u64) -> Option<Placement> needs { Mac } {
+    let window = window_of(host)
+    if window == 0 { return .None }
+    let f = Mac.rect_of(window, Mac.selector(c"frame"))
+    let full = Mac.send(window, Mac.selector(c"styleMask")) & FULL_SCREEN != 0
+    .Some(Placement {
+        frame: Rect { x: f.x, y: main_height() - f.y - f.h, w: f.w, h: f.h }
+        scale: Mac.double_of(window, Mac.selector(c"backingScaleFactor"))
+        full_screen: full
+        maximized: !full && Mac.send(window, Mac.selector(c"isZoomed")) & 0xff != 0
+        minimized: Mac.send(window, Mac.selector(c"isMiniaturized")) & 0xff != 0
+    })
+}
+
+/// Puts the window where it was, unless too little of it would be on any screen.
+pub fn place(host: u64, p: Placement) needs { Mac } {
+    let window = window_of(host)
+    if window == 0 { return }
+    let screens = Mac.send(Mac.find_class(c"NSScreen"), Mac.selector(c"screens"))
+    let f = Rect { x: p.frame.x, y: main_height() - p.frame.y - p.frame.h, w: p.frame.w, h: p.frame.h }
+    let seen = false
+    for i in 0..Mac.send(screens, Mac.selector(c"count")) {
+        let s = Mac.rect_of(Mac.send1(screens, Mac.selector(c"objectAtIndex:"), i), Mac.selector(c"visibleFrame"))
+        let across = (f.x + f.w).min(s.x + s.w) - f.x.max(s.x)
+        // The title bar has to be within reach.
+        let top = f.y + f.h
+        if across >= 100.0 && top > s.y + BAR_H && top <= s.y + s.h + 1.0 { seen = true }
+    }
+    if seen { Mac.set_rect_now(window, Mac.selector(c"setFrame:display:"), f.x, f.y, f.w, f.h, 1) }
+    if p.full_screen { let _ = Mac.send1(window, Mac.selector(c"toggleFullScreen:"), 0) }
+    place_lights(window)
+}
+
+/// The pointer, in points from the top left of the main screen.
+pub fn pointer() -> (f64, f64) needs { Mac } {
+    let at = Mac.point_of(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseLocation"))
+    (at.x, main_height() - at.y)
+}
+
+/// Whether the button of the mouse is still down.
+pub fn is_pressed() -> bool needs { Mac } { Mac.send(Mac.find_class(c"NSEvent"), Mac.selector(c"pressedMouseButtons")) & 1 != 0 }
+
+/// The windows from front to back.
+pub fn stack() -> Vec<u64> needs { Mac } {
+    let out: Vec<u64> = []
+    let all = Mac.send(app(), Mac.selector(c"orderedWindows"))
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let host = host_of(Mac.send1(all, Mac.selector(c"objectAtIndex:"), i))
+        if host != 0 { out.push(host) }
+    }
+    out
+}
+
+/// Brings the window to the front, and the app with it.
+pub fn focus(host: u64) needs { Mac } {
+    let window = window_of(host)
+    if window == 0 { return }
+    if Mac.send(window, Mac.selector(c"isMiniaturized")) & 0xff != 0 { let _ = Mac.send1(window, Mac.selector(c"deminiaturize:"), 0) }
+    let _ = Mac.send1(window, Mac.selector(c"makeKeyAndOrderFront:"), 0)
+    let _ = Mac.send1(app(), Mac.selector(c"activateIgnoringOtherApps:"), 1)
+}
+
+// ---- Menus ----
+
+pub const CMD: u64 = 1
+pub const SHIFT: u64 = 2
+pub const OPT: u64 = 4
+pub const CTRL: u64 = 8
+
+/// A line of a menu. Choosing it posts its number to the window in front.
+pub struct Item {
+    /// Empty for a line between others.
+    pub title: str
+    pub id: u32 = 0
+    /// The key by itself, or empty. Those without a character have one that macOS gave them.
+    pub key: str
+    pub mods: u64 = 0
+    pub enabled: bool = true
+    pub checked: bool = false
+    /// The menu of the menu bar that it is in, or empty for the app's own.
+    pub menu: str
+}
+
+priv fn mask(mods: u64) -> u64 {
+    let out: u64 = 0
+    if mods & CMD != 0 { out = out | 0x10_0000 }
+    if mods & SHIFT != 0 { out = out | 0x2_0000 }
+    if mods & OPT != 0 { out = out | 0x8_0000 }
+    if mods & CTRL != 0 { out = out | 0x4_0000 }
+    out
+}
+
+/// The object that hears what was chosen. It lives as long as the process, because menu items do not
+/// retain their target.
+priv fn target() -> u64 needs { Mac } {
+    let known = Mac.find_class(c"BeakMenuTarget")
+    let cls = if known != 0 { known } else {
+        let made = Mac.allocate_class(Mac.find_class(c"NSObject"), c"BeakMenuTarget", 0)
+        let _ = Mac.add_method(made, Mac.selector(c"beakPick:"), Mac.picked().raw(), c"v@:@")
+        Mac.register_class(made)
+        made
+    }
+    let key = Mac.selector(c"beakTarget")
+    let one = Mac.associated(app(), key)
+    if one != 0 { return one }
+    let one = Mac.send(cls, Mac.selector(c"new"))
+    Mac.associate(app(), key, one, 0x301)
+    one
+}
+
+priv fn add(menu: u64, title: str, action: u64, to: u64, key: str, mods: u64) -> u64 needs { Mac } {
+    let item = Mac.send3(menu, Mac.selector(c"addItemWithTitle:action:keyEquivalent:"), native(title), action, native(key))
+    if !key.is_empty() { let _ = Mac.send1(item, Mac.selector(c"setKeyEquivalentModifierMask:"), mask(mods)) }
+    if to != 0 { let _ = Mac.send1(item, Mac.selector(c"setTarget:"), to) }
+    item
+}
+
+priv fn line(menu: u64) needs { Mac } { let _ = Mac.send1(menu, Mac.selector(c"addItem:"), Mac.send(Mac.find_class(c"NSMenuItem"), Mac.selector(c"separatorItem"))) }
+
+priv fn fill(menu: u64, items: [Item], of: str) needs { Mac } {
+    let _ = Mac.send1(menu, Mac.selector(c"setAutoenablesItems:"), 0)
+    for i in items {
+        if i.menu != of { continue }
+        if i.title.is_empty() { line(menu); continue }
+        let item = add(menu, i.title, Mac.selector(c"beakPick:"), target(), i.key, i.mods)
+        let _ = Mac.send1(item, Mac.selector(c"setTag:"), i.id.to_u64())
+        if !i.enabled { let _ = Mac.send1(item, Mac.selector(c"setEnabled:"), 0) }
+        if i.checked { let _ = Mac.send1(item, Mac.selector(c"setState:"), 1) }
+    }
+}
+
+priv fn new_menu(title: str) -> u64 needs { Mac } {
+    let menu = Mac.send1(Mac.send(Mac.find_class(c"NSMenu"), Mac.selector(c"alloc")), Mac.selector(c"initWithTitle:"), native(title))
+    Mac.send(menu, Mac.selector(c"autorelease"))
+}
+
+priv fn hang(bar: u64, menu: u64) needs { Mac } {
+    let holder = Mac.send(Mac.find_class(c"NSMenuItem"), Mac.selector(c"new"))
+    let _ = Mac.send1(holder, Mac.selector(c"setSubmenu:"), menu)
+    let _ = Mac.send1(bar, Mac.selector(c"addItem:"), holder)
+    Mac.release(holder)
+}
+
+/// Puts the app's menu, those called `titles` and the one for windows, which comes before Help, in
+/// the menu bar.
+pub fn menu_bar(name: str, titles: [str], items: [Item]) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let bar = new_menu("")
+    let app_menu = new_menu(name)
+    let _ = add(app_menu, "About ${name}", Mac.selector(c"orderFrontStandardAboutPanel:"), 0, "", 0)
+    fill(app_menu, items, "")
+    // The rest of this menu is for AppKit to enable.
+    let _ = Mac.send1(app_menu, Mac.selector(c"setAutoenablesItems:"), 1)
+    line(app_menu)
+    let services = new_menu("Services")
+    let _ = Mac.send1(add(app_menu, "Services", 0, 0, "", 0), Mac.selector(c"setSubmenu:"), services)
+    let _ = Mac.send1(app(), Mac.selector(c"setServicesMenu:"), services)
+    line(app_menu)
+    let _ = add(app_menu, "Hide ${name}", Mac.selector(c"hide:"), 0, "h", CMD)
+    let _ = add(app_menu, "Hide Others", Mac.selector(c"hideOtherApplications:"), 0, "h", CMD | OPT)
+    let _ = add(app_menu, "Show All", Mac.selector(c"unhideAllApplications:"), 0, "", 0)
+    line(app_menu)
+    let _ = add(app_menu, "Quit ${name}", Mac.selector(c"terminate:"), 0, "q", CMD)
+    hang(bar, app_menu)
+    for title in titles {
+        if title == "Help" { hang(bar, windows_menu()) }
+        let menu = new_menu(title)
+        fill(menu, items, title)
+        hang(bar, menu)
+        if title == "Help" { let _ = Mac.send1(app(), Mac.selector(c"setHelpMenu:"), menu) }
+    }
+    let _ = Mac.send1(app(), Mac.selector(c"setMainMenu:"), bar)
+}
+
+priv fn windows_menu() -> u64 needs { Mac } {
+    let menu = new_menu("Window")
+    let _ = add(menu, "Minimize", Mac.selector(c"performMiniaturize:"), 0, "m", CMD)
+    let _ = add(menu, "Zoom", Mac.selector(c"performZoom:"), 0, "", 0)
+    let _ = add(menu, "Enter Full Screen", Mac.selector(c"toggleFullScreen:"), 0, "f", CMD | CTRL)
+    line(menu)
+    let _ = add(menu, "Bring All to Front", Mac.selector(c"arrangeInFront:"), 0, "", 0)
+    let _ = Mac.send1(app(), Mac.selector(c"setWindowsMenu:"), menu)
+    menu
+}
+
+/// Shows a menu at the pointer, and returns once it is closed. What was chosen comes as an event.
+pub fn popup(items: [Item]) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let menu = new_menu("")
+    fill(menu, items, "")
+    let at = Mac.point_of(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseLocation"))
+    let _ = Mac.show_menu(menu, Mac.selector(c"popUpMenuPositioningItem:atLocation:inView:"), 0, at.x, at.y, 0)
+}
+
+// ---- Files ----
+
+/// Moves what is at `path` to the Trash. Returns why that failed.
+pub fn trash(path: str) -> Option<str> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let files = Mac.send(Mac.find_class(c"NSFileManager"), Mac.selector(c"defaultManager"))
+    let url = Mac.send1(Mac.find_class(c"NSURL"), Mac.selector(c"fileURLWithPath:"), native(path))
+    let error: u64 = 0
+    if Mac.trash(files, Mac.selector(c"trashItemAtURL:resultingItemURL:error:"), url, 0, mut error) != 0 { return .None }
+    let said = if error == 0 { 0 } else { Mac.send(error, Mac.selector(c"localizedDescription")) }
+    .Some(if said == 0 { "macOS gave no reason." } else { (Mac.text_of(said, Mac.selector(c"UTF8String")) ?? "").clone() })
+}
+
+/// How long two clicks may be apart to be one double click, in seconds.
+pub fn double_click_time() -> f64 needs { Mac } { Mac.double_of(Mac.find_class(c"NSEvent"), Mac.selector(c"doubleClickInterval")) }
+
+// ---- For tests ----
+
+/// Has the window think that a button of the mouse (0 left, 1 right) went down or up at a point
+/// from its top left.
+pub fn press(host: u64, button: u64, down: bool, x: f64, y: f64) needs { Mac } {
+    let window = window_of(host)
+    let height = Mac.rect_of(window, Mac.selector(c"frame")).h
+    let kind: u64 = if button == 0 { if down { 1 } else { 2 } } else if down { 3 } else { 4 }
+    let number = Mac.send(window, Mac.selector(c"windowNumber"))
+    let event = Mac.mouse(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"), kind, x, height - y, 0, 0.0, number, 0, 0, 1, 1.0)
+    let _ = Mac.send2(app(), Mac.selector(c"postEvent:atStart:"), event, 0)
+}
+
+/// Has the window think that a key was pressed and let go.
+pub fn type_key(host: u64, chars: str, code: u16, mods: u64) needs { Mac } {
+    let number = Mac.send(window_of(host), Mac.selector(c"windowNumber"))
+    for kind in [10u64, 11] {
+        let event = Mac.key_event(Mac.find_class(c"NSEvent"), Mac.selector(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"), kind, 0.0, 0.0, mask(mods), 0.0, number, 0, native(chars), native(chars), 0, code)
+        let _ = Mac.send2(app(), Mac.selector(c"postEvent:atStart:"), event, 0)
+    }
+}
+
+/// Has the window think that the mouse was moved, with the left button held if `held`.
+pub fn move_to(host: u64, held: bool, x: f64, y: f64) needs { Mac } {
+    let window = window_of(host)
+    let height = Mac.rect_of(window, Mac.selector(c"frame")).h
+    let number = Mac.send(window, Mac.selector(c"windowNumber"))
+    let event = Mac.mouse(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"), if held { 6 } else { 5 }, x, height - y, 0, 0.0, number, 0, 0, 1, 1.0)
+    let _ = Mac.send2(app(), Mac.selector(c"postEvent:atStart:"), event, 0)
+}
+
+/// Chooses the item with this number from the menu bar. Returns whether there is one.
+pub fn choose(id: u32) -> bool needs { Mac } {
+    let bar = Mac.send(app(), Mac.selector(c"mainMenu"))
+    for i in 0..Mac.send(bar, Mac.selector(c"numberOfItems")) {
+        let menu = Mac.send(Mac.send1(bar, Mac.selector(c"itemAtIndex:"), i), Mac.selector(c"submenu"))
+        for at in 0..Mac.send(menu, Mac.selector(c"numberOfItems")) {
+            if Mac.send(Mac.send1(menu, Mac.selector(c"itemAtIndex:"), at), Mac.selector(c"tag")) != id.to_u64() { continue }
+            let _ = Mac.send1(menu, Mac.selector(c"performActionForItemAtIndex:"), at)
+            return true
+        }
+    }
+    false
+}
+
+/// Where the button for closing the window is, from its top left.
+pub fn close_button(host: u64) -> Rect needs { Mac } {
+    let window = window_of(host)
+    let close = Mac.send1(window, Mac.selector(c"standardWindowButton:"), 0)
+    let bar = Mac.rect_of(Mac.send(Mac.send(close, Mac.selector(c"superview")), Mac.selector(c"superview")), Mac.selector(c"frame"))
+    let f = Mac.rect_of(close, Mac.selector(c"frame"))
+    Rect { x: f.x, y: Mac.rect_of(window, Mac.selector(c"frame")).h - bar.y - f.y - f.h, w: f.w, h: f.h }
+}
+
+/// Lets the app that was in front have the screen and the keyboard back. This one goes on behind
+/// it, and takes only the clicks and keys that it gives itself.
+pub fn step_back(host: u64) needs { Mac } {
+    let _ = Mac.send1(app(), Mac.selector(c"setActivationPolicy:"), 2)
+    let _ = Mac.send1(window_of(host), Mac.selector(c"orderBack:"), 0)
+}

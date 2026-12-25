@@ -1,0 +1,134 @@
+namespace repo
+
+fn kept_at(root: str, used: u64) -> Kept { Kept { root: root.clone(), used } }
+
+fn write_now(k: Keeper, key: str, kept: Kept) needs { std.sys.Fs } fails { Fault } {
+    put_whole(k.file(key), std.json.encode(kept), true)?
+}
+
+/// Begins a run a little after the one before.
+fn next_run(state: str) -> (Keeper, Vec<Ended>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    std.sys.Clock.sleep(std.time.millis(2))
+    Keeper.begin(state)?
+}
+
+test "takes over windows of runs that ended" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let state = temp_folder("kept")?
+        defer remove_folder(state)
+        let later = {
+            let (first, none) = next_run(state)?
+            defer first.release()
+            assert none.is_empty()
+            write_now(first, "main", kept_at("/b", 2))?
+            write_now(first, "window-1", kept_at("/a", 1))?
+            put(first.file("window-2"), "of a later version")?
+            // While that run goes on, its windows are its own.
+            let (second, still) = next_run(state)?
+            defer second.release()
+            assert still.is_empty()
+            first.file("window-2")
+        }
+        {
+            let (third, found) = next_run(state)?
+            defer third.release()
+            assert found.map { f => f.kept.root.clone() } == ["/a", "/b"]
+            let claimed = third.claim(found[1].clone(), "main")
+            assert claimed == kept_at("/b", 2)
+            assert text_at(third.file("main"))? == std.json.encode(claimed)
+            found[0].clone().forget()
+            assert std.sys.Fs.exists(later)?
+        }
+        let (fourth, again) = next_run(state)?
+        defer fourth.release()
+        assert again.len() == 1
+        assert again[0].kept.root == "/b"
+    }
+}
+
+test "keeps a window as it changes" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let state = temp_folder("keeping")?
+        defer remove_folder(state)
+        let (k, _) = Keeper.begin(state)?
+        let file = k.file("main")
+        let seen: Vec<bool> = []
+        scope {
+            let jobs = k.jobs
+            let writing = fork { write_kept(jobs) }
+            let w = Keeping.new("main")
+            w.soon(5)
+            w.soon(9)
+            seen.push(w.due() == .Some(5 + KEEP_AFTER_NS))
+            seen.push(w.keep(k, kept_at("/a", 1), true) && w.due() is .None)
+            seen.push((text_at(file) ?? "") == std.json.encode(kept_at("/a", 1)))
+            // Nothing is left of a window with nothing in it.
+            seen.push(w.keep(k, Kept {}, true) && !(std.sys.Fs.exists(file) ?? true))
+            seen.push(w.keep(k, kept_at("/b", 1), true))
+            w.no_more(k)
+            seen.push(!w.keep(k, kept_at("/b", 2), true) && !(std.sys.Fs.exists(file) ?? true))
+            k.end()
+            writing.join_ok()
+        }
+        k.release()
+        assert seen == [true, true, true, true, true, true]
+    }
+}
+
+test "reads what an earlier version kept" {
+    let kept = std.json.decode<Kept>("{\"root\":\"/a\",\"tabs\":[{\"path\":\"b\"}],\"unknown\":[1,{}]}")?
+    assert kept.tabs[0].path == "b"
+    assert !kept.is_empty()
+    assert kept.stood() is .None
+}
+
+test "keeps every part of a window as documented" {
+    let text = std.text.join([
+        "{\"root\":\"/a/b\",\"id\":1,\"owner\":null,\"used\":1700000000000,",
+        "\"frame\":{\"position\":[-3,0],\"content_position\":[0,28],\"content_size\":[800,600],\"scale\":2.0,",
+        "\"maximized\":false,\"full_screen\":true,\"display\":[[0,0],[1600,1000]]},",
+        "\"screen\":\"files\",\"sidebar\":[260.5,true],\"unified\":true,\"pages\":true,\"blame\":true,",
+        "\"outline\":true,\"message\":\"m\",\"note\":{\"note\":{\"id\":7,\"path\":\"c\",\"old\":true,\"staged\":true,",
+        "\"commit\":[\"01ab\",\"s\"],\"lines\":[1,2],\"code\":[\"x\"],\"before\":[],\"after\":[],\"text\":\"t\",",
+        "\"copied\":true,\"outdated\":true},\"text\":\"w\"},",
+        "\"tabs\":[{\"path\":\"c\",\"source\":true,\"preview\":true,\"caret\":4,\"scroll\":[0.0,1.5],\"page_scroll\":2.5}],",
+        "\"active\":0,\"beside\":{\"tabs\":[],\"active\":0,\"right\":true,\"share\":0.5},",
+        "\"drafts\":[{\"path\":\"c\",\"disk\":\"old\",\"text\":\"new\"}]}",
+    ], "")
+    let kept = std.json.decode<Kept>(text)?
+    assert (kept.stood() ?? Frame {}).display == .Some(pair(pair(0, 0), pair(1600, 1000)))
+    assert kept.sidebar == .Some(pair(260.5, true))
+    assert (kept.note ?? Writing {}).note.commit == .Some(pair("01ab", "s"))
+    assert kept.tabs[0].scroll == pair(0.0, 1.5)
+    assert std.json.decode<Kept>(std.json.encode(kept))? == kept
+    assert std.json.encode(kept).replace("\"scale\":2,", "\"scale\":2.0,").replace("[0,1.5]", "[0.0,1.5]") == text
+}
+
+fn window(id: u64, owner: Option<u64>) -> Ended { Ended { kept: Kept { id, owner }, file: "" } }
+
+test "puts small windows after those that they belong to" {
+    let found: Vec<Ended> = [window(1, .Some(2)), window(2, .None), window(3, .Some(9)), window(4, .Some(2))]
+    sort_ended(mut found)
+    assert found.map { f => f.kept.id } == [2, 3, 1, 4]
+    assert found[1].kept.owner is .None
+}
+
+test "places windows that are made of others" {
+    let frame = Frame { position: pair(10, 20), content_position: pair(10, 48), content_size: pair(3000, 900), scale: 2.0, maximized: true }
+    let below = frame.of_tab(.None)
+    assert below.position == pair(70, 80)
+    assert below.content_position == pair(70, 108)
+    assert below.content_size == pair(2000, 900)
+    assert !below.maximized
+    assert frame.of_tab(.Some((500, 400))).position == pair(280, 284)
+    let kept = Kept { id: 3, message: "m", frame: .Some(frame), tabs: [KeptTab { path: "a" }, KeptTab { path: "new" }], drafts: [KeptDraft { path: "a" }] }
+    let twin = kept.twin(5) { path => path == "new" }
+    assert twin.id == 0
+    assert twin.used == 5
+    assert twin.message == ""
+    assert twin.tabs == [KeptTab { path: "a" }]
+    assert twin.drafts.is_empty()
+    assert (twin.stood() ?? Frame {}).position == pair(70, 80)
+}

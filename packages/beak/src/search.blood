@@ -1,0 +1,346 @@
+/// Searching all files, in the sidebar, and replacing what was found.
+namespace beak
+
+priv const LIMIT: u64 = 10_000
+priv const HIT_H: f32 = 24.0
+
+/// A row of the list: a file, or a match in it.
+@derive(Copy, Eq)
+pub enum SearchRow { File { f: u64 }, Hit { f: u64, h: u64 } }
+
+pub struct Search {
+    pub wanted: Wanted
+    /// The sidebar also has a field for the text to replace results with.
+    pub replacing: bool = false
+    pub with: editor.Field
+    /// The query and replacement that `found` answers.
+    asked: repo.Query = repo.Query {}
+    asked_with: str = ""
+    /// Whether `found` is up to date, so that its results may be replaced.
+    pub settled: bool = false
+    /// The last replacing, until something else is searched for.
+    pub replaced: Option<repo.Replaced> = .None
+    pub found: repo.Found = repo.Found { files: [], more: false }
+    /// What the list shows: `found` without the files that are folded away.
+    pub rows: Vec<SearchRow> = []
+    folded: Vec<str> = []
+    pub at: Option<u64> = .None
+    pub status: str = ""
+    pub wrong: bool = false
+    pub list: widgets.List = widgets.List { row_h: HIT_H }
+}
+
+pub fn Search.new() -> Search { Search { wanted: Wanted.new("Search"), with: editor.Field.line("", "Replace") } }
+
+/// The results to replace: the one in `row` or those of its file, or else all of them.
+priv fn Search.to_replace(s: Search, row: Option<u64>) -> Option<repo.Replace> {
+    if !s.settled || !s.replacing || row is .None && s.found.more { return .None }
+    let files: Vec<(str, Vec<repo.Place>)> = []
+    let one: Option<SearchRow> = if row is .Some(row) { if row >= s.rows.len() { return .None }; .Some(s.rows[row]) } else { .None }
+    for f in 0..s.found.files.len() {
+        let places: Vec<repo.Place> = []
+        for h in 0..s.found.files[f].hits.len() {
+            let wanted = match one { .None => true, .Some(.File { f: file }) => file == f, .Some(.Hit { f: file, h: hit }) => file == f && hit == h }
+            let hit = s.found.files[f].hits[h]
+            if wanted { places.push(repo.Place { line: hit.line, byte: hit.range.start }) }
+        }
+        if !places.is_empty() { files.push((s.found.files[f].path.clone(), places)) }
+    }
+    if files.is_empty() { .None } else { .Some(repo.Replace { query: s.asked.clone(), with: s.asked_with.clone(), files }) }
+}
+
+/// What a row is, whatever stands above it.
+priv fn Search.key_of(s: Search, row: u64) -> Option<(str, u64, u64)> {
+    if row >= s.rows.len() { return .None }
+    match s.rows[row] {
+        .File { f } => .Some((s.found.files[f].path.clone(), 0, 0))
+        .Hit { f, h } => { let hit = s.found.files[f].hits[h]; .Some((s.found.files[f].path.clone(), hit.line.to_u64(), hit.range.start + 1)) }
+    }
+}
+
+priv fn Search.show(mut s: Search, move found: repo.Found) {
+    let chosen: Option<(str, u64, u64)> = match s.at { .Some(at) => s.key_of(at), .None => .None }
+    s.found = found
+    s.fold()
+    s.at = .None
+    if chosen is .Some(_) { for i in 0..s.rows.len() { if s.key_of(i) == chosen { s.at = .Some(i); break } } }
+}
+
+priv fn Search.fold(mut s: Search) {
+    s.rows.clear()
+    for f in 0..s.found.files.len() {
+        s.rows.push(.File { f })
+        if !s.folded.contains(s.found.files[f].path) { for h in 0..s.found.files[f].hits.len() { s.rows.push(.Hit { f, h }) } }
+    }
+    s.list.len = s.rows.len()
+}
+
+/// The next match in the list after the chosen one, or before it.
+priv fn Search.next(s: Search, forward: bool) -> Option<u64> {
+    if forward {
+        for i in (match s.at { .Some(at) => at + 1, .None => 0 })..s.rows.len() { if s.rows[i] is .Hit { .. } { return .Some(i) } }
+        return .None
+    }
+    let i = s.at?
+    while i > 0 {
+        i -= 1
+        if s.rows[i] is .Hit { .. } { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Search.count(s: Search) -> str {
+    let hits: u64 = 0
+    for f in s.found.files { hits += f.hits.len() }
+    if hits == 0 { "No results" } else if s.found.more { "More than $hits results, not all shown" } else { repo.amount(hits, s.found.files.len()) }
+}
+
+/// Shows the search, for the selected text if there is any.
+pub fn Window.open_search(mut s: Window, mut tx: Tx) needs { Machine } {
+    let selected = s.selected_text()
+    s.sidebar_open = true
+    s.show(.Search, mut tx)
+    s.pane.blur()
+    let changed = selected is .Some(_) || s.search.replacing
+    s.search.wanted.ready(selected)
+    if changed { s.start_search(mut tx) }
+    tx.wish(.Focus { on: .Search })
+}
+
+pub fn Window.start_search(mut s: Window, mut tx: Tx) {
+    s.look()
+    s.search.settled = false
+    s.search.wrong = false
+    tx.wish(.StopSearch)
+    let nothing = repo.Found { files: [], more: false }
+    match s.search.wanted.matcher() {
+        .Empty => { s.search.show(nothing); s.search.status = ""; return }
+        .Wrong { why } => { s.search.show(nothing); s.search.status = why; s.search.wrong = true; return }
+        .Ready { .. } => {}
+    }
+    if !s.edits.has_folder() { s.search.show(nothing); s.search.status = "No folder is open"; return }
+    let drafts: Map<str, str> = Map.new()
+    for d in s.edits.drafts() { let _ = drafts.insert(d.path.clone(), d.text.clone()) }
+    let query = s.search.wanted.query()
+    let with = s.search.with.text()
+    s.search.asked = query.clone()
+    s.search.asked_with = with.clone()
+    tx.wish(.Ask { question: .Search { root: s.edits.root.clone(), git: s.edits.git, query, with: if s.search.replacing { .Some(with) } else { .None }, drafts, limit: LIMIT } })
+}
+
+/// Takes in the answer to a search.
+pub fn Window.search_found(mut s: Window, move found: repo.Found) {
+    s.search.show(found)
+    s.search.status = s.search.count()
+    s.search.settled = true
+}
+pub fn Window.search_failed(mut s: Window, why: str) { s.search.status = why.clone(); s.search.wrong = true }
+
+pub fn Window.ask_to_replace(mut s: Window) { if s.search.to_replace(.None) is .Some(what) { s.edits.ask = .Some(.Replace { what }) } }
+
+pub fn Window.replace_question(s: Window, what: repo.Replace) -> str {
+    let with = if what.with.is_empty() { "nothing" } else { "“${what.with}”" }
+    let out = "Replace ${repo.amount(what.hits(), what.files.len())} with $with?"
+    if what.files.any({ f => s.edits.is_unsaved(f.0) }) { out.push("\nFiles with unsaved edits stay unsaved.") }
+    out
+}
+
+/// Replaces what `what` lists. Files with unsaved edits stay unsaved.
+pub fn Window.replace_all(mut s: Window, move what: repo.Replace, mut tx: Tx) needs { Machine } {
+    s.search.replaced = .None
+    s.search.settled = false
+    let drafts: Map<str, str> = Map.new()
+    for d in s.edits.drafts() { let _ = drafts.insert(d.path.clone(), d.text.clone()) }
+    let done = what.run_in_drafts(drafts)
+    if !done.drafts.is_empty() {
+        for f in done.drafts { s.edits.changed(f.path, f.new.clone()) }
+        s.edited_elsewhere()
+        s.search.replaced = .Some(done)
+    }
+    if what.files.is_empty() { s.start_search(mut tx); return }
+    s.search.status = "Replacing…"
+    s.run(.Replace { what }, mut tx)
+}
+
+/// Notes what was written, once it was.
+pub fn Window.replaced(mut s: Window, move saved: repo.Replaced, mut tx: Tx) {
+    if saved.count > 0 {
+        let all = std.mem.take(mut s.search.replaced) ?? repo.Replaced {}
+        all.count += saved.count
+        all.saved = saved.saved
+        s.search.replaced = .Some(all)
+    }
+    s.start_search(mut tx)
+}
+
+/// Takes back the last replacing in all files.
+pub fn Window.undo_replace(mut s: Window, mut tx: Tx) needs { Machine } {
+    let .Some(last) = std.mem.take(mut s.search.replaced) else { return }
+    let kept: Vec<str> = []
+    for f in last.drafts {
+        if s.edits.text(f.path) is .Some(now) && now == f.new { s.edits.changed(f.path, f.old.clone()) } else { kept.push("${f.path}: it changed in the meantime") }
+    }
+    s.edited_elsewhere()
+    s.search.settled = false
+    if !kept.is_empty() { s.notice("Couldn’t undo everything", some(kept)) }
+    if last.saved.is_empty() { s.start_search(mut tx); return }
+    s.search.status = "Undoing…"
+    s.run(.Restore { files: last.saved }, mut tx)
+}
+
+/// Shows unsaved text that was not changed by typing.
+priv fn Window.edited_elsewhere(mut s: Window) needs { Machine } {
+    s.stale = true
+    s.refresh()
+}
+
+priv fn Window.choose_result(mut s: Window, row: u64, keep: bool, mut tx: Tx) needs { Machine } {
+    s.search.at = .Some(row)
+    let .Hit { f, h } = s.search.rows[row] else { return }
+    let path = s.search.found.files[f].path.clone()
+    let hit = s.search.found.files[f].hits[h]
+    let (line, at, len) = (hit.line.to_u64(), hit.range.start, hit.range.end - hit.range.start)
+    s.open_hit(path, line, at, len, keep, mut tx)
+    let i = s.pane.active
+    if i < s.pane.open.len() { let (from, to) = s.pane.open[i].edit.range(); s.pane.open[i].reveal_range(from, to) }
+}
+
+pub fn Window.search_key(mut s: Window, on: Place, key: ui.KeyIn, mods: ui.Mods, mut tx: Tx) -> bool needs { Machine } {
+    if on is .SearchWith {
+        if key is .Enter && mods.cmd { s.ask_to_replace() }
+        return key is .Enter
+    }
+    match key {
+        .Up | .Down => {
+            if mods != (ui.Mods {}) { return false }
+            if s.search.next(key is .Down) is .Some(row) {
+                s.choose_result(row, false, mut tx)
+                s.search.list.reveal(row)
+                // Opening a file takes the keyboard from every field.
+                tx.wish(.Focus { on: .Search })
+            }
+        }
+        .Enter => { let row = if s.search.at is .None { s.search.next(true) } else { s.search.at }; if row is .Some(row) { s.choose_result(row, true, mut tx) } }
+        _ => return false
+    }
+    true
+}
+
+/// Where the button that replaces a row's results is, from its right edge.
+priv const ONE_AT: f32 = 24.0
+
+pub fn Window.on_results(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
+    let .Some(p) = s.search.list.handle(e) else { return }
+    let .Some(row) = p.row else { return }
+    if p.right || row >= s.search.rows.len() { return }
+    let right = s.search.list.scroll.w
+    if s.search.replacing && s.search.settled && p.x >= right - ONE_AT && p.x < right - ONE_AT + 20.0 {
+        if s.search.to_replace(.Some(row)) is .Some(what) { s.replace_all(what, mut tx) }
+        return
+    }
+    if s.search.rows[row] is .File { f } {
+        let path = s.search.found.files[f].path.clone()
+        if s.search.folded.find_index({ p => p == path }) is .Some(i) { let _ = s.search.folded.try_remove(i) } else { s.search.folded.push(path) }
+        s.search.fold()
+        s.search.at = .None
+        return
+    }
+    s.choose_result(row, p.clicks == 2, mut tx)
+}
+
+pub fn Window.fit_search(mut s: Window, h: f32) {
+    let w = s.sidebar - 40.0
+    s.search.wanted.field.fit(w - 14.0 - 70.0, 28.0)
+    s.search.with.fit(w - 14.0, 28.0)
+    let above: f32 = 28.0 + 32.0 + if s.search.replacing { 34.0 } else { 0.0 }
+    s.search.list.fit(s.sidebar - 20.0, std.num.max(h - above, 0.0))
+}
+
+pub fn Window.draw_search(s: Window, mut v: ui.View<What>, caret: bool) {
+    let q = s.search
+    let w = s.sidebar - 40.0
+    v.col("search", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("fields", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            widgets.expander(mut v, q.replacing, .Press { what: .Replacing })
+            v.col("both", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+                framed(mut v, "what", w, 28.0, q.wanted.field.page.focused, q.wrong) { mut v =>
+                    draw_field(q.wanted.field, mut v, .Search, caret)
+                    v.space()
+                    q.wanted.draw_matches(mut v, .Search)
+                }
+                if q.replacing { framed(mut v, "with", w, 28.0, q.with.page.focused, false) { mut v => draw_field(q.with, mut v, .SearchWith, caret) } }
+            }
+        }
+        v.row("status", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(2.0, 0.0) }) }) { mut v =>
+            // What was just done matters more than what is left, until something else is searched for.
+            let (said, color) = if q.wrong { (q.status.clone(), kit.DELETED) } else if q.replaced is .Some(done) && q.settled { (done.summary(), kit.TEXT) } else { (q.status.clone(), kit.MUTED) }
+            let room = s.sidebar - 24.0 - if q.replacing { 84.0 } else { 0.0 } - if q.replaced is .Some(_) { 50.0 } else { 0.0 }
+            words(mut v, "said", kit.cut(mut v, said, room, kit.face(11.0)), color, kit.face(11.0))
+            v.space()
+            if q.replaced is .Some(_) { widgets.small_button(mut v, "Undo", "Take the last replacing back", q.settled, .Press { what: .UndoReplace }) }
+            if q.replacing {
+                let help = if q.found.more { "There are too many results: search for something narrower" } else { "Replace every result (⌘↩)" }
+                widgets.small_button(mut v, "Replace All", help, q.settled && !q.found.more && !q.rows.is_empty(), .Press { what: .ReplaceAll })
+            }
+        }
+        v.scope("list", |move e: widgets.ListEvent| -> What { .List { on: .Search, e } }, |mut v| {
+            q.list.draw(mut v, "results", "Results") { mut v, i, y => q.paint(mut v, i, y) }
+        })
+    }
+}
+
+priv fn Search.paint(q: Search, mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+    let w = q.list.scroll.w
+    let (chosen, over) = (q.at == .Some(i), q.list.over == .Some(i))
+    if chosen { widgets.in_use(mut v, y, w, HIT_H) } else if over { kit.fill(mut v, 0.0, y, w, HIT_H, kit.mix(0x19283c, 0.35, kit.PANEL), 6.0) }
+    let muted = kit.rgb(kit.MUTED)
+    let small = kit.face(11.0)
+    let font = kit.face(13.0)
+    match q.rows[i] {
+        .File { f } => {
+            let file = q.found.files[f]
+            let open = !q.folded.contains(file.path)
+            kit.icon(mut v, if open { .TreeChevron } else { .TreeChevronRight }, 8.0, y + 4.0, 16.0, muted)
+            let glyph = kit.icon_for(file.path)
+            kit.icon(mut v, glyph.icon, 29.0, y + 4.0, 16.0, kit.rgb(glyph.color))
+            let name = name_of(file.path).to_owned()
+            let wide = v.measure_text(name, font)
+            kit.put(mut v, name, 50.0, y, wide + 2.0, HIT_H, kit.rgb(kit.TEXT), font)
+            let count = "${file.hits.len()}"
+            let of = v.measure_text(count, small)
+            kit.put(mut v, count, w - 8.0 - of, y, of + 2.0, HIT_H, muted, small)
+            let from = 50.0 + wide + 5.0
+            let room = w - 8.0 - of - 5.0 - from
+            kit.put(mut v, kit.cut_head(mut v, folder_part(file.path).to_owned(), room, small), from, y, room, HIT_H, muted, small)
+        }
+        .Hit { f, h } => {
+            let hit = q.found.files[f].hits[h]
+            let x: f32 = 34.0
+            let room = w - 8.0 - x
+            let ground: u32 = kit.PANEL
+            let before = v.measure_text(hit.excerpt[..hit.mark.start].clone(), font)
+            let there = v.measure_text(hit.excerpt[..hit.mark.end].clone(), font)
+            let text = hit.excerpt.clone()
+            if hit.new is .Some(new) {
+                // What would replace the match stands after it.
+                let new = new.replace("\n", "↵").replace("\t", " ")
+                text = "${hit.excerpt[..hit.mark.end]}$new${hit.excerpt[hit.mark.end..]}"
+                let after = v.measure_text("${hit.excerpt[..hit.mark.end]}$new", font)
+                if before < room { kit.fill(mut v, x + before, y + 4.0, std.num.min(there, room) - before, 16.0, kit.mix(kit.DELETED, 0.3, ground), 2.0) }
+                if there < room { kit.fill(mut v, x + there, y + 4.0, std.num.min(after, room) - there, 16.0, kit.mix(kit.ADDED, 0.3, ground), 2.0) }
+            } else if before < room {
+                kit.fill(mut v, x + before - 1.0, y + 4.0, std.num.min(there, room) - before + 2.0, 16.0, found_color(false, ground), 3.0)
+            }
+            kit.put(mut v, kit.cut(mut v, text, room, font), x, y, room, HIT_H, if chosen { kit.rgb(kit.TEXT) } else { muted }, font)
+            // Drawn after the text, through the middle of what goes.
+            if hit.new is .Some(_) && before < room { strike(mut v, x + before, y + 12.0, std.num.min(there, room) - before) }
+        }
+    }
+    if over && q.replacing && q.settled {
+        kit.fill(mut v, w - ONE_AT, y + 2.0, 20.0, 20.0, kit.rgb(if q.list.x >= w - ONE_AT { kit.SEPARATOR } else { kit.PANEL }), 4.0)
+        kit.icon(mut v, .Replace, w - ONE_AT + 2.0, y + 4.0, 16.0, muted)
+    }
+}
+
+/// A line through text.
+priv fn strike(mut v: ui.View<widgets.ListEvent>, x: f32, y: f32, w: f32) { kit.fill(mut v, x, y, w, 1.0, kit.rgb(kit.DELETED)) }

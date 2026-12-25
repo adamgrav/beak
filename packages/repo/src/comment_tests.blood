@@ -1,0 +1,49 @@
+namespace repo
+
+fn after_toggle(text: str, t: Toggled) -> str { "${text[0..t.range.start]}${t.with}${text[t.range.end..]}" }
+
+/// The text and what is selected in it afterwards.
+fn toggled(text: str, a: u64, b: u64, open: str, close: str) -> str {
+    let marks = Marks { open: open.clone(), close: close.clone() }
+    let .Some(t) = toggle_comments(text, [Span { start: a, end: b }], marks) else { return "nothing" }
+    "${after_toggle(text, t)}|${t.carets[0].start}-${t.carets[0].end}"
+}
+
+test "makes comments and back" {
+    let text = "a {\n    b\n\n      c\n}\n"
+    let commented = "a {\n    // b\n\n    //   c\n}\n"
+    assert toggled(text, 8, 17, "//", "").starts_with("$commented|")
+    assert toggled(commented, 4, 24, "//", "").starts_with("$text|")
+    // The caret stays by the same letter.
+    assert toggled("ab", 1, 1, "#", "") == "# ab|3-3"
+    assert toggled("# ab", 3, 3, "#", "") == "ab|1-1"
+    assert toggled("# ab", 1, 1, "#", "") == "ab|0-0"
+    assert toggled("", 0, 0, "#", "") == "# |2-2"
+    // The line after the selection is left alone.
+    assert toggled("a\nb", 0, 2, "#", "") == "# a\nb|2-4"
+    // Empty lines alone are nothing to make comments of.
+    assert toggled("\n\n\n", 0, 2, "#", "") == "\n\n\n|0-2"
+}
+
+test "closes comments that need it" {
+    assert toggled("  <b>", 5, 5, "<!--", "-->") == "  <!-- <b> -->|10-10"
+    assert toggled("  <!-- <b> -->", 10, 10, "<!--", "-->") == "  <b>|5-5"
+    assert toggled("<!---->", 0, 0, "<!--", "-->") == "|0-0"
+    assert toggled("<!-->", 0, 0, "<!--", "-->") == "<!-- <!--> -->|5-5"
+}
+
+fn at_byte(at: u64) -> Span { Span { start: at, end: at } }
+
+test "makes comments at every caret" {
+    let marks = Marks.of("rust") ?? Marks { open: "" }
+    let text = "a\nb\nc\n"
+    let t = toggle_comments(text, [at_byte(4), at_byte(0), at_byte(1)], marks) ?? Toggled { range: at_byte(0), with: "", carets: [] }
+    let new = after_toggle(text, t)
+    assert new == "// a\nb\n// c\n"
+    assert t.carets == [at_byte(4), at_byte(10)]
+    let back = toggle_comments(new, t.carets, marks) ?? t.clone()
+    assert after_toggle(new, back) == text
+    assert back.carets == [at_byte(1), at_byte(4)]
+    assert toggle_comments(text, [], marks) is .None
+    assert Marks.of("text") is .None
+}

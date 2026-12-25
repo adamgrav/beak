@@ -1,0 +1,138 @@
+/// What events do to a page.
+namespace editor
+
+/// Whether an event is for the text. The rest is left to the app, such as its own shortcuts and
+/// a pointer that only passes over.
+pub fn Page.wants(p: Page, e: Edit, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, clicks: _ } => button == .Left
+        .Move => !(p.held is .Nothing) || p.scroll.is_held() || !p.scroll.near || p.scroll.over != p.over_bar(ev.x)
+        .Key { key, repeat: _ } => !p.composing.is_empty() || e.takes(key, ev.mods)
+        .KeyUp { key: _ } | .Mods => false
+        .Leave => p.scroll.near
+        // A field that shows all it has leaves the wheel to what it is in.
+        .Wheel { dx: _, dy: _, precise: _ } => p.scroll.most_y() > 0.0 || p.scroll.most_x() > 0.0
+        _ => true
+    }
+}
+priv fn Page.over_bar(p: Page, x: f32) -> bool { p.frame.wraps && x >= p.w - kit.BAR_W && x <= p.w && p.scroll.most_y() > 0.0 }
+
+/// Does what an event asks for. The window must be drawn again after it. If the look of the page
+/// goes by the text or by what is selected, `show` comes first.
+pub fn Page.handle(mut p: Page, mut e: Edit, ev: ui.InputEvent) -> Outcome {
+    let was = e.rev()
+    if p.rev != .Some(was) { p.keep(e) }
+    let out = Outcome { did: Did {}, changed: false }
+    let shows = false
+    let composed = !p.composing.is_empty()
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button != .Left { return out }
+            p.blink.touch(ev.time_ns)
+            p.x = ev.x
+            p.y = ev.y
+            if p.frame.wraps && p.scroll.grab(ev.x, ev.y) { return out }
+            p.end_composing()
+            let (c, under) = p.hit(ev.x, ev.y)
+            p.held = e.press(c.focus, under, ev.x, ev.y, clicks, ev.mods)
+            p.lean(mut e, c)
+        }
+        .Move => {
+            p.scroll.near = true
+            p.scroll.over = p.over_bar(ev.x)
+            p.x = ev.x
+            p.y = ev.y
+            if p.scroll.is_held() {
+                p.scroll.drag(ev.y)
+                p.look_around(e)
+            } else { out.again = p.drag_on(mut e) }
+        }
+        .Up { button: _ } => {
+            let (c, _) = p.hit(ev.x, ev.y)
+            e.release(std.mem.replace(mut p.held, .Nothing), c.focus, ev.mods)
+            p.scroll.release()
+        }
+        .Cancel => {
+            p.held = .Nothing
+            p.scroll.release()
+        }
+        .Leave => { p.scroll.over = false; p.scroll.near = false }
+        .Wheel { dx, dy, precise: _ } => {
+            let _ = p.scroll.by(dx, dy)
+            p.look_around(e)
+        }
+        .Key { key, repeat: _ } => {
+            if composed { return out }
+            p.blink.touch(ev.time_ns)
+            let line_h = p.sheet.base.line_h
+            let page = std.num.max((p.h / line_h).to_u64(), 2) - 1
+            out.did = e.key(mut p, key, ev.mods, page)
+            if out.did.pages != 0 {
+                let _ = p.scroll.by(0.0, out.did.pages.to_f32() * page.to_f32() * line_h)
+                p.look_around(e)
+            } else { shows = out.did.used && !stays(key, ev.mods) }
+        }
+        .Text { text } => {
+            p.blink.touch(ev.time_ns)
+            p.end_composing()
+            e.typed(text)
+            shows = true
+        }
+        .Composing { text, caret } => {
+            p.blink.touch(ev.time_ns)
+            if e.locked { return out }
+            if e.has_selection() && !text.is_empty() { e.insert("") }
+            p.composing_at = std.num.min(caret, text.len())
+            p.composing = text.clone()
+            shows = true
+        }
+        .Focus => {
+            p.focused = true
+            p.blink.touch(ev.time_ns)
+        }
+        .Blur => {
+            p.focused = false
+            p.end_composing()
+        }
+        _ => {}
+    }
+    out.changed = e.rev() != was
+    if out.changed || composed || p.is_composing() { p.keep(e) }
+    if shows { p.reveal(e) }
+    out
+}
+
+priv fn Page.end_composing(mut p: Page) {
+    p.composing.clear()
+    p.composing_at = 0
+}
+pub fn Page.is_composing(p: Page) -> bool { !p.composing.is_empty() }
+
+/// Has the caret at the end of the row that was pressed and not at the start of the next.
+priv fn Page.lean(p: Page, mut e: Edit, c: Caret) {
+    if !c.upper || e.has_more_carets() || e.caret().focus != c.focus { return }
+    e.set_carets(Carets { all: [Caret { upper: true, ..e.caret() }] })
+}
+
+/// Follows the pointer while the button is down. Says whether it is at an edge that there is more
+/// text behind.
+priv fn Page.drag_on(mut p: Page, mut e: Edit) -> bool {
+    if p.held is .Nothing { return false }
+    let (c, under) = p.hit(p.x, p.y)
+    e.drag(mut p.held, c.focus, under, p.x, p.y)
+    if p.held is .Holding { x: _, y: _ } { return false }
+    p.lean(mut e, c)
+    let (dx, dy) = p.beyond()
+    dy < 0.0 && p.scroll.y > 0.0 || dy > 0.0 && p.scroll.y < p.scroll.most_y() || dx < 0.0 && p.scroll.x > 0.0 || dx > 0.0 && p.scroll.x < p.scroll.most_x()
+}
+priv fn Page.beyond(p: Page) -> (f32, f32) { (if p.frame.wraps { 0.0 } else { past(p.x, p.w) }, if p.scroll.most_y() > 0.0 { past(p.y, p.h) } else { 0.0 }) }
+
+/// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
+/// whether to call it again.
+pub fn Page.tick(mut p: Page, mut e: Edit, seconds: f32) -> bool {
+    if p.held is .Nothing { return false }
+    let (dx, dy) = p.beyond()
+    let _ = p.scroll.by(drift(dx, seconds), drift(dy, seconds))
+    p.look_around(e)
+    p.drag_on(mut e)
+}

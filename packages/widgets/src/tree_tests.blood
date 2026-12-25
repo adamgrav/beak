@@ -1,0 +1,85 @@
+namespace widgets.tests
+
+priv fn drawn(t: widgets.Tree) -> str {
+    let out = ""
+    for i in 0..t.len() {
+        let r = t.row(i)
+        if i > 0 { out.push(" ") }
+        out.push(".".repeat(r.depth.to_u64()))
+        out.push(r.name)
+        if r.folder { out.push(if r.open { "/" } else { "+" }) }
+        if r.used { out.push("*") }
+    }
+    out
+}
+
+const FILES: [str; 8] = ["B.md", "a.txt", "a/b/c/d.rs", "a/b/c/e.rs", "file10", "file2", "z/one", "z/y/two"]
+
+test "folders come first and chains share a row" {
+    let t = widgets.Tree.new(FILES)
+    assert drawn(t) == "a/b/c+ z+ a.txt B.md file2 file10"
+    t.set_open("a/b/c", true)
+    t.set_open("z", true)
+    assert drawn(t) == "a/b/c/ .d.rs .e.rs z/ .y+ .one a.txt B.md file2 file10"
+    assert t.contains("z/y/two") && !t.contains("a/b") && !t.contains("z/y/tw")
+    assert t.row(1).id == "a/b/c/d.rs"
+    assert t.is_folder("z/y") && !t.is_folder("z/one")
+}
+
+test "a new list keeps what is open and used" {
+    let t = widgets.Tree.new(FILES)
+    assert t.reveal("z/y/two")
+    let new = widgets.Tree.new(["a.txt", "z/new", "z/y/two"])
+    new.keep(t)
+    assert drawn(new) == "z/ .y/ ..two* .new a.txt"
+    assert !new.reveal("gone")
+}
+
+test "keys go through the rows" {
+    let t = widgets.Tree.new(FILES)
+    t.scroll.fit(200.0, 60.0, 200.0, 146.0)
+    assert t.key(.Down) == .Chosen && drawn(t).starts_with("a/b/c+*")
+    assert t.key(.Right) == .Handled && t.is_open("a/b/c")
+    assert t.key(.Right) == .Chosen && t.used() == .Some("a/b/c/d.rs")
+    assert t.key(.Enter) == .Open
+    assert t.key(.Left) == .Chosen && t.used() == .Some("a/b/c")
+    assert t.key(.Left) == .Handled && !t.is_open("a/b/c")
+    assert t.key(.End) == .Chosen && t.used() == .Some("file10")
+    assert t.scroll.y > 0.0
+    assert t.key(.Down) == .Handled
+    // Letters typed soon after each other belong together.
+    assert t.type_letters("b", 0) == .Chosen && t.used() == .Some("B.md")
+    let _ = t.type_letters("f", 5000)
+    let _ = t.type_letters("i", 5100)
+    assert t.used() == .Some("file2")
+}
+
+test "groups stand open above their files" {
+    let t = widgets.Tree {}
+    t.add_group("staged", ["a/x", "b"])
+    t.add_group("changed", ["a/x"])
+    assert drawn(t) == "staged/ .a+ .b changed/ .a+"
+    t.set_open("changed/a", true)
+    assert t.row(5).id == "changed/a/x" && t.row(5).name == "x"
+}
+
+test "a file without a name stands last in its folder" {
+    let t = widgets.Tree.new(FILES)
+    t.select("file2")
+    t.insert("z", "z/\0")
+    t.expand_to("z/\0")
+    assert drawn(t) == "a/b/c+ z/ .y+ .one . a.txt B.md file2* file10"
+    t.insert("", "/\0")
+    assert t.row(t.len() - 1).id == "/\0"
+    t.set_open("a/b/c", true)
+    assert t.reveal("a/b/c/e.rs") && t.used() == .Some("a/b/c/e.rs")
+}
+
+test "names are sorted as the Finder does" {
+    // This order is what `localizedStandardCompare` gives.
+    let sorted = "_ - , ; : ! ? . ' \" ( ) [ ] { } @ * \\ & # % ` ^ + < = > | ~ $ 0 1 9 a A ä a_b a-b a.b A.b ab b B e E é file2 file02 File2 file10 foo_bar.rs foo-bar.rs foo.rs Foo.rs foobar.rs o O ö z Z z1 z01 日本"
+    let names = std.text.split_whitespace(sorted)
+    names.reverse()
+    names.sort_by { a, b => widgets.by_name(a, b) }
+    assert std.text.join(names, " ") == sorted
+}

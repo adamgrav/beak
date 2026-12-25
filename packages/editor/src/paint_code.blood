@@ -1,0 +1,279 @@
+/// Draws the lines of code that show, and of a long line only the columns that do.
+namespace editor
+
+/// The line with the caret, what is selected and the brackets that belong together, as they come
+/// out over the page.
+const CURRENT: u32 = 0x171717
+const SELECTED: u32 = 0x3a3a3a
+priv const BRACKET: u32 = 0x192b42
+priv const BRACKET_RING: u32 = 0x2d568c
+
+/// The colours of a line with something put in at `at`, `more` bytes long, that has none.
+@derive(Copy)
+priv struct Shift { at: u64, more: u64 }
+
+/// Draws the text with its numbers in all the room that `fit` was told of. `tints` gives the
+/// colours of a line, in order, with places from its start. `caret` is whether the caret shows
+/// just now, from `blink`.
+pub fn Code.draw<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, key: str, caret: bool, tints: |u64| -> [kit.Tint], send: |move ui.InputEvent| -> Msg) {
+    let gutter = c.gutter(e)
+    let (first, end) = c.lines(e)
+    let line_h = c.grid.code.line_h
+    let main = e.caret()
+    // Of whole lines that are selected, the last one is the current one.
+    let current = {
+        let line = e.text.line_of(main.focus)
+        if main.focus > main.anchor && main.focus == e.text.line_start(line) { line - 1 } else { line }
+    }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(c.w), h: ui.Sizing.fixed(c.h), style: clip }) { mut v =>
+        if current >= first && current < end { kit.fill(mut v, 0.0, c.top(current), c.w, line_h, kit.rgb(CURRENT)) }
+        kit.fill(mut v, gutter - 1.0, 0.0, 1.0, c.h, kit.rgb(kit.BORDER))
+        v.row("lines", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("numbers", ui.Box { w: ui.Sizing.fixed(gutter), h: .Fill, style: clip }) { mut v => c.paint_numbers(e, mut v, first, end, current) }
+            v.col("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+                c.paint_under(e, mut v, first, end)
+                for i in first..end { c.paint_line(e, mut v, i, tints(i)) }
+                if c.focused && !e.locked && (caret || !(c.held is .Nothing)) { c.paint_carets(e, mut v, first, end) }
+            }
+        }
+        v.col("bar", ui.Box { w: .Fill, h: .Fill }) { mut v => c.paint_bars(mut v) }
+    }
+    v.describe(if e.locked { ui.READ_ONLY } else { 0 }, spoken(e))
+    v.on_input() { move ev => if c.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
+}
+
+/// What is read out: what is selected or else the line with the caret, and never much of it.
+fn spoken(e: Edit) -> str {
+    let c = e.caret()
+    let (from, to) = if c.is_empty() {
+        let line = e.text.line_of(c.focus)
+        (e.text.line_start(line), e.text.line_end(line))
+    } else { (c.from(), c.to()) }
+    e.text.slice(from, std.num.min(to, e.text.floor(from + 1000)))
+}
+
+priv fn Code.top(c: Code, line: u64) -> f32 { PAD_Y + line.to_f32() * c.grid.code.line_h - c.scroll.y }
+
+priv fn Code.paint_numbers<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64, current: u64) {
+    let line_h = c.grid.code.line_h
+    let font = c.grid.code.font()
+    let gutter = c.gutter(e)
+    for b in c.beside {
+        if b.last < first || b.first >= end { continue }
+        match b.look {
+            .Bar { color } => kit.fill(mut v, 0.0, c.top(b.first), 3.0, (b.last + 1 - b.first).to_f32() * line_h, kit.rgb(color))
+            .Dot { color } => kit.fill(mut v, 0.0, c.top(b.last) + line_h - 2.5, 5.0, 5.0, kit.rgb(color), 2.5)
+        }
+    }
+    for i in first..end {
+        kit.put(mut v, "${i + 1}", PAD_X, c.top(i), gutter, line_h, kit.rgb(if i == current { kit.TEXT } else { kit.FAINTER }), font)
+    }
+}
+
+/// The columns that bytes `from..to` of a line take, each stretch by itself.
+priv fn Grid.spans(g: Grid, s: str, from: u64, to: u64, left: f32, right: f32, put: |f32, f32| -> ()) {
+    let col: f32 = 0.0
+    let i: u64 = 0
+    let open: Option<(f32, f32)> = .None
+    while i < s.len && i < to && col < right {
+        let t = g.stretch(s, i, col)
+        if t.to > from && t.col + t.wide > left {
+            let a = g.within(s, t, std.num.max(from, t.from))
+            let b = g.within_or_end(s, t, std.num.min(to, t.to))
+            let (lo, hi) = (std.num.max(std.num.min(a, b), left), std.num.min(std.num.max(a, b), right))
+            if open is .Some((x, end)) && (end - lo).abs() < 0.01 { open = .Some((x, hi)) } else {
+                if open is .Some((x, end)) { put(x, end - x) }
+                open = .Some((lo, hi))
+            }
+        }
+        col += t.wide
+        i = t.to
+    }
+    if open is .Some((x, end)) { put(x, end - x) }
+}
+
+/// What is under the text: marks, brackets and what is selected.
+priv fn Code.paint_under<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64) {
+    if first >= end { return }
+    let from = e.text.line_start(first)
+    let to = e.text.line_end(end - 1)
+    let i = first_after(c.marks, from)
+    while i < c.marks.len() && c.marks[i].from <= to {
+        c.paint_range(e, mut v, c.marks[i].from, c.marks[i].to, c.marks[i].color, c.marks[i].ring, first, end, false)
+        i += 1
+    }
+    if c.brackets is .Some((a, b)) && c.focused {
+        for at in [a, b] {
+            if at >= from && at < to { c.paint_range(e, mut v, at, at + 1, kit.rgb(BRACKET), .Some(kit.rgb(BRACKET_RING)), first, end, false) }
+        }
+    }
+    for s in e.carets.all {
+        if s.to() < from || s.from() > to || s.is_empty() { continue }
+        c.paint_range(e, mut v, s.from(), s.to(), kit.rgb(SELECTED), .None, first, end, true)
+    }
+}
+
+/// The first of `marks`, which are in order, that ends after `at`.
+fn first_after(marks: Vec<Mark>, at: u64) -> u64 {
+    let (lo, hi) = (0u64, marks.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if marks[mid].to <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Code.paint_range<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, from: u64, to: u64, color: ui.Color, ring: Option<ui.Color>, first: u64, end: u64, breaks: bool) {
+    let code = c.grid.code
+    let left = std.num.max((c.scroll.x - PAD_X) / code.char_w - 2.0, 0.0)
+    let right = (c.scroll.x + c.scroll.w) / code.char_w + 2.0
+    let a = std.num.max(e.text.line_of(from), first)
+    let b = std.num.min(e.text.line_of(to) + 1, end)
+    let typed_in = if c.is_composing() { e.text.line_of(e.caret().focus) } else { std.u64.MAX }
+    for line in a..b {
+        // An input method moves what follows it, until the text is really there.
+        if line == typed_in { continue }
+        let s = e.text.line(line)
+        let start = e.text.line_start(line)
+        let y = c.top(line)
+        let lo = if from > start { from - start } else { 0 }
+        let hi = std.num.min(to - start, s.len)
+        c.grid.spans(s, lo, hi, left, right) { x, wide =>
+            let at = ui.Rect.new(PAD_X + x * code.char_w - c.scroll.x, y, wide * code.char_w, code.line_h)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius: if breaks { 0.0 } else { 2.0 }, border_w: if ring is .Some(_) { 1.0 } else { 0.0 }, border_color: ring ?? ui.Color.clear() })
+        }
+        // The line's break is selected as well.
+        if breaks && to > start + s.len {
+            let x = PAD_X + c.grid.column(s, s.len) * code.char_w - c.scroll.x
+            kit.fill(mut v, x, y, code.char_w, code.line_h, color)
+        }
+    }
+}
+
+priv fn Code.paint_line<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, line: u64, tints: [kit.Tint]) {
+    let s = e.text.line(line)
+    if !c.composing.is_empty() {
+        let at = e.caret().focus
+        let start = e.text.line_start(line)
+        if at >= start && at <= start + s.len {
+            let whole = "${s[..at - start]}${c.composing}${s[at - start..]}"
+            c.paint_text(mut v, whole, c.top(line), tints, Shift { at: at - start, more: c.composing.len() })
+            return
+        }
+    }
+    c.paint_text(mut v, s, c.top(line), tints, Shift { at: std.u64.MAX, more: 0 })
+}
+
+priv fn Code.paint_text<Msg>(c: Code, mut v: ui.View<Msg>, s: str, y: f32, tints: [kit.Tint], shift: Shift) {
+    let code = c.grid.code
+    let font = code.font()
+    let origin = PAD_X - c.scroll.x
+    let left = std.num.max((c.scroll.x - PAD_X) / code.char_w - 1.0, 0.0)
+    let right = (c.scroll.x + c.scroll.w) / code.char_w + 1.0
+    let col: f32 = 0.0
+    let i: u64 = 0
+    let next: u64 = 0
+    let started = false
+    while i < s.len && col < right {
+        let t = c.grid.stretch(s, i, col)
+        col += t.wide
+        i = t.to
+        if col < left || t.cells == .Tab { continue }
+        let (from, to) = if t.cells == .Plain {
+            (t.from + std.num.max(left - t.col, 0.0).to_u64(), std.num.min(t.from + std.num.max(right - t.col, 0.0).ceil().to_u64(), t.to))
+        } else { (t.from, t.to) }
+        if !started {
+            // The first colour that reaches into what shows.
+            started = true
+            let hi = tints.len
+            while next < hi {
+                let mid = next + (hi - next) / 2
+                if place(tints[mid].at + tints[mid].len, shift) <= from { next = mid + 1 } else { hi = mid }
+            }
+        }
+        let at = from
+        while at < to {
+            while next < tints.len && place(tints[next].at + tints[next].len, shift) <= at { next += 1 }
+            let color = kit.TEXT
+            let stop = to
+            if next < tints.len {
+                let a = place(tints[next].at, shift)
+                if a > at { stop = std.num.min(stop, a) } else {
+                    color = tints[next].kind.color()
+                    stop = std.num.min(stop, place(tints[next].at + tints[next].len, shift))
+                }
+            }
+            let x = match t.cells {
+                .Plain => t.col + (at - t.from).to_f32()
+                .Wide => {
+                    // One by one, as a font's wide characters are not two columns wide.
+                    let one = if t.wide > 2.0 { at + 3 } else { t.to }
+                    stop = std.num.min(std.num.max(stop, one), one)
+                    t.col + (at - t.from).to_f32() / (t.to - t.from).to_f32() * t.wide
+                }
+                _ => {
+                    stop = t.to
+                    t.col
+                }
+            }
+            if !is_blank(s, at, stop) { kit.put(mut v, s[at..stop], origin + x * code.char_w, y, (stop - at + 4).to_f32() * code.char_w * 2.0, code.line_h, kit.rgb(color), font) }
+            at = stop
+        }
+    }
+    if shift.more > 0 {
+        let a = c.grid.column(s, shift.at)
+        let b = c.grid.column(s, shift.at + shift.more)
+        kit.fill(mut v, origin + a * code.char_w, y + code.line_h - 3.0, (b - a) * code.char_w, 1.0, kit.rgb(kit.TEXT))
+    }
+}
+
+/// Where a place of a line is once something was put in.
+priv fn place(at: u32, shift: Shift) -> u64 { if at.to_u64() > shift.at { at.to_u64() + shift.more } else { at.to_u64() } }
+
+priv fn is_blank(s: str, from: u64, to: u64) -> bool {
+    let b: [u8] = s
+    for i in from..to { if b[i] != 32 { return false } }
+    true
+}
+
+priv fn Code.paint_carets<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64) {
+    if first >= end { return }
+    let gutter = c.gutter(e)
+    let (from, to) = (e.text.line_start(first), e.text.line_end(end - 1))
+    if c.held is .Moving { drop } {
+        let (x, y) = c.place(e, drop)
+        kit.fill(mut v, x - gutter, y, 1.5, c.grid.code.line_h, kit.rgb(kit.TEXT))
+        return
+    }
+    for s in e.carets.all {
+        if s.focus < from || s.focus > to { continue }
+        let (x, y) = if c.composing.is_empty() { c.place(e, s.focus) } else { c.composing_place(e, s.focus) }
+        kit.fill(mut v, x - gutter, y, 1.5, c.grid.code.line_h, kit.rgb(kit.TEXT))
+    }
+}
+
+priv fn Code.composing_place(c: Code, e: Edit, at: u64) -> (f32, f32) {
+    let line = e.text.line_of(at)
+    let s = e.text.line(line)
+    let i = at - e.text.line_start(line)
+    let whole = "${s[..i]}${c.composing}"
+    (c.gutter(e) + PAD_X + c.grid.column(whole, i + c.composing_at) * c.grid.code.char_w - c.scroll.x, c.top(line))
+}
+
+priv fn Code.paint_bars<Msg>(c: Code, mut v: ui.View<Msg>) {
+    let bold = c.scroll.over || c.scroll.is_held()
+    if !c.scroll.near && !c.scroll.is_held() { return }
+    let color = kit.bar_color(bold)
+    if c.scroll.thumb() is .Some((at, long)) {
+        let w: f32 = if bold { 8.0 } else { 6.0 }
+        kit.fill(mut v, c.w - w - 2.0, at + 2.0, w, long - 4.0, color, w / 2.0)
+    }
+    if c.scroll.most_x() > 0.0 {
+        // It ends where the other bar is.
+        let track = c.scroll.w - kit.BAR_W
+        let long = std.num.max(track * c.scroll.w / c.scroll.full_w, 24.0)
+        let at = (track - long) * c.scroll.x / c.scroll.most_x()
+        kit.fill(mut v, c.w - c.scroll.w + at + 2.0, c.h - 8.0, long - 4.0, 6.0, kit.bar_color(false), 3.0)
+    }
+}

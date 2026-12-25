@@ -1,0 +1,190 @@
+/// Puts the new version in the app's place. That is done by the new version itself, which waits for
+/// the old one to end, starts in its place, and brings it back if that doesn't work.
+namespace repo
+
+/// How the new version is told where to say that it shows a window.
+const READY_VAR: str = "BEAK_READY"
+const SECOND: u64 = 1_000_000_000
+
+/// Starts what [[stage_update]] got ready. The app has to end right after this.
+pub fn install_update(site: Site, offer: Offer) needs { Machine } fails { Fault } {
+    let .Some(s) = read_staged(site.dir) else { fail Fault.new("The new version is gone.") }
+    if s.sha256 != offer.sha256 || s.version != offer.version { fail Fault.new("The new version is gone.") }
+    let .Some(app) = installed_app(site) else { fail Fault.new(BUILT_HERE) }
+    if !is_replaceable(app) { fail Fault.new(NO_PLACE) }
+    if !is_intact(s, stage_root(app, site.dir)) { fail Fault.new(NOT_SIGNED) }
+    let new = staged_app(s.ready)
+    let plan = Handover { wait: std.sys.Process.pid().to_u64(), app, new: new.clone(), version: s.version.clone(), sha256: s.sha256.clone() }
+    let child = start(std.sys.Command { args: plan.args(), cwd: "/", ..std.sys.command("$new/$APP_PROGRAM") })?
+    let_go(move child)
+}
+
+priv fn start(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { Fault } {
+    try {
+        std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+        })?
+    } catch { e => fail Fault.io(e) }
+}
+
+/// Has the program go on when this one ends.
+priv fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error: _ } = move e
+            child.abort()
+        }
+    }
+}
+
+/// What the old version tells the new one.
+@derive(Eq, Show)
+struct Handover {
+    /// The process that has to end first.
+    wait: u64
+    /// The app that is replaced, and the one that takes its place.
+    app: str
+    new: str
+    version: str
+    sha256: str
+}
+
+const APPLY: str = "--apply-update"
+
+fn Handover.args(h: Handover) -> Vec<str> {
+    [APPLY, "${h.wait}", h.app.clone(), h.new.clone(), h.version.clone(), h.sha256.clone()]
+}
+
+fn Handover.parse(args: Vec<str>) -> Option<Handover> {
+    if args.len() != 6 || args[0] != APPLY || args.contains("") { return .None }
+    let wait: Option<u64> = try std.num.parse_u64(args[1])
+    if (wait ?? 0) < 2 || (wait ?? 0) > 0x7fff_ffff { return .None }
+    .Some(Handover { wait: wait ?? 0, app: args[2].clone(), new: args[3].clone(), version: args[4].clone(), sha256: args[5].clone() })
+}
+
+/// Whether this is just what was staged, for the app that it says, and started from where it was
+/// staged. Anyone can start the program with these arguments.
+fn Handover.is_known(h: Handover, site: Site) -> bool needs { Machine } {
+    let .Some(s) = read_staged(site.dir) else { return false }
+    let (.Ok(app), .Ok(exe), .Ok(new)) = (try std.sys.Fs.resolve(h.app), try std.sys.Fs.resolve(site.exe), try std.sys.Fs.resolve("${h.new}/$APP_PROGRAM")) else { return false }
+    h.version == site.version && s.version == site.version && h.sha256 == s.sha256 && h.new == staged_app(s.ready)
+        && is_intact(s, stage_root(h.app, site.dir)) && exe == new
+        && app == h.app && app_of("$app/$APP_PROGRAM") is .Some(_) && !app.starts_with("${s.ready}/")
+        && (try verify_app(h.app, site.notarized)) is .Ok(_)
+        && (try verify_app(h.new, site.notarized)) is .Ok(_)
+}
+
+/// Whether the program was started with these arguments, without its own name, to replace the app.
+/// Then nothing but [[replace_app]] is to run.
+pub fn is_handover(args: Vec<str>) -> bool { !args.is_empty() && args[0] == APPLY }
+
+/// Replaces the app as it was told to in `args`. Returns what the program has to exit with.
+pub fn replace_app(args: Vec<str>, site: Site) -> i32 needs { Machine, std.sys.Clock } {
+    let .Some(h) = Handover.parse(args) else { return 2 }
+    if !h.is_known(site) { return 2 }
+    let done = try h.carry_out(site.dir)
+    // For the system to know the new version by its icon and what it opens.
+    let _ = try tool("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", h.app.clone()])
+    if done is .Err(e) {
+        let _ = try put_whole("${site.dir}/failed", std.bytes.of_str(e.text), false)
+        // The old version ended, or didn't want to. Either way this shows it.
+        let _ = try tool("/usr/bin/open", [h.app.clone()])
+        return 1
+    }
+    0
+}
+
+fn Handover.carry_out(h: Handover, dir: str) needs { Machine, std.sys.Clock } fails { Fault } {
+    let end = std.sys.Clock.now() + 30 * SECOND
+    while is_running(h.wait) {
+        if std.sys.Clock.now() >= end { fail Fault.new("The version before did not quit.") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let backup = swap_and_start(h.app, h.new, "$dir/first-frame", 10 * SECOND)?
+    let _ = try std.sys.Fs.remove("$dir/staged.json")
+    let _ = try std.sys.Fs.remove("$dir/failed")
+    let mark = mark_of("${h.app}/$APP_PROGRAM")?
+    let _ = try write_record("$dir/installed.json", Installed { sha256: h.sha256.clone(), dev: mark.dev, ino: mark.ino })
+    let _ = try std.sys.Fs.remove_tree(backup)
+    // What is left of the folder that it was staged in: `ready-…/unpacked/….app`.
+    let _ = try std.sys.Fs.remove_tree(folder_of(folder_of(h.new)))
+}
+
+/// Puts `new` in place of `app` and starts it. It gets `patience` to show a window, which `marker`
+/// tells; without that it is stopped and the old one put back. Returns where the old one is.
+priv fn swap_and_start(app: str, new: str, marker: str, patience: u64) -> str needs { Machine, std.sys.Clock } fails { Fault } {
+    let backup = swap(app, new)?
+    let started = try start_new("$app/$APP_PROGRAM", marker, patience)
+    let _ = try std.sys.Fs.remove(marker)
+    if started is .Err(e) {
+        put_back(app, backup)?
+        fail e.clone()
+    }
+    backup
+}
+
+/// Returns where the old one is now.
+priv fn swap(app: str, new: str) -> str needs { Machine } fails { Fault } {
+    if (try exchange(new, app)) is .Ok(_) { return new.clone() }
+    // The disk can't do that, or they are on two of them.
+    let (folder, tag) = (folder_of(app), "${std.sys.Process.pid()}-0")
+    let incoming = "$folder/.$APP_FOLDER.incoming-$tag"
+    let previous = "$folder/.$APP_FOLDER.previous-$tag"
+    let done = try {
+        if (try std.sys.Fs.rename(new, incoming)) is .Err(_) { let _ = tool("/usr/bin/ditto", [new.clone(), incoming.clone()])? }
+        io(try std.sys.Fs.rename(app, previous))?
+        let placed = try std.sys.Fs.rename(incoming, app)
+        if placed is .Err(_) { let _ = try std.sys.Fs.rename(previous, app) }
+        io(move placed)?
+    }
+    if done is .Err(e) {
+        let _ = try std.sys.Fs.remove_tree(incoming)
+        fail e.clone()
+    }
+    previous
+}
+
+priv fn put_back(app: str, backup: str) needs { Machine } fails { Fault } {
+    if (try exchange(backup, app)) is .Ok(_) { return }
+    let failed = "$backup.failed"
+    io(try std.sys.Fs.rename(app, failed))?
+    io(try std.sys.Fs.rename(backup, app))?
+    let _ = try std.sys.Fs.remove_tree(failed)
+}
+
+priv fn start_new(program: str, marker: str, patience: u64) needs { Machine, std.sys.Clock } fails { Fault } {
+    let _ = try std.sys.Fs.remove(marker)
+    // This sets the variable and becomes the app, as the same process.
+    let child = start(std.sys.Command { args: ["$READY_VAR=$marker", program.clone()], cwd: "/", ..std.sys.command("/usr/bin/env") })?
+    let end = std.sys.Clock.now() + patience
+    let why = loop {
+        if is_there(marker) { break "" }
+        let ended = try { child.try_wait()? is .Some(_) } catch { _ => true }
+        if ended { break "The new version ended before it showed a window." }
+        if std.sys.Clock.now() >= end { break "The new version did not show a window." }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if why.is_empty() {
+        let_go(move child)
+        return
+    }
+    child.abort()
+    fail Fault { text: why }
+}
+
+/// Tells the program that replaced the app that it works. To be called once a window shows, with the
+/// variables that the app was started with.
+pub fn say_started(vars: Vec<str>) needs { std.sys.Fs } {
+    let .Some(marker) = var_in(vars, READY_VAR) else { return }
+    if !marker.ends_with("/first-frame") { return }
+    if (try std.sys.Fs.open(marker, .CreateNew)) is .Ok(file) { std.sys.Fs.close_quiet(move file) }
+}
+
+/// Why the last update failed, if that wasn't said yet.
+pub fn failed_update(site: Site) -> Option<str> needs { std.sys.Fs } {
+    let file = "${site.dir}/failed"
+    let why: Option<str> = try std.sys.Fs.read_text(file)
+    let _ = try std.sys.Fs.remove(file)
+    why
+}

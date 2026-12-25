@@ -1,0 +1,106 @@
+namespace repo
+
+const CODE: str = "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n"
+
+fn on(text: str, line: u32, count: u32) -> Note {
+    let n = Note { path: "src/a.rs", lines: pair(line, line + count - 1), text: "Rename it" }
+    assert n.put_on(text)
+    n
+}
+
+test "a note follows its lines" {
+    let n = on(CODE, 6, 1)
+    n.find("// new\n\n$CODE")
+    assert n.lines == pair(8, 8)
+    assert !n.outdated
+    n.find(CODE.replace("two", "three"))
+    assert n.outdated
+    // It is back.
+    n.find(CODE)
+    assert n.lines == pair(6, 6)
+    assert !n.outdated
+}
+
+test "a note takes no brace for another" {
+    let n = on(CODE, 7, 1)
+    n.find("fn c() {\n    x();\n}\n\n$CODE")
+    assert n.lines == pair(11, 11)
+    assert !n.outdated
+    n.find("mod x {\n    y();\n}\nend\n")
+    assert n.outdated
+    let short = on("a\n", 1, 1)
+    short.find("")
+    assert short.outdated
+}
+
+test "a note stays on the nearest of equal lines" {
+    let n = on("x\nsame line\nx\nsame line\nx\n", 4, 1)
+    n.before = []
+    n.after = []
+    n.find("same line\nsame line\nsame line\nsame line\nsame line\n")
+    assert n.lines == pair(4, 4)
+}
+
+test "a note goes only on lines that are there" {
+    let n = Note { lines: pair(2, 3) }
+    assert !n.put_on("a\nb\n")
+    n.lines = pair(0, 1)
+    assert !n.put_on("a\nb\n")
+}
+
+fn lang(path: str) -> str { if path.ends_with(".rs") { "rust" } else { "markdown" } }
+
+test "makes one message of notes" {
+    let a = on(CODE, 5, 2)
+    a.outdated = true
+    let b = Note { path: "b.md", old: true, commit: .Some(pair("0123456789abcdef", "Fix")), ..on("```\nx\n", 1, 1) }
+    assert notes_message([a, b], "beak", lang) == std.text.join([
+        "Review notes on the changes in beak:\n\n",
+        "1. src/a.rs:5-6 (the code has changed since, and was then:)\n\n",
+        "```rust\nfn b() {\n    two();\n```\n\nRename it\n\n",
+        "2. b.md:1 (a removed line, numbered as before the change) in commit 0123456789, ",
+        "\u{201c}Fix\u{201d}\n\n````markdown\n```\n````\n\nRename it\n",
+    ], "")
+    let long = on("line\n".repeat(30), 1, 25)
+    assert notes_message([long], "t", lang).contains("\u{2026} 5 more lines\n```")
+}
+
+test "copies what was not copied, and moves notes with their files" {
+    let notes: Vec<Note> = []
+    keep_note(mut notes, Note { id: 1, path: "b/x", lines: pair(4, 4) }, " two ")
+    keep_note(mut notes, Note { id: 2, path: "b/x", lines: pair(2, 9) }, "one")
+    keep_note(mut notes, Note { id: 3, path: "a" }, " ")
+    assert notes.len() == 2
+    assert notes[0].id == 2
+    assert notes[1].text == "two"
+    notes[0].copied = true
+    assert notes_to_copy(notes).len() == 1
+    notes[1].copied = true
+    assert notes_to_copy(notes).len() == 2
+    keep_note(mut notes, notes[1].clone(), "changed")
+    assert notes[1].text == "changed"
+    assert !notes[1].copied
+    assert move_notes(mut notes, "b", "c/d")
+    assert notes[0].path == "c/d/x"
+    assert !move_notes(mut notes, "c/d/xy", "z")
+}
+
+test "keeps notes and forgets them" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("notes")?
+        defer remove_folder(dir)
+        let file = notes_file(dir, "/a/b")
+        assert file == "$dir/notes/363e289cb38ee0cc.json"
+        assert read_notes(file)?.is_empty()
+        let notes: Vec<Note> = [on(CODE, 2, 1)]
+        write_notes(file, notes)?
+        assert read_notes(file)? == notes
+        assert mode_of(std.path.parent(file)?)? == 0o700
+        write_notes(file, [])?
+        write_notes(file, [])?
+        assert !std.sys.Fs.exists(file)?
+        put(file, "[{]")?
+        assert why(try read_notes(file)) != ""
+    }
+}
