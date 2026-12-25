@@ -1,9 +1,8 @@
 //! The diffs, with the headers, fold bars and stripes of `@pierre/diffs`.
-use std::f32::consts::PI;
+use std::f32::consts::{PI, SQRT_2};
+use std::sync::LazyLock;
 
-use rune::{
-    Anim, Cursor, El, Icon, Path, Shape, Span, Tx, canvas_with, col, icon, rich, row, text,
-};
+use rune::{Anim, Cursor, El, Icon, Pixels, PixelsWrap, Span, Tx, col, icon, rich, row, text};
 use rune_kit::Kit;
 use rune_kit::diff::{
     DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FileStatus, FoldRow, Side,
@@ -42,7 +41,7 @@ pub fn changes(s: &State, width: f32, k: &Kit) -> El {
         .file_header(move |s: &State, file, _| header(s, file, &header_kit))
         .decorate_row(move |s: &State, meta, el| match meta.kind {
             DiffRowKind::Gap(gap) => fold_bar(s, meta.file, gap, &row_kit),
-            DiffRowKind::Line => blocks::hovered(s, meta, line(s, meta, el, &row_kit)),
+            DiffRowKind::Line => blocks::hovered(s, meta, line(s, meta, el, width, &row_kit)),
             DiffRowKind::FileHeader if s.is_page(meta.file) && !s.is_folded(meta.file) => {
                 // As wide as the window, though lines of other files may be wider.
                 let page = pages::view(s, meta.file, &row_kit);
@@ -277,67 +276,54 @@ fn middle() -> El {
 }
 
 /// A code line, parted from its line numbers and, in split mode, from the other side, which is
-/// striped where it has no such line.
-fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
+/// striped where it has no such line. Each line in view has these parts, so they are as few as can be.
+fn line(s: &State, meta: DiffRowMeta, el: El, width: f32, k: &Kit) -> El {
     let gutter = base(k).annotation_gutter_w(&s.diff, meta.file);
     let cursor = s.diff.cursor().filter(|c| c.file == meta.file);
+    let part = |key: &str, x: f32, w: f32| {
+        let part = row().key(key).absolute(x, 0.0).w(w);
+        part.h(settings::line_h()).a11y_hidden()
+    };
     // It makes way for the button for a note, which the pointed at and the selected line have.
-    let edge = |old: Option<u32>, new: Option<u32>| {
+    let edge = |key: &str, x: f32, old: Option<u32>, new: Option<u32>| {
         let here = cursor.is_some_and(|c| match c.at.side {
             Side::Old => old == Some(c.at.line),
             Side::New => new == Some(c.at.line),
         });
-        row()
-            .absolute(gutter - LINE, 0.0)
-            .w(LINE)
-            .h_full()
+        part(key, x + gutter - LINE, LINE)
             .fill(hex(BG))
             .group_opacity(if here { 0.0 } else { 1.0 }, 0.0)
     };
     let split = s.diff.mode() == DiffMode::Split && s.diff.single_column(meta.file).is_none();
-    let over = row()
-        .key("over")
-        .absolute(0.0, 0.0)
-        .sticky_left(0.0)
-        .w_full()
-        .h(settings::line_h())
-        .a11y_hidden();
-    let over = if split {
-        let half = |side: Side| {
-            let (old, new) = match side {
-                Side::Old => (meta.old_line, None),
-                Side::New => (None, meta.new_line),
-            };
-            let half = row().grow(1.0).w(0.0).h_full();
-            if old.or(new).is_some() {
-                half.child(edge(old, new))
-            } else {
-                half.child(row().w(gutter - LINE).h_full().fill(hex(EMPTY_GUTTER)))
-                    .child(row().w(LINE).h_full())
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .w(0.0)
-                            .h_full()
-                            .clip_soft(0.0)
-                            .child(stripes(meta.index)),
-                    )
-            }
-        };
-        over.child(half(Side::Old))
-            .child(half(Side::New))
-            .child(middle())
-    } else {
-        // The numbers hold still while the code scrolls sideways under them.
-        let edge = edge(meta.old_line, meta.new_line);
-        over.child(row().sticky_left(0.0).w(gutter).h_full().child(edge))
-    };
     let mut out = col()
         .w_full()
         .hover_group()
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .child(el)
-        .child(over);
+        .child(el);
+    if split {
+        let half = width / 2.0;
+        // Held in place as the line is, or the line would cover it.
+        let mut over = part("over", 0.0, width).sticky_left(0.0);
+        for (keys, x, old, new) in [
+            (["old", "no old", "old stripes"], 0.0, meta.old_line, None),
+            (["new", "no new", "new stripes"], half, None, meta.new_line),
+        ] {
+            over = if old.or(new).is_some() {
+                over.child(edge(keys[0], x, old, new))
+            } else {
+                let room = (half - gutter).max(0.0);
+                over.child(part(keys[1], x, gutter - LINE).fill(hex(EMPTY_GUTTER)))
+                    .child(striped(part(keys[2], x + gutter, room), meta.index))
+            };
+        }
+        // Where the two sides meet.
+        let middle = part("middle", half - LINE / 2.0, LINE).fill(hex(BG));
+        out = out.child(over.child(middle));
+    } else {
+        // The numbers hold still while the code scrolls sideways under them.
+        let edge = edge("edge", 0.0, meta.old_line, meta.new_line);
+        out = out.child(edge.sticky_left(gutter - LINE));
+    }
     // The last line of a file stands clear of the next file's header.
     let next = s.diff.row_meta(meta.index + 1).map(|m| m.kind);
     if matches!(next, None | Some(DiffRowKind::FileHeader)) {
@@ -354,26 +340,30 @@ fn line(s: &State, meta: DiffRowMeta, el: El, k: &Kit) -> El {
     }
 }
 
-/// Diagonal stripes 8 points apart, which carry on from one line to the next.
-fn stripes(index: usize) -> El {
+/// Draws diagonal stripes 8 points apart on `el`, which carry on from one line to the next.
+fn striped(el: El, index: usize) -> El {
     const PITCH: f32 = 8.0;
+    /// One picture that repeats, which is quicker than to draw each stripe. Two pixels a point.
+    static TILE: LazyLock<Pixels> = LazyLock::new(|| {
+        const SIDE: u32 = 16;
+        let alpha = |x, y| (covered(x + y, SIDE) * 255.0).round() as u8;
+        let pixels = (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (x, y)));
+        let rgba = pixels.flat_map(|(x, y)| [255, 255, 255, alpha(x, y)]);
+        Pixels::from_rgba(SIDE, SIDE, rgba.collect())
+    });
     let phase = (index as f32 * settings::line_h()) % PITCH;
-    canvas_with(move |[w, h], _| {
-        // A stripe is one point thick, so this wide along the row's edge.
-        let thick = std::f32::consts::SQRT_2;
-        let mut path = Path::new();
-        let mut x = -phase;
-        while x < w + h {
-            path = path.polygon(vec![
-                [x, 0.0],
-                [x + thick, 0.0],
-                [x + thick - h, h],
-                [x - h, h],
-            ]);
-            x += PITCH;
-        }
-        Shape::new().fill_path(&path, hex(STRIPE))
-    })
-    .w_full()
-    .h_full()
+    el.pixels_wrap(&TILE, [-phase, 0.0, PITCH, PITCH], PixelsWrap::Repeat)
+        .pixels_tint(hex(STRIPE))
+}
+
+/// How much a stripe, one point thick, covers of the pixels on a `diagonal` of the tile.
+fn covered(diagonal: u32, side: u32) -> f32 {
+    // Of a pixel, what lies before a line across it that is at `t` along its top edge.
+    let before = |t: f32| match t.clamp(0.0, 2.0) {
+        t if t < 1.0 => t * t / 2.0,
+        t => 1.0 - (2.0 - t).powi(2) / 2.0,
+    };
+    let stripes = [0, side, 2 * side].map(|start| start as f32 - diagonal as f32);
+    let cover = stripes.map(|at| before(at + 2.0 * SQRT_2) - before(at));
+    cover.iter().sum()
 }
