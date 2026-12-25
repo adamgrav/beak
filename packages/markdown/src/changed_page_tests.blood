@@ -1,0 +1,108 @@
+/// The page of a change, in a window.
+namespace markdown.tests
+
+struct Reader {
+    p: markdown.ChangedPage
+    shelf: markdown.Shelf = markdown.Shelf {}
+    w: f32 = 0.0
+    h: f32 = 0.0
+    copied: str = ""
+    link: str = ""
+}
+enum ReaderMsg { Page { e: ui.InputEvent } }
+
+impl ui.App<ReaderMsg> for Reader {
+    fn draw(s: Reader, mut v: ui.View<ReaderMsg>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            s.p.draw(mut v, "page", s.shelf, (0.0, s.h), 0, { move e => ReaderMsg.Page { e } })
+        }
+    }
+    fn on(mut s: Reader, msg: ReaderMsg, mut _cmds: ui.Cmds<ReaderMsg>) {
+        match msg {
+            .Page { e } => {
+                let did = s.p.handle(e)
+                if did.copy is .Some(t) { s.copied = "$t" }
+                if did.link is .Some(t) { s.link = "$t" }
+                let w = s.w
+                if did.grew { s.p.fit(w, mut s.shelf) }
+            }
+        }
+    }
+}
+
+fn reader(old: str, new: str, w: f32, h: f32) -> kit.Rig<Reader, ReaderMsg> needs { ui.WindowHost, kit.Fonts } {
+    let r: kit.Rig<Reader, ReaderMsg> = kit.Rig.open(Reader { p: markdown.ChangedPage.new(old, new, "a.md"), w, h }, w, h)
+    let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    let _ = r.run.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Bold", 0)
+    kit.load_icons(mut r.run)
+    r.turn()
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    r.s.p.follow(host)
+    calm(mut r)
+    r
+}
+
+fn calm(mut r: kit.Rig<Reader, ReaderMsg>) needs { ui.WindowHost } {
+    let w = r.s.w
+    r.s.p.fit(w, mut r.s.shelf)
+    let _ = r.s.p.settle(mut r.s.shelf)
+    r.run.invalidate_all()
+    r.turn()
+    r.turn()
+}
+
+const OLD: str = "# Beak\n\nIt reads diffs with ease and speed.\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n\n- [ ] first task\n- second thing\n- third\n\n| a | b |\n|---|--:|\n| one | 1 |\n| two | 2 |\n\n```rust\nfn a() {}\nlet x = 1;\n```\n\nA paragraph that goes away.\n"
+const NEW: str = "# Beak\n\nIt reads diffs with [ease](https://example.com) and **great** speed.\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n\n- [x] first task\n- second new thing\n- third\n- fourth\n\n| a | b | c |\n|---|--:|---|\n| one | 1 | x |\n| three | 3 | y |\n\n```rust\nfn a() {}\nlet x = 2;\n```\n\n> Something quoted [here](docs/a.md) at the end.\n"
+
+test "a change shows as a page" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = reader(OLD, NEW, 900.0, 900.0)
+        picture(r.png(), "changed")
+        assert r.s.p.height() > 500.0
+        let before = r.s.p.height()
+        // The fold is the first thing below the paragraph after the one that changed.
+        let y: f32 = 0.0
+        for i in 0..200u64 {
+            let at = i.to_f32() * 5.0
+            r.move_to(450.0, at)
+            if r.s.p.is_over_link() {
+                y = at
+                break
+            }
+        }
+        r.click(450.0, y + 4.0)
+        calm(mut r)
+        assert r.s.p.height() > before
+        picture(r.png(), "changed-open")
+        r.close()
+    }
+}
+
+test "text of a changed page is selected and copied, and links are followed" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = reader("old\n\nword here\n", "[new](x.md)\n\nword here\n", 900.0, 400.0)
+        r.drag(62.0, 30.0, 700.0, 390.0)
+        r.key('c', kit.CMD)
+        assert r.s.copied.contains("new\nword here")
+        let found = ""
+        for i in 0..60u64 {
+            r.click(66.0, 4.0 + i.to_f32() * 5.0)
+            if r.s.link.len() > 0 { found = r.s.link.clone() }
+        }
+        assert found == "x.md"
+        r.close()
+    }
+}
+
+test "a change that doesn't show says so" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = reader("a\nb\n", "a\n b\n", 900.0, 300.0)
+        r.key('a', kit.CMD)
+        assert r.s.p.height() > 60.0
+        picture(r.png(), "changed-nothing")
+        let e = reader("", "", 900.0, 300.0)
+        e.close()
+        r.close()
+    }
+}

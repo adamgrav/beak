@@ -1,0 +1,740 @@
+/// A change to a text as it reads, in place of its lines in a diff: the blocks that changed with
+/// one around each, and in them the words that came and went.
+///
+/// The app has one for every such file, gives it the room of the file's lines, and draws it there.
+namespace markdown
+
+/// How many blocks show around one that changed.
+priv const AROUND: u64 = 1
+/// Fewer than this are not worth hiding.
+priv const FEW: u64 = 3
+/// How far left of the page the bars stand that mark what changed.
+priv const BAR_AT: f32 = -16.0
+priv const SIDE: f32 = 48.0
+priv const BOTTOM: f32 = 40.0
+priv const FOLD_H: f32 = 32.0
+priv const NO_CHANGE: str = "Nothing that shows on the page has changed. See Source for the lines."
+
+/// A line of a changed block.
+priv struct ChangedLine {
+    text: editor.Passage
+    /// Where it is, from the corner of its block, and how far its text is in.
+    y: f32 = 0.0
+    x: f32
+    marker: Marker
+    /// What the box was before, if that is another.
+    was: Option<bool> = .None
+    quotes: u64
+    fate: Fate
+    changed: bool
+}
+
+priv enum Inside {
+    /// What is the same on both sides, folded away: `many` blocks from pair `first`.
+    Fold { first: u64, many: u64 }
+    Note { text: editor.Passage }
+    Whole { sheaf: Sheaf }
+    Both { old: Sheaf, new: Sheaf }
+    Lines { lines: Vec<ChangedLine> }
+    Cells { grid: Grid }
+    Code { lines: Vec<ChangedLine> }
+}
+
+/// A block in its place.
+priv struct Shown {
+    y: f32 = 0.0
+    h: f32 = 0.0
+    above: f32
+    fate: Fate
+    changed: bool
+    inside: Inside
+}
+
+/// Something in the page that a press does something with.
+@derive(Copy, Eq)
+priv enum Aim { Nothing, Fold { row: u64 }, Copy { row: u64, part: u64 }, Link }
+
+/// A place in the page: which text, and where in that.
+@derive(Copy, Eq)
+priv struct Mote { text: u64, at: u64 }
+
+pub struct ChangedPage {
+    old: str
+    new: str
+    path: str
+    before: Vec<Block> = []
+    after: Vec<Block> = []
+    pairs: Vec<Pair> = []
+    /// The runs of unchanged blocks that were opened, by their first pair.
+    opened: Vec<u64> = []
+    rows: Vec<Shown> = []
+    ruler: editor.Ruler = editor.Ruler {}
+    w: f32 = 0.0
+    h: f32 = 0.0
+    rough: bool = true
+    shelf_rev: u64 = 0
+    over: Aim = .Nothing
+    copied: Aim = .Nothing
+    copied_at: u64 = 0
+    selected: Option<(Mote, Mote)> = .None
+    held: bool = false
+    /// A link or picture that was pressed, which only counts if nothing is selected from there.
+    pressed: Option<(f32, f32)> = .None
+}
+
+/// What came of an event.
+pub struct PageDid {
+    pub link: Option<str> = .None
+    /// Show this picture of the shelf large.
+    pub picture: Option<u64> = .None
+    /// To be put on the clipboard.
+    pub copy: Option<str> = .None
+    /// More shows now, so its height is another once it is laid out.
+    pub grew: bool = false
+}
+
+/// Compares two versions of the file at `path`.
+pub fn ChangedPage.new(old: str, new: str, path: str) -> ChangedPage {
+    let (before, after) = (blocks(old), blocks(new))
+    let pairs = compare(before, after)
+    ChangedPage { old: copied(old), new: copied(new), path: copied(path), before: move before, after: move after, pairs: move pairs }
+}
+
+/// Whether it is still of these versions.
+pub fn ChangedPage.is_of(p: ChangedPage, old: str, new: str) -> bool { p.old == old && p.new == new }
+
+/// Follows the fonts of a window from now on, given its `Window.core.host_handle()`.
+pub fn ChangedPage.follow(mut p: ChangedPage, host: u64) {
+    p.ruler.follow(host)
+    p.rough = true
+}
+
+pub fn ChangedPage.height(p: ChangedPage) -> f32 { p.h }
+
+priv fn is_same(p: Pair) -> bool { p is .Same { .. } }
+
+/// The lines that say where links by name lead.
+priv fn names_in(text: str) -> str {
+    let out = ""
+    for l in std.text.split_views(text, "\n") {
+        if !l.trim_start_view().starts_with("[") || std.text.find_sub_in(l, 0, l.len, "]:") is .None { continue }
+        if out.len() > 0 { out.push("\n") }
+        out.push(l)
+    }
+    out
+}
+
+/// A block of a version, read by itself.
+priv fn whole_of(text: str, b: Block, names: str) -> Sheaf {
+    let source: view str = text[b.from..b.to].trim_end_view()
+    sheaf_of(if names.len == 0 { copied(source) } else { "$source\n\n$names" })
+}
+
+/// Lays the page out in `w`. Its height is known then.
+pub fn ChangedPage.fit(mut p: ChangedPage, w: f32, mut shelf: Shelf) {
+    if p.w == w && !p.rough && p.shelf_rev == shelf.rev && !p.rows.is_empty() { return }
+    if p.rows.is_empty() { p.build(mut shelf) }
+    p.w = w
+    p.shelf_rev = shelf.rev
+    p.rough = false
+    let room = p.room()
+    let y: f32 = 8.0
+    for i in 0..p.rows.len() {
+        y += p.rows[i].above
+        p.rows[i].y = y
+        let inside = std.mem.replace(mut p.rows[i].inside, .Fold { first: 0, many: 0 })
+        let (inside, h, rough) = laid_out(move inside, room, p.path, mut shelf, mut p.ruler)
+        p.rows[i].inside = move inside
+        p.rows[i].h = h
+        p.rough = p.rough || rough
+        y += h
+    }
+    p.h = y + BOTTOM
+}
+
+/// How wide the text can be.
+priv fn ChangedPage.room(p: ChangedPage) -> f32 { std.num.max(std.num.min(p.w - SIDE * 2.0, WIDTH), 1.0) }
+priv fn ChangedPage.left(p: ChangedPage) -> f32 { SIDE + std.num.max((p.w - SIDE * 2.0 - p.room()) / 2.0, 0.0).floor() }
+
+/// The room above a block.
+priv fn above(b: Body) -> f32 {
+    match b {
+        .Prose { lines } => {
+            let level = if lines.is_empty() { 0u64 } else { lines[0].level }
+            if level == 0 { 12.0 } else if level < 3 { 24.0 } else { 20.0 }
+        },
+        _ => 14.0,
+    }
+}
+
+/// Decides what shows.
+priv fn ChangedPage.build(mut p: ChangedPage, mut shelf: Shelf) {
+    let rows: Vec<Shown> = []
+    let (names_old, names_new) = (names_in(p.old), names_in(p.new))
+    let many = p.pairs.len()
+    let shows: Vec<bool> = []
+    let any = false
+    for i in 0..many {
+        let near = false
+        for k in i.saturating_sub(AROUND)..std.num.min(i + AROUND + 1, many) { if !is_same(p.pairs[k]) { near = true } }
+        any = any || near
+        shows.push(near)
+    }
+    let i = 0u64
+    while i < many {
+        let hidden = 0u64
+        while i + hidden < many && !shows[i + hidden] { hidden += 1 }
+        let open = false
+        for o in p.opened { if o == i { open = true } }
+        if hidden >= FEW && !open {
+            rows.push(Shown { above: 12.0, fate: .Same, changed: false, inside: .Fold { first: i, many: hidden } })
+            i += hidden
+            continue
+        }
+        for at in i..i + std.num.max(hidden, 1) {
+            let first = rows.is_empty()
+            let folded = if first { false } else { rows[rows.len() - 1].inside is .Fold { .. } }
+            let row = p.row_of(at, names_old, names_new, mut shelf)
+            row.above = if first { 8.0 } else { row.above + if folded { 12.0 } else { 0.0 } }
+            rows.push(move row)
+        }
+        i += std.num.max(hidden, 1)
+    }
+    if !any {
+        let folded = if rows.is_empty() { false } else { rows[rows.len() - 1].inside is .Fold { .. } }
+        let base = editor.Base { color: kit.rgb(kit.MUTED) }
+        rows.push(Shown { above: if folded { 24.0 } else { 12.0 }, fate: .Same, changed: false, inside: .Note { text: editor.Passage.new(NO_CHANGE, editor.Sheet { base }) } })
+    }
+    p.rows = move rows
+}
+
+priv fn ChangedPage.row_of(p: ChangedPage, at: u64, names_old: str, names_new: str, mut shelf: Shelf) -> Shown {
+    match p.pairs[at] {
+        .Same { new: j, .. } => Shown { above: above(p.after[j].body), fate: .Same, changed: false, inside: .Whole { sheaf: whole_of(p.new, p.after[j], names_new) } },
+        .Added { new: j } => Shown { above: above(p.after[j].body), fate: .Added, changed: false, inside: .Whole { sheaf: whole_of(p.new, p.after[j], names_new) } },
+        .Removed { old: i } => Shown { above: above(p.before[i].body), fate: .Removed, changed: false, inside: .Whole { sheaf: whole_of(p.old, p.before[i], names_old) } },
+        .Changed { old: i, new: j } => {
+            let inside: Option<Inside> = .None
+            match p.before[i].body {
+                .Prose { lines: a } => { if p.after[j].body is .Prose { lines: b } { inside = .Some(.Lines { lines: lines_between(a, b) }) } },
+                .Table { rows: a, .. } => { if p.after[j].body is .Table { aligns, rows: b } { inside = .Some(.Cells { grid: grid_between(a, b, aligns) }) } },
+                .Code { lines: a, .. } => { if p.after[j].body is .Code { info, lines: b } { inside = .Some(.Code { lines: code_between(a, b, info, mut shelf) }) } },
+                .Other { .. } => {},
+            }
+            let inside = if move inside is .Some(known) { known } else { Inside.Both { old: whole_of(p.old, p.before[i], names_old), new: whole_of(p.new, p.after[j], names_new) } }
+            Shown { above: above(p.after[j].body), fate: .Same, changed: true, inside: move inside }
+        },
+    }
+}
+
+priv fn color_of(f: Fate) -> u32 { if f == .Removed { kit.DELETED } else { kit.ADDED } }
+
+/// Words with those that came and went marked.
+priv fn sentence(a: [Word], b: [Word], words: Vec<(Fate, u64)>, level: u64, bold: bool) -> editor.Passage {
+    let base = base_of(level)
+    base.color = kit.rgb(kit.TEXT)
+    let text = ""
+    let sheet = editor.Sheet { base }
+    let marks: Vec<editor.Mark> = []
+    for (fate, i) in words {
+        let w: view Word = if fate == .Removed { a[i] } else { b[i] }
+        let from = text.len()
+        // One that only moved the end of a line would show as nothing.
+        text.push(if fate == .Removed { replaced(w.text, "\n", " ") } else { copied(w.text) })
+        let to = text.len()
+        let s = editor.Span { from, to }
+        if w.look.bold { s.bold = .Some(true) }
+        if w.look.italic { s.italic = .Some(true) }
+        if w.look.code {
+            s.mono = .Some(true)
+            s.size = .Some(base.size * 0.89)
+            if fate == .Same { s.back = .Some(kit.rgb(CODE_BACK)) }
+        }
+        if w.look.link is .Some(_) { s.color = .Some(kit.rgb(kit.MODIFIED)) }
+        if fate == .Removed { s.color = .Some(kit.rgb(WRONG)) }
+        if w.look.struck || fate == .Removed { s.strike = .Some(true) }
+        sheet.spans.push(s)
+        if fate == .Same { continue }
+        let color = kit.mix(color_of(fate), 0.28, kit.BG)
+        let last = marks.len()
+        if last > 0 && marks[last - 1].to == from && marks[last - 1].color == color { marks[last - 1].to = to } else { marks.push(editor.Mark { from, to, color }) }
+    }
+    if bold || level > 0 { sheet.spans.push(editor.Span { from: 0, to: text.len(), bold: .Some(true) }) }
+    let p = editor.Passage.new(text, move sheet)
+    p.marks = move marks
+    p
+}
+
+priv fn all_same(words: [Word]) -> Vec<(Fate, u64)> {
+    let out: Vec<(Fate, u64)> = []
+    for i in 0..words.len { out.push((.Same, i)) }
+    out
+}
+
+/// The lines of a paragraph, list or quote that was changed.
+priv fn lines_between(a: [ProseLine], b: [ProseLine]) -> Vec<ChangedLine> {
+    let out: Vec<ChangedLine> = []
+    for pair in compare_lines(a, b) {
+        let fate: Fate = match pair { .Removed { .. } => .Removed, .Added { .. } => .Added, _ => .Same }
+        let was: Option<bool> = .None
+        let changed = false
+        let (line, words): (view ProseLine, Vec<(Fate, u64)>) = match pair {
+            .Same { new: j, .. } | .Added { new: j } => (b[j], all_same(b[j].words)),
+            .Removed { old: i } => (a[i], all_same(a[i].words)),
+            .Changed { old: i, new: j } => (b[j], merge(a[i].words, b[j].words)),
+        }
+        let gone: Vec<Word> = []
+        if pair is .Changed { old: i, new: j } {
+            changed = true
+            gone = a[i].words.clone()
+            if a[i].marker is .Task { done: x } { if b[j].marker is .Task { done: y } { if x != y { was = .Some(x) } } }
+        }
+        out.push(ChangedLine {
+            text: sentence(gone, line.words, words, line.level, false)
+            x: INDENT * line.depth.to_f32() + 16.0 * line.quotes.to_f32() + if was is .Some(_) { 20.0 } else { 0.0 }
+            marker: line.marker, was, quotes: line.quotes, fate, changed
+        })
+    }
+    out
+}
+
+/// The cells of a table that was changed. A column that was added has nothing in a row that is gone,
+/// and the other way around.
+priv fn grid_between(a: [Vec<Vec<Word>>], b: [Vec<Vec<Word>>], aligns: [Align]) -> Grid {
+    let (columns, rows) = compare_tables(a, b)
+    let cells: Vec<Vec<editor.Passage>> = []
+    let grounds: Vec<(u64, u64, ui.Color)> = []
+    for r in 0..rows.len() {
+        let line: Vec<editor.Passage> = []
+        for c in 0..columns.len() {
+            let ((old, new), (from, to)) = (both_of(rows[r]), both_of(columns[c]))
+            let was: Option<Vec<Word>> = if old is .Some(r) && from is .Some(c) { .Some(words_at(a, r, c)) } else { .None }
+            let is_now: Option<Vec<Word>> = if new is .Some(r) && to is .Some(c) { .Some(words_at(b, r, c)) } else { .None }
+            let fate: Fate = .Same
+            let text = if was is .Some(x) { if is_now is .Some(y) { sentence(x, y, merge(x, y), 0, r == 0) } else {
+                fate = .Removed
+                sentence([], x, all_same(x), 0, r == 0)
+            } } else if is_now is .Some(y) {
+                fate = .Added
+                sentence([], y, all_same(y), 0, r == 0)
+            } else {
+                fate = if rows[r] is .Removed { .. } { .Removed } else if rows[r] is .Added { .. } { .Added } else { .Same }
+                sentence([], [], [], 0, false)
+            }
+            if fate != .Same { grounds.push((r, c, kit.mix(color_of(fate), 0.1, kit.BG))) }
+            line.push(move text)
+        }
+        cells.push(move line)
+    }
+    let leans: Vec<f32> = []
+    for c in columns { leans.push(if both_of(c).1 is .Some(to) { if to < aligns.len { lean_of(aligns[to]) } else { 0.0 } } else { 0.0 }) }
+    Grid { cells: move cells, leans: move leans, grounds: move grounds }
+}
+
+priv fn both_of(p: Pair) -> (Option<u64>, Option<u64>) {
+    match p {
+        .Same { old, new } | .Changed { old, new } => (.Some(old), .Some(new)),
+        .Removed { old } => (.Some(old), .None),
+        .Added { new } => (.None, .Some(new)),
+    }
+}
+
+priv fn words_at(t: [Vec<Vec<Word>>], r: u64, c: u64) -> Vec<Word> { if r < t.len && c < t[r].len() { t[r][c].clone() } else { [] } }
+
+priv fn code_between(a: [str], b: [str], info: str, mut shelf: Shelf) -> Vec<ChangedLine> {
+    let out: Vec<ChangedLine> = []
+    let lang = lowered(fence_lang(info))
+    for pair in compare_code(a, b) {
+        let (fate, line): (Fate, view str) = match pair {
+            .Same { new: j, .. } | .Changed { new: j, .. } => (.Same, b[j]),
+            .Added { new: j } => (.Added, b[j]),
+            .Removed { old: i } => (.Removed, a[i]),
+        }
+        let sheet = editor.Sheet { base: code_base() }
+        shelf.colour(lang, line, 0, mut sheet.spans)
+        out.push(ChangedLine { text: editor.Passage.new(line, move sheet), x: 12.0, marker: .None, quotes: 0, fate, changed: false })
+    }
+    out
+}
+
+/// Lays it out, and gives its height and whether that is a guess.
+priv fn laid_out(move s: Inside, room: f32, path: str, mut shelf: Shelf, mut ruler: editor.Ruler) -> (Inside, f32, bool) {
+    match move s {
+        .Fold { first, many } => (.Fold { first, many }, FOLD_H, false),
+        .Note { text } => {
+            text.fit(.Some(room), mut ruler)
+            let (h, rough) = (text.h + 12.0, text.rough)
+            (.Note { text: move text }, h, rough)
+        },
+        .Whole { sheaf } => {
+            sheaf.fit(room, path, mut shelf, mut ruler)
+            let (h, rough) = (sheaf.h, sheaf.rough)
+            (.Whole { sheaf: move sheaf }, h, rough)
+        },
+        .Both { old, new } => {
+            old.fit(room, path, mut shelf, mut ruler)
+            new.fit(room, path, mut shelf, mut ruler)
+            let (h, rough) = (old.h + new.h, old.rough || new.rough)
+            (.Both { old: move old, new: move new }, h, rough)
+        },
+        .Lines { lines } => {
+            let y: f32 = 0.0
+            let rough = false
+            for i in 0..lines.len() {
+                if i > 0 { y += if lines[i].marker == .None { 8.0 } else { 4.0 } }
+                lines[i].y = y
+                let x = lines[i].x
+                lines[i].text.fit(.Some(std.num.max(room - x, 1.0)), mut ruler)
+                rough = rough || lines[i].text.rough
+                y += lines[i].text.h
+            }
+            (.Lines { lines: move lines }, y, rough)
+        },
+        .Cells { grid } => {
+            grid.fit(room, mut ruler)
+            let (h, rough) = (grid.h(), grid.rough)
+            (.Cells { grid: move grid }, h, rough)
+        },
+        .Code { lines } => {
+            let y: f32 = 11.0
+            let rough = false
+            for i in 0..lines.len() {
+                lines[i].y = y
+                lines[i].text.fit(.Some(std.num.max(room - 26.0, 1.0)), mut ruler)
+                rough = rough || lines[i].text.rough
+                y += lines[i].text.h
+            }
+            (.Code { lines: move lines }, y + 11.0, rough)
+        },
+    }
+}
+
+/// Finds out how wide the text is that was not known. The app's loop calls this after `fit`, and
+/// takes the height anew if it says so.
+pub fn ChangedPage.settle(mut p: ChangedPage, mut shelf: Shelf) -> bool needs { ui.WindowHost } {
+    let any = false
+    for _ in 0..6u64 {
+        let measured = p.ruler.settle()
+        if !measured && p.shelf_rev == shelf.rev { break }
+        any = true
+        p.rough = true
+        let w = p.w
+        p.fit(w, mut shelf)
+    }
+    for r in p.rows {
+        match r.inside {
+            .Whole { sheaf } => sheaf.keep_pictures(mut shelf),
+            .Both { old, new } => {
+                old.keep_pictures(mut shelf)
+                new.keep_pictures(mut shelf)
+            },
+            _ => {},
+        }
+    }
+    any
+}
+
+fn Sheaf.keep_pictures(s: Sheaf, mut shelf: Shelf) { for l in s.laid { if l.picture is .Some(n) { shelf.keep(n) } } }
+
+/// Goes through all the texts of the page in order, with the corner of each.
+priv fn ChangedPage.texts(p: ChangedPage, f: |u64, editor.Passage, f32, f32| -> ()) {
+    let n = 0u64
+    let left = p.left()
+    for r in p.rows {
+        match r.inside {
+            .Fold { .. } => {},
+            .Note { text } => {
+                f(n, text, left, r.y)
+                n += 1
+            },
+            .Whole { sheaf } => { n = sheaf.texts(n, left, r.y, { n, t, x, y => f(n, t, x, y) }) },
+            .Both { old, new } => {
+                n = old.texts(n, left, r.y, { n, t, x, y => f(n, t, x, y) })
+                n = new.texts(n, left, r.y + old.h, { n, t, x, y => f(n, t, x, y) })
+            },
+            .Lines { lines } | .Code { lines } => {
+                for l in lines {
+                    f(n, l.text, left + l.x, r.y + l.y)
+                    n += 1
+                }
+            },
+            .Cells { grid } => { n = grid.texts(n, left, r.y, { n, t, x, y => f(n, t, x, y) }) },
+        }
+    }
+}
+
+fn Sheaf.texts(s: Sheaf, n: u64, x: f32, y: f32, f: |u64, editor.Passage, f32, f32| -> ()) -> u64 {
+    let n = n
+    for i in 0..s.laid.len() {
+        let l = s.laid[i]
+        let left = x + s.read.pieces[i].x
+        if l.text is .Some(t) {
+            let pad: f32 = if s.is_code(i) { CODE_PAD } else { 0.0 }
+            f(n, t, left + pad, y + l.y + pad)
+            n += 1
+        }
+        if l.grid is .Some(g) { n = g.texts(n, left, y + l.y, { n, t, x, y => f(n, t, x, y) }) }
+    }
+    n
+}
+
+fn Grid.texts(g: Grid, n: u64, x: f32, y: f32, f: |u64, editor.Passage, f32, f32| -> ()) -> u64 {
+    let n = n
+    if g.xs.is_empty() { return n }
+    for r in 0..g.cells.len() {
+        for c in 0..g.leans.len() {
+            let at = g.inside(r, c)
+            f(n, g.cells[r][c], x + at.x, y + at.y)
+            n += 1
+        }
+    }
+    n
+}
+
+/// The place in a text nearest to a point.
+priv fn ChangedPage.mote_at(p: ChangedPage, x: f32, y: f32) -> Option<Mote> {
+    let best: Option<Mote> = .None
+    let far: f32 = 1e30
+    p.texts() { n, t, left, top =>
+        let dy = std.num.max(std.num.max(top - y, y - top - t.h), 0.0)
+        let dx = std.num.max(std.num.max(left - x, x - left - t.wide), 0.0)
+        // What is on the same row is nearer than anything above or below.
+        let away = dy * 1000.0 + dx
+        if away < far {
+            far = away
+            best = .Some(Mote { text: n, at: t.hit(x - left, y - top, p.ruler).0 })
+        }
+    }
+    best
+}
+
+priv fn ordered(s: (Mote, Mote)) -> (Mote, Mote) { if s.0.text < s.1.text || s.0.text == s.1.text && s.0.at <= s.1.at { s } else { (s.1, s.0) } }
+
+/// What is selected of text `n`.
+priv fn part_of(s: (Mote, Mote), n: u64, len: u64) -> Option<(u64, u64)> {
+    let (a, b) = ordered(s)
+    if n < a.text || n > b.text { return .None }
+    let (from, to) = (if n == a.text { a.at } else { 0 }, if n == b.text { b.at } else { len })
+    if from < to { .Some((from, to)) } else { .None }
+}
+
+/// The selected text, a line for each of its parts.
+pub fn ChangedPage.selected_text(p: ChangedPage) -> str {
+    let out = ""
+    let .Some(s) = p.selected else { return out }
+    p.texts() { n, t, _x, _y =>
+        if part_of(s, n, t.text.len()) is .Some((from, to)) {
+            if out.len() > 0 { out.push("\n") }
+            out.push(t.text.slice(from, to))
+        }
+    }
+    out
+}
+
+/// The block at a height, and how far below its top that is.
+priv fn ChangedPage.row_at(p: ChangedPage, y: f32) -> Option<(u64, f32)> {
+    for i in 0..p.rows.len() { if y >= p.rows[i].y && y < p.rows[i].y + p.rows[i].h { return .Some((i, y - p.rows[i].y)) } }
+    .None
+}
+
+priv fn ChangedPage.spot_at(p: ChangedPage, x: f32, y: f32) -> Spot {
+    let .Some((i, dy)) = p.row_at(y) else { return .Nothing }
+    let dx = x - p.left()
+    match p.rows[i].inside {
+        .Whole { sheaf } => sheaf.at(dx, dy, p.ruler),
+        .Both { old, new } => if dy < old.h { old.at(dx, dy, p.ruler) } else { new.at(dx, dy - old.h, p.ruler) },
+        _ => .Nothing,
+    }
+}
+
+priv fn ChangedPage.aim_at(p: ChangedPage, x: f32, y: f32) -> Aim {
+    let .Some((i, _)) = p.row_at(y) else { return .Nothing }
+    let dx = x - p.left()
+    if p.rows[i].inside is .Fold { .. } { return if dx >= 0.0 && dx < p.room() { .Fold { row: i } } else { .Nothing } }
+    match p.spot_at(x, y) {
+        .Copy { part } => .Copy { row: i, part },
+        .Picture { .. } => .Link,
+        .Text { link, .. } => if link is .Some(_) { .Link } else { .Nothing },
+        _ => .Nothing,
+    }
+}
+
+pub fn ChangedPage.is_over_link(p: ChangedPage) -> bool { p.over != .Nothing }
+
+/// Whether an event is for the page. The wheel is left to the diff around it.
+pub fn ChangedPage.wants(p: ChangedPage, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, .. } => button == .Left,
+        .Move => p.held || p.aim_at(ev.x, ev.y) != p.over,
+        .Up { .. } | .Cancel | .Blur => true,
+        .Leave => p.over != .Nothing,
+        .Key { key, .. } => p.selected is .Some(_) && ev.mods.cmd && key == .Char(99),
+        _ => false,
+    }
+}
+
+/// Does what an event asks for, at a place from the page's top left corner.
+pub fn ChangedPage.handle(mut p: ChangedPage, ev: ui.InputEvent) -> PageDid {
+    let did = PageDid {}
+    match ev.kind {
+        .Down { button, .. } => {
+            if button != .Left { return did }
+            match p.aim_at(ev.x, ev.y) {
+                .Fold { row } => {
+                    if p.rows[row].inside is .Fold { first, .. } { p.opened.push(first) }
+                    p.rows.clear()
+                    p.selected = .None
+                    p.over = .Nothing
+                    did.grew = true
+                },
+                .Copy { row, part } => {
+                    let dy = ev.y - p.rows[row].y
+                    match p.rows[row].inside {
+                        .Whole { sheaf } => { did.copy = .Some(sheaf.code(part)) },
+                        .Both { old, new } => { did.copy = .Some(if dy < old.h { old.code(part) } else { new.code(part) }) },
+                        _ => {},
+                    }
+                    p.copied = .Copy { row, part }
+                    p.copied_at = ev.time_ns
+                },
+                _ => {
+                    p.pressed = .Some((ev.x, ev.y))
+                    p.held = true
+                    if p.mote_at(ev.x, ev.y) is .Some(m) {
+                        let from = if ev.mods.shift && p.selected is .Some((a, _)) { a } else { m }
+                        p.selected = .Some((from, m))
+                    }
+                },
+            }
+        },
+        .Move => {
+            if p.held && p.selected is .Some((from, _)) { if p.mote_at(ev.x, ev.y) is .Some(m) { p.selected = .Some((from, m)) } }
+            p.over = p.aim_at(ev.x, ev.y)
+        },
+        .Up { .. } => {
+            p.held = false
+            let empty = if p.selected is .Some((a, b)) { a == b } else { true }
+            if empty { p.selected = .None }
+            if empty && p.pressed is .Some((x, y)) {
+                match p.spot_at(x, y) {
+                    .Text { link, .. } => { did.link = if link is .Some(to) { .Some(copied(to)) } else { .None } },
+                    .Picture { i, .. } => { did.picture = .Some(i) },
+                    _ => {},
+                }
+            }
+            p.pressed = .None
+        },
+        .Cancel => {
+            p.held = false
+            p.pressed = .None
+        },
+        .Leave => { p.over = .Nothing },
+        .Blur => { p.selected = .None },
+        .Key { .. } => { did.copy = .Some(p.selected_text()) },
+        _ => {},
+    }
+    did
+}
+
+/// Draws the page into a container as high as `height`. Only what is within `sight` is drawn, which
+/// is from the top of the page. `now` is the time of the events.
+pub fn ChangedPage.draw<Msg>(p: ChangedPage, mut v: ui.View<Msg>, key: str, shelf: Shelf, sight: (f32, f32), now: u64, send: |move ui.InputEvent| -> Msg) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Fill }) { mut v => p.paint(mut v, sight, now) }
+        let left = p.left()
+        for i in 0..p.rows.len() {
+            let r = p.rows[i]
+            if r.y >= sight.1 || r.y + r.h <= sight.0 { continue }
+            match r.inside {
+                .Whole { sheaf } => sheaf.hang_pictures(mut v, shelf, left, r.y, sight, "block $i"),
+                .Both { old, new } => {
+                    old.hang_pictures(mut v, shelf, left, r.y, sight, "old $i")
+                    new.hang_pictures(mut v, shelf, left, r.y + old.h, sight, "new $i")
+                },
+                _ => {},
+            }
+        }
+    }
+    v.describe(ui.READ_ONLY, copied(p.new[..p.new.floor_char_boundary(1000)]))
+    v.on_input() { move ev => if p.wants(ev) { .Send(send(move ev)) } else { .Pass } }
+}
+
+priv fn ChangedPage.paint<Msg>(p: ChangedPage, mut v: ui.View<Msg>, sight: (f32, f32), now: u64) {
+    let (left, room) = (p.left(), p.room())
+    for i in 0..p.rows.len() {
+        let r = p.rows[i]
+        if r.y >= sight.1 { break }
+        if r.y + r.h <= sight.0 { continue }
+        let listed = if r.inside is .Lines { lines } { lines.len() > 1 } else { false }
+        if r.fate != .Same {
+            // Behind the text, and a little wider than it.
+            kit.fill(mut v, left - 8.0, r.y - 3.0, room + 16.0, r.h + 6.0, kit.mix(color_of(r.fate), 0.1, kit.BG), 4.0)
+            bar_at(mut v, left, r.y, r.h, color_of(r.fate))
+        } else if r.changed && !listed { bar_at(mut v, left, r.y, r.h, kit.MODIFIED) }
+        let touch = Touch {}
+        if p.over is .Copy { row, part } && row == i { touch.over = .Some(part) }
+        if p.copied is .Copy { row, part } && row == i && now < p.copied_at + COPIED_NS { touch.copied = .Some(part) }
+        match r.inside {
+            .Fold { many, .. } => {
+                kit.fill(mut v, left, r.y, room, FOLD_H, kit.rgb(if p.over is .Fold { row } && row == i { 0x333333 } else { kit.SEPARATOR }), 6.0)
+                kit.put(mut v, "$many unmodified blocks", left + 12.0, r.y, room - 24.0, FOLD_H, kit.rgb(kit.FAINT), kit.face(13.0))
+            },
+            .Note { text } => text.paint(mut v, left, r.y, left + room + SIDE, sight, p.ruler),
+            .Whole { sheaf } => sheaf.paint(mut v, left, r.y, sight, p.ruler, touch),
+            .Both { old, new } => {
+                old.paint(mut v, left, r.y, sight, p.ruler)
+                new.paint(mut v, left, r.y + old.h, sight, p.ruler)
+            },
+            .Cells { grid } => grid.paint(mut v, left, r.y, sight, p.ruler),
+            .Lines { lines } => { for l in lines { l.paint(mut v, left, r.y, room, sight, p.ruler, listed) } },
+            .Code { lines } => {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, r.y, room, r.h), fill: kit.rgb(kit.PANEL), radius: 6.0, border_w: 1.0, border_color: kit.rgb(kit.SEPARATOR) })
+                for l in lines {
+                    let y = r.y + l.y
+                    if y >= sight.1 || y + l.text.h <= sight.0 { continue }
+                    if l.fate != .Same { kit.fill(mut v, left + 1.0, y, room - 2.0, l.text.h, kit.mix(color_of(l.fate), 0.1, kit.PANEL)) }
+                    l.text.paint(mut v, left + 13.0, y, left + room, sight, p.ruler)
+                }
+            },
+        }
+    }
+    // Over the grounds and under the letters.
+    if p.selected is .Some(s) {
+        p.texts() { n, t, x, y => if part_of(s, n, t.text.len()) is .Some((from, to)) { t.paint_range(mut v, x, y, from, to, sight, p.ruler, kit.rgb(editor.SELECTED)) } }
+    }
+}
+
+priv fn bar_at<Msg>(mut v: ui.View<Msg>, left: f32, y: f32, h: f32, color: u32) { kit.fill(mut v, left + BAR_AT, y, 3.0, h, kit.rgb(color), 1.5) }
+
+priv fn ChangedLine.paint<Msg>(l: ChangedLine, mut v: ui.View<Msg>, left: f32, top: f32, room: f32, sight: (f32, f32), ruler: editor.Ruler, listed: bool) {
+    let y = top + l.y
+    let h = l.text.h
+    if y >= sight.1 || y + h <= sight.0 { return }
+    if l.fate != .Same { kit.fill(mut v, left, y, room, h, kit.mix(color_of(l.fate), 0.1, kit.BG), 3.0) }
+    // Otherwise the block has a bar of its own.
+    if listed {
+        if l.fate != .Same { bar_at(mut v, left, y, h, color_of(l.fate)) } else if l.changed { bar_at(mut v, left, y, h, kit.MODIFIED) }
+    }
+    for q in 0..l.quotes { kit.fill(mut v, left + q.to_f32() * 16.0, y, 3.0, h, kit.rgb(QUOTE_BAR)) }
+    let own = l.x - 16.0 * l.quotes.to_f32() - if l.was is .Some(_) { 20.0 } else { 0.0 }
+    let x = left + std.num.max(own - 24.0, 0.0)
+    let box_y = y + (LINE_H - BOX) / 2.0
+    match l.marker {
+        .None => {},
+        .Bullet => kit.put(mut v, "\u{2022}", x, y, 20.0, LINE_H, kit.rgb(kit.MUTED), kit.face(SIZE)),
+        .Number { n } => kit.put(mut v, "$n.", x, y, 60.0, LINE_H, kit.rgb(kit.MUTED), kit.face(SIZE)),
+        .Task { done } => {
+            if l.was is .Some(was) {
+                plain_box(mut v, x, box_y, was, kit.rgb(kit.DELETED))
+                plain_box(mut v, x + 20.0, box_y, done, kit.rgb(kit.ADDED))
+            } else { plain_box(mut v, x, box_y, done, kit.rgb(BOX_LINE)) }
+        },
+    }
+    l.text.paint(mut v, left + l.x, y, left + room + SIDE, sight, ruler)
+}
+
+/// A box with only its ring, in the colour of what became of it.
+priv fn plain_box<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, done: bool, ring: ui.Color) {
+    tick_box(mut v, x, y, false, ring)
+    if done { kit.put(mut v, "\u{2713}", x + 3.0, y, BOX, BOX, kit.rgb(kit.TEXT), kit.face(11.0)) }
+}

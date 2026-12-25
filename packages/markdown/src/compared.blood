@@ -1,0 +1,127 @@
+/// Pictures: before and after next to each other in the diff, or the open file by itself.
+namespace markdown
+
+priv const PADDING: f32 = 24.0
+priv const GAP: f32 = 24.0
+/// The most room that a picture takes in the diff.
+priv const HEIGHT: f32 = 480.0
+priv const CAPTION_H: f32 = 28.0
+priv const TOP: f32 = 16.0
+priv const UNREADABLE: str = "This picture can’t be read."
+
+/// A picture of the shelf, and how large its file is.
+@derive(Copy, Eq)
+pub struct PictureFile { pub at: u64, pub bytes: u64 }
+
+/// The two versions of a picture in a commit. One is missing if it came or went.
+@derive(Copy, Eq)
+pub struct PictureChange { pub before: Option<PictureFile>, pub after: Option<PictureFile> }
+
+priv fn tenths(n: u64, unit: u64) -> str {
+    let all = (n * 10 + unit / 2) / unit
+    "${all / 10}.${all % 10}"
+}
+
+/// How large a file is, to be read.
+pub fn bytes_text(n: u64) -> str {
+    if n < 1000 { "$n bytes" } else if n < 1000000 { "${tenths(n, 1000)} KB" } else { "${tenths(n, 1000000)} MB" }
+}
+
+/// How much smaller the pictures of these sizes have to be, all alike, for each to fit in the room.
+fn alike_scale(sizes: [(f32, f32)], room_w: f32, room_h: f32) -> f32 {
+    let k: f32 = 1.0
+    for (w, h) in sizes { k = std.num.min(k, std.num.min(room_w / std.num.max(w, 1.0), room_h / std.num.max(h, 1.0))) }
+    std.num.max(k, 0.0)
+}
+
+priv fn pixels(n: f32) -> str { "${n.round().to_u64()}" }
+
+/// The sizes that are known, and how much smaller they show in `w`.
+priv fn PictureChange.scale(c: PictureChange, shelf: Shelf, w: f32) -> f32 {
+    let sizes: Vec<(f32, f32)> = []
+    let sides: f32 = 0.0
+    for f in [c.before, c.after] {
+        let .Some(f) = f else { continue }
+        sides += 1.0
+        if shelf.see(f.at) is .Ready { w, h } { sizes.push((w, h)) }
+    }
+    if sides == 0.0 { return 1.0 }
+    alike_scale(sizes, std.num.max((w - 2.0 * PADDING - (sides - 1.0) * GAP) / sides - 4.0, 1.0), HEIGHT)
+}
+
+/// How high the change shows in `w`. It is another once the pictures are read.
+pub fn PictureChange.height(c: PictureChange, shelf: Shelf, w: f32) -> f32 {
+    let k = c.scale(shelf, w)
+    let most: f32 = 0.0
+    for f in [c.before, c.after] {
+        if f is .Some(f) { if shelf.see(f.at) is .Ready { h, .. } { most = std.num.max(most, std.num.max(h * k, 1.0) + 4.0) } }
+    }
+    TOP + most + CAPTION_H + 8.0
+}
+
+/// A picture with a line around it, which a press shows large. `x` and `y` are the corner of the line.
+priv fn framed<Msg>(mut v: ui.View<Msg>, key: str, shelf: Shelf, at: u64, x: f32, y: f32, w: f32, h: f32, line: ui.Color, label: str, move msg: Msg) {
+    v.col("$key ground", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w + 4.0, h + 4.0), fill: kit.rgb(kit.PANEL), radius: 0.0, border_w: 1.0, border_color: line })
+    }
+    if shelf.image(at) is .Some(id) {
+        let around = v.style(ui.Style { pad: ui.Insets { left: x + 2.0, top: y + 2.0, right: 0.0, bottom: 0.0 } })
+        v.col(key, ui.Box { w: .Hug, h: .Hug, style: around }) { mut v =>
+            v.stack("picture", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => v.image("pixels", ui.Size { w, h }, id) }
+            v.describe(0, copied(label))
+            v.on_click(move msg)
+        }
+    }
+}
+
+/// Words in the middle of a room.
+fn centred<Msg>(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32) {
+    let font = kit.face(13.0)
+    let shown = kit.cut(mut v, text, w, font)
+    let wide = v.measure_text(shown, font)
+    kit.put(mut v, shown, x + std.num.max((w - wide) / 2.0, 0.0), y, wide + 4.0, h, kit.rgb(kit.MUTED), font)
+}
+
+/// Draws the change into a container `w` wide and as high as `height`. `path` is that of the file.
+/// `press` makes the message for showing a picture of the shelf large.
+pub fn PictureChange.draw<Msg>(c: PictureChange, mut v: ui.View<Msg>, key: str, shelf: Shelf, path: str, w: f32, press: |u64| -> Msg) {
+    let k = c.scale(shelf, w)
+    let high = c.height(shelf, w)
+    let sides: f32 = if c.before is .Some(_) && c.after is .Some(_) { 2.0 } else { 1.0 }
+    let room = (w - 2.0 * PADDING - (sides - 1.0) * GAP) / sides
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+        let x = PADDING
+        for (f, name, color) in [(c.before, "Before", kit.DELETED), (c.after, "After", kit.ADDED)] {
+            let .Some(f) = f else { continue }
+            let about = match shelf.see(f.at) {
+                .Ready { w: pw, h: ph } => {
+                    let (sw, sh) = (std.num.max(pw * k, 1.0), std.num.max(ph * k, 1.0))
+                    let label = "$path, ${if name == "Before" { "before" } else { "after" }}"
+                    framed(mut v, name, shelf, f.at, x + ((room - sw - 4.0) / 2.0).floor(), high - 8.0 - CAPTION_H - sh - 4.0, sw, sh, kit.mix(color, 0.6, kit.BG), label, press(f.at))
+                    "$name   ${pixels(pw)} × ${pixels(ph)}   ${bytes_text(f.bytes)}"
+                },
+                .Bad { .. } => "$name   $UNREADABLE",
+                .Waiting => "$name",
+            }
+            v.col("$name about", ui.Box { w: .Fill, h: .Fill }) { mut v => centred(mut v, about, x, high - 8.0 - CAPTION_H, room, CAPTION_H) }
+            x += room + GAP
+        }
+    }
+}
+
+/// Draws the picture in the open file at `path` in the middle of a container of this size.
+pub fn draw_picture<Msg>(mut v: ui.View<Msg>, key: str, shelf: Shelf, at: u64, path: str, w: f32, h: f32, press: |u64| -> Msg) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match shelf.see(at) {
+            .Waiting => {},
+            .Bad { .. } => { v.col("about", ui.Box { w: .Fill, h: .Fill }) { mut v => centred(mut v, UNREADABLE, 0.0, h / 2.0 - 10.0, w, 20.0) } },
+            .Ready { w: pw, h: ph } => {
+                let k = alike_scale([(pw, ph)], std.num.max(w - 2.0 * PADDING, 1.0), std.num.max(h - 2.0 * PADDING - CAPTION_H, 1.0))
+                let (sw, sh) = (std.num.max(pw * k, 1.0), std.num.max(ph * k, 1.0))
+                let top = std.num.max((h - sh - 4.0 - CAPTION_H) / 2.0, 0.0).floor()
+                framed(mut v, "picture", shelf, at, std.num.max((w - sw - 4.0) / 2.0, 0.0).floor(), top, sw, sh, kit.rgb(kit.SEPARATOR), path, press(at))
+                v.col("about", ui.Box { w: .Fill, h: .Fill }) { mut v => centred(mut v, "${pixels(pw)} × ${pixels(ph)}", 0.0, top + sh + 4.0, w, CAPTION_H) }
+            },
+        }
+    }
+}
