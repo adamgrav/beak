@@ -1,0 +1,318 @@
+/// What changed between two versions of a text, as a reader of it would see it.
+namespace markdown
+
+/// How a word looks.
+@derive(Eq)
+pub struct Look {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+    pub struck: bool = false
+    /// Where it leads.
+    pub link: Option<str> = .None
+}
+
+/// A run of letters and digits, a space, or any other sign.
+pub struct Word {
+    pub text: str
+    pub look: Look
+    /// The same for words with the same text, and for words that also look the same.
+    says: u64
+    key: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Marker {
+    None
+    Bullet
+    Number { n: u64 }
+    Task { done: bool }
+}
+
+/// A line of prose: a paragraph, a heading, or a part of a list or quote.
+pub struct ProseLine {
+    /// How many lists and quotes it is in.
+    pub depth: u64
+    pub quotes: u64
+    pub marker: Marker
+    /// Of a heading, from 1, or else 0.
+    pub level: u64
+    pub words: Vec<Word> = []
+}
+
+pub enum Body {
+    Prose { lines: Vec<ProseLine> }
+    Table { aligns: Vec<Align>, rows: Vec<Vec<Vec<Word>>> }
+    /// The words after the fence, and the lines.
+    Code { info: str, lines: Vec<str> }
+    /// Anything else, as its source.
+    Other { source: str }
+}
+
+/// A block of the text at its top level.
+pub struct Block {
+    pub from: u64
+    pub to: u64
+    pub body: Body
+    key: u64
+}
+
+/// What became of something: a place in the old and in the new version.
+@derive(Copy, Eq, Show)
+pub enum Pair {
+    Same { old: u64, new: u64 }
+    Changed { old: u64, new: u64 }
+    Removed { old: u64 }
+    Added { new: u64 }
+}
+
+/// What became of a word.
+@derive(Copy, Eq, Show)
+pub enum Fate { Same, Removed, Added }
+
+const SEED: u64 = 0xcbf2_9ce4_8422_2325
+
+/// A number that differs for different texts and what came before.
+fn mix(h: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let h = h
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    mix_in(h, b.len)
+}
+
+fn mix_in(h: u64, n: u64) -> u64 {
+    let x = (h ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    x ^ (x >> 29)
+}
+
+priv fn add_words(text: str, look: Look, mut out: Vec<Word>) {
+    let looks = mix_in(SEED, (if look.bold { 1u64 } else { 0 }) + (if look.italic { 2 } else { 0 }) + (if look.code { 4 } else { 0 }) + (if look.struck { 8 } else { 0 }))
+    if look.link is .Some(l) { looks = mix(looks, l) }
+    let i = 0u64
+    while i < text.len {
+        let from = i
+        let first = std.text.decode_char(text, i)
+        i += first.len
+        let kind = sort_of(first.c)
+        while kind < 2 && i < text.len {
+            let c = std.text.decode_char(text, i)
+            if sort_of(c.c) != kind { break }
+            i += c.len
+        }
+        let says = mix(SEED, text[from..i])
+        out.push(Word { text: text[from..i].clone(), look: look.clone(), says, key: mix_in(says, looks) })
+    }
+}
+
+/// 0 for a letter or digit, 1 for a space, and 2 for a sign, which is a word of its own.
+priv fn sort_of(c: std.text.Char) -> u64 {
+    if std.text.is_alphanumeric(c) { 0 } else if std.text.is_whitespace(c) { 1 } else { 2 }
+}
+
+/// A block in the making.
+priv struct BlockReader {
+    /// Whether each list that is open is numbered, and the number of its next item.
+    lists: Vec<(bool, u64)> = []
+    quotes: u64 = 0
+    look: Look = Look {}
+    lines: Vec<ProseLine> = []
+    /// The marker of an item whose first line is still to come.
+    marker: Marker = .None
+    /// Whether the next words go on in the last line.
+    going: bool = false
+    table: bool = false
+    aligns: Vec<Align> = []
+    rows: Vec<Vec<Vec<Word>>> = []
+    in_code: bool = false
+    info: str = ""
+    code: str = ""
+    /// It has something that is not made of words.
+    other: bool = false
+}
+
+priv fn BlockReader.line(mut r: BlockReader, level: u64) {
+    r.lines.push(ProseLine { depth: r.lists.len(), quotes: r.quotes, marker: r.marker, level })
+    r.marker = .None
+    r.going = true
+}
+
+priv fn BlockReader.say(mut r: BlockReader, text: str) {
+    if r.table {
+        let row = r.rows.len()
+        if row == 0 { return }
+        let cell = r.rows[row - 1].len()
+        if cell > 0 { add_words(text, r.look, mut r.rows[row - 1][cell - 1]) }
+        return
+    }
+    if !r.going { r.line(0) }
+    let last = r.lines.len() - 1
+    add_words(text, r.look, mut r.lines[last].words)
+}
+
+/// The language that the words after a fence start with.
+pub fn fence_lang(info: str) -> view str {
+    let b: [u8] = info
+    let i = 0u64
+    while i < b.len && b[i] != 32 && b[i] != ',' { i += 1 }
+    info[..i]
+}
+
+priv fn BlockReader.take(mut r: BlockReader, doc: Doc, text: str, e: Event, depth: u64) {
+    match e.what {
+        .Start => match e.tag {
+            .Paragraph => { r.going = false },
+            .Heading => { r.line(e.a) },
+            .Quote => {
+                r.quotes += 1
+                r.going = false
+            },
+            .List => {
+                // An item that starts with a list has a line for its marker.
+                if r.marker != .None { r.line(0) }
+                r.lists.push((e.b == 1, e.a))
+                r.going = false
+            },
+            .Item => {
+                r.going = false
+                let last = r.lists.len() - 1
+                let (numbered, n) = r.lists[last]
+                r.marker = if numbered { .Number { n } } else { .Bullet }
+                r.lists[last] = (numbered, n + 1)
+            },
+            .Table if depth == 0 => {
+                r.table = true
+                for i in e.a..e.b { r.aligns.push(doc.aligns[i]) }
+            },
+            .TableHead | .TableRow if r.table => { r.rows.push([]) },
+            .TableCell if r.table => {
+                let last = r.rows.len() - 1
+                r.rows[last].push([])
+            },
+            .TableHead | .TableRow | .TableCell => {},
+            .Code if depth == 0 => {
+                r.info = copied(doc.words(text, e))
+                r.in_code = true
+                if fence_lang(r.info) == "mermaid" { r.other = true }
+            },
+            .Emphasis => { r.look.italic = true },
+            .Strong => { r.look.bold = true },
+            .Strikethrough => { r.look.struck = true },
+            .Link => { r.look.link = .Some(copied(doc.dest(text, e.a))) },
+            _ => { r.other = true },
+        },
+        .End => match e.tag {
+            .Paragraph | .Heading => { r.going = false },
+            .Item => {
+                if r.marker != .None { r.line(0) }
+                r.going = false
+            },
+            .Quote => {
+                r.quotes -= 1
+                r.going = false
+            },
+            .List => {
+                r.lists.truncate(r.lists.len() - 1)
+                r.going = false
+            },
+            .Emphasis => { r.look.italic = false },
+            .Strong => { r.look.bold = false },
+            .Strikethrough => { r.look.struck = false },
+            .Link => { r.look.link = .None },
+            _ => {},
+        },
+        .Text => { if r.in_code { r.code.push(doc.words(text, e)) } else { r.say(doc.words(text, e)) } },
+        .InlineCode => {
+            r.look.code = true
+            r.say(doc.words(text, e))
+            r.look.code = false
+        },
+        .SoftBreak => r.say(" "),
+        .HardBreak => r.say("\n"),
+        .Task => { r.marker = .Task { done: e.a == 1 } },
+        .HtmlText | .InlineHtml => { if !doc.words(text, e).trim_start_view().starts_with("<!--") { r.other = true } },
+        .Rule => { r.other = true },
+    }
+}
+
+/// The lines of `text` without their breaks. A break at the end starts no other line.
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < text.len {
+        let to = std.num.min(std.text.find_byte_in(text, at, text.len, 10), text.len)
+        let end = if to > at && text.byte(to - 1) == 13 && to < text.len { to - 1 } else { to }
+        out.push(text[at..end].clone())
+        at = to + 1
+    }
+    out
+}
+
+priv fn BlockReader.block(move r: BlockReader, text: str, from: u64, to: u64) -> Block {
+    let h = SEED
+    if r.other {
+        let source = copied(text[from..to].trim_end_view())
+        return Block { from, to, key: mix(mix_in(h, 1), source), body: .Other { source } }
+    }
+    if r.table {
+        h = mix_in(h, 2)
+        for a in r.aligns { h = mix(h, "$a") }
+        for row in r.rows { h = mix_in(h, row_key(row)) }
+        return Block { from, to, key: h, body: .Table { aligns: r.aligns, rows: r.rows } }
+    }
+    if r.in_code {
+        let lines = lines_of(r.code)
+        h = mix(mix_in(h, 3), r.info)
+        for l in lines { h = mix(h, l) }
+        return Block { from, to, key: h, body: .Code { info: r.info, lines } }
+    }
+    h = mix_in(h, 4)
+    for l in r.lines { h = mix_in(h, line_key(l, true)) }
+    Block { from, to, key: h, body: .Prose { lines: r.lines } }
+}
+
+/// The same for lines that are the same. Their numbers count only if `numbers`.
+fn line_key(l: ProseLine, numbers: bool) -> u64 {
+    let h = mix_in(mix_in(mix_in(SEED, l.depth), l.quotes), l.level)
+    h = mix_in(h, match l.marker { .None => 0u64, .Bullet => 1, .Number { n } => if numbers { 5 + n } else { 5 }, .Task { done } => if done { 2 } else { 3 } })
+    for w in l.words { h = mix_in(h, w.key) }
+    h
+}
+
+fn cell_key(cell: [Word]) -> u64 {
+    let h = SEED
+    for w in cell { h = mix_in(h, w.key) }
+    h
+}
+
+priv fn row_key(row: Vec<Vec<Word>>) -> u64 {
+    let h = SEED
+    for c in row { h = mix_in(h, cell_key(c)) }
+    h
+}
+
+/// The blocks of `text`. What shows nothing is left out.
+pub fn blocks(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let front = front_matter(text)
+    if front > 0 {
+        let source: view str = text[..front].trim_end_view()
+        let lines = lines_of(source)
+        let h = mix(mix_in(SEED, 3), "yaml")
+        for l in lines { h = mix(h, l) }
+        out.push(Block { from: 0, to: source.len, key: h, body: .Code { info: "yaml", lines } })
+    }
+    let page: view str = text[front..]
+    let doc = parse(page, Options {})
+    let (depth, r) = (0u64, BlockReader {})
+    for e in doc.events {
+        if depth == 0 { r = BlockReader {} }
+        if e.what == .End { depth -= 1 }
+        r.take(doc, page, e, depth)
+        if e.what == .Start { depth += 1 }
+        if depth > 0 { continue }
+        let b = std.mem.replace(mut r, BlockReader {}).block(page, e.from, e.to)
+        let empty = if b.body is .Prose { lines } { lines.is_empty() } else { false }
+        if !empty { out.push(Block { from: b.from + front, to: b.to + front, ..b }) }
+    }
+    out
+}

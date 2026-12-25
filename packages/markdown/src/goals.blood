@@ -1,0 +1,114 @@
+/// Where links and pictures lead.
+namespace markdown
+
+/// Whether a file is read as Markdown, by its name.
+pub fn is_markdown(path: str) -> bool {
+    let at = path.rfind(".") ?? path.len()
+    if at >= path.len() { return false }
+    let end = lowered(path[at + 1..])
+    end == "md" || end == "markdown" || end == "mdown" || end == "mkd"
+}
+
+/// Where a link leads.
+@derive(Eq, Show)
+pub enum Goal {
+    /// An address for the browser or the mail program.
+    Web { url: str }
+    /// A heading of the same text, by its `slug`.
+    Heading { slug: str }
+    /// A file, from the folder that is open or from `/`, and a line or heading in it.
+    File { path: str, line: Option<u64>, slug: Option<str> }
+    /// Nowhere this app goes, such as a kind of address it doesn't know.
+    Nowhere
+    /// A place outside the folder that is open.
+    Outside
+}
+
+/// The title and the text of the message for a link to a file that isn't there.
+pub const CANT_FOLLOW: str = "Can\u{2019}t follow this link"
+
+pub fn not_a_file(link: str) -> str { "$link is not a file in this folder." }
+
+/// `text` with its `%20` and the like read.
+fn unpercented(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len {
+        if b[i] == '%' && i + 2 < b.len && std.text.is_ascii_hexdigit(b[i + 1]) && std.text.is_ascii_hexdigit(b[i + 2]) {
+            out.push(hex_value(b[i + 1]) * 16 + hex_value(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? copied(text)
+}
+
+priv fn hex_value(c: u8) -> u8 { if is_digit(c) { c - '0' } else { (c | 32) - 87 } }
+
+/// The scheme that `link` names, such as `https`, or nothing.
+fn scheme(link: str) -> view str {
+    let b: [u8] = link
+    let i = 0u64
+    while i < b.len && (is_alnum(b[i]) || b[i] == '+' || b[i] == '-' || b[i] == '.') { i += 1 }
+    if i < b.len && b[i] == ':' { link[..i] } else { "" }
+}
+
+/// Where a link or picture in the file at `from` leads: a path in the folder that is open, unless it
+/// is outside. A file outside may lead anywhere.
+pub fn resolve(from: str, link: str) -> Option<str> {
+    let end = 0u64
+    while end < link.len && link.byte(end) != '#' && link.byte(end) != '?' { end += 1 }
+    let to = unpercented(link[..end])
+    let rooted = from.starts_with("/")
+    let parts: Vec<str> = []
+    if !to.starts_with("/") {
+        let names = from.split("/")
+        for i in 0..names.len().saturating_sub(1) { if names[i].len() > 0 && names[i] != "." { parts.push(names[i].clone()) } }
+    }
+    for n in to.split("/") {
+        if n.len() == 0 || n == "." { continue }
+        if n == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1)
+        } else {
+            parts.push(n.clone())
+        }
+    }
+    .Some("${if rooted { "/" } else { "" }}${std.text.join(parts, "/")}")
+}
+
+/// Whether a picture is one of the files. Fetching one from elsewhere would tell its server that the
+/// file was opened.
+pub fn is_local(src: str) -> bool { scheme(src).len == 0 && !src.starts_with("//") }
+
+/// The file that a picture in the file at `from` is in, if it is one that is shown.
+pub fn image_path(from: str, src: str) -> Option<str> { if is_local(src) { resolve(from, src) } else { .None } }
+
+/// The width that a picture's address asks for.
+fn asked_width(src: str) -> Option<f32> {
+    let at = src.rfind("#width=") ?? src.len()
+    if at + 7 >= src.len() { return .None }
+    let n = std.text.parse_u64(src[at + 7..]) ?? 0
+    if n == 0 { .None } else { .Some(n.to_f32()) }
+}
+
+/// Where `link` in the file at `from` leads.
+pub fn goal_of(from: str, link: str) -> Goal {
+    let s = scheme(link)
+    if s.len > 0 { return if s == "http" || s == "https" || s == "mailto" { .Web { url: copied(link) } } else { .Nowhere } }
+    let at = std.num.min(std.text.find_byte_in(link, 0, link.len, '#'), link.len)
+    let part: Option<str> = if at < link.len { .Some(unpercented(link[at + 1..])) } else { .None }
+    if at == 0 && link.len > 0 { return .Heading { slug: std.text.lower(part ?? "") } }
+    let .Some(path) = resolve(from, link) else { return .Outside }
+    if part is .Some(p) {
+        if p.starts_with("L") && p.len() > 1 {
+            let n = std.text.parse_u64(p[1..]) ?? 0
+            if n > 0 { return .File { path, line: .Some(n), slug: .None } }
+        }
+        return .File { path, line: .None, slug: .Some(std.text.lower(p)) }
+    }
+    .File { path, line: .None, slug: .None }
+}
