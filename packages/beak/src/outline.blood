@@ -1,0 +1,79 @@
+/// The headings of a Markdown file, listed beside it.
+namespace beak
+
+pub struct Outline {
+    /// Whether it shows just now, for which text, and what its headings are.
+    pub shown: bool = false
+    of: Option<(u64, u64)> = .None
+    all: Vec<markdown.Heading> = []
+    least: u64 = 1
+    list: widgets.List = widgets.List { row_h: 24.0, pad: 10.0 }
+}
+
+const OUTLINE_W: f32 = 220.0
+/// With less room than this for both, the text gets it all.
+priv const LEAST_BOTH: f32 = 560.0
+
+/// The headings of the open file.
+pub fn Window.headings(s: Window) -> Vec<markdown.Heading> { match s.pane.current() { .Some(b) => markdown.headings(b.edit.text.all()), .None => [] } }
+
+/// Finds out what the outline lists, and returns how much of `w` it takes.
+fn Pane.fit_outline(mut p: Pane, wanted: bool, w: f32, h: f32) -> f32 {
+    p.outline.shown = wanted && w >= LEAST_BOTH && p.current() is .Some(b) && is_markdown(b.path)
+    if !p.outline.shown { return 0.0 }
+    let b: view Buffer = p.open[p.active]
+    let of = (b.id, b.edit.rev())
+    if p.outline.of != .Some(of) {
+        if p.outline.of is .Some(old) && old.0 != of.0 { let _ = p.outline.list.scroll.to(0.0, 0.0) }
+        p.outline.of = .Some(of)
+        p.outline.all = markdown.headings(b.edit.text.all())
+        let least: u64 = 6
+        for x in p.outline.all { least = std.num.min(least, x.level) }
+        p.outline.least = least
+        p.outline.list.len = p.outline.all.len()
+    }
+    p.outline.list.fit(OUTLINE_W, h)
+    OUTLINE_W
+}
+
+/// Has the byte `at` of the open file at the top, with the caret there.
+pub fn Window.go_to_place(mut s: Window, at: u64, mut tx: Tx) {
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    let at = std.num.min(at, s.pane.open[i].edit.text.len())
+    s.pane.open[i].edit.set_caret(at)
+    s.pane.open[i].jump = .Some(s.pane.open[i].edit.text.line_of(at))
+    s.focus_editor(mut tx)
+    s.mark()
+}
+
+pub fn Window.on_outline(mut s: Window, side: u64, e: widgets.ListEvent, mut tx: Tx) {
+    if e is .Down { .. } { s.use_pane(side) }
+    let hit: Option<widgets.Pressed> = .None
+    if s.pane.id == side { hit = s.pane.outline.list.handle(e) }
+    for p in mut s.beside { if p.id == side { hit = p.outline.list.handle(e) } }
+    if hit is .Some(p) && !p.right && p.row is .Some(row) && row < s.pane.outline.all.len() { s.go_to_place(s.pane.outline.all[row].at, mut tx) }
+}
+
+/// Draws it at the right of what is `w` wide.
+pub fn Pane.draw_outline(p: Pane, mut v: ui.View<What>, w: f32) {
+    if !p.outline.shown { return }
+    let .Some(b) = p.current() else { return }
+    let side = p.id
+    let o = p.outline
+    // The one that the caret is under.
+    let on: Option<u64> = .None
+    for i in 0..o.all.len() { if o.all[i].at <= b.edit.caret().focus { on = .Some(i) } }
+    let font = kit.face(13.0)
+    v.row("outline", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: w - OUTLINE_W, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.scope("list", |move e: widgets.ListEvent| -> What { .Outline { side, e } }, |mut v| {
+            o.list.draw(mut v, "rows", "Outline") { mut v, i, y =>
+                if o.list.over == .Some(i) { kit.fill(mut v, 8.0, y, OUTLINE_W - 16.0, o.list.row_h, kit.rgb(kit.SEPARATOR), 5.0) }
+                let x = 16.0 + 12.0 * (o.all[i].level - o.least).to_f32()
+                let room = OUTLINE_W - 16.0 - x
+                kit.put(mut v, kit.cut(mut v, o.all[i].title, room, font), x, y, room + 2.0, o.list.row_h, kit.rgb(if on == .Some(i) { kit.TEXT } else { kit.MUTED }), font)
+            }
+        })
+        if o.all.is_empty() { v.col("none", ui.Box { w: .Fill, h: .Fill }) { mut v => kit.put(mut v, "No headings", 16.0 - OUTLINE_W, 10.0, 200.0, 18.0, kit.rgb(kit.MUTED), font) } }
+    }
+}
