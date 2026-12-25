@@ -1,0 +1,406 @@
+/// Stages and discards parts of the changes of a repository while something else writes to it, and
+/// checks after every step that just what was asked for was done, and that nothing was lost.
+namespace beak
+
+/// Other line breaks, and none at the end.
+const KEPT: [(str, str); 3] = [("a.txt", "1\n2\n3\n4\n5\n6\n"), ("b.txt", "1\r\n2\r\n3\r\n4\r\n"), ("c.txt", "1\n2\n3")]
+
+@derive(Copy, Eq, Show)
+enum Turn {
+    /// Something else changes a file at a line. The app does not know yet.
+    Change(u64, u64), Insert(u64, u64), Delete(u64, u64)
+    /// Ends the last line, or does no longer.
+    End(u64)
+    Remove(u64)
+    /// Another Git takes or leaves the index.
+    Lock
+    /// The worker does what comes next, and the app hears of it.
+    Work
+    /// Of the blocks with buttons, this one.
+    StageBlock(u64), DiscardBlock(u64)
+    /// Of the changes, this one.
+    StageFile(u64), DiscardFile(u64)
+    Type(u64), Save(u64), Press(Answer)
+}
+
+/// A text of which a block is to be replaced by that of another.
+struct Swap { text: str, at: u32, at_to: u32, other: str, from: u32, from_to: u32 }
+
+struct Yard {
+    app: App
+    root: str
+    count: u64 = 0
+    /// The unsaved text of each file.
+    typed: Vec<Option<str>> = [.None, .None, .None]
+    locked: bool = false
+    /// What each file held when the open question was asked.
+    seen: Vec<Option<str>> = [.None, .None, .None]
+    /// The same for the discards that were agreed to and are still to be done.
+    agreed: Vec<Vec<Option<str>>> = []
+    /// The blocks that are to be staged or unstaged.
+    asked: Vec<Swap> = []
+}
+
+bundle Ground = { Machine, repo.Trash, repo.WakePipe, std.tasks.Tasks, std.sys.Env }
+
+/// What Git says, if it succeeds.
+fn git_says(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let all: Vec<str> = ["-C", root.clone(), "-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false"]
+    for a in args { all.push(a.clone()) }
+    let out: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: all, ..std.sys.command("/usr/bin/git") })
+    let ran = out?
+    if ran.status is .Code { code: 0 } { .Some(std.bytes.to_str(ran.stdout) ?? "") } else { .None }
+}
+
+/// The lines of `text` with their ends.
+fn full_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len {
+        let to = std.num.min(std.text.find_byte_in(text, from, text.len, '\n') + 1, text.len)
+        out.push(text[from..to].clone())
+        from = to
+    }
+    out
+}
+fn bare_line(line: str) -> str {
+    let n = line.len
+    while n > 0 && (line[..n].ends_with("\n") || line[..n].ends_with("\r")) { n -= 1 }
+    line[..n].clone()
+}
+fn bare_lines(text: str) -> Vec<str> { full_lines(text).map { l => bare_line(l) } }
+
+/// Checks that `to` has the other block, and nothing else that is new.
+fn Swap.check(s: Swap, to: str) -> Option<str> {
+    let (old, new) = (bare_lines(s.text), bare_lines(s.other))
+    let want: Vec<str> = []
+    for i in 0..s.at.to_u64() { want.push(old[i].clone()) }
+    for i in s.from.to_u64()..s.from_to.to_u64() { want.push(new[i].clone()) }
+    for i in s.at_to.to_u64()..old.len() { want.push(old[i].clone()) }
+    if bare_lines(to) != want { return .Some("\"$to\" came of \"${s.text}\" and \"${s.other}\", not $want") }
+    // A line keeps its end, unless it was the last and had none.
+    let known = full_lines(s.text)
+    for l in full_lines(s.other) { known.push(l.clone()) }
+    for l in full_lines(to) { if !known.contains(l) && !known.contains(bare_line(l)) { return .Some("a line \"$l\" in \"$to\"") } }
+    .None
+}
+
+/// The block `b` of `file` as it is shown.
+fn swap_of(s: Window, file: u64, b: diffs.Block, discard: bool) -> Swap {
+    let c = s.snapshot.changes[file]
+    if c.staged || discard { Swap { text: c.new.clone(), at: b.new, at_to: b.new_to, other: c.old.clone(), from: b.old, from_to: b.old_to } } else { Swap { text: c.old.clone(), at: b.old, at_to: b.old_to, other: c.new.clone(), from: b.new, from_to: b.new_to } }
+}
+
+fn blocks_shown(s: Window) -> Vec<(u64, diffs.Block)> {
+    let out: Vec<(u64, diffs.Block)> = []
+    for i in 0..s.changes.files.len() { if s.has_blocks(i) { for b in s.changes.files[i].blocks() { out.push((i, b)) } } }
+    out
+}
+
+fn place_in(path: str) -> Option<u64> { KEPT.find_index { k => k.0 == path } }
+
+fn Yard.start(root: str, worker: repo.Worker<Diff>) -> Yard needs { Ground } {
+    let y = Yard { app: App.new(1), root: root.clone() }
+    let _ = y.app.open(.Some(root.clone()), .None)
+    y.run(worker) { mut s, mut tx => s.show(.Changes, mut tx) }
+    y
+}
+
+/// A repository with the files.
+fn make_yard(root: str) needs { std.sys.Fs, std.sys.Process } {
+    for (name, text) in KEPT { let _ = try std.sys.Fs.write_atomic("$root/$name", text) }
+    let _ = git_says(root, ["init", "-q"])
+    let _ = git_says(root, ["config", "core.autocrlf", "false"])
+    let _ = git_says(root, ["add", "-A"])
+    let _ = git_says(root, ["commit", "-qm", "a"])
+}
+
+fn Yard.run(mut y: Yard, worker: repo.Worker<Diff>, f: |mut Window, mut Tx|) needs { Ground } {
+    let asked = y.app.step(1, f)
+    for a in asked {
+        match a.wish {
+            .Run { op } => worker.run(op.clone())
+            .Read => worker.read()
+            .Saved => worker.saved()
+            _ => {}
+        }
+    }
+}
+
+fn Yard.disk(y: Yard) -> Vec<Option<str>> needs { std.sys.Fs } {
+    let out: Vec<Option<str>> = []
+    for k in KEPT { let text: Option<str> = try std.sys.Fs.read_text("${y.root}/${k.0}"); out.push(text) }
+    out
+}
+fn Yard.index(y: Yard) -> Vec<Option<str>> needs { std.sys.Process } { [git_says(y.root, ["show", ":${k.0}"]) for k in KEPT] }
+
+/// Has something else change the lines of a file. It gets a new one to put in.
+fn Yard.write(mut y: Yard, i: u64, f: |mut Vec<str>, str|) needs { std.sys.Fs } {
+    y.count += 1
+    let path = "${y.root}/${KEPT[i].0}"
+    let all = full_lines(std.sys.Fs.read_text(path) ?? "")
+    let end = if i == 1 { "\r\n" } else { "\n" }
+    f(mut all, "new ${y.count}$end")
+    let out = ""
+    for n in 0..all.len() {
+        out.push(all[n])
+        // Only the last line may go without an end.
+        if n + 1 < all.len() && !all[n].ends_with("\n") { out.push(end) }
+    }
+    let _ = try std.sys.Fs.write_atomic(path, out)
+}
+
+fn about(op: Option<repo.Op>) -> str {
+    match op {
+        .None => "nothing"
+        .Some(.Index { path, from, to, .. }) => "putting \"$to\" for \"$from\" in the index at $path"
+        .Some(.Rewrite { path, from, to }) => "writing \"$to\" over \"$from\" at $path"
+        .Some(.Stage { paths }) => "staging $paths"
+        .Some(.Unstage { paths }) => "unstaging $paths"
+        .Some(.Discard { tracked, .. }) => "discarding ${tracked.map { c => c.path.clone() }}"
+        _ => "something else"
+    }
+}
+
+fn Yard.work(mut y: Yard, worker: repo.Worker<Diff>) -> Option<str> needs { Ground } {
+    let (disk, index) = (y.disk(), y.index())
+    let op = worker.deliver()
+    while worker.answer() is .Some(a) { y.run(worker) { mut s, mut tx => s.answered(a.clone(), mut tx) } }
+    let told = y.app.windows[0].edits.ask is .Some(.Notice { .. })
+    let (disk_then, index_then) = (disk.clone(), index.clone())
+    let done = true
+    if op is .Some(one) {
+        match one {
+            .Index { path, from, to, .. } => {
+                let i = place_in(path)?
+                if y.asked.is_empty() { return .Some("nobody asked for $path to be staged") }
+                let swap = y.asked[0].clone()
+                let _ = y.asked.try_remove(0)
+                if swap.check(to) is .Some(why) { return .Some(why) }
+                done = !y.locked && index[i] == .Some(from.clone())
+                if done { index_then[i] = .Some(to.clone()) }
+            }
+            .Rewrite { path, from, to } => {
+                let i = place_in(path)?
+                done = disk[i] == .Some(from.clone())
+                if done { disk_then[i] = .Some(to.clone()) }
+            }
+            .Stage { paths } => {
+                done = !y.locked
+                if done { for p in paths { if place_in(p) is .Some(i) { index_then[i] = disk[i].clone() } } }
+            }
+            .Unstage { paths } => {
+                done = !y.locked
+                if done { for p in paths { if place_in(p) is .Some(i) { index_then[i] = .Some(KEPT[i].1.clone()) } } }
+            }
+            .Discard { tracked, unsaved, .. } => {
+                if y.agreed.is_empty() { return .Some("nobody agreed to ${about(op)}") }
+                let seen = y.agreed[0].clone()
+                let _ = y.agreed.try_remove(0)
+                done = !y.locked
+                // What nobody was asked about must not get lost.
+                for c in tracked { if place_in(c.path) is .Some(i) && disk[i] != seen[i] { done = false } }
+                if done {
+                    for c in tracked {
+                        let i = place_in(c.path)?
+                        disk_then[i] = index[i].clone()
+                        // What was typed after the question stays.
+                        for (path, text) in unsaved { if path == c.path && y.typed[i] == .Some(text.clone()) { y.typed[i] = .None } }
+                    }
+                }
+            }
+            _ => return .Some("nobody asked for ${about(op)}")
+        }
+    }
+    let (disk, index) = (y.disk(), y.index())
+    if disk != disk_then { return .Some("after ${about(op)}, the files are $disk, not $disk_then") }
+    if index != index_then { return .Some("after ${about(op)}, $index is staged, not $index_then") }
+    if !done && !told { return .Some("nothing says that ${about(op)} failed") }
+    // What it shows is how it is.
+    for c in y.app.windows[0].snapshot.changes {
+        let i = place_in(c.path)?
+        let old: str = if c.staged { KEPT[i].1.clone() } else { index[i].clone() ?? "" }
+        let new: str = (if c.staged { index[i].clone() } else { disk[i].clone() }) ?? ""
+        if c.old != old || c.new != new { return .Some("${c.path} is shown with \"${c.old}\" and \"${c.new}\", not \"$old\" and \"$new\"") }
+    }
+    .None
+}
+
+fn Yard.turns(y: Yard) -> Vec<Turn> needs { std.sys.Fs } {
+    let s = y.app.windows[0]
+    let out: Vec<Turn> = [.Work, .Work, .Work, .Lock]
+    for i in 0..3u64 {
+        for line in [0u64, 1, 3] { out.push(.Change(i, line)); out.push(.Insert(i, line)); out.push(.Delete(i, line)) }
+        out.push(.End(i))
+        out.push(.Remove(i))
+    }
+    if s.asking() is .Some(q) {
+        for _ in 0..8 { for c in q.choices { out.push(.Press(c.answer)) } }
+        return out
+    }
+    let blocks = blocks_shown(s)
+    for _ in 0..4 {
+        for n in 0..blocks.len() {
+            out.push(.StageBlock(n))
+            if !s.snapshot.changes[blocks[n].0].staged { out.push(.DiscardBlock(n)) }
+        }
+        for n in 0..s.snapshot.changes.len() {
+            out.push(.StageFile(n))
+            // An untracked one would go to the Trash.
+            if !s.snapshot.changes[n].staged && s.snapshot.changes[n].status != .Untracked { out.push(.DiscardFile(n)) }
+        }
+    }
+    for i in 0..3u64 {
+        let typed = y.typed[i] is .Some(_)
+        if typed || is_file("${y.root}/${KEPT[i].0}") { out.push(.Type(i)) }
+        if typed { out.push(.Save(i)); out.push(.Save(i)); out.push(.Save(i)) }
+    }
+    out
+}
+
+/// Notes that the unsaved text of the file `i` was written, if it was to be.
+fn Yard.saved(mut y: Yard, i: u64, is: bool) -> Option<str> needs { std.sys.Fs } {
+    let asks = y.app.windows[0].edits.ask is .Some(_)
+    if is == asks { return .Some("it asks before it saves: $asks") }
+    if !is { return .None }
+    let text = std.mem.take(mut y.typed[i])
+    let now = y.disk()[i].clone()
+    if now != text { .Some("the file holds $now, not $text") } else { .None }
+}
+
+/// Does the step if it can be done now. Returns what is wrong after it.
+fn Yard.act(mut y: Yard, worker: repo.Worker<Diff>, t: Turn) -> Option<str> needs { Ground } {
+    if !y.turns().contains(t) { return .None }
+    match t {
+        .Change(i, n) => y.write(i) { mut all, new => if n < all.len() { all[n] = new.clone() } else { all.push(new.clone()) } }
+        .Insert(i, n) => y.write(i) { mut all, new => let _ = try all.insert(std.num.min(n, all.len()), new.clone()) }
+        .Delete(i, n) => y.write(i) { mut all, _new => if n < all.len() { let _ = all.try_remove(n) } }
+        .End(i) => y.write(i) { mut all, new =>
+            if all.len() > 0 {
+                let last = all.len() - 1
+                let bare = bare_line(all[last])
+                if bare != all[last] { all[last] = bare } else { all[last].push(new[bare_line(new).len..]) }
+                all.retain { l => !l.is_empty() }
+            }
+        }
+        .Remove(i) => { let _ = try std.sys.Fs.remove("${y.root}/${KEPT[i].0}") }
+        .Lock => {
+            y.locked = !y.locked
+            let lock = "${y.root}/.git/index.lock"
+            if y.locked { let _ = try std.sys.Fs.write_atomic(lock, "") } else { let _ = try std.sys.Fs.remove(lock) }
+        }
+        .Work => if y.work(worker) is .Some(why) { return .Some(why) }
+        .StageBlock(n) => {
+            let (file, b) = blocks_shown(y.app.windows[0])[n]
+            y.asked.push(swap_of(y.app.windows[0], file, b, false))
+            y.run(worker) { mut s, mut tx => s.stage_block(file, b, mut tx) }
+        }
+        .DiscardBlock(n) => {
+            let (file, b) = blocks_shown(y.app.windows[0])[n]
+            y.run(worker) { mut s, mut _tx => s.ask_to_discard_block(file, b) }
+            let s = y.app.windows[0]
+            let .Some(.Discard { op: .Rewrite { to, .. } }) = s.edits.ask else { return .Some("it did not ask") }
+            if swap_of(s, file, b, true).check(to) is .Some(why) { return .Some(why) }
+        }
+        .StageFile(n) => {
+            let c = y.app.windows[0].snapshot.changes[n].clone()
+            y.run(worker) { mut s, mut tx => s.stage(c.staged, c.path, mut tx) }
+        }
+        .DiscardFile(n) => {
+            let c = y.app.windows[0].snapshot.changes[n].clone()
+            if place_in(c.path) is .Some(i) { y.seen[i] = if c.status is .Deleted { .None } else { .Some(c.new.clone()) } }
+            y.run(worker) { mut s, mut _tx => s.ask_to_discard(c.path) }
+        }
+        .Type(i) => {
+            y.count += 1
+            let letter = "<${y.count}>"
+            y.run(worker) { mut s, mut tx => { s.show(.Files, mut tx); s.open(KEPT[i].0, .None, true, mut tx) } }
+            // It may be gone since.
+            if y.app.windows[0].edits.ask is .None {
+                y.run(worker) { mut s, mut tx => { let at = s.pane.active; s.pane.open[at].edit.typed(letter); s.typed(mut tx) } }
+                y.typed[i] = .Some(as_saved(y.app.windows[0]))
+            }
+            y.run(worker) { mut s, mut tx => s.show(.Changes, mut tx) }
+        }
+        .Save(i) => {
+            let same = y.disk()[i] == (match y.app.windows[0].edits.disk(KEPT[i].0) { .Some(text) => .Some(text.to_owned()), .None => .None })
+            y.run(worker) { mut s, mut tx => s.save([KEPT[i].0.clone()], false, .Stay, mut tx) }
+            if y.saved(i, same) is .Some(why) { return .Some(why) }
+        }
+        .Press(a) => {
+            let paths = asked(y.app.windows[0])
+            // A block is discarded by writing the file.
+            if a is .Lose && y.app.windows[0].edits.ask is .Some(.Discard { op: .Discard { .. } }) { y.agreed.push(y.seen.clone()) }
+            let i: Option<u64> = if paths.is_empty() { .None } else { place_in(paths[0]) }
+            y.run(worker) { mut s, mut tx => s.answer(a, mut tx) }
+            if i is .Some(i) {
+                if a is .Overwrite && y.saved(i, true) is .Some(why) { return .Some(why) }
+                if a is .DiscardMine { y.typed[i] = .None }
+            }
+        }
+    }
+    y.verify()
+}
+
+fn Yard.verify(y: Yard) -> Option<str> {
+    let s = y.app.windows[0]
+    for i in 0..3 {
+        let draft: Option<str> = match s.edits.draft(KEPT[i].0) { .Some(text) => .Some(text.to_owned()), .None => .None }
+        if draft != y.typed[i] { return .Some("${KEPT[i].0}: $draft is unsaved, not ${y.typed[i]}") }
+    }
+    // Otherwise the lines of one text would be taken for those of another.
+    for (file, _) in blocks_shown(s) {
+        let (c, f) = (s.snapshot.changes[file].clone(), s.changes.files[file].clone())
+        if f.old.text != c.old || f.new.text != c.new { return .Some("\"${f.old.text}\" and \"${f.new.text}\" are shown for \"${c.old}\" and \"${c.new}\"") }
+    }
+    .None
+}
+
+/// Does what `next` says until something goes wrong or it says no more.
+fn in_yard(name: str, next: |mut Yard| -> Option<Turn>) -> Option<str> needs { Ground } {
+    let root = folder("changes-$name", [])
+    make_yard(root)
+    let .Ok(wake) = (try repo.Wake.new()) else { return .Some("no pipe") }
+    defer wake.close()
+    let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+    defer worker.close()
+    let y = Yard.start(root, worker)
+    let wrong: Option<str> = .None
+    while wrong is .None && next(mut y) is .Some(t) { wrong = y.act(worker, t) }
+    let _ = try std.sys.Fs.remove_tree(root)
+    wrong
+}
+
+fn redo(turns: Vec<Turn>, name: str) -> Option<(u64, str)> needs { Ground } {
+    let at: u64 = 0
+    let wrong = in_yard(name) { mut _y => { at += 1; if at <= turns.len() { .Some(turns[at - 1]) } else { .None } } }
+    match wrong { .Some(why) => .Some((at - 1, why)), .None => .None }
+}
+
+fn stroll(seed: u64) needs { Ground, std.sys.Stdio } {
+    for round in 0..2u64 {
+        let t = std.tape.fresh(seed * 1000 + round)
+        let done: Vec<Turn> = []
+        let name = "$seed-$round"
+        let wrong = in_yard(name) { mut y => {
+            if done.len() == 40 { return .None }
+            let all = y.turns()
+            let one = all[t.pick(all.len())]
+            done.push(one)
+            .Some(one)
+        } }
+        if wrong is .None { continue }
+        let i: u64 = 0
+        while i < done.len() {
+            let fewer = done.clone()
+            let _ = fewer.try_remove(i)
+            if redo(fewer, name) is .Some((at, _)) { fewer.truncate(at + 1); done = fewer } else { i += 1 }
+        }
+        std.sys.Stdio.eprintln("$done\n${redo(done, name)}")
+        assert false
+    }
+}
+
+test "changes are staged and discarded as asked while the files change" (seed: u64) {
+    provide { std.sys.Host, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), repo.Trash.Folder("/nowhere") } { stroll(seed) }
+}
