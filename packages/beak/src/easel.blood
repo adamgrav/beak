@@ -1,0 +1,115 @@
+/// Reads and draws the pictures of pages on threads of their own, so that a large one holds up
+/// nothing.
+namespace beak
+
+/// A picture to be made for a window.
+struct Order {
+    win: u32
+    /// Its number on the window's shelf.
+    at: u64
+    what: Motif
+}
+
+/// Where it comes from.
+enum Motif {
+    File { path: str }
+    Bytes { bytes: Vec<u8> }
+    Sketch { sketch: markdown.Sketch, source: str, w: f32 }
+}
+
+struct Painted { win: u32, at: u64, w: f32, picture: Result<markdown.Raster, str> }
+
+pub linear struct Easel { orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted> }
+
+/// How many threads there are for it.
+const PAINTERS: u64 = 3
+/// Files up to this size are read at once, so that pages with small pictures show them from the
+/// start, as long as it takes no more than `PATIENCE_NS` in all.
+priv const SMALL: u64 = 262_144
+priv const PATIENCE_NS: u64 = 8_000_000
+
+pub fn Easel.new() -> Easel { Easel { orders: std.sync.Channel.unbounded(), made: std.sync.Channel.unbounded() } }
+pub fn Easel.close(e: Easel) { e.orders.close() }
+pub fn Easel.release(move e: Easel) {
+    let Easel { orders, made } = move e
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move made)
+}
+
+/// Makes pictures until the easel is closed.
+fn paint_pictures(orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) needs { std.sys.Fs, repo.WakePipe } {
+    while (try orders.recv()) is .Ok(o) {
+        let w = if o.what is .Sketch { w, .. } { w } else { 0.0 }
+        let _ = made.send(Painted { win: o.win, at: o.at, w, picture: paint(o.what) })
+        wake.wake()
+    }
+}
+
+priv fn paint(what: Motif) -> Result<markdown.Raster, str> needs { std.sys.Fs } {
+    match what {
+        .Bytes { bytes } => markdown.decode(bytes)
+        .Sketch { sketch, source, w } => sketched(sketch, source, w)
+        .File { path } => {
+            let len = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.len, .Err(_) => return .Err("There is no such picture.") }
+            if len > markdown.MOST_BYTES { return .Err("This picture is too large.") }
+            match (try std.sys.Fs.read(path)) {
+                .Ok(bytes) => if markdown.is_svg(bytes) { sketched(.Svg, std.text.from_utf8_lossy(bytes), markdown.WIDTH) } else { markdown.decode(bytes) }
+                .Err(_) => .Err("There is no such picture.")
+            }
+        }
+    }
+}
+
+priv fn sketched(sketch: markdown.Sketch, _source: str, _w: f32) -> Result<markdown.Raster, str> {
+    .Err(if sketch is .Svg { "SVG" } else { "Mermaid" })
+}
+
+/// Has the pictures made that the pages of a window want. Says whether any is there already.
+fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let any = false
+    let begun = std.sys.Clock.now()
+    for at in s.shelf.wanted() {
+        let what: Motif = match s.shelf.what(at) {
+            .Sketch { sketch, source, w } => .Sketch { sketch, source: source.clone(), w }
+            .File { path } => .File { path: "${whole(s.edits.root, path.clone())}" }
+        }
+        if s.shelf.is_bytes(at) { what = match s.bytes_of(at) { .Some(bytes) => .Bytes { bytes }, .None => continue } }
+        let w = if what is .Sketch { w, .. } { w } else { 0.0 }
+        if s.ordered.any({ o => o.0 == at && o.1 == w }) { continue }
+        let small = match what {
+            .File { path } => match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(f) => f.len <= SMALL, .Err(_) => true }
+            .Bytes { bytes } => bytes.len() <= SMALL
+            .Sketch { .. } => false
+        }
+        if small && std.sys.Clock.now() < begun + PATIENCE_NS {
+            s.shelf.put(at, paint(what))
+            any = true
+            continue
+        }
+        s.ordered.push((at, w))
+        let _ = e.orders.send(Order { win: s.key, at, what })
+    }
+    if any || !s.ordered.is_empty() { s.check_pictures() }
+    any
+}
+
+/// Has the pictures read again whose files changed.
+pub fn Window.check_pictures(mut s: Window) needs { std.sys.Fs } {
+    let root = s.edits.root.clone()
+    s.shelf.check { path => stamp_of(whole(root, path)) }
+}
+
+/// Takes in the pictures that are done.
+fn World.take_pictures(mut w: World, e: Easel) {
+    while e.made.try_recv() is .Ok(m) {
+        let .Some(i) = w.app.at(m.win) else { continue }
+        w.app.windows[i].take_picture(m)
+    }
+}
+
+priv fn Window.take_picture(mut s: Window, move m: Painted) {
+    s.ordered.retain { o => !(o.0 == m.at && o.1 == m.w) }
+    // It may be wanted in another size by now.
+    let w = if s.shelf.what(m.at) is .Sketch { w, .. } { w } else { 0.0 }
+    if w == m.w { s.shelf.put(m.at, move m.picture) }
+}
