@@ -1,0 +1,273 @@
+/// The pictures that pages show, and the colours of their code: made once and kept while there is
+/// room. Pages say what they want; the app gets it, here or on another thread.
+namespace markdown
+
+/// A picture as it goes to the window: straight RGBA, and how large it is to be shown.
+pub struct Raster { pub w: u32, pub h: u32, pub rgba: Vec<u8>, pub shown_w: f32, pub shown_h: f32 }
+
+/// Something that a page wants to show.
+pub enum Want {
+    /// The picture in a file, by the path that `image_path` gave.
+    File { path: str }
+    /// A drawing in a language of its own, made for this width.
+    Sketch { sketch: Sketch, source: str, w: f32 }
+}
+
+/// How far a picture is.
+priv enum State { Wanted, Made { raster: Raster }, Hung { id: ui.ImageId, bytes: u64 }, Bad { why: str }, Gone }
+
+priv struct Item {
+    want: Want
+    state: State
+    /// How large it is to be shown, once that is known.
+    size: Option<(f32, f32)> = .None
+    /// When it was last on a page that was laid out.
+    used: u64 = 0
+    /// Tells one version of a file from the next.
+    stamp: u64 = 0
+    /// The picture that shows until the new one is there.
+    old: Option<(ui.ImageId, u64)> = .None
+}
+
+/// What there is to show for a picture.
+pub enum View { Waiting, Ready { w: f32, h: f32 }, Bad { why: str } }
+
+pub struct Shelf {
+    /// Goes up whenever a page may look different.
+    pub rev: u64 = 0
+    items: Vec<Item> = []
+    names: Map<u64, u64> = Map.new()
+    clock: u64 = 0
+    highlighter: highlights.Highlighter = highlights.Highlighter.new()
+    tints: Map<u64, u64> = Map.new()
+    colours: Vec<Vec<kit.Tint>> = []
+}
+
+/// Files larger than this aren't read.
+pub const MOST_BYTES: u64 = 67_108_864
+priv const MOST_PIXELS: u64 = 67_108_864
+/// A picture is made smaller than this on either side.
+priv const MOST_SIDE: u32 = 4096
+/// The pictures in the window take about this many bytes at most, unless more show at once.
+priv const ROOM: u64 = 201_326_592
+priv const MOST_COLOURS: u64 = 400
+
+/// Reads a picture. It may be done on any thread. Drawings are not for this, see `is_svg`.
+pub fn decode(bytes: [u8]) -> Result<Raster, str> {
+    if bytes.len > MOST_BYTES { return .Err("This picture is too large.") }
+    try {
+        let read = image.decode(bytes, image.Caps { max_pixels: MOST_PIXELS, max_chunks: 65536 })?
+        let (w, h) = (read.w, read.h)
+        let (shown_w, shown_h) = (w.to_f32(), h.to_f32())
+        let side = std.num.max(w, h)
+        if side > MOST_SIDE {
+            let k = MOST_SIDE.to_f32() / side.to_f32()
+            read = image.resample(read, std.num.max((shown_w * k).to_u32(), 1), std.num.max((shown_h * k).to_u32(), 1), .Box)?
+        }
+        .Ok(Raster { w: read.w, h: read.h, rgba: std.mem.replace(mut read.pixels, []), shown_w, shown_h })
+    } catch { e => .Err("$e") }
+}
+
+/// Whether a file holds a drawing in SVG, which goes the way of `Want.Sketch`.
+pub fn is_svg(bytes: [u8]) -> bool {
+    let to = std.num.min(bytes.len, 4096)
+    for i in 0..to { if bytes[i] == '<' && i + 4 <= bytes.len && bytes[i + 1] == 's' && bytes[i + 2] == 'v' && bytes[i + 3] == 'g' { return true } else if bytes[i] == 0 { return false } }
+    false
+}
+
+priv fn name_of(w: Want) -> u64 {
+    match w {
+        .File { path } => mix(mix_in(SEED, 1), path),
+        .Sketch { sketch, source, .. } => mix(mix_in(SEED, if sketch == .Svg { 2 } else { 3 }), source),
+    }
+}
+
+/// Says that a page shows this now, and gives its number.
+pub fn Shelf.want(mut s: Shelf, move want: Want) -> u64 {
+    let name = name_of(want)
+    if s.names.lookup(name) is .Some(i) {
+        s.items[i].used = s.clock
+        if s.items[i].state is .Gone { s.items[i].state = .Wanted }
+        let w = if want is .Sketch { w, .. } { w } else { 0.0 }
+        let had = if s.items[i].want is .Sketch { w, .. } { w } else { 0.0 }
+        if w != had {
+            s.items[i].want = move want
+            s.again(i)
+        }
+        return i
+    }
+    s.items.push(Item { want: move want, state: .Wanted, used: s.clock })
+    let i = s.items.len() - 1
+    s.names.insert(name, i)
+    i
+}
+
+/// Has a picture made once more. The old one shows until then.
+priv fn Shelf.again(mut s: Shelf, i: u64) {
+    if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
+    s.items[i].state = .Wanted
+}
+
+/// The picture of these bytes, which are not in a file that has a path. They are read at once.
+pub fn Shelf.of_bytes(mut s: Shelf, bytes: [u8]) -> u64 {
+    let h = mix_in(SEED, bytes.len)
+    let i: u64 = 0
+    while i + 8 <= bytes.len {
+        let word: u64 = 0
+        for k in 0..8u64 { word = word << 8 | bytes[i + k].to_u64() }
+        h = mix_in(h, word)
+        i += 8
+    }
+    while i < bytes.len {
+        h = mix_in(h, bytes[i].to_u64())
+        i += 1
+    }
+    let path = "bytes:$h"
+    let i = s.want(.File { path })
+    if s.items[i].state is .Wanted { s.put(i, decode(bytes)) }
+    i
+}
+
+/// What the pages want and don't have yet, by number.
+pub fn Shelf.wanted(s: Shelf) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.items.len() { if s.items[i].state is .Wanted { out.push(i) } }
+    out
+}
+
+pub fn Shelf.what(s: Shelf, i: u64) -> view Want { s.items[i].want }
+
+/// Puts a picture there, or says why there is none.
+pub fn Shelf.put(mut s: Shelf, i: u64, move made: Result<Raster, str>) {
+    match move made {
+        .Ok(r) => {
+            s.items[i].size = .Some((r.shown_w, r.shown_h))
+            s.items[i].state = .Made { raster: move r }
+        },
+        .Err(why) => { s.items[i].state = .Bad { why: move why } },
+    }
+    s.rev += 1
+}
+
+/// Gets all that is wanted: `file` reads one, and gives nothing if there is none or it is larger
+/// than `MOST_BYTES`; `draw` makes the picture of a drawing, or says what is wrong with it. Says
+/// whether anything came.
+pub fn Shelf.work(mut s: Shelf, file: |str| -> Option<Vec<u8>>, draw: |Sketch, str, f32| -> Result<Raster, str>) -> bool {
+    let all = s.wanted()
+    for i in all {
+        let made: Result<Raster, str> = match s.items[i].want {
+            .File { path } => if file(path) is .Some(bytes) {
+                if is_svg(bytes) { draw(.Svg, std.text.from_utf8_lossy(bytes), WIDTH) } else { decode(bytes) }
+            } else { .Err("There is no such picture.") },
+            .Sketch { sketch, source, w } => draw(sketch, source, w),
+        }
+        s.put(i, move made)
+    }
+    !all.is_empty()
+}
+
+/// Has the files read again that changed: `stamp` gives a number that differs for each version of
+/// one, such as the time it was written.
+pub fn Shelf.check(mut s: Shelf, stamp: |str| -> u64) {
+    for i in 0..s.items.len() {
+        let now = if s.items[i].want is .File { path } { if path.starts_with("bytes:") { 0 } else { stamp(path) } } else { 0 }
+        if now == s.items[i].stamp { continue }
+        let first = s.items[i].stamp == 0
+        s.items[i].stamp = now
+        if !first || s.items[i].state is .Bad { .. } { s.again(i) }
+    }
+}
+
+/// Hands new pictures to the window that shows them, and takes back those that haven't been used
+/// for longest if there are too many. To be called after `work`, with the window that draws the
+/// pages. Says whether anything has to be drawn again.
+pub fn Shelf.hang(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let any = false
+    let full: u64 = 0
+    for i in 0..s.items.len() {
+        if s.items[i].state is .Made { .. } {
+            let was = std.mem.replace(mut s.items[i].state, .Gone)
+            if move was is .Made { raster } {
+                let id = window.upload_image(raster.rgba, raster.w.to_u64(), raster.h.to_u64())
+                s.items[i].state = if id.is_none() { .Bad { why: "The window has no room for this picture." } } else { .Hung { id, bytes: raster.rgba.len() } }
+            }
+            any = true
+        }
+        if !(s.items[i].state is .Wanted) && s.items[i].old is .Some((id, _)) {
+            window.release_image(id)
+            s.items[i].old = .None
+        }
+        if s.items[i].state is .Hung { bytes, .. } { full += bytes }
+    }
+    while full > ROOM {
+        let oldest: Option<u64> = .None
+        for i in 0..s.items.len() {
+            if !(s.items[i].state is .Hung { .. }) || s.items[i].used + 1 >= s.clock { continue }
+            if oldest is .Some(j) && s.items[j].used <= s.items[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { break }
+        if s.items[i].state is .Hung { id, bytes } {
+            window.release_image(id)
+            full -= bytes
+        }
+        s.items[i].state = .Gone
+    }
+    if any { s.rev += 1 }
+    any
+}
+
+/// Forgets what the window had, which is closed.
+pub fn Shelf.fall(mut s: Shelf) {
+    for i in 0..s.items.len() {
+        s.items[i].old = .None
+        if s.items[i].state is .Hung { .. } { s.items[i].state = .Gone }
+    }
+}
+
+/// Another round of laying pages out. What was wanted in neither this nor the last may go.
+fn Shelf.turn(mut s: Shelf) { s.clock += 1 }
+
+pub fn Shelf.see(s: Shelf, i: u64) -> View {
+    if s.items[i].state is .Bad { why } { return .Bad { why: copied(why) } }
+    if s.items[i].size is .Some((w, h)) { .Ready { w, h } } else { .Waiting }
+}
+
+/// What the window calls the picture, if it has it.
+pub fn Shelf.image(s: Shelf, i: u64) -> Option<ui.ImageId> {
+    if s.items[i].state is .Hung { id, .. } { return .Some(id) }
+    if s.items[i].old is .Some((id, _)) { .Some(id) } else { .None }
+}
+
+fn kind_of(k: highlights.Kind) -> kit.Syntax {
+    match k {
+        .Plain => .Plain, .Keyword => .Keyword, .Text => .Text, .Number => .Number, .Comment => .Comment
+        .Type => .Type, .Function => .Function, .Property => .Property, .Punctuation => .Punctuation
+        .Inserted => .Inserted, .Deleted => .Deleted, .Parameter => .Parameter, .Heading => .Heading
+        .Link => .Link, .Operator => .Operator, .Regex => .Regex, .Attribute => .Attribute, .Variable => .Variable
+    }
+}
+
+/// Adds the colours of `code`, which starts at `at`, as spans of a text.
+fn Shelf.colour(mut s: Shelf, lang: str, code: str, at: u64, mut out: Vec<editor.Span>) {
+    if lang.len == 0 || code.len == 0 { return }
+    let .Some(known) = highlights.Lang.from_name(lang) else { return }
+    if known == highlights.PLAIN { return }
+    let name = mix(mix_in(SEED, known.id.to_u64()), code)
+    let n = s.tints.lookup(name) ?? std.u64.MAX
+    if n == std.u64.MAX {
+        if s.colours.len() >= MOST_COLOURS {
+            s.colours.clear()
+            s.tints = Map.new()
+        }
+        let spans = s.highlighter.highlight(known, highlights.coloured_part(code))
+        s.colours.push([kit.Tint { at: p.at, len: p.len, kind: kind_of(p.token.kind()) } for p in spans])
+        n = s.colours.len() - 1
+        s.tints.insert(name, n)
+    }
+    for t in s.colours[n] {
+        if t.kind == .Plain { continue }
+        let from = at + t.at.to_u64()
+        out.push(editor.Span { from, to: from + t.len.to_u64(), color: .Some(kit.rgb(t.kind.color())) })
+    }
+}

@@ -1,0 +1,50 @@
+namespace markdown.tests
+
+/// The pieces of a text, each on a line: how far in, the room above, bars, marker and what it is.
+fn pieces(source: str) -> str {
+    let out: Vec<str> = []
+    for p in markdown.read(source).pieces {
+        let lead = match p.lead { .None => "", .Bullet => "* ", .Number { n } => "$n. ", .Task { done, .. } => if done { "[x] " } else { "[ ] " }, .Active => "[~] " }
+        let what = match p.what {
+            .Text { rich, level } => "${if level > 0 { "h$level " } else { "" }}${rich.text}",
+            .Code { info, code, .. } => "code $info:${code.replace("\n", "/")}",
+            .Table { aligns, rows } => "table ${aligns.len()}x${rows.len()} ${rows[rows.len() - 1][0].text}",
+            .Picture { src, alt } => "picture $src|$alt",
+            .Diagram { code } => "diagram ${code.trim()}",
+            .Rule => "rule",
+        }
+        out.push("${p.x.to_u64()} ${p.above.to_u64()} ${std.text.repeat("|", p.bars.len())}$lead$what")
+    }
+    std.text.join(out, "\n")
+}
+
+test "a text is read as pieces" {
+    assert pieces("# A\n\nb *c*\nd\n\ne") == "0 0 h1 A\n0 12 b c d\n0 12 e"
+    assert pieces("a\n\n- b\n- c\n\n  d\n  - e\n\nf") == "0 0 a\n32 12 * b\n32 4 * c\n32 8 d\n64 12 * e\n0 12 f"
+    assert pieces("a\n\n1. b\n2. [x] c\n\n> d\n>\n> > e\n\nf") == "0 0 a\n32 12 1. b\n32 4 [x] c\n16 16 |d\n32 16 ||e\n0 16 f"
+    assert pieces("- [~] a ~~b~~\n-\n") == "32 0 [~] a b\n32 4 * "
+    assert pieces("a ![b](c.png) d\n![x](y)\n") == "0 0 a \n0 24 picture c.png|b\n0 24 d \n0 24 picture y|x"
+    assert pieces("[![b](c.png)](d) # ![e](f)") == "0 0 b # \n0 24 picture f|e"
+    assert pieces("```rust x\na\n b\n```\n---\n```mermaid\npie\n```") == "0 0 code rust x:a/ b/\n0 32 rule\n0 32 diagram pie"
+    assert pieces("a\n| b | c |\n| - | :-: |\n| d | e |") == "0 0 a\n0 12 table 2x2 d"
+    assert pieces("---\na: b\n---\n# c") == "0 0 code yaml:a: b/\n0 24 h1 c"
+    assert pieces("<p align=center>\n  <img src=a.png width=30>\n</p>\n\n<b>x</b>") == "0 0 picture a.png#width=30|\n0 24 x"
+}
+
+test "what is read is found in its source" {
+    let source = "a\n\n<b>bold</b> [`code`](x) &amp; end"
+    let r = markdown.read(source)
+    for word in ["bold", "code", "end"] {
+        let found = false
+        for p in r.pieces {
+            if p.what is .Text { rich, .. } {
+                if std.text.find_sub_in(rich.text, 0, rich.text.len(), word) is .Some(at) { if rich.source(at) is .Some(i) { found = r.source(i) == (std.text.find_sub_in(source, 0, source.len(), word) ?? 0) } }
+            }
+        }
+        assert found
+    }
+    if r.pieces[1].what is .Text { rich, .. } {
+        assert rich.text == "bold code & end"
+        assert rich.link_at(6) == .Some("x") && rich.link_at(9) == .None
+    }
+}

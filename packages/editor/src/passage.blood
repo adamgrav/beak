@@ -1,0 +1,105 @@
+/// A short text that is only read, such as a cell of a table: laid out in rows like a paragraph of a
+/// page, but without a view of its own. Many of them share one ruler.
+namespace editor
+
+pub struct Passage {
+    pub text: Text
+    pub sheet: Sheet
+    /// Ranges with a ground behind the letters, in order.
+    pub marks: Vec<Mark> = []
+    /// How high it is, and how wide its longest row.
+    pub h: f32 = 0.0
+    pub wide: f32 = 0.0
+    /// It was laid out with widths that were guessed, and has to be again once those are known.
+    pub rough: bool = true
+    flows: Vec<Flow> = []
+    tops: Vec<f32> = []
+}
+
+pub fn Passage.new(text: str, move sheet: Sheet) -> Passage { Passage { text: Text.new(text), sheet: move sheet } }
+
+/// Lays the text out in rows no wider than `room`, or in one row for each line. `lean` says where a
+/// row stands that is shorter: 0 is at the left, 1 at the right.
+pub fn Passage.fit(mut p: Passage, room: Option<f32>, mut ruler: Ruler, lean: f32 = 0.0) {
+    p.flows.clear()
+    p.tops.clear()
+    p.h = 0.0
+    p.wide = 0.0
+    p.rough = false
+    let hidden: u64 = 0
+    let line: u64 = 0
+    while line < p.text.lines() {
+        let (from, to) = (p.text.line_start(line), p.text.line_end(line))
+        let which: Vec<u32> = []
+        for i in 0..p.sheet.spans.len() { if p.sheet.spans[i].from <= to && p.sheet.spans[i].to >= from { which.push(i.to_u32()) } }
+        while hidden < p.sheet.hidden.len() && p.sheet.hidden[hidden].to <= from { hidden += 1 }
+        let set = Set { at: from }
+        for s in p.sheet.lines { if s.at == from { set = s } }
+        let f = lay(p.text, from, to, p.sheet, which, hidden, set, room, mut ruler, "", 0)
+        if room is .Some(w) && lean > 0.0 { f.lean(w, lean) }
+        p.tops.push(p.h)
+        p.h += f.h
+        p.wide = std.num.max(p.wide, f.wide)
+        p.rough = p.rough || f.rough
+        p.flows.push(move f)
+        line += 1
+    }
+}
+
+/// Moves the rows that are shorter than `room` to the right.
+fn Flow.lean(mut f: Flow, room: f32, lean: f32) {
+    for n in 0..f.rows.len() {
+        let r = f.rows[n]
+        let last = r.last
+        while last > r.first && f.words[last - 1].space { last -= 1 }
+        let right: f32 = r.x
+        for i in r.first..last { right = std.num.max(right, f.words[i].x + f.words[i].w) }
+        let by = std.num.max(room - right, 0.0) * lean
+        for i in r.first..r.last { f.words[i].x += by }
+        f.rows[n].x += by
+    }
+}
+
+/// How wide the widest word is, which is the least room that breaks none.
+pub fn Passage.widest_word(p: Passage) -> f32 {
+    let most: f32 = 0.0
+    for f in p.flows {
+        let run: f32 = 0.0
+        for w in f.words {
+            if w.space || w.breaks { run = 0.0 }
+            if !w.space { run += w.w }
+            most = std.num.max(most, run)
+        }
+    }
+    most
+}
+
+/// Draws it with its top left corner at `x` and `y`. What is not within `sight` is left out.
+pub fn Passage.paint<Msg>(p: Passage, mut v: ui.View<Msg>, x: f32, y: f32, right: f32, sight: (f32, f32), ruler: Ruler) {
+    for i in 0..p.flows.len() {
+        let top = y + p.tops[i]
+        if top >= sight.1 || top + p.flows[i].h <= sight.0 { continue }
+        p.flows[i].paint_backs(mut v, x, top, sight)
+        let (from, to) = (p.text.line_start(i), p.text.line_end(i))
+        for m in p.marks {
+            if m.to <= from || m.from > to { continue }
+            p.flows[i].paint_range(mut v, p.flows[i].shown_at(std.num.max(m.from, from)), p.flows[i].shown_at(std.num.min(m.to, to)), x, top, sight, ruler, m.color, m.ring)
+        }
+        p.flows[i].paint_words(mut v, x, top, right, sight)
+    }
+}
+
+/// The place in the text nearest to a point, from its top left corner, and the start of the
+/// character that is under it, if one is.
+pub fn Passage.hit(p: Passage, x: f32, y: f32, ruler: Ruler) -> (u64, Option<u64>) {
+    if p.flows.is_empty() { return (0, .None) }
+    let i: u64 = 0
+    while i + 1 < p.flows.len() && p.tops[i + 1] <= y { i += 1 }
+    let f = p.flows[i]
+    let row: u64 = 0
+    while row + 1 < f.rows.len() && f.rows[row + 1].y <= y - p.tops[i] { row += 1 }
+    let (c, under) = f.caret_at(row, x, ruler)
+    let r = f.rows[row]
+    let on = r.last > r.first && y >= 0.0 && y < p.h && x >= f.words[r.first].x && x < f.words[r.last - 1].x + f.words[r.last - 1].w
+    (c.focus, if on { .Some(under) } else { .None })
+}
