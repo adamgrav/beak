@@ -234,9 +234,19 @@ priv fn Port.wait_for(mut l: Port, mut poller: std.sys.Poller, bells: Bells) nee
     let reads = l.wire.with_mutex({ mut w => w.out.len() < MOST_WAITING })
     let writes = l.unsent.len() > 0
     if reads == l.reads && writes == l.writes { return }
+    let was = l.reads || l.writes
     l.reads = reads
     l.writes = writes
-    if !((try std.sys.Poll.modify(mut poller, l.fd, std.sys.Token { raw: l.token }, interest(reads, writes))) is .Ok(_)) { l.end(bells) }
+    let (token, wanted) = (std.sys.Token { raw: l.token }, interest(reads, writes))
+    // Waiting for nothing is not possible, only not waiting at all.
+    let done: std.Result<(), std.sys.IoError> = if !(reads || writes) {
+        try std.sys.Poll.deregister(mut poller, l.fd)
+    } else if was {
+        try std.sys.Poll.modify(mut poller, l.fd, token, wanted)
+    } else {
+        try std.sys.Poll.register(mut poller, l.fd, token, wanted)
+    }
+    if !(done is .Ok(_)) { l.end(bells) }
 }
 
 fn window(s: Size) -> pty.WinSize {
