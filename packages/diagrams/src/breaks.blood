@@ -1,0 +1,156 @@
+/// Where a line of text may go on in the next one: after spaces, hyphens and the like, and between
+/// the characters of Chinese and Japanese, but not before a closing mark. It follows the rules of
+/// Unicode (UAX #14) for the scripts that need no dictionary.
+namespace diagrams
+
+/// What a character does to the places next to it.
+@derive(Copy, Eq)
+priv enum Joint {
+    Letter, Number, Space, Glue
+    /// A space of no width, behind which a line may always end.
+    Gap
+    Open, Close
+    /// An opening bracket of East Asia, before which a line may always end.
+    WideOpen
+    /// A closing bracket, which lets a letter follow.
+    Paren
+    Mark, Dot, Slash, Quote, QuoteOpen, QuoteEnd
+    /// Stands before a number, or behind it.
+    Prefix, Postfix
+    Hyphen, After, Before, Dash, Dots
+    Ideograph
+    /// Never begins a line.
+    Small
+}
+
+priv fn joint_of(c: u32) -> Joint {
+    if c < 128 {
+        return match c {
+            ' ' => .Space, 9 => .After, '!' | '?' => .Mark, '"' | '\'' => .Quote, '$' | '+' | '\\' => .Prefix, '%' => .Postfix
+            '(' | '[' | '{' => .Open, ')' | ']' => .Paren, '}' => .Close, ',' | '.' | ':' | ';' => .Dot, '-' => .Hyphen
+            '/' => .Slash, '|' => .After, c if c >= 48 && c <= 57 => .Number, _ => .Letter
+        }
+    }
+    match c {
+        0xa0 | 0x202f | 0x2007 | 0x2011 | 0x2060 | 0xfeff => return .Glue
+        0x200b => return .Gap
+        0xad | 0x2010 | 0x2012 | 0x2013 | 0x2027 | 0x2056 => return .After
+        0xb4 => return .Before
+        0x2014 => return .Dash
+        0x2025 | 0x2026 => return .Dots
+        0xab | 0x2018 | 0x201c | 0x2039 => return .QuoteOpen
+        0xbb | 0x2019 | 0x201d | 0x203a => return .QuoteEnd
+        0xa3 | 0xa5 | 0xb1 | 0x2116 | 0x2212 => return .Prefix
+        0xa2 | 0xb0 | 0x2030 | 0x2032 | 0x2033 | 0x2103 | 0x2109 | 0x20a7 | 0x20b6 | 0x20bb => return .Postfix
+        0xa1 | 0xbf | 0x201a | 0x201e | 0x2045 | 0x207d | 0x208d => return .Open
+        0x2046 | 0x207e | 0x208e => return .Close
+        0x3001 | 0x3002 | 0xff0c | 0xff0e | 0xff61 | 0xff64 => return .Close
+        0xff01 | 0xff1f => return .Mark
+        0x3005 | 0x301c | 0x303b | 0x303c | 0x309b | 0x309c | 0x309d | 0x309e | 0x30a0 | 0x30fb | 0x30fc | 0x30fd | 0x30fe | 0xff1a | 0xff1b | 0xff65
+            | 0xff9e | 0xff9f | 0x203c | 0x2047 | 0x2048 | 0x2049 => return .Small
+        _ => {}
+    }
+    // The other currencies.
+    if c >= 0x20a0 && c <= 0x20cf { return .Prefix }
+    if c >= 0x2000 && c <= 0x200a { return .After }
+    // Brackets that come in pairs, the opening one first.
+    if (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301b) { return if c % 2 == 0 { .WideOpen } else { .Close } }
+    if c == 0xff08 || c == 0xff3b || c == 0xff5b || c == 0xff5f || c == 0xff62 || c == 0x301d { return .WideOpen }
+    if c == 0xff09 || c == 0xff3d || c == 0xff5d || c == 0xff60 || c == 0xff63 || c == 0x301e || c == 0x301f { return .Close }
+    if is_small_kana(c) { return .Small }
+    if is_wide(c) { .Ideograph } else { .Letter }
+}
+
+/// Whether a line may end at both sides of `c`: characters of East Asia and pictures.
+priv fn is_wide(c: u32) -> bool {
+    (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f)
+        || (c >= 0xff00 && c <= 0xffef) || (c >= 0x1f000 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd)
+        || (c >= 0x231a && c <= 0x231b) || (c >= 0x2600 && c <= 0x2603) || (c >= 0x26bd && c <= 0x26c8) || c == 0x2614 || c == 0x2615
+}
+
+priv fn is_small_kana(c: u32) -> bool {
+    match c {
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308e | 0x3095 | 0x3096 => true
+        0x30a1 | 0x30a3 | 0x30a5 | 0x30a7 | 0x30a9 | 0x30c3 | 0x30e3 | 0x30e5 | 0x30e7 | 0x30ee | 0x30f5 | 0x30f6 => true
+        _ => (c >= 0x31f0 && c <= 0x31ff) || (c >= 0xff67 && c <= 0xff70)
+    }
+}
+
+/// Whether a line may end between two characters of ASCII: `before` is what stands before `left`.
+/// Browsers break less often here than the rules say, so that paths and code stay in one piece.
+priv fn may_break_ascii(before: u32, left: u32, right: u32) -> bool {
+    let closes = match right { '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}' => true, _ => false }
+    match left {
+        '-' => return !closes && (right < 48 || right > 57 || is_plain(before))
+        '?' => return !closes && right != '"' && right != '\''
+        '$' | '\'' | '(' | '/' | '<' | '@' | '[' | '^' | '_' | '`' | '{' => return false
+        _ => {}
+    }
+    !is_plain(left) && (right == '(' || right == '<' || right == '[' || right == '{')
+}
+
+/// A letter or digit of ASCII.
+priv fn is_plain(c: u32) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// The places in `text` at which a line may break, without its start and its end.
+fn breaks_in(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if text.is_empty() { return out }
+    let next: u64 = std.text.next_grapheme(text, 0)
+    let last: u32 = std.text.scalar_at(text, 0)
+    let left = joint_of(last)
+    let earlier: u32 = ' '
+    // The one before `left`, and whether `left` is in a number.
+    let before: Joint = .Space
+    let in_number = left == .Number
+    let closed = false
+    while next < text.len {
+        let at = next
+        next = std.text.next_grapheme(text, at)
+        let char: u32 = std.text.scalar_at(text, at)
+        let right = joint_of(char)
+        let after: Joint = if next < text.len { joint_of(std.text.scalar_at(text, next)) } else { .Space }
+        let breaks = if last > 32 && last < 127 && char > 32 && char < 127 {
+            may_break_ascii(earlier, last, char)
+        } else { may_break(before, left, right, after, in_number, closed) }
+        if breaks { out.push(at) }
+        earlier = last
+        last = char
+        closed = in_number && (right == .Close || right == .Paren)
+        in_number = right == .Number || (in_number && (right == .Dot || right == .Slash))
+        before = left
+        left = right
+    }
+    out
+}
+
+priv fn is_text(w: Joint) -> bool { w == .Letter || w == .Number }
+
+priv fn may_break(before: Joint, left: Joint, right: Joint, after: Joint, in_number: bool, closed: bool) -> bool {
+    if right == .Space || right == .Gap { return false }
+    if left == .Space || left == .Gap { return true }
+    if left == .Glue || (right == .Glue && left != .After && left != .Hyphen) { return false }
+    if right == .Close || right == .Paren || right == .Mark || right == .Slash { return false }
+    if left == .Open || left == .WideOpen || left == .QuoteOpen { return false }
+    if right == .QuoteEnd && (after == .Space || after == .Close || after == .Paren || after == .Mark || after == .Dot || after == .Slash || after == .Glue) { return false }
+    if right == .Dot || (left == .Dash && right == .Dash) { return false }
+    if is_quote(right) || is_quote(left) {
+        let east = if is_quote(right) { left == .Ideograph && after == .Ideograph } else { before == .Ideograph && right == .Ideograph }
+        if !east || left == .Quote || right == .Quote { return false }
+    }
+    if right == .After || right == .Hyphen || right == .Small || right == .Dots || left == .Before { return false }
+    // A hyphen that begins a word stays with it.
+    if left == .Hyphen { return right != .Letter || (before != .Space && before != .Gap) }
+    if is_text(left) && is_text(right) { return false }
+    if left == .Prefix && (right == .Ideograph || right == .Letter || right == .Number) { return false }
+    if left == .Postfix && (right == .Letter || right == .Number) { return false }
+    if right == .Postfix && (left == .Ideograph || left == .Letter || in_number || closed) { return false }
+    if right == .Prefix && (left == .Letter || in_number || closed) { return false }
+    if (left == .Prefix || left == .Postfix) && right == .Open && after == .Number { return false }
+    if right == .Number && (left == .Dot || in_number) { return false }
+    if left == .Dot && right == .Letter { return false }
+    if (is_text(left) && right == .Open) || (left == .Paren && is_text(right)) { return false }
+    true
+}
+
+priv fn is_quote(w: Joint) -> bool { w == .Quote || w == .QuoteOpen || w == .QuoteEnd }

@@ -1,0 +1,112 @@
+/// Sets the text of diagrams in the faces of macOS.
+namespace diagrams
+
+/// The fonts that a diagram uses, and how wide its words are. [[close_setter]] gives the fonts back.
+pub struct TypeSetter {
+    fonts: vector.Fonts
+    /// The face of code: names as CSS lists them.
+    code_face: str
+    widths: Map<str, f32>
+}
+
+pub fn type_setter(code_face: str) -> Shared<Mutex<TypeSetter>> {
+    let name = trim(code_face)
+    Shared.new_mutex<TypeSetter>(TypeSetter {
+        fonts: vector.Fonts.new(), code_face: if name.is_empty() { "ui-monospace" } else { "$name, ui-monospace" }, widths: Map.new()
+    })
+}
+
+pub fn close_setter(move setter: Shared<Mutex<TypeSetter>>) needs { vector.CoreText } {
+    setter.with_mutex { mut t => t.fonts.close() }
+    Shared.release_mutex(move setter)
+}
+
+/// Type as macOS sets it.
+pub layer Type.System(move setter: Shared<Mutex<TypeSetter>>): Type needs { vector.CoreText } {
+    fn rows(text: str, code: Code, font: Font, room: f32) -> Vec<Row> {
+        setter.with_mutex { mut t => t.rows(text, code, font, room) }
+    }
+}
+
+/// A piece of a line in one face.
+@derive(Copy)
+struct Piece { from: u64, to: u64, code: bool }
+
+/// Bytes `from..to` of a text as pieces of prose and code.
+fn Code.pieces(c: Code, from: u64, to: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at = from
+    for s in c.spans {
+        if s.to <= at || s.from >= to { continue }
+        if s.from > at { out.push(Piece { from: at, to: s.from, code: false }) }
+        out.push(Piece { from: std.num.max(s.from, at), to: std.num.min(s.to, to), code: true })
+        at = std.num.min(s.to, to)
+    }
+    if at < to { out.push(Piece { from: at, to, code: false }) }
+    out
+}
+
+fn TypeSetter.font(t: TypeSetter, font: Font, code: bool) -> vector.Font {
+    vector.Font {
+        family: if code { t.code_face.clone() } else { "" }, size: if code { font.code_size() } else { font.size }
+        weight: (font.weight / 100.0).round().to_u32() * 100, italic: font.italic
+    }
+}
+
+priv fn TypeSetter.width(mut t: TypeSetter, text: str, code: Code, from: u64, to: u64, font: Font) -> f32 needs { vector.CoreText } {
+    let sum: f32 = 0.0
+    for p in code.pieces(from, to) {
+        let part = text[p.from..p.to].clone()
+        let key = "${font.size} ${font.weight} ${font.italic} ${p.code} $part"
+        let known = t.widths.lookup(key)
+        if known is .Some(w) { sum += w; continue }
+        let w = t.fonts.measure(part, t.font(font, p.code)).width
+        t.widths.insert(key, w)
+        sum += w
+    }
+    sum
+}
+
+priv fn TypeSetter.rows(mut t: TypeSetter, text: str, code: Code, font: Font, room: f32) -> Vec<Row> needs { vector.CoreText } {
+    let out: Vec<Row> = []
+    let from: u64 = 0
+    while from <= text.len {
+        let to = text.find_sub_in(from, text.len, "\n") ?? text.len
+        t.break_line(text, code, from, to, font, room, mut out)
+        from = to + 1
+    }
+    out
+}
+
+/// Appends the rows of a line of the source.
+priv fn TypeSetter.break_line(
+    mut t: TypeSetter, text: str, code: Code, from: u64, to: u64, font: Font, room: f32, mut out: Vec<Row>
+) needs { vector.CoreText } {
+    let start = from
+    if room.is_finite() {
+        let places = [from + p for p in breaks_in(text[from..to])]
+        places.push(to)
+        let (x, at): (f32, u64) = (0.0, from)
+        for p in places {
+            let ink = t.width(text, code, at, end_of_ink(text, at, p), font)
+            if at > start && x + ink > room {
+                out.push(t.row(text, code, start, at, font))
+                start = at
+                x = 0.0
+            }
+            x += t.width(text, code, at, p, font)
+            at = p
+        }
+    }
+    out.push(t.row(text, code, start, to, font))
+}
+
+/// Where the last thing between `from` and `to` ends that is no space.
+priv fn end_of_ink(text: str, from: u64, to: u64) -> u64 { from + trim_end(text[from..to]).len }
+
+priv fn TypeSetter.row(mut t: TypeSetter, text: str, code: Code, from: u64, to: u64, font: Font) -> Row needs { vector.CoreText } {
+    let end = end_of_ink(text, from, to)
+    let w = t.width(text, code, from, end, font)
+    // To a 64th of a point, so that rounding never breaks a row that was measured.
+    Row { from, to: end, width: ((w - 0.001) * 64.0).ceil().max(0.0) / 64.0 }
+}
