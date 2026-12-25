@@ -59,7 +59,7 @@ fn play(scene: Scene, part: Steps, move on: Surface, mut tools: Tools, mut budge
                 let l = scene.layers[layer.to_u64()]
                 finish(scene, l, mut top, mut tools, mut budget)?
                 let under = move surface
-                under.put(top, l.opacity, l.blend)
+                under.put(top, top.x, top.y, l.opacity, l.blend)
                 budget.give_back(top.w, top.h)
                 top = move under
             }
@@ -98,20 +98,20 @@ priv fn Effect.carries(e: Effect) -> f32 {
     far
 }
 
-/// Lays `more` over the surface, wherever it stands.
-priv fn Surface.put(mut s: Surface, more: Surface, opacity: f32, how: Blend) {
+/// Lays `more` over the surface, with its corner at (`x`, `y`) in the picture.
+fn Surface.put(mut s: Surface, more: Surface, x: i32, y: i32, opacity: f32, how: Blend) {
     let alpha = fade(255, opacity)
-    let x0 = std.num.max(more.x, s.x).to_i64()
-    let x1 = std.num.min(more.x.to_i64() + more.w.to_i64(), s.x.to_i64() + s.w.to_i64())
-    let y0 = std.num.max(more.y, s.y).to_i64()
-    let y1 = std.num.min(more.y.to_i64() + more.h.to_i64(), s.y.to_i64() + s.h.to_i64())
+    let x0 = std.num.max(x, s.x).to_i64()
+    let x1 = std.num.min(x.to_i64() + more.w.to_i64(), s.x.to_i64() + s.w.to_i64())
+    let y0 = std.num.max(y, s.y).to_i64()
+    let y1 = std.num.min(y.to_i64() + more.h.to_i64(), s.y.to_i64() + s.h.to_i64())
     if x0 >= x1 || alpha == 0 { return }
     let n = (x1 - x0).to_u64()
     let from = more.pixels.view_of()
     let to = s.pixels.view_of_mut()
-    for y in y0..y1 {
-        let a = ((y - more.y.to_i64()) * more.w.to_i64() + x0 - more.x.to_i64()).to_u64() * 4
-        let b = ((y - s.y.to_i64()) * s.w.to_i64() + x0 - s.x.to_i64()).to_u64()
+    for row in y0..y1 {
+        let a = ((row - y.to_i64()) * more.w.to_i64() + x0 - x.to_i64()).to_u64() * 4
+        let b = ((row - s.y.to_i64()) * s.w.to_i64() + x0 - s.x.to_i64()).to_u64()
         if how == .Normal {
             lay_pixels(mut to, b, from[a..a + n * 4], alpha)
             continue
@@ -151,7 +151,7 @@ priv fn finish(scene: Scene, l: Layer, mut on: Surface, mut tools: Tools, mut bu
 fn Surface.place(s: Surface, at: Matrix) -> Matrix { Matrix.translate(-s.x.to_f32(), -s.y.to_f32()).times(at) }
 
 /// Clears what the raster does not cover.
-priv fn Surface.keep_covered(mut s: Surface, mut r: Raster) {
+fn Surface.keep_covered(mut s: Surface, mut r: Raster) {
     let w = s.w.to_u64()
     let pixels = s.pixels.view_of_mut()
     let done: u64 = 0
@@ -262,10 +262,6 @@ priv fn Surface.veil(mut s: Surface, by: Surface, m: Mask) {
     }
 }
 
-/// What the pixels under a shape become.
-@derive(Copy)
-priv enum Colors { Flat(u32), Shade(Shade), Texels(Sampler) }
-
 priv fn draw(scene: Scene, it: Drawing, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
     if it.line_first { draw_line(scene, it, mut on, mut tools, mut budget)? }
     if !(it.fill is .None) {
@@ -296,9 +292,11 @@ priv fn draw_line(scene: Scene, it: Drawing, mut on: Surface, mut tools: Tools, 
 priv fn lay_ink(scene: Scene, ink: Ink, opacity: f32, mut on: Surface, mut tools: Tools, mut budget: Budget) fails { Refused } {
     match ink {
         .None => {}
-        .Flat(c) => { on.lay_covered(mut tools.raster, mut tools.line, .Flat(pixel_of(fade(c, opacity))), [], [], 255) }
+        .Flat(c) => { on.lay_color(mut tools, pixel_of(fade(c, opacity))) }
         .Shade { shade, table } => {
-            on.lay_covered(mut tools.raster, mut tools.line, .Shade(shade), scene.tables[table.to_u64()].colors, [], fade(255, opacity))
+            if opacity >= 1.0 { on.lay_shade(mut tools, shade, scene.tables[table.to_u64()].colors); return }
+            let colors = [scale_pixel(c, fade(255, opacity)) for c in scene.tables[table.to_u64()].colors]
+            on.lay_shade(mut tools, shade, colors)
         }
         .Tile(n) => {
             let t = scene.tiles[n.to_u64()]
@@ -307,44 +305,52 @@ priv fn lay_ink(scene: Scene, ink: Ink, opacity: f32, mut on: Surface, mut tools
             let others = Tools.new()
             let made = play(scene, t.part, Surface.new(0, 0, t.w, t.h), mut others, mut budget)?
             let s = Sampler { to: t.to, w: t.w, h: t.h, repeats: true }
-            on.lay_covered(mut tools.raster, mut tools.line, .Texels(s), [], made.pixels, fade(255, opacity))
+            on.lay_texels(mut tools, s, made.pixels, fade(255, opacity))
             budget.give_back(t.w, t.h)
         }
     }
 }
 
-priv fn Surface.lay_covered(
-    mut s: Surface, mut r: Raster, mut line: Vec<u32>, colors: Colors, table: [u32], texels: [u8], opacity: u32
-) {
+/// Lays a colour over what the raster covers.
+fn Surface.lay_color(mut s: Surface, mut tools: Tools, color: u32) {
+    if color == 0 { return }
+    let w = s.w.to_u64()
+    let pixels = s.pixels.view_of_mut()
+    while tools.raster.next_row() { lay_runs(mut pixels, tools.raster.y.to_u64() * w, tools.raster.runs, color) }
+}
+
+/// Lays a gradient over what the raster covers.
+fn Surface.lay_shade(mut s: Surface, mut tools: Tools, shade: Shade, table: [u32]) {
+    s.lay_rows(mut tools, 255) { x, y, mut out, n => shade.row(table, x, y, mut out, n) }
+}
+
+/// Lays a picture over what the raster covers.
+fn Surface.lay_texels(mut s: Surface, mut tools: Tools, from: Sampler, texels: [u8], opacity: u32) {
+    s.lay_rows(mut tools, opacity) { x, y, mut out, n => from.row(texels, x, y, mut out, n) }
+}
+
+/// Goes through the rows that the raster covers. `colors` works out the pixels from a place to the right.
+priv fn Surface.lay_rows(mut s: Surface, mut tools: Tools, opacity: u32, colors: |i32, i32, mut [u32], u64| -> ()) {
     if opacity == 0 { return }
     let w = s.w.to_u64()
     let pixels = s.pixels.view_of_mut()
-    if colors is .Flat(color) {
-        if color == 0 { return }
-        while r.next_row() { lay_runs(mut pixels, r.y.to_u64() * w, r.runs, color) }
-        return
-    }
-    if line.len() < w { line = Vec.filled(w, 0) }
-    while r.next_row() {
-        let row = r.y.to_u64() * w
+    if tools.line.len() < w { tools.line = Vec.filled(w, 0) }
+    while tools.raster.next_row() {
+        let row = tools.raster.y.to_u64() * w
         let i: u64 = 0
-        let n = r.runs.len()
+        let n = tools.raster.runs.len()
         while i < n {
             // Runs that touch are worked out in one go.
-            let from = r.runs[i].x.to_u64()
+            let from = tools.raster.runs[i].x.to_u64()
             let to = from
             let j = i
-            while j < n && r.runs[j].x.to_u64() == to { to += r.runs[j].len.to_u64(); j += 1 }
-            match colors {
-                .Shade(shade) => { shade.row(table, s.x + from.to_i32(), s.y + r.y.to_i32(), mut line.view_of_mut(), to - from) }
-                .Texels(t) => { t.row(texels, s.x + from.to_i32(), s.y + r.y.to_i32(), mut line.view_of_mut(), to - from) }
-                .Flat(_) => {}
-            }
+            while j < n && tools.raster.runs[j].x.to_u64() == to { to += tools.raster.runs[j].len.to_u64(); j += 1 }
+            colors(s.x + from.to_i32(), s.y + tools.raster.y.to_i32(), mut tools.line.view_of_mut(), to - from)
             for k in i..j {
-                let run = r.runs[k]
+                let run = tools.raster.runs[k]
                 let at = run.x.to_u64()
                 let alpha = if opacity == 255 { run.alpha } else { times_byte(run.alpha.to_u8(), opacity.to_u8()).to_u32() }
-                lay_row(mut pixels, row + at, line.view_of()[at - from..at - from + run.len.to_u64()], alpha)
+                lay_row(mut pixels, row + at, tools.line.view_of()[at - from..at - from + run.len.to_u64()], alpha)
             }
             i = j
         }
@@ -368,5 +374,5 @@ priv fn draw_placed(it: Placed, mut on: Surface, mut tools: Tools) {
         made = next
         small = true
     }
-    on.lay_covered(mut tools.raster, mut tools.line, .Texels(s), [], if small { made.view_of() } else { it.pixels.view_of() }, 255)
+    on.lay_texels(mut tools, s, if small { made.view_of() } else { it.pixels.view_of() }, 255)
 }

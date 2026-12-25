@@ -11,76 +11,87 @@ pub fn Picture.at(p: Picture, x: u32, y: u32) -> u32 {
 }
 
 /// A picture that shapes are drawn into. It starts out clear.
-pub struct Canvas {
-    pub w: u32
-    pub h: u32
-    /// Premultiplied, so that drawing over is one multiplication.
-    pub pixels: Vec<u8>
-    priv raster: Raster
-    priv stroker: Stroker
-}
+pub struct Canvas { pub w: u32, pub h: u32, priv on: Surface, priv tools: Tools }
 
 /// A clear picture of `w` by `h` pixels, neither of which goes beyond `MAX_SIDE`.
 pub fn Canvas.new(w: u32, h: u32) -> Canvas {
-    let wide = std.num.min(w, MAX_SIDE)
-    let high = std.num.min(h, MAX_SIDE)
-    Canvas {
-        w: wide, h: high, pixels: Vec.zeroed_u8(wide.to_u64() * high.to_u64() * 4)
-        raster: Raster.new(), stroker: Stroker.new()
-    }
+    let (wide, high) = (std.num.min(w, MAX_SIDE), std.num.min(h, MAX_SIDE))
+    Canvas { w: wide, h: high, on: Surface.new(0, 0, wide, high), tools: Tools.new() }
 }
 
 /// Fills the inside of `path`, as `at` places it, with a colour: `0xRRGGBBAA`.
 pub fn Canvas.fill(mut c: Canvas, path: Path, at: Matrix, color: u32, rule: Rule) {
     if color & 255 == 0 { return }
-    c.raster.start(c.w, c.h, rule)
-    c.raster.fill(path, at)
-    c.paint(pixel_of(color))
+    c.tools.raster.start(c.w, c.h, rule)
+    c.tools.raster.fill(path, at)
+    c.on.lay_color(mut c.tools, pixel_of(color))
+}
+
+/// Fills the inside of `path` with a gradient that lies in the path's own space.
+pub fn Canvas.fill_with(mut c: Canvas, path: Path, at: Matrix, colors: Gradient, rule: Rule) {
+    if colors.stops.is_empty() { return }
+    c.tools.raster.start(c.w, c.h, rule)
+    c.tools.raster.fill(path, at)
+    let last = pixel_of(colors.stops[colors.stops.len() - 1].color)
+    c.on.lay_shade(mut c.tools, Shade.of(colors.way, colors.spread, at, last), color_table(colors.stops.view_of()))
 }
 
 /// Draws along `path`. Width and dashes are lengths in the path's own space.
 pub fn Canvas.stroke(mut c: Canvas, path: Path, at: Matrix, how: Stroke, color: u32) {
     if color & 255 == 0 { return }
-    c.raster.start(c.w, c.h, .NonZero)
-    c.raster.stroke(mut c.stroker, path, at, how)
-    c.paint(pixel_of(color))
+    c.tools.raster.start(c.w, c.h, .NonZero)
+    c.tools.raster.stroke(mut c.tools.stroker, path, at, how)
+    c.on.lay_color(mut c.tools, pixel_of(color))
+}
+
+/// Draws a line of text whose baseline begins at (`x`, `y`) in the space of `at`. Says how much room it takes.
+pub fn Canvas.text(
+    mut c: Canvas, mut fonts: Fonts, text: str, font: Font, x: f32, y: f32, at: Matrix, color: u32
+) -> TextSize needs { CoreText } {
+    let set = fonts.set(text, font, at.stretch())
+    let place = at.times(Matrix.translate(x, y))
+    c.fill(set.path, place, color, .NonZero)
+    for g in set.colored {
+        let inside = Matrix.translate(g.box.x0, g.box.y0).times(Matrix.scale(g.box.width() / g.w.to_f32(), g.box.height() / g.h.to_f32()))
+        let .Some(to) = place.times(inside).inverse() else { continue }
+        c.tools.path.clear()
+        c.tools.path.rect(g.box.x0, g.box.y0, g.box.width(), g.box.height())
+        c.tools.raster.start(c.w, c.h, .NonZero)
+        c.tools.raster.fill(c.tools.path, place)
+        c.on.lay_texels(mut c.tools, Sampler { to, w: g.w, h: g.h, repeats: false }, g.pixels.view_of(), color & 255)
+    }
+    set.size
 }
 
 /// Covers everything with a colour.
 pub fn Canvas.clear(mut c: Canvas, color: u32) {
     let px = pixel_of(color)
-    let n = c.pixels.len() / 4
-    let row = c.pixels.view_of_mut()
+    let n = c.on.pixels.len() / 4
+    let row = c.on.pixels.view_of_mut()
     for i in 0..n { std.bytes.store_u32_le_slice(mut row, i * 4, px) }
 }
 
-/// Lays a colour over what the raster holds.
-priv fn Canvas.paint(mut c: Canvas, color: u32) {
-    let w = c.w.to_u64()
-    while c.raster.next_row() {
-        lay_runs(mut c.pixels.view_of_mut(), c.raster.y.to_u64() * w, c.raster.runs, color)
-    }
+/// Clears what lies outside of `path`.
+pub fn Canvas.cut(mut c: Canvas, path: Path, at: Matrix, rule: Rule) {
+    c.tools.raster.start(c.w, c.h, rule)
+    c.tools.raster.fill(path, at)
+    c.on.keep_covered(mut c.tools.raster)
 }
 
 /// Lays `more` over the canvas with its upper left corner at (`x`, `y`).
-pub fn Canvas.draw(mut c: Canvas, more: Canvas, x: i32, y: i32, opacity: f32) {
-    let alpha = fade(255, opacity)
-    let from = std.num.max(-x.to_i64(), 0)
-    let to = std.num.min(more.w.to_i64(), c.w.to_i64() - x.to_i64())
-    if from >= to || alpha == 0 { return }
-    let rows = std.num.min(more.h.to_i64(), c.h.to_i64() - y.to_i64())
-    let line: Vec<u32> = Vec.with_capacity((to - from).to_u64())
-    let source = more.pixels.view_of()
-    let target = c.pixels.view_of_mut()
-    for i in std.num.max(-y.to_i64(), 0)..rows {
-        line.clear()
-        for j in from..to { line.push(std.bytes.load_u32_le(source, ((i * more.w.to_i64() + j) * 4).to_u64())) }
-        lay_row(mut target, ((i + y.to_i64()) * c.w.to_i64() + x.to_i64() + from).to_u64(), line.view_of(), alpha)
-    }
+pub fn Canvas.draw(mut c: Canvas, more: Canvas, x: i32, y: i32, opacity: f32) { c.on.put(more.on, x, y, opacity, .Normal) }
+
+/// The colour at a place as `0xRRGGBBAA`. Beyond the canvas everything is clear.
+pub fn Canvas.at(c: Canvas, x: u32, y: u32) -> u32 {
+    if x >= c.w || y >= c.h { return 0 }
+    let px = straight(std.bytes.load_u32_le(c.on.pixels.view_of(), (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4))
+    (px << 24) | ((px & 0xff00) << 8) | ((px >> 8) & 0xff00) | (px >> 24)
 }
 
+/// The picture that was drawn.
 pub fn Canvas.into_picture(move c: Canvas) -> Picture {
-    let Canvas { w, h, pixels, .. } = move c
+    let Canvas { w, h, on, .. } = move c
+    let Surface { pixels, .. } = move on
     make_straight(mut pixels.view_of_mut())
     Picture { w, h, pixels }
 }
