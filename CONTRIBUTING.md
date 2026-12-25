@@ -9,7 +9,7 @@ planned.
 
 For a pull request:
 
-- `just check` has to pass. It checks the formatting, lints and tests, and runs on GitHub as well.
+- `just check` has to pass. It checks the formatting and types and runs the tests, and runs on GitHub as well.
 - Keep it to one change. It is merged as a single commit, named after the pull request.
 - Add a test if the change can be tested without a window. Otherwise, say how you tried it.
 - Update the [manual](docs/manual.md) if something works differently.

@@ -1,5 +1,8 @@
 # Beak manual
 
+This is for the Beak that is written in Blood. It is called "Beak Blood" and keeps its things apart, so that
+it can be used beside the other one.
+
 - [Opening files and folders](#opening-files-and-folders)
 - [Editing](#editing)
 - [Source control](#source-control)
@@ -13,10 +16,10 @@
 
 ## Opening files and folders
 
-"Install beak Command" in the Beak menu puts the `beak` command in `/usr/local/bin`, for which macOS may
-ask for your password. `just install` does it by itself.
+"Install beak-blood Command" in the Beak Blood menu puts the `beak-blood` command in `/usr/local/bin`, for
+which macOS may ask for your password. `just install` does it by itself.
 
-`beak` opens files and folders. A folder in a repository opens the whole repository, in the window
+`beak-blood` opens files and folders. A folder in a repository opens the whole repository, in the window
 that shows it already if there is one, and otherwise in a new one. A file opens in the window whose
 folder it is in, or else in the one used last. The Finder's Open With and the Dock icon do the same.
 
@@ -25,7 +28,7 @@ push and the number of changes. The pin at the end of a line keeps a folder at t
 find one: repositories that lie beside those you opened are found as well, and so is any path, such
 as `~/notes`. Return opens it, and Cmd-Return opens it in a new window.
 
-The list is in `~/Library/Application Support/Beak/folders`.
+The list is in `~/Library/Application Support/Beak Blood/folders`.
 
 ## Editing
 
@@ -96,9 +99,7 @@ them out.
 - A folder outside Git opens too, without its changes, up to its first 20,000 files.
 - The file tree and the search leave out what Git ignores. The search also skips symlinks and
   files that aren't UTF-8 text, looks through unsaved text, and stops at 10,000 matches.
-- Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
-  selection can't span lines. Whole files have no such limit.
-- Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
+- Lines of more than 20 KiB have no syntax colours.
 
 ## Source control
 
@@ -135,7 +136,7 @@ checkboxes that changed marked. Source shows their lines again.
   diagrams and HTML that changed show whole, the old above the new.
 - The diff lists staged changes first. They can't be edited there: a double click opens the file.
 - Finding looks through the lines on show: not in folds and collapsed files, and up to 10,000
-  matches. A match in a long line may be past the edge, as the diff can't be scrolled to it.
+  matches. The diff scrolls sideways to a match in a long line.
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
   unsaved edits to those files, and refuses while a file has conflicts.
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
@@ -160,7 +161,7 @@ their code, to paste to a coding agent or a colleague.
 
 - A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
 - Copied notes stay, marked as such, until you remove them. The next copy has only the new ones.
-- They are kept in `~/Library/Application Support/Beak/notes`, not in the repository.
+- They are kept in `~/Library/Application Support/Beak Blood/notes`, not in the repository.
 - Markdown shown as a page has no line numbers: switch to its source to add a note.
 
 ## Markdown
@@ -189,8 +190,7 @@ There are pages to try in [examples/markdown](../examples/markdown).
 
 - Pictures from the web are not fetched, as that would tell their server that the file was opened:
   their description shows instead. Those in the folder can be PNG, JPEG, GIF, WebP or SVG.
-- Rune leaves HTML out. The tags that READMEs tend to use are read as Markdown; others are dropped,
-  and so is centring.
+- The HTML tags that READMEs tend to use are read as Markdown; others are dropped, and so is centring.
 
 ## Replacing
 
@@ -207,8 +207,7 @@ become of it; replace one, a file's, or with Cmd-Enter all.
 
 ## Terminal
 
-The panel below the editor runs your login shell in the open folder, on the terminal of
-[Alacritty](https://github.com/alacritty/alacritty). Drag its top edge to resize it. Cmd-K clears it,
+The panel below the editor runs your login shell in the open folder. Drag its top edge to resize it. Cmd-K clears it,
 Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
 
 - Hidden terminals keep running, also when the window changes to another folder.
@@ -217,7 +216,7 @@ Cmd-W hides it while it has the keyboard, and Shift selects text in programs tha
 
 ## Settings
 
-Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
+Cmd-, opens `~/.config/beak-blood/settings.json`, which takes effect when it is saved:
 
 ```json
 {
@@ -229,10 +228,9 @@ Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
 
 `font` and `size` are for code and the terminal; an empty `font` is the usual one, SF Mono. Of a font
 with many weights only regular and semibold are used. `tabWidth` is how many spaces Tab inserts in a
-file that doesn't show its own indentation. Tab characters always look four wide, a limit in Rune.
+file that doesn't show its own indentation. Tab characters always look four wide.
 
-In most fields the caret stops blinking ten seconds after the last key or click, which lets macOS take
-back memory. The find bar and text edited within the diff take a minute.
+The caret stops blinking ten seconds after the last key or click, which lets macOS take back memory.
 
 ## Quitting and closing
 
@@ -240,13 +238,13 @@ Quitting asks nothing: the next start brings back the windows, their tabs, how f
 and what was not saved, which also outlasts a crash, but for the last second. Closing a tab or window
 does ask, as that is for good. Terminals don't come back.
 
-- This is kept in `~/Library/Application Support/Beak/windows`, unsaved text included, readable only
+- This is kept in `~/Library/Application Support/Beak Blood/windows`, unsaved text included, readable only
   by you.
 - If a file changed on disk meanwhile, saving asks which text to keep.
 
 ## Updating
 
-"Check for Updates" in the Beak menu asks GitHub for the last release. If there is a newer one, you
+"Check for Updates" in the Beak Blood menu asks GitHub for the last release. If there is a newer one, you
 choose when to download it and when to restart. Windows and unsaved text come back, but programs in
 terminals end, so Beak asks first if any are running.
 
