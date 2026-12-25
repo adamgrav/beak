@@ -49,17 +49,21 @@ fn paint_pictures(orders: std.sync.Channel<Order>, made: std.sync.Channel<Painte
 
 priv fn paint(what: Motif, pixels: f32) -> Result<markdown.Raster, str> needs { std.sys.Fs, vector.CoreText } {
     match what {
-        .Bytes { bytes } => markdown.decode(bytes)
+        .Bytes { bytes } => pictured(bytes, pixels)
         .Sketch { sketch, source, w } => sketched(sketch, source, w, pixels)
         .File { path } => {
             let len = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.len, .Err(_) => return .Err("There is no such picture.") }
             if len > markdown.MOST_BYTES { return .Err("This picture is too large.") }
             match (try std.sys.Fs.read(path)) {
-                .Ok(bytes) => if markdown.is_svg(bytes) { sketched(.Svg, std.text.from_utf8_lossy(bytes), markdown.WIDTH, pixels) } else { markdown.decode(bytes) }
+                .Ok(bytes) => pictured(bytes, pixels)
                 .Err(_) => .Err("There is no such picture.")
             }
         }
     }
+}
+
+priv fn pictured(bytes: [u8], pixels: f32) -> Result<markdown.Raster, str> needs { vector.CoreText } {
+    if markdown.is_svg(bytes) { sketched(.Svg, std.text.from_utf8_lossy(bytes), markdown.WIDTH, pixels) } else { markdown.decode(bytes) }
 }
 
 priv fn sketched(sketch: markdown.Sketch, source: str, w: f32, pixels: f32) -> Result<markdown.Raster, str> needs { vector.CoreText } {
@@ -84,9 +88,10 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
         if s.shelf.is_bytes(at) { what = match s.bytes_of(at) { .Some(bytes) => .Bytes { bytes }, .None => continue } }
         let w = if what is .Sketch { w, .. } { w } else { 0.0 }
         if s.ordered.any({ o => o.0 == at && o.1 == w }) { continue }
+        // How long a drawing takes doesn't follow from its size.
         let small = match what {
-            .File { path } => match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(f) => f.len <= SMALL, .Err(_) => true }
-            .Bytes { bytes } => bytes.len() <= SMALL
+            .File { path } => !path.ends_with(".svg") && match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(f) => f.len <= SMALL, .Err(_) => true }
+            .Bytes { bytes } => bytes.len() <= SMALL && !markdown.is_svg(bytes)
             .Sketch { .. } => false
         }
         if small && std.sys.Clock.now() < begun + PATIENCE_NS {
