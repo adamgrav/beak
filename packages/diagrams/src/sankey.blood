@@ -1,0 +1,101 @@
+/// Sankey diagrams: columns of nodes joined by bands as thick as what flows.
+namespace diagrams
+
+@derive(Copy)
+struct Flowing { from: u64, to: u64, value: f64 }
+
+struct Sankey { nodes: Vec<str>, links: Vec<Flowing> }
+
+fn read_sankey(s: Source, most: u64) -> Sankey fails { Refusal } {
+    let out = Sankey { nodes: [], links: [] }
+    let ids: Map<str, u64> = Map.new()
+    let skipped = Skipped {}
+    for l in s.body {
+        let row = csv(l.text)
+        if row.len() != 3 { skipped.add(l.number, l.text); continue }
+        let .Some(v) = number(trim(row[2])) else { skipped.add(l.number, l.text); continue }
+        let (a, b) = (clean(row[0]), clean(row[1]))
+        if v < 0.0 || a.is_empty() || b.is_empty() || a == b { skipped.add(l.number, l.text); continue }
+        let from = out.node(mut ids, a)
+        out.links.push(Flowing { from, to: out.node(mut ids, b), value: v.to_f64() })
+        if out.nodes.len() + out.links.len() > most { fail .TooMany { limit: most, what: "items" } }
+    }
+    if out.links.is_empty() { fail skipped.refusal() }
+    out
+}
+
+/// The number of a node, which is new the first time it is named.
+priv fn Sankey.node(mut s: Sankey, mut ids: Map<str, u64>, name: str) -> u64 {
+    if ids.lookup(name) is .Some(i) { return i }
+    ids.insert(name.clone(), s.nodes.len())
+    s.nodes.push(name.clone())
+    s.nodes.len() - 1
+}
+
+/// The fields of a row of CSV. Commas in quotes are text, and `""` there is a quote.
+priv fn csv(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let field = ""
+    let quoted = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < l.len {
+        if l.byte(i) == '"' {
+            field.push(l[start..i])
+            i += 1
+            start = i
+            if quoted && i < l.len && l.byte(i) == '"' { i += 1 } else { quoted = !quoted }
+        } else if l.byte(i) == ',' && !quoted {
+            field.push(l[start..i])
+            out.push(std.mem.take(mut field))
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    field.push(l[start..l.len])
+    out.push(field)
+    out
+}
+
+/// The column of each node: its longest way from a source. Those with nothing after them are in
+/// the last column.
+fn Sankey.columns(s: Sankey) -> Vec<u64> {
+    let n = s.nodes.len()
+    let next: Vec<Vec<u64>> = Vec.filled(n, [])
+    let missing: Vec<u64> = Vec.filled(n, 0)
+    for l in s.links { next[l.from].push(l.to); missing[l.to] += 1 }
+    let depth: Vec<u64> = Vec.filled(n, 0)
+    let ready: Vec<u64> = [i for i in 0..n if missing[i] == 0]
+    let at: u64 = 0
+    while at < ready.len() {
+        let a = ready[at]
+        at += 1
+        for b in next[a] {
+            depth[b] = std.num.max(depth[b], depth[a] + 1)
+            missing[b] -= 1
+            if missing[b] == 0 { ready.push(b) }
+        }
+    }
+    if at < n { depth = s.circular_columns() }
+    let last: u64 = 0
+    for d in depth { last = std.num.max(last, d) }
+    for i in 0..n { if next[i].is_empty() { depth[i] = last } }
+    depth
+}
+
+/// Columns when some links form a circle: each link pushes its end further, as far as there are nodes.
+priv fn Sankey.circular_columns(s: Sankey) -> Vec<u64> {
+    let n = s.nodes.len()
+    let depth: Vec<u64> = Vec.filled(n, 0)
+    for _ in 0..n {
+        let moved = false
+        for l in s.links {
+            let d = depth[l.from] + 1
+            if depth[l.to] < d && d < n { depth[l.to] = d; moved = true }
+        }
+        if !moved { break }
+    }
+    depth
+}
