@@ -30,6 +30,17 @@ three seconds. Medians of three runs, one change after the other.
 | Typing in a file of 1,800 lines | 2.5 bn | 2.4 bn | 2.0 bn | 2.1 bn |
 | Scrolling the split diff of 25 files | 11.6 bn | 9.0 bn | 3.9 bn | 3.2 bn |
 
+Typing once more, with how far a file is scrolled kept by Beak and not by Rune's `layout_handle`:
+
+| 105 letters | Instructions | | Cycles | |
+| --- | ---: | ---: | ---: | ---: |
+| | Before | After | Before | After |
+| In a file of 100,000 lines | 20.6 bn | 13.8 bn | 5.7 bn | 4.1 bn |
+| On one long line, in a file of 1,800 lines | 2.4 bn | 2.1 bn | 1.5 bn | 1.3 bn |
+| On short lines, in the same file | 1.9 bn | 1.7 bn | 1.2 bn | 1.1 bn |
+
+- The handle went through all lines for each letter. It also had a second frame drawn for each letter that made the
+  longest line longer, with nothing new in it: 157 frames for 104 letters, and 101 now.
 - For the marks beside changed lines, each letter has the file compared with what it was. That is now done 64 bytes
   at a time and not letter by letter.
 - With two sides, each line of a diff had seven to ten elements for the gaps and stripes, and the stripes were drawn
