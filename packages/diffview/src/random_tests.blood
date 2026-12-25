@@ -1,0 +1,126 @@
+/// Anything at all is done to a diff, in any order.
+namespace diffview.tests
+
+fn some_text(mut r: std.rand.Rng) -> str {
+    let out = ""
+    for _ in 0..r.below(60) { out.push(["a\n", "b b\n", "\tab c\n", "\n", "漢字 שלום\n", "same\n", "}\n"][r.below(7)]) }
+    if r.below(4) == 0 { out.push("open") }
+    out
+}
+
+/// The text with some of its lines taken out, others put in.
+fn altered(mut r: std.rand.Rng, text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        match r.below(12) { 0 => {}, 1 => out.push("new ab\n$line\n"), 2 => out.push("$line!\n"), _ => out.push("$line\n") }
+    }
+    out
+}
+
+fn some_files(mut r: std.rand.Rng) -> Vec<diffs.FileDiff> {
+    let out: Vec<diffs.FileDiff> = []
+    for i in 0..1 + r.below(4) {
+        let old = some_text(mut r)
+        let path = "$i.txt"
+        out.push(match r.below(6) {
+            0 => diffs.diff(.None, .Some(path), "", old)
+            1 => diffs.diff(.Some(path), .None, old, "")
+            _ => {
+                let new = altered(mut r, old)
+                diffs.diff(.Some(path.clone()), .Some(path), old, new)
+            }
+        })
+    }
+    out
+}
+
+fn keys_of(files: [diffs.FileDiff]) -> Vec<str> { [f.path().to_owned() for f in files] }
+
+fn some_event(what: u64, n: u64, m: f32) -> ui.InputKind {
+    if what < 4 { return .Down { button: .Left, clicks: 1 + (n % 3).to_u32() } }
+    if what < 7 { return .Up { button: .Left } }
+    if what < 10 { return .Move }
+    if what == 10 { return .Wheel { dx: n.to_f32() - 35.0, dy: m - 200.0, precise: true } }
+    if what < 14 { return .Key { key: some_key(n % 14), repeat: false } }
+    if what == 14 {
+        let letters = "jk[]x"
+        return .Text { text: letters[n % 5..n % 5 + 1].clone() }
+    }
+    if n % 2 == 0 { .Cancel } else { .Leave }
+}
+
+fn some_key(n: u64) -> ui.KeyIn {
+    match n {
+        0 => .Up
+        1 => .Down
+        2 => .Left
+        3 => .Right
+        4 => .Home
+        5 => .End
+        6 => .PageUp
+        7 => .PageDown
+        8 => .Enter
+        9 => .Space
+        10 => .Escape
+        11 => .Backspace
+        12 => .Char { ch: 99 }
+        _ => .Char { ch: 122 }
+    }
+}
+
+/// What has to hold whatever was done.
+fn check(d: diffview.Diff, files: [diffs.FileDiff]) {
+    assert d.scroll.y >= 0.0 && d.scroll.y <= d.scroll.most_y() && d.scroll.x >= 0.0 && d.scroll.x <= d.scroll.most_x()
+    if d.cursor is .Some(c) { assert d.rows.find(c.file, c.at) is .Some(_) }
+    assert d.rows.editing == d.editing.file
+    if d.editing.file is .Some(file) {
+        // The rows are those of the text that is being edited, with a place for the caret.
+        assert files[file.to_u64()].new.text == d.editing.text()
+        let line = d.editing.edit.text.line_of(d.editing.edit.caret().focus).to_u32() + 1
+        assert d.rows.find(file, new(line)) is .Some(_)
+    }
+    let _ = d.copied(files)
+}
+
+test "whatever is done, everything stays in place" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (w, h): (f32, f32) = (300.0 + r.below(500).to_f32(), 60.0 + r.below(400).to_f32())
+    let s = Desk { files: some_files(mut r), d: diffview.Diff {} }
+    s.d.rows.split = r.below(2) == 0
+    s.d.show(s.files, keys_of(s.files))
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for _ in 0..200u64 {
+        s.d.looks = [diffview.Look { editable: true, blocks: .Unstaged, buttons: buttons(true, true) } for _ in s.files]
+        s.d.fit(s.files, w, h)
+        match r.below(40) {
+            0 => {
+                let split = !s.d.rows.split
+                s.d.set_split(s.files, split)
+            }
+            1 => {
+                let now = some_files(mut r)
+                let was = std.mem.replace(mut s.files, move now)
+                s.d.refresh(was, s.files, keys_of(s.files))
+            }
+            2 => { let _ = s.d.scroll_to_line(s.files, 0, new(1 + r.below(40).to_u32())) }
+            3 => {
+                let file = r.below(s.files.len())
+                if s.files[file].new.len() > 0 { s.d.set_notes(s.files, [diffs.Note { file: file.to_u32(), at: new(1 + r.below(s.files[file].new.len().to_u64()).to_u32()), h: 30.0, id: 1 }]) }
+            }
+            4 => { let _ = s.d.tick(s.files, 0.1) }
+            _ => {
+                if r.below(3) > 0 { x = r.below(w.to_u64() + 40).to_f32() - 20.0; y = r.below(h.to_u64() + 40).to_f32() - 20.0 }
+                let mods = ui.Mods { shift: r.below(4) == 0, cmd: r.below(8) == 0 }
+                let what = r.below(16)
+                let n = r.below(70)
+                let m = r.below(400).to_f32()
+                let ev = ui.InputEvent { kind: some_event(what, n, m), x, y, rect: ui.Rect.new(0.0, 0.0, w, h), mods, time_ns: 1 }
+                if s.d.wants(ev) {
+                    let out = s.d.handle(s.files, .Input { ev })
+                    s.take(move out)
+                }
+            }
+        }
+        check(s.d, s.files)
+    }
+}
