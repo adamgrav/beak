@@ -565,3 +565,42 @@ pub fn step_back(host: u64) needs { Mac } {
     let _ = Mac.send1(app(), Mac.selector(c"setActivationPolicy:"), 2)
     let _ = Mac.send1(window_of(host), Mac.selector(c"orderBack:"), 0)
 }
+
+/// A style of a family of fonts: its own name, how heavy it is from 1 to 15, where 5 is regular and
+/// 9 bold, and whether it is slanted or of another width.
+pub struct Style { pub name: str, pub weight: u64, pub italic: bool, pub odd: bool }
+
+/// The styles of the installed family `family`, or the one font of that name. Empty if there is none.
+pub fn font_styles(family: str) -> Vec<Style> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let manager = Mac.send(Mac.find_class(c"NSFontManager"), Mac.selector(c"sharedFontManager"))
+    let wanted = native(family)
+    let all = Mac.send1(manager, Mac.selector(c"availableMembersOfFontFamily:"), wanted)
+    let out: Vec<Style> = []
+    let at = Mac.selector(c"objectAtIndex:")
+    let number = Mac.selector(c"unsignedIntegerValue")
+    for i in 0..(if all == 0 { 0 } else { Mac.send(all, Mac.selector(c"count")) }) {
+        let one = Mac.send1(all, at, i)
+        let .Some(name) = Mac.text_of(Mac.send1(one, at, 0), Mac.selector(c"UTF8String")) else { continue }
+        let traits = Mac.send(Mac.send1(one, at, 3), number)
+        // Expanded, condensed and compressed ones.
+        out.push(Style { name, weight: Mac.send(Mac.send1(one, at, 2), number), italic: traits & 1 != 0, odd: traits & (32 | 64 | 512) != 0 })
+    }
+    if out.is_empty() && Mac.send1(Mac.send(manager, Mac.selector(c"availableFonts")), Mac.selector(c"containsObject:"), wanted) & 0xff != 0 {
+        out.push(Style { name: family.clone(), weight: 5, italic: false, odd: false })
+    }
+    out
+}
+
+/// The one of `styles` that comes closest: slanted or not counts most, then the width.
+pub fn closest(styles: Vec<Style>, weight: u64, italic: bool) -> Option<str> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..styles.len() {
+        let s = styles[i]
+        let off = (if s.italic == italic { 0 } else { 1000 }) + (if s.odd { 100 } else { 0 }) + std.num.max(s.weight, weight) - std.num.min(s.weight, weight)
+        if best is .None || best is .Some((least, _)) && off < least { best = .Some((off, i)) }
+    }
+    let (_, i) = best?
+    .Some(styles[i].name.clone())
+}

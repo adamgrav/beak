@@ -2,7 +2,7 @@
 namespace beak
 
 /// All that the running app needs.
-pub bundle Around = { Machine, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe }
+pub bundle Around = { Machine, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe, pty.PtySys, std.os.Libc }
 
 /// A window's worker. It is no part of the state, as that has to be plain data.
 linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
@@ -10,22 +10,29 @@ linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
 /// Something that a window wants to know.
 linear struct Errand { win: u32, of: Matter, asked: repo.Asked<Diff> }
 
-pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper> }
+pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper>, hall: terminal.Hall, shells: terminal.Shells }
 
-pub fn Benches.new() -> Benches needs { repo.WakePipe } fails { repo.Fault } {
+pub fn Benches.new() -> Benches needs { repo.WakePipe, std.sys.Process, std.sys.Env } fails { repo.Fault } {
     let wake = repo.Wake.new()?
-    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear() }
+    errdefer wake.close()
+    let hall = terminal.Hall.new()?
+    let vars = repo.own_vars()
+    let shells = terminal.Shells.new(hall, terminal.users_shell(vars), vars, repo.APP_VERSION)
+    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear(), hall, shells }
 }
 
 /// Stops all work, so that [[repo.serve]] can end.
-pub fn Benches.stop(mut b: Benches) {
+pub fn Benches.stop(mut b: Benches) needs { repo.WakePipe } {
+    b.shells.stop()
     while move b.all.try_pop() is .Some(one) { one.end() }
     while move b.errands.try_pop() is .Some(one) { one.end() }
     b.desks.close()
     if !b.keeper.is_empty() { b.keeper[0].end() }
 }
-pub fn Benches.release(move b: Benches) needs { repo.WakePipe, std.sys.Fs } {
-    let Benches { all, errands, desks, wake, keeper } = move b
+pub fn Benches.release(move b: Benches) needs { repo.WakePipe, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let Benches { all, errands, desks, wake, keeper, hall, shells } = move b
+    shells.release()
+    hall.release()
     Vec.drain_with(move keeper) { move one => one.release() }
     Vec.drain_with(move all) { move one => one.end() }
     Vec.drain_with(move errands) { move one => one.end() }
@@ -122,6 +129,11 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
                 w.step(win, mut benches, mut cmds) { mut s, mut tx => s.replied(of, r.clone(), mut tx) }
             }
         }
+        .Shells => {
+            benches.shells.heard()
+            let now = w.now
+            for s in mut w.app.windows { benches.shells.bring(s.key, mut s.terminals, now) }
+        }
         .Blink | .Script => {}
         .Keep => { let _ = w.keep(win, benches, false) }
         .Colour => if w.app.at(win) is .Some(at) { w.app.windows[at].colour() }
@@ -131,6 +143,7 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
         }
     }
     benches.follow(w.app)
+    w.serve_shells(mut benches, mut cmds)
     if w.app.windows.is_empty() { cmds.quit() }
 }
 
@@ -141,6 +154,33 @@ priv fn World.step(mut w: World, win: u32, mut benches: Benches, mut cmds: ui.Cm
     let now = w.now
     if !benches.keeper.is_empty() { for s in mut w.app.windows { s.keeping.soon(now) } }
     w.carry_out(move asked, mut benches, mut cmds)
+}
+
+/// Does what the terminals want, and brings what shows of them up to date.
+priv fn World.serve_shells(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    benches.shells.follow(w.app.windows.map { s => s.key })
+    for win in w.app.windows.map({ s => s.key }) {
+        let rest: Vec<terminal.Ask> = []
+        let now = w.now
+        if w.app.at(win) is .Some(at) {
+            let root = w.app.windows[at].edits.root.clone()
+            let folder = if root.is_empty() { w.app.dirs.home.clone() ?? "/" } else { root }
+            rest = benches.shells.carry(win, mut w.app.windows[at].terminals, folder)
+            let _ = w.app.windows[at].terminals.refresh(now)
+        }
+        for ask in rest {
+            w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                match ask {
+                    .Copy { text } => tx.wish(.Copy { text: text.clone() })
+                    .Paste => tx.wish(.Paste { on: .Terminal })
+                    .Focus => tx.wish(.Focus { on: .Terminal })
+                    .Leave => s.focus_editor(mut tx)
+                    .Failed { title, text } => s.notice(title, text)
+                    .Shell { .. } => {}
+                }
+            }
+        }
+    }
 }
 
 /// Keeps the window as it is now, for the next run. Says whether that is certain, if `wait`ed for.
@@ -268,18 +308,19 @@ priv fn World.place(w: World, win: u32, on: Place) -> ui.Id {
     let .Some(at) = w.app.at(win) else { return ui.Id.none() }
     let s = w.app.windows[at]
     match on {
-        .Editor => if s.pane.current() is .Some(b) && b.focused { kit.id_of("app/window/all/body/main/panes/pane-${s.pane.id}/below/buffer/text") } else { ui.Id.none() }
-        .Diff => kit.id_of("app/window/all/body/main/changes/diff/input")
-        .Note => kit.id_of("app/window/all/body/main/changes/diff/views/clip/#1000000/note/note/card/text/field")
+        .Editor => if s.pane.current() is .Some(b) && b.focused { kit.id_of("app/window/all/body/right/main/panes/pane-${s.pane.id}/below/buffer/text") } else { ui.Id.none() }
+        .Diff => kit.id_of("app/window/all/body/right/main/changes/diff/input")
+        .Note => kit.id_of("app/window/all/body/right/main/changes/diff/views/clip/#1000000/note/note/card/text/field")
+        .Terminal => kit.id_of("app/window/all/body/right/panel/terminal/${terminal.SCREEN}")
         .Tree => kit.id_of("app/window/all/body/sidebar/tree/files/rows")
         .Palette => kit.id_of("app/window/palette/card/typed/field")
-        .Find => kit.id_of("app/window/all/body/main/find/card/all/fields/bar/field")
-        .With => kit.id_of("app/window/all/body/main/find/card/all/fields/replace/field")
+        .Find => kit.id_of("app/window/all/body/right/main/find/card/all/fields/bar/field")
+        .With => kit.id_of("app/window/all/body/right/main/find/card/all/fields/replace/field")
         .Search => kit.id_of("app/window/all/body/sidebar/search/fields/both/what/field")
         .SearchWith => kit.id_of("app/window/all/body/sidebar/search/fields/both/with/field")
         .Message => kit.id_of("app/window/all/body/sidebar/source/changes/message/text/field")
         .Name => kit.id_of("app/window/all/body/sidebar/tree/naming/name/field")
-        .Start => kit.id_of("app/window/all/body/main/start/page/find/field")
+        .Start => kit.id_of("app/window/all/body/right/main/start/page/find/field")
         _ => ui.Id.none()
     }
 }

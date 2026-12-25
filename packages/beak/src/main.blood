@@ -6,8 +6,7 @@ fn interface(mut w: World, mut benches: Benches) needs { Around, kit.Fonts, std.
     let r = ui.app.Runner.open<u32, Msg>()
     defer r.close()
     kit.load_icons(mut r)
-    let _ = r.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
-    let _ = r.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Regular", 2)
+    code_fonts(mut r, "")
     benches.follow(w.app)
     let told = false
     while r.next(
@@ -22,12 +21,14 @@ fn interface(mut w: World, mut benches: Benches) needs { Around, kit.Fonts, std.
     }
 }
 
-fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>) needs { Around, kit.Fonts, repo.Office, std.sys.Env } {
+fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>, fresh: std.sync.Channel<terminal.Fresh>, bells: terminal.Bells) needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env } {
     scope {
         let work = fork { repo.serve(jobs) }
+        let hall = fork { terminal.serve(fresh, bells) }
         interface(mut w, mut benches)
         benches.stop()
         std.tasks.Task.join_ok(move work)
+        std.tasks.Task.join_ok(move hall)
     }
 }
 
@@ -77,7 +78,7 @@ priv fn World.open_again(mut w: World, benches: Benches, move f: repo.Ended) nee
 }
 
 /// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.
-pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit.Fonts, repo.Office, std.sys.Env, std.sys.Stdio } {
+pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env, std.sys.Stdio } {
     mac.prepare()
     let w = World { app: App.new(repo.now_ms() * 1000), script }
     let vars = repo.own_vars()
@@ -95,6 +96,7 @@ pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit
     match move made {
         .Ok(benches) => {
             w.wake = benches.wake.fd
+            w.shells = benches.shells.fd()
             w.open_first(mut benches, asked_for())
             w.read_settings()
             if w.site is .Some(site) && repo.failed_update(site) is .Some(why) {
@@ -104,11 +106,13 @@ pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit
             w.app.each(w.front()) { mut s => s.keeping.used = now }
             w.tell_updates()
             let jobs = benches.desks.jobs
-            if benches.keeper.is_empty() { staffed(mut w, mut benches, jobs) } else {
+            let fresh = benches.hall.fresh
+            let bells = benches.hall.bells
+            if benches.keeper.is_empty() { staffed(mut w, mut benches, jobs, fresh, bells) } else {
                 scope {
                     let keep = benches.keeper[0].jobs
                     let writer = fork { repo.write_kept(keep) }
-                    staffed(mut w, mut benches, jobs)
+                    staffed(mut w, mut benches, jobs, fresh, bells)
                     std.tasks.Task.join_ok(move writer)
                 }
             }
@@ -145,7 +149,7 @@ fn users_shell() -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, kit.Fonts, repo.WakePipe, repo.Foundation, repo.FileCalls, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, kit.Fonts, repo.WakePipe, repo.Foundation, repo.FileCalls, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
         provide { ui.desktop.Host.Live, repo.Trash.Finder } {
             if repo.resources(std.os.self_path() ?? "") is .Some(_) {
                 // Started from the Finder, it has none of what the user's shell sets up.
