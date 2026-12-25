@@ -1,0 +1,397 @@
+/// Style sheets, and what they and an element's own attributes set for it.
+namespace vector
+
+priv const MOST_CSS: u64 = 64 << 10
+priv const MOST_RULES: u64 = 1024
+priv const MOST_DECLARATIONS: u64 = 2048
+/// The same when each selector of a rule counts on its own.
+priv const MOST_EXPANDED: u64 = 8192
+priv const MOST_TERMS: u64 = 4096
+/// For one `style`, and for all of them.
+priv const MOST_OWN: u64 = 4 << 10
+priv const MOST_OWN_DECLARATIONS: u64 = 128
+priv const MOST_OWN_TERMS: u64 = 256
+priv const MOST_OWN_TOGETHER: u64 = 512 << 10
+priv const MOST_OWN_DECLARATIONS_TOGETHER: u64 = 16_384
+
+@derive(Copy)
+priv struct Declaration { prop: Prop, value: Span, important: bool }
+
+priv struct RuleOf { selector: Selector, from: u32, to: u32 }
+
+/// The declarations that an element has in its `style`.
+@derive(Copy)
+priv struct Own { node: u32, from: u32, to: u32 }
+
+struct Sheet {
+    priv rules: Vec<RuleOf>
+    priv declarations: Vec<Declaration>
+    /// In the order of the nodes.
+    priv own: Vec<Own>
+    /// The rules that ask for an id, a class or a name, sorted by that, and those that ask for none.
+    priv by_id: Vec<u32>
+    priv by_class: Vec<u32>
+    priv by_tag: Vec<u32>
+    priv any: Vec<u32>
+}
+
+/// How much of what is allowed has been used.
+priv struct Used { bytes: u64 = 0, rules: u64 = 0, declarations: u64 = 0, expanded: u64 = 0, terms: u64 = 0 }
+
+/// The values that hold for one element, before anything is known about what they mean.
+struct Props { priv set: u64, priv values: [Span; 41] }
+
+fn Props.none() -> Props { Props { set: 0, values: [Span {}; 41] } }
+
+@inline
+fn Props.get(p: Props, prop: Prop) -> Option<Span> {
+    let i = index_of(prop)
+    if (p.set >> i) & 1 == 1 { .Some(p.values[i.to_u64()]) } else { .None }
+}
+
+/// Whether anything at all is set.
+@inline
+fn Props.any(p: Props) -> bool { p.set != 0 }
+
+@inline
+priv fn Props.put(mut p: Props, prop: Prop, value: Span) {
+    let i = index_of(prop)
+    p.set = p.set | (1u64 << i)
+    p.values[i.to_u64()] = value
+}
+
+/// Reads all `<style>` elements and all `style` attributes of a document.
+fn read_sheet(mut d: Doc) -> Sheet fails { Refused } {
+    let out = Sheet { rules: [], declarations: [], own: [], by_id: [], by_class: [], by_tag: [], any: [] }
+    let used = Used {}
+    let (bytes, count): (u64, u64) = (0, 0)
+    for i in 0..d.nodes.len() {
+        let id = i.to_u32()
+        let node = d.node(id)
+        if node.tag is .Characters { continue }
+        if node.tag is .Style && is_css(d.attr(id, "type") ?? "") {
+            let text = ""
+            if !d.words(id, MOST_CSS, mut text) { fail refused("The style sheet is too large") }
+            let s = keep_without_comments(mut d, text)
+            used.bytes += text.len
+            if used.bytes > MOST_CSS { fail refused("The style sheet is too large") }
+            out.read_rules(d.text, s, mut used)?
+        }
+        let .Some(style) = d.attr_span(id, .Svg, "style") else { continue }
+        let size = (style.to - style.from).to_u64()
+        bytes += size
+        if size > MOST_OWN || bytes > MOST_OWN_TOGETHER { fail refused("The styles are too large") }
+        if d.of(style).contains("/*") {
+            let text = d.of(style).to_owned()
+            style = keep_without_comments(mut d, text)
+        }
+        let from = out.declarations.len()
+        let here = Used {}
+        out.read_declarations(d.text, style, mut here)?
+        count += here.declarations
+        if here.declarations > MOST_OWN_DECLARATIONS || here.terms > MOST_OWN_TERMS || count > MOST_OWN_DECLARATIONS_TOGETHER {
+            fail refused("The styles are too large")
+        }
+        if out.declarations.len() > from { out.own.push(Own { node: id, from: from.to_u32(), to: out.declarations.len().to_u32() }) }
+    }
+    out.sort(d)
+    out
+}
+
+priv fn is_css(kind: str) -> bool {
+    is_blank(kind) || std.text.eq_ignore_ascii_case(std.text.trim_view(kind), "text/css")
+}
+
+/// Adds `css` to the text of the document, with a space for each comment. Quotes keep comments from being ones.
+priv fn keep_without_comments(mut d: Doc, css: str) -> Span {
+    let b: [u8] = css
+    let start = d.text.len
+    let (i, kept): (u64, u64) = (0, 0)
+    while i < b.len {
+        i = std.bytes.find_byte3(b, i, b.len, 47, 34, 39)
+        if i >= b.len { break }
+        if b[i] != 47 {
+            i = behind_quotes(b, i)
+        } else if i + 1 < b.len && b[i + 1] == 42 {
+            d.text.push(css[kept..i])
+            d.text.push(" ")
+            let end = std.bytes.find(b, i + 2, b.len, "*/")
+            i = std.num.min(end + 2, b.len)
+            kept = i
+        } else {
+            i += 1
+        }
+    }
+    d.text.push(css[kept..b.len])
+    span(start, d.text.len)
+}
+
+/// Behind the text in quotes that starts at `at`.
+priv fn behind_quotes(b: [u8], at: u64) -> u64 {
+    let quote = b[at]
+    let i = at + 1
+    while i < b.len {
+        i = std.bytes.find_byte2(b, i, b.len, quote, 92)
+        if i < b.len && b[i] == 92 { i += 2; continue }
+        return std.num.min(i + 1, b.len)
+    }
+    b.len
+}
+
+/// The first `mark` in `b[from..]` that stands in no quotes or brackets, or the end.
+priv fn find_outside(b: [u8], from: u64, mark: u8) -> u64 {
+    let i = from
+    let (round, square): (u64, u64) = (0, 0)
+    while i < b.len {
+        let c = b[i]
+        if c == 34 || c == 39 { i = behind_quotes(b, i); continue }
+        if c == mark && round == 0 && square == 0 { return i }
+        if c == 40 { round += 1 }
+        if c == 41 && round > 0 { round -= 1 }
+        if c == 91 { square += 1 }
+        if c == 93 && square > 0 { square -= 1 }
+        i += 1
+    }
+    b.len
+}
+
+priv fn Sheet.read_rules(mut o: Sheet, text: str, s: Span, mut used: Used) fails { Refused } {
+    let whole: [u8] = text
+    let b = whole[0..s.to.to_u64()]
+    let i = s.from.to_u64()
+    while true {
+        i = skip_space(b, i)
+        if i >= b.len { return }
+        if b[i] == 64 {
+            used.rules += 1
+            if used.rules > MOST_RULES { fail refused("The style sheet has too many rules") }
+            i = behind_at_rule(b, i)
+            continue
+        }
+        let open = std.bytes.find_byte2(b, i, b.len, 123, 125)
+        if open >= b.len { return }
+        if b[open] == 125 { i = open + 1; continue }
+        let end = behind_block(b, open)
+        let from = o.declarations.len()
+        let before = used.declarations
+        let body = if end > open + 1 && b[end - 1] == 125 { end - 1 } else { end }
+        o.read_declarations(text, span(open + 1, body), mut used)?
+        if used.declarations > MOST_DECLARATIONS || used.terms > MOST_TERMS { fail refused("The style sheet has too many declarations") }
+        let to = o.declarations.len()
+        // Rules without a selector still count.
+        if trimmed(b, i, open).is_empty() { used.rules += 1 }
+        while i < open {
+            let comma = find_outside(b[0..open], i, 44)
+            if read_selector(text, span(i, comma))? is .Some(selector) {
+                used.rules += 1
+                used.expanded += used.declarations - before
+                if used.expanded > MOST_EXPANDED { fail refused("The style sheet has too many declarations") }
+                if to > from && !selector.never { o.rules.push(RuleOf { selector, from: from.to_u32(), to: to.to_u32() }) }
+            }
+            i = comma + 1
+        }
+        if used.rules > MOST_RULES { fail refused("The style sheet has too many rules") }
+        i = end
+    }
+}
+
+/// Behind the block that opens at `at`, with all blocks in it.
+priv fn behind_block(b: [u8], at: u64) -> u64 {
+    let i = at
+    let depth: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == 34 || c == 39 { i = behind_quotes(b, i); continue }
+        i += 1
+        if c == 123 { depth += 1 }
+        if c == 125 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    b.len
+}
+
+/// Behind `@media { .. }`, `@import ..;` and the like, none of which count here.
+priv fn behind_at_rule(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len {
+        let c = b[i]
+        if c == 34 || c == 39 { i = behind_quotes(b, i); continue }
+        if c == 123 { return behind_block(b, i) }
+        if c == 64 { return i }
+        i += 1
+        if c == 59 || c == 125 { return i }
+    }
+    b.len
+}
+
+/// Reads `name: value; ..`. All count, and those that mean something here are kept.
+priv fn Sheet.read_declarations(mut o: Sheet, text: str, s: Span, mut used: Used) fails { Refused } {
+    let whole: [u8] = text
+    let b = whole[0..s.to.to_u64()]
+    let i = s.from.to_u64()
+    while i < b.len {
+        let end = find_outside(b, i, 59)
+        let colon = std.bytes.find_byte(b, i, end, 58)
+        let name = trimmed(b, i, std.num.min(colon, end))
+        // An old trick to hide declarations from some browsers.
+        if !name.is_empty() && b[name.from.to_u64()] == 42 { name.from += 1 }
+        i = end + 1
+        if colon >= end || name.is_empty() { continue }
+        let value = trimmed(b, colon + 1, end)
+        if value.is_empty() { continue }
+        used.declarations += 1
+        let mark = last_mark(b, value)
+        let important = mark < value.to.to_u64() && is_important(cut_of(text, span(mark + 1, value.to.to_u64())))
+        if important { value = trimmed(b, value.from.to_u64(), mark) }
+        if value.is_empty() { continue }
+        used.terms += terms(b[value.from.to_u64()..value.to.to_u64()])
+        if used.declarations > MOST_DECLARATIONS || used.terms > MOST_TERMS { fail refused("The styles have too many declarations") }
+        let word = cut_of(text, name)
+        let prop = prop_of(word)
+        if prop is .None && word.len < 32 { prop = lower_prop(word) }
+        if prop is .Some(p) { o.declarations.push(Declaration { prop: p, value, important }) }
+    }
+}
+
+priv fn lower_prop(word: str) -> Option<Prop> {
+    let low = std.text.ascii_lower_str(word)
+    prop_of(low)
+}
+
+priv fn is_important(s: str) -> bool { std.text.eq_ignore_ascii_case(std.text.trim_view(s), "important") }
+
+/// The last `!`, or the end.
+priv fn last_mark(b: [u8], s: Span) -> u64 {
+    let i = s.to.to_u64()
+    while i > s.from.to_u64() {
+        i -= 1
+        if b[i] == 33 { return i }
+    }
+    s.to.to_u64()
+}
+
+priv fn terms(b: [u8]) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for c in b {
+        let apart = is_space(c) || c == 44 || c == 47
+        if !apart && !inside { n += 1 }
+        inside = !apart
+    }
+    std.num.max(n, 1)
+}
+
+/// Sorts the rules by what they ask for, so that an element finds those that may mean it.
+priv fn Sheet.sort(mut o: Sheet, d: Doc) {
+    for i in 0..o.rules.len() {
+        match o.rules[i].selector.key() {
+            .Id(_) => { o.by_id.push(i.to_u32()) }
+            .Class(_) => { o.by_class.push(i.to_u32()) }
+            .Tag(_) => { o.by_tag.push(i.to_u32()) }
+            .Any => { o.any.push(i.to_u32()) }
+        }
+    }
+    let names: Vec<Span> = [key_name(r.selector.key()) for r in o.rules]
+    sort_by_name(mut o.by_id, names, d)
+    sort_by_name(mut o.by_class, names, d)
+    sort_by_name(mut o.by_tag, names, d)
+}
+
+priv fn key_name(k: Key) -> Span { match k { .Id(s) | .Class(s) | .Tag(s) => s, .Any => Span {} } }
+
+priv fn sort_by_name(mut rules: Vec<u32>, names: Vec<Span>, d: Doc) {
+    rules.sort_by { a, b =>
+        match d.of(names[a.to_u64()]).cmp(d.of(names[b.to_u64()])) {
+            .Equal => a.cmp(b)
+            o => o
+        }
+    }
+}
+
+/// Room for the search that is used again for each element.
+struct Matching { priv rules: Vec<u32> }
+
+fn Matching.new() -> Matching { Matching { rules: [] } }
+
+/// Adds the rules of `list` that ask for `name` and mean the element at the end of `chain`.
+priv fn Sheet.gather(o: Sheet, d: Doc, list: Vec<u32>, name: str, chain: [u32], mut m: Matching, mut budget: Budget) fails { Refused } {
+    let (from, to): (u64, u64) = (0, list.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if d.of(key_name(o.rules[list[mid].to_u64()].selector.key())) < name { from = mid + 1 } else { to = mid }
+    }
+    while from < list.len() && d.of(key_name(o.rules[list[from].to_u64()].selector.key())) == name {
+        if o.rules[list[from].to_u64()].selector.means(d, chain, mut budget)? { m.rules.push(list[from]) }
+        from += 1
+    }
+}
+
+/// Finds out what holds for the element at the end of `chain`: its attributes, then the style sheet over them, then
+/// its own `style`, and at last what is `!important`.
+fn Sheet.resolve(o: Sheet, d: Doc, chain: [u32], mut m: Matching, mut budget: Budget, mut out: Props) fails { Refused } {
+    out.set = 0
+    let id = chain[chain.len - 1]
+    let node = d.node(id)
+    for i in node.attrs.to_u64()..node.attrs_end.to_u64() {
+        let a = d.attrs[i]
+        if a.prop is .Some(p) { out.put(p, a.value) }
+    }
+    m.rules.clear()
+    if !o.rules.is_empty() {
+        if !o.by_id.is_empty() { if d.attr(id, "id") is .Some(name) { o.gather(d, o.by_id, name, chain, mut m, mut budget)? } }
+        if !o.by_class.is_empty() {
+            if d.attr(id, "class") is .Some(names) {
+                let b: [u8] = names
+                let i = skip_space(b, 0)
+                while i < b.len {
+                    let from = i
+                    while i < b.len && !is_space(b[i]) { i += 1 }
+                    budget.take_css(1)?
+                    o.gather(d, o.by_class, names[from..i], chain, mut m, mut budget)?
+                    i = skip_space(b, i)
+                }
+            }
+        }
+        o.gather(d, o.by_tag, d.of(node.name), chain, mut m, mut budget)?
+        for r in o.any { if o.rules[r.to_u64()].selector.means(d, chain, mut budget)? { m.rules.push(r) } }
+        m.rules.sort_by { a, b =>
+            match o.rules[a.to_u64()].selector.weight.cmp(o.rules[b.to_u64()].selector.weight) {
+                .Equal => a.cmp(b)
+                other => other
+            }
+        }
+    }
+    let own = o.own_of(id)
+    let important = false
+    for r in m.rules {
+        let rule = o.rules[r.to_u64()]
+        budget.take_css((rule.to - rule.from).to_u64())?
+        important = o.lay(rule.from, rule.to, false, mut out) || important
+    }
+    important = o.lay(own.from, own.to, false, mut out) || important
+    if !important { return }
+    for r in m.rules { let _ = o.lay(o.rules[r.to_u64()].from, o.rules[r.to_u64()].to, true, mut out) }
+    let _ = o.lay(own.from, own.to, true, mut out)
+}
+
+priv fn Sheet.own_of(o: Sheet, id: u32) -> Own {
+    let (from, to): (u64, u64) = (0, o.own.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if o.own[mid].node < id { from = mid + 1 } else { to = mid }
+    }
+    if from < o.own.len() && o.own[from].node == id { o.own[from] } else { Own { node: id, from: 0, to: 0 } }
+}
+
+/// Sets what is or is not `important`, and says whether there is any that is.
+priv fn Sheet.lay(o: Sheet, from: u32, to: u32, important: bool, mut out: Props) -> bool {
+    let any = false
+    for i in from.to_u64()..to.to_u64() {
+        let x = o.declarations[i]
+        if x.important == important { out.put(x.prop, x.value) }
+        any = any || x.important
+    }
+    any
+}

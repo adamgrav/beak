@@ -1,0 +1,266 @@
+/// The selectors of style sheets, and which elements they mean.
+namespace vector
+
+priv const MOST_PARTS: u64 = 32
+/// Each of these can look at all elements around another.
+priv const MOST_DESCENDANTS: u64 = 6
+
+/// How the element of one part stands to the element of the next.
+@derive(Copy, Eq)
+priv enum Beside { Within, Child, Next, Later }
+
+@derive(Copy, Eq)
+priv enum Test { Id, Class, Has, Is, Word, Dash, Start, End, Inside, First, Last }
+
+/// One thing that has to be true of an element. `name` is that of an attribute.
+@derive(Copy)
+priv struct Check { kind: Test, name: Span = Span {}, value: Span = Span {} }
+
+/// What is said about one element: its name, if that matters, and the checks `from..to`.
+@derive(Copy)
+priv struct Part { tag: Option<Span>, from: u32, to: u32, beside: Beside }
+
+struct Selector {
+    /// From the left to the right. `beside` tells how a part stands to the one before it.
+    priv parts: Vec<Part>
+    priv checks: Vec<Check>
+    /// What wins over what: first the number of ids, then of classes, then of names.
+    weight: u32
+    /// Whether it asks for something that never is, or that is not known here.
+    never: bool
+}
+
+@inline
+priv fn starts_word(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == 95 || c == 45 || c >= 128 }
+
+@inline
+priv fn in_word(c: u8) -> bool { starts_word(c) || std.text.is_ascii_digit(c) }
+
+priv fn word(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len && in_word(b[i]) { i += 1 }
+    i
+}
+
+/// Reads the selector at `s`, which is without commas. Nothing comes of one that is not well formed.
+fn read_selector(text: str, s: Span) -> Option<Selector> fails { Refused } {
+    let whole: [u8] = text
+    let b = whole[0..s.to.to_u64()]
+    let i = skip_space(b, s.from.to_u64())
+    let out = Selector { parts: [], checks: [], weight: 0, never: false }
+    let descendants: u64 = 0
+    let beside = Beside.Within
+    if i >= b.len { return .None }
+    while true {
+        let .Some(end) = out.read_part(b, i, beside) else { return .None }
+        if out.checks.len() + out.parts.len() > 2 * MOST_PARTS || out.checks.len() > MOST_PARTS || out.parts.len() > MOST_PARTS {
+            fail refused("A selector is too long")
+        }
+        i = skip_space(b, end)
+        if i >= b.len { return .Some(out) }
+        let mark = b[i]
+        if mark == 62 || mark == 43 || mark == 126 {
+            beside = if mark == 62 { .Child } else if mark == 43 { .Next } else { .Later }
+            i = skip_space(b, i + 1)
+            if i >= b.len { return .None }
+        } else {
+            if i == end { return .None }
+            beside = .Within
+            descendants += 1
+            if descendants > MOST_DESCENDANTS { fail refused("A selector is too long") }
+        }
+    }
+    .None
+}
+
+/// Reads what is said about one element, and returns where that ends.
+priv fn Selector.read_part(mut o: Selector, b: [u8], start: u64, beside: Beside) -> Option<u64> {
+    let i = start
+    let from = o.checks.len().to_u32()
+    let tag: Option<Span> = .None
+    if b[i] == 42 {
+        i += 1
+    } else if starts_word(b[i]) {
+        i = word(b, i)
+        tag = .Some(span(start, i))
+        o.weight += 1
+    }
+    while i < b.len {
+        let c = b[i]
+        if c == 35 || c == 46 {
+            let end = word(b, i + 1)
+            if end == i + 1 { return .None }
+            o.checks.push(Check { kind: if c == 35 { .Id } else { .Class }, value: span(i + 1, end) })
+            o.weight += if c == 35 { 0x10000 } else { 0x100 }
+            i = end
+        } else if c == 91 {
+            let end = std.bytes.find_byte(b, i, b.len, 93)
+            if end >= b.len { return .None }
+            match read_check(b, trimmed(b, i + 1, end)) {
+                .Some(check) => { o.checks.push(check) }
+                .None => { o.never = true }
+            }
+            o.weight += 0x100
+            i = end + 1
+        } else if c == 58 {
+            let double = i + 1 < b.len && b[i + 1] == 58
+            let name = if double { i + 2 } else { i + 1 }
+            i = word(b, name)
+            o.weight += 0x100
+            if i < b.len && b[i] == 40 {
+                i = std.bytes.find_byte(b, i, b.len, 41) + 1
+                if i > b.len { return .None }
+                o.never = true
+            } else if !double && std.bytes.eq_ignore_ascii_case(b, name, i, "first-child") {
+                o.checks.push(Check { kind: .First })
+            } else if !double && std.bytes.eq_ignore_ascii_case(b, name, i, "last-child") {
+                o.checks.push(Check { kind: .Last })
+            } else {
+                o.never = true
+            }
+        } else {
+            break
+        }
+    }
+    if i == start { return .None }
+    o.parts.push(Part { tag, from, to: o.checks.len().to_u32(), beside })
+    .Some(i)
+}
+
+/// Reads what stands between `[` and `]`.
+priv fn read_check(b: [u8], s: Span) -> Option<Check> {
+    let (from, to) = (s.from.to_u64(), s.to.to_u64())
+    let end = std.num.min(word(b, from), to)
+    if end == from { return .None }
+    let name = span(from, end)
+    let i = skip_space(b[0..to], end)
+    if i >= to { return .Some(Check { kind: .Has, name }) }
+    let kind: Test = match b[i] {
+        61 => .Is
+        126 => .Word
+        124 => .Dash
+        94 => .Start
+        36 => .End
+        42 => .Inside
+        _ => { return .None }
+    }
+    if !(kind is .Is) {
+        i += 1
+        if i >= to || b[i] != 61 { return .None }
+    }
+    let value = trimmed(b, i + 1, to)
+    let (first, last) = (value.from.to_u64(), value.to.to_u64())
+    if last >= first + 2 && (b[first] == 34 || b[first] == 39) && b[last - 1] == b[first] { value = span(first + 1, last - 1) }
+    .Some(Check { kind, name, value })
+}
+
+/// How far a search has come: whether looking on could still help.
+@derive(Copy, Eq)
+priv enum Found { Yes, No, NotAmongSiblings, Never }
+
+/// Whether the last element of `chain` is meant. `chain` holds it and all that it stands in, from the root.
+/// Elements that are used in another place stand in that place.
+fn Selector.means(sel: Selector, d: Doc, chain: [u32], mut budget: Budget) -> bool fails { Refused } {
+    if sel.never { return false }
+    let at = chain.len - 1
+    sel.look(d, chain, at, chain[at], sel.parts.len() - 1, mut budget)? is .Yes
+}
+
+/// Whether `node`, whose parent is just before `at` in `chain`, fits the parts up to `part`. The answers `Never` and
+/// `NotAmongSiblings` keep this from trying the same elements again for each part.
+priv fn Selector.look(sel: Selector, d: Doc, chain: [u32], at: u64, node: u32, part: u64, mut budget: Budget) -> Found fails { Refused } {
+    budget.take_css(1)?
+    let p = sel.parts[part]
+    if !sel.fits(d, node, p, mut budget)? { return .No }
+    if part == 0 { return .Yes }
+    match p.beside {
+        .Child => {
+            if at == 0 { return .Never }
+            match sel.look(d, chain, at - 1, chain[at - 1], part - 1, mut budget)? {
+                .NotAmongSiblings => .No
+                other => other
+            }
+        }
+        .Within => {
+            let i = at
+            while i > 0 {
+                i -= 1
+                let f = sel.look(d, chain, i, chain[i], part - 1, mut budget)?
+                if f is .Yes | .Never { return f }
+            }
+            .Never
+        }
+        .Next => {
+            let prev = d.node(node).prev
+            if prev == NONE || at == 0 { return .NotAmongSiblings }
+            sel.look(d, chain, at, prev, part - 1, mut budget)?
+        }
+        .Later => {
+            let prev = if at == 0 { NONE } else { d.node(node).prev }
+            while prev != NONE {
+                let f = sel.look(d, chain, at, prev, part - 1, mut budget)?
+                if !(f is .No) { return f }
+                prev = d.node(prev).prev
+            }
+            .NotAmongSiblings
+        }
+    }
+}
+
+priv fn Selector.fits(sel: Selector, d: Doc, id: u32, p: Part, mut budget: Budget) -> bool fails { Refused } {
+    if p.tag is .Some(tag) { if d.of(tag) != d.of(d.node(id).name) { return false } }
+    for i in p.from.to_u64()..p.to.to_u64() {
+        let c = sel.checks[i]
+        let want = d.of(c.value)
+        let ok = match c.kind {
+            .First => d.node(id).prev == NONE
+            .Last => d.is_last(id)
+            .Id => (d.attr(id, "id") ?? "") == want
+            .Class => has_word(d.attr(id, "class") ?? "", want)
+            _ => match d.attr(id, d.of(c.name)) {
+                .None => false
+                .Some(is) => match c.kind {
+                    .Has => true
+                    .Is => is == want
+                    .Word => has_word(is, want)
+                    .Dash => is == want || (is.starts_with(want) && is.byte(want.len) == 45)
+                    .Start => want != "" && is.starts_with(want)
+                    .End => want != "" && is.ends_with(want)
+                    _ => want != "" && is.contains(want)
+                }
+            }
+        }
+        if !ok { return false }
+        // Long values take long to search.
+        budget.take_css(1 + want.len / 64)?
+    }
+    true
+}
+
+/// Whether `want` is one of the words in `s`.
+fn has_word(s: str, want: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        i = skip_space(b, i)
+        let from = i
+        while i < b.len && !is_space(b[i]) { i += 1 }
+        if i > from && s[from..i] == want { return true }
+    }
+    false
+}
+
+/// What an element has to be named, or have as a class or an id, for the selector to mean it at all.
+@derive(Copy, Eq)
+enum Key { Id(Span), Class(Span), Tag(Span), Any }
+
+fn Selector.key(sel: Selector) -> Key {
+    let p = sel.parts[sel.parts.len() - 1]
+    let best: Key = match p.tag { .Some(t) => .Tag(t), .None => .Any }
+    for i in p.from.to_u64()..p.to.to_u64() {
+        let c = sel.checks[i]
+        if c.kind is .Id { return .Id(c.value) }
+        if c.kind is .Class && !(best is .Class(_)) { best = .Class(c.value) }
+    }
+    best
+}
