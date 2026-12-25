@@ -1,0 +1,112 @@
+/// Which runs of `*`, `_` and `~` belong together, by the rules of CommonMark.
+namespace markdown
+
+/// A run of marks. Places of other runs are one more than their place in `Inline.runs`, or 0.
+@derive(Copy)
+struct Run {
+    tok: u64
+    mark: u8
+    /// How many marks are left, and how many there were.
+    n: u64
+    all: u64
+    opens: bool
+    closes: bool
+    prev: u64
+    next: u64 = 0
+}
+
+/// Whether the run of `mark` from `a` to `b` can start and end emphasis, which depends on what is
+/// around it.
+fn sides(s: str, mark: u8, from: u64, a: u64, b: u64, to: u64) -> (bool, bool) {
+    let before: std.text.Char = 10
+    if a > from {
+        let bytes: [u8] = s
+        let i = a - 1
+        while i > from && bytes[i] & 0xC0 == 0x80 { i -= 1 }
+        before = std.text.decode_char(s, i).c
+    }
+    let after: std.text.Char = if b < to { std.text.decode_char(s, b).c } else { 10 }
+    let (white_before, white_after) = (is_white(before), is_white(after))
+    let (mark_before, mark_after) = (is_punctuation(before), is_punctuation(after))
+    let left = !white_after && (!mark_after || white_before || mark_before)
+    let wide = mark_before && before >= 128 && mark != '_'
+        && (is_cjk_close(before) || ((before == 0x2014 || before == 0x2019 || before == 0x201D || before == 0x2026) && is_cjk(after)))
+    let right = !white_before && (!mark_before || white_after || mark_after || wide)
+    if mark == '_' { (left && (!right || mark_before), right && (!left || mark_after)) } else { (left, right) }
+}
+
+fn Inline.push_run(mut p: Inline, mark: u8, n: u64, opens: bool, closes: bool) {
+    p.runs.push(Run { tok: p.toks.len(), mark, n, all: n, opens, closes, prev: p.top })
+    let id = p.runs.len()
+    if p.top > 0 { p.runs[p.top - 1].next = id }
+    p.top = id
+}
+
+/// Forgets the runs after `below`.
+fn Inline.drop_runs(mut p: Inline, below: u64) {
+    if below > 0 { p.runs[below - 1].next = 0 }
+    p.top = below
+}
+
+priv fn Inline.unlink(mut p: Inline, id: u64) {
+    let r = p.runs[id - 1]
+    if r.prev > 0 { p.runs[r.prev - 1].next = r.next }
+    if r.next > 0 { p.runs[r.next - 1].prev = r.prev } else { p.top = r.prev }
+}
+
+/// Pairs the runs after `below`, or all of them.
+fn Inline.pair_runs(mut p: Inline, below: u64) {
+    if p.top == below { return }
+    // The first run after `below`.
+    let id = p.top
+    while p.runs[id - 1].prev != below { id = p.runs[id - 1].prev }
+    // For each kind of closing run, the last run that is known not to open it nor any before.
+    let floor: [u64; 18] = [below; 18]
+    while id > 0 {
+        let r = p.runs[id - 1]
+        if !r.closes {
+            id = r.next
+            continue
+        }
+        let slot = (match r.mark { '*' => 0u64, '_' => 6, _ => 12 }) + (r.all % 3) * 2 + (if r.opens { 1 } else { 0 })
+        let o = r.prev
+        while o > below && o > floor[slot] && !p.runs[o - 1].pairs(r) { o = p.runs[o - 1].prev }
+        if o <= below || o <= floor[slot] {
+            if r.prev > 0 { floor[slot] = std.num.max(floor[slot], r.prev) }
+            if !r.opens { p.unlink(id) }
+            id = r.next
+            continue
+        }
+        let open = p.runs[o - 1]
+        let n = if r.mark == '~' { r.all } else if open.n >= 2 && r.n >= 2 { 2 } else { 1 }
+        let tag: Tag = if r.mark == '~' { .Strikethrough } else if n == 2 { .Strong } else { .Emphasis }
+        let from = p.toks[open.tok].b - n
+        let to = p.toks[r.tok].a + n
+        p.marks.push(Mark { tag, from, to, a: from, b: from + n, next: p.toks[open.tok].x })
+        p.toks[open.tok].b = from
+        p.toks[open.tok].x = p.marks.len()
+        p.marks.push(Mark { tag, from, to, a: to - n, b: to, next: 0 })
+        let tail = p.toks[r.tok].z
+        if tail > 0 { p.marks[tail - 1].next = p.marks.len() } else { p.toks[r.tok].y = p.marks.len() }
+        p.toks[r.tok].z = p.marks.len()
+        p.toks[r.tok].a = to
+        // What is between them can't pair any more.
+        p.runs[o - 1].n -= n
+        p.runs[id - 1].n -= n
+        p.runs[o - 1].next = id
+        p.runs[id - 1].prev = o
+        if p.runs[o - 1].n == 0 { p.unlink(o) }
+        if p.runs[id - 1].n == 0 {
+            let next = p.runs[id - 1].next
+            p.unlink(id)
+            id = next
+        }
+    }
+}
+
+/// Whether run `o` can open what run `r` closes.
+priv fn Run.pairs(o: Run, r: Run) -> bool {
+    if !o.opens || o.mark != r.mark { return false }
+    if o.mark == '~' { return o.all == r.all }
+    !((o.closes || r.opens) && (o.all + r.all) % 3 == 0 && (o.all % 3 != 0 || r.all % 3 != 0))
+}

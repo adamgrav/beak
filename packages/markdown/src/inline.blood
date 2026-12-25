@@ -1,0 +1,471 @@
+/// Reading the text of a paragraph, heading or cell: emphasis, code, links, pictures and breaks.
+///
+/// Links and emphasis can turn out to be neither, so the text is first cut into pieces, and becomes
+/// events when all of it has been read.
+namespace markdown
+
+@derive(Copy, Eq)
+enum Piece {
+    /// Text from `a` to `b`.
+    Text
+    /// A character after a backslash, which never becomes part of an address.
+    Plain
+    /// The event at `x` of `ready`.
+    Ready
+    /// A run of `*`, `_` or `~`, of which `a` to `b` are still text. `x` is the first of the marks
+    /// that open something at its end, and `y` to `z` those that close something at its start, each
+    /// one more than its place in `marks`, or 0.
+    Marks
+    /// The start of the event at `x` of `ready`, written as `a` to `b`.
+    Open
+    Close
+}
+
+@derive(Copy)
+struct Tok { piece: Piece, a: u64, b: u64, x: u64 = 0, y: u64 = 0, z: u64 = 0 }
+
+/// One side of a pair that emphasises what is from `from` to `to`, and the marks themselves.
+@derive(Copy)
+struct Mark { tag: Tag, from: u64, to: u64, a: u64, b: u64, next: u64 }
+
+/// A bracket that may start a link or picture.
+@derive(Copy)
+struct Bracket { id: u64, tok: u64, below: u64, from: u64, to: u64, image: bool }
+
+/// A part of `Inline.buf` and where it is in the text.
+@derive(Copy)
+struct Seg { at: u64, from: u64, to: u64, len: u64 }
+
+/// A run of backticks, and the next one of the same length, or 0.
+@derive(Copy)
+struct Ticks { from: u64, to: u64, next: u64 }
+
+struct Inline {
+    options: Options
+    /// The text without what is between its lines, if there is something between them, and nothing
+    /// if places in it are places in the text.
+    buf: str = ""
+    segs: Vec<Seg> = []
+    mapped: bool = false
+    toks: Vec<Tok> = []
+    ready: Vec<Event> = []
+    runs: Vec<Run> = []
+    /// The last run that can still pair, one more than its place, or 0.
+    top: u64 = 0
+    marks: Vec<Mark> = []
+    brackets: Vec<Bracket> = []
+    kept: Vec<bool> = []
+    ticks: Vec<Ticks> = []
+    ticks_read: bool = false
+    /// For each length below 32, the first run of backticks that may still close one.
+    tick_heads: [u64; 32] = [0; 32]
+    missing: Missing = Missing {}
+}
+
+/// The characters that may be more than text, one bit for each: below 64, and from there to 127.
+const SPECIAL_LOW: u64 = 0x1000_0442_0000_0400
+const SPECIAL_HIGH: u64 = 0x4000_0001_b800_0000
+
+/// Where the next character that may be more than text is.
+@inline
+priv fn next_special(b: [u8], at: u64, to: u64) -> u64 {
+    let i = at
+    while i < to {
+        let c = b[i]
+        if c < 128 && ((if c < 64 { SPECIAL_LOW } else { SPECIAL_HIGH }) >> (c & 63).to_u64()) & 1 == 1 { return i }
+        i += 1
+    }
+    to
+}
+
+/// Reads the text of `lines`, and adds its events to `doc`.
+fn Inline.read(mut p: Inline, text: str, lines: [Line], refs: Map<str, Target>, mut doc: Doc) {
+    if lines.len == 0 { return }
+    let b: [u8] = text
+    let joined = true
+    for i in 1..lines.len {
+        let end = lines[i - 1].to
+        if end + 1 != lines[i].from || b[end] != 10 { joined = false }
+    }
+    if joined {
+        p.mapped = false
+        p.parse(text, text, lines[0].from, lines[lines.len - 1].to, refs, mut doc)
+        return
+    }
+    p.start_buf()
+    for i in 0..lines.len {
+        if i > 0 {
+            let prev = lines[i - 1]
+            p.segs.push(Seg { at: p.buf.len(), from: prev.to, to: prev.end, len: 1 })
+            p.buf.push("\n")
+        }
+        p.push_seg(text, lines[i].from, lines[i].to)
+    }
+    p.parse_buf(text, refs, mut doc)
+}
+
+/// Reads the text of a cell.
+fn Inline.read_cell(mut p: Inline, text: str, cell: Cell, refs: Map<str, Target>, mut doc: Doc) {
+    if cell.from >= cell.to { return }
+    if !cell.bars {
+        p.mapped = false
+        p.parse(text, text, cell.from, cell.to, refs, mut doc)
+        return
+    }
+    // A bar in a cell is written with a backslash, which is gone before anything else is read.
+    let b: [u8] = text
+    p.start_buf()
+    let (from, i) = (cell.from, cell.from)
+    while i < cell.to {
+        if b[i] == '\\' && i + 1 < cell.to && b[i + 1] == '|' {
+            p.push_seg(text, from, i)
+            from = i + 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    p.push_seg(text, from, cell.to)
+    p.parse_buf(text, refs, mut doc)
+}
+
+priv fn Inline.start_buf(mut p: Inline) {
+    p.mapped = true
+    p.buf.clear()
+    p.segs.clear()
+}
+
+priv fn Inline.push_seg(mut p: Inline, text: str, from: u64, to: u64) {
+    if from >= to { return }
+    p.segs.push(Seg { at: p.buf.len(), from, to, len: to - from })
+    p.buf.push(text[from..to])
+}
+
+priv fn Inline.parse_buf(mut p: Inline, text: str, refs: Map<str, Target>, mut doc: Doc) {
+    let buf = std.mem.take(mut p.buf)
+    p.parse(text, buf, 0, buf.len(), refs, mut doc)
+    p.buf = buf
+}
+
+/// The place in `segs` of the part that has the character at `at`, or the one before it if `end`.
+priv fn Inline.seg_at(p: Inline, at: u64, end: bool) -> u64 {
+    let (lo, hi) = (0u64, p.segs.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let to = p.segs[mid].at + p.segs[mid].len
+        if to < at || (to == at && !end) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where in the text the part from `a` to `b` is.
+fn Inline.span(p: Inline, a: u64, b: u64) -> (u64, u64) {
+    if !p.mapped { return (a, std.num.max(a, b)) }
+    let n = p.segs.len()
+    if n == 0 { return (0, 0) }
+    let i = p.seg_at(a, false)
+    let from = if i == n {
+        p.segs[n - 1].to
+    } else if p.segs[i].to - p.segs[i].from == p.segs[i].len {
+        p.segs[i].from + (a - p.segs[i].at)
+    } else {
+        p.segs[i].from
+    }
+    if a >= b { return (from, from) }
+    let k = p.seg_at(b, true)
+    if k == n { return (from, p.segs[n - 1].to) }
+    let s = p.segs[k]
+    (from, if s.to - s.from == s.len { s.from + (b - s.at) } else { s.to })
+}
+
+/// The part of `buf` from `a` to `b` as words of the document, with escapes resolved if `escaped`.
+fn Inline.words(p: Inline, text: str, buf: str, a: u64, b: u64, escaped: bool, mut doc: Doc) -> Words {
+    if a >= b { return Words {} }
+    if !p.mapped { return if escaped { doc.unescape(text, a, b) } else { doc.part(text, a, b) } }
+    let s = p.segs[p.seg_at(a, false)]
+    if b <= s.at + s.len && s.to - s.from == s.len {
+        let (x, y) = (s.from + (a - s.at), s.from + (b - s.at))
+        return if escaped { doc.unescape(text, x, y) } else { doc.part(text, x, y) }
+    }
+    if escaped && unescaped(buf[a..b]) is .Some(u) { return doc.keep(u) }
+    doc.keep(replaced(buf[a..b], "\0", "\u{FFFD}"))
+}
+
+/// HTML from `a` to `b`, with the line breaks it has in the text.
+priv fn Inline.raw_words(p: Inline, text: str, buf: str, a: u64, b: u64, mut doc: Doc) -> Words {
+    if p.mapped {
+        let i = p.seg_at(a, false)
+        while i + 1 < p.segs.len() && p.segs[i + 1].at < b {
+            // Something in between isn't shown, such as the marker of a quote.
+            if p.segs[i].to != p.segs[i + 1].from { return p.words(text, buf, a, b, false, mut doc) }
+            i += 1
+        }
+        let (x, y) = p.span(a, b)
+        return doc.part(text, x, y)
+    }
+    doc.part(text, a, b)
+}
+
+/// Adds the text from `a` to `b`, which is one event for each part of it.
+fn Inline.put_text(p: Inline, text: str, a: u64, b: u64, mut doc: Doc) {
+    if a >= b { return }
+    if !p.mapped {
+        let w = doc.part(text, a, b)
+        doc.events.push(Event { what: .Text, from: a, to: b, a: w.a, b: w.b })
+        return
+    }
+    let i = p.seg_at(a, false)
+    while i < p.segs.len() && p.segs[i].at < b {
+        let s = p.segs[i]
+        let (lo, hi) = (std.num.max(a, s.at), std.num.min(b, s.at + s.len))
+        if s.to - s.from == s.len {
+            let (x, y) = (s.from + (lo - s.at), s.from + (hi - s.at))
+            let w = doc.part(text, x, y)
+            doc.events.push(Event { what: .Text, from: x, to: y, a: w.a, b: w.b })
+        } else {
+            let w = doc.keep("\n")
+            doc.events.push(Event { what: .Text, from: s.from, to: s.to, a: w.a, b: w.b })
+        }
+        i += 1
+    }
+}
+
+priv fn Inline.push(mut p: Inline, piece: Piece, a: u64, b: u64) {
+    if a < b { p.toks.push(Tok { piece, a, b }) }
+}
+
+priv fn Inline.push_ready(mut p: Inline, what: What, a: u64, b: u64, w: Words) {
+    let (from, to) = p.span(a, b)
+    p.toks.push(Tok { piece: .Ready, a, b, x: p.ready.len() })
+    p.ready.push(Event { what, from, to, a: w.a, b: w.b })
+}
+
+priv fn Inline.parse(mut p: Inline, text: str, buf: str, from: u64, to: u64, refs: Map<str, Target>, mut doc: Doc) {
+    let b: [u8] = buf
+    let end = trimmed(b, from, to).1
+    if end <= from { return }
+    let i = next_special(b, from, end)
+    p.toks.clear()
+    p.ready.clear()
+    p.marks.clear()
+    p.kept.clear()
+    if i == end {
+        p.toks.push(Tok { piece: .Text, a: from, b: end })
+        p.finish(text, buf, from, mut doc)
+        return
+    }
+    p.runs.clear()
+    p.brackets.clear()
+    p.top = 0
+    p.missing = Missing {}
+    p.ticks_read = false
+    let (next_id, links_from, start) = (1u64, 0u64, from)
+    while i < end {
+        let c = b[i]
+        match c {
+            '\\' => {
+                if i + 1 < end && b[i + 1] == 10 {
+                    p.push(.Text, start, i)
+                    p.push_ready(.HardBreak, i, i + 2, Words {})
+                    i += 2
+                    while i < end && is_gap(b[i]) { i += 1 }
+                    start = i
+                } else if i + 1 < end && is_mark(b[i + 1]) {
+                    p.push(.Text, start, i)
+                    p.push(.Plain, i + 1, i + 2)
+                    i += 2
+                    start = i
+                } else {
+                    i += 1
+                }
+            },
+            10 => {
+                let gap = i
+                while gap > start && b[gap - 1] == 32 { gap -= 1 }
+                p.push(.Text, start, gap)
+                if i - gap >= 2 { p.push_ready(.HardBreak, gap, i + 1, Words {}) } else { p.push_ready(.SoftBreak, i, i + 1, Words {}) }
+                i += 1
+                while i < end && is_gap(b[i]) { i += 1 }
+                start = i
+            },
+            '`' => {
+                p.push(.Text, start, i)
+                let open = i
+                while i < end && b[i] == '`' { i += 1 }
+                if p.ticks_after(b, from, end, i, i - open) is .Some(t) {
+                    let w = p.code_words(text, buf, i, t.from, mut doc)
+                    p.push_ready(.InlineCode, open, t.to, w)
+                    i = t.to
+                } else {
+                    p.push(.Text, open, i)
+                }
+                start = i
+            },
+            '*' | '_' | '~' => {
+                let run = i
+                while i < end && b[i] == c { i += 1 }
+                if c == '~' && (!p.options.strikethrough || i - run > 2) { continue }
+                let (opens, closes) = sides(buf, c, from, run, i, end)
+                if !opens && !closes { continue }
+                p.push(.Text, start, run)
+                p.push_run(c, i - run, opens, closes)
+                p.toks.push(Tok { piece: .Marks, a: run, b: i })
+                start = i
+            },
+            '!' | '[' => {
+                let image = c == '!'
+                if image && !(i + 1 < end && b[i + 1] == '[') {
+                    i += 1
+                    continue
+                }
+                p.push(.Text, start, i)
+                start = i + (if image { 2 } else { 1 })
+                p.brackets.push(Bracket { id: next_id, tok: p.toks.len(), below: p.top, from: i, to: start, image })
+                p.toks.push(Tok { piece: .Text, a: i, b: start })
+                next_id += 1
+                i = start
+            },
+            ']' => {
+                p.push(.Text, start, i)
+                i = p.close_bracket(text, buf, i, end, refs, next_id, mut links_from, mut doc)
+                start = i
+            },
+            '<' => {
+                if address_end(b, i, end) is .Some((kind, e)) {
+                    p.push(.Text, start, i)
+                    let (x, y) = p.span(i, e + 1)
+                    let link = doc.links.len()
+                    doc.links.push(Link { kind, dest: p.words(text, buf, i + 1, e, false, mut doc), title: Words {} })
+                    let ev = Event { what: .Start, tag: .Link, from: x, to: y, a: link }
+                    p.toks.push(Tok { piece: .Open, a: i, b: i + 1, x: p.ready.len() })
+                    p.ready.push(ev)
+                    p.push(.Plain, i + 1, e)
+                    p.toks.push(Tok { piece: .Close, a: e, b: e + 1, x: p.ready.len() })
+                    p.ready.push(Event { what: .End, ..ev })
+                    links_from = next_id
+                    i = e + 1
+                    start = i
+                } else {
+                    let e = inline_html_end(b, i, end, mut p.missing)
+                    if e > 0 {
+                        p.push(.Text, start, i)
+                        let w = p.raw_words(text, buf, i, e, mut doc)
+                        p.push_ready(.InlineHtml, i, e, w)
+                        i = e
+                        start = i
+                    } else {
+                        i += 1
+                    }
+                }
+            },
+            '&' => {
+                if entity_at(buf, i, end) is .Some(e) {
+                    p.push(.Text, start, i)
+                    let w = doc.keep(e.0)
+                    p.push_ready(.Text, i, i + e.1, w)
+                    i += e.1
+                    start = i
+                } else {
+                    i += 1
+                }
+            },
+            _ => { i += 1 },
+        }
+        i = next_special(b, i, end)
+    }
+    p.push(.Text, start, end)
+    p.pair_runs(0)
+    p.finish(text, buf, from, mut doc)
+}
+
+/// The next run of `n` backticks after `at`.
+priv fn Inline.ticks_after(mut p: Inline, b: [u8], from: u64, to: u64, at: u64, n: u64) -> Option<Ticks> {
+    if !p.ticks_read {
+        p.ticks_read = true
+        p.ticks.clear()
+        p.ticks.push(Ticks { from: 0, to: 0, next: 0 })
+        for k in 0..32u64 { p.tick_heads[k] = 0 }
+        let tails: [u64; 32] = [0; 32]
+        let i = at
+        while i < to {
+            if b[i] != '`' {
+                i += 1
+                continue
+            }
+            let run = i
+            while i < to && b[i] == '`' { i += 1 }
+            let len = i - run
+            let id = p.ticks.len()
+            p.ticks.push(Ticks { from: run, to: i, next: 0 })
+            if len < 32 {
+                if tails[len] > 0 { p.ticks[tails[len]].next = id } else { p.tick_heads[len] = id }
+                tails[len] = id
+            }
+        }
+    }
+    if n >= 32 {
+        for t in p.ticks { if t.from >= at && t.to - t.from == n { return .Some(t) } }
+        return .None
+    }
+    let h = p.tick_heads[n]
+    while h > 0 && p.ticks[h].from < at { h = p.ticks[h].next }
+    p.tick_heads[n] = h
+    if h == 0 { .None } else { .Some(p.ticks[h]) }
+}
+
+/// Code between backticks: line breaks are spaces, and one space at both ends is dropped.
+priv fn Inline.code_words(p: Inline, text: str, buf: str, a: u64, b: u64, mut doc: Doc) -> Words {
+    let bytes: [u8] = buf
+    let (from, to) = (a, b)
+    let (all, breaks) = (true, false)
+    for i in a..b {
+        if bytes[i] != 32 && bytes[i] != 10 { all = false }
+        if bytes[i] == 10 { breaks = true }
+    }
+    let edge = b - a >= 2 && bytes[a] <= 32 && (bytes[a] == 32 || bytes[a] == 10) && (bytes[b - 1] == 32 || bytes[b - 1] == 10)
+    if edge && !all {
+        from += 1
+        to -= 1
+    }
+    if !breaks { return p.words(text, buf, from, to, false, mut doc) }
+    doc.keep(replaced(replaced(buf[from..to], "\n", " "), "\0", "\u{FFFD}"))
+}
+
+/// The address between `<` at `at` and `>`, and where that is.
+priv fn address_end(b: [u8], at: u64, to: u64) -> Option<(LinkKind, u64)> {
+    let i = at + 1
+    let (colon, mail) = (0u64, 0u64)
+    while i < to && b[i] != '>' {
+        let c = b[i]
+        if c <= 32 || c == 127 || c == '<' { return .None }
+        if c == ':' && colon == 0 { colon = i }
+        if c == '@' && mail == 0 { mail = i }
+        i += 1
+    }
+    if i >= to { return .None }
+    let first = at + 1
+    if colon >= first + 2 && colon <= first + 32 && is_letter(b[first]) {
+        let ok = true
+        for k in first + 1..colon {
+            if !is_alnum(b[k]) && b[k] != '+' && b[k] != '.' && b[k] != '-' { ok = false }
+        }
+        if ok { return .Some((.Autolink, i)) }
+    }
+    if mail <= first || mail + 1 >= i { return .None }
+    for k in first..mail {
+        let c = b[k]
+        if !is_alnum(c) && (!is_mark(c) || c == '"' || c == '(' || c == ')' || c == ',' || c == ':' || c == ';' || c == '[' || c == '\\' || c == ']') {
+            return .None
+        }
+    }
+    let part = mail + 1
+    for k in part..i + 1 {
+        if k < i && b[k] != '.' {
+            if !is_alnum(b[k]) && b[k] != '-' { return .None }
+            continue
+        }
+        if k == part || k - part > 63 || b[part] == '-' || b[k - 1] == '-' { return .None }
+        part = k + 1
+    }
+    .Some((.Email, i))
+}
