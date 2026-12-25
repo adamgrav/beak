@@ -1,0 +1,250 @@
+/// The second step of the layout: the order of the points on each rank, so that few edges cross
+/// and the members of a cluster stay together.
+namespace diagrams
+
+/// The layers of `r`, each in its order from left to right.
+fn Ranks.ordered(r: Ranks, nest: Nest, turned: bool) -> Vec<Vec<u64>> {
+    let layers = r.first_order()
+    let sorter = Sorter { rank: [], slot: Vec.filled(nest.chains.len(), 0), items: [], work: [], group: [] }
+    for layer in mut layers { sorter.regroup(mut layer, r, nest) }
+    sorter.align(mut layers, r, nest)
+    let place: Vec<u64> = Vec.filled(r.points.len(), 0)
+    let fewest = r.crossings(layers, mut place)
+    if fewest > 0 {
+        let best = layers.clone()
+        let last = layers.clone()
+        // Sweeps go down and up, and put each point at the mean place of its neighbours before it.
+        for sweep in 0..16 {
+            let down = sweep % 2 == 0
+            for step in 1..r.count {
+                let k = if down { step } else { r.count - 1 - step }
+                if layers[k].len() < 2 { continue }
+                sorter.items.clear()
+                for i in 0..layers[k].len() {
+                    let v = layers[k][i]
+                    let key = if down { mean_place(r.before[v], place) } else { mean_place(r.after[v], place) }
+                    sorter.items.push(Item { v, key: key ?? i.to_f32() })
+                }
+                sorter.sort(r, nest)
+                for i in 0..layers[k].len() {
+                    layers[k][i] = sorter.items[i].v
+                    place[sorter.items[i].v] = i
+                }
+            }
+            sorter.align(mut layers, r, nest)
+            let crossings = r.crossings(layers, mut place)
+            if crossings < fewest {
+                fewest = crossings
+                best = layers.clone()
+                if fewest == 0 { break }
+            }
+            if !down {
+                // The next two sweeps would do the same again.
+                if layers == last { break }
+                last = layers.clone()
+            }
+        }
+        layers = best
+    }
+    // Turning a diagram is a rotation: what was below comes to the left.
+    if turned { for layer in mut layers { layer.reverse() } }
+    layers
+}
+
+/// The points of each rank as a walk along the edges finds them.
+priv fn Ranks.first_order(r: Ranks) -> Vec<Vec<u64>> {
+    let layers: Vec<Vec<u64>> = Vec.filled(r.count, [])
+    let seen: Vec<bool> = Vec.filled(r.points.len(), false)
+    let left: Vec<u64> = []
+    for root in 0..r.points.len() {
+        if seen[root] { continue }
+        left.push(root)
+        while left.len() > 0 {
+            let v = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            if seen[v] { continue }
+            seen[v] = true
+            layers[r.points[v].rank].push(v)
+            let next = r.after[v].len()
+            while next > 0 {
+                next -= 1
+                left.push(r.after[v][next])
+            }
+        }
+    }
+    layers
+}
+
+priv fn mean_place(of: Vec<u64>, place: Vec<u64>) -> Option<f32> {
+    if of.is_empty() { return .None }
+    let sum: f32 = 0.0
+    for u in of { sum += place[u].to_f32() }
+    .Some(sum / of.len().to_f32())
+}
+
+/// How many edges cross between the layers. Sets the place of each point in its layer.
+fn Ranks.crossings(r: Ranks, layers: Vec<Vec<u64>>, mut place: Vec<u64>) -> u64 {
+    for layer in layers { for i in 0..layer.len() { place[layer[i]] = i } }
+    let total: u64 = 0
+    // A tree of sums over the places of the next layer where edges have ended so far.
+    let sums: Vec<u64> = []
+    for k in 1..r.count {
+        sums.clear()
+        for _ in 0..=layers[k].len() { sums.push(0) }
+        let ended: u64 = 0
+        for v in layers[k - 1] {
+            // Edges from the same point do not cross each other.
+            for w in r.after[v] {
+                let i = place[w] + 1
+                let before: u64 = 0
+                while i > 0 { before += sums[i]; i = i & (i - 1) }
+                total += ended - before
+            }
+            for w in r.after[v] {
+                let i = place[w] + 1
+                while i < sums.len() { sums[i] += 1; i = (i | (i - 1)) + 1 }
+                ended += 1
+            }
+        }
+    }
+    total
+}
+
+@derive(Copy)
+priv struct Item { v: u64, key: f32 }
+
+/// Items that stay together: the members of a cluster, or a single point.
+@derive(Copy)
+priv struct Group { key: f32, cluster: Option<u64>, start: u64, len: u64 }
+
+/// Sorts the points of a layer by key, with the members of each cluster together at their mean.
+priv struct Sorter {
+    /// Where each cluster stands among its siblings on all layers. Empty while that is open.
+    rank: Vec<f32>
+    /// The group of each cluster in the range being sorted, plus one.
+    slot: Vec<u64>
+    items: Vec<Item>
+    work: Vec<Item>
+    group: Vec<u64>
+}
+
+/// Brings the members of clusters together where a layer has them apart.
+priv fn Sorter.regroup(mut s: Sorter, mut layer: Vec<u64>, r: Ranks, nest: Nest) {
+    if layer.len() < 2 || nest.chains.is_empty() { return }
+    s.items.clear()
+    for i in 0..layer.len() { s.items.push(Item { v: layer[i], key: i.to_f32() }) }
+    s.sort(r, nest)
+    for i in 0..layer.len() { layer[i] = s.items[i].v }
+}
+
+priv fn Sorter.sort(mut s: Sorter, r: Ranks, nest: Nest) {
+    if nest.chains.is_empty() {
+        s.items.sort_by { a, b => order(a.key, b.key) }
+        return
+    }
+    s.work = s.items.clone()
+    s.group = Vec.filled(s.items.len(), 0)
+    s.sort_range(0, s.items.len(), 0, r, nest)
+}
+
+/// Sorts the items from `from` to `to`, which share their `depth` outermost clusters.
+priv fn Sorter.sort_range(mut s: Sorter, from: u64, to: u64, depth: u64, r: Ranks, nest: Nest) {
+    if to - from < 2 { return }
+    let groups: Vec<Group> = []
+    for i in from..to {
+        let cluster: Option<u64> = .None
+        if r.points[s.items[i].v].cluster is .Some(c) { if depth < nest.chains[c].len() { cluster = .Some(nest.chains[c][depth]) } }
+        let g = groups.len()
+        if cluster is .Some(c) { if s.slot[c] > 0 { g = s.slot[c] - 1 } else { s.slot[c] = g + 1 } }
+        if g == groups.len() { groups.push(Group { key: 0.0, cluster, start: 0, len: 0 }) }
+        groups[g].len += 1
+        groups[g].key += s.items[i].key
+        s.group[i] = g
+    }
+    let start = from
+    for g in 0..groups.len() {
+        if groups[g].cluster is .Some(c) { s.slot[c] = 0 }
+        groups[g].start = start
+        start += groups[g].len
+        groups[g].key = groups[g].key / groups[g].len.to_f32()
+        groups[g].len = 0
+    }
+    for i in from..to {
+        let g = s.group[i]
+        s.work[groups[g].start + groups[g].len] = s.items[i]
+        groups[g].len += 1
+    }
+    for i in from..to { s.items[i] = s.work[i] }
+    for g in groups { if g.cluster is .Some(_) { s.sort_range(g.start, g.start + g.len, depth + 1, r, nest) } }
+    groups.sort_by { a, b => order(a.key, b.key) }
+    if s.rank.len() > 0 { s.rank_clusters(mut groups) }
+    let at = from
+    for g in groups {
+        for i in 0..g.len { s.work[at + i] = s.items[g.start + i] }
+        at += g.len
+    }
+    for i in from..to { s.items[i] = s.work[i] }
+}
+
+/// Lets the clusters among `groups` trade places until they follow their rank.
+priv fn Sorter.rank_clusters(s: Sorter, mut groups: Vec<Group>) {
+    let places = [i for i in 0..groups.len() if groups[i].cluster is .Some(_)]
+    if places.len() < 2 { return }
+    let clusters = [groups[i] for i in places]
+    let rank = s.rank.clone()
+    clusters.sort_by { a, b => order(rank[a.cluster ?? 0], rank[b.cluster ?? 0]) }
+    for i in 0..places.len() { groups[places[i]] = clusters[i] }
+}
+
+/// Puts sibling clusters in one order on every layer, that of most layers. Otherwise two of them
+/// could swap from one layer to the next, and their frames would overlap wherever they are placed.
+priv fn Sorter.align(mut s: Sorter, mut layers: Vec<Vec<u64>>, r: Ranks, nest: Nest) {
+    let n = nest.chains.len()
+    if n < 2 { return }
+    // For two siblings `a < b`, on how many more layers `a` is first than `b`.
+    let lead: Map<u64, i64> = Map.new()
+    let pairs: Vec<u64> = []
+    let sum: Vec<f32> = Vec.filled(n, 0.0)
+    let count: Vec<u64> = Vec.filled(n, 0)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let found: Vec<u64> = []
+    for layer in layers {
+        for i in 0..layer.len() {
+            let .Some(inner) = r.points[layer[i]].cluster else { continue }
+            for c in nest.chains[inner] {
+                if !seen[c] { seen[c] = true; found.push(c) }
+                sum[c] += i.to_f32() / layer.len().to_f32()
+                count[c] += 1
+            }
+        }
+        for i in 0..found.len() {
+            for j in i + 1..found.len() {
+                let (a, b) = (found[i], found[j])
+                if nest.parent(a) != nest.parent(b) { continue }
+                let key = std.num.min(a, b) * n + std.num.max(a, b)
+                if !lead.contains(key) { pairs.push(key) }
+                lead.insert(key, (lead.lookup(key) ?? 0) + (if a < b { 1 } else { -1 }))
+            }
+        }
+        for c in found { seen[c] = false }
+        found.clear()
+    }
+    // A cluster stands after as many siblings as are before it on most layers. Its mean place
+    // decides between equals.
+    s.rank = [0.5 * sum[c] / std.num.max(count[c], 1).to_f32() for c in 0..n]
+    let behind: Vec<f32> = Vec.filled(n, 0.0)
+    for key in pairs {
+        let v = lead.lookup(key) ?? 0
+        let way: f32 = if v > 0 { 1.0 } else if v < 0 { -1.0 } else { 0.0 }
+        behind[key / n] -= way
+        behind[key % n] += way
+    }
+    for c in 0..n { s.rank[c] = behind[c] + s.rank[c] }
+    for layer in mut layers { s.regroup(mut layer, r, nest) }
+    s.rank = []
+}
+
+fn Nest.parent(n: Nest, c: u64) -> Option<u64> {
+    let chain = n.chains[c]
+    if chain.len() > 1 { .Some(chain[chain.len() - 2]) } else { .None }
+}

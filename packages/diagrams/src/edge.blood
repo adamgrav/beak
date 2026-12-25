@@ -1,0 +1,252 @@
+/// Edges between nodes: their lines, the heads at their ends and their labels.
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+enum LineKind { Solid, Dotted, Thick, Hidden }
+
+@derive(Copy, Eq, Show)
+enum Head {
+    None, Arrow, Circle, Cross, Triangle, FullDiamond, Diamond
+    /// How many there are of something, as crow's feet.
+    One, MaybeOne, Many, MaybeMany
+    /// A circle with a cross, for what a requirement contains.
+    Contains
+}
+
+struct Edge {
+    from: u64
+    to: u64
+    label: Option<str> = .None
+    line: LineKind = .Solid
+    start: Head = .None
+    end: Head = .None
+    /// How many ranks it spans at least.
+    ranks: u64 = 1
+    style: EdgeStyle = EdgeStyle {}
+    /// The clusters at whose frames it starts and ends, for one that the source ties to them. Then
+    /// `from` or `to` is a node inside.
+    stops: [Option<u64>; 2] = [.None, .None]
+}
+
+/// How long an arrowhead is, besides the width of its line.
+priv const ARROW: f32 = 7.0
+
+/// How far before the tip the line ends.
+fn Head.inset(h: Head) -> f32 {
+    match h {
+        .Arrow => ARROW * 0.7
+        .Circle => 8.0
+        .Cross => 4.0
+        .Triangle => 10.0
+        .Contains | .FullDiamond | .Diamond => 12.0
+        _ => 0.0
+    }
+}
+
+/// The room that a label takes on its edge.
+fn label_room(t: Text) -> Size { size(t.size.w + 12.0, t.size.h + 6.0) }
+
+/// The colour and the width of a line.
+priv fn Edge.pen(e: Edge, look: Look) -> (Color, f32) {
+    let color = look.line
+    if e.style.stroke is .Some(c) { color = tinted_stroke(look.line, c, look.node_fill.lightness() < 0.5) }
+    (color, e.style.width ?? (if e.line == .Thick { 2.75 } else { 1.5 }))
+}
+
+/// Draws all edges with their labels. `backs` is the colour behind each label, and `titles` are
+/// the boxes of the titles of clusters. Lines break where labels and titles stand.
+fn Canvas.edges(mut c: Canvas, r: Router, edges: Vec<Edge>, labels: Vec<Option<Text>>, backs: Vec<Color>, titles: Vec<Rect>, look: Look) {
+    let routes: Vec<Option<Route>> = []
+    // Where each label goes, and after the titles every box that lines break at.
+    let places: Vec<Option<Rect>> = []
+    let boxes: Vec<Rect> = titles.clone()
+    let owner: Vec<Option<u64>> = [.None for _ in titles]
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let route: Option<Route> = .None
+        let at: Option<Pt> = .None
+        if r.placed.paths[i].len() > 1 {
+            let way = r.route(i, e.start.inset(), e.end.inset())
+            at = way.label
+            route = .Some(way)
+        } else if e.line != .Hidden {
+            if r.placed.loops[i] is .Some(slot) { if labels[i] is .Some(t) {
+                at = .Some(slot.label_center(r.screen(r.placed.centers[e.from]), r.screen_size(r.sizes[e.from]), label_room(t)))
+            } }
+        }
+        let place: Option<Rect> = .None
+        if at is .Some(p) { if labels[i] is .Some(t) {
+            place = .Some(label_room(t).around(p))
+            boxes.push(label_room(t).around(p))
+            owner.push(.Some(i))
+        } }
+        routes.push(route)
+        places.push(place)
+    }
+    let near = grid_of(boxes)
+    let font = look.small()
+    let ink = look.text.faded(0.86)
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if routes[i] is .Some(route) {
+            c.route(e, route, places[i], near, owner, i, look)
+            if places[i] is .Some(b) { if labels[i] is .Some(t) {
+                // A chip a shade off what is behind it, which also covers a border there.
+                c.fill(rounded(b.grown(-1.0), 4.0), over(look.text.alpha(0.05), backs[i]))
+                c.label(t, b.center(), font, ink, .Center)
+            } }
+        } else if e.line != .Hidden {
+            if r.placed.loops[i] is .Some(slot) {
+                c.self_loop(r, e, slot, look)
+                if places[i] is .Some(b) { if labels[i] is .Some(t) { c.label(t, b.center(), font, ink, .Center) } }
+            }
+        }
+    }
+}
+
+/// Draws the line of edge `i` around its own label and the boxes in its way.
+priv fn Canvas.route(mut c: Canvas, e: Edge, route: Route, own: Option<Rect>, near: Grid, owner: Vec<Option<u64>>, i: u64, look: Look) {
+    let around = NO_RECT
+    for p in route.curve { around.add(p, 0.0) }
+    let runs: Vec<Vec<Pt>> = [route.curve.clone()]
+    if own is .Some(b) { if around.touches(b) { runs = cut_out(route.curve, b) } }
+    let hits = near.near(around)
+    hits.sort()
+    for k in hits {
+        if owner[k] == .Some(i) { continue }
+        let rest: Vec<Vec<Pt>> = []
+        for run in runs { for part in cut_out(run, near.boxes[k]) { rest.push(part.clone()) } }
+        runs = rest
+    }
+    c.connect(e, runs, route.start, route.start_way, route.end, route.end_way, look)
+}
+
+/// Draws the runs of a line, and its heads with their tips at `start` and `end`.
+fn Canvas.connect(mut c: Canvas, e: Edge, runs: Vec<Vec<Pt>>, start: Pt, start_way: Pt, end: Pt, end_way: Pt, look: Look) {
+    if e.line == .Hidden { return }
+    let (color, width) = e.pen(look)
+    for run in runs { if e.line == .Dotted { c.dashed(run, width, color, 3.0, 3.0) } else { c.line(run.clone(), width, color) } }
+    c.edge_head(e.end, end, end_way, width, color, look)
+    c.edge_head(e.start, start, start_way, width, color, look)
+}
+
+/// Draws a head with its tip at `tip`, pointing along `d`.
+priv fn Canvas.edge_head(mut c: Canvas, h: Head, tip: Pt, d: Pt, width: f32, color: Color, look: Look) {
+    match h {
+        .None => {}
+        .Arrow => { c.fill(arrowhead(tip, d, ARROW + width, 5.0 + width * 1.6), color) }
+        .Triangle => { c.shape(arrowhead(tip, d, 10.0, 9.0), look.node_fill, color, width) }
+        .FullDiamond => { c.fill(diamond_head(tip, d, 12.0, 8.0), color) }
+        .Diamond => { c.shape(diamond_head(tip, d, 12.0, 8.0), look.node_fill, color, width) }
+        .Circle => { c.shape(ellipse(before_tip(tip, d, 4.0), 4.0, 4.0), look.node_fill, color, width) }
+        .Contains => {
+            let m = before_tip(tip, d, 6.0)
+            c.shape(ellipse(m, 6.0, 6.0), look.node_fill, color, width)
+            c.line([tip, before_tip(tip, d, 12.0)], width, color)
+            c.cross_bar(m, d, width, color)
+        }
+        .Cross => {
+            let m = before_tip(tip, d, 4.0)
+            let k: f32 = 3.5 / 1.4142135
+            let (ax, ay) = ((d.x + d.y) * k, (d.y - d.x) * k)
+            let (bx, by) = ((d.x - d.y) * k, (d.y + d.x) * k)
+            c.line([m.shift(-ax, -ay), m.shift(ax, ay)], width, color)
+            c.line([m.shift(-bx, -by), m.shift(bx, by)], width, color)
+        }
+        .One | .MaybeOne | .Many | .MaybeMany => {
+            // The most is next to the node, a foot or a bar, and the least behind it.
+            let many = h == .Many || h == .MaybeMany
+            if many {
+                let heel = before_tip(tip, d, 12.0)
+                c.line([heel, tip.shift(-d.y * 6.5, d.x * 6.5)], width, color)
+                c.line([heel, tip.shift(d.y * 6.5, -d.x * 6.5)], width, color)
+            } else {
+                c.cross_bar(before_tip(tip, d, 5.0), d, width, color)
+            }
+            let inner: f32 = if many { 16.0 } else { 10.0 }
+            if h == .One || h == .Many {
+                c.cross_bar(before_tip(tip, d, inner), d, width, color)
+            } else {
+                c.shape(ellipse(before_tip(tip, d, inner + 4.0), 4.0, 4.0), look.surface, color, width)
+            }
+        }
+    }
+}
+
+priv fn before_tip(tip: Pt, d: Pt, by: f32) -> Pt { pt(tip.x - d.x * by, tip.y - d.y * by) }
+
+/// A short line across the direction `d`.
+priv fn Canvas.cross_bar(mut c: Canvas, at: Pt, d: Pt, width: f32, color: Color) {
+    c.line([at.shift(-d.y * 6.0, d.x * 6.0), at.shift(d.y * 6.0, -d.x * 6.0)], width, color)
+}
+
+/// A place beside a node, `out` away from it and `along` its side.
+priv fn beside(s: Side, c: Pt, node: Size, out: f32, along: f32) -> Pt {
+    match s {
+        .Right => pt(c.x + node.w / 2.0 + out, c.y + along)
+        .Left => pt(c.x - node.w / 2.0 - out, c.y + along)
+        .Bottom => pt(c.x + along, c.y + node.h / 2.0 + out)
+        .Top => pt(c.x + along, c.y - node.h / 2.0 - out)
+    }
+}
+
+/// Draws an edge from a node to itself.
+priv fn Canvas.self_loop(mut c: Canvas, r: Router, e: Edge, slot: LoopSlot, look: Look) {
+    let mid = r.screen(r.placed.centers[e.from])
+    let node = r.screen_size(r.sizes[e.from])
+    let side = slot.side
+    let span = side.loop_span(node)
+    let a = r.side_point(e.from, side, -span)
+    let b = r.side_point(e.from, side, span)
+    if slot.offset == 0.0 {
+        let (p, q) = (beside(side, mid, node, 18.0, -span - 4.0), beside(side, mid, node, 18.0, span + 4.0))
+        let (da, db) = (unit(p, a), unit(q, b))
+        let line = [before_tip(a, da, e.start.inset()), p, beside(side, mid, node, 26.0, 0.0), q, before_tip(b, db, e.end.inset())]
+        c.connect(e, [smooth(line)], a, da, b, db, look)
+        return
+    }
+    // One further out goes around the loops inside it with round corners.
+    let rail = slot.rail
+    let tip = slot.offset + 26.0
+    let round = rail.min(12.0).min((tip - 14.0).max(0.0))
+    let flat = (tip - round).min(22.0)
+    let (k0, k1) = (beside(side, mid, node, 14.0, -rail), beside(side, mid, node, 14.0, rail))
+    let (f0, f1) = (beside(side, mid, node, flat, -rail), beside(side, mid, node, flat, rail))
+    let (t0, t1) = (beside(side, mid, node, tip - round, -rail), beside(side, mid, node, tip - round, rail))
+    let top = beside(side, mid, node, tip, 0.0)
+    let (da, db) = (unit(k0, a), unit(k1, b))
+    let (start, end) = (before_tip(a, da, e.start.inset()), before_tip(b, db, e.end.inset()))
+    let line: Vec<Pt> = [start]
+    push_bezier(mut line, start, k0, k0, f0, 4.0, 2.0, 48.0)
+    if tip - round > flat { line.push(t0) }
+    push_bezier(mut line, t0, beside(side, mid, node, tip, -rail), beside(side, mid, node, tip, -round), top, 4.0, 2.0, 48.0)
+    push_bezier(mut line, top, beside(side, mid, node, tip, round), beside(side, mid, node, tip, rail), t1, 4.0, 2.0, 48.0)
+    if tip - round > flat { line.push(f1) }
+    push_bezier(mut line, f1, k1, k1, end, 4.0, 2.0, 48.0)
+    c.connect(e, [line], a, da, b, db, look)
+}
+
+/// The point on the outline of node `v`, `along` its side from the middle, on screen.
+priv fn Router.side_point(r: Router, v: u64, s: Side, along: f32) -> Pt {
+    let mid = r.screen(r.centers[v])
+    let node = r.screen_size(r.sizes[v])
+    let level = s.is_level()
+    let way: f32 = if s == .Right || s == .Bottom { 1.0 } else { -1.0 }
+    let at = (if level { mid.y } else { mid.x }) + along
+    let line = r.outlines[v]
+    let best: Option<f32> = .None
+    for i in 0..line.len() {
+        // Turned so that `x` goes along the side and `y` out of it.
+        let (a, b) = (r.screen(line[i]), r.screen(line[(i + 1) % line.len()]))
+        if level {
+            a = pt(a.y, a.x)
+            b = pt(b.y, b.x)
+        }
+        if (a.x - at) * (b.x - at) > 0.0 || (a.x - b.x).abs() < 0.0001 { continue }
+        let out = a.y + (b.y - a.y) * (at - a.x) / (b.x - a.x)
+        if best is .Some(other) { if (out - other) * way <= 0.0 { continue } }
+        best = .Some(out)
+    }
+    let out = best ?? (if level { mid.x + way * node.w / 2.0 } else { mid.y + way * node.h / 2.0 })
+    if level { pt(out, at) } else { pt(at, out) }
+}

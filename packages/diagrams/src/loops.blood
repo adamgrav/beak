@@ -1,0 +1,246 @@
+/// Edges from a node to itself: each leaves on the emptiest side of its node, and the room it
+/// needs is kept free.
+namespace diagrams
+
+/// A side of a node on screen.
+@derive(Copy, Eq, Show)
+enum Side { Right, Left, Top, Bottom }
+
+/// Where a loop leaves its node.
+@derive(Copy)
+struct LoopSlot {
+    side: Side
+    /// How far from the node its curve begins: 0 for the first on a side.
+    offset: f32
+    /// How far the loop reaches to both sides of the middle, when it is not the first.
+    rail: f32
+}
+
+/// How far a loop with a label, and one without, comes out of its node.
+priv const LOOP_OUT: f32 = 28.0
+priv const LOOP_CURVE: f32 = 26.0
+priv const LOOP_GAP: f32 = 10.0
+priv const RAIL_GAP: f32 = 8.0
+priv const LABEL_CLEAR: f32 = 4.0
+
+fn Side.is_level(s: Side) -> bool { s == .Right || s == .Left }
+
+priv fn Side.number(s: Side) -> u64 { match s { .Right => 0, .Left => 1, .Top => 2, .Bottom => 3 } }
+
+/// The side in the axes of the layout: before or after along the rank (0, 2), or above or below (1, 3).
+priv fn Side.face(s: Side, across: bool) -> u64 {
+    match s {
+        .Left => if across { 1 } else { 0 }
+        .Top => if across { 0 } else { 1 }
+        .Right => if across { 3 } else { 2 }
+        .Bottom => if across { 2 } else { 3 }
+    }
+}
+
+priv fn Side.label_gap(s: Side) -> f32 { if s.is_level() { 30.0 } else { 28.0 } }
+
+/// Half the distance between the two ends of a loop on a node of this size.
+fn Side.loop_span(s: Side, node: Size) -> f32 { if s.is_level() { node.h / 4.0 } else { (node.w / 4.0).min(18.0) } }
+
+/// The middle of the label of a loop, on screen.
+fn LoopSlot.label_center(s: LoopSlot, c: Pt, node: Size, label: Size) -> Pt {
+    let gap = s.side.label_gap()
+    match s.side {
+        .Right => pt(c.x + node.w / 2.0 + s.offset + gap + label.w / 2.0, c.y)
+        .Left => pt(c.x - node.w / 2.0 - s.offset - gap - label.w / 2.0, c.y)
+        .Bottom => pt(c.x, c.y + node.h / 2.0 + s.offset + gap + label.h / 2.0)
+        .Top => pt(c.x, c.y - node.h / 2.0 - s.offset - gap - label.h / 2.0)
+    }
+}
+
+/// A loop being placed. `label` is its size on screen, and `curve` how far it reaches sideways.
+@derive(Copy)
+priv struct Loop { edge: u64, side: Side, label: Option<Size>, offset: f32, rail: f32, curve: f32 }
+
+/// How far the label reaches out of the node, and to both sides.
+priv fn Loop.label_out(l: Loop) -> f32 {
+    let .Some(s) = l.label else { return 0.0 }
+    if l.side.is_level() { s.w } else { s.h }
+}
+
+priv fn Loop.label_half(l: Loop) -> f32 {
+    let .Some(s) = l.label else { return 0.0 }
+    (if l.side.is_level() { s.h } else { s.w }) / 2.0
+}
+
+/// How far the loop comes out of the node with its label.
+priv fn Loop.reach(l: Loop) -> f32 {
+    l.offset + (if l.label is .Some(_) { l.side.label_gap() + l.label_out() } else { LOOP_OUT })
+}
+
+/// How far it reaches to both sides.
+priv fn Loop.half(l: Loop) -> f32 { l.curve.max(l.label_half()) }
+
+/// The box of the curve around the middle of a node.
+priv fn Loop.curve_box(l: Loop, node: Size) -> Rect { l.side.box(node, 0.0, l.offset + LOOP_CURVE, l.curve) }
+
+priv fn Loop.label_box(l: Loop, node: Size) -> Option<Rect> {
+    if l.label is .None { return .None }
+    let from = l.offset + l.side.label_gap()
+    .Some(l.side.box(node, from, from + l.label_out(), l.label_half()))
+}
+
+/// A box beside a node, `from` to `to` out of it and `half` to both sides.
+priv fn Side.box(s: Side, node: Size, from: f32, to: f32, half: f32) -> Rect {
+    let (w, h) = (node.w / 2.0, node.h / 2.0)
+    match s {
+        .Right => Rect { x0: w + from, y0: -half, x1: w + to, y1: half }
+        .Left => Rect { x0: -w - to, y0: -half, x1: -w - from, y1: half }
+        .Bottom => Rect { x0: -half, y0: h + from, x1: half, y1: h + to }
+        .Top => Rect { x0: -half, y0: -h - to, x1: half, y1: -h - from }
+    }
+}
+
+priv fn too_close(a: Rect, b: Rect) -> bool { a.meets(b.grown(LABEL_CLEAR - 0.001)) }
+
+/// How far `r` has to move out on side `s` to be clear of `other`.
+priv fn Side.shift_past(s: Side, r: Rect, other: Rect) -> f32 {
+    match s {
+        .Right => other.x1 + LABEL_CLEAR - r.x0
+        .Left => r.x1 - (other.x0 - LABEL_CLEAR)
+        .Bottom => other.y1 + LABEL_CLEAR - r.y0
+        .Top => r.y1 - (other.y0 - LABEL_CLEAR)
+    }
+}
+
+/// Moves the loops of a node out until their curves and labels are clear of each other.
+priv fn relax(mut all: Vec<Loop>, node: Size) {
+    for _ in 0..std.num.min(all.len() * 4 + 8, 64) {
+        let changed = false
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                let (a, b) = (all[i], all[j])
+                if a.side == b.side {
+                    if b.offset < a.reach() + LOOP_GAP - 0.001 {
+                        b.offset = a.reach() + LOOP_GAP
+                        changed = true
+                    }
+                } else if a.side.is_level() != b.side.is_level() {
+                    if a.label_box(node) is .Some(p) { if b.label_box(node) is .Some(q) { if too_close(p, q) {
+                        let (da, db) = (a.side.shift_past(p, q), b.side.shift_past(q, p))
+                        if da < db { a.offset += da } else { b.offset += db }
+                        changed = true
+                    } } }
+                    if b.label_box(node) is .Some(q) { if too_close(a.curve_box(node), q) {
+                        b.offset += b.side.shift_past(q, a.curve_box(node))
+                        changed = true
+                    } }
+                    if a.label_box(node) is .Some(p) { if too_close(p, b.curve_box(node)) {
+                        a.offset += a.side.shift_past(p, b.curve_box(node))
+                        changed = true
+                    } }
+                }
+                all[i] = a
+                all[j] = b
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// How many edges end on each side of each node, in the axes of the layout.
+priv fn Graph.ports(g: Graph, r: Ranks) -> Vec<[u64; 4]> {
+    let out: Vec<[u64; 4]> = Vec.filled(g.sizes.len(), [0, 0, 0, 0])
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from == e.to || e.hidden { continue }
+        let (first, last): (u64, u64) = if r.flipped[i] { (1, 3) } else { (3, 1) }
+        if !e.on_cluster[0] { out[e.from][first] += 1 }
+        if !e.on_cluster[1] { out[e.to][last] += 1 }
+    }
+    out
+}
+
+/// A place for each loop, and the room that they need around each node, before and after it along
+/// its rank and above and below: `[before, above, after, below]`. Both are empty without loops.
+fn Graph.place_loops(g: Graph, r: Ranks, nest: Nest, layers: Vec<Vec<u64>>) -> (Vec<Option<LoopSlot>>, Vec<[f32; 4]>) {
+    let slots: Vec<Option<LoopSlot>> = Vec.filled(g.edges.len(), .None)
+    let n = g.sizes.len()
+    let of: Vec<Vec<Loop>> = Vec.filled(n, [])
+    let any = false
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from != e.to || e.hidden { continue }
+        any = true
+        let label: Option<Size> = .None
+        if e.label is .Some(s) { label = .Some(g.screen_size(s)) }
+        of[e.from].push(Loop { edge: i, side: .Right, label, offset: 0.0, rail: 0.0, curve: 0.0 })
+    }
+    if !any { return (slots, []) }
+
+    let ports = g.ports(r)
+    let pads: Vec<[f32; 4]> = Vec.filled(n, [0.0, 0.0, 0.0, 0.0])
+    for v in 0..n {
+        if of[v].is_empty() { continue }
+        let node = g.screen_size(g.sizes[v])
+        let crowded = g.crowded(v, r, nest, layers)
+        for i in 0..of[v].len() {
+            let l = of[v][i]
+            l.side = g.free_side(of[v], i, ports[v], crowded)
+            // The last one on the same side.
+            let inner: Option<Loop> = .None
+            for k in 0..i { if of[v][k].side == l.side { inner = .Some(of[v][k]) } }
+            let span = l.side.loop_span(node)
+            if inner is .Some(o) {
+                l.offset = o.reach() + LOOP_GAP
+                l.rail = o.half() + RAIL_GAP
+                l.curve = l.rail
+            } else {
+                l.rail = span + 4.0
+                l.curve = span + 5.0
+            }
+            of[v][i] = l
+        }
+        if of[v].len() > 1 { relax(mut of[v], node) }
+        for l in of[v] {
+            let over = (l.half() - (if l.side.is_level() { node.h } else { node.w }) / 2.0).max(0.0)
+            let face = l.side.face(g.across)
+            pads[v][face] = pads[v][face].max(l.reach())
+            pads[v][(face + 1) % 4] = pads[v][(face + 1) % 4].max(over)
+            pads[v][(face + 3) % 4] = pads[v][(face + 3) % 4].max(over)
+            slots[l.edge] = .Some(LoopSlot { side: l.side, offset: l.offset, rail: l.rail })
+        }
+    }
+    (slots, pads)
+}
+
+/// Whether something is near each side of a node: a neighbour, another rank or a title.
+priv fn Graph.crowded(g: Graph, v: u64, r: Ranks, nest: Nest, layers: Vec<Vec<u64>>) -> [bool; 4] {
+    let (lead_w, lead_h) = (false, false)
+    if g.cluster_of[v] is .Some(inner) {
+        for c in nest.chains[inner] {
+            if g.clusters[c].lead.w > 0.0 { lead_w = true }
+            if g.clusters[c].lead.h > 0.0 { lead_h = true }
+        }
+    }
+    let k = r.points[v].rank
+    let layer = layers[k]
+    [layer[0] != v || lead_w, k > 0 || lead_h, layer[layer.len() - 1] != v, k + 1 < r.count]
+}
+
+/// The side for loop `i`: the one with the fewest edges, then the fewest loops, then with room.
+priv fn Graph.free_side(g: Graph, all: Vec<Loop>, i: u64, ports: [u64; 4], crowded: [bool; 4]) -> Side {
+    let sides: [Side; 4] = if g.across && g.flip { [.Left, .Right, .Top, .Bottom] } else { [.Right, .Left, .Top, .Bottom] }
+    let best: Side = sides[0]
+    let least: Option<(u64, u64, bool)> = .None
+    for s in sides {
+        let face = s.face(g.across)
+        let loops: u64 = 0
+        for k in 0..i { if all[k].side == s { loops += 1 } }
+        let cost = (ports[face], loops, crowded[face])
+        let better = true
+        if least is .Some(l) {
+            better = cost.0 < l.0 || (cost.0 == l.0 && (cost.1 < l.1 || (cost.1 == l.1 && !cost.2 && l.2)))
+        }
+        if better {
+            least = .Some(cost)
+            best = s
+        }
+    }
+    best
+}

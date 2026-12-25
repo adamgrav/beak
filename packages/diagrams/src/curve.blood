@@ -1,0 +1,120 @@
+/// The curves of edges, which run down the `y` axis and bend sideways.
+namespace diagrams
+
+/// A stretch of an edge from `a` to `b`, leaving and arriving with the given slopes `dx/dy`.
+@derive(Copy)
+struct Bend { a: Pt, b: Pt, leave: f32 = 0.0, arrive: f32 = 0.0 }
+
+/// The points between which the curve of a bend is drawn, and in how many steps.
+@derive(Copy)
+priv struct Controls { c1: Pt, c2: Pt, steps: u64 }
+
+/// `None` when the bend is a straight line.
+priv fn Bend.controls(s: Bend) -> Option<Controls> {
+    let Bend { a, b, .. } = s
+    let dy = b.y - a.y
+    let c1 = pt(a.x, a.y + dy * 0.5)
+    let c2 = pt(b.x, b.y - dy * 0.5)
+    if s.leave != 0.0 || s.arrive != 0.0 {
+        c1 = pt(a.x + s.leave * dy / 3.0, a.y + dy / 3.0)
+        c2 = pt(b.x - s.arrive * dy / 3.0, b.y - dy / 3.0)
+    } else if (b.x - a.x).abs() < 0.25 {
+        return .None
+    }
+    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b)
+    .Some(Controls { c1, c2, steps: clamp((len / 3.0).ceil(), 8.0, 96.0).to_u64() })
+}
+
+/// Appends the points of the curve after its start.
+fn Bend.push(s: Bend, mut out: Vec<Pt>) {
+    let .Some(c) = s.controls() else { out.push(s.b); return }
+    for k in 1..=c.steps { out.push(bezier(s.a, c.c1, c.c2, s.b, k.to_f32() / c.steps.to_f32())) }
+}
+
+/// Points along the curve, less than 3 apart, with both ends.
+fn Bend.samples(s: Bend) -> Vec<Pt> {
+    let line: Vec<Pt> = [s.a]
+    s.push(mut line)
+    let out: Vec<Pt> = []
+    for i in 1..line.len() {
+        let steps = (dist(line[i - 1], line[i]) / 3.0).ceil().max(1.0).to_u64()
+        for k in 0..steps { out.push(lerp(line[i - 1], line[i], k.to_f32() / steps.to_f32())) }
+    }
+    out.push(s.b)
+    out
+}
+
+/// The slopes `dx/dy` at each of `anchors` that make a smooth curve without waves: 0 at the ends
+/// and wherever the edge turns back.
+fn slopes_of(anchors: Vec<Pt>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(anchors.len(), 0.0)
+    for k in 1..anchors.len() - 1 {
+        let (p, q, r) = (anchors[k - 1], anchors[k], anchors[k + 1])
+        let (d0, d1) = (slope(p, q), slope(q, r))
+        if (q.y - p.y) * (r.y - q.y) > 0.0 && d0 * d1 > 0.0 {
+            let (h0, h1) = ((q.y - p.y).abs(), (r.y - q.y).abs())
+            let (w0, w1) = (2.0 * h1 + h0, h1 + 2.0 * h0)
+            out[k] = (w0 + w1) / (w0 / d0 + w1 / d1)
+        }
+    }
+    out
+}
+
+priv fn slope(a: Pt, b: Pt) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    if dx.abs() < 0.25 || dy.abs() < 0.0001 { 0.0 } else { dx / dy }
+}
+
+/// Where a line crosses the height `y`.
+fn crossing_at(line: Vec<Pt>, y: f32) -> Option<f32> {
+    for i in 1..line.len() {
+        let (a, b) = (line[i - 1], line[i])
+        if (a.y - y) * (b.y - y) > 0.0 || (a.y - b.y).abs() < 0.00001 { continue }
+        return .Some(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
+    }
+    .None
+}
+
+/// How far `p` is from the line from `a` to `b`.
+fn line_distance(p: Pt, a: Pt, b: Pt) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let l = dx * dx + dy * dy
+    let t: f32 = if l < 0.000001 { 0.0 } else { clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l, 0.0, 1.0) }
+    dist(p, pt(a.x + dx * t, a.y + dy * t))
+}
+
+/// The parts of a line outside of `r`.
+fn cut_out(line: Vec<Pt>, r: Rect) -> Vec<Vec<Pt>> {
+    let out: Vec<Vec<Pt>> = []
+    let run: Vec<Pt> = []
+    for i in 1..line.len() {
+        let (a, b) = (line[i - 1], line[i])
+        if run.is_empty() { run.push(a) }
+        let .Some((t0, t1)) = within_rect(a, b, r) else { run.push(b); continue }
+        if t0 > 0.0 { run.push(lerp(a, b, t0)) }
+        if run.len() > 1 { out.push(std.mem.take(mut run)) } else { run.clear() }
+        if t1 < 1.0 {
+            run.push(lerp(a, b, t1))
+            run.push(b)
+        }
+    }
+    if run.len() > 1 { out.push(run) }
+    out
+}
+
+/// The part of the line from `a` to `b` inside of `r`, from 0 to 1.
+priv fn within_rect(a: Pt, b: Pt, r: Rect) -> Option<(f32, f32)> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let (t0, t1): (f32, f32) = (0.0, 1.0)
+    let sides: [Pt; 4] = [pt(-dx, a.x - r.x0), pt(dx, r.x1 - a.x), pt(-dy, a.y - r.y0), pt(dy, r.y1 - a.y)]
+    for s in sides {
+        if s.x.abs() < 0.000000001 {
+            if s.y < 0.0 { return .None }
+        } else if s.x < 0.0 {
+            t0 = t0.max(s.y / s.x)
+        } else {
+            t1 = t1.min(s.y / s.x)
+        }
+    }
+    if t0 < t1 { .Some((t0, t1)) } else { .None }
+}

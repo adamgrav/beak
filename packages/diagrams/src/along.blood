@@ -1,0 +1,105 @@
+/// The third step of the layout: where each point lies along its rank.
+namespace diagrams
+
+/// How often all ranks are pulled toward their neighbours.
+priv const PULLS: u64 = 24
+
+/// Packs every rank, then pulls the points toward their neighbours on the ranks around.
+fn Placing.set_along(mut p: Placing, g: Graph, r: Ranks, nest: Nest, sp: Spacing) {
+    p.x = Vec.filled(r.points.len(), 0.0)
+    p.gaps = [p.gaps_of(layer, g, r, nest, sp) for layer in p.layers]
+    for k in 0..r.count {
+        let at: f32 = 0.0
+        for i in 0..p.layers[k].len() {
+            if i > 0 { at += p.gaps[k][i - 1] }
+            p.x[p.layers[k][i]] = at
+        }
+    }
+    let s = Solver { aims: [], weights: [], blocks: [] }
+    for pull in 0..PULLS {
+        for step in 0..r.count {
+            let k = if pull % 2 == 0 { step } else { r.count - 1 - step }
+            s.aims.clear()
+            s.weights.clear()
+            for v in p.layers[k] {
+                let sum: f32 = 0.0
+                let count: u64 = 0
+                if pull % 3 != 1 {
+                    for u in r.before[v] { sum += p.x[u] }
+                    count += r.before[v].len()
+                }
+                if pull % 3 != 0 {
+                    for u in r.after[v] { sum += p.x[u] }
+                    count += r.after[v].len()
+                }
+                let n = count.to_f32()
+                s.aims.push(if count == 0 { p.x[v] } else { sum / n })
+                // Long edges are straighter when their points pull harder than nodes.
+                s.weights.push(if count == 0 { 0.1 } else if r.points[v].edge is .Some(_) { 4.0 * n } else { n })
+            }
+            p.settle(k, mut s)
+        }
+    }
+}
+
+/// Moves the points of a rank as little as possible until none are too close.
+fn Placing.spread(mut p: Placing, k: u64, mut s: Solver) {
+    s.aims.clear()
+    s.weights.clear()
+    for v in p.layers[k] {
+        s.aims.push(p.x[v])
+        s.weights.push(1.0)
+    }
+    p.settle(k, mut s)
+}
+
+/// The least distances between neighbours on a rank, with room for borders between them.
+priv fn Placing.gaps_of(p: Placing, layer: Vec<u64>, g: Graph, r: Ranks, nest: Nest, sp: Spacing) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 1..layer.len() {
+        let (a, b) = (layer[i - 1], layer[i])
+        let (ca, cb) = (r.points[a].cluster, r.points[b].cluster)
+        let gap = if r.is_drawn(a) && r.is_drawn(b) { sp.node } else { sp.node / 2.0 }
+        let shared = nest.shared(ca, cb)
+        let closing = (nest.depth(ca) - shared).to_f32() * sp.cluster
+        let opening: f32 = 0.0
+        if cb is .Some(c) { for d in shared..nest.depth(cb) { opening += sp.cluster + g.clusters[nest.chains[c][d]].lead.w } }
+        out.push((r.points[a].size.w + r.points[b].size.w) / 2.0 + p.pad(a)[2] + p.pad(b)[0] + gap + closing + opening)
+    }
+    out
+}
+
+/// Points that moved together, with their mean and weight.
+@derive(Copy)
+priv struct Block { mean: f32, weight: f32, count: u64 }
+
+/// Where the points of a rank want to be and how much, with room to work.
+struct Solver { aims: Vec<f32>, weights: Vec<f32>, blocks: Vec<Block> }
+
+/// Places a rank as close to its aims as the distances allow: neighbours that are too close form
+/// a block at the mean of what they want.
+priv fn Placing.settle(mut p: Placing, k: u64, mut s: Solver) {
+    s.blocks.clear()
+    let offset: f32 = 0.0
+    for i in 0..s.aims.len() {
+        if i > 0 { offset += p.gaps[k][i - 1] }
+        let b = Block { mean: s.aims[i] - offset, weight: s.weights[i], count: 1 }
+        while s.blocks.len() > 0 {
+            let last = s.blocks[s.blocks.len() - 1]
+            if last.mean <= b.mean { break }
+            s.blocks.truncate(s.blocks.len() - 1)
+            let weight = last.weight + b.weight
+            b = Block { mean: (last.mean * last.weight + b.mean * b.weight) / weight, weight, count: last.count + b.count }
+        }
+        s.blocks.push(b)
+    }
+    let i: u64 = 0
+    offset = 0.0
+    for b in s.blocks {
+        for _ in 0..b.count {
+            if i > 0 { offset += p.gaps[k][i - 1] }
+            p.x[p.layers[k][i]] = b.mean + offset
+            i += 1
+        }
+    }
+}
