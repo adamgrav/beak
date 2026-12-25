@@ -1,0 +1,175 @@
+/// Git graphs: commits, branches, merges and cherry-picks, with a lane for each branch. Commits
+/// without an `id` get no label, since the random hashes that Mermaid gives them say nothing.
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+enum Mark { Plain, Reverse, Highlight, Merge, Pick }
+
+struct Commit {
+    id: Option<str>
+    tag: Option<str>
+    mark: Mark
+    branch: u64
+    parents: Vec<u64>
+    /// The commit that a cherry-pick copies.
+    picked: Option<u64>
+}
+
+struct Branch { name: str, order: Option<f32> }
+
+@derive(Copy, Eq)
+enum Flow { Right, Down, Up }
+
+struct GitGraph { flow: Flow, branches: Vec<Branch>, commits: Vec<Commit> }
+
+/// A graph being read: the branch it is on, the last commit of each, and names to look up.
+priv struct History {
+    graph: GitGraph
+    on: u64 = 0
+    heads: Vec<Option<u64>>
+    branches: Map<str, u64>
+    commits: Map<str, u64>
+    /// The search in which each commit was last seen.
+    seen: Vec<u64>
+    searches: u64 = 0
+}
+
+fn read_git(s: Source, most: u64) -> GitGraph fails { Refusal } {
+    let way = trim(s.header.text)
+    while way.ends_with(":") { way = way[0..way.len - 1] }
+    let flow: Flow = match way { "TB" | "TD" => .Down, "BT" => .Up, _ => .Right }
+    let h = History {
+        graph: GitGraph { flow, branches: [Branch { name: "main", order: .None }], commits: [] }
+        heads: [.None], branches: Map.new(), commits: Map.new(), seen: []
+    }
+    h.branches.insert("main", 0)
+    let skipped = Skipped {}
+    for l in s.body {
+        for said in statements(l.text) {
+            let c = cut_space(said) ?? Cut { before: said, after: "" }
+            if h.graph.commits.len() + h.graph.branches.len() > most { fail .TooMany { limit: most, what: "items" } }
+            if !h.read(c.before, trim(c.after)) { skipped.add(l.number, said) }
+        }
+    }
+    if h.graph.commits.is_empty() { fail skipped.refusal() }
+    h.graph
+}
+
+/// Reads one statement. False when it is none that is known.
+priv fn History.read(mut h: History, command: str, rest: str) -> bool {
+    match command {
+        "commit" => {
+            let a = attributes(rest)
+            h.commit(value_of(a, "id"), value_of(a, "tag"), mark_of(a) ?? .Plain, .None, .None)
+        }
+        "branch" => {
+            let (name, more) = branch_name(rest)
+            if name.is_empty() || h.branches.contains(name) { return true }
+            let order: Option<f32> = .None
+            if value_of(attributes(more), "order") is .Some(v) { order = number(v) }
+            h.heads.push(h.heads[h.on])
+            h.on = h.graph.branches.len()
+            h.branches.insert(name.clone(), h.on)
+            h.graph.branches.push(Branch { name, order })
+        }
+        "checkout" | "switch" => {
+            let (name, _) = branch_name(rest)
+            if h.branches.lookup(name) is .Some(b) { h.on = b }
+        }
+        "merge" => {
+            let (name, more) = branch_name(rest)
+            let .Some(b) = h.branches.lookup(name) else { return true }
+            let .Some(theirs) = h.heads[b] else { return true }
+            if b == h.on { return true }
+            // Nothing to merge when this branch has theirs already.
+            if h.heads[h.on] is .Some(ours) { if h.reaches(ours, theirs) { return true } }
+            let a = attributes(more)
+            h.commit(value_of(a, "id"), value_of(a, "tag"), mark_of(a) ?? .Merge, .Some(theirs), .None)
+        }
+        "cherry-pick" => {
+            let a = attributes(rest)
+            let .Some(id) = value_of(a, "id") else { return true }
+            let .Some(from) = h.commits.lookup(id) else { return true }
+            if h.graph.commits[from].branch != h.on { h.commit(.None, value_of(a, "tag"), .Pick, .None, .Some(from)) }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// Adds a commit to the branch that `h` is on.
+priv fn History.commit(mut h: History, move id: Option<str>, move tag: Option<str>, mark: Mark, merged: Option<u64>, picked: Option<u64>) {
+    let i = h.graph.commits.len()
+    if id is .Some(name) { if !h.commits.contains(name) { h.commits.insert(name.clone(), i) } }
+    let parents: Vec<u64> = []
+    if h.heads[h.on] is .Some(p) { parents.push(p) }
+    if merged is .Some(p) { parents.push(p) }
+    h.graph.commits.push(Commit { id, tag, mark, branch: h.on, parents, picked })
+    h.seen.push(0)
+    h.heads[h.on] = .Some(i)
+}
+
+/// Whether `to` is `from` or comes before it.
+priv fn History.reaches(mut h: History, from: u64, to: u64) -> bool {
+    h.searches += 1
+    let left: Vec<u64> = [from]
+    let next: u64 = 0
+    while next < left.len() {
+        let i = left[next]
+        next += 1
+        if i == to { return true }
+        // Parents come before their children, so nothing older leads to `to`.
+        if i < to || h.seen[i] == h.searches { continue }
+        h.seen[i] = h.searches
+        for p in h.graph.commits[i].parents { left.push(p) }
+    }
+    false
+}
+
+/// A branch name, in quotes or bare, and what follows it.
+priv fn branch_name(text: str) -> (str, str) {
+    let s = trim(text)
+    if after(s, "\"") is .Some(r) { if cut(r, "\"") is .Some(c) { return (clean(c.before), c.after.to_owned()) } }
+    let c = cut_space(s) ?? Cut { before: s, after: "" }
+    (clean(c.before), c.after.to_owned())
+}
+
+priv struct Attribute { key: str, value: str }
+
+/// `key: value` pairs, the values in quotes or bare.
+priv fn attributes(s: str) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    let rest: view str = trim(s)
+    while cut(rest, ":") is .Some(c) {
+        let key: view str = trim(c.before)
+        if cut_last_space(key) is .Some(k) { key = k }
+        let value: view str = trim_start(c.after)
+        let next: view str = ""
+        if after(value, "\"") is .Some(r) {
+            let q = cut(r, "\"") ?? Cut { before: r, after: "" }
+            value = q.before
+            next = q.after
+        } else if cut_space(value) is .Some(q) {
+            value = q.before
+            next = q.after
+        }
+        out.push(Attribute { key: key.to_owned(), value: clean(value) })
+        rest = trim_start(next)
+    }
+    out
+}
+
+/// The first value of `key`, unless it is empty.
+priv fn value_of(all: Vec<Attribute>, key: str) -> Option<str> {
+    for a in all { if a.key == key { return if a.value.is_empty() { .None } else { .Some(a.value.clone()) } } }
+    .None
+}
+
+priv fn mark_of(all: Vec<Attribute>) -> Option<Mark> {
+    match value_of(all, "type") ?? "" {
+        "REVERSE" => .Some(.Reverse)
+        "HIGHLIGHT" => .Some(.Highlight)
+        "NORMAL" => .Some(.Plain)
+        _ => .None
+    }
+}

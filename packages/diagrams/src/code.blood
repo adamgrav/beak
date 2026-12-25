@@ -1,0 +1,220 @@
+/// Code in labels, which is set in the monospaced face: what stands between backticks, labels
+/// that read as code as a whole (`past = tokens.slice(0, i + 1)`), and paths and names inside
+/// prose (`environment.ts (available)`).
+///
+/// Prose stays prose. A label is code as a whole only if it has a mark of code, such as a call,
+/// an arrow, an assignment or brackets, and most of its words are code.
+namespace diagrams
+
+/// Bytes `from..to` of a text.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// Which parts of a text are code. `whole`: all of it is.
+@derive(Eq)
+pub struct Code { pub spans: Vec<Span>, pub whole: bool }
+
+fn no_code() -> Code { Code { spans: [], whole: false } }
+
+/// A label's text without the backticks, and its code.
+struct Marked { text: str, code: Code }
+
+fn mark_code(s: str) -> Marked {
+    if in_backticks(s) is .Some(m) { return m }
+    if reads_as_code(s) {
+        return Marked { text: s.clone(), code: Code { spans: [Span { from: 0, to: s.len() }], whole: true } }
+    }
+    let spans = code_words(s)
+    let whole = spans.len() == 1 && spans[0].from == 0 && spans[0].to == s.len()
+    Marked { text: s.clone(), code: Code { spans, whole } }
+}
+
+/// Takes pairs of backticks out. One without a partner stays. `None` when nothing is between any.
+priv fn in_backticks(s: str) -> Option<Marked> {
+    let text = ""
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    while s.find_sub_in(from, s.len, "`") is .Some(open) {
+        let .Some(close) = s.find_sub_in(open + 1, s.len, "`") else { break }
+        text.push(s[from..open])
+        let start = text.len()
+        text.push(s[open + 1..close])
+        if text.len() > start { spans.push(Span { from: start, to: text.len() }) }
+        from = close + 1
+    }
+    if spans.is_empty() { return .None }
+    text.push(s[from..s.len])
+    let whole = spans.len() == 1 && spans[0].from == 0 && spans[0].to == text.len()
+    .Some(Marked { text, code: Code { spans, whole } })
+}
+
+priv fn is_name_byte(b: u8) -> bool { is_letter(b) || is_digit(b) || b == '_' || b == '$' }
+
+/// Punctuation that is more common in code than in prose.
+priv fn is_code_byte(b: u8) -> bool {
+    match b {
+        '(' | ')' | '[' | ']' | '{' | '}' | '=' | '<' | '>' | '.' | ':' | '_' | '$' | '*' | '+' | '/' | '&' | '|' | '!' => true
+        _ => false
+    }
+}
+
+fn reads_as_code(s: str) -> bool {
+    let t = trim(s)
+    if t.is_empty() { return false }
+    let all = words(t)
+    if all.len() == 1 {
+        return is_code_word(bare_word(t)) || (has_mark(t) && has_letter(t))
+    }
+    let n: u64 = 0
+    for w in all {
+        let b: [u8] = w
+        for i in 0..b.len { if is_code_byte(b[i]) { n += 1; break } }
+    }
+    has_mark(t) && n * 2 > all.len()
+}
+
+priv fn has_letter(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len {
+        let d = s.decode_char(at)
+        if std.text.is_alphabetic(d.c) { return true }
+        at += d.len
+    }
+    false
+}
+
+/// A call, an arrow, an assignment, a spread, a path of names, or the brackets of a type.
+priv fn has_mark(s: str) -> bool {
+    let b: [u8] = s
+    let (before, last): (u8, u8) = (0, 0)
+    for i in 0..b.len {
+        let hit = match b[i] {
+            '(' => is_name_byte(last)
+            '>' => last == '='
+            ' ' => last == '{' || (before == ' ' && last == '=')
+            '.' => before == '.' && last == '.'
+            ']' => last == '['
+            ':' => last == ':'
+            _ => false
+        }
+        if hit { return true }
+        before = last
+        last = b[i]
+    }
+    false
+}
+
+/// The words of prose that are code by themselves.
+priv fn code_words(s: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let (from, at): (u64, u64) = (0, 0)
+    while from < s.len {
+        at = from
+        while at < s.len && space_at(s, at) == 0 { at += s.decode_char(at).len }
+        if at > from {
+            let core = bare_span(s[from..at])
+            if core.to > core.from && is_code_word(s[from + core.from..from + core.to]) {
+                out.push(Span { from: from + core.from, to: from + core.to })
+            }
+        }
+        if at >= s.len { break }
+        from = at + space_at(s, at)
+    }
+    out
+}
+
+priv fn bare_word(s: str) -> view str {
+    let c = bare_span(s)
+    s[c.from..c.to]
+}
+
+/// A word without what prose puts around it: quotes, commas, full stops, and a bracket whose
+/// partner is in another word.
+priv fn bare_span(s: str) -> Span {
+    let b: [u8] = s
+    let (from, to): (u64, u64) = (0, b.len)
+    while from < to && is_quote_or_comma(b[from]) { from += 1 }
+    while to > from && is_quote_or_comma(b[to - 1]) { to -= 1 }
+    while to > from && (b[to - 1] == '.' || b[to - 1] == ':') { to -= 1 }
+    let (opens, closes): (u64, u64) = (0, 0)
+    for i in from..to {
+        if b[i] == '(' || b[i] == '[' || b[i] == '{' { opens += 1 }
+        if b[i] == ')' || b[i] == ']' || b[i] == '}' { closes += 1 }
+    }
+    while opens > closes && from < to && (b[from] == '(' || b[from] == '[') { from += 1; opens -= 1 }
+    while closes > opens && from < to && (b[to - 1] == ')' || b[to - 1] == ']') { to -= 1; closes -= 1 }
+    while to > from && (b[to - 1] == ',' || b[to - 1] == '.' || b[to - 1] == ':') { to -= 1 }
+    Span { from, to }
+}
+
+priv fn is_quote_or_comma(b: u8) -> bool { b == '"' || b == '\'' || b == ',' || b == ';' || b == '?' || b == '!' }
+
+/// A file or path (`host.ts`, `packages/core/src`), a name (`unavailableLayer`, `is_water`,
+/// `Self::new`) or a call (`fetch()`).
+priv fn is_code_word(w: str) -> bool {
+    let b: [u8] = w
+    let letters = false
+    for i in 0..b.len { if is_letter(b[i]) { letters = true; break } }
+    if b.len < 2 || !letters { return false }
+    if w.ends_with("()") && b.len > 2 { return is_name(w[0..b.len - 2]) }
+    if w.contains("::") {
+        let from: u64 = 0
+        while from <= b.len {
+            let to = w.find_sub_in(from, b.len, "::") ?? b.len
+            if !is_name(w[from..to]) { return false }
+            from = to + 2
+        }
+        return true
+    }
+    is_path(w) || (is_name(w) && (is_camel(w) || is_snake(w)))
+}
+
+priv fn is_name(w: str) -> bool {
+    let b: [u8] = w
+    if b.len == 0 || is_digit(b[0]) { return false }
+    for i in 0..b.len { if !is_name_byte(b[i]) { return false } }
+    true
+}
+
+/// `lowerCamel`: two small letters, and later a capital that a small one follows.
+priv fn is_camel(w: str) -> bool {
+    let b: [u8] = w
+    if b.len < 5 || !is_small(b[0]) || !is_small(b[1]) { return false }
+    for i in 1..b.len { if is_capital(b[i - 1]) && is_small(b[i]) { return true } }
+    false
+}
+
+fn is_small(b: u8) -> bool { b >= 'a' && b <= 'z' }
+fn is_capital(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn is_snake(w: str) -> bool {
+    let b: [u8] = w
+    for i in 2..b.len {
+        if b[i - 1] == '_' && (is_letter(b[i - 2]) || is_digit(b[i - 2])) && (is_letter(b[i]) || is_digit(b[i])) { return true }
+    }
+    false
+}
+
+priv fn is_path(w: str) -> bool {
+    let b: [u8] = w
+    let slashes: u64 = 0
+    let file: u64 = 0
+    for i in 0..b.len {
+        let c = b[i]
+        if !(is_name_byte(c) || c == '.' || c == '-' || c == '/' || c == '@' || c == '~' || c == '*') { return false }
+        if c == '/' { slashes += 1; file = i + 1 }
+    }
+    let rooted = b[0] == '/' || b[0] == '~' || b[0] == '@' || w.starts_with("./") || w.starts_with("../")
+    is_file(w[file..b.len]) || (slashes >= 2 && !w.contains("//")) || (rooted && slashes >= 1 && b.len > 2)
+}
+
+/// A name with an extension of up to six letters and digits.
+priv fn is_file(s: str) -> bool {
+    let .Some(c) = cut_last(s, ".") else { return false }
+    let ext: [u8] = c.after
+    if ext.len < 1 || ext.len > 6 || !is_letter(ext[0]) { return false }
+    for i in 0..ext.len { if !is_letter(ext[i]) && !is_digit(ext[i]) { return false } }
+    let stem = c.before
+    if cut_last(c.before, ".") is .Some(d) { stem = d.after }
+    stem.len() >= 2 || stem.starts_with("_") || stem.starts_with(".")
+}

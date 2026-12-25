@@ -1,0 +1,116 @@
+/// User journeys: tasks from left to right, each with a face at its score and dots for who is in
+/// it, and a legend of them.
+namespace diagrams
+
+struct Stage {
+    name: str
+    /// From 1 to 5.
+    score: f32
+    actors: Vec<u64>
+    section: Option<u64>
+}
+
+struct Journey { title: Option<str>, sections: Vec<str>, actors: Vec<str>, stages: Vec<Stage> }
+
+fn read_journey(s: Source, most: u64) -> Journey fails { Refusal } {
+    let j = Journey { title: .None, sections: [], actors: [], stages: [] }
+    let known: Map<str, u64> = Map.new()
+    let skipped = Skipped {}
+    for l in s.body {
+        if word(l.text, "title") is .Some(rest) { j.title = some_title(clean(rest)); continue }
+        if word(l.text, "section") is .Some(rest) {
+            if j.count() >= most { fail .TooMany { limit: most, what: "items" } }
+            j.sections.push(clean(rest))
+            continue
+        }
+        if is_description(l.text) { continue }
+        // `name: score: actor, actor`
+        let .Some(c) = cut(l.text, ":") else { skipped.add(l.number, l.text); continue }
+        let rest = cut(c.after, ":") ?? Cut { before: c.after, after: "" }
+        let .Some(score) = number(trim(rest.before)) else { skipped.add(l.number, l.text); continue }
+        if j.count() >= most { fail .TooMany { limit: most, what: "items" } }
+        let actors: Vec<u64> = []
+        for part in listed(rest.after) {
+            let name = clean(part)
+            if name.is_empty() { continue }
+            let i = known.lookup(name) ?? j.actors.len()
+            if i == j.actors.len() {
+                // The stage itself needs room too.
+                if j.count() + 1 >= most { fail .TooMany { limit: most, what: "items" } }
+                known.insert(name.clone(), i)
+                j.actors.push(name)
+            }
+            if !actors.contains(i) { actors.push(i) }
+        }
+        j.stages.push(Stage { name: clean(c.before), score: clamp(score, 1.0, 5.0), actors, section: last_of(j.sections.len()) })
+    }
+    if j.stages.is_empty() { fail skipped.refusal() }
+    j
+}
+
+priv fn Journey.count(j: Journey) -> u64 { j.stages.len() + j.sections.len() + j.actors.len() }
+
+priv const STAGE_W: f32 = 112.0
+priv const STAGE_PITCH: f32 = 122.0
+priv const SCORE_STEP: f32 = 20.0
+priv const FACE: f32 = 11.0
+priv const DOT: f32 = 4.5
+
+fn Journey.draw(j: Journey, look: Look) -> Option<Scene> needs { Type } {
+    let head = look.font.bold()
+    let note = look.small()
+    let c = Canvas.new()
+    let y: f32 = 0.0
+    if j.actors.len() > 0 {
+        let names = [set_text(a, note) for a in j.actors]
+        let h = highest(names)
+        let x: f32 = 0.0
+        for i in 0..names.len() {
+            c.fill(ellipse(pt(x + DOT + 1.0, h / 2.0), DOT + 1.0, DOT + 1.0), look.solid(hue(i + 6)))
+            c.label_at(names[i], pt(x + 2.0 * DOT + 8.0, 0.0), note, look.muted, .Start)
+            x += 2.0 * DOT + 8.0 + names[i].size.w + 16.0
+        }
+        y = h + 12.0
+    }
+    if j.sections.len() > 0 {
+        let titles = [set_within(s, head, 3.0 * STAGE_W) for s in j.sections]
+        let band = highest(titles) + 14.0
+        c.bands(titles, [t.section for t in j.stages], STAGE_PITCH, STAGE_W, y, band, head, look)
+        y += band + 8.0
+    }
+    let names = [set_within(t.name, look.font, STAGE_W - 16.0) for t in j.stages]
+    let high = highest(names) + 20.0
+    let top = y + high + 22.0 + FACE
+    let base = top + 4.0 * SCORE_STEP + FACE + 8.0
+    for i in 0..j.stages.len() {
+        let t = j.stages[i]
+        let x = i.to_f32() * STAGE_PITCH
+        let mid = x + STAGE_W / 2.0
+        let h = hue(t.section ?? 0)
+        c.dashed([pt(mid, y + high), pt(mid, base)], 1.0, look.text.alpha(0.25), 4.0, 3.0)
+        c.shape(rounded(Rect { x0: x, y0: y, x1: x + STAGE_W, y1: y + high }, 6.0), look.soft(h), look.strong(h), 1.0)
+        c.label(names[i], pt(mid, y + high / 2.0 + 2.0), look.font, look.text, .Center)
+        for k in 0..t.actors.len() {
+            let dot = pt(x + 12.0 + k.to_f32() * (2.0 * DOT + 4.0), y)
+            c.shape(ellipse(dot, DOT, DOT), look.solid(hue(t.actors[k] + 6)), look.surface, 1.5)
+        }
+        c.face(pt(mid, top + (5.0 - t.score) * SCORE_STEP), t.score, look)
+    }
+    let right = (j.stages.len() - 1).to_f32() * STAGE_PITCH + STAGE_W + 12.0
+    c.line([pt(-4.0, base), pt(right - 8.0, base)], 1.5, look.line)
+    c.fill(arrowhead(pt(right, base), pt(1.0, 0.0), 9.0, 8.0), look.line)
+    c.finish(look)
+}
+
+/// A face that smiles from green for 5 to red for 1.
+priv fn Canvas.face(mut c: Canvas, at: Pt, score: f32, look: Look) {
+    let line = Color.oklch(0.25, 0.02, 60.0)
+    let mood = Color.oklch(if look.is_dark() { 0.7 } else { 0.8 }, 0.14, 25.0 + (score - 1.0) / 4.0 * 125.0)
+    c.shape(ellipse(at, FACE, FACE), mood, line.alpha(0.6), 1.0)
+    c.fill(ellipse(at.shift(-3.8, -3.0), 1.4, 1.6), line)
+    c.fill(ellipse(at.shift(3.8, -3.0), 1.4, 1.6), line)
+    let mouth: Vec<Pt> = [at.shift(-4.5, 4.5), at.shift(4.5, 4.5)]
+    if score > 3.0 { mouth = arc(at.shift(0.0, 1.0), 5.0, 4.0, 20.0, 160.0, 12) }
+    if score < 3.0 { mouth = arc(at.shift(0.0, 8.0), 5.0, 3.5, 200.0, 340.0, 12) }
+    c.line(mouth, 1.3, line)
+}

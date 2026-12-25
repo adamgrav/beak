@@ -1,0 +1,107 @@
+/// States with others inside: where transitions enter and leave them, and their regions.
+namespace diagrams
+
+/// Whether `zone` is the composite `c` or one inside it.
+priv fn StateDiagram.is_within(d: StateDiagram, zone: Option<u64>, c: u64) -> bool {
+    let at = zone
+    while at is .Some(z) {
+        if z == c { return true }
+        at = d.composites[z].parent
+    }
+    false
+}
+
+/// Where a transition meets the composite `c`: it enters at the first state of each region and
+/// leaves from the last. States that are `gone` don't count.
+fn StateDiagram.composite_ends(d: StateDiagram, c: u64, leaves: bool, gone: Vec<bool>) -> Vec<u64> {
+    let scopes: Vec<u64> = [i for i in 0..d.composites.len() if d.composites[i].parallel && d.composites[i].parent == .Some(c)]
+    if scopes.is_empty() { scopes.push(c) }
+    let out: Vec<u64> = []
+    for scope in scopes {
+        let pick: Option<u64> = .None
+        for i in 0..d.states.len() {
+            let role = d.states[i].role
+            if role == .Note || (leaves && role == .Start) || (i < gone.len() && gone[i]) || !d.is_within(d.states[i].zone, scope) { continue }
+            pick = .Some(i)
+            if !leaves { break }
+        }
+        if pick is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+/// A state that was named before its composite was declared (`[*] --> Busy`, then `state Busy {`)
+/// is that composite: its transitions move there, and it goes.
+fn StateReader.resolve_composites(mut r: StateReader) {
+    let n = r.d.states.len()
+    let stands_for: Vec<Option<u64>> = Vec.filled(n, .None)
+    let gone: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if r.d.states[i].id.is_empty() { continue }
+        let .Some(c) = r.composite_ids.lookup(r.d.states[i].id) else { continue }
+        if r.d.is_within(r.d.states[i].zone, c) { continue }
+        stands_for[i] = .Some(c)
+        gone[i] = true
+    }
+    if !gone.contains(true) { return }
+    // One stays when its composite would have no state left to enter or to leave.
+    while true {
+        let stay: Vec<u64> = []
+        for i in 0..n {
+            if !gone[i] { continue }
+            if stands_for[i] is .Some(c) {
+                if r.d.composite_ends(c, false, gone).is_empty() || r.d.composite_ends(c, true, gone).is_empty() { stay.push(i) }
+            }
+        }
+        if stay.is_empty() { break }
+        for i in stay { gone[i] = false }
+    }
+    let enter: Vec<Vec<u64>> = []
+    let leave: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let c = stands_for[i] ?? 0
+        enter.push(if gone[i] { r.d.composite_ends(c, false, gone) } else { [i] })
+        leave.push(if gone[i] { r.d.composite_ends(c, true, gone) } else { [i] })
+    }
+    for e in 0..r.d.edges.len() {
+        let (from, to) = (r.d.edges[e].from, r.d.edges[e].to)
+        r.d.edges[e].from = leave[from][0]
+        r.d.edges[e].to = enter[to][0]
+        // Past the most items the regions are just not held.
+        try { r.hold_regions(leave[from], enter[to])? } catch { _ => {} }
+    }
+    let place: Vec<u64> = []
+    let kept: Vec<State> = []
+    for i in 0..n {
+        place.push(kept.len())
+        if !gone[i] { kept.push(r.d.states[i].clone()) }
+    }
+    r.d.states = kept
+    for i in 0..r.d.edges.len() {
+        r.d.edges[i].from = place[r.d.edges[i].from]
+        r.d.edges[i].to = place[r.d.edges[i].to]
+    }
+}
+
+/// `--` in a composite: what came before is its first region, and another one opens.
+fn StateReader.divide(mut r: StateReader) -> bool fails { Refusal } {
+    let .Some(top) = r.zone() else { return false }
+    let parent = top
+    if r.d.composites[top].parallel {
+        r.open.truncate(r.open.len() - 1)
+        parent = r.d.composites[top].parent ?? top
+    } else {
+        let first = r.add_region(top)?
+        for i in 0..r.d.states.len() { if r.d.states[i].zone == .Some(top) { r.d.states[i].zone = .Some(first) } }
+        for i in 0..first { if r.d.composites[i].parent == .Some(top) { r.d.composites[i].parent = .Some(first) } }
+    }
+    r.open.push(r.add_region(parent)?)
+    true
+}
+
+priv fn StateReader.add_region(mut r: StateReader, parent: u64) -> u64 fails { Refusal } {
+    r.make_room(1)?
+    if r.open.len() >= MAX_DEPTH { fail .TooDeep }
+    r.d.composites.push(Composite { title: "", parent: .Some(parent), parallel: true })
+    r.d.composites.len() - 1
+}

@@ -1,0 +1,180 @@
+/// Draws Git graphs.
+namespace diagrams
+
+priv const COMMIT_R: f32 = 9.0
+priv const COMMIT_STEP: f32 = 44.0
+priv const TAG_PAD_X: f32 = 6.0
+priv const TAG_PAD_Y: f32 = 2.0
+
+/// Where commits and lanes lie: along the flow, and across it.
+priv struct Lanes { flow: Flow, along: Vec<f32>, across: Vec<f32>, of: Vec<u64> }
+
+priv fn Lanes.at(l: Lanes, u: f32, lane: u64) -> Pt {
+    let v = l.across[lane]
+    match l.flow {
+        .Right => pt(u, v)
+        .Down => pt(v, u)
+        .Up => pt(v, -u)
+    }
+}
+
+priv fn order_of(b: Vec<Branch>, i: u64) -> f32 { b[i].order ?? (if i == 0 { std.f32.MIN } else { i.to_f32() }) }
+
+/// A label with the space around it, or nothing for no text.
+priv fn boxed(t: Text) -> f32 { if t.text.is_empty() { 0.0 } else { t.size.w + 2.0 * TAG_PAD_X } }
+
+priv fn widest_box(all: Vec<Text>) -> f32 {
+    let w: f32 = 0.0
+    for t in all { w = w.max(boxed(t)) }
+    w
+}
+
+priv fn GitGraph.lanes(g: GitGraph, labels: Vec<Text>, tags: Vec<Text>, names: Vec<Text>, line: f32) -> Lanes {
+    let lanes: Vec<u64> = [i for i in 0..g.branches.len()]
+    lanes.sort_by { a, b => order(order_of(g.branches, a), order_of(g.branches, b)).then(a.cmp(b)) }
+    let of: Vec<u64> = Vec.filled(lanes.len(), 0)
+    for i in 0..lanes.len() { of[lanes[i]] = i }
+
+    // Each commit comes after the last, and clear of the label before it on its lane.
+    let along: Vec<f32> = []
+    let last: Vec<Option<u64>> = Vec.filled(lanes.len(), .None)
+    let tagged: Vec<bool> = Vec.filled(lanes.len(), false)
+    let any_tag = false
+    for k in 0..g.commits.len() {
+        let b = g.commits[k].branch
+        let u: f32 = if k == 0 { 0.0 } else { along[k - 1] + COMMIT_STEP }
+        if g.flow == .Right { if last[b] is .Some(p) {
+            let wide = boxed(labels[p]).max(boxed(tags[p])) + boxed(labels[k]).max(boxed(tags[k]))
+            u = u.max(along[p] + wide / 2.0 + 10.0)
+        } }
+        along.push(u)
+        last[b] = .Some(k)
+        if tags[k].text.len() > 0 { any_tag = true; tagged[b] = true }
+    }
+
+    let across: Vec<f32> = []
+    if g.flow == .Right {
+        // A lane is as tall as its labels and tags.
+        let v: f32 = 0.0
+        for b in lanes {
+            if tagged[b] { v += line + 10.0 }
+            across.push(v)
+            v += 2.0 * COMMIT_R + 22.0 + line
+        }
+    } else {
+        // All lanes are as wide as the widest.
+        let tag = widest_box(tags)
+        let wide = 2.0 * COMMIT_R + 28.0 + widest_box(labels) + tag + (if any_tag { 10.0 } else { 0.0 })
+        for n in names { wide = wide.max(n.size.w + 24.0) }
+        for i in 0..lanes.len() { across.push(tag + i.to_f32() * wide) }
+    }
+    Lanes { flow: g.flow, along, across, of }
+}
+
+fn GitGraph.draw(g: GitGraph, look: Look) -> Option<Scene> needs { Type } {
+    let note = look.small()
+    let head = note.bold()
+    let labels = [set_text(c.id.clone() ?? "", note) for c in g.commits]
+    let tags = [set_text(c.tag.clone() ?? "", note) for c in g.commits]
+    let names = [set_text(b.name, head) for b in g.branches]
+    let line = note.line_height() + 2.0 * TAG_PAD_Y
+    let l = g.lanes(labels, tags, names, line)
+
+    let c = Canvas.new()
+    let end = l.along[l.along.len() - 1] + 2.0 * COMMIT_R
+    // Lanes, with their names before them.
+    for b in 0..names.len() {
+        let t = names[b]
+        let color = look.solid(hue(b))
+        let (w, h) = (t.size.w + 16.0, t.size.h + 8.0)
+        let start = l.at(0.0, l.of[b])
+        let at = match g.flow {
+            .Right => pt(start.x - 2.0 * COMMIT_R - 10.0 - w, start.y - h / 2.0)
+            .Down => pt(start.x - w / 2.0, -2.0 * COMMIT_R - 10.0 - h)
+            .Up => pt(start.x - w / 2.0, 2.0 * COMMIT_R + 10.0)
+        }
+        c.dashed([l.at(-2.0 * COMMIT_R, l.of[b]), l.at(end, l.of[b])], 1.0, color.alpha(0.45), 5.0, 4.0)
+        c.fill(rounded(Rect { x0: at.x, y0: at.y, x1: at.x + w, y1: at.y + h }, h / 2.0), color)
+        c.label_at(t, at.shift(8.0, 4.0), head, ink_on(color), .Start)
+    }
+    for k in 0..g.commits.len() {
+        let commit = g.commits[k]
+        let lane = l.of[commit.branch]
+        let b = l.at(l.along[k], lane)
+        // A link turns into the lower lane and has its colour.
+        for p in commit.parents {
+            let from = g.commits[p].branch
+            let a = l.at(l.along[p], l.of[from])
+            let color = look.solid(hue(if l.of[from] < lane { commit.branch } else { from }))
+            if l.of[from] == lane {
+                c.line([a, b], 2.0, color)
+            } else {
+                let corner = if l.of[from] < lane { l.at(l.along[p], lane) } else { l.at(l.along[k], l.of[from]) }
+                c.line(elbow(a, corner, b), 2.0, color)
+            }
+        }
+        if commit.picked is .Some(p) {
+            let from = l.of[g.commits[p].branch]
+            c.dashed(elbow(l.at(l.along[p], from), l.at(l.along[k], from), b), 1.5, look.solid(hue(commit.branch)), 4.0, 3.0)
+        }
+    }
+    for k in 0..g.commits.len() {
+        let commit = g.commits[k]
+        let at = l.at(l.along[k], l.of[commit.branch])
+        c.commit(commit.mark, at, look.solid(hue(commit.branch)), look)
+        if labels[k].text.len() > 0 {
+            let w = boxed(labels[k])
+            let o = if g.flow == .Right { at.shift(-w / 2.0, COMMIT_R + 6.0) } else { at.shift(COMMIT_R + 8.0, -line / 2.0) }
+            c.fill(rounded(Rect { x0: o.x, y0: o.y, x1: o.x + w, y1: o.y + line }, 4.0), mix(look.surface, look.text, 0.08))
+            c.label_at(labels[k], o.shift(TAG_PAD_X, TAG_PAD_Y), note, look.muted, .Start)
+        }
+        if tags[k].text.len() > 0 {
+            let w = boxed(tags[k])
+            let o = if g.flow == .Right { at.shift(-w / 2.0, -COMMIT_R - 8.0 - line) } else { at.shift(-COMMIT_R - 8.0 - w, -line / 2.0) }
+            c.shape(rounded(Rect { x0: o.x, y0: o.y, x1: o.x + w, y1: o.y + line }, 3.0), look.note_fill, look.note_border, 1.0)
+            c.label_at(tags[k], o.shift(TAG_PAD_X, TAG_PAD_Y), note, look.text, .Start)
+        }
+    }
+    c.finish(look.sound_fit())
+}
+
+/// The way from `a` to `b` with a rounded corner at `k`.
+priv fn elbow(a: Pt, k: Pt, b: Pt) -> Vec<Pt> {
+    let r = (dist(a, k) / 2.0).min(dist(k, b) / 2.0).min(10.0)
+    if r < 0.5 { return [a, b] }
+    let (ua, ub) = (unit(k, a), unit(k, b))
+    let p = pt(k.x + ua.x * r, k.y + ua.y * r)
+    let q = pt(k.x + ub.x * r, k.y + ub.y * r)
+    let out: Vec<Pt> = [a]
+    for i in 0..=6 {
+        let t = i.to_f32() / 6.0
+        out.push(lerp(lerp(p, k, t), lerp(k, q, t), t))
+    }
+    out.push(b)
+    out
+}
+
+priv fn Canvas.commit(mut c: Canvas, mark: Mark, at: Pt, fill: Color, look: Look) {
+    let r = COMMIT_R
+    let ink = ink_on(fill)
+    if mark == .Highlight {
+        c.shape(rounded(size(2.0 * r, 2.0 * r).around(at), 3.0), fill, look.surface, 2.0)
+        c.fill(rounded(size(r, r).around(at), 1.5), ink.alpha(0.4))
+        return
+    }
+    c.shape(ellipse(at, r, r), fill, look.surface, 2.0)
+    match mark {
+        .Merge => { c.fill(ellipse(at, r * 0.45, r * 0.45), look.surface) }
+        .Reverse => {
+            let d = r * 0.45
+            c.line([at.shift(-d, -d), at.shift(d, d)], 1.75, ink)
+            c.line([at.shift(-d, d), at.shift(d, -d)], 1.75, ink)
+        }
+        .Pick => {
+            c.fill(ellipse(at.shift(-2.6, 2.0), 2.3, 2.3), ink)
+            c.fill(ellipse(at.shift(2.6, 2.0), 2.3, 2.3), ink)
+            c.line([at.shift(-2.0, 0.0), at.shift(0.5, -5.0), at.shift(2.4, 0.0)], 1.0, ink)
+        }
+        _ => {}
+    }
+}

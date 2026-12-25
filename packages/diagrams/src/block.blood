@@ -1,0 +1,169 @@
+/// Block diagrams: blocks in rows of a number of columns, with groups, gaps, arrows and edges.
+namespace diagrams
+
+@derive(Copy, Eq)
+enum BlockKind { Node, Space, Arrow, Group }
+
+/// Where a block arrow points; `Across` and `Upright` both ways.
+@derive(Copy, Eq)
+enum BlockWay { Right, Left, Up, Down, Across, Upright }
+
+struct Block {
+    label: str
+    form: Form = .Rect
+    /// How many columns it is wide.
+    span: u64 = 1
+    kind: BlockKind
+    point: BlockWay = .Right
+    /// What a group has: how many columns, all in one row without any, and its blocks.
+    columns: Option<u64> = .None
+    children: Vec<u64> = []
+    style: NodeStyle = NodeStyle {}
+}
+
+/// The first block is the diagram itself, a group that is not drawn.
+struct BlockDiagram { blocks: Vec<Block>, edges: Vec<Edge> }
+
+priv const MOST_COLUMNS: u64 = 24
+
+priv struct BlockReader {
+    d: BlockDiagram
+    ids: Map<str, u64>
+    /// The groups that are open.
+    open: Vec<u64>
+    styles: Sheet
+    most: u64
+}
+
+/// A block where it is mentioned.
+priv struct BlockMention { id: str, label: Option<str> = .None, form: Option<Form> = .None, point: Option<BlockWay> = .None, span: u64 = 1 }
+
+fn read_blocks(s: Source, most: u64) -> BlockDiagram fails { Refusal } {
+    let r = BlockReader {
+        d: BlockDiagram { blocks: [Block { label: "", kind: .Group }], edges: [] }, ids: Map.new(), open: [0], styles: Sheet.new(), most
+    }
+    let skipped = Skipped {}
+    for l in s.body { for t in statements(l.text) { if !r.read(t)? { skipped.add(l.number, t) } } }
+    for id in r.ids.keys() { if r.ids.lookup(id) is .Some(i) { r.d.blocks[i].style = r.styles.get(id) } }
+    if r.d.blocks.len() < 2 { fail skipped.refusal() }
+    r.d
+}
+
+priv fn BlockReader.make_room(r: BlockReader) fails { Refusal } {
+    if r.d.blocks.len() + r.d.edges.len() >= r.most { fail .TooMany { limit: r.most, what: "items" } }
+}
+
+/// Reads one statement. False when it makes no sense.
+priv fn BlockReader.read(mut r: BlockReader, s: str) -> bool fails { Refusal } {
+    if word(s, "columns") is .Some(rest) {
+        let columns: Option<u64> = .None
+        if whole(rest) is .Some(n) { columns = .Some(std.num.min(std.num.max(n.to_u64(), 1), MOST_COLUMNS)) }
+        r.d.blocks[r.open[r.open.len() - 1]].columns = columns
+        return true
+    }
+    if s == "end" {
+        if r.open.len() > 1 { r.open.truncate(r.open.len() - 1) }
+        return true
+    }
+    if s == "block" || s.starts_with("block:") {
+        // `block:id:span`
+        let from: u64 = 5
+        while from < s.len && s.byte(from) == ':' { from += 1 }
+        let c = cut(s[from..s.len], ":") ?? Cut { before: s[from..s.len], after: "" }
+        let width = cut(c.after, ":") ?? Cut { before: c.after, after: "" }
+        let span: u64 = 1
+        if whole(trim(width.before)) is .Some(n) { span = std.num.min(std.num.max(n.to_u64(), 1), MOST_COLUMNS) }
+        if r.open.len() > MAX_DEPTH { fail .TooDeep }
+        let i = r.add(BlockMention { id: trim(c.before).to_owned(), label: .Some(""), span })?
+        r.d.blocks[i].kind = .Group
+        r.d.blocks[i].columns = .None
+        r.d.blocks[i].children = []
+        r.open.push(i)
+        return true
+    }
+    if word(s, "classDef") is .Some(rest) { return r.styles.define(rest) }
+    if word(s, "class") is .Some(rest) { return r.styles.classify(rest) }
+    if word(s, "style") is .Some(rest) { return r.styles.style(rest) }
+    if r.edges(s)? { return true }
+
+    // `a b["label"]:2 space c`
+    let c = cursor(s)
+    let items: Vec<BlockMention> = []
+    while true {
+        c.skip_space()
+        if c.done() { break }
+        let .Some(m) = c.block() else { return false }
+        items.push(m)
+    }
+    for m in items { r.add(m)? }
+    true
+}
+
+/// `a --> b -- "label" --> c`. False when it is not of that kind, and then it adds nothing.
+priv fn BlockReader.edges(mut r: BlockReader, s: str) -> bool fails { Refusal } {
+    let c = cursor(s)
+    let blocks: Vec<BlockMention> = []
+    let links: Vec<Link> = []
+    while true {
+        let .Some(m) = c.block() else { return false }
+        blocks.push(m)
+        c.skip_space()
+        if c.done() { break }
+        let .Some(l) = c.link() else { return false }
+        links.push(l)
+        c.skip_space()
+    }
+    if links.is_empty() { return false }
+    let at: Vec<u64> = []
+    for m in blocks { at.push(r.add(m)?) }
+    for i in 0..links.len() {
+        r.make_room()?
+        r.d.edges.push(Edge { from: at[i], to: at[i + 1], label: links[i].label.clone(), line: links[i].line, start: links[i].start, end: links[i].end })
+    }
+    true
+}
+
+/// The place of a block: that of the one with its id, which takes a new label or form, or a new
+/// one in the open group.
+priv fn BlockReader.add(mut r: BlockReader, m: BlockMention) -> u64 fails { Refusal } {
+    if r.ids.lookup(m.id) is .Some(i) {
+        if m.label is .Some(l) { r.d.blocks[i].label = l.clone() }
+        if m.form is .Some(f) { r.d.blocks[i].form = f }
+        return i
+    }
+    r.make_room()?
+    let i = r.d.blocks.len()
+    let kind: BlockKind = if m.id == "space" { .Space } else if m.point is .Some(_) { .Arrow } else { .Node }
+    if kind != .Space && !m.id.is_empty() { r.ids.insert(m.id.clone(), i) }
+    r.d.blocks.push(Block { label: m.label.clone() ?? m.id.clone(), form: m.form ?? .Rect, span: m.span, kind, point: m.point ?? .Right })
+    r.d.blocks[r.open[r.open.len() - 1]].children.push(i)
+    i
+}
+
+/// `id`, `id["label"]` or `id<["label"]>(right)`, maybe with `:2` for how many columns it takes.
+priv fn Cursor.block(mut c: Cursor) -> Option<BlockMention> {
+    let .Some(id) = c.ident() else { return .None }
+    let m = BlockMention { id }
+    if c.eat("<[") {
+        let .Some(end) = c.s.find_sub_in(c.i, c.s.len, "]>") else { return .None }
+        m.label = .Some(clean_quoted(c.s[c.i..end]))
+        c.i = end + 2
+        if !c.eat("(") { return .None }
+        let .Some(close) = c.s.find_sub_in(c.i, c.s.len, ")") else { return .None }
+        m.point = .Some(match trim(c.s[c.i..close]) {
+            "right" => .Right, "left" => .Left, "up" => .Up, "down" => .Down, "x" => .Across, "y" => .Upright, _ => return .None
+        })
+        c.i = close + 1
+    } else if c.shaped() is .Some(l) {
+        m.label = l.label.clone()
+        m.form = .Some(l.form)
+    }
+    if c.peek() == ':' && c.i + 1 < c.s.len && is_digit(c.s.byte(c.i + 1)) {
+        c.i += 1
+        let from = c.i
+        while is_digit(c.peek()) { c.i += 1 }
+        let .Some(n) = whole(c.s[from..c.i]) else { return .None }
+        m.span = std.num.min(std.num.max(n.to_u64(), 1), MOST_COLUMNS)
+    }
+    .Some(m)
+}

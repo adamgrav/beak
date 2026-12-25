@@ -1,0 +1,148 @@
+/// XY charts: bars and lines over categories or a range, upright or on their side.
+namespace diagrams
+
+struct Series { bars: bool, name: str, values: Vec<f32> }
+
+@derive(Copy)
+struct Extent { lo: f64, hi: f64 }
+
+struct XyChart {
+    title: Option<str>
+    /// On its side: the values go from left to right.
+    lying: bool
+    x_title: str
+    /// Names of categories. There are none when the axis is a range or is not given.
+    names: Vec<str>
+    x_range: Option<Extent>
+    y_title: str
+    y_range: Option<Extent>
+    series: Vec<Series>
+}
+
+fn read_xychart(s: Source, most: u64) -> XyChart fails { Refusal } {
+    let x = XyChart {
+        title: .None, lying: trim(s.header.text) == "horizontal", x_title: "", names: [], x_range: .None
+        y_title: "", y_range: .None, series: []
+    }
+    let items: u64 = 0
+    let skipped = Skipped {}
+    for l in s.body {
+        if word(l.text, "title") is .Some(rest) {
+            x.title = some_title(clean_quoted(rest))
+        } else if word(l.text, "x-axis") is .Some(rest) {
+            let a = read_axis(rest)
+            items += a.names.len()
+            x.x_title = a.title.clone()
+            x.names = a.names.clone()
+            x.x_range = a.range
+        } else if word(l.text, "y-axis") is .Some(rest) {
+            let a = read_axis(rest)
+            x.y_title = a.title.clone()
+            x.y_range = a.range
+        } else if read_series(l.text) is .Some(read) {
+            items += read.values.len()
+            x.series.push(read)
+        } else {
+            skipped.add(l.number, l.text)
+        }
+        if items > most { fail .TooMany { limit: most, what: "items" } }
+    }
+    if x.series.is_empty() { fail skipped.refusal() }
+    x
+}
+
+/// `bar "Name" [1, 2, 3]` or `line [1, 2, 3]`.
+priv fn read_series(l: str) -> Option<Series> {
+    let bars = word(l, "bar") is .Some(_)
+    let rest = word(l, if bars { "bar" } else { "line" }) ?? ""
+    let open = rest.find("[") ?? rest.len
+    let values: Vec<f32> = []
+    for item in bracketed(rest[open..rest.len]) {
+        let .Some(v) = number(item) else { return .None }
+        values.push(v)
+    }
+    if values.is_empty() { .None } else { .Some(Series { bars, name: clean_quoted(rest[0..open]), values }) }
+}
+
+priv struct Axis { title: str, names: Vec<str> = [], range: Option<Extent> = .None }
+
+/// `"Title" [a, b]`, `Title 0 --> 10`, or a title alone.
+priv fn read_axis(rest: str) -> Axis {
+    let open = rest.find("[") ?? rest.len
+    if open < rest.len {
+        return Axis { title: clean_quoted(rest[0..open]), names: [clean_quoted(s) for s in bracketed(rest[open..rest.len])] }
+    }
+    if cut(rest, "-->") is .Some(c) {
+        let ends = trim(c.before)
+        let from = cut_last_space(ends) ?? ends
+        if number(from) is .Some(a) { if number(trim(c.after)) is .Some(b) { if a != b {
+            let range = Extent { lo: a.min(b).to_f64(), hi: a.max(b).to_f64() }
+            return Axis { title: clean_quoted(ends[0..ends.len - from.len]), range: .Some(range) }
+        } } }
+    }
+    Axis { title: clean_quoted(rest) }
+}
+
+/// The items of `[a, "b, c", d]`.
+priv fn bracketed(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(r) = after(trim(s), "[") else { return out }
+    let .Some(c) = cut_last(r, "]") else { return out }
+    let inner = c.before
+    if trim(inner).is_empty() { return out }
+    let start: u64 = 0
+    let quoted = false
+    for i in 0..inner.len {
+        if inner.byte(i) == '"' { quoted = !quoted }
+        if inner.byte(i) == ',' && !quoted {
+            out.push(trim(inner[start..i]).to_owned())
+            start = i + 1
+        }
+    }
+    out.push(trim(inner[start..inner.len]).to_owned())
+    out
+}
+
+/// A round step near `raw`: 1, 2 or 5 times a power of ten.
+priv fn round_step(raw: f64) -> f64 {
+    let v = raw.max(0.000000001)
+    let power = std.f64.pow(10.0, std.f64.log10(v).floor())
+    // The logarithm may miss by one at a power of ten.
+    if power > v { power /= 10.0 } else if power * 10.0 <= v { power *= 10.0 }
+    let rounds: [f64; 3] = [1.0, 2.0, 5.0]
+    for k in rounds { if v / power <= k + 0.000001 { return power * k } }
+    power * 10.0
+}
+
+struct Values { span: Extent, ticks: Vec<f64> }
+
+/// The ends and the ticks of the axis of values: the range as given, or that of the values with
+/// zero, rounded out.
+fn XyChart.values(x: XyChart) -> Values {
+    let span = Extent { lo: 0.0, hi: 0.0 }
+    let step: f64 = 1.0
+    if x.y_range is .Some(r) {
+        span = r
+        step = round_step((r.hi - r.lo) / 5.0)
+    } else {
+        for s in x.series { for v in s.values {
+            span.lo = span.lo.min(v.to_f64())
+            span.hi = span.hi.max(v.to_f64())
+        } }
+        if span.hi - span.lo < 0.000000001 { span.hi = span.lo + 1.0 }
+        step = round_step((span.hi - span.lo) / 5.0)
+        let most = std.f32.MAX.to_f64()
+        span.lo = ((span.lo / step).floor() * step).max(-most).min(most)
+        span.hi = ((span.hi / step).ceil() * step).max(-most).min(most)
+    }
+    let ticks: Vec<f64> = []
+    let first = (span.lo / step - 0.001).ceil()
+    for k in 0..12 {
+        let t = (first + k.to_f64()) * step
+        if t > span.hi + step * 0.001 { break }
+        if t.abs() < step * 0.001 { t = 0.0 }
+        let shown = t.to_f32()
+        if shown.is_finite() && shown >= span.lo.to_f32() && shown <= span.hi.to_f32() { ticks.push(shown.to_f64()) }
+    }
+    Values { span, ticks }
+}

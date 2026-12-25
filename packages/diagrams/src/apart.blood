@@ -1,0 +1,162 @@
+/// The last step of the layout: frames of clusters, moved apart until no two overlap and no node
+/// or long edge runs through one that it is not in.
+namespace diagrams
+
+/// How often everything is moved apart before the rest is left as it is.
+priv const ROUNDS: u64 = 12
+
+/// What has to stay clear of the clusters beside it.
+@derive(Copy)
+priv enum Thing { Cluster(u64), Node(u64) }
+
+/// The members of the clusters, also of those inside them.
+priv struct Members {
+    all: Vec<Vec<u64>>
+    /// The first member of each cluster on each of its ranks from `low` on.
+    low: Vec<u64>
+    first: Vec<Vec<Option<u64>>>
+}
+
+/// Moves points along their ranks until the clusters are apart. Returns the frame of each cluster.
+fn Placing.set_apart(mut p: Placing, g: Graph, r: Ranks, nest: Nest, sp: Spacing) -> Vec<Rect> {
+    let n = g.clusters.len()
+    if n == 0 { return [] }
+    let m = r.members(nest)
+    let spans = r.cluster_spans(g, nest)
+    // What each cluster has right inside it, after what is in none.
+    let nodes: Vec<Vec<u64>> = Vec.filled(n + 1, [])
+    for v in 0..g.sizes.len() { nodes[inside_of(g.cluster_of[v])].push(v) }
+    let clusters: Vec<Vec<u64>> = Vec.filled(n + 1, [])
+    for c in 0..n { clusters[inside_of(g.clusters[c].parent)].push(c) }
+    // The points of long edges on each rank.
+    let passing = [[v for v in layer if r.points[v].edge is .Some(_)] for layer in p.layers]
+
+    let boxes = p.frames(g, r, nest, sp)
+    let s = Solver { aims: [], weights: [], stretches: [] }
+    for _ in 0..ROUNDS {
+        let shift: Vec<f32> = Vec.filled(r.points.len(), 0.0)
+        let moved = false
+        for around in 0..=n {
+            for i in 0..clusters[around].len() {
+                let a = clusters[around][i]
+                if boxes[a].is_empty() { continue }
+                for j in i + 1..clusters[around].len() {
+                    let b = clusters[around][j]
+                    if boxes[b].is_empty() { continue }
+                    if p.push_apart(.Cluster(a), boxes[a], .Cluster(b), boxes[b], r, m, sp, mut shift) { moved = true }
+                }
+                for v in nodes[around] {
+                    if p.push_apart(.Cluster(a), boxes[a], .Node(v), p.rect(r, v), r, m, sp, mut shift) { moved = true }
+                }
+            }
+        }
+        for c in 0..n {
+            let .Some((first, last)) = spans[c] else { continue }
+            // One more rank on both sides, so that the curve of the edge does not cut a corner.
+            for k in std.num.max(first, 1) - 1..std.num.min(last + 2, r.count) {
+                if p.push_around(c, boxes[c], passing[k], k, g, r, nest, m, sp, mut shift) { moved = true }
+            }
+        }
+        if !moved { break }
+        for v in 0..shift.len() { p.x[v] += shift[v] }
+        for k in 0..r.count { p.spread(k, mut s) }
+        boxes = p.frames(g, r, nest, sp)
+    }
+    boxes
+}
+
+priv fn inside_of(parent: Option<u64>) -> u64 { if parent is .Some(c) { c + 1 } else { 0 } }
+
+priv fn Ranks.members(r: Ranks, nest: Nest) -> Members {
+    let n = nest.chains.len()
+    let m = Members { all: Vec.filled(n, []), low: Vec.filled(n, r.count), first: Vec.filled(n, []) }
+    for v in 0..r.points.len() {
+        let .Some(inner) = r.points[v].cluster else { continue }
+        for c in nest.chains[inner] {
+            m.all[c].push(v)
+            m.low[c] = std.num.min(m.low[c], r.points[v].rank)
+        }
+    }
+    for c in 0..n {
+        for v in m.all[c] {
+            let k = r.points[v].rank - m.low[c]
+            while m.first[c].len() <= k { m.first[c].push(.None) }
+            if m.first[c][k] is .None { m.first[c][k] = .Some(v) }
+        }
+    }
+    m
+}
+
+/// The first member of a cluster on a rank.
+priv fn Members.on_rank(m: Members, c: u64, rank: u64) -> Option<u64> {
+    if rank < m.low[c] || rank - m.low[c] >= m.first[c].len() { .None } else { m.first[c][rank - m.low[c]] }
+}
+
+/// The frame of each cluster around its members, with room for its title.
+priv fn Placing.frames(p: Placing, g: Graph, r: Ranks, nest: Nest, sp: Spacing) -> Vec<Rect> {
+    let n = g.clusters.len()
+    let out: Vec<Rect> = Vec.filled(n, NO_RECT)
+    for v in 0..r.points.len() {
+        if !r.is_drawn(v) { continue }
+        if r.points[v].cluster is .Some(c) { out[c] = out[c].join(p.rect(r, v)) }
+    }
+    for c in nest.inner_first {
+        if out[c].is_empty() { continue }
+        let Cluster { lead, least, .. } = g.clusters[c]
+        let b = out[c]
+        b = Rect { x0: b.x0 - sp.cluster - lead.w, y0: b.y0 - sp.cluster - lead.h, x1: b.x1 + sp.cluster, y1: b.y1 + sp.cluster }
+        let (more_w, more_h) = ((least.w - b.width()) / 2.0, (least.h - b.height()) / 2.0)
+        if more_w > 0.0 { b.x0 -= more_w; b.x1 += more_w }
+        if more_h > 0.0 { b.y0 -= more_h; b.y1 += more_h }
+        out[c] = b
+        if g.clusters[c].parent is .Some(q) { out[q] = out[q].join(b) }
+    }
+    out
+}
+
+/// Whether `a` is left of `b`: by their order on a rank that they share, or else by their boxes.
+priv fn Placing.is_left(p: Placing, a: u64, ba: Rect, b: Thing, bb: Rect, r: Ranks, m: Members) -> bool {
+    match b {
+        .Node(v) => { if m.on_rank(a, r.points[v].rank) is .Some(u) { return p.place[u] < p.place[v] } }
+        .Cluster(c) => {
+            for u in m.all[a] { if m.on_rank(c, r.points[u].rank) is .Some(w) { return p.place[u] < p.place[w] } }
+        }
+    }
+    ba.x0 + ba.x1 <= bb.x0 + bb.x1
+}
+
+/// Moves two things apart when their boxes overlap, each by half. True when they did.
+priv fn Placing.push_apart(p: Placing, a: Thing, ba: Rect, b: Thing, bb: Rect, r: Ranks, m: Members, sp: Spacing, mut shift: Vec<f32>) -> bool {
+    if ba.y0 >= bb.y1 || bb.y0 >= ba.y1 { return false }
+    let .Cluster(c) = a else { return false }
+    let first = p.is_left(c, ba, b, bb, r, m)
+    let d = if first { ba.x1 + sp.node / 2.0 - bb.x0 } else { bb.x1 + sp.node / 2.0 - ba.x0 }
+    if d <= 0.5 { return false }
+    let half = if first { -d / 2.0 } else { d / 2.0 }
+    for v in m.all[c] { shift[v] += half }
+    match b {
+        .Node(v) => { shift[v] -= half }
+        .Cluster(o) => { for v in m.all[o] { shift[v] -= half } }
+    }
+    true
+}
+
+/// Moves points of long edges on rank `k` out of the frame of a cluster that they pass.
+priv fn Placing.push_around(
+    p: Placing, c: u64, b: Rect, passing: Vec<u64>, k: u64, g: Graph, r: Ranks, nest: Nest, m: Members, sp: Spacing, mut shift: Vec<f32>
+) -> bool {
+    if b.is_empty() { return false }
+    let moved = false
+    let (lo, hi) = (b.x0 - sp.node / 2.0, b.x1 + sp.node / 2.0)
+    for v in passing {
+        let x = p.x[v]
+        if x <= lo || x >= hi { continue }
+        let e = r.points[v].edge ?? 0
+        if nest.holds(c, g.cluster_of[g.edges[e].from]) || nest.holds(c, g.cluster_of[g.edges[e].to]) { continue }
+        let left = x < (b.x0 + b.x1) / 2.0
+        if m.on_rank(c, k) is .Some(w) { left = p.place[v] < p.place[w] }
+        shift[v] += if left { lo - x } else { hi - x }
+        moved = true
+    }
+    moved
+}

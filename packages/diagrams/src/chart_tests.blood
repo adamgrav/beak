@@ -1,0 +1,95 @@
+namespace diagrams.tests
+
+const DAY: f64 = 86_400_000.0
+fn day(y: i64, m: i64, d: i64) -> f64 { diagrams.days_to(y, m, d).to_f64() * DAY }
+
+fn gantt(text: str) -> diagrams.Gantt fails { diagrams.Refusal } { diagrams.read_gantt(source_of(text)?, 400)? }
+
+/// From when to when each task goes, as `name from to` in days of its first year.
+fn spans(g: diagrams.Gantt) -> Vec<str> {
+    ["${t.name} ${diagrams.moment_text(t.start, "%m-%d")} ${diagrams.moment_text(t.end, "%m-%d")}" for t in g.tasks]
+}
+
+test "days are counted from 1970 and back" {
+    assert diagrams.days_to(1970, 1, 1) == 0
+    assert diagrams.days_to(2000, 3, 1) == 11_017
+    for z in [-800_000i64, -1, 0, 59, 11_016, 19_723, 2_000_000] {
+        let d = diagrams.date_of(z)
+        assert diagrams.days_to(d.y, d.m, d.d) == z
+    }
+}
+
+test "moments are read in the format that is asked for" {
+    let jan5 = day(2024, 1, 5)
+    assert diagrams.read_moment("2024-01-05", "YYYY-MM-DD") == .Some(jan5)
+    assert diagrams.read_moment("05/01/2024", "DD/MM/YYYY") == .Some(jan5)
+    assert diagrams.read_moment("2024-01-05 13:30", "YYYY-MM-DD HH:mm") == .Some(jan5 + 13.5 / 24.0 * DAY)
+    assert diagrams.read_moment("Jan 5 2024 1:30 pm", "MMM D YYYY h:mm a") == .Some(jan5 + 13.5 / 24.0 * DAY)
+    assert diagrams.read_moment("2024-01-05", "DD.MM.YY") == .Some(jan5)
+    assert diagrams.read_moment("1704412800", "X") == .Some(jan5)
+    for bad in ["2024-02-30", "soon", ""] { assert diagrams.read_moment(bad, "YYYY-MM-DD") == .None }
+    assert diagrams.read_moment("99999999999999999999", "X") == .None
+}
+
+test "a month after the end of January is the end of February" {
+    let .Some(m) = diagrams.read_lapse("1M") else { assert false; return }
+    assert m.after(day(2024, 1, 31)) == day(2024, 2, 29)
+    let .Some(d) = diagrams.read_lapse("1.5h") else { assert false; return }
+    assert d.after(0.0) == 5_400_000.0
+    assert diagrams.read_lapse("3x") is .None
+}
+
+test "moments are written in the format of the axis" {
+    let t = day(2024, 3, 7) + (15.0 * 60.0 + 4.0) * 60_000.0
+    assert diagrams.moment_text(t, "%Y-%m-%d") == "2024-03-07"
+    assert diagrams.moment_text(t, "%b %-d") == "Mar 7"
+    assert diagrams.moment_text(t, "%a %e %I:%M %p") == "Thu  7 03:04 PM"
+    assert diagrams.moment_text(t, "%B %j %%") == "March 067 %"
+}
+
+test "marks stand on weeks and months, and are no more than allowed" {
+    let (lo, hi) = (day(2024, 1, 3), day(2024, 4, 20))
+    let .Some(week) = diagrams.read_step("1week") else { assert false; return }
+    assert week.ticks(lo, hi, 100)[0] == day(2024, 1, 7)
+    let .Some(month) = diagrams.read_step("1month") else { assert false; return }
+    assert month.ticks(lo, hi, 100) == [day(2024, 2, 1), day(2024, 3, 1), day(2024, 4, 1)]
+    let .Some(one) = diagrams.read_step("1day") else { assert false; return }
+    assert one.ticks(lo, hi, 5).len() == 5
+}
+
+test "tasks follow each other and those that they name" {
+    let g = gantt("gantt\ntitle Release\nsection Build\nDesign :done, des, 2024-01-01, 2024-01-05\nCode :active, code, after des, 5d\nTest :crit, 3d\nsection Ship\nReview :rev, after code nobody, 2d\nLaunch :milestone, after des, until rev")?
+    assert spans(g) == ["Design 01-01 01-05", "Code 01-05 01-10", "Test 01-10 01-13", "Review 01-10 01-12", "Launch 01-05 01-10"]
+    assert g.sections == ["Build", "Ship"] && g.tasks[3].section == .Some(1)
+    assert g.tasks[0].tags.done && g.tasks[1].tags.active && g.tasks[2].tags.critical && g.tasks[4].tags.milestone
+}
+
+test "tasks that wait for each other are dropped" {
+    let g = gantt("gantt\nB :b, after a, 1d\nA :a, 2024-03-01, 2d\nC :c, after d, 1d\nD :d, after c, 1d")?
+    assert spans(g).len() == 2
+    assert spans(g).contains("B 03-03 03-04")
+}
+
+test "days off make a task end later, but not one with a fixed end" {
+    // The fifth of January 2024 was a Friday.
+    let g = gantt("gantt\nexcludes weekends, 2024-01-09\nA :2024-01-05, 3d\nB :2024-01-05, 2024-01-08")?
+    assert spans(g) == ["A 01-05 01-11", "B 01-05 01-08"]
+    assert spans(gantt("gantt\nweekend friday\nexcludes weekends\nA :2024-01-04, 2d")?) == ["A 01-04 01-08"]
+}
+
+test "the last day of a task may be its end" {
+    assert spans(gantt("gantt\ndateFormat DD/MM/YYYY\ninclusiveEndDates\nA :01/02/2024, 03/02/2024")?) == ["A 02-01 02-04"]
+}
+
+test "a pie has slices with names and values" {
+    let p = diagrams.read_pie(source_of("pie showData title Pets\n\"Dogs\" : 386\n\"Cats\" : 85.9\n\"None\" : -3")?, 400)?
+    assert p.title == .Some("Pets") && p.shows_data
+    assert ["${s.name} ${s.value}" for s in p.slices][0..2].to_vec() == ["Dogs 386.0", "Cats 85.9"]
+}
+
+test "ideas hang on those that stand further left" {
+    let m = diagrams.read_mindmap(source_of("mindmap\n  root((Middle))\n    A[One]\n      B(Two)\n    C)Three(")?, 400)?
+    assert [i.text.clone() for i in m.ideas] == ["Middle", "One", "Two", "Three"]
+    assert m.ideas[0].children == [1, 3] && m.ideas[1].children == [2]
+    assert m.ideas[0].bubble is .Circle && m.ideas[3].bubble is .Cloud
+}

@@ -1,0 +1,107 @@
+/// Pie charts: slices clockwise from the top, with percentages where they fit, and a legend.
+namespace diagrams
+
+struct Slice { name: str, value: f64 }
+
+struct Pie {
+    title: Option<str>
+    /// Whether the legend shows the values too.
+    shows_data: bool
+    slices: Vec<Slice>
+}
+
+fn read_pie(s: Source, most: u64) -> Pie fails { Refusal } {
+    let p = Pie { title: .None, shows_data: false, slices: [] }
+    let skipped = Skipped {}
+    for said in s.said() {
+        let t: view str = said.text
+        if t.starts_with("showData") {
+            p.shows_data = true
+            t = trim(t[8..t.len])
+        }
+        if word(t, "title") is .Some(rest) {
+            p.title = some_title(clean_quoted(rest))
+            continue
+        }
+        if t.is_empty() || is_description(t) { continue }
+        let value: Option<f64> = .None
+        if cut_last(t, ":") is .Some(c) { value = number64(trim(c.after)) }
+        let .Some(v) = value else { skipped.add(said.line, said.text); continue }
+        if v <= 0.0 { skipped.add(said.line, said.text); continue }
+        if p.slices.len() >= most { fail .TooMany { limit: most, what: "items" } }
+        if cut_last(t, ":") is .Some(c) { p.slices.push(Slice { name: clean_quoted(c.before), value: v }) }
+    }
+    if p.slices.is_empty() { fail skipped.refusal() }
+    p
+}
+
+/// `386`, `12.5`, `0.33`.
+fn plain_number(v: f64) -> str {
+    let s = ""
+    push_number(mut s, v, 2)
+    s
+}
+
+priv const PIE_R: f32 = 100.0
+priv const SWATCH: f32 = 12.0
+
+fn Pie.draw(p: Pie, look: Look) -> Option<Scene> needs { Type } {
+    let font = look.font.sound()
+    let small = look.small()
+    let n = p.slices.len()
+    // Values are measured against the largest, so that their sum stays finite.
+    let largest: f64 = 0.0
+    for s in p.slices { largest = largest.max(s.value) }
+    let total: f64 = 0.0
+    for s in p.slices { total += s.value / largest }
+    let shares = [s.value / largest / total for s in p.slices]
+
+    let names = [set_text(s.name, font) for s in p.slices]
+    let values = [if p.shows_data { set_text(plain_number(s.value), font) } else { no_text() } for s in p.slices]
+    let row = highest(names).max(highest(values)).max(font.line_height()).max(SWATCH) + 6.0
+    let wide: f32 = 0.0
+    for i in 0..n { wide = wide.max(SWATCH + 8.0 + names[i].size.w + (if p.shows_data { values[i].size.w + 8.0 } else { 0.0 })) }
+    let high = n.to_f32() * row - 6.0
+    let middle = pt(PIE_R.max(wide / 2.0), PIE_R)
+    let legend = pt((PIE_R - wide / 2.0).max(0.0), 2.0 * PIE_R + 20.0)
+    if 2.0 * PIE_R + 32.0 + wide <= look.room() {
+        let h = high.max(2.0 * PIE_R)
+        middle = pt(PIE_R, h / 2.0)
+        legend = pt(2.0 * PIE_R + 32.0, (h - high) / 2.0)
+    }
+
+    let c = Canvas.new()
+    let edges: Vec<f32> = []
+    let a: f32 = -90.0
+    for i in 0..n {
+        let sweep = shares[i].to_f32() * 360.0
+        let points = arc(middle, PIE_R, PIE_R, a, a + sweep, (sweep / 4.0).ceil().max(2.0).to_u64())
+        if n > 1 { points.push(middle) }
+        c.fill(points, look.solid(hue(i)))
+        edges.push(a)
+        a += sweep
+    }
+    if n > 1 { for e in edges { c.line([middle, on_ellipse(middle, PIE_R, PIE_R, e)], 2.0, look.surface) } }
+    for i in 0..n {
+        let sweep = shares[i].to_f32() * 360.0
+        let percent = ""
+        push_number(mut percent, shares[i] * 100.0, 0)
+        percent.push("%")
+        let t = set_text(percent, small.bold())
+        let r = PIE_R * 0.66
+        // Only where the slice is wide enough there.
+        if n == 1 || t.size.w + 6.0 <= 2.0 * PIE_R * 0.66 * radians((sweep / 2.0).min(90.0)).sin() {
+            let at = if n == 1 { middle } else { on_ellipse(middle, r, r, edges[i] + sweep / 2.0) }
+            c.label(t, at, small.bold(), ink_on(look.solid(hue(i))), .Center)
+        }
+    }
+    for i in 0..n {
+        let mid = legend.y + i.to_f32() * row + (row - 6.0) / 2.0
+        let x = legend.x
+        c.fill(rounded(Rect { x0: x, y0: mid - SWATCH / 2.0, x1: x + SWATCH, y1: mid + SWATCH / 2.0 }, 3.0), look.solid(hue(i)))
+        c.label_at(names[i], pt(x + SWATCH + 8.0, mid - names[i].size.h / 2.0), font, look.text, .Start)
+        let to = pt(x + SWATCH + 16.0 + names[i].size.w, mid - values[i].size.h / 2.0)
+        c.label_at(values[i], to, font, look.muted, .Start)
+    }
+    c.finish_at(1.0, look)
+}

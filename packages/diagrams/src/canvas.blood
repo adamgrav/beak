@@ -1,0 +1,126 @@
+/// What diagrams are drawn on: shapes and labels, wherever the layout puts them.
+namespace diagrams
+
+/// How a line is drawn.
+@derive(Copy, Eq, Show)
+pub struct Pen { pub width: f32, pub closed: bool = false, pub round: bool = true }
+
+/// An outline that is filled, or a line when it has a pen.
+pub struct Shape { pub points: Vec<Pt>, pub color: Color, pub pen: Option<Pen> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum Align { Start, Center, End }
+
+/// Text in a box whose upper left corner is `at`.
+pub struct Label {
+    pub text: str
+    pub code: Code
+    pub rows: Vec<Row>
+    pub at: Pt
+    pub size: Size
+    pub font: Font
+    pub color: Color
+    pub wraps: bool
+    pub align: Align
+}
+
+struct Canvas { shapes: Vec<Shape>, labels: Vec<Label> }
+
+fn Canvas.new() -> Canvas { Canvas { shapes: [], labels: [] } }
+
+fn Canvas.fill(mut c: Canvas, move points: Vec<Pt>, color: Color) {
+    if points.len() >= 3 { c.shapes.push(Shape { points, color }) }
+}
+
+/// A line through `points`.
+fn Canvas.line(mut c: Canvas, move points: Vec<Pt>, width: f32, color: Color) {
+    if points.len() >= 2 { c.shapes.push(Shape { points, color, pen: .Some(Pen { width }) }) }
+}
+
+/// An outline without a filling.
+fn Canvas.outline(mut c: Canvas, move points: Vec<Pt>, width: f32, color: Color) {
+    if points.len() >= 2 { c.shapes.push(Shape { points, color, pen: .Some(Pen { width, closed: true }) }) }
+}
+
+fn Canvas.shape(mut c: Canvas, move points: Vec<Pt>, fill: Color, border: Color, width: f32) {
+    c.fill(points.clone(), fill)
+    c.outline(points, width, border)
+}
+
+/// Dashes `on` long with gaps of `off` along `points`.
+fn Canvas.dashed(mut c: Canvas, points: [Pt], width: f32, color: Color, on: f32, off: f32) {
+    let pen = Pen { width, round: false }
+    let dash: Vec<Pt> = []
+    let drawing = true
+    let left = on
+    // Not without end, whatever the length.
+    let budget: u64 = 20000
+    for i in 1..points.len {
+        let (a, b) = (points[i - 1], points[i])
+        let len = dist(a, b)
+        if !len.is_finite() { continue }
+        let t: f32 = 0.0
+        while t < len {
+            if budget == 0 { return }
+            budget -= 1
+            let step = left.min(len - t)
+            if drawing {
+                if dash.is_empty() { dash.push(lerp(a, b, t / len)) }
+                dash.push(lerp(a, b, (t + step) / len))
+            }
+            t += step
+            left -= step
+            if left <= 0.001 {
+                if drawing && dash.len() >= 2 {
+                    c.shapes.push(Shape { points: std.mem.take(mut dash), color, pen: .Some(pen) })
+                }
+                dash.clear()
+                drawing = !drawing
+                left = if drawing { on } else { off }
+            }
+        }
+    }
+    if dash.len() >= 2 { c.shapes.push(Shape { points: dash, color, pen: .Some(pen) }) }
+}
+
+/// `t` with its middle at `center`.
+fn Canvas.label(mut c: Canvas, t: Text, center: Pt, font: Font, color: Color, align: Align) {
+    c.label_at(t, center.shift(-t.size.w / 2.0, -t.size.h / 2.0), font, color, align)
+}
+
+/// `t` with its upper left corner at `at`.
+fn Canvas.label_at(mut c: Canvas, t: Text, at: Pt, font: Font, color: Color, align: Align) {
+    if !t.text.is_empty() { c.labels.push(label_of(t, at, font, color, align)) }
+}
+
+fn label_of(t: Text, at: Pt, font: Font, color: Color, align: Align) -> Label {
+    Label {
+        text: t.text.clone(), code: t.code.clone(), rows: t.rows.clone(), at, size: t.size, font: font.sound(), color
+        wraps: t.wraps, align
+    }
+}
+
+/// Draws `more` over this.
+fn Canvas.append(mut c: Canvas, move more: Canvas) {
+    let Canvas { shapes, labels } = move more
+    for s in move shapes { c.shapes.push(s) }
+    for l in move labels { c.labels.push(l) }
+}
+
+/// The box around everything drawn.
+fn Canvas.bounds(c: Canvas) -> Rect {
+    let r = NOWHERE
+    for s in c.shapes {
+        let by = if s.pen is .Some(p) { p.width / 2.0 } else { 0.0 }
+        for p in s.points { r.add(p, by) }
+    }
+    for l in c.labels {
+        r.add(l.at, 0.0)
+        r.add(l.at.shift(l.size.w, l.size.h), 0.0)
+    }
+    if r.x0 > r.x1 { Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } } else { r }
+}
+
+fn Canvas.width(c: Canvas) -> f32 { c.bounds().width() }
+
+fn Canvas.is_empty(c: Canvas) -> bool { c.shapes.is_empty() && c.labels.is_empty() }

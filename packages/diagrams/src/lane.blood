@@ -1,0 +1,127 @@
+/// The two best ways for an edge: one curve from node to node, or one straight lane past
+/// everything between them.
+namespace diagrams
+
+/// How many pairs of ports are tried.
+priv const TRIES: u64 = 16
+
+/// One curve from port to port, moved to the side as little as possible.
+fn Router.one_curve(r: Router, i: u64, path: Vec<Pt>, first: f32, last: f32) -> Option<Vec<Pt>> {
+    let (from, to) = r.ends[i]
+    let (c0, c1) = (r.centers[from].x, r.centers[to].x)
+    let (r0, r1) = (r.port_reach(from), r.port_reach(to))
+    let xs: Vec<f32> = [path[k].x for k in 1..path.len() - 1]
+    for x in [c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1] { xs.push(x) }
+    let starts: Vec<f32> = []
+    let ends: Vec<f32> = []
+    for x in xs {
+        let (a, b) = (clamp(x, c0 - r0, c0 + r0), clamp(x, c1 - r1, c1 + r1))
+        if !starts.contains(a) { starts.push(a) }
+        if !ends.contains(b) { ends.push(b) }
+    }
+    // An end that was moved apart from others stays there.
+    let slot = if r.slots.is_empty() { Slots {} } else { r.slots[i] }
+    if slot.start is .Some(x) { starts = [x] }
+    if slot.end is .Some(x) { ends = [x] }
+    let pairs: Vec<Pt> = []
+    for a in starts { for b in ends { pairs.push(pt(a, b)) } }
+    pairs.sort_by { p, q => order(cost(p, c0, c1), cost(q, c0, c1)) }
+
+    let last_try: Option<Pt> = .None
+    let tried: u64 = 0
+    for p in pairs {
+        if last_try is .Some(q) { if (p.x - q.x).abs() < 0.5 && (p.y - q.y).abs() < 0.5 { continue } }
+        last_try = .Some(p)
+        let (a, b) = (r.port(from, p.x, first), r.port(to, p.y, -last))
+        if r.is_clear(i, Bend { a, b }) { return .Some([a, b]) }
+        tried += 1
+        if tried == TRIES { return .None }
+    }
+    .None
+}
+
+/// How far an edge from `p.x` to `p.y` goes sideways, and how far its ends are from the middles.
+priv fn cost(p: Pt, c0: f32, c1: f32) -> f32 { (p.x - p.y).abs() * 4.0 + (p.x - c0).abs() + (p.y - c1).abs() }
+
+/// A bend from a port into a lane: along the way it goes, `deep` far, to the lane at `x`.
+@derive(Copy)
+priv struct Ramp { port: Pt, x: f32, way: f32 }
+
+priv fn Ramp.end(m: Ramp, deep: f32) -> Pt { pt(m.x, m.port.y + m.way * deep) }
+
+/// Whether the bend is clear, also when its line starts a little later for a head.
+priv fn Router.ramp_clears(r: Router, i: u64, m: Ramp, to: Pt) -> bool {
+    r.is_clear(i, Bend { a: m.port, b: to }) && r.is_clear(i, Bend { a: m.port.shift(0.0, m.way * 6.0), b: to })
+}
+
+/// How deep the bend goes: as deep as it can, up to `cap`, for an easy curve.
+priv fn Router.ramp_depth(r: Router, i: u64, m: Ramp, cap: f32) -> Option<f32> {
+    let dx = (m.x - m.port.x).abs()
+    let lo = (0.75 * dx).max(20.0).min(cap)
+    let hi = (2.8 * dx).max(52.0).min(cap)
+    if hi < lo - 0.001 { return .None }
+    let step: u64 = 12
+    while step > 0 {
+        step -= 1
+        let d = lo + (hi - lo) * step.to_f32() / 11.0
+        if !r.ramp_clears(i, m, m.end(d)) { continue }
+        // Stopped by something, the bend stays a little further away from it.
+        let eased = (d * 0.92).max(lo)
+        return .Some(if step < 11 && r.ramp_clears(i, m, m.end(eased)) { eased } else { d })
+    }
+    .None
+}
+
+/// A way from `a` to `b` along one lane: straight on from one port with a bend into the other, or
+/// with a bend at both ends.
+fn Router.one_lane(r: Router, i: u64, path: Vec<Pt>, a: Pt, b: Pt, way: f32) -> Option<Vec<Pt>> {
+    let span = (b.y - a.y) * way
+    if span < 24.0 || path.len() < 3 { return .None }
+    if (b.x - a.x).abs() >= 0.5 {
+        let best: Option<(f32, Vec<Pt>)> = .None
+        let into_end = Ramp { port: b, x: a.x, way: -way }
+        if r.ramp_depth(i, into_end, span - 4.0) is .Some(d) {
+            let p = into_end.end(d)
+            if r.is_clear(i, Bend { a, b: p }) { best = .Some((d, [a, p, b])) }
+        }
+        let out_of_start = Ramp { port: a, x: b.x, way }
+        if r.ramp_depth(i, out_of_start, span - 4.0) is .Some(d) {
+            let p = out_of_start.end(d)
+            let deeper = true
+            if best is .Some((other, _)) { deeper = d >= other }
+            if deeper && r.is_clear(i, Bend { a: p, b }) { best = .Some((d, [a, p, b])) }
+        }
+        if best is .Some((_, points)) { return .Some(points.clone()) }
+    }
+
+    let lanes: Vec<f32> = [path[k].x for k in 1..path.len() - 1]
+    lanes.sort_by { p, q => order((p - a.x).abs() + (p - b.x).abs(), (q - a.x).abs() + (q - b.x).abs()) }
+    let before: Option<f32> = .None
+    for x in lanes {
+        if before is .Some(other) { if (x - other).abs() < 1.0 { continue } }
+        before = .Some(x)
+        if (x - a.x).abs() < 0.5 || (x - b.x).abs() < 0.5 { continue }
+        // The bends share the way at the middle of where the layout passes by on this lane.
+        let (lo, hi) = (std.f32.MAX, std.f32.MIN)
+        for k in 1..path.len() - 1 {
+            if (path[k].x - x).abs() >= 2.0 { continue }
+            let u = clamp((path[k].y - a.y) * way, 0.0, span)
+            lo = lo.min(u)
+            hi = hi.max(u)
+        }
+        let mid = if lo <= hi { (lo + hi) * 0.5 } else { span * 0.5 }
+        let (m1, m2) = (Ramp { port: a, x, way }, Ramp { port: b, x, way: -way })
+        let .Some(d1) = r.ramp_depth(i, m1, mid.max(24.0).min(span * 0.8)) else { continue }
+        let .Some(d2) = r.ramp_depth(i, m2, (span - mid).max(24.0).min(span * 0.8)) else { continue }
+        if d1 + d2 > span {
+            let k = span / (d1 + d2)
+            d1 = d1 * k
+            d2 = d2 * k
+        }
+        let (p1, p2) = (m1.end(d1), m2.end(d2))
+        if r.ramp_clears(i, m1, p1) && r.ramp_clears(i, m2, p2) && r.is_clear(i, Bend { a: p1, b: p2 }) {
+            return .Some(if (p2.y - p1.y).abs() < 1.0 { [a, p1, b] } else { [a, p1, p2, b] })
+        }
+    }
+    .None
+}

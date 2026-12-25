@@ -1,0 +1,230 @@
+/// The nodes and links in lines such as `A[One] --> B & C -.->|two| D`, which flowcharts and
+/// block diagrams share.
+namespace diagrams
+
+/// A node where it is mentioned. Its label and form are given in one of those places.
+struct Mention { id: str, look: Option<Shaped>, class: Option<str> }
+
+struct Shaped { label: Option<str>, form: Form }
+
+struct Link { id: Option<str>, line: LineKind, start: Head, end: Head, ranks: u64, label: Option<str> }
+
+priv struct Brackets { open: str, close: str, form: Form }
+
+/// The longer ones come first.
+priv const BRACKETS: [Brackets; 10] = [
+    Brackets { open: "(((", close: ")))", form: .DoubleCircle }, Brackets { open: "([", close: "])", form: .Stadium }
+    Brackets { open: "[[", close: "]]", form: .Subroutine }, Brackets { open: "[(", close: ")]", form: .Cylinder }
+    Brackets { open: "((", close: "))", form: .Circle }, Brackets { open: "{{", close: "}}", form: .Hexagon }
+    Brackets { open: ">", close: "]", form: .Asymmetric }, Brackets { open: "[", close: "]", form: .Rect }
+    Brackets { open: "(", close: ")", form: .Round }, Brackets { open: "{", close: "}", form: .Diamond }
+]
+
+/// Appends the nodes in `A & B`.
+fn Cursor.mentions(mut c: Cursor, mut out: Vec<Mention>) -> bool {
+    while true {
+        let .Some(id) = c.ident() else { return false }
+        let look = c.shaped()
+        let class: Option<str> = .None
+        if c.eat(":::") {
+            class = c.ident()
+            if class is .None { return false }
+        }
+        out.push(Mention { id, look, class })
+        c.skip_space()
+        if !c.eat("&") { return true }
+        c.skip_space()
+    }
+    true
+}
+
+/// A name: letters, digits, `_`, and `-` between them.
+fn Cursor.ident(mut c: Cursor) -> Option<str> {
+    let from = c.i
+    while c.i < c.s.len {
+        if c.name_at(c.i) {
+            c.i += c.s.decode_char(c.i).len
+        } else if c.s.byte(c.i) == '-' && c.i > from && c.i + 1 < c.s.len && c.name_at(c.i + 1) {
+            c.i += 1
+        } else {
+            break
+        }
+    }
+    if c.i > from { .Some(c.s[from..c.i].clone()) } else { .None }
+}
+
+priv fn Cursor.name_at(c: Cursor, at: u64) -> bool { c.s.byte(at) == '_' || alnum_at(c.s, at) }
+
+/// The label and form of a node in brackets or in `@{ … }`, or `None` without any. A bracket that
+/// is not closed makes a box with the text as it is, so `[/route]` has the label `/route`.
+fn Cursor.shaped(mut c: Cursor) -> Option<Shaped> {
+    let b = c.peek()
+    let from = c.i
+    if stands_at(c.s, c.i, "@{") {
+        if c.metadata() is .Some(m) { return .Some(Shaped { label: m.label.clone(), form: m.form }) }
+    } else if b == '[' || b == '(' || b == '{' || b == '>' {
+        if c.bracketed() is .Some(m) { return .Some(Shaped { label: m.label.clone(), form: m.form }) }
+    } else {
+        return .None
+    }
+    c.i = from
+    .Some(c.loose())
+}
+
+/// `@{ shape: cyl, label: "Postgres" }`. What it does not know leaves a plain box.
+priv fn Cursor.metadata(mut c: Cursor) -> Option<Shaped> {
+    c.eat("@{")
+    let .Some(end) = find_close(c.s, c.i, "{", "}") else { return .None }
+    let out = Shaped { label: .None, form: .Rect }
+    let from = c.i
+    while from < end {
+        let to = std.num.min(find_unquoted(c.s, from, ",") ?? end, end)
+        let part = c.s[from..to].clone()
+        from = to + 1
+        let .Some(p) = cut(part, ":") else { continue }
+        let value = trim(p.after)
+        match trim(p.before) {
+            "shape" => { out.form = Form.named(std.text.ascii_lower_str(trim_all(value, '"').to_owned())) ?? .Rect }
+            "label" => { out.label = .Some(clean_quoted(value)) }
+            // Icons and pictures are not fetched: their frame is drawn with the label.
+            "form" if out.form == .Rect => {
+                out.form = match trim_all(value, '"') { "circle" => .Circle, "rounded" => .Round, _ => .Rect }
+            }
+            _ => {}
+        }
+    }
+    c.i = end + 1
+    .Some(out)
+}
+
+priv fn Cursor.bracketed(mut c: Cursor) -> Option<Shaped> {
+    let slanted = stands_at(c.s, c.i, "[/") || stands_at(c.s, c.i, "[\\")
+    if slanted {
+        let up = c.s.byte(c.i + 1) == '/'
+        let from = c.i + 2
+        let .Some(end) = find_close(c.s, from, "[", "]") else { return .None }
+        if end == from { return .None }
+        let last = c.s.byte(end - 1)
+        if last != '/' && last != '\\' { return .None }
+        c.i = end + 1
+        let form: Form = if up { if last == '/' { .LeanRight } else { .TrapBottom } } else if last == '/' { .TrapTop } else { .LeanLeft }
+        return .Some(Shaped { label: .Some(clean_quoted(c.s[from..end - 1])), form })
+    }
+    let at: u64 = 0
+    while at < BRACKETS.len && !stands_at(c.s, c.i, BRACKETS[at].open) { at += 1 }
+    if at == BRACKETS.len { return .None }
+    let b = BRACKETS[at]
+    c.i += b.open.len
+    c.skip_space()
+    if c.peek() == '"' {
+        let label = c.quoted()
+        c.skip_space()
+        if label is .None || !c.eat(b.close) { return .None }
+        return .Some(Shaped { label, form: b.form })
+    }
+    let from = c.i
+    let .Some(end) = find_close(c.s, from, b.open, b.close) else { return .None }
+    c.i = end + b.close.len
+    .Some(Shaped { label: .Some(clean(c.s[from..end])), form: b.form })
+}
+
+/// The label between the quote that comes next and the one that ends it.
+priv fn Cursor.quoted(mut c: Cursor) -> Option<str> {
+    let from = c.i + 1
+    let end = after_quote(c.s, from) ?? 0
+    if end == 0 { return .None }
+    c.i = end
+    .Some(clean(unescaped(c.s[from..end - 1])))
+}
+
+/// `s` without the backslashes that keep the characters after them.
+priv fn unescaped(s: str) -> str {
+    let out = ""
+    let (from, i): (u64, u64) = (0, 0)
+    while i < s.len {
+        if s.byte(i) != '\\' { i += 1; continue }
+        out.push(s[from..i])
+        from = i + 1
+        i = from
+        if i < s.len { i += s.decode_char(i).len }
+    }
+    out.push(s[from..s.len])
+    out
+}
+
+/// A box from a bracket to the one that matches it, or to the end of the statement.
+priv fn Cursor.loose(mut c: Cursor) -> Shaped {
+    let data = stands_at(c.s, c.i, "@{")
+    let (open, close) = match c.peek() { '(' => ("(", ")"), '{' | '@' => ("{", "}"), '>' => (">", "]"), _ => ("[", "]") }
+    let from = c.i + (if data { 2 } else { 1 })
+    let end = find_close(c.s, from, open, close)
+    let label = clean_quoted(c.s[from..end ?? c.s.len])
+    c.i = if end is .Some(e) { e + 1 } else { c.s.len }
+    Shaped { label: if data || label.is_empty() { .None } else { .Some(label) }, form: .Rect }
+}
+
+/// `-->`, `==text==>`, `<-.->|text|`, `e1@--x` and the like.
+fn Cursor.link(mut c: Cursor) -> Option<Link> {
+    let from = c.i
+    let id = c.ident()
+    if !(id is .Some(_) && c.eat("@") && is_link_start(c.peek())) {
+        id = .None
+        c.i = from
+    }
+    let start: Head = .None
+    let b = c.peek()
+    if c.eat("<") {
+        start = .Arrow
+    } else if (b == 'o' || b == 'x') && c.i + 1 < c.s.len && (c.s.byte(c.i + 1) == '-' || c.s.byte(c.i + 1) == '=') {
+        c.i += 1
+        start = if b == 'o' { .Circle } else { .Cross }
+    }
+    let dashes = c.dashes()
+    if dashes.len() < 2 { return .None }
+    let end = c.end_head()
+    let label: Option<str> = .None
+    if end == .None && (dashes == "--" || dashes == "==" || dashes == "-.") {
+        let close = if dashes == "-." { ".-" } else { dashes.clone() }
+        let .Some(at) = find_unquoted(c.s, c.i, close) else { return .None }
+        let text = clean_quoted(c.s[c.i..at])
+        if text.is_empty() { return .None }
+        label = .Some(text)
+        c.i = at
+        dashes = c.dashes()
+        end = c.end_head()
+    }
+    let line: LineKind = if dashes.contains("~") { .Hidden } else if dashes.contains("=") { .Thick } else if dashes.contains(".") { .Dotted } else { .Solid }
+    let dots: u64 = 0
+    for i in 0..dashes.len() { if dashes.byte(i) == '.' { dots += 1 } }
+    let ranks = dashes.len() - dots
+    if line == .Dotted { ranks = dots } else { ranks -= std.num.min(ranks, if end == .None { 2 } else { 1 }) }
+    let after = c.i
+    c.skip_space()
+    if c.eat("|") {
+        let .Some(at) = find_unquoted(c.s, c.i, "|") else { return .None }
+        let text = clean_quoted(c.s[c.i..at])
+        c.i = at + 1
+        if !text.is_empty() { label = .Some(text) }
+    } else {
+        c.i = after
+    }
+    .Some(Link { id, line, start, end, ranks: std.num.min(std.num.max(ranks, 1), MOST_RANKS), label })
+}
+
+priv fn is_link_start(b: u8) -> bool { b == '-' || b == '=' || b == '.' || b == '~' || b == '<' || b == 'o' || b == 'x' }
+
+priv fn Cursor.dashes(mut c: Cursor) -> str {
+    let from = c.i
+    while c.peek() == '-' || c.peek() == '=' || c.peek() == '.' || c.peek() == '~' { c.i += 1 }
+    c.s[from..c.i].clone()
+}
+
+priv fn Cursor.end_head(mut c: Cursor) -> Head {
+    if c.eat(">") { return .Arrow }
+    let b = c.peek()
+    if b != 'o' && b != 'x' { return .None }
+    let next = c.i + 1
+    if next < c.s.len && c.s.byte(next) != '|' && space_at(c.s, next) == 0 { return .None }
+    c.i = next
+    if b == 'o' { .Circle } else { .Cross }
+}

@@ -1,0 +1,195 @@
+/// Mind maps: a tree given by indentation, drawn from its root to both sides.
+namespace diagrams
+
+/// How a node of a mind map looks: `[square]`, `(rounded)`, `((circle))`, `))bang((`, `)cloud(`,
+/// `{{hexagon}}`, or plain.
+@derive(Copy, Eq)
+enum Bubble { Plain, Square, Rounded, Circle, Bang, Cloud, Hexagon }
+
+struct Idea { text: str, bubble: Bubble, depth: u64, children: Vec<u64> }
+
+/// Nodes in the order of the source. The first is the root.
+struct Mindmap { ideas: Vec<Idea> }
+
+fn read_mindmap(s: Source, most: u64) -> Mindmap fails { Refusal } {
+    let ideas: Vec<Idea> = []
+    // The nodes that the next one may belong to, each with its indentation.
+    let open: Vec<(u64, u64)> = []
+    let skipped = Skipped {}
+    for l in s.body {
+        if l.text.starts_with("::icon(") || l.text.starts_with(":::") || is_description(l.text) { continue }
+        let .Some((text, bubble)) = read_idea(l.text) else { skipped.add(l.number, l.text); continue }
+        if ideas.len() >= most { fail .TooMany { limit: most, what: "items" } }
+        let id = ideas.len()
+        // There is one root, which holds even what is indented less.
+        while open.len() > 1 && open[open.len() - 1].0 >= l.indent { let _ = try open.pop() }
+        let depth: u64 = 0
+        if id > 0 {
+            let parent = open[open.len() - 1].1
+            depth = ideas[parent].depth + 1
+            if depth > MAX_DEPTH { fail .TooDeep }
+            ideas[parent].children.push(id)
+        }
+        ideas.push(Idea { text, bubble, depth, children: [] })
+        open.push((l.indent, id))
+    }
+    if ideas.is_empty() { fail skipped.refusal() }
+    Mindmap { ideas }
+}
+
+/// `id[text]`, `id((text))` and so on, or a bare line. An opening bracket without its partner is text.
+priv fn read_idea(line: str) -> Option<(str, Bubble)> {
+    let l: view str = line
+    if cut_last(l, ":::") is .Some(c) {
+        if !c.after.contains(")") && !c.after.contains("]") && !c.after.contains("}") { l = trim(c.before) }
+    }
+    if l.is_empty() { return .None }
+    let at: u64 = 0
+    while at < l.len && !(l.byte(at) == '[' || l.byte(at) == '(' || l.byte(at) == ')' || l.byte(at) == '{') { at += 1 }
+    let rest = l[at..l.len]
+    for (open, close, bubble) in BUBBLES {
+        if within(rest, open, close) is .Some(inner) { if inner.len > 0 { return .Some((clean_quoted(inner), bubble)) } }
+    }
+    .Some((clean_quoted(l), .Plain))
+}
+
+priv const BUBBLES: [(str, str, Bubble); 7] = [
+    ("((", "))", .Circle), ("))", "((", .Bang), ("{{", "}}", .Hexagon), (")", "(", .Cloud), ("(", ")", .Rounded)
+    ("[", "]", .Square), ("{", "}", .Rounded)
+]
+
+priv const IDEA_GAP_X: f32 = 40.0
+priv const IDEA_GAP_Y: f32 = 10.0
+
+/// A node with its place. `side` is -1 left of the root and 1 right of it.
+priv struct Bough { label: Text, size: Size, side: f32 = 0.0, branch: u64 = 0, at: Pt = Pt { x: 0.0, y: 0.0 } }
+
+/// A tree being laid out: `high` is the height of each node with all that hangs on it.
+priv struct Growth { boughs: Vec<Bough>, high: Vec<f32>, columns: [Vec<f32>; 2] }
+
+fn Mindmap.draw(m: Mindmap, look: Look) -> Option<Scene> needs { Type } {
+    let n = m.ideas.len()
+    let g = Growth { boughs: Vec.with_capacity(n), high: Vec.filled(n, 0.0), columns: [Vec.filled(MAX_DEPTH + 1, 0.0), Vec.filled(MAX_DEPTH + 1, 0.0)] }
+    for i in 0..n {
+        let label = set_within(m.ideas[i].text, idea_font(look, i), 150.0)
+        g.boughs.push(Bough { size: m.bubble(i).size(label.size), label })
+    }
+    for k in 0..n {
+        let i = n - 1 - k
+        g.high[i] = g.boughs[i].size.h.max(stacked(m.ideas[i].children, g.high))
+    }
+
+    // Branches fill the right side in order until it holds half of the height.
+    let top = m.ideas[0].children
+    let total: f32 = 0.0
+    for k in top { total += g.high[k] }
+    let sides: [Vec<u64>; 2] = [[], []]
+    let held: f32 = 0.0
+    for b in 0..top.len() {
+        let k = top[b]
+        let right = sides[1].is_empty() || held + g.high[k] / 2.0 <= total / 2.0
+        if right { held += g.high[k]; sides[1].push(k) } else { sides[0].push(k) }
+        g.mark(m, k, b, if right { 1.0 } else { -1.0 })
+    }
+    // Every depth on a side is a column as wide as its widest node.
+    for i in 1..n {
+        let depth = m.ideas[i].depth
+        let w = g.boughs[i].size.w
+        if g.boughs[i].side > 0.0 { g.columns[1][depth] = g.columns[1][depth].max(w) } else { g.columns[0][depth] = g.columns[0][depth].max(w) }
+    }
+    for side in 0..2 { g.place_all(m, sides[side], -stacked(sides[side], g.high) / 2.0) }
+
+    let c = Canvas.new()
+    for i in 0..n {
+        let p = g.boughs[i]
+        let width = (3.5 - m.ideas[i].depth.to_f32() * 0.75).max(1.25)
+        for k in m.ideas[i].children {
+            let q = g.boughs[k]
+            let a = p.at.shift(q.side * p.size.w / 2.0, 0.0)
+            let b = q.at.shift(-q.side * q.size.w / 2.0, 0.0)
+            c.line(s_curve(a, b, false), width, look.solid(hue(q.branch + 1)))
+        }
+    }
+    for i in 0..n {
+        let h = hue(g.boughs[i].branch + 1)
+        let p = match m.ideas[i].depth {
+            0 => {
+                let fill = look.solid(hue(0))
+                Paint { fill, border: look.strong(hue(0)), text: ink_on(fill) }
+            }
+            1 => Paint { fill: look.soft(h), border: look.strong(h), text: look.text }
+            _ => Paint { fill: over(look.soft(h).alpha(0.55), look.surface), border: look.strong(h).alpha(0.7), text: look.text }
+        }
+        c.idea(m.bubble(i), g.boughs[i], p, idea_font(look, i))
+    }
+    c.finish(look)
+}
+
+priv fn idea_font(look: Look, i: u64) -> Font { if i == 0 { look.font.bold() } else { look.font } }
+
+/// A plain root is drawn round, so that it reads as the centre.
+priv fn Mindmap.bubble(m: Mindmap, i: u64) -> Bubble {
+    if i == 0 && m.ideas[0].bubble == .Plain { .Rounded } else { m.ideas[i].bubble }
+}
+
+/// How high `nodes` are above each other.
+priv fn stacked(nodes: Vec<u64>, high: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    for k in nodes { sum += high[k] }
+    if nodes.is_empty() { 0.0 } else { sum + IDEA_GAP_Y * (nodes.len() - 1).to_f32() }
+}
+
+/// Gives a node and all below it to a branch on one side.
+priv fn Growth.mark(mut g: Growth, m: Mindmap, i: u64, branch: u64, side: f32) {
+    g.boughs[i].side = side
+    g.boughs[i].branch = branch
+    for k in m.ideas[i].children { g.mark(m, k, branch, side) }
+}
+
+/// Places `nodes` below each other from `top` on.
+priv fn Growth.place_all(mut g: Growth, m: Mindmap, nodes: Vec<u64>, top: f32) {
+    let y = top
+    for k in nodes {
+        g.place(m, k, y)
+        y += g.high[k] + IDEA_GAP_Y
+    }
+}
+
+priv fn Growth.place(mut g: Growth, m: Mindmap, i: u64, top: f32) {
+    let side = g.boughs[i].side
+    let x: f32 = 0.0
+    for d in 1..m.ideas[i].depth { x += (if side > 0.0 { g.columns[1][d] } else { g.columns[0][d] }) + IDEA_GAP_X }
+    x = x + g.boughs[0].size.w / 2.0 + IDEA_GAP_X
+    g.boughs[i].at = pt(side * (x + g.boughs[i].size.w / 2.0), top + g.high[i] / 2.0)
+    g.place_all(m, m.ideas[i].children, top + (g.high[i] - stacked(m.ideas[i].children, g.high)) / 2.0)
+}
+
+priv fn Bubble.form(b: Bubble) -> Option<Form> {
+    match b {
+        .Circle => .Some(.Circle)
+        .Bang => .Some(.Bang)
+        .Cloud => .Some(.Cloud)
+        .Hexagon => .Some(.Hexagon)
+        _ => .None
+    }
+}
+
+priv fn Bubble.size(b: Bubble, t: Size) -> Size {
+    let .Some(f) = b.form() else { return size(t.w + 24.0, (t.h + 14.0).max(32.0)) }
+    let s = f.size(t)
+    if b == .Hexagon { size(s.w, (t.h + 16.0).max(34.0)) } else { s }
+}
+
+priv fn Canvas.idea(mut c: Canvas, b: Bubble, p: Bough, paint: Paint, font: Font) {
+    let r = p.size.around(p.at)
+    match b {
+        .Plain => {
+            c.fill(rounded(r, 4.0), paint.fill)
+            c.line([pt(r.x0, r.y1), pt(r.x1, r.y1)], 2.0, paint.border)
+        }
+        .Square => { c.shape(box_outline(r), paint.fill, paint.border, 1.0) }
+        .Rounded => { c.shape(rounded(r, 10.0), paint.fill, paint.border, 1.0) }
+        _ => { if b.form() is .Some(f) { c.shape(f.outline(p.at, p.size, RECT_RADIUS), paint.fill, paint.border, 1.0) } }
+    }
+    c.label(p.label, p.at, font, paint.text, .Center)
+}

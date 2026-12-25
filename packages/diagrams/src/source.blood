@@ -1,0 +1,113 @@
+/// A diagram's source as lines: without comments, directives and front matter.
+namespace diagrams
+
+/// Every kind of diagram drawn here, by its first word.
+const KINDS: [str; 27] = [
+    "graph", "flowchart", "sequenceDiagram", "stateDiagram", "stateDiagram-v2", "classDiagram", "erDiagram",
+    "gantt", "pie", "mindmap", "timeline", "journey", "gitGraph", "gitGraph:", "quadrantChart", "xychart-beta",
+    "xychart", "sankey-beta", "sankey", "block-beta", "block", "requirementDiagram", "C4Context", "C4Container",
+    "C4Component", "C4Dynamic", "C4Deployment"
+]
+
+/// A line with something on it: its number from 1, how far it is indented, and its trimmed text.
+struct Line { number: u64, indent: u64, text: str }
+
+struct Source {
+    /// The title in the front matter.
+    title: Option<str>
+    /// The first word, and what follows it on its line.
+    kind: str
+    header: Line
+    body: Vec<Line>
+}
+
+/// Lines of `src` with neither comments (`%%`) nor directives (`%%{ … }%%`), which may span lines.
+fn bare_lines(src: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let directive = false
+    let (from, number): (u64, u64) = (0, 0)
+    while from < src.len {
+        let to = src.find_sub_in(from, src.len, "\n") ?? src.len
+        number = number + 1
+        let raw: view str = src[from..to]
+        from = to + 1
+        let line: view str = trim(raw)
+        if directive || line.starts_with("%%{") {
+            let .Some(c) = cut(line, "}%%") else {
+                directive = true
+                continue
+            }
+            directive = false
+            let rest: view str = trim(c.after)
+            if rest.len > 0 && !rest.starts_with("%%") { out.push(Line { number, indent: 0, text: rest.to_owned() }) }
+        } else if line.len > 0 && !line.starts_with("%%") {
+            out.push(Line { number, indent: raw.len - trim_start(raw).len, text: line.to_owned() })
+        }
+    }
+    out
+}
+
+/// Where the front matter in `lines` ends: 0 without any.
+fn front_matter(lines: Vec<Line>) -> u64 {
+    if lines.is_empty() || lines[0].text != "---" { return 0 }
+    for i in 1..lines.len() {
+        if lines[i].text == "---" { return i + 1 }
+    }
+    lines.len()
+}
+
+/// `None` when there is nothing in it.
+fn Source.read(src: str) -> Option<Source> {
+    let lines = bare_lines(src)
+    let from = front_matter(lines)
+    let title: Option<str> = .None
+    for l in lines.view_of()[0..from] {
+        if after(l.text, "title:") is .Some(rest) {
+            let t = clean_quoted(rest)
+            if t.len > 0 { title = .Some(t) }
+        }
+    }
+    if from == lines.len() { return .None }
+    let first = lines[from]
+    let end: u64 = 0
+    while end < first.text.len && first.text.byte(end) != 59 && space_at(first.text, end) == 0 {
+        end = end + first.text.decode_char(end).len
+    }
+    let next = if end == first.text.len { end } else { end + first.text.decode_char(end).len }
+    .Some(Source {
+        title
+        kind: first.text[0..end].clone()
+        header: Line { number: first.number, indent: 0, text: first.text[next..first.text.len].clone() }
+        body: lines.view_of()[from + 1..lines.len()].to_vec()
+    })
+}
+
+/// Whether the first word of `src` names a kind of diagram that is drawn here.
+pub fn known(src: str) -> bool {
+    let .Some(s) = Source.read(src) else { return false }
+    is_kind(s.kind)
+}
+
+fn is_kind(name: str) -> bool {
+    for k in KINDS { if k == name { return true } }
+    false
+}
+
+/// A statement and the number of its line.
+struct Said { line: u64, text: str }
+
+/// The statements of all lines, that of the header first.
+fn Source.said(s: Source) -> Vec<Said> {
+    let out: Vec<Said> = [Said { line: s.header.number, text: t.clone() } for t in statements(s.header.text)]
+    for l in s.body { for t in statements(l.text) { out.push(Said { line: l.number, text: t.clone() }) } }
+    out
+}
+
+/// Whether a line only describes the diagram to screen readers.
+fn is_description(s: str) -> bool { s.starts_with("accTitle") || s.starts_with("accDescr") }
+
+/// A cleaned title, unless there is nothing in it.
+fn some_title(move s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s) } }
+
+/// The place of the last of `n`, if there is any.
+fn last_of(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n - 1) } }

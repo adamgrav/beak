@@ -1,0 +1,66 @@
+/// Sources that were made to break things, or are only half there.
+namespace diagrams.tests
+
+const WHOLE: [str; 6] = [
+    "flowchart LR\n  subgraph one [The first]\n    A[\"a & b\"] -->|yes| B{Which?}\n  end\n  B -. no .-> C@{ shape: cyl, label: \"D\" }\n  style A fill:#f00,stroke:#0f0\n  linkStyle 0 stroke:#22c55e",
+    "sequenceDiagram\n  autonumber\n  actor U as User\n  U->>+A: hi\n  loop retry\n    A->>B: call\n    B--xA: fail\n  end\n  Note left of U: waits\n  A-->>-U: done",
+    "gantt\n  title Plan\n  dateFormat YYYY-MM-DD\n  axisFormat %b %d\n  excludes weekends\n  section Work\n  One :done, a, 2024-01-01, 3d\n  Two :crit, after a, 2w",
+    "stateDiagram-v2\n  [*] --> A\n  state A {\n    B --> C : go\n    --\n    D --> E\n  }\n  A --> [*]\n  note right of A : ok",
+    "erDiagram\n  A ||--o{ B : has\n  A {\n    string name PK \"the key\"\n  }\n  C }|..|{ A : é日本",
+    "gitGraph LR:\n  commit id: \"a\" tag: \"v1\"\n  branch dev order: 2\n  commit type: REVERSE\n  checkout main\n  merge dev\n  cherry-pick id: \"a\"",
+]
+
+/// Lays `source` out if it can be. Says whether that gave sound numbers.
+fn is_sound(source: str) -> bool needs { diagrams.Type } {
+    match move (try diagrams.scene(source, beak())) {
+        .Ok(s) => {
+            if !(s.size.w > 0.0 && s.size.h > 0.0 && s.size.w.is_finite() && s.size.h.is_finite()) { return false }
+            for shape in s.shapes { for p in shape.points { if !p.is_finite() { return false } } }
+            s.labels.all({ l => l.at.is_finite() })
+        }
+        .Err(e) => !e.message().is_empty()
+    }
+}
+
+test "every beginning of a source is drawn or refused" {
+    provide { diagrams.Type.Plain } {
+        for i in 0..WHOLE.len {
+            let s = WHOLE[i]
+            for at in 0..s.len { if s.is_char_boundary(at) { assert is_sound(s[0..at]) } }
+            assert complaint(s, beak()) == ""
+        }
+    }
+}
+
+test "sources with pieces out of place are drawn or refused" {
+    provide { diagrams.Type.Plain } {
+        let seed: u64 = 7
+        for i in 0..WHOLE.len {
+            let lines = [l.clone() for l in WHOLE[i].split("\n")]
+            for _ in 0..60 {
+                let mixed = lines[0].clone()
+                for _ in 0..12 {
+                    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+                    let line = lines[(seed / 64) % lines.len()].clone()
+                    let cut = (seed / 4096) % (line.len + 1)
+                    while !line.is_char_boundary(cut) { cut -= 1 }
+                    mixed.push("\n")
+                    mixed.push(if seed / 32 % 3 == 0 { line[cut..line.len] } else if seed / 32 % 3 == 1 { line[0..cut] } else { line[0..line.len] })
+                }
+                assert is_sound(mixed)
+            }
+        }
+    }
+}
+
+test "very long and very deep sources end soon" {
+    assert complaint("graph TD\n${"subgraph s\n".repeat(5000)}A\n${"end\n".repeat(5000)}", beak()) != ""
+    assert complaint("graph TD\nA\n${"subgraph s\nend\n".repeat(5000)}", beak()) != ""
+    assert complaint("graph TD\nA ${"-".repeat(10_000)}> B", beak()) == ""
+    assert complaint("graph TD\nA -${".".repeat(10_000)}-> B", beak()) == ""
+    assert complaint("sequenceDiagram\n${"create ".repeat(100_000)}participant A\nA->>B: hi", beak()) == ""
+    let left = many(500, { i => "A$i" }).trim().replace("\n", " & ")
+    assert complaint("graph TD\n$left --> ${left.replace("A", "B")}", beak()) != ""
+    assert complaint("graph TD\nA[${"(".repeat(50_000)}", beak()) == ""
+    assert complaint("mindmap\n${"  ".repeat(20_000)}a", beak()) == ""
+}

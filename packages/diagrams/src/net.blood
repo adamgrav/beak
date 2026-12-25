@@ -1,0 +1,154 @@
+/// Draws diagrams of nodes and edges in layers: flowcharts, states, classes, entities and others.
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+enum Dir { Down, Up, Right, Left }
+
+/// `TD`, `TB`, `BT`, `LR` or `RL`. Nothing means down.
+fn read_dir(s: str) -> Option<Dir> {
+    match s {
+        "" | "TD" | "TB" => .Some(.Down)
+        "BT" => .Some(.Up)
+        "LR" => .Some(.Right)
+        "RL" => .Some(.Left)
+        _ => .None
+    }
+}
+
+/// A frame around nodes with a title.
+struct Zone { title: str, parent: Option<u64> }
+
+/// What to draw.
+struct Net {
+    figures: Vec<Figure>
+    edges: Vec<Edge>
+    zones: Vec<Zone>
+    spacing: Spacing
+    /// The radius of the corners of plain boxes.
+    radius: f32 = RECT_RADIUS
+}
+
+/// A diagram from left to right that would have to shrink below this turns to go down.
+priv const LEAST_SHRINK: f32 = 0.78
+
+priv const TITLE_X: f32 = 12.0
+priv const TITLE_Y: f32 = 7.0
+priv const TITLE_WRAP: f32 = 420.0
+
+/// Draws a net at its full size, or `None` when its edges are too tangled.
+fn Net.canvas(n: Net, dir: Dir, look: Look) -> Option<Canvas> needs { Type } {
+    let labels: Vec<Option<Text>> = []
+    for e in n.edges {
+        if e.label is .Some(l) { labels.push(.Some(set_balanced(l, look.small()))) } else { labels.push(.None) }
+    }
+    let titles = [set_within(z.title, look.title_of_zone(), TITLE_WRAP) for z in n.zones]
+    let .Some(out) = n.draw_in(dir, false, labels, titles, look) else { return .None }
+    if (dir != .Right && dir != .Left) || out.width() <= look.room() / LEAST_SHRINK { return .Some(out) }
+    let .Some(down) = n.draw_in(if dir == .Right { .Down } else { .Up }, true, labels, titles, look) else { return .None }
+    .Some(if down.width() < out.width() { down } else { out })
+}
+
+fn Net.draw(n: Net, dir: Dir, look: Look) -> Option<Scene> needs { Type } {
+    let .Some(c) = n.canvas(dir, look) else { return .None }
+    c.finish(look)
+}
+
+priv fn Look.title_of_zone(look: Look) -> Font { look.small().bold() }
+
+priv fn Net.graph(n: Net, dir: Dir, turned: bool, labels: Vec<Option<Text>>, titles: Vec<Text>) -> Graph {
+    let across = dir == .Right || dir == .Left
+    let flip = dir == .Up || dir == .Left
+    let ties: Vec<Tie> = []
+    for i in 0..n.edges.len() {
+        let e = n.edges[i]
+        let label: Option<Size> = .None
+        if labels[i] is .Some(t) { label = .Some(turn(label_room(t), across)) }
+        let (at_start, at_end) = (e.stops[0] is .Some(_), e.stops[1] is .Some(_))
+        ties.push(Tie {
+            from: if flip { e.to } else { e.from }, to: if flip { e.from } else { e.to }, label, ranks: e.ranks, hidden: e.line == .Hidden
+            on_cluster: if flip { [at_end, at_start] } else { [at_start, at_end] }
+        })
+    }
+    let clusters: Vec<Cluster> = []
+    for i in 0..n.zones.len() {
+        let t = titles[i]
+        let lead: f32 = if t.text.is_empty() { 0.0 } else { t.size.h + TITLE_Y }
+        let least: f32 = if t.text.is_empty() { 0.0 } else { t.size.w + 2.0 * TITLE_X }
+        clusters.push(Cluster { parent: n.zones[i].parent, lead: turn(size(0.0, lead), across), least: turn(size(least, 0.0), across) })
+    }
+    Graph {
+        sizes: [turn(f.size, across) for f in n.figures], edges: ties, cluster_of: [f.zone for f in n.figures], clusters, across, flip, turned
+    }
+}
+
+priv fn turn(s: Size, across: bool) -> Size { if across { size(s.h, s.w) } else { s } }
+
+priv fn Net.draw_in(n: Net, dir: Dir, turned: bool, labels: Vec<Option<Text>>, titles: Vec<Text>, look: Look) -> Option<Canvas> {
+    let g = n.graph(dir, turned, labels, titles)
+    let .Some(placed) = g.layout(n.spacing) else { return .None }
+    let c = Canvas.new()
+    let nest = nest_of(g.clusters)
+
+    // Outer frames come first, under those inside them.
+    let zones: Vec<u64> = [i for i in 0..n.zones.len()]
+    zones.sort_by { a, b => nest.chains[a].len().cmp(nest.chains[b].len()) }
+    let boxes: Vec<Rect> = []
+    for i in zones {
+        let b = placed.clusters[i]
+        if b.is_nothing() { continue }
+        if g.across { b = Rect { x0: b.y0, y0: b.x0, x1: b.y1, y1: b.x1 } }
+        c.shape(rounded(b, 6.0), look.cluster_fill, look.group_border(), 1.0)
+        let t = titles[i]
+        if t.text.is_empty() { continue }
+        let y = b.y0 + TITLE_Y
+        let at = pt(title_x(b, t.size.w, placed.crossings(g, y + t.size.h / 2.0, b)), y)
+        c.label_at(t, at, look.title_of_zone(), look.text.faded(0.74), .Start)
+        boxes.push(Rect { x0: at.x - 4.0, y0: at.y - 4.0, x1: at.x + t.size.w + 4.0, y1: at.y + t.size.h + 4.0 })
+    }
+    // Labels lie on the innermost frame around both ends.
+    let backs: Vec<Color> = []
+    for e in n.edges {
+        let back = look.surface
+        for _ in 0..nest.shared(n.figures[e.from].zone, n.figures[e.to].zone) { back = over(look.cluster_fill, back) }
+        backs.push(back)
+    }
+    let centers = [g.screen(p) for p in placed.centers]
+    let r = router(placed, g, Setting {
+        forms: [f.form for f in n.figures], sizes: g.sizes.clone(), labels: [e.label for e in g.edges], radius: n.radius
+        ends: [(e.from, e.to) for e in n.edges], stops: [e.stops for e in n.edges], titles: boxes.clone()
+    })
+    c.edges(r, n.edges, labels, backs, boxes, look)
+    for i in 0..n.figures.len() { c.figure(n.figures[i], centers[i], n.radius, look) }
+    .Some(c)
+}
+
+/// Where edges cross the height `y` within a frame, from left to right.
+priv fn Placed.crossings(p: Placed, g: Graph, y: f32, frame: Rect) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for path in p.paths {
+        for i in 1..path.len() {
+            let (a, b) = (g.screen(path[i - 1]), g.screen(path[i]))
+            if (a.y - y) * (b.y - y) > 0.0 || (a.y - b.y).abs() <= 0.001 { continue }
+            let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+            if x >= frame.x0 && x <= frame.x1 { out.push(x) }
+        }
+    }
+    out.sort_by { a, b => order(a, b) }
+    out
+}
+
+/// Where a title `w` wide starts: at the left of its frame, or right after an edge that would run
+/// through it.
+fn title_x(frame: Rect, w: f32, edges: Vec<f32>) -> f32 {
+    let (lo, hi) = (frame.x0 + TITLE_X, frame.x1 - TITLE_X - w)
+    let tries: Vec<f32> = [lo]
+    for e in edges { tries.push(e + 11.0) }
+    tries.push(hi)
+    for x in tries {
+        if x < lo - 0.5 || x > hi + 0.5 { continue }
+        let free = true
+        for e in edges { if e >= x - 10.0 && e <= x + w + 10.0 { free = false } }
+        if free { return x }
+    }
+    lo
+}
