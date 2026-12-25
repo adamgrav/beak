@@ -1,0 +1,49 @@
+/// Comments and several carets, in an open file.
+namespace beak
+
+priv fn typed_in(text: str) -> Buffer { Buffer.new(1, "a.rs", text, .None, false) }
+
+test "makes comments at every caret and back" {
+    let b = typed_in("a\nb\nc\n")
+    b.edit.set_carets(editor.Carets { all: [editor.Caret.at(0), editor.Caret.at(1), editor.Caret.at(4)] })
+    let marks = repo.Marks { open: "//" }
+    let before = b.edit.text.all()
+    assert b.toggle_comment(before, marks)
+    assert b.edit.text.all() == "// a\nb\n// c\n"
+    let after = b.edit.text.all()
+    assert b.toggle_comment(after, marks)
+    assert b.edit.text.all() == "a\nb\nc\n"
+    assert b.edit.undo() && b.edit.text.all() == "// a\nb\n// c\n"
+}
+
+test "a file that comes back is as it was" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("kept", ["a", "b"])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("new ")
+        s.typed(mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.open("b", .None, true, mut tx)
+        s.sidebar = 240.0
+        s.source.message.set("why")
+        let kept = s.as_kept()
+
+        // With its folder gone, all goes by whole paths, and what was typed is still there.
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept, mut tx)
+        assert there.as_kept() == kept
+        let gone = Window.load(3, .None, mut tx)
+        gone.bring_back(kept, mut tx)
+        assert gone.edits.draft("$root/a") is .Some(text) && text == "new a"
+
+        // Something else wrote the file meanwhile: saving is to ask.
+        let _ = try std.sys.Fs.write_atomic("$root/a", "other")
+        let late = Window.load(4, .Some(root.clone()), mut tx)
+        late.bring_back(kept, mut tx)
+        late.save_all(mut tx)
+        assert late.edits.ask is .Some(.Changed { .. })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

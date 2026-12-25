@@ -1,0 +1,81 @@
+/// The unchanged lines between the changes, and how much of them is opened.
+namespace diffs
+
+/// How many lines a press on the button of a fold opens.
+pub const STEP: u32 = 20
+
+/// The unchanged lines before a hunk, or after the last one: `n` from `old` and `new` on, which count
+/// from 0.
+@derive(Copy, Eq, Show)
+pub struct Gap { pub old: u32, pub new: u32, pub n: u32 }
+
+/// How many such places there are: one before every hunk and one after the last.
+pub fn FileDiff.gaps(f: FileDiff) -> u32 { if f.hunks.is_empty() { 0 } else { f.hunks.len().to_u32() + 1 } }
+
+pub fn FileDiff.gap(f: FileDiff, g: u32) -> Gap {
+    let i = g.to_u64()
+    let (old, new) = if i == 0 { (0u32, 0u32) } else {
+        let h = f.hunks[i - 1]
+        (h.old + h.old_n, h.new + h.new_n)
+    }
+    let end = if i < f.hunks.len() { f.hunks[i].old } else { f.old.len() }
+    Gap { old, new, n: end - old }
+}
+
+/// How many lines at the start and at the end of a gap are opened.
+@derive(Copy, Eq, Show)
+pub struct Fold { pub top: u32 = 0, pub bottom: u32 = 0, pub all: bool = false }
+
+/// Which lines of a gap to open: those above a hunk, those below one, on both sides, or all.
+@derive(Copy, Eq, Show)
+pub enum Open { Up, Down, Around, All }
+
+/// How many of the `n` lines show at the start and at the end. If none stays hidden, all are at
+/// the start.
+pub fn Fold.shown(d: Fold, n: u32) -> (u32, u32) {
+    if d.all || d.top.saturating_add(d.bottom) >= n { (n, 0) } else { (d.top, d.bottom) }
+}
+
+pub fn Fold.hidden(d: Fold, n: u32) -> u32 {
+    let (top, bottom) = d.shown(n)
+    n - top - bottom
+}
+
+/// Opens some of the `n` lines of a gap. The first gap of a file only has lines above a hunk to open,
+/// and the last only lines below one.
+pub fn Fold.open(mut d: Fold, how: Open, n: u32, first: bool, last: bool) {
+    let hidden = d.hidden(n)
+    if hidden == 0 { return }
+    match how {
+        .All => d.all = true
+        .Up => if last { d.top += STEP } else { d.bottom += STEP }
+        .Down => d.top += STEP
+        .Around => {
+            if first { d.bottom += STEP } else if last { d.top += STEP } else if hidden <= 2 * STEP { d.all = true } else {
+                d.top += STEP
+                d.bottom += STEP
+            }
+        }
+    }
+    if d.top.saturating_add(d.bottom) >= n { d.all = true }
+}
+
+/// What stays open once the changes of a file are others. Gaps that are as long as before, counted
+/// from either end, are the same ones. So are those between, if there are as many as there were.
+priv fn keep_folds(was: FileDiff, folds: [Fold], now: FileDiff) -> Vec<Fold> {
+    let (a, b) = (was.gaps(), now.gaps())
+    let out: Vec<Fold> = Vec.filled(b.to_u64(), Fold {})
+    let least = std.num.min(a, b)
+    let head: u32 = 0
+    while head < least && was.gap(head).n == now.gap(head).n {
+        out[head.to_u64()] = folds[head.to_u64()]
+        head += 1
+    }
+    let tail: u32 = 0
+    while head + tail < least && was.gap(a - 1 - tail).n == now.gap(b - 1 - tail).n {
+        out[(b - 1 - tail).to_u64()] = folds[(a - 1 - tail).to_u64()]
+        tail += 1
+    }
+    if a == b { for g in head..b - tail { out[g.to_u64()] = folds[g.to_u64()] } }
+    out
+}

@@ -1,0 +1,199 @@
+/// Finding places in the rows: what is at a height, where a line is, and what is next to it.
+namespace diffs
+
+/// The last of `starts` that is not after `at`.
+priv fn last_start<T: std.Ord>(starts: [T], many: u64, at: T) -> u64 {
+    let (lo, hi) = (0u64, many)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// What is `y` points from the top. Above it all that is the first row, and below it the last.
+pub fn Rows.at(r: Rows, y: f64) -> Option<Spot> {
+    if r.files.is_empty() { return .None }
+    let file = last_start(r.tops, r.files.len(), y)
+    let in_file = std.num.max(y - r.tops[file], 0.0).to_f32()
+    let bands: [Band] = r.files[file].bands
+    let (lo, hi) = (0u64, bands.len)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if bands[mid].y <= in_file { lo = mid } else { hi = mid }
+    }
+    let b = bands[lo]
+    let k = if b.kind.is_line() { std.num.min(((in_file - b.y) / r.heights.line).to_u32(), b.n - 1) } else { 0 }
+    .Some(Spot { file: file.to_u32(), band: lo.to_u32(), k })
+}
+
+/// How far a place is from the top of all.
+pub fn Rows.y(r: Rows, s: Spot) -> f64 {
+    r.tops[s.file.to_u64()] + (r.band(s).y + s.k.to_f32() * r.heights.line).to_f64()
+}
+
+/// How high the row there is.
+pub fn Rows.row_height(r: Rows, s: Spot) -> f32 {
+    let b = r.band(s)
+    if b.kind.is_line() { r.heights.line } else { b.h }
+}
+
+/// The how manieth row it is, counted from 0.
+pub fn Rows.number(r: Rows, s: Spot) -> u32 { r.counts[s.file.to_u64()] + r.band(s).row + s.k }
+
+/// The line that `side` has there.
+pub fn Rows.line(r: Rows, s: Spot, side: Side) -> Option<LineRef> { r.band(s).line(s.k, side) }
+
+/// The line that `side` has at line `k` of a band.
+pub fn Band.line(b: Band, k: u32, side: Side) -> Option<LineRef> {
+    if !b.kind.has(side) { return .None }
+    .Some(LineRef { side, line: (if side == .Old { b.old } else { b.new }) + k + 1 })
+}
+
+/// Where a line is, unless it is folded away.
+pub fn Rows.find(r: Rows, file: u32, at: LineRef) -> Option<Spot> {
+    if file.to_u64() >= r.files.len() || at.line == 0 { return .None }
+    let n = at.line - 1
+    let bands: [Band] = r.files[file.to_u64()].bands
+    // Both sides only go down the file, so the last band that starts before the line has it.
+    let (lo, hi) = (0u64, bands.len)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if (if at.side == .Old { bands[mid].old } else { bands[mid].new }) <= n { lo = mid } else { hi = mid }
+    }
+    let b = bands[lo]
+    let first = if at.side == .Old { b.old } else { b.new }
+    if !b.kind.has(at.side) || n < first || n >= first + b.n { return .None }
+    .Some(Spot { file, band: lo.to_u32(), k: n - first })
+}
+
+/// The gap that a line is in, whether it is folded or not.
+pub fn FileDiff.gap_with(f: FileDiff, at: LineRef) -> Option<u32> {
+    for g in 0..f.gaps() {
+        let gap = f.gap(g)
+        let first = if at.side == .Old { gap.old } else { gap.new }
+        if at.line > first && at.line <= first + gap.n { return .Some(g) }
+    }
+    .None
+}
+
+/// Has a line show, opening its file and all of the gap it is in. Says where it is, if there is such
+/// a line.
+pub fn Rows.uncover(mut r: Rows, files: [FileDiff], file: u32, at: LineRef) -> Option<Spot> {
+    if file.to_u64() >= files.len { return .None }
+    r.set_collapsed(files, file, false)
+    if r.find(file, at) is .Some(s) { return .Some(s) }
+    if files[file.to_u64()].gap_with(at) is .Some(g) { r.open(files, file, g, .All) }
+    r.find(file, at)
+}
+
+/// The next band down or up from one, in any file.
+fn Rows.beside(r: Rows, s: Spot, down: bool) -> Option<Spot> {
+    if down {
+        if s.band.to_u64() + 1 < r.files[s.file.to_u64()].bands.len() { return .Some(Spot { file: s.file, band: s.band + 1 }) }
+        return if s.file.to_u64() + 1 < r.files.len() { .Some(Spot { file: s.file + 1, band: 0 }) } else { .None }
+    }
+    if s.band > 0 { return .Some(Spot { file: s.file, band: s.band - 1 }) }
+    if s.file == 0 { return .None }
+    .Some(Spot { file: s.file - 1, band: r.files[(s.file - 1).to_u64()].bands.len().to_u32() - 1 })
+}
+
+/// The first line from there on, or the last one up to there.
+pub fn Rows.line_from(r: Rows, from: Spot, down: bool) -> Option<Spot> {
+    let s = from
+    while !r.band(s).kind.is_line() {
+        let .Some(next) = r.beside(s, down) else { return .None }
+        s = next
+        if !down { s.k = std.num.max(r.band(s).n, 1) - 1 }
+    }
+    .Some(s)
+}
+
+/// The line `many` lines further down or up, or as far as there are any.
+pub fn Rows.step(r: Rows, from: Spot, many: u32, down: bool) -> Spot {
+    let (s, left) = (from, many)
+    loop {
+        let b = r.band(s)
+        let room = if down { b.n - 1 - s.k } else { s.k }
+        if left <= room {
+            s.k = if down { s.k + left } else { s.k - left }
+            return s
+        }
+        let next = {
+            let .Some(over) = r.beside(s, down) else { s.k = if down { b.n - 1 } else { 0 }; return s }
+            if !down { over.k = std.num.max(r.band(over).n, 1) - 1 }
+            r.line_from(over, down)
+        }
+        let .Some(there) = next else { s.k = if down { b.n - 1 } else { 0 }; return s }
+        s = there
+        left -= room + 1
+    }
+}
+
+/// How many lines lie between two heights, those that are cut off among them.
+pub fn Rows.lines_between(r: Rows, from: f64, to: f64) -> u32 {
+    let .Some(a) = r.at(from) else { return 0 }
+    let .Some(b) = r.at(std.num.max(to - 0.5, from)) else { return 0 }
+    let many: u32 = 0
+    let s = a
+    while !b.is_before(s) {
+        let band = r.band(s)
+        let same = s.file == b.file && s.band == b.band
+        if band.kind.is_line() { many += (if same { b.k } else { band.n - 1 }) - s.k + 1 }
+        if same { break }
+        let .Some(next) = r.beside(s, true) else { break }
+        s = next
+    }
+    many
+}
+
+/// Where the change of a hunk begins: at the bar above it, or else at its first line.
+priv fn Rows.hunk_at(r: Rows, f: FileDiff, file: u32, hunk: u32) -> Option<Spot> {
+    let h = f.hunks[hunk.to_u64()]
+    let gap = f.gap(hunk)
+    let fold = r.files[file.to_u64()].folds[hunk.to_u64()]
+    let c = f.chunks[h.from.to_u64()]
+    let first = if c.old_n > 0 { LineRef { side: .Old, line: c.old + 1 } } else { LineRef { side: .New, line: c.new + 1 } }
+    if r.editing != .Some(file) && !r.files[file.to_u64()].collapsed && fold.hidden(gap.n) > 0 {
+        // The bar is above the lines that are opened at the end of the gap.
+        let (_, bottom) = fold.shown(gap.n)
+        let line = r.find(file, if bottom > 0 { LineRef { side: .Old, line: gap.old + gap.n - bottom + 1 } } else { first })
+        if line is .Some(s) { return r.beside(s, false) }
+    }
+    r.find(file, first)
+}
+
+/// Where the next hunk after a place begins, or the last one before it.
+pub fn Rows.next_hunk(r: Rows, files: [FileDiff], from: Spot, down: bool) -> Option<Spot> {
+    let file = from.file
+    loop {
+        let many = files[file.to_u64()].hunks.len().to_u32()
+        for i in 0..many {
+            let at = r.hunk_at(files[file.to_u64()], file, if down { i } else { many - 1 - i })
+            if at is .Some(s) && (if down { from.is_before(s) } else { s.is_before(from) }) { return at }
+        }
+        if (if down { file.to_u64() + 1 >= files.len } else { file == 0 }) { return .None }
+        file = if down { file + 1 } else { file - 1 }
+    }
+}
+
+/// Goes through the lines that show, from top to bottom: `each` is given where a line is and which
+/// it is, and answers whether to go on. An unchanged line comes once.
+pub fn Rows.each_line(r: Rows, files: [FileDiff], each: |Spot, LineRef| -> bool) {
+    for i in 0..files.len {
+        let bands: [Band] = r.files[i].bands
+        for j in 0..bands.len {
+            let b = bands[j]
+            for k in 0..(if b.kind.is_line() && b.kind != .Tail { b.n } else { 0 }) {
+                let s = Spot { file: i.to_u32(), band: j.to_u32(), k }
+                let same = b.kind == .Same || b.kind == .Pairs && files[i].old.line(b.old + k) == files[i].new.line(b.new + k)
+                if b.kind.has(.Old) && !same {
+                    if !each(s, LineRef { side: .Old, line: b.old + k + 1 }) { return }
+                }
+                if b.kind != .Gone {
+                    if !each(s, LineRef { side: .New, line: b.new + k + 1 }) { return }
+                }
+            }
+        }
+    }
+}

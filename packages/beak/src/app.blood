@@ -8,8 +8,11 @@ pub struct App {
     pub next: u64 = 1
     pub keys: u32 = 0
     pub dirs: Dirs = Dirs {}
+    pub tab_width: u64 = 4
     /// How each window was seen by the others after the last step, in the same order.
     peers: Vec<Peer> = []
+    /// A window was opened that has not seen to what became of the others.
+    fresh: bool = false
 }
 
 /// Something that a window asked of the world outside the app.
@@ -21,16 +24,19 @@ pub fn App.new(seed: u64) -> App { App { windows: [], next: std.num.max(seed, 1)
 pub fn App.at(a: App, win: u32) -> Option<u64> { a.windows.find_index({ s => s.key == win }) }
 
 /// Opens a window on `folder`, or an empty one, and returns its key.
-pub fn App.open(mut a: App, folder: Option<str>, owner: Option<u64>) -> u32 needs { Machine } {
+pub fn App.open(mut a: App, folder: Option<str>, owner: Option<u64>, kept: Option<repo.Kept> = .None) -> u32 needs { Machine } {
     a.keys += 1
     let key = a.keys
     let tx = Tx { next: a.next, dirs: a.dirs.clone() }
     let s = Window.load(key, folder, mut tx)
-    if owner is .None { s.note_folder() }
+    s.tab_width = a.tab_width
     s.kin.owner = owner
+    if kept is .Some(k) { s.bring_back(k, mut tx) }
+    if s.kin.owner is .None { s.note_folder() }
     a.next = tx.next
     a.windows.push(move s)
     let _ = a.see()
+    a.fresh = true
     key
 }
 
@@ -60,7 +66,8 @@ priv fn App.settle(mut a: App, mut out: Vec<Asked>, move notes: Vec<(u32, Note)>
     while left > 0 {
         left -= 1
         let now = std.mem.take(mut notes)
-        let seen = a.see()
+        let seen = a.see() || a.fresh
+        a.fresh = false
         if now.is_empty() && !seen { return }
         now.drain_with { move n =>
             let (win, note) = move n
@@ -85,10 +92,9 @@ priv fn App.turn(mut a: App, i: u64, mut out: Vec<Asked>, mut notes: Vec<(u32, N
     wishes.drain_with { move w =>
         match move w {
             .Tell { win: to, note } => notes.push((to, note))
-            .CloseWindow => a.close(win, mut notes)
+            .CloseWindow => { out.push(Asked { win, wish: .Forget }); a.close(win, mut notes) }
             .Open { folder, kept } => {
-                let _ = kept
-                let new = a.open(folder, .None)
+                let new = a.open(folder, .None, kept)
                 out.push(Asked { win: new, wish: .FocusWindow })
             }
             .Detach { tabs, current, at } => {

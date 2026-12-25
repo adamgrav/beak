@@ -1,0 +1,141 @@
+/// What is kept of a window while it is open, unsaved text included, and how it comes back.
+namespace beak
+
+/// The window as it is now.
+pub fn Window.as_kept(s: Window) -> repo.Kept {
+    let (tabs, active) = kept_tabs(s.pane)
+    let kept = repo.Kept {
+        root: s.edits.root.clone(), id: s.kin.id, owner: s.kin.owner, used: s.keeping.used, frame: s.keeping.frame.clone()
+        screen: match s.screen { .Files => "files", .Search => "search", .Changes => "changes" }
+        sidebar: .Some(repo.pair(s.sidebar, s.sidebar_open))
+        unified: !s.split_diff, pages: s.pages, blame: s.blame.on, outline: s.outline
+        message: s.source.typed(), tabs, active
+    }
+    for p in s.beside {
+        let (tabs, active) = kept_tabs(p)
+        if !tabs.is_empty() { kept.beside = .Some(repo.KeptSide { tabs, active, right: !s.right, share: s.share }) }
+    }
+    kept.drafts = [repo.KeptDraft { path: d.path.clone(), disk: d.disk.clone(), text: d.text.clone() } for d in s.edits.drafts()]
+    kept
+}
+
+/// The tabs of `p` that are worth keeping, and which one shows.
+priv fn kept_tabs(p: Pane) -> (Vec<repo.KeptTab>, u64) {
+    let tabs: Vec<repo.KeptTab> = []
+    let active: u64 = 0
+    for i in 0..p.open.len() {
+        let b = p.open[i]
+        if is_untitled(b.path) && b.edit.text.is_empty() { continue }
+        if i == p.active { active = tabs.len() }
+        tabs.push(repo.KeptTab {
+            path: b.path.clone(), source: b.shown is .Source, preview: b.preview, caret: b.edit.caret().focus
+            scroll: repo.pair(b.view.scroll.x, b.view.scroll.y)
+        })
+    }
+    (tabs, active)
+}
+
+/// Another window with the same files open, a little below this one.
+pub fn Window.duplicate_window(mut s: Window, mut tx: Tx) needs { Machine } {
+    let kept = s.as_kept().twin(repo.now_ms(), { path => is_untitled(path) })
+    tx.wish(.Open { folder: kept.folder(), kept: .Some(kept) })
+}
+
+/// Makes the window as it was, on the folder that is open.
+pub fn Window.bring_back(mut s: Window, was: repo.Kept, mut tx: Tx) needs { Machine } {
+    let kept = was.clone()
+    if !kept.root.is_empty() && !s.edits.has_folder() {
+        // The folder is gone: what was in it goes by its whole path.
+        let root = kept.root.clone()
+        for i in 0..kept.tabs.len() { kept.tabs[i].path = whole(root, kept.tabs[i].path) }
+        for i in 0..kept.drafts.len() { kept.drafts[i].path = whole(root, kept.drafts[i].path) }
+        if kept.beside is .Some(side) {
+            let other = side.clone()
+            for i in 0..other.tabs.len() { other.tabs[i].path = whole(root, other.tabs[i].path) }
+            kept.beside = .Some(other)
+        }
+        s.error = .None
+        s.loading = false
+    }
+    s.kin.owner = kept.owner
+    if kept.id != 0 { s.kin.id = kept.id }
+    s.keeping.used = kept.used
+    s.keeping.frame = kept.frame.clone()
+    s.screen = match kept.screen { "search" => .Search, "changes" => .Changes, _ => .Files }
+    if kept.sidebar is .Some(bar) {
+        s.sidebar = std.num.clamp(bar.a, 160.0, 600.0)
+        s.sidebar_open = bar.b
+    }
+    s.split_diff = !kept.unified
+    s.pages = kept.pages
+    s.blame.on = kept.blame
+    s.outline = kept.outline
+    s.source.message.set(kept.message)
+    for d in kept.drafts {
+        // What the file was, not is: saving asks if something else has changed it since.
+        s.edits.opened(d.path, d.disk)
+        let now: Option<str> = if is_untitled(d.path) { .None } else { match (try repo.read(whole(s.edits.root, d.path))) { .Ok(read) => .Some(read.text), .Err(_) => .None } }
+        if now != .Some(d.text.clone()) { s.edits.changed(d.path, d.text.clone()) }
+        let there = kept.tabs.any({ t => t.path == d.path }) || kept.beside is .Some(side) && side.tabs.any({ t => t.path == d.path })
+        if !there && !s.edits.has_folder() { kept.tabs.push(repo.KeptTab { path: d.path.clone() }) }
+    }
+    s.pane = s.open_again(kept.tabs, kept.active, mut tx)
+    if kept.beside is .Some(side) {
+        let p = s.open_again(side.tabs, side.active, mut tx)
+        if !p.open.is_empty() {
+            if s.pane.open.is_empty() {
+                s.pane = p
+            } else {
+                s.beside.push(p)
+                s.right = !side.right
+                s.share = side.share
+            }
+        }
+    }
+    s.look()
+    s.pane.focus()
+    // The diff is to show the unsaved text too.
+    s.stale = true
+}
+
+/// The files as they were, of those still there, and which one shows.
+priv fn Window.open_again(mut s: Window, tabs: Vec<repo.KeptTab>, active: u64, mut tx: Tx) -> Pane needs { Machine } {
+    let p = Pane { id: tx.number() }
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        let locked: Option<str> = .None
+        if !s.edits.is_unsaved(t.path) {
+            let .Ok(read) = (try read(s.edits.root, t.path)) else { continue }
+            s.edits.opened(t.path, read.text)
+            locked = read.locked
+        }
+        let .Some(text) = s.edits.text(t.path) else { continue }
+        let b = Buffer.new(tx.number(), t.path, text.to_owned(), locked, t.preview, s.tab_width)
+        if t.source { b.shown = .Source }
+        b.edit.set_caret(floor(b.edit.text.all(), t.caret))
+        b.view.scroll.x = t.scroll.a
+        b.view.scroll.y = t.scroll.b
+        if i == active { p.active = p.open.len() }
+        p.open.push(b)
+    }
+    p
+}
+
+/// A placement of macOS as it is kept, in pixels.
+priv fn px(x: f64, scale: f64) -> i32 { (x * scale).round().to_i32() }
+fn frame_of(p: mac.Placement) -> repo.Frame {
+    let corner = repo.pair(px(p.frame.x, p.scale), px(p.frame.y, p.scale))
+    repo.Frame {
+        position: corner.clone(), content_position: corner
+        content_size: repo.pair(px(p.frame.w, p.scale).to_u32(), px(p.frame.h, p.scale).to_u32())
+        scale: p.scale, maximized: p.maximized, full_screen: p.full_screen
+    }
+}
+
+fn placement_of(f: repo.Frame) -> mac.Placement {
+    let scale = if f.scale > 0.0 { f.scale } else { 1.0 }
+    mac.Placement {
+        frame: mac.Rect { x: f.position.a.to_f64() / scale, y: f.position.b.to_f64() / scale, w: f.content_size.a.to_f64() / scale, h: f.content_size.b.to_f64() / scale }
+        scale, full_screen: f.full_screen, maximized: f.maximized
+    }
+}

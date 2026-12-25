@@ -10,11 +10,11 @@ linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
 /// Something that a window wants to know.
 linear struct Errand { win: u32, of: Matter, asked: repo.Asked<Diff> }
 
-pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake }
+pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper> }
 
 pub fn Benches.new() -> Benches needs { repo.WakePipe } fails { repo.Fault } {
     let wake = repo.Wake.new()?
-    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake }
+    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear() }
 }
 
 /// Stops all work, so that [[repo.serve]] can end.
@@ -22,9 +22,11 @@ pub fn Benches.stop(mut b: Benches) {
     while move b.all.try_pop() is .Some(one) { one.end() }
     while move b.errands.try_pop() is .Some(one) { one.end() }
     b.desks.close()
+    if !b.keeper.is_empty() { b.keeper[0].end() }
 }
-pub fn Benches.release(move b: Benches) needs { repo.WakePipe } {
-    let Benches { all, errands, desks, wake } = move b
+pub fn Benches.release(move b: Benches) needs { repo.WakePipe, std.sys.Fs } {
+    let Benches { all, errands, desks, wake, keeper } = move b
+    Vec.drain_with(move keeper) { move one => one.release() }
     Vec.drain_with(move all) { move one => one.end() }
     Vec.drain_with(move errands) { move one => one.end() }
     desks.release()
@@ -42,7 +44,7 @@ priv fn Errand.end(move e: Errand) {
 }
 
 /// Has `question` answered for the window, and nothing before it that was about the same.
-priv fn Benches.ask(mut b: Benches, win: u32, move question: repo.Question) {
+fn Benches.ask(mut b: Benches, win: u32, move question: repo.Question) {
     let of = matter_of(question)
     b.forget(win, of)
     b.errands.push_linear(Errand { win, of, asked: b.desks.ask(question, b.wake) })
@@ -97,6 +99,9 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
         .Resized { info } => {
             if info.focused && w.front() != win {
                 w.app.used(win)
+                let used = repo.now_ms()
+                w.app.each(win) { mut s => s.keeping.used = used }
+                w.check_daily(mut benches)
                 w.step(win, mut benches, mut cmds) { mut s, mut tx => s.look_outside(); s.refresh_start(mut tx) }
             }
             w.step(win, mut benches, mut cmds) { mut s, mut tx => s.on(.Size { w: info.w, h: info.h }, mut tx) }
@@ -113,9 +118,13 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
                 i += 1
                 for a in answers { w.step(win, mut benches, mut cmds) { mut s, mut tx => s.answered(a.clone(), mut tx) } }
             }
-            while move benches.reply() is .Some((win, of, r)) { w.step(win, mut benches, mut cmds) { mut s, mut tx => s.replied(of, r.clone(), mut tx) } }
+            while move benches.reply() is .Some((win, of, r)) {
+                if r is .Update { step } { w.updated(step); continue }
+                w.step(win, mut benches, mut cmds) { mut s, mut tx => s.replied(of, r.clone(), mut tx) }
+            }
         }
         .Blink | .Script => {}
+        .Keep => { let _ = w.keep(win, benches, false) }
         .Colour => if w.app.at(win) is .Some(at) { w.app.windows[at].colour() }
         .Roll => {
             let at = w.app.at(win)
@@ -130,7 +139,18 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
 priv fn World.step(mut w: World, win: u32, mut benches: Benches, mut cmds: ui.Cmds<Msg>, f: |mut Window, mut Tx|) needs { Around } {
     let clock = (repo.now_ms() / 1000).to_i64()
     let asked = w.app.step(win, { mut s, mut tx => s.clock = clock; f(mut s, mut tx); s.ask_blame(mut tx); s.settle_start(mut tx); s.fit() })
+    let now = w.now
+    if !benches.keeper.is_empty() { for s in mut w.app.windows { s.keeping.soon(now) } }
     w.carry_out(move asked, mut benches, mut cmds)
+}
+
+/// Keeps the window as it is now, for the next run. Says whether that is certain, if `wait`ed for.
+priv fn World.keep(mut w: World, win: u32, benches: Benches, wait: bool) -> bool needs { mac.Mac } {
+    let .Some(at) = w.app.at(win) else { return false }
+    if benches.keeper.is_empty() { return false }
+    if mac.placement(w.host(win)) is .Some(p) && !p.minimized { w.app.windows[at].keeping.frame = .Some(frame_of(p)) }
+    let kept = w.app.windows[at].as_kept()
+    w.app.windows[at].keeping.keep(benches.keeper[0], kept, wait)
 }
 
 priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
@@ -139,6 +159,8 @@ priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmd
         w.step(win, mut benches, mut cmds) { mut s, mut tx => s.open_from_outside(paths, mut tx) }
     } else if id == mac.PLACED {
         // Where it stands is asked for when the window is kept.
+        let now = w.now
+        w.app.each(win) { mut s => s.keeping.soon(now) }
     } else if id >= CHOICE {
         let .Some((of, subject)) = std.mem.take(mut w.subject) else { return }
         w.step(of, mut benches, mut cmds) { mut s, mut tx => s.chosen(subject, (id - CHOICE).to_u64(), mut tx) }
@@ -149,10 +171,12 @@ priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmd
 }
 
 /// Quits unless a window has something that would be lost, which it then asks about.
-priv fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
     for win in w.app.windows.map({ s => s.key }) {
         let .Some(at) = w.app.at(win) else { continue }
-        if w.app.windows[at].edits.unsaved().is_empty() { continue }
+        let kept = w.keep(win, benches, true)
+        if w.app.windows[at].running > 0 { w.app.windows[at].leaving = .Some(.Quit); return }
+        if kept || w.app.windows[at].edits.unsaved().is_empty() { continue }
         w.step(win, mut benches, mut cmds) { mut s, mut tx =>
             let paths = s.edits.unsaved()
             s.leave(move paths, .Quit, mut tx)
@@ -160,6 +184,7 @@ priv fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) n
         }
         return
     }
+    if w.updating && !w.replace_app() { return }
     cmds.quit()
 }
 
@@ -201,14 +226,20 @@ priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Bench
                 }
             }
             .Quit => w.quit(mut benches, mut cmds)
-            .Stay => {}
+            .Stay => w.stays()
+            .Forget => if !benches.keeper.is_empty() { let gone = repo.Keeping.new("window-$win"); gone.no_more(benches.keeper[0]) }
+            .Update { what } => w.on_updating(win, what, mut benches, mut cmds)
+            .ReadSettings => w.read_settings()
             .Run { op } => if benches.of(win) is .Some(i) { benches.all[i].worker.run(op) }
             .Sync { sync } => if benches.of(win) is .Some(i) { benches.all[i].worker.sync(benches.desks, sync) }
             .Read => if benches.of(win) is .Some(i) { benches.all[i].worker.read() }
             .Saved => if benches.of(win) is .Some(i) { benches.all[i].worker.saved() }
             .Ask { question } => benches.ask(win, question)
             .StopSearch => benches.forget(win, .Search)
-            .Zoom { larger } => w.zoom = next_zoom(w.zoom, larger)
+            .Zoom { larger } => if repo.next_zoom(w.zoom.to_f32() / 1000.0, larger) is .Some(zoom) {
+                w.zoom = (zoom * 1000.0).round().to_u64()
+                if w.home is .Some(home) { repo.keep_zoom(home.state, zoom) }
+            }
             .DragWindow => mac.drag_window(host)
             .BarTwice => mac.double_click(host)
             .Drag { side, dropped } => w.drag(win, side, dropped, mut benches, mut cmds)
@@ -231,13 +262,6 @@ priv fn popup(items: Vec<Entry>) needs { mac.Mac } {
     let n = items.len()
     for i in 0..n { out.push(mac.Item { title: items[i].title.clone(), id: CHOICE + i.to_u32(), key: keys[i].0.clone(), mods: keys[i].1, enabled: items[i].enabled, menu: "" }) }
     mac.popup(out)
-}
-
-priv const ZOOMS: [u64; 9] = [750, 800, 900, 1000, 1100, 1250, 1500, 1750, 2000]
-fn next_zoom(now: u64, larger: Option<bool>) -> u64 {
-    let .Some(larger) = larger else { return 1000 }
-    let at = ZOOMS.find_index({ z => z == now }) ?? 3
-    if larger { ZOOMS[std.num.min(at + 1, ZOOMS.len() - 1)] } else if at > 0 { ZOOMS[at - 1] } else { ZOOMS[0] }
 }
 
 /// The element that the keyboard goes to.
@@ -336,10 +360,14 @@ pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>) -> bool needs {
         if !known {
             mac.dress(host)
             if w.script.due() is .Some(_) { mac.step_back(host) }
-            if first { put_menus() }
-            let wide = ui.WindowHost.measure_text(host, "0", 13.0, kit.FACE_CODE.to_u64(), "")
-            w.code = kit.Code.of(13.0, wide, 4)
+            if first { put_menus(); w.restyle = true }
             w.ready.push((win, host))
+            if w.app.at(win) is .Some(at) && w.app.windows[at].keeping.frame is .Some(f) { mac.place(host, placement_of(f)) }
+        }
+        if std.mem.take(mut w.restyle) {
+            w.load_fonts(mut r)
+            let size = w.settings.size
+            w.code = kit.Code.of(size, ui.WindowHost.measure_text(host, "0", size, kit.FACE_CODE.to_u64(), ""), 4)
         }
         if !known || w.zoom != w.zoomed {
             let _ = r.with_window(win) { mut window => let _ = window.set_ui_scale(w.zoom) }

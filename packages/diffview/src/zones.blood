@@ -1,0 +1,181 @@
+/// What there is at a point of the view, which says what a press there does.
+namespace diffview
+
+@derive(Copy, Eq, Show)
+pub enum Zone {
+    Nothing
+    Bar
+    /// A file's header, where it has no button.
+    Header { file: u32 }
+    /// One of the app's buttons in it.
+    Button { file: u32, at: u32 }
+    /// A button on the bar of a fold, and its words.
+    Fold { file: u32, gap: u32, how: diffs.Open }
+    Words { file: u32, gap: u32 }
+    /// The number of a line, and the button for a note about it.
+    Number { file: u32, at: diffs.LineRef }
+    Plus { file: u32, at: diffs.LineRef }
+    Code { file: u32 }
+    /// A button of a run of changed lines, which is one of `FileDiff.blocks`.
+    Block { file: u32, block: u32, deed: Deed }
+}
+
+/// What is done with a run of changed lines.
+@derive(Copy, Eq, Show)
+pub enum Deed { Stage, Unstage, Discard }
+
+/// What the pointer is over: the zone, and the row and side it is in.
+@derive(Copy, Eq, Show)
+struct Over {
+    zone: Zone = .Nothing
+    spot: Option<diffs.Spot> = .None
+    side: diffs.Side = .New
+}
+
+const PLUS: f32 = 16.0
+const BLOCK_W: f32 = 22.0
+const BLOCK_H: f32 = 20.0
+
+/// The buttons of a fold from top to bottom: what each opens, and from where to where it goes. They
+/// have a gap between them.
+fn fold_buttons(gap: u32, gaps: u32, hidden: u32) -> Vec<(diffs.Open, f32, f32)> {
+    if gap == 0 { return [(.Up, 0.0, FOLD_H)] }
+    if gap + 1 == gaps { return [(.Down, 0.0, FOLD_H)] }
+    if hidden <= diffs.STEP { return [(.All, 0.0, FOLD_H)] }
+    let h = (FOLD_H - LINE) / 2.0
+    [(.Down, 0.0, h), (.Up, h + LINE, h)]
+}
+
+fn button_w(b: Button, ruler: editor.Ruler) -> f32 {
+    if b.icon is .Some(_) { return 24.0 }
+    16.0 + ruler.known(b.text, kit.face(13.0)) + if b.dot { 12.0 } else { 0.0 }
+}
+
+/// Where the app's button `i` of a header is: its left edge and how wide it is.
+fn Diff.button_at(d: Diff, file: u32, i: u64) -> (f32, f32) {
+    let .Some(look) = d.look(file) else { return (0.0, 0.0) }
+    let x = d.w - HEAD_PAD
+    let at = look.buttons.len()
+    while at > i {
+        at -= 1
+        x -= button_w(look.buttons[at], d.grid.ruler)
+        if at > i { x -= HEAD_GAP }
+    }
+    (x, button_w(look.buttons[i], d.grid.ruler))
+}
+
+priv fn Diff.header_zone(d: Diff, file: u32, x: f32, y: f32) -> Zone {
+    if d.look(file) is .Some(look) && y >= 10.0 && y < 34.0 {
+        for i in 0..look.buttons.len() {
+            let (from, wide) = d.button_at(file, i)
+            if x >= from && x < from + wide { return .Button { file, at: i.to_u32() } }
+        }
+    }
+    .Header { file }
+}
+
+/// The buttons of a block, from left to right.
+fn block_deeds(b: Blocks) -> Vec<Deed> { match b { .None => [], .Unstaged => [.Discard, .Stage], .Staged => [.Unstage] } }
+/// How wide they are together, with their frame.
+fn block_w(many: u64) -> f32 { many.to_f32() * BLOCK_W + (many - 1).to_f32() * LINE + 2.0 * LINE }
+
+/// Which block of a file the pointer is on, if its blocks have buttons.
+fn Diff.block_over(d: Diff, s: diffs.Spot) -> Option<u32> {
+    let .Some(look) = d.look(s.file) else { return .None }
+    if look.blocks == .None || d.edits(s.file) { return .None }
+    let .Some(known) = d.blocks else { return .None }
+    if known.file != s.file || known.rev != d.rows.rev { return .None }
+    for side in [diffs.Side.Old, diffs.Side.New] {
+        if d.rows.line(s, side) is .Some(at) && diffs.block_with(known.all, at) is .Some(i) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Where the buttons of a block are: in the row of its first line.
+fn Diff.block_spot(d: Diff, file: u32, block: u32) -> Option<diffs.Spot> {
+    let .Some(known) = d.blocks else { return .None }
+    if known.file != file || block.to_u64() >= known.all.len() { return .None }
+    d.rows.find(file, known.all[block.to_u64()].first())
+}
+
+/// The line that the button for a note is for.
+fn Diff.note_line(d: Diff, s: diffs.Spot, side: diffs.Side) -> Option<diffs.LineRef> {
+    if d.rows.band(s).kind == .Tail { return .None }
+    if d.rows.is_split(s.file) { d.rows.line(s, side) } else { d.any_line(s) }
+}
+
+/// What is at a point.
+fn Diff.at(d: Diff, files: [diffs.FileDiff], x: f32, y: f32) -> Over {
+    if x < 0.0 || y < 0.0 || x > d.w || y > d.h { return Over {} }
+    if x >= d.w - kit.BAR_W && d.scroll.most_y() > 0.0 { return Over { zone: .Bar } }
+    if y < HEADER_H && d.sticky() is .Some(file) { return Over { zone: d.header_zone(file, x, y) } }
+    let within = d.scroll.y.to_f64() + y.to_f64()
+    if within >= d.rows.height() { return Over {} }
+    let .Some(s) = d.rows.at(within) else { return Over {} }
+    let b = d.rows.band(s)
+    let down = (within - d.rows.y(s)).to_f32()
+    match b.kind {
+        .Header => return Over { zone: d.header_zone(s.file, x, down), spot: .Some(s) }
+        .Fold { gap } => return Over { zone: d.fold_zone(files, s.file, gap, x, down), spot: .Some(s) }
+        _ => {}
+    }
+    if !b.kind.is_line() { return Over { spot: .Some(s) } }
+    let side: diffs.Side = if d.rows.is_split(s.file) { if x < d.w / 2.0 { .Old } else { .New } } else if b.kind == .Gone { .Old } else { .New }
+    let zone = d.line_zone(files, s, side, x, down)
+    Over { zone, spot: .Some(s), side }
+}
+
+priv fn Diff.fold_zone(d: Diff, files: [diffs.FileDiff], file: u32, gap: u32, x: f32, y: f32) -> Zone {
+    let down = y - if gap == 0 { 0.0 } else { INSET }
+    if down < 0.0 || down >= FOLD_H || x < INSET || x >= d.w - INSET { return .Nothing }
+    let hidden = d.hidden(files, file, gap)
+    if x < INSET + FOLD_H {
+        for (how, from, high) in fold_buttons(gap, files[file.to_u64()].gaps(), hidden) {
+            if down >= from && down < from + high { return .Fold { file, gap, how } }
+        }
+        return .Nothing
+    }
+    if x >= INSET + FOLD_H + LINE { .Words { file, gap } } else { .Nothing }
+}
+
+priv fn Diff.line_zone(d: Diff, files: [diffs.FileDiff], s: diffs.Spot, side: diffs.Side, x: f32, y: f32) -> Zone {
+    let file = s.file
+    if d.block_over(s) is .Some(block) && d.block_spot(file, block) == .Some(s) && d.look(file) is .Some(look) {
+        let deeds = block_deeds(look.blocks)
+        let from = d.w - HEAD_PAD - block_w(deeds.len())
+        if x >= from && x < d.w - HEAD_PAD && y < BLOCK_H {
+            let i = std.num.min((std.num.max(x - from - LINE, 0.0) / (BLOCK_W + LINE)).to_u64(), deeds.len() - 1)
+            return .Block { file, block, deed: deeds[i] }
+        }
+    }
+    let part = d.part(files, file, side)
+    let past = x - part.x - part.gutter
+    if d.notes && !d.edits(file) && past >= -10.0 && past < PLUS - 10.0 && d.note_line(s, side) is .Some(at) { return .Plus { file, at } }
+    if past >= 0.0 { return .Code { file } }
+    // Without the number that was pressed, the line's other one counts.
+    let pressed: diffs.Side = if part.side is .Some(only) { only } else if x < part.x + BAR + (part.gutter - BAR) / 2.0 { .Old } else { .New }
+    if d.rows.line(s, pressed) is .Some(at) { return .Number { file, at } }
+    if part.side is .None && d.any_line(s) is .Some(at) { return .Number { file, at } }
+    .Nothing
+}
+
+/// Looks up what the pointer is over. To be done whenever it or the rows have moved.
+fn Diff.look_under(mut d: Diff, files: [diffs.FileDiff]) {
+    if !d.scroll.near || d.held is .Text { .. } || d.held is .Typing || d.held is .Bar { d.over = Over {}; return }
+    let within = d.scroll.y.to_f64() + d.y.to_f64()
+    if d.rows.at(within) is .Some(s) {
+        let known = if d.blocks is .Some(k) { k.file == s.file && k.rev == d.rows.rev } else { false }
+        if !known { d.blocks = .Some(Known { file: s.file, rev: d.rows.rev, all: files[s.file.to_u64()].blocks() }) }
+    }
+    d.over = d.at(files, d.x, d.y)
+}
+
+/// The place in a line that is nearest to `x`, and the character under it, in bytes.
+fn Diff.byte_at(d: Diff, files: [diffs.FileDiff], file: u32, at: diffs.LineRef, x: f32) -> (u64, u64) {
+    let .Some(text) = files[file.to_u64()].line(at) else { return (0, 0) }
+    let col = (x - d.origin(d.part(files, file, at.side))) / d.grid.code.char_w
+    let byte = d.grid.at_column(text, col)
+    let inside = byte < text.len && d.grid.column(text, byte) > d.grid.column(text, text.len)
+    let under = if byte > 0 && d.grid.column(text, byte) > col && !inside { std.text.prev_grapheme(text, byte) } else { byte }
+    (byte, under)
+}

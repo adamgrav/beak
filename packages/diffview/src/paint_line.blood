@@ -1,0 +1,192 @@
+/// A line of the diff: its grounds, bars and numbers, and the code on them.
+namespace diffview
+
+/// Marks behind words are as high as the letters, not as the line: where they begin and how high they
+/// are, in lines.
+priv const MARK_Y: f32 = 0.1875
+priv const MARK_H: f32 = 0.75
+
+/// One side's part of a row that shows, or all of it where both sides are below each other.
+@derive(Copy)
+struct Cell {
+    spot: diffs.Spot
+    band: diffs.Band
+    y: f32
+    part: Part
+    /// The side and the line that it shows. The empty half of a pair has none.
+    side: diffs.Side
+    at: Option<diffs.LineRef>
+    ground: Ground
+    over: bool
+    cursor: bool
+}
+
+/// The cell of a row on `side`, which without two sides is not looked at.
+fn Diff.cell(d: Diff, files: [diffs.FileDiff], s: diffs.Spot, b: diffs.Band, y: f32, side: diffs.Side, cursor: Option<diffs.Spot>, selected: Option<(diffs.Spot, diffs.Spot)>) -> Cell {
+    let two = d.rows.is_split(s.file)
+    let part = d.part(files, s.file, side)
+    let at = if two { b.line(s.k, side) } else { d.any_line(s) }
+    let own = if at is .Some(a) { a.side } else { side }
+    let ground: Ground = if at is .None || b.kind == .Same || b.kind == .Tail { .Plain } else if own == .Old { .Removed } else { .Added }
+    if at is .Some(_) && selected is .Some((from, to)) && !s.is_before(from) && !to.is_before(s) {
+        if d.selected is .Some(l) && (!two || l.from.side == side || l.to.side == side) { ground = .Selected }
+    }
+    let here = d.over.spot == .Some(s) && (!two || d.over.side == side)
+    let on = cursor == .Some(s) && (if d.cursor is .Some(c) { !two || c.at.side == side } else { false })
+    Cell { spot: s, band: b, y, part, side: own, at, ground, over: here, cursor: on }
+}
+
+/// Draws what is behind the code of a cell, and its numbers.
+fn Diff.paint_cell<Msg>(d: Diff, mut v: ui.View<Msg>, c: Cell) {
+    let p = c.part
+    let h = d.grid.code.line_h
+    if c.at is .None {
+        kit.fill(mut v, p.x, c.y, p.gutter - LINE, h, kit.rgb(kit.EMPTY_GUTTER))
+        return
+    }
+    let ground = c.ground.color()
+    let gutter = c.ground.gutter()
+    // The code's ground is black as well where nothing happened to the line.
+    if ground != kit.BG || c.over || c.cursor { kit.fill(mut v, p.x + p.gutter, c.y, p.w - p.gutter, h, if c.over || c.cursor { lit(ground) } else { kit.rgb(ground) }) }
+    let edge = if c.over || c.cursor { 0.0 } else { LINE }
+    if gutter != kit.BG || c.cursor { kit.fill(mut v, p.x, c.y, p.gutter - edge, h, if c.cursor { lit(gutter) } else { kit.rgb(gutter) }) }
+    let changed = !(c.band.kind == .Same || c.band.kind == .Tail)
+    let color = if !changed { kit.FAINT } else if c.side == .Old { kit.DELETED } else { kit.ADDED }
+    if changed { kit.fill(mut v, p.x, c.y, BAR, h, kit.rgb(color)) }
+    let ink = kit.rgb(if c.ground == .Selected { kit.TEXT } else { color })
+    let font = d.grid.code.font()
+    let columns: f32 = if p.side is .None { 2.0 } else { 1.0 }
+    let wide = (p.gutter - BAR) / columns
+    for (side, column) in [(diffs.Side.Old, 1.0f32), (diffs.Side.New, columns)] {
+        if p.side is .Some(only) && only != side { continue }
+        let .Some(at) = c.band.line(c.spot.k, side) else { continue }
+        let text = "${at.line}"
+        let w = text.len.to_f32() * d.grid.code.char_w
+        kit.put(mut v, text, p.x + BAR + column * wide - 8.0 - w, c.y, w + 4.0, h, ink, font)
+    }
+}
+
+/// The part of a line that differs from the one beside it.
+priv fn word_of(f: diffs.FileDiff, c: Cell) -> Option<diffs.Words> {
+    let b = c.band
+    if b.kind == .Same || b.kind == .Tail { return .None }
+    f.changed_words(f.chunks[b.chunk.to_u64()], c.side, b.skip + c.spot.k)
+}
+
+/// What is drawn over all cells alike: the ends of the selected text, once for a frame.
+@derive(Copy)
+struct Chosen { span: Option<diffs.Span> }
+
+/// Draws the code of a cell in a container that begins where the code does.
+fn Diff.paint_code<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, c: Cell, chosen: Chosen, caret: bool, tints: [kit.Tint]) {
+    let .Some(at) = c.at else { return }
+    let f: view diffs.FileDiff = files[c.spot.file.to_u64()]
+    let text = f.line(at) ?? ""
+    let code = d.grid.code
+    let origin = PAD_LEFT - d.scroll.x
+    let left = std.num.max(-origin / code.char_w - 1.0, 0.0)
+    let right = (c.part.w - c.part.gutter - origin) / code.char_w + 1.0
+    let word = word_of(f, c)
+    let on: Ground = if c.side == .Old { .RemovedWord } else { .AddedWord }
+    let edited = at.side == .New && d.edits(c.spot.file)
+    let line = if edited { (at.line - 1).to_u64() } else { 0 }
+    // An input method moves what follows it, until the text is really there.
+    let typed_in = edited && !d.editing.composing.is_empty() && d.editing.edit.text.line_of(d.editing.edit.caret().focus) == line
+    if word is .Some(w) && !typed_in {
+        d.grid.spans(text, w.from.to_u64(), w.to.to_u64(), left, right) { x, wide => kit.fill(mut v, origin + x * code.char_w, c.y + code.line_h * MARK_Y, wide * code.char_w, code.line_h * MARK_H, kit.rgb(on.color()), 3.0) }
+    }
+    if chosen.span is .Some(p) && c.band.kind.has(p.side) && (c.part.side is .None || c.part.side == .Some(p.side)) {
+        if p.part(c.spot, text.len.to_u32()) is .Some((from, to)) {
+            d.grid.spans(text, from.to_u64(), to.to_u64(), left, right) { x, wide => kit.fill(mut v, origin + x * code.char_w, c.y, wide * code.char_w, code.line_h, kit.mix(ACCENT, 0.3, c.ground.color())) }
+        }
+    }
+    d.each_hit(c.spot, at.side) { hit, now =>
+        d.grid.spans(text, hit.from.to_u64(), hit.to.to_u64(), left, right) { x, wide =>
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(origin + x * code.char_w, c.y + code.line_h * MARK_Y, wide * code.char_w, code.line_h * MARK_H), fill: kit.mix(WARNING, if now { 0.4 } else { 0.24 }, c.ground.color()), radius: 2.0
+                border_w: if now { 1.0 } else { 0.0 }, border_color: if now { kit.rgb(WARNING) } else { ui.Color.clear() }
+            })
+        }
+    }
+    if edited && !typed_in { d.paint_chosen(mut v, c, text, line, origin, left, right) }
+    if typed_in {
+        let e: view Editing = d.editing
+        let byte = std.num.min(e.edit.caret().focus - e.edit.text.line_start(line), text.len)
+        let whole = "${text[..byte]}${e.composing}${text[byte..]}"
+        d.grid.paint(mut v, whole, origin, c.y, left, right, tints, editor.Shift { at: byte, more: e.composing.len() }) { kind, _at => (ink(kind, c.ground), std.u64.MAX) }
+        kit.fill(mut v, origin + d.grid.column(whole, byte + e.composing_at) * code.char_w, c.y, 1.5, code.line_h, kit.rgb(kit.TEXT))
+        return
+    }
+    let (from, to) = if word is .Some(w) { (w.from.to_u64(), w.to.to_u64()) } else { (std.u64.MAX, std.u64.MAX) }
+    d.grid.paint(mut v, text, origin, c.y, left, right, tints, editor.Shift.none()) { kind, at =>
+        if at < from { (ink(kind, c.ground), from) } else if at < to { (ink(kind, on), to) } else { (ink(kind, c.ground), std.u64.MAX) }
+    }
+    if edited && d.focused { d.paint_carets(mut v, c, text, line, origin, caret) }
+}
+
+/// Draws what is selected of a line that is edited.
+priv fn Diff.paint_chosen<Msg>(d: Diff, mut v: ui.View<Msg>, c: Cell, text: str, line: u64, origin: f32, left: f32, right: f32) {
+    let code = d.grid.code
+    let start = d.editing.edit.text.line_start(line)
+    let color = kit.mix(ACCENT, 0.3, c.ground.color())
+    for s in d.editing.edit.carets().all {
+        if s.is_empty() || s.to() < start || s.from() > start + text.len { continue }
+        let from = s.from().saturating_sub(start)
+        d.grid.spans(text, from, std.num.min(s.to() - start, text.len), left, right) { x, wide => kit.fill(mut v, origin + x * code.char_w, c.y, wide * code.char_w, code.line_h, color) }
+        // The line's break is selected as well.
+        if s.to() > start + text.len { kit.fill(mut v, origin + d.grid.column(text, text.len) * code.char_w, c.y, code.char_w, code.line_h, color) }
+    }
+}
+
+priv fn Diff.paint_carets<Msg>(d: Diff, mut v: ui.View<Msg>, c: Cell, text: str, line: u64, origin: f32, caret: bool) {
+    let start = d.editing.edit.text.line_start(line)
+    if d.editing.held is .Moving { drop } {
+        if drop >= start && drop <= start + text.len { kit.fill(mut v, origin + d.grid.column(text, drop - start) * d.grid.code.char_w, c.y, 1.5, d.grid.code.line_h, kit.rgb(kit.TEXT)) }
+        return
+    }
+    if !caret && !(d.held is .Typing) { return }
+    for s in d.editing.edit.carets().all {
+        if s.focus < start || s.focus > start + text.len { continue }
+        kit.fill(mut v, origin + d.grid.column(text, s.focus - start) * d.grid.code.char_w, c.y, 1.5, d.grid.code.line_h, kit.rgb(kit.TEXT))
+    }
+}
+
+/// Draws slanted lines where one side has nothing for `rows` rows from the `first` on, whose top is
+/// at `y`. They go on from row to row. The container is `w` wide.
+fn Diff.paint_stripes<Msg>(d: Diff, mut v: ui.View<Msg>, first: u32, rows: u32, y: f32, w: f32) {
+    let h = rows.to_f32() * d.grid.code.line_h
+    let thick: f32 = 1.4142135
+    let ink = kit.rgb(kit.STRIPE)
+    let x = -((first.to_f64() * d.grid.code.line_h.to_f64()) % 8.0).to_f32()
+    while x - h < w {
+        let (a, b) = (x + thick, x - h)
+        if a > 0.0 {
+            v.tri(ui.engine.tri_solid(x, y, a, y, b + thick, y + h, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+            v.tri(ui.engine.tri_solid(x, y, b + thick, y + h, b, y + h, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+        }
+        x += 8.0
+    }
+}
+
+/// Draws the words under a last line without a line break, and more of its ground.
+fn Diff.paint_open<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, s: diffs.Spot, b: diffs.Band, y: f32) {
+    if s.band == 0 { return }
+    let f: view diffs.FileDiff = files[s.file.to_u64()]
+    let kind = d.rows.files[s.file.to_u64()].bands[(s.band - 1).to_u64()].kind
+    let font = ui.Font.sized(11.0, kit.FACE_CODE)
+    for side in [diffs.Side.Old, diffs.Side.New] {
+        let n = if side == .Old { b.old } else { b.new }
+        if n == 0 || !kind.has(side) || !f.lacks_break(side, n - 1) { continue }
+        let p = d.part(files, s.file, side)
+        if p.side is .Some(only) && only != side { continue }
+        if kind != .Same {
+            let (ground, color) = if side == .Old { (Ground.Removed, kit.DELETED) } else { (Ground.Added, kit.ADDED) }
+            kit.fill(mut v, p.x, y, p.gutter - LINE, b.h, kit.rgb(ground.color()))
+            kit.fill(mut v, p.x + p.gutter, y, p.w - p.gutter, b.h, kit.rgb(ground.color()))
+            kit.fill(mut v, p.x, y, BAR, b.h, kit.rgb(color))
+        }
+        kit.put(mut v, "No newline at end of file", p.x + p.gutter + PAD_LEFT, y, p.w - p.gutter - PAD_LEFT, b.h, kit.rgba(kit.MUTED, 0.6), font)
+        // Both sides say the same of an unchanged line.
+        if p.side is .None { return }
+    }
+}

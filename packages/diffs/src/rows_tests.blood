@@ -1,0 +1,302 @@
+namespace diffs.tests
+
+fn old_at(n: u32) -> diffs.LineRef { diffs.LineRef { side: .Old, line: n } }
+fn new_at(n: u32) -> diffs.LineRef { diffs.LineRef { side: .New, line: n } }
+
+/// Rows as one word or line each, which is how they are looked at here.
+fn shown(r: diffs.Rows, files: [diffs.FileDiff]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.files.len() {
+        for b in r.files[i].bands {
+            if !b.kind.is_line() {
+                out.push(match b.kind {
+                    .Header => "file $i", .Body => "body", .Note => "note", .Fold { gap: _ } => "fold", .Open => "open", .After => "after ${b.n}", _ => "room"
+                })
+                continue
+            }
+            for k in 0..b.n {
+                let old = b.line(k, .Old)
+                let new = b.line(k, .New)
+                let sign = match b.kind { .Same => " ", .Pairs => "|", .Gone => "-", .Come => "+", _ => "_" }
+                out.push("$sign${if old is .Some(l) { "${l.line}" } else { "" }}:${if new is .Some(l) { "${l.line}" } else { "" }}")
+            }
+        }
+    }
+    out
+}
+
+fn numbered(from: u64, to: u64) -> str {
+    let out = ""
+    for n in from..to + 1 { out.push("line $n\n") }
+    out
+}
+
+fn rows(files: [diffs.FileDiff], split: bool) -> diffs.Rows {
+    let r = diffs.Rows { split }
+    r.show(files, ["key $i" for i in 0..files.len])
+    r
+}
+
+fn thirty() -> str { numbered(1, 30).replace("line 10\n", "ten\n").replace("line 20\n", "line 20\nmore\n") }
+
+test "rows of both kinds" {
+    let files = [of(numbered(1, 30), thirty(), 1)]
+    let r = rows(files, false)
+    assert shown(r, files) == ["file 0", "fold", " 9:9", "-10:", "+:10", " 11:11", "fold", " 20:20", "+:21", " 21:22", "fold"]
+    // A bar has no room above the first line and below the last.
+    assert r.height() == 44.0 + 40.0 + 80.0 + 48.0 + 60.0 + 40.0
+    r.set_split(files, true)
+    assert shown(r, files) == ["file 0", "fold", " 9:9", "|10:10", " 11:11", "fold", " 20:20", "+:21", " 21:22", "fold"]
+}
+
+test "files without lines, and with only one side" {
+    let files = [
+        diffs.without_lines(.Some("a"), .Some("a")), diffs.diff(.Some("a"), .Some("b"), "x\n", "x\n"),
+        diffs.diff(.None, .Some("a"), "", "one\ntwo"), of("one\ntwo\n", ""),
+    ]
+    let r = rows(files, true)
+    assert shown(r, files) == ["file 0", "note", "file 1", "note", "file 2", "+:1", "+:2", "open", "room", "file 3", "-1:", "-2:", "room"]
+    assert !r.is_split(2) && !r.is_split(3) && r.is_split(1)
+    r.set_collapsed(files, 2, true)
+    r.set_body(files, 0, .Some(120.0))
+    assert shown(r, files) == ["file 0", "body", "file 1", "note", "file 2", "file 3", "-1:", "-2:", "room"]
+    assert r.top(1) == 164.0 && r.height() == 164.0 + 84.0 + 44.0 + 44.0 + 48.0
+}
+
+/// How many lines each gap hides.
+fn hidden(r: diffs.Rows, files: [diffs.FileDiff], file: u64) -> Vec<u32> {
+    [r.files[file].folds[g.to_u64()].hidden(files[file].gap(g).n) for g in 0..files[file].gaps()]
+}
+
+test "folds open bit by bit" {
+    let files = [of(numbered(1, 200), numbered(1, 200).replace("line 50\n", "x\n").replace("line 150\n", "y\n"), 2)]
+    let r = rows(files, false)
+    assert hidden(r, files, 0) == [47, 95, 48]
+    r.open(files, 0, 0, .Up)
+    r.open(files, 0, 2, .Down)
+    r.open(files, 0, 1, .Down)
+    assert hidden(r, files, 0) == [27, 75, 28]
+    // Above the first change and below the last there is only one way to go.
+    r.open(files, 0, 0, .Around)
+    r.open(files, 0, 2, .Around)
+    r.open(files, 0, 1, .Around)
+    assert hidden(r, files, 0) == [7, 35, 8]
+    assert r.find(0, old_at(7)) is .None && r.find(0, old_at(8)) is .Some(_)
+    r.open(files, 0, 1, .Around)
+    r.open(files, 0, 0, .Up)
+    assert hidden(r, files, 0) == [0, 0, 8]
+    assert r.uncover(files, 0, old_at(199)) is .Some(_) && hidden(r, files, 0) == [0, 0, 0]
+    assert shown(r, files).len() == 1 + 202 + 1
+}
+
+test "notes part the lines they are under" {
+    let files = [of("a\nb\nc\n", "a\nB\nc\n")]
+    let r = rows(files, false)
+    r.set_notes(files, [
+        diffs.Note { file: 0, at: old_at(2), h: 30.0, id: 1 }, diffs.Note { file: 0, at: new_at(2), h: 50.0, id: 2 },
+        diffs.Note { file: 0, at: new_at(2), h: 10.0, id: 3 }, diffs.Note { file: 0, at: old_at(1), h: 5.0, id: 4 },
+    ])
+    assert shown(r, files) == ["file 0", " 1:1", "after 1", "-2:", "after 1", "+:2", "after 2", " 3:3", "room"]
+    assert r.height() == 44.0 + 80.0 + 95.0 + 8.0
+    r.set_split(files, true)
+    assert shown(r, files) == ["file 0", " 1:1", "after 1", "|2:2", "after 3", " 3:3", "room"]
+    // The two sides have theirs beside each other.
+    assert r.height() == 44.0 + 60.0 + 65.0 + 8.0
+    let f = r.files[0]
+    let p = [(p.id, p.y) for p in f.placed]
+    assert p == [(4, 0.0), (1, 0.0), (2, 0.0), (3, 50.0)]
+    assert r.y(r.find(0, new_at(3)) ?? diffs.Spot { file: 0, band: 0 }) == 149.0
+}
+
+test "a file being edited shows all its lines and an empty last one" {
+    let files = [of(numbered(1, 40), numbered(1, 40).replace("line 20\n", "x\n")), of("a\n", "a\n"), of("a\n", "")]
+    let r = rows(files, true)
+    r.set_editing(files, .Some(0))
+    assert shown(r, files)[..3] == ["file 0", " 1:1", " 2:2"] && r.find(0, new_at(41)) is .Some(_) && r.find(0, new_at(42)) is .None
+    r.set_editing(files, .Some(1))
+    // What was open stays open.
+    assert r.find(0, new_at(1)) is .Some(_) && r.find(0, new_at(41)) is .None
+    let one = shown(r, files)
+    assert one[one.len() - 7..] == ["file 1", " 1:1", "_:2", "room", "file 2", "-1:", "room"]
+    r.set_editing(files, .Some(2))
+    let one = shown(r, files)
+    assert one[one.len() - 6..] == ["file 1", "note", "file 2", "-1:", "_:1", "room"] && r.is_split(2)
+}
+
+test "steps go from line to line across files" {
+    let files = [of(numbered(1, 30), thirty(), 1), of("x\n", "x\n"), of("a\nb\n", "a\nc\n")]
+    let r = rows(files, false)
+    let first = r.line_from(diffs.Spot { file: 0, band: 0 }, true) ?? diffs.Spot { file: 9, band: 0 }
+    assert r.line(first, .New) == .Some(new_at(9)) && r.number(first) == 2
+    let all: Vec<diffs.Spot> = [first]
+    loop {
+        let next = r.step(all[all.len() - 1], 1, true)
+        if next == all[all.len() - 1] { break }
+        all.push(next)
+    }
+    assert all.len() == 10
+    for i in 0..10u64 {
+        for j in 0..10u64 {
+            assert r.step(all[i], (if i > j { i - j } else { j - i }).to_u32(), j > i) == all[j]
+            assert all[i].is_before(all[j]) == (i < j)
+        }
+        assert r.step(all[i], 1000, true) == all[9] && r.step(all[i], 1000, false) == all[0]
+    }
+    assert r.lines_between(0.0, r.height()) == 10 && r.lines_between(84.0, 104.0) == 1 && r.lines_between(0.0, 84.0) == 0
+}
+
+test "the next change is its bar or its first line" {
+    let files = [of(numbered(1, 30), thirty(), 1), of("a\n", "b\n")]
+    let r = rows(files, false)
+    let seen: Vec<u32> = []
+    let at = diffs.Spot { file: 0, band: 0 }
+    while r.next_hunk(files, at, true) is .Some(next) {
+        seen.push(r.number(next))
+        at = next
+    }
+    assert seen == [1, 6, 12]
+    let back = r.next_hunk(files, at, false)
+    assert back is .Some(s) && r.number(s) == 6
+    r.open(files, 0, 1, .All)
+    // Then it is the first line that is around the change anyway.
+    assert r.next_hunk(files, diffs.Spot { file: 0, band: 1 }, true) is .Some(s) && r.line(s, .New) == .Some(new_at(20))
+}
+
+test "lines and text are copied from one side" {
+    let files = [of("a\nb\nc\nd\n", "a\nB\nX\nc\nd\n"), of("é x\n", "é y\n")]
+    let r = rows(files, false)
+    assert r.text_of_lines(files, diffs.Lines { file: 0, from: old_at(1), to: old_at(3) }) == .Some("a\nb\nc")
+    // From the bottom up, and begun on the other side.
+    assert r.text_of_lines(files, diffs.Lines { file: 0, from: new_at(4), to: old_at(2) }) == .Some("B\nX\nc")
+    assert r.holds(diffs.Lines { file: 0, from: old_at(2), to: new_at(2) }, new_at(2)) && !r.holds(diffs.Lines { file: 0, from: old_at(2), to: new_at(2) }, new_at(3))
+    assert picked(r, files, (0, old_at(1), 0), (0, old_at(4), 1), .Old) == "a\nb\nc\nd"
+    assert picked(r, files, (1, new_at(1), 3), (0, new_at(3), 1), .New) == "\nc\nd\né "
+    assert picked(r, files, (0, new_at(2), 0), (0, new_at(2), 1), .New) == "B"
+    assert picked(r, files, (0, new_at(2), 1), (0, new_at(2), 1), .New) == ""
+    // An end on a line that the side doesn't have only says how far it goes.
+    assert picked(r, files, (0, old_at(1), 0), (0, old_at(2), 1), .New) == "a"
+    r.set_split(files, true)
+    assert picked(r, files, (0, old_at(1), 0), (1, old_at(1), 2), .Old) == "a\nb\nc\nd\né"
+    assert picked(r, files, (0, new_at(3), 0), (0, new_at(5), 1), .New) == "X\nc\nd"
+}
+
+fn picked(r: diffs.Rows, files: [diffs.FileDiff], from: (u32, diffs.LineRef, u32), to: (u32, diffs.LineRef, u32), side: diffs.Side) -> str {
+    let p = diffs.Pick { from: diffs.Point { file: from.0, at: from.1, byte: from.2 }, to: diffs.Point { file: to.0, at: to.1, byte: to.2 }, side }
+    if r.span(p) is .Some(s) { r.text_of(files, s) } else { "gone" }
+}
+
+test "what is read stays in place when the files are read again" {
+    let was = [of("a\n", "b\n"), of(numbered(1, 100), numbered(1, 100).replace("line 50\n", "x\n").replace("line 90\n", "y\n"))]
+    let r = rows(was, false)
+    r.open(was, 1, 1, .All)
+    r.set_collapsed(was, 0, true)
+    let line = r.find(1, new_at(70)) ?? diffs.Spot { file: 0, band: 0 }
+    let y = r.y(line) + 7.0
+    // The first file is gone, another one came, and the text has two more lines at its top.
+    let now = [of("q\n", "r\n"), of(numbered(1, 100), "new\nnew\n${numbered(1, 100).replace("line 50\n", "x\n").replace("line 90\n", "z\n")}")]
+    let to = r.refresh(was, now, ["other", "key 1"], y)
+    let at = r.at(to) ?? diffs.Spot { file: 0, band: 0 }
+    assert r.line(at, .New) == .Some(new_at(72)) && to - r.y(at) == 7.0
+    assert !r.files[0].collapsed && hidden(r, now, 1)[2] == 0
+    // A file that is gone gives way to the next one.
+    let last = [of("q\n", "r\n")]
+    assert r.refresh(now, last, ["other"], to) == r.height()
+}
+
+/// Every line of both texts is in the rows once, or counted in a bar, and is found where it is.
+priv fn covers_all(r: diffs.Rows, files: [diffs.FileDiff]) -> bool {
+    let row: u32 = 0
+    let y: f64 = 0.0
+    for i in 0..files.len {
+        let f = files[i]
+        let (old, new): (u32, u32) = (0, 0)
+        let bands = r.files[i].bands
+        for j in 0..bands.len() {
+            let b = bands[j]
+            let s = diffs.Spot { file: i.to_u32(), band: j.to_u32() }
+            if (r.y(s) - y).abs() > 0.01 { return false }
+            y += b.h.to_f64()
+            if b.kind is .Header { if r.number(s) != row { return false } }
+            if b.kind is .Fold { gap } {
+                let n = r.files[i].folds[gap.to_u64()].hidden(f.gap(gap).n)
+                if b.old != old || b.new != new || n == 0 { return false }
+                old += n
+                new += n
+            }
+            if b.kind.is_line() {
+                if b.old != old || b.new != new || b.n == 0 { return false }
+                for k in 0..b.n {
+                    let s = diffs.Spot { k, ..s }
+                    if r.number(s) != row + k || r.at(r.y(s) + 0.5) != .Some(s) { return false }
+                    for side in [diffs.Side.Old, diffs.Side.New] {
+                        if r.line(s, side) is .Some(at) { if r.find(s.file, at) != .Some(s) { return false } }
+                    }
+                }
+                if b.kind.has(.Old) { old += b.n }
+                if b.kind.has(.New) { new += b.n }
+            }
+            match b.kind { .Open | .After | .Room => {}, _ => row += b.n }
+        }
+        let tail: u32 = if r.editing == .Some(i.to_u32()) && (f.new.len() == 0 || !f.new.ends_open()) { 1 } else { 0 }
+        if !f.hunks.is_empty() && !r.files[i].collapsed && (old != f.old.len() || new != f.new.len() + tail) { return false }
+    }
+    (r.height() - y).abs() < 0.01
+}
+
+test "no line is lost or shown twice" (seed: u64) {
+    let r = std.rand.seeded(seed + 9)
+    let files: Vec<diffs.FileDiff> = []
+    let keys: Vec<str> = []
+    for i in 0..6u64 {
+        let old = random_text(mut r, 150)
+        files.push(of(old, random_change(mut r, old), r.below(5).to_u32()))
+        keys.push("$i")
+    }
+    let rows = diffs.Rows {}
+    rows.show(files, move keys)
+    for _ in 0..80u64 {
+        let i = r.below(files.len())
+        let file = i.to_u32()
+        match r.below(8) {
+            0 => rows.set_split(files, !rows.split)
+            1 => rows.set_collapsed(files, file, r.below(3) == 0)
+            2 => rows.set_editing(files, if r.below(2) == 0 { .Some(file) } else { .None })
+            3 => {
+                let at = if r.below(2) == 0 { old_at(r.below(100).to_u32() + 1) } else { new_at(r.below(100).to_u32() + 1) }
+                let has = files[i].line(at) is .Some(_) && !files[i].hunks.is_empty()
+                if has { assert rows.uncover(files, file, at) is .Some(_) }
+            }
+            4 => {
+                let notes: Vec<diffs.Note> = []
+                for id in 0..r.below(6) { notes.push(diffs.Note { file: r.below(6).to_u32(), at: if r.below(2) == 0 { old_at(r.below(60).to_u32() + 1) } else { new_at(r.below(60).to_u32() + 1) }, h: 24.0, id }) }
+                rows.set_notes(files, move notes)
+            }
+            5 => {
+                let next: Vec<diffs.FileDiff> = []
+                for k in 0..files.len() {
+                    let old = files[k].old.text.clone()
+                    next.push(if k == i { of(old, random_change(mut r, old)) } else { of(old, files[k].new.text) })
+                }
+                let y = r.below(rows.height().to_u64() + 1).to_f64()
+                let to = rows.refresh(files, next, ["$k" for k in 0..next.len()], y)
+                assert to >= 0.0 && to <= rows.height()
+                files = move next
+            }
+            _ => if files[i].gaps() > 0 {
+                let how: diffs.Open = match r.below(4) { 0 => .Up, 1 => .Down, 2 => .Around, _ => .All }
+                let g = r.below(files[i].gaps().to_u64()).to_u32()
+                let was = hidden(rows, files, i)[g.to_u64()]
+                rows.open(files, file, g, how)
+                assert was == 0 || hidden(rows, files, i)[g.to_u64()] < was
+            }
+        }
+        assert covers_all(rows, files)
+        let many: u64 = 0
+        rows.each_line(files) { s, at =>
+            assert rows.line(s, at.side) == .Some(at) && files[s.file.to_u64()].line(at) is .Some(_)
+            many += 1
+            true
+        }
+        assert many >= rows.lines_between(0.0, rows.height()).to_u64() - (if rows.editing is .Some(_) { 1 } else { 0 })
+    }
+}

@@ -1,0 +1,129 @@
+/// Finding text in the lines that show.
+namespace diffview
+
+/// Past this many, the rest are not looked for.
+priv const LIMIT: u64 = 10_000
+
+/// The places that were found, from top to bottom.
+pub struct Find {
+    pub hits: Vec<Mark> = []
+    /// The rows they are in, and which rows these were counted in.
+    rows: Vec<u32> = []
+    of: Option<u64> = .None
+    /// The one that was gone to last.
+    pub current: Option<Mark> = .None
+    /// The first row that showed when the search began.
+    origin: u32 = 0
+}
+
+/// Begins a search from what shows now: the first step goes to the first match from there on.
+pub fn Diff.start_find(mut d: Diff) {
+    d.stop_find()
+    if d.rows.at(d.scroll.y.to_f64()) is .Some(s) { d.find.origin = d.rows.number(s) }
+}
+
+/// Forgets what was found.
+pub fn Diff.stop_find(mut d: Diff) { d.find = Find { origin: d.find.origin } }
+
+/// Looks for something else. `matches` gives the places in line `n` of a text, counted from 0, in bytes of the line.
+pub fn Diff.look_for(mut d: Diff, files: [diffs.FileDiff], matches: |diffs.Text, u32| -> Vec<(u32, u32)>) {
+    d.stop_find()
+    d.look_again(files, matches)
+}
+
+/// Looks for the same again, only if lines came or went, which opening a fold does too. To be called
+/// after every event as long as there is something to be found.
+pub fn Diff.look_again(mut d: Diff, files: [diffs.FileDiff], matches: |diffs.Text, u32| -> Vec<(u32, u32)>) {
+    if d.find.of == .Some(d.rows.rev) { return }
+    d.find.of = .Some(d.rows.rev)
+    d.find.hits.clear()
+    d.find.rows.clear()
+    let hits: Vec<Mark> = []
+    let rows: Vec<u32> = []
+    d.rows.each_line(files) { s, at =>
+        let i = s.file.to_u64()
+        let found = if at.side == .Old { matches(files[i].old, at.line - 1) } else { matches(files[i].new, at.line - 1) }
+        for (from, to) in found {
+            hits.push(Mark { file: s.file, at, from, to })
+            rows.push(d.rows.number(s))
+        }
+        hits.len() < LIMIT
+    }
+    hits.truncate(LIMIT)
+    rows.truncate(LIMIT)
+    d.find.hits = move hits
+    d.find.rows = move rows
+}
+
+/// Which match was gone to last, counted from 0, and how many there are.
+pub fn Find.count(f: Find) -> (Option<u64>, u64) {
+    let .Some(now) = f.current else { return (.None, f.hits.len()) }
+    (f.hits.find_index { h => h == now }, f.hits.len())
+}
+
+/// The first match in a row at or after `row`.
+priv fn Find.first_from(f: Find, row: u32) -> u64 {
+    let (lo, hi) = (0u64, f.rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.rows[mid] < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Goes to the next match or the one before, going round at the ends. Says whether there is any.
+pub fn Diff.find_next(mut d: Diff, files: [diffs.FileDiff], forward: bool) -> bool {
+    let many = d.find.hits.len()
+    if many == 0 { return false }
+    let (now, _) = d.find.count()
+    let i = now ?? d.find.first_from(d.find.origin)
+    let next = if forward { if now is .Some(_) { i + 1 } else { i } } else if i == 0 { many - 1 } else { i - 1 }
+    let hit = d.find.hits[if next < many { next } else { 0 }]
+    d.find.current = .Some(hit)
+    if d.rows.find(hit.file, hit.at) is .Some(s) { d.show_hit(files, s, hit) }
+    true
+}
+
+/// Brings a match into sight, clear of the header, the find bar and the lower edge.
+priv fn Diff.show_hit(mut d: Diff, files: [diffs.FileDiff], s: diffs.Spot, hit: Mark) {
+    let line_h = d.rows.heights.line.to_f64()
+    let (y, now) = (d.rows.y(s), d.scroll.y.to_f64())
+    if y < now + 5.0 * line_h || y + 2.0 * line_h > now + d.h.to_f64() {
+        // With up to three lines above it.
+        let first = s
+        for _ in 0..3u64 {
+            let above = d.rows.step(first, 1, false)
+            if above.file != s.file || d.rows.number(above) + 3 < d.rows.number(s) { break }
+            first = above
+        }
+        d.reveal_below_header(first)
+        d.went(first)
+    }
+    if files[hit.file.to_u64()].line(hit.at) is .Some(text) {
+        d.reveal_across(d.grid.column(text, hit.from.to_u64()), d.grid.column(text, hit.to.to_u64()))
+    }
+    d.keep(files)
+}
+
+/// Scrolls sideways so that the columns from `a` to `b` show.
+fn Diff.reveal_across(mut d: Diff, a: f32, b: f32) {
+    let w = d.grid.code.char_w
+    let (left, right) = (PAD_LEFT + a * w, PAD_LEFT + b * w)
+    let room = d.scroll.w - PAD_RIGHT
+    if left < d.scroll.x + PAD_LEFT { let _ = d.scroll.to(if left < room { 0.0 } else { left - PAD_LEFT - 4.0 * w }, d.scroll.y) }
+    else if right > d.scroll.x + room { let _ = d.scroll.to(std.num.min(right - room + 4.0 * w, left - PAD_LEFT), d.scroll.y) }
+}
+
+/// Goes through the matches to be drawn in a cell, which is `side` of the row at `s`. An unchanged
+/// line was found once and shows on both sides.
+fn Diff.each_hit(d: Diff, s: diffs.Spot, side: diffs.Side, each: |Mark, bool| -> ()) {
+    if d.find.hits.is_empty() || d.find.of != .Some(d.rows.rev) { return }
+    let row = d.rows.number(s)
+    let same = d.rows.band(s).kind == .Same
+    let i = d.find.first_from(row)
+    while i < d.find.hits.len() && d.find.rows[i] == row {
+        let hit = d.find.hits[i]
+        if same || hit.at.side == side { each(hit, d.find.current == .Some(hit)) }
+        i += 1
+    }
+}
