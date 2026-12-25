@@ -1,0 +1,190 @@
+namespace terminal.tests
+
+/// All that real shells need, and what the app gives them.
+priv bundle Real = { terminal.Office, std.sys.Clock, std.sys.Process }
+
+const SECOND: u64 = 1000000000
+
+fn plain_vars() -> Vec<str> { ["PATH=/usr/bin:/bin", "HOME=/", "PS1=> ", "LANG=en_US.UTF-8"] }
+
+/// Goes on until `done`, but not for long.
+fn until(mut s: terminal.Shells, mut p: terminal.Panel, mut asked: Vec<terminal.Ask>, done: |terminal.Panel, terminal.Shells| -> bool) -> bool needs { Real } {
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        s.heard()
+        s.bring(1, mut p, std.sys.Clock.now())
+        for a in move s.carry(1, mut p, "/usr") { asked.push(move a) }
+        if done(p, s) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// What follows the last `pid=` that has a number.
+fn pid_in(text: str) -> Option<str> {
+    let found: Option<str> = .None
+    for part in text.split("pid=") {
+        let .Some(end) = std.bytes.find_byte_opt(part, '=') else { continue }
+        let number: Option<u64> = try std.text.parse_u64(part[0..end])
+        if number is .Some(_) { found = .Some(part[0..end].clone()) }
+    }
+    found
+}
+
+fn runs_still(pid: str) -> bool needs { std.sys.Process } {
+    match terminal.printed("/bin/ps", ["-p", pid.clone(), "-o", "pid="]) { .Some(out) => !out.trim().is_empty(), .None => true }
+}
+
+fn dies(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..400u64 {
+        if !runs_still(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Runs `play` with a panel that has one shell, and says what it says.
+fn staged(program: str, play: |mut terminal.Shells, mut terminal.Panel| -> () from { play }) needs { Real } fails { repo.Fault } {
+    let hall = terminal.Hall.new()?
+    let s = terminal.Shells.new(hall, program, plain_vars(), "1.2.3")
+    let p = terminal.Panel {}
+    p.fit(502.0, 700.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    let fresh = hall.fresh
+    let bells = hall.bells
+    scope {
+        let work = fork { terminal.serve(fresh, bells) }
+        play(mut s, mut p)
+        s.stop()
+        work.join_ok()
+    }
+    s.release()
+    hall.release()
+}
+
+/// The text without its line breaks, as a line may be longer than the terminal is wide.
+fn joined(p: terminal.Panel) -> str { p.text().replace("\n", "").replace(" ", "") }
+
+test "runs a shell and hangs up on it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/bin/sh") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            p.send("echo pid=$$$$= $$((40 + 2)) $$TERM $$TERM_PROGRAM $$TERM_PROGRAM_VERSION; pwd -P\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => joined(p).contains("=42xterm-256colorbeak1.2.3") && joined(p).contains("/usr") })
+            seen.push(p.titles() == ["sh"])
+            p.fit(20.0 + 33.0 * 8.0, 700.0, kit.Code { char_w: 8.0 })
+            p.send("clear; stty size\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.text().contains(" 33\n") })
+            p.send("clear; echo pid=$$$$=\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => !p.text().contains(" 33\n") && pid_in(p.text()) is .Some(_) })
+            let pid = pid_in(p.text()) ?? "none"
+            seen.push(runs_still(pid) && s.running().is_empty())
+            p.send("sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { _p, s => s.running() == ["sleep"] })
+            p.close(0)
+            let left = s.carry(1, mut p, "/")
+            seen.push(!p.open && left.is_empty() && s.running().is_empty())
+            seen.push(dies(pid))
+        }?
+        check(seen, 8)
+    }
+}
+
+/// Checks that each step came out, and that all were reached.
+fn check(seen: Vec<bool>, steps: u64) needs { std.test.Asserts } {
+    for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+    assert seen.len() == steps
+}
+
+test "a terminal goes when its shell ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/bin/sh") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            p.focused = true
+            p.add()
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.titles().len() == 2 && p.text().contains(">") })
+            // One that still has something running is over all the same.
+            p.send("sleep 3 & exit\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.titles().len() == 1 })
+            seen.push(p.open && p.shown() == 0 && !rest.contains(.Leave))
+            p.send("exit\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => !p.open })
+            seen.push(rest.contains(.Leave) && !p.focused)
+        }?
+        check(seen, 5)
+    }
+}
+
+test "a shell that can't be started" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/nowhere/sh") { mut s, mut p =>
+            let rest = s.carry(1, mut p, "/")
+            seen.push(!p.open && p.titles().is_empty())
+            seen.push(rest.any { a => a is .Failed { title: "Couldn’t start a terminal", .. } })
+        }?
+        check(seen, 2)
+    }
+}
+
+test "a program that does not read holds up nobody" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/bin/sh") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            p.send("stty raw -echo; echo ready; sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.text().contains("ready\n") })
+            p.send("x".repeat(1000000))
+            p.add()
+            p.send("echo $$((6 * 7))\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.text().contains("42") })
+            // All that is written arrives, however long it is.
+            p.send("stty -echo; wc -c\r")
+            p.send("0123456789abcde\n".repeat(20000))
+            p.send("\x04")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.text().contains("320000") })
+            // The shells of a window that is gone go with it.
+            s.follow([2])
+            seen.push(s.running().is_empty())
+        }?
+        check(seen, 4)
+    }
+}
+
+test "all output arrives, even when nobody looks for a while" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/bin/sh") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            p.send("seq 1 600000; echo done\r")
+            let _ = s.carry(1, mut p, "/")
+            std.sys.Clock.sleep(std.time.millis(1000))
+            seen.push(until(mut s, mut p, mut rest) { p, _s => p.text().contains("599999\n600000\ndone") })
+        }?
+        check(seen, 1)
+    }
+}
+
+test "the programs in front" {
+    let listed = "  10  10  12 -zsh\n  12  12  12 /usr/bin/vim\n 20 20 20 /bin/sh\n 30 30 31 fish\n 31 31 31 -weird name\nbroken\n"
+    assert terminal.in_front(listed, [10, 20, 30, 40]) == ["vim", "weird name"]
+}
+
+test "the variables of a shell" {
+    let vars = terminal.shell_vars(["A=1=2", "SHELL=/old", "=x"], "/bin/zsh", "1.2.3")
+    assert vars.contains(("A", "1=2")) && vars.contains(("SHELL", "/bin/zsh")) && vars.contains(("TERM", "xterm-256color"))
+    assert vars[vars.len() - 1] == ("LC_CTYPE", "UTF-8")
+    assert !terminal.shell_vars(["LANG=de_DE.UTF-8"], "/bin/zsh", "").contains(("LC_CTYPE", "UTF-8"))
+    assert terminal.shell_vars(["LANG="], "/bin/zsh", "").contains(("LC_CTYPE", "UTF-8"))
+}
+
+test "the shell of the user" {
+    provide { std.sys.Host } {
+        assert terminal.users_shell(["SHELL=/bin/some"]) == "/bin/some"
+        // The one a Nix shell names is not the user's.
+        assert terminal.users_shell(["SHELL=/bin/some", "IN_NIX_SHELL=1"]) != "/bin/some"
+        assert terminal.users_shell(["USER=nobody-is-called-this"]) == "/bin/zsh"
+    }
+}

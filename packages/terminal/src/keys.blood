@@ -1,0 +1,107 @@
+/// What a terminal sends to the program in it for keys, the mouse and pasted text.
+namespace terminal
+
+/// The bytes for `key`, or none when it is not for the program. What is typed as text is sent as
+/// it is and doesn't come by here.
+pub fn encode(key: ui.KeyIn, mods: ui.Mods, modes: vt.Modes) -> Option<str> {
+    if mods.cmd {
+        // As in the other text fields of macOS, in terms that shells know.
+        return match key {
+            .Left => .Some("\x01")
+            .Right => .Some("\x05")
+            .Backspace => .Some("\x15")
+            _ => .None
+        }
+    }
+    // Shift, Option and Control, as xterm counts them.
+    let held = 1 + (if mods.shift { 1u8 } else { 0 }) + (if mods.opt { 2u8 } else { 0 }) + (if mods.ctrl { 4u8 } else { 0 })
+    let only_opt = held == 3
+    match key {
+        .Char { ch } => if mods.ctrl { control(ch, mods.shift) } else { .None }
+        .Space => .Some(if mods.ctrl { "\0" } else if mods.opt { "\u{a0}" } else { " " })
+        .Enter => .Some(meta("\r", mods))
+        .Backspace => .Some(meta(if mods.ctrl { "\x08" } else { "\x7f" }, mods))
+        .Tab => if mods.shift { .Some("\x1b[Z") } else if mods.ctrl { .None } else { .Some(meta("\t", mods)) }
+        .Escape => .Some(meta("\x1b", mods))
+        .Up => .Some(letter("A", held, modes))
+        .Down => .Some(letter("B", held, modes))
+        // With Option, by words.
+        .Right => .Some(if only_opt { "\x1bf" } else { letter("C", held, modes) })
+        .Left => .Some(if only_opt { "\x1bb" } else { letter("D", held, modes) })
+        .Home => .Some(letter("H", held, modes))
+        .End => .Some(letter("F", held, modes))
+        .Delete => .Some(number(3, held))
+        .PageUp => .Some(number(5, held))
+        .PageDown => .Some(number(6, held))
+        .F { n } => function(n, held)
+        .Hotkey { id: _ } => .None
+    }
+}
+
+priv fn meta(s: str, mods: ui.Mods) -> str { if mods.opt { "\x1b$s" } else { s.clone() } }
+
+priv fn letter(c: str, held: u8, modes: vt.Modes) -> str {
+    if held > 1 { "\x1b[1;$held$c" } else if modes.app_cursor { "\x1bO$c" } else { "\x1b[$c" }
+}
+
+priv fn number(n: u8, held: u8) -> str { if held > 1 { "\x1b[$n;$held~" } else { "\x1b[$n~" } }
+
+priv const LATER: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24]
+
+priv fn function(n: u8, held: u8) -> Option<str> {
+    if n >= 1 && n <= 4 {
+        let c = "PQRS"[(n - 1).to_u64()..n.to_u64()]
+        return .Some(if held > 1 { "\x1b[1;$held$c" } else { "\x1bO$c" })
+    }
+    if n >= 5 && n <= 12 { .Some(number(LATER[(n - 5).to_u64()], held)) } else { .None }
+}
+
+/// The control character of the key that types `ch` when nothing else is held.
+priv fn control(ch: u32, shift: bool) -> Option<str> {
+    let code: Option<u32> = match ch {
+        // `@` and `^` are on these keys, with Shift.
+        50 if shift => .Some(0)
+        54 if shift => .Some(0x1e)
+        64 => .Some(0)
+        91 => .Some(0x1b)
+        92 => .Some(0x1c)
+        93 => .Some(0x1d)
+        94 => .Some(0x1e)
+        95 | 45 | 47 => .Some(0x1f)
+        // Letters with Shift are the app's own shortcuts.
+        _ => if !shift && (ch >= 97 && ch <= 122 || ch >= 65 && ch <= 90) { .Some(ch & 0x1f) } else { .None }
+    }
+    let .Some(code) = code else { return .None }
+    let out = ""
+    std.text.push_char(mut out, std.text.Char(code))
+    .Some(out)
+}
+
+/// Pasted text. A program that asks for it is told where it starts and ends, so that it does not
+/// run each line; the text must not say so itself.
+pub fn pasted(text: str, modes: vt.Modes) -> str {
+    if modes.bracketed_paste {
+        let text = text.replace("\x1b", "").replace("\x03", "")
+        "\x1b[200~$text\x1b[201~"
+    } else {
+        text.replace("\r\n", "\r").replace("\n", "\r")
+    }
+}
+
+/// What the mouse did in a cell.
+@derive(Eq, Show, Copy)
+pub enum Mouse { Press, Drag, Release, WheelUp, WheelDown }
+
+/// Whether the program in the terminal wants to know about the mouse.
+pub fn wants_mouse(modes: vt.Modes) -> bool {
+    modes.mouse_tracking is .Normal | .Button | .Any
+}
+
+pub fn mouse(what: Mouse, column: u64, line: u64, modes: vt.Modes) -> Option<str> {
+    let wanted = if what is .Drag { modes.mouse_tracking is .Button | .Any } else { wants_mouse(modes) }
+    // Every program of today understands this form; the older ones can't say where past column 223.
+    if !wanted || !(modes.mouse_encoding is .Sgr) { return .None }
+    let button: u8 = match what { .Press | .Release => 0, .Drag => 32, .WheelUp => 64, .WheelDown => 65 }
+    let end = if what is .Release { "m" } else { "M" }
+    .Some("\x1b[<$button;${column + 1};${line + 1}$end")
+}

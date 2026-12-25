@@ -1,0 +1,56 @@
+/// Reading the lines that the emulator keeps. A line is named by how many lines there were before
+/// it since the start, which stays the same when the oldest are thrown away.
+namespace terminal
+
+/// Lines, by their names, from the oldest that is kept to before the end of the screen.
+@derive(Eq, Show, Copy)
+pub struct Extent { pub first: u64, pub end: u64 }
+
+priv fn active(t: vt.Terminal) -> view vt.Screen {
+    match t.modes.screen { .Primary => t.primary, .Alternate => t.alt }
+}
+
+priv fn extent(s: vt.Screen) -> Extent { Extent { first: s.evicted_rows, end: s.evicted_rows + s.pages.total_rows } }
+
+/// The name of the line at the top of what is shown.
+priv fn top_line(s: vt.Screen) -> u64 { s.evicted_rows + s.viewport_abs_row(0) }
+
+priv fn page_of(s: vt.Screen, line: u64) -> view vt.Page {
+    s.pages.pages[s.pages.locate(line - s.evicted_rows).page_id.to_u64()]
+}
+
+priv fn cells_of(s: vt.Screen, line: u64) -> [u64] {
+    let at = s.pages.locate(line - s.evicted_rows)
+    std.buf.slice<u64>(s.pages.pages[at.page_id.to_u64()].cells, at.cell_off, at.cell_off + s.cols)
+}
+
+/// Whether the text of `line` goes on in the next, as it was too long.
+priv fn goes_on(s: vt.Screen, line: u64) -> bool { s.row_meta(line - s.evicted_rows).is_wrapped() }
+
+/// The character of a cell, without the marks combined with it. A space for an empty one.
+priv fn char_of(p: vt.Page, raw: u64) -> u32 {
+    let c = vt.Cell.from_raw(raw)
+    let tag = c.tag_bits()
+    let ch: u32 = if tag == vt.TAG_CODEPOINT {
+        c.codepoint()
+    } else if tag == vt.TAG_GRAPHEME {
+        let all = p.graphemes.get(c.grapheme_index())
+        if all.len > 0 { all[0] } else { 0 }
+    } else { 0 }
+    if ch == 0 { 32 } else { ch }
+}
+
+/// Whether the cell only takes the room of a wide character beside it.
+priv fn is_spacer(raw: u64) -> bool {
+    let width = vt.Cell.from_raw(raw).width_bits()
+    width == vt.WIDE_TAIL || width == vt.WIDE_HEAD
+}
+
+priv fn push_cell(mut out: str, p: vt.Page, raw: u64) {
+    let c = vt.Cell.from_raw(raw)
+    if c.tag_bits() == vt.TAG_GRAPHEME {
+        for ch in p.graphemes.get(c.grapheme_index()) { std.text.push_char(mut out, std.text.Char(ch)) }
+    } else {
+        std.text.push_char(mut out, std.text.Char(char_of(p, raw)))
+    }
+}

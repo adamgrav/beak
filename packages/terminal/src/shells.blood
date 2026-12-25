@@ -1,0 +1,135 @@
+/// The shells of all windows. They are no part of the windows' state, as that has to be plain data.
+namespace terminal
+
+priv linear struct Held { win: u32, id: u64, process: u32, wire: Shared<Mutex<Wire>> }
+
+pub linear struct Shells {
+    fresh: std.sync.Sink<Fresh>
+    bells: Bells
+    all: Vec<Held>
+    /// The shell to start, and the variables it gets.
+    program: str
+    vars: Vec<(str, str)>
+    /// Takes the place of what a shell wrote while that is read.
+    spare: std.bytes.Bytes
+}
+
+/// Shells that run in `hall`. `program` is what [[users_shell]] says, `own` are the variables of the
+/// app, and `version` is that of the app, for programs that ask.
+pub fn Shells.new(hall: Hall, program: str, own: Vec<str>, version: str) -> Shells {
+    Shells { fresh: hall.fresh.sink(), bells: hall.bells, all: Vec.new_linear(), program: program.clone(), vars: shell_vars(own, program, version), spare: std.bytes.Bytes.new() }
+}
+
+/// Can be read from when a shell has something for [[Shells.bring]].
+pub fn Shells.fd(s: Shells) -> i32 { s.bells.windows.fd }
+
+/// Ends all shells, so that [[serve]] can end.
+pub fn Shells.stop(mut s: Shells) needs { repo.WakePipe } {
+    while move s.all.try_pop() is .Some(h) { h.drop() }
+    s.fresh.close()
+    s.bells.shells.wake()
+}
+
+pub fn Shells.release(move s: Shells) {
+    let Shells { fresh, all, .. } = move s
+    Vec.drain_with(move all) { move h => h.drop() }
+    std.sync.Sink.release(move fresh)
+}
+
+priv fn Held.drop(move h: Held) {
+    let Held { wire, .. } = move h
+    wire.with_mutex { mut w => w.dropped = true }
+    Shared.release_mutex(move wire)
+}
+
+/// Does what the panel of the window `win` wants of its shells, and starts them in `folder`.
+/// Returns what is left for the app. To be called after every step of the window.
+pub fn Shells.carry(mut s: Shells, win: u32, mut p: Panel, folder: str) -> Vec<Ask> needs { repo.WakePipe, pty.PtySys, std.os.Libc } {
+    let rest: Vec<Ask> = []
+    let rings = false
+    for ask in move p.take_asks() {
+        match move ask {
+            .Shell { id, order } => {
+                rings = true
+                match move order {
+                    .Start { size } => match (try s.start(win, id, folder, size)) {
+                        .Ok(_) => p.started(id, name_of(s.program))
+                        .Err(e) => { p.failed(id); rest.push(.Failed { title: "Couldn’t start a terminal", text: "${repo.Fault.io(e).text}" }) }
+                    }
+                    .Send { bytes } => if s.find(win, id) is .Some(i) { s.all[i].wire.with_mutex { mut w => w.input.push_str(bytes) } }
+                    .Resize { size } => if s.find(win, id) is .Some(i) { s.all[i].wire.with_mutex { mut w => w.size = .Some(size) } }
+                    .End => if s.find(win, id) is .Some(i) { if move s.all.try_remove(i) is .Some(h) { h.drop() } }
+                }
+            }
+            other => rest.push(move other)
+        }
+    }
+    if rings { s.bells.shells.wake() }
+    rest
+}
+
+priv fn name_of(path: str) -> str {
+    match (try std.text.rfind(path, "/")) { .Ok(at) => path[at + 1..].clone(), .Err(_) => path.clone() }
+}
+
+priv fn Shells.find(s: Shells, win: u32, id: u64) -> Option<u64> { s.all.find_index { h => h.win == win && h.id == id } }
+
+priv fn Shells.start(mut s: Shells, win: u32, id: u64, folder: str, size: Size) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions { cwd: folder.clone(), env: .Clear(s.vars.clone()), size: window(size) }
+    let shell = pty.Pty.spawn(s.program, ["-l"], options)?
+    let process = shell.process_id().raw()
+    let wire = Shared.new_mutex<Wire>(Wire {})
+    s.all.push_linear(Held { win, id, process, wire: wire.share() })
+    match move s.fresh.send(Fresh { shell: move shell, wire: move wire }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Fresh { shell, wire } = move item
+            Shared.release_mutex(move wire)
+            let _ = shell.kill_and_close()
+        }
+    }
+}
+
+/// To be called when `fd` can be read from, before [[Shells.bring]] for every window.
+pub fn Shells.heard(s: Shells) needs { repo.WakePipe } { s.bells.windows.clear() }
+
+/// Gives the panel of the window `win` what its shells wrote, at the time `now` in nanoseconds.
+pub fn Shells.bring(mut s: Shells, win: u32, mut p: Panel, now: u64) needs { repo.WakePipe } {
+    let i: u64 = 0
+    let rings = false
+    while i < s.all.len() {
+        if s.all[i].win != win { i += 1; continue }
+        let ended = s.all[i].wire.with_mutex { mut w =>
+            std.mem.swap(mut w.out, mut s.spare)
+            w.told = false
+            w.ended
+        }
+        // It may write again, if it had to wait.
+        if s.spare.len() >= MOST_WAITING { rings = true }
+        let id = s.all[i].id
+        if s.spare.len() > 0 { p.feed(id, s.spare.view_of(), now) }
+        s.spare.clear()
+        if !ended { i += 1; continue }
+        if move s.all.try_remove(i) is .Some(h) { h.drop() }
+        p.ended(id)
+    }
+    if rings { s.bells.shells.wake() }
+}
+
+/// Ends the shells of all windows but these.
+pub fn Shells.follow(mut s: Shells, windows: Vec<u32>) needs { repo.WakePipe } {
+    let i: u64 = 0
+    let rings = false
+    while i < s.all.len() {
+        if windows.contains(s.all[i].win) { i += 1; continue }
+        if move s.all.try_remove(i) is .Some(h) { h.drop(); rings = true }
+    }
+    if rings { s.bells.shells.wake() }
+}
+
+/// The programs that shells wait for, in all windows.
+pub fn Shells.running(s: Shells) -> Vec<str> needs { std.sys.Process } {
+    if s.all.is_empty() { return [] }
+    let shells = s.all.map { h => h.process }
+    match printed("/bin/ps", ["-axo", "pid=,pgid=,tpgid=,comm="]) { .Some(listed) => in_front(listed, shells), .None => [] }
+}

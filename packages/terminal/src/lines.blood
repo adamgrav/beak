@@ -1,0 +1,205 @@
+/// What is on a terminal's screen, as texts and fills that are quick to draw.
+namespace terminal
+
+/// How a character looks, apart from what it is.
+@derive(Eq, Show, Copy)
+pub struct Look {
+    pub color: u32 = FOREGROUND
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+}
+
+/// Neighbouring characters that are drawn as one text: `len` bytes from `at` in the text of the
+/// line, from `column` to before `end`.
+@derive(Eq, Show, Copy)
+pub struct Run { pub column: u32, pub end: u32, pub at: u32, pub len: u32, pub look: Look }
+
+@derive(Eq, Show, Copy)
+pub struct Fill { pub column: u32, pub end: u32, pub color: u32 }
+
+pub struct Line {
+    pub text: str = ""
+    pub runs: Vec<Run> = []
+    pub fills: Vec<Fill> = []
+    /// The next character starts a run of its own.
+    priv broken: bool = true
+}
+
+/// Whether the font has `c` exactly one cell wide, so that what follows it stays in its column.
+priv fn fits(c: u32) -> bool {
+    c >= 0x20 && c <= 0x7e || c >= 0xa1 && c <= 0x17f || c >= 0x2500 && c <= 0x259f
+}
+
+priv fn Line.clear(mut l: Line) {
+    l.text.clear()
+    l.runs.clear()
+    l.fills.clear()
+    l.broken = true
+}
+
+priv fn Line.fill(mut l: Line, column: u32, width: u32, color: u32) {
+    if l.fills.len() > 0 {
+        let last = l.fills.len() - 1
+        if l.fills[last].end == column && l.fills[last].color == color {
+            l.fills[last].end = column + width
+            return
+        }
+    }
+    l.fills.push(Fill { column, end: column + width, color })
+}
+
+/// Adds the character `c` in `column`, or all that `cell` puts together there.
+priv fn Line.put(mut l: Line, column: u32, width: u32, c: u32, cell: Option<str>, look: Look) {
+    let alone = !fits(c) || cell is .Some(_)
+    let same = false
+    // The colour of a space can't be seen, but a line under or through the word before it ends.
+    let blank = c == 32 && !alone && !look.underline && !look.strike
+    if !l.broken && !alone {
+        let last = l.runs[l.runs.len() - 1].look
+        same = last == look || blank && !last.underline && !last.strike
+    }
+    if !same {
+        if blank {
+            l.broken = true
+            return
+        }
+        l.trim()
+        l.runs.push(Run { column, end: column, at: l.text.len.to_u32(), len: 0, look })
+    }
+    l.broken = alone
+    match cell {
+        .Some(all) => l.text.push(all)
+        .None => std.text.push_char(mut l.text, std.text.Char(c))
+    }
+    let last = l.runs.len() - 1
+    l.runs[last].end = column + width
+    l.runs[last].len = l.text.len.to_u32() - l.runs[last].at
+}
+
+/// Leaves out the spaces at the end of the last run, of which nothing would be seen.
+priv fn Line.trim(mut l: Line) {
+    if l.runs.len() == 0 { return }
+    let last = l.runs.len() - 1
+    let run = l.runs[last]
+    if run.look.underline || run.look.strike { return }
+    let end = (run.at + run.len).to_u64()
+    let least = run.at.to_u64() + 1
+    while end > least && l.text.byte(end - 1) == 32 { end -= 1 }
+    let less = run.at + run.len - end.to_u32()
+    l.runs[last].len -= less
+    l.runs[last].end -= less
+}
+
+@derive(Eq, Show, Copy)
+pub enum Shape { Block, Hollow, Beam, Underline }
+
+/// The cursor, and how many cells it covers.
+@derive(Eq, Show, Copy)
+pub struct Caret { pub line: u32, pub column: u32, pub width: u32, pub shape: Shape, pub shown: bool }
+
+/// All that is seen of a terminal. It is kept from frame to frame, with its room.
+pub struct Picture {
+    pub lines: Vec<Line> = []
+    /// Where the cursor is, also when a program hides it, for the input method.
+    pub caret: Option<Caret> = .None
+}
+
+/// Takes in what `t` shows now. `solid` is for a cursor that may cover the character under it.
+fn Picture.take(mut p: Picture, t: vt.Terminal, selected: Option<Range>, solid: bool) {
+    let s = active(t)
+    let top = top_line(s)
+    while p.lines.len() < s.rows { p.lines.push(Line {}) }
+    p.lines.truncate(s.rows)
+    p.caret = .None
+    let at = s.cursor.row + (if t.modes.screen is .Primary { s.scroll_offset } else { 0 })
+    if at < s.rows {
+        let shape: Shape = match s.cursor.shape {
+            .Block => if solid { .Block } else { .Hollow }
+            .Bar => .Beam
+            .Underline => .Underline
+        }
+        let column = std.num.min(s.cursor.col, s.cols - 1)
+        let wide = vt.Cell.from_raw(cells_of(s, top + at)[column]).width_bits() == vt.WIDE_PRIMARY
+        p.caret = .Some(Caret { line: at.to_u32(), column: column.to_u32(), width: if wide { 2 } else { 1 }, shape, shown: t.modes.cursor_visible })
+    }
+    for i in 0..s.rows {
+        let covered: Option<u64> = .None
+        if p.caret is .Some(c) { if c.shown && c.shape is .Block && c.line.to_u64() == i { covered = .Some(c.column.to_u64()) } }
+        p.lines[i].read(s, top + i, selected, covered)
+    }
+}
+
+/// `covered` is the column of a block cursor in this line.
+priv fn Line.read(mut l: Line, s: vt.Screen, line: u64, selected: Option<Range>, covered: Option<u64>) {
+    l.clear()
+    let page = page_of(s, line)
+    let cells = cells_of(s, line)
+    let (from, to): (u64, u64) = match selected { .Some(r) => r.columns(line, s.cols), .None => (0, 0) }
+    // Most neighbours look alike, so what was worked out for the last one is kept.
+    let before: u64 = ~0
+    let look = Look {}
+    let back: u32 = kit.PANEL
+    let (faint, hidden) = (false, false)
+    for column in 0..cells.len {
+        let raw = cells[column]
+        let cell = vt.Cell.from_raw(raw)
+        let style = raw & (vt.CELL_STYLE_MASK << vt.CELL_STYLE_SHIFT)
+        let tag = cell.tag_bits()
+        if tag == vt.TAG_BG_PALETTE || tag == vt.TAG_BG_RGB {
+            style = style | raw & (vt.CELL_TAG_MASK << vt.CELL_TAG_SHIFT | vt.CELL_PAYLOAD_MASK)
+        }
+        if style != before {
+            before = style
+            let resolved = vt.resolve_cell_style(cell, page.styles.get(cell.style_id()))
+            let (of, behind) = looks(resolved)
+            look = of
+            back = behind
+            faint = resolved.has_attr(vt.ATTR_DIM)
+            hidden = resolved.has_attr(vt.ATTR_HIDDEN)
+        }
+        if raw == 0 && back == kit.PANEL && !(column >= from && column < to) && covered != .Some(column) {
+            l.broken = true
+            continue
+        }
+        if is_spacer(raw) { continue }
+        let width: u32 = if cell.width_bits() == vt.WIDE_PRIMARY { 2 } else { 1 }
+        let (drawn, behind) = (look, back)
+        if column >= from && column < to { behind = SELECTED }
+        if faint { drawn.color = blend(look.color, behind) }
+        if covered == .Some(column) {
+            drawn.color = kit.PANEL
+            behind = FOREGROUND
+        }
+        if hidden {
+            drawn.color = behind
+        }
+        let at = column.to_u32()
+        if behind != kit.PANEL { l.fill(at, width, behind) }
+        if tag == vt.TAG_GRAPHEME {
+            let all = ""
+            push_cell(mut all, page, raw)
+            l.put(at, width, char_of(page, raw), .Some(all), drawn)
+        } else {
+            l.put(at, width, char_of(page, raw), .None, drawn)
+        }
+    }
+    l.trim()
+}
+
+/// How a style is drawn: its look, and the colour behind it.
+priv fn looks(style: vt.Style) -> (Look, u32) {
+    let bold = style.has_attr(vt.ATTR_BOLD)
+    let fore = resolve(style.fg, if bold { numbered(BRIGHT_WHITE) } else { FOREGROUND })
+    let back = resolve(style.bg, kit.PANEL)
+    if style.has_attr(vt.ATTR_REVERSE) { std.mem.swap(mut fore, mut back) }
+    let look = Look {
+        color: fore
+        bold
+        italic: style.has_attr(vt.ATTR_ITALIC)
+        underline: !(style.underline is .None)
+        strike: style.has_attr(vt.ATTR_STRIKE)
+    }
+    (look, back)
+}

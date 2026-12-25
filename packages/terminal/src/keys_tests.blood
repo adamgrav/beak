@@ -1,0 +1,66 @@
+namespace terminal.tests
+
+fn mods(held: str) -> ui.Mods {
+    ui.Mods { cmd: held.contains("m"), shift: held.contains("s"), opt: held.contains("a"), ctrl: held.contains("c") }
+}
+
+test "keys as xterm sends them" {
+    let none = vt.Modes.default()
+    let sent: [(ui.KeyIn, str, str); 27] = [
+        (.Char { ch: 99 }, "c", "\x03"),
+        (.Space, "c", "\0"),
+        (.Space, "", " "),
+        (.Space, "a", "\u{a0}"),
+        (.Char { ch: 50 }, "cs", "\0"),
+        (.Char { ch: 54 }, "cs", "\x1e"),
+        (.Char { ch: 91 }, "c", "\x1b"),
+        (.Char { ch: 45 }, "cs", "\x1f"),
+        (.Enter, "", "\r"),
+        (.Enter, "a", "\x1b\r"),
+        (.Backspace, "", "\x7f"),
+        (.Backspace, "a", "\x1b\x7f"),
+        (.Backspace, "c", "\x08"),
+        (.Backspace, "m", "\x15"),
+        (.Tab, "s", "\x1b[Z"),
+        (.Up, "", "\x1b[A"),
+        (.Left, "a", "\x1bb"),
+        (.Right, "a", "\x1bf"),
+        (.Right, "s", "\x1b[1;2C"),
+        (.Right, "c", "\x1b[1;5C"),
+        (.Left, "m", "\x01"),
+        (.Delete, "", "\x1b[3~"),
+        (.PageUp, "c", "\x1b[5;5~"),
+        (.F { n: 1 }, "", "\x1bOP"),
+        (.F { n: 4 }, "a", "\x1b[1;3S"),
+        (.F { n: 5 }, "s", "\x1b[15;2~"),
+        (.F { n: 12 }, "", "\x1b[24~"),
+    ]
+    for (key, held, want) in sent { assert terminal.encode(key, mods(held), none) == .Some(want.clone()) }
+    let app = vt.Modes.default()
+    app.app_cursor = true
+    assert terminal.encode(.Up, mods(""), app) == .Some("\x1bOA")
+    // The app's own.
+    let own: [(ui.KeyIn, str); 4] = [(.Char { ch: 115 }, "m"), (.Char { ch: 96 }, "c"), (.Char { ch: 103 }, "cs"), (.Tab, "c")]
+    for (key, held) in own { assert terminal.encode(key, mods(held), none) == .None }
+}
+
+test "pasted text can not end the paste" {
+    let on = vt.Modes.default()
+    on.bracketed_paste = true
+    assert terminal.pasted("a\x1b[201~\nrm", on) == "\x1b[200~a[201~\nrm\x1b[201~"
+    assert terminal.pasted("a\r\nb\n", vt.Modes.default()) == "a\rb\r"
+}
+
+test "the mouse only when asked for" {
+    let modes = vt.Modes.default()
+    assert terminal.mouse(.Press, 0, 4, modes) == .None
+    modes.mouse_tracking = .Normal
+    assert terminal.mouse(.Press, 0, 4, modes) == .None
+    modes.mouse_encoding = .Sgr
+    assert terminal.mouse(.Press, 0, 4, modes) == .Some("\x1b[<0;1;5M")
+    assert terminal.mouse(.Release, 0, 4, modes) == .Some("\x1b[<0;1;5m")
+    assert terminal.mouse(.Drag, 0, 4, modes) == .None
+    modes.mouse_tracking = .Button
+    assert terminal.mouse(.Drag, 1, 4, modes) == .Some("\x1b[<32;2;5M")
+    assert terminal.mouse(.WheelDown, 1, 4, modes) == .Some("\x1b[<65;2;5M")
+}
