@@ -1,0 +1,108 @@
+/// Files as they are made, renamed and named, and how the changes are listed.
+namespace beak
+
+test "makes files only inside" {
+    provide { std.sys.Host } {
+        let root = folder("files", [])
+        assert make(root, "", "a.txt")? == "a.txt"
+        assert make(root, "sub", " b/c.rs ")? == "sub/b/c.rs"
+        for name in ["a.txt", "../x", "/x", "x/", "."] { assert (try make(root, "", name)) is .Err(_) }
+        assert path_in(root, "$root/sub/new") == "sub/new"
+        assert path_in("$root/sub", "$root/a.txt") == "$root/a.txt"
+        assert path_in("", "$root/a.txt").starts_with("/")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "renames and duplicates without writing over" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("entries", ["a.txt"])
+        std.sys.Fs.make_dir_all("$root/b")?
+        std.sys.Fs.write_atomic("$root/b/.env", "b")?
+        assert (try rename(root, "a.txt", "b/.env")) is .Err(_)
+        // The same file to a disk that takes no notice of capitals.
+        rename(root, "a.txt", "A.txt")?
+        rename(root, "A.txt", "new/c.tar.gz")?
+        assert duplicate(root, "new/c.tar.gz")? == "new/c.tar copy.gz"
+        assert duplicate(root, "new/c.tar.gz")? == "new/c.tar copy 2.gz"
+        assert duplicate(root, "b/.env")? == "b/.env copy"
+        assert std.sys.Fs.read_text("$root/b/.env copy")? == "b"
+        assert after_move("a/b", "a", "c") == .Some("c/b")
+        assert after_move("ab", "a", "c") is .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "untitled files have no real path" {
+    assert is_untitled("/Untitled-1") && !is_untitled("Untitled-1")
+    assert shown("/Untitled-1") == "Untitled-1"
+    assert shown("/tmp/a") == "/tmp/a"
+}
+
+priv fn change(path: str, staged: bool, status: repo.Status = .Modified) -> repo.Change {
+    repo.Change { path: path.clone(), status, staged, old: "", new: "" }
+}
+
+test "one status for a file on both sides" {
+    let got = statuses([
+        change("new", true, .Added), change("old", true), change("gone", false, .Deleted)
+        change("new", false), change("old", false, .Deleted)
+    ])
+    assert got.len() == 3
+    assert got[0].0 == "gone" && got[0].1 is .Deleted
+    assert got[1].0 == "new" && got[1].1 is .Added
+    assert got[2].0 == "old" && got[2].1 is .Deleted
+}
+
+priv fn rows(s: Source) -> str { std.text.join([s.tree.row(i).id.to_owned() for i in 0..s.tree.len()], " ") }
+
+test "lists a file on both sides and keeps folders closed" {
+    let s = Source.new()
+    let both: Vec<repo.Change> = [change("a/b/c", true), change("a/b/c", false), change("d", false)]
+    s.list(both)
+    assert rows(s) == "staged staged/a/b staged/a/b/c changed changed/a/b changed/a/b/c changed/d"
+    s.tree.set_open("changed/a/b", false)
+    s.tree.select("changed/d")
+    s.list([change("a/b/c", false), change("d", false)])
+    assert rows(s) == "changed changed/a/b changed/d"
+    assert s.tree.used() == .Some("changed/d")
+}
+
+test "each part of a row of several folders has its own path" {
+    assert part_path("x/a/b/c", "a/b/c", 0) == "x/a"
+    assert part_path("x/a/b/c", "a/b/c", 1) == "x/a/b"
+    assert part_path("x/a/b/c", "a/b/c", 2) == "x/a/b/c"
+    assert part_path("docs", "docs", 0) == "docs"
+}
+
+test "a folder holds only what is under it" {
+    assert within("a/b", "a") && within("a", "a") && within("a", "")
+    assert !within("ab", "a")
+}
+
+test "steps through matches and around" {
+    let m = Marks {}
+    assert m.step((0, 0), true) is .None && m.step((0, 0), false) is .None
+    m.hits = [repo.Span { start: 0, end: 2 }, repo.Span { start: 3, end: 5 }, repo.Span { start: 6, end: 8 }]
+    assert m.step((0, 0), true) == .Some(0)
+    assert m.step((0, 2), true) == .Some(1)
+    assert m.step((6, 8), true) == .Some(0)
+    assert m.step((3, 5), false) == .Some(0)
+    assert m.step((0, 2), false) == .Some(2)
+    assert m.current((3, 5)) == .Some(1)
+    assert m.current((3, 3)) is .None
+}
+
+priv fn font_style(name: str, weight: u64, italic: bool = false, odd: bool = false) -> mac.Style { mac.Style { name: name.clone(), weight, italic, odd } }
+
+test "a font needs two weights, upright and slanted" {
+    let all: Vec<mac.Style> = []
+    for italic in [false, true] { for w in 2..10u64 { all.push(font_style("$w${if italic { "i" } else { "" }}", w, italic)) } }
+    assert mac.closest(all, 5, false) == .Some("5") && mac.closest(all, 8, false) == .Some("8")
+    assert mac.closest(all, 5, true) == .Some("5i") && mac.closest(all, 8, true) == .Some("8i")
+    // One that is there twice is better than one of another width, or none.
+    let few: Vec<mac.Style> = [font_style("regular", 5), font_style("bold", 9)]
+    assert mac.closest(few, 5, true) == .Some("regular") && mac.closest(few, 8, true) == .Some("bold")
+    assert mac.closest([font_style("narrow", 5, false, true), font_style("medium", 6)], 5, false) == .Some("medium")
+    assert mac.closest([], 5, false) is .None
+}
