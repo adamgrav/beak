@@ -1,0 +1,74 @@
+/// Keeping what is on the screen where it is while the files are read anew.
+namespace diffs
+
+/// Where line `n` of `was`, counted from 0, is in `now`. A line that was changed goes by its place
+/// among those that were.
+pub fn moved_line(was: Text, now: Text, n: u32) -> u32 {
+    if was.text == now.text { return n }
+    let f = diff(.None, .None, was.text.clone(), now.text.clone(), Options { context: 0 })
+    let to = n
+    for c in f.chunks {
+        if c.old > n { break }
+        if n < c.old + c.old_n { return c.new + std.num.min(n - c.old, std.num.max(c.new_n, 1) - 1) }
+        to = c.new + c.new_n + (n - c.old - c.old_n)
+    }
+    to
+}
+
+/// Shows other files in place of the ones there were. Those with a key that was there before stay as
+/// folded and as open as they are. Says where to scroll to for what was at `y` to stay there.
+pub fn Rows.refresh(mut r: Rows, was: [FileDiff], now: [FileDiff], move keys: Vec<str>, y: f64) -> f64 requires keys.len() == now.len {
+    let seen = r.at(y)
+    let old = std.mem.replace(mut r.files, [])
+    let line: Option<LineRef> = .None
+    let past: f64 = 0.0
+    if seen is .Some(s) {
+        let b = old[s.file.to_u64()].bands[s.band.to_u64()]
+        line = b.line(s.k, .New)
+        if line is .None { line = b.line(s.k, .Old) }
+        past = y - r.tops[s.file.to_u64()]
+        if line is .Some(_) { past = past - (b.y + s.k.to_f32() * r.heights.line).to_f64() }
+    }
+    let of_key: Map<str, u32> = Map.new()
+    for i in 0..old.len() { of_key.insert(old[i].key.clone(), i.to_u32()) }
+    let editing = r.editing
+    r.editing = .None
+    // Which file each of the old ones is now.
+    let went: Vec<Option<u32>> = Vec.filled(old.len(), .None)
+    for key in move keys {
+        let i = r.files.len()
+        let before = of_key.lookup(key)
+        let row = FileRows { key }
+        if before is .Some(k) {
+            let o = k.to_u64()
+            went[o] = .Some(i.to_u32())
+            row.collapsed = old[o].collapsed
+            row.folds = keep_folds(was[o], old[o].folds, now[i])
+            row.body = old[o].body
+            if editing == .Some(k) { r.editing = .Some(i.to_u32()) }
+        } else { row.folds = Vec.filled(now[i].gaps().to_u64(), Fold {}) }
+        r.files.push(move row)
+    }
+    r.build_all(now)
+    let .Some(s) = seen else { return 0.0 }
+    if went[s.file.to_u64()] is .Some(file) {
+        let o = s.file.to_u64()
+        let i = file.to_u64()
+        let .Some(at) = line else { return r.top(file) + std.num.min(past, r.files[i].h.to_f64()) }
+        let n = if at.side == .Old { moved_line(was[o].old, now[i].old, at.line - 1) } else { moved_line(was[o].new, now[i].new, at.line - 1) }
+        return r.near(now[i], file, LineRef { side: at.side, line: n + 1 }) + past
+    }
+    // The file is gone: the next one that is still there takes its place.
+    for i in s.file.to_u64()..went.len() { if went[i] is .Some(file) { return r.top(file) } }
+    r.height()
+}
+
+/// Where a line is, or the bar that it is folded under.
+priv fn Rows.near(r: Rows, f: FileDiff, file: u32, at: LineRef) -> f64 {
+    if r.find(file, at) is .Some(s) { return r.y(s) }
+    if f.gap_with(at) is .Some(g) {
+        let bar: Kind = .Fold { gap: g }
+        for b in r.files[file.to_u64()].bands { if b.kind == bar { return r.top(file) + b.y.to_f64() } }
+    }
+    r.top(file)
+}

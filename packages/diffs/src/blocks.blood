@@ -1,0 +1,73 @@
+/// Runs of changed lines, which can be staged, unstaged or discarded one by one.
+namespace diffs
+
+/// The lines, counted from 0 and without `old_to` and `new_to`, that stand in for each other.
+@derive(Copy, Eq, Show)
+pub struct Block { pub old: u32, pub old_to: u32, pub new: u32, pub new_to: u32 }
+
+/// The blocks of a file, from top to bottom.
+pub fn FileDiff.blocks(f: FileDiff) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for c in f.chunks {
+        if !c.changed { continue }
+        let last = out.len().saturating_sub(1)
+        // A run whose lines are paired further down is several chunks, which touch.
+        if out.len() > 0 && out[last].old_to == c.old && out[last].new_to == c.new {
+            out[last].old_to = c.old + c.old_n
+            out[last].new_to = c.new + c.new_n
+        } else {
+            out.push(Block { old: c.old, old_to: c.old + c.old_n, new: c.new, new_to: c.new + c.new_n })
+        }
+    }
+    out
+}
+
+/// Which of `blocks` a line is in.
+pub fn block_with(blocks: [Block], at: LineRef) -> Option<u64> {
+    if at.line == 0 { return .None }
+    let n = at.line - 1
+    let (lo, hi) = (0u64, blocks.len)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if (if at.side == .Old { blocks[mid].old_to } else { blocks[mid].new_to }) <= n { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < blocks.len && n >= (if at.side == .Old { blocks[lo].old } else { blocks[lo].new }) { .Some(lo) } else { .None }
+}
+
+/// The first line of a block, which is where its buttons are.
+pub fn Block.first(b: Block) -> LineRef {
+    if b.old_to > b.old { LineRef { side: .Old, line: b.old + 1 } } else { LineRef { side: .New, line: b.new + 1 } }
+}
+
+/// `text` with its lines from `at` up to `at_to` replaced by the lines from `from` up to `from_to` of
+/// `other`.
+pub fn swap(text: str, at: u32, at_to: u32, other: str, from: u32, from_to: u32) -> str {
+    let (a, b) = (line_start(text, at), line_start(text, at_to))
+    let (c, d) = (line_start(other, from), line_start(other, from_to))
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = text[..a].clone()
+    add_part(mut out, other[c..std.num.max(c, d)], end)
+    add_part(mut out, text[std.num.max(a, b)..], end)
+    out
+}
+
+/// Adds lines to a text. What was the last line of one may not be any more, so it gets its break.
+priv fn add_part(mut out: str, part: str, end: str) {
+    if part.len > 0 && out.len() > 0 && !out.ends_with("\n") { out.push(end) }
+    out.push(part)
+}
+
+/// Where line `n` starts, or the end of the text if it has fewer.
+priv fn line_start(text: str, n: u32) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        at = std.text.find_byte_in(text, at, text.len, '\n')
+        if at >= text.len { return text.len }
+        at += 1
+    }
+    at
+}
+
+/// The file's new text once the block isn't in it, or its old text once it is.
+pub fn FileDiff.without_block(f: FileDiff, b: Block) -> str { swap(f.new.text, b.new, b.new_to, f.old.text, b.old, b.old_to) }
+pub fn FileDiff.with_block(f: FileDiff, b: Block) -> str { swap(f.old.text, b.old, b.old_to, f.new.text, b.new, b.new_to) }
