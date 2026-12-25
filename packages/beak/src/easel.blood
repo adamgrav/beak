@@ -10,6 +10,8 @@ struct Order {
     what: Motif
     /// How many pixels a point is wide.
     pixels: f32
+    /// The user's font for code, or nothing for the system's.
+    face: str
 }
 
 /// Where it comes from.
@@ -42,15 +44,15 @@ pub fn Easel.release(move e: Easel) {
 fn paint_pictures(orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) needs { std.sys.Fs, repo.WakePipe, vector.CoreText } {
     while (try orders.recv()) is .Ok(o) {
         let w = if o.what is .Sketch { w, .. } { w } else { 0.0 }
-        let _ = made.send(Painted { win: o.win, at: o.at, w, picture: paint(o.what, o.pixels) })
+        let _ = made.send(Painted { win: o.win, at: o.at, w, picture: paint(o.what, o.pixels, o.face) })
         wake.wake()
     }
 }
 
-priv fn paint(what: Motif, pixels: f32) -> Result<markdown.Raster, str> needs { std.sys.Fs, vector.CoreText } {
+priv fn paint(what: Motif, pixels: f32, face: str) -> Result<markdown.Raster, str> needs { std.sys.Fs, vector.CoreText } {
     match what {
         .Bytes { bytes } => pictured(bytes, pixels)
-        .Sketch { sketch, source, w } => sketched(sketch, source, w, pixels)
+        .Sketch { sketch, source, w } => sketched(sketch, source, w, pixels, face)
         .File { path } => {
             let len = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.len, .Err(_) => return .Err("There is no such picture.") }
             if len > markdown.MOST_BYTES { return .Err("This picture is too large.") }
@@ -63,16 +65,19 @@ priv fn paint(what: Motif, pixels: f32) -> Result<markdown.Raster, str> needs { 
 }
 
 priv fn pictured(bytes: [u8], pixels: f32) -> Result<markdown.Raster, str> needs { vector.CoreText } {
-    if markdown.is_svg(bytes) { sketched(.Svg, std.text.from_utf8_lossy(bytes), markdown.WIDTH, pixels) } else { markdown.decode(bytes) }
+    if markdown.is_svg(bytes) { sketched(.Svg, std.text.from_utf8_lossy(bytes), markdown.WIDTH, pixels, "") } else { markdown.decode(bytes) }
 }
 
-priv fn sketched(sketch: markdown.Sketch, source: str, w: f32, pixels: f32) -> Result<markdown.Raster, str> needs { vector.CoreText } {
+priv fn sketched(sketch: markdown.Sketch, source: str, w: f32, pixels: f32, face: str) -> Result<markdown.Raster, str> needs { vector.CoreText } {
     match sketch {
         .Svg => match move (try vector.draw_svg_for(source, w, pixels)) {
             .Ok(shown) => .Ok(markdown.Raster { w: shown.picture.w, h: shown.picture.h, rgba: std.mem.take(mut shown.picture.pixels), shown_w: shown.size.w, shown_h: shown.size.h })
             .Err(e) => .Err(e.why)
         }
-        .Mermaid => .Err("Diagrams aren't drawn yet.")
+        .Mermaid => match move (try diagrams.render_as(source, diagrams.Look.beak(), face, w, pixels)) {
+            .Ok(d) => .Ok(markdown.Raster { w: d.w, h: d.h, rgba: std.mem.take(mut d.pixels), shown_w: d.size.w, shown_h: d.size.h })
+            .Err(e) => .Err(e.message())
+        }
     }
 }
 
@@ -95,12 +100,12 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
             .Sketch { .. } => false
         }
         if small && std.sys.Clock.now() < begun + PATIENCE_NS {
-            s.shelf.put(at, paint(what, s.pixels))
+            s.shelf.put(at, paint(what, s.pixels, s.code_face))
             any = true
             continue
         }
         s.ordered.push((at, w))
-        let _ = e.orders.send(Order { win: s.key, at, what, pixels: s.pixels })
+        let _ = e.orders.send(Order { win: s.key, at, what, pixels: s.pixels, face: s.code_face.clone() })
     }
     if any || !s.ordered.is_empty() { s.check_pictures() }
     any
