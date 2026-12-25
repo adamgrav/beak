@@ -145,9 +145,14 @@ typedef struct {
 #define LABEL_SETS 1024
 #define LABEL_WAYS 4
 #define LABEL_MAX_BYTES 1024u
+// The glyphs of a cached line, read out of Core Text once. The line keeps the fonts alive.
+typedef struct { CTFontRef font; double size; uint32_t font_id, count; bool color; } FlatRun;
+typedef struct { float x, y; CGGlyph glyph; } FlatGlyph;
+typedef struct { FlatRun *runs; FlatGlyph *glyphs; uint32_t run_count; } FlatLine;
 typedef struct {
     CTLineRef line;
     CTLineRef trunc;      // `line` cut with "…" to `trunc_w` points, or NULL.
+    FlatLine line_flat, trunc_flat;
     double width;
     double trunc_width;
     uint64_t used;
@@ -816,10 +821,16 @@ void ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint
     if (b->n >= m->trace.interval) trace_flush_bucket(m, bi, false);
 }
 
-static inline float srgb_to_lin(uint8_t c) {
-    float s = (float)c / 255.0f;
-    return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+static float srgb_lin[256];
+
+__attribute__((constructor)) static void fill_srgb_lin(void) {
+    for (int c = 0; c < 256; c++) {
+        float s = (float)c / 255.0f;
+        srgb_lin[c] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+    }
 }
+
+static inline float srgb_to_lin(uint8_t c) { return srgb_lin[c]; }
 
 static inline uint8_t lin_to_srgb_u8(float c) {
     if (!(c > 0.0f)) return 0u;
@@ -2393,6 +2404,12 @@ uint32_t ui_metal_test_overlay_state(UiMetal *m) {
 }
 #endif
 
+static void free_flat(FlatLine *f) {
+    free(f->runs);
+    free(f->glyphs);
+    *f = (FlatLine){ 0 };
+}
+
 static void clear_font_ids(UiMetal *m) {
     // This is the render-thread reset after a face rebind or scale change,
     // and also runs on teardown. No line may outlive its font generation.
@@ -2401,6 +2418,8 @@ static void clear_font_ids(UiMetal *m) {
             Label *l = &m->labels[s][i];
             if (l->line) CFRelease(l->line);
             if (l->trunc) CFRelease(l->trunc);
+            free_flat(&l->line_flat);
+            free_flat(&l->trunc_flat);
             free(l->bytes);
         }
     }
@@ -3334,6 +3353,65 @@ static bool emit_ct_line_glyphs(
     return true;
 }
 
+// Reads the glyphs out of `line`. False if they have to be asked for each time.
+static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine *out) {
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    CFIndex nruns = runs ? CFArrayGetCount(runs) : 0, total = CTLineGetGlyphCount(line);
+    if (nruns <= 0 || total <= 0 || total > 4096) return false;
+    FlatLine f = {
+        .runs = (FlatRun *)calloc((size_t)nruns, sizeof(FlatRun)),
+        .glyphs = (FlatGlyph *)calloc((size_t)total, sizeof(FlatGlyph)),
+    };
+    CGGlyph *gs = (CGGlyph *)malloc((size_t)total * sizeof(CGGlyph));
+    CGPoint *ps = (CGPoint *)malloc((size_t)total * sizeof(CGPoint));
+    bool ok = f.runs && f.glyphs && gs && ps;
+    CFIndex at = 0;
+    for (CFIndex r = 0; ok && r < nruns; r++) {
+        CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, r);
+        CFIndex gn = CTRunGetGlyphCount(run);
+        if (gn <= 0) continue;
+        CTFontRef rf = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+        if (!rf || at + gn > total) { ok = false; break; }
+        CTRunGetGlyphs(run, CFRangeMake(0, gn), gs);
+        CTRunGetPositions(run, CFRangeMake(0, gn), ps);
+        for (CFIndex i = 0; i < gn; i++) {
+            f.glyphs[at + i] = (FlatGlyph){ .x = (float)ps[i].x, .y = (float)ps[i].y, .glyph = gs[i] };
+        }
+        at += gn;
+        f.runs[f.run_count++] = (FlatRun){
+            .font = rf, .size = CTFontGetSize(rf), .font_id = font_id_for_ctfont(m, rf), .count = (uint32_t)gn,
+            .color = (CTFontGetSymbolicTraits(rf) & kCTFontColorGlyphsTrait) != 0u,
+        };
+    }
+    free(gs);
+    free(ps);
+    if (!ok) { free_flat(&f); return false; }
+    *out = f;
+    return true;
+}
+
+// Draws what emit_ct_line_glyphs would for the same line.
+static bool emit_flat_line(
+    UiMetal *m, FlatLine *f, float origin_x_pt, float baseline_y_pt, const float shift_px[2], float loose,
+    const _Float16 col[4], uint32_t clip_ix, InstanceBuffer *out_glyphs, uint32_t *out_count
+) {
+    float sc = m->scale;
+    float inv_atlas = 1.0f / (float)ATLAS_SIZE;
+    const FlatGlyph *g = f->glyphs;
+    for (uint32_t r = 0; r < f->run_count; r++) {
+        FlatRun *run = &f->runs[r];
+        // The number of a font is given up when many others were used since.
+        if (!font_for_id(m, run->font_id)) run->font_id = font_id_for_ctfont(m, run->font);
+        bool single_bin = run->size * sc > GLYPH_SINGLE_BIN_PX;
+        for (uint32_t i = 0; i < run->count; i++, g++) {
+            if (!emit_glyph_inst(m, run->font, run->font_id, single_bin, run->color, g->glyph,
+                                 (origin_x_pt + g->x) * sc, (baseline_y_pt - g->y) * sc,
+                                 shift_px, loose, col, clip_ix, inv_atlas, out_glyphs, out_count)) return false;
+        }
+    }
+    return true;
+}
+
 // Return an owned, full-width line and, when it is cacheable, the slot that keeps it. Layout and
 // truncation stay separate: two views with different widths share this line, never its ellipsis.
 static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
@@ -3385,6 +3463,8 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
     if (slot) {
         if (slot->line) CFRelease(slot->line);
         if (slot->trunc) CFRelease(slot->trunc);
+        free_flat(&slot->line_flat);
+        free_flat(&slot->trunc_flat);
         slot->line = (CTLineRef)CFRetain(line);
         slot->trunc = NULL;
         slot->trunc_w = 0.0f;
@@ -3424,6 +3504,7 @@ static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontR
     *width = CTLineGetTypographicBounds(trunc, NULL, NULL, NULL);
     if (slot) {
         if (slot->trunc) CFRelease(slot->trunc);
+        free_flat(&slot->trunc_flat);
         slot->trunc = (CTLineRef)CFRetain(trunc);
         slot->trunc_w = max_w;
         slot->trunc_width = *width;
@@ -3801,7 +3882,13 @@ static bool shape_runs_to_glyphs(
                         ox = tr->rect[0] + (float)((tr->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
                     }
                 }
-                ok = emit_ct_line_glyphs(m, draw_line, tr->size_milli, tr->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                FlatLine *flat = !slot ? NULL : (draw_line == slot->line ? &slot->line_flat
+                    : (draw_line == slot->trunc ? &slot->trunc_flat : NULL));
+                if (flat && (flat->run_count || flatten_line(m, draw_line, flat))) {
+                    ok = emit_flat_line(m, flat, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                } else {
+                    ok = emit_ct_line_glyphs(m, draw_line, tr->size_milli, tr->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                }
                 if (draw_line != line) CFRelease(draw_line);
                 CFRelease(line);
             }

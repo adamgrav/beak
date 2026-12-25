@@ -14,6 +14,8 @@ check:
     #!/bin/sh
     set -eu
     ls -d packages/* | xargs -n1 -P3 blood check
+    # Alone at first: Blood 0.0.23 refuses tests that start together before its cache is there.
+    blood test packages/update-sign
     ls packages/*/src/*_tests.blood | cut -d/ -f1,2 | uniq | xargs -n1 -P3 blood test
     /usr/bin/plutil -lint -s packages/beak/bundle/Info.plist packages/beak/bundle/entitlements.plist
     nixfmt --check flake.nix nix/*.nix
