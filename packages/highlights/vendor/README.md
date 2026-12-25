@@ -11,4 +11,4 @@ Nothing loads the module when the app runs. The program in `../codegen` translat
 
 The test fails if what is checked in isn't what the module translates to. `src/lexers/runtime.blood` isn't generated: it's what the generated code calls.
 
-To update, replace `highlights.wasm`, run the above, and copy the package's `languages.js` (names and aliases) to `src/names.blood` and its `token-types.js` to `src/token.blood`. The translator refuses a module with instructions that it doesn't know, or with new names for the languages that `codegen/src/disabled.blood` takes out.
+To update, replace `highlights.wasm`, run the above, and copy the package's `languages.js` (names and aliases) to `src/names.blood` and its `token-types.js` to `src/token.blood`, with their kinds in `src/kind.blood`. The translator refuses a module with instructions that it doesn't know, or with new names for the languages that `codegen/src/disabled.blood` takes out.
