@@ -1,0 +1,565 @@
+/// How the source of a text looks where it stands: which marks are left out until the caret is at
+/// them, what is larger or coloured, how much room is between two blocks, and which blocks are drawn
+/// as they read in place of their source. The text itself is never rewritten.
+namespace markdown
+
+/// Text that is left out, or shown as something else, until what is selected touches `near`.
+@derive(Copy)
+struct Veil { from: u64, to: u64, blank: bool, bullet: bool, near_from: u64, near_to: u64 }
+
+/// For a mark that never shows as it is written.
+priv const NEVER: u64 = std.u64.MAX
+
+/// A block that is drawn as it reads, in place of its source until what is selected touches it.
+@derive(Copy)
+struct Drawn {
+    from: u64
+    to: u64
+    /// Whether it stays under its source while that shows.
+    stays: bool
+    /// Where the caret goes in it, unless a place in it was pressed.
+    into: u64
+    /// Whether it is a table, to edit a cell at a time.
+    table: bool
+}
+
+/// The box of a list item, `[x]`.
+@derive(Copy)
+struct Task { from: u64, to: u64, done: bool }
+
+/// Room below the line at `at`. A line runs across the page in it if `rule`.
+@derive(Copy)
+struct Space { at: u64, h: f32, rule: bool }
+
+/// A block of the page, and the least room above and below it.
+@derive(Copy)
+priv struct Standing { from: u64, to: u64, above: f32, below: f32, rule: bool }
+
+/// The marker of a list item, with where its line starts and its text does.
+@derive(Copy)
+struct Stretch { from: u64, to: u64 }
+
+/// An empty line and how high it is.
+@derive(Copy)
+struct Blank { at: u64, to: u64, h: f32, gap: bool }
+
+/// A line across the page, in place of its source.
+@derive(Copy)
+struct Across { from: u64, to: u64 }
+
+/// How a text looks, whatever is selected.
+struct Plan {
+    marks: Vec<Veil> = []
+    spans: Vec<editor.Span> = []
+    grounds: Vec<editor.Ground> = []
+    sets: Vec<editor.Set> = []
+    /// The code in each fenced block.
+    code: Vec<Stretch> = []
+    tasks: Vec<Task> = []
+    links: Vec<Linked> = []
+    /// Empty lines, also those with only the marks of a quote.
+    blanks: Vec<Blank> = []
+    rooms: Vec<Space> = []
+    rules: Vec<Across> = []
+    /// The indentation and marker of each list item, up to its text.
+    markers: Vec<Stretch> = []
+    /// What keeps its line breaks: code, tables and HTML.
+    raw: Vec<Stretch> = []
+    /// The line breaks within paragraphs, which read as spaces.
+    soft: Vec<u64> = []
+    drawn: Vec<Drawn> = []
+    /// The lines that say where links by name lead, which a block drawn alone needs too.
+    names: str = ""
+}
+
+/// The space after a list's marker makes its line this much higher than others.
+priv const ITEM_GAP: f32 = 4.0
+/// Between the items of a list with empty lines between them.
+priv const LOOSE_GAP: f32 = 8.0
+/// How far under a heading its line is.
+const RULE_AT: f32 = 4.0
+/// How wide a character of code is, by its size.
+priv const CHAR_W: f32 = 0.6
+/// How far in code stands on its ground.
+const CODE_IN: f32 = 12.0
+priv const QUOTE_IN: f32 = 16.0
+const BLANK_QUOTE_H: f32 = 12.0
+/// How high the line is that shows a rule.
+const ACROSS_H: f32 = 23.0
+/// How high a line of code is on the page.
+const CODE_H: f32 = 20.5
+
+/// The start of the line that `at` is in, and its end, before its break.
+fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != 10 { i -= 1 }
+    i
+}
+fn line_end(text: str, at: u64) -> u64 { std.num.min(std.text.find_byte_in(text, at, text.len, 10), text.len) }
+
+/// The marker of the list item in a line: where it starts after the indentation, how long it is,
+/// and where the text begins.
+@derive(Copy)
+struct Lister { at: u64, len: u64, end: u64 }
+
+fn marker_in(line: str) -> Option<Lister> {
+    let b: [u8] = line
+    let at = 0u64
+    while at < b.len && (b[at] == 32 || b[at] == 9) { at += 1 }
+    let i = at
+    while i < b.len && is_digit(b[i]) { i += 1 }
+    if i >= b.len { return .None }
+    let digits = i - at
+    let good = if digits == 0 { b[i] == '-' || b[i] == '*' || b[i] == '+' } else { digits < 10 && (b[i] == '.' || b[i] == ')') }
+    if !good { return .None }
+    let len = digits + 1
+    let end = at + len
+    while end < b.len && b[end] == 32 { end += 1 }
+    if end == at + len { .None } else { .Some(Lister { at, len, end }) }
+}
+
+/// An element that is still open, and what of it is inside its marks.
+@derive(Copy)
+priv struct Open { e: Event, inner: Option<(u64, u64)> }
+
+/// A plan in the making.
+priv struct Planner {
+    p: Plan = Plan {}
+    /// Where each line starts, and how each is set.
+    starts: Vec<u64> = []
+    sets: Vec<editor.Set> = []
+    /// Whether the paragraph has pictures, and whether it has anything else.
+    pictures: bool = false
+    words: bool = false
+    /// Whether the block at the top has something that has to be drawn.
+    rich: bool = false
+    /// The lines whose place in a list is settled.
+    settled: Vec<bool> = []
+    blocks: Vec<Standing> = []
+}
+
+priv fn trimmed_end(text: str, from: u64, to: u64) -> u64 { from + text[from..to].trim_end_view().len }
+
+fn plan_of(text: str, mut shelf: Shelf) -> Plan {
+    let r = Planner { starts: [0] }
+    for i in 0..text.len { if text.byte(i) == 10 { r.starts.push(i + 1) } }
+    for s in r.starts { r.sets.push(editor.Set { at: s }) }
+    r.settled = std.Vec.filled(r.starts.len(), false)
+    let front = front_matter(text)
+    if front > 0 {
+        let to = trimmed_end(text, 0, front)
+        r.code(text, 0, to, "yaml", mut shelf)
+        r.blocks.push(Standing { from: 0, to, above: 12.0, below: 20.0, rule: false })
+    }
+    let page: view str = text[front..]
+    let doc = parse(page, Options {})
+    let open: Vec<Open> = []
+    for e in doc.events {
+        let e = Event { from: e.from + front, to: e.to + front, ..e }
+        if e.what == .End {
+            let o = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            r.table_after_text(text, o)
+            r.element(doc, page, text, o, open, mut shelf)
+            if open.is_empty() {
+                r.draw(doc, page, text, o)
+                let b = r.block(text, o.e)
+                r.blocks.push(b)
+            }
+            continue
+        }
+        if open.is_empty() { r.rich = false }
+        if !open.is_empty() {
+            let last = open.len() - 1
+            let from = if open[last].inner is .Some((a, _)) { a } else { e.from }
+            open[last].inner = .Some((from, e.to))
+        }
+        let pictured = false
+        for o in open { if o.e.tag == .Image { pictured = true } }
+        let top: Option<Tag> = if open.is_empty() { .None } else { .Some(open[0].e.tag) }
+        match e.what {
+            .Start => {
+                if e.tag == .Paragraph {
+                    r.pictures = false
+                    r.words = false
+                } else if e.tag == .Image {
+                    r.pictures = true
+                    if top != .Some(.Paragraph) { r.rich = true }
+                } else if e.tag == .Table { if !open.is_empty() { r.rich = true } }
+                open.push(Open { e, inner: .None })
+            },
+            .InlineHtml => {
+                let html = copied(doc.words(page, e))
+                if !html.starts_with("<!--") && without_html(html) != html { r.rich = true }
+                r.words = true
+                r.span(editor.Span { from: e.from, to: e.to, mono: .Some(true), size: .Some(CODE_SIZE), color: .Some(kit.rgb(kit.MUTED)) })
+            },
+            .HtmlText => {
+                if top != .Some(.Html) && without_html(copied(doc.words(page, e))).trim_view().len > 0 { r.rich = true }
+                r.span(editor.Span { from: e.from, to: e.to, mono: .Some(true), size: .Some(CODE_SIZE), color: .Some(kit.rgb(kit.MUTED)) })
+            },
+            .Text => { if !pictured && doc.words(page, e).trim_view().len > 0 { r.words = true } },
+            .InlineCode => {
+                if !pictured { r.words = true }
+                let ticks = 0u64
+                while e.from + ticks < e.to && text.byte(e.from + ticks) == '`' { ticks += 1 }
+                r.around(e.from, e.to, e.from + ticks, e.to - ticks)
+                r.span(editor.Span { from: e.from, to: e.to, mono: .Some(true), size: .Some(CODE_SIZE), back: .Some(kit.rgb(CODE_BACK)) })
+            },
+            .Rule => {
+                if !pictured { r.words = true }
+                let to = trimmed_end(text, e.from, e.to)
+                r.span(editor.Span { from: e.from, to, color: .Some(kit.rgb(kit.SEPARATOR)) })
+                r.p.rules.push(Across { from: e.from, to })
+                if open.is_empty() { r.blocks.push(Standing { from: e.from, to: line_end(text, e.from), above: 20.0, below: 20.0, rule: false }) }
+            },
+            .Task => {
+                if !pictured { r.words = true }
+                r.p.tasks.push(Task { from: e.from, to: e.to, done: e.a == 1 })
+            },
+            .SoftBreak => {
+                let at = line_end(text, e.from)
+                if at < e.to { r.p.soft.push(at) }
+            },
+            .HardBreak => { if text.byte(e.from) == '\\' { r.hide(e.from, e.from + 1, e.from, e.from + 1) } },
+            .End => {},
+        }
+    }
+    r.space(text)
+    r.finish(text)
+}
+
+priv fn Planner.span(mut r: Planner, s: editor.Span) { if s.from < s.to { r.p.spans.push(s) } }
+
+/// Leaves text out while what is selected doesn't touch `near`. What is shown for it is nothing, a
+/// space if `blank`, or a bullet.
+priv fn Planner.hide(mut r: Planner, from: u64, to: u64, near_from: u64, near_to: u64, blank: bool = false, bullet: bool = false) {
+    if from < to { r.p.marks.push(Veil { from, to, blank, bullet, near_from, near_to }) }
+}
+
+/// Leaves out what of an element is not inside its marks.
+priv fn Planner.around(mut r: Planner, from: u64, to: u64, inner_from: u64, inner_to: u64) {
+    if from <= inner_from && inner_from < inner_to && inner_to <= to {
+        r.hide(from, inner_from, from, to)
+        r.hide(inner_to, to, from, to)
+    }
+}
+
+/// The line that a place is in.
+priv fn Planner.line(r: Planner, at: u64) -> u64 {
+    let (lo, hi) = (0u64, r.starts.len() - 1)
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if r.starts[mid] <= at { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+priv fn Planner.set(mut r: Planner, line: u64, first_x: f32, wrap_x: f32) {
+    r.sets[line].first_x += first_x
+    r.sets[line].wrap_x += wrap_x
+}
+
+/// Has a paragraph drawn that goes on with a table: read by itself it does, as on GitHub, though
+/// here it is text.
+priv fn Planner.table_after_text(mut r: Planner, text: str, o: Open) {
+    if o.e.tag != .Paragraph { return }
+    let (first, last) = (r.line(o.e.from), r.line(std.num.max(o.e.to, 1) - 1))
+    for l in first + 1..last + 1 {
+        if !is_table_rule(text[r.starts[l]..line_end(text, r.starts[l])]) { continue }
+        r.rich = true
+        let (from, to) = (o.e.from, o.e.to)
+        r.p.soft.retain() { at => at < from || at >= to }
+        r.p.raw.push(Stretch { from, to })
+        return
+    }
+}
+
+/// Whether a line is the dashes under a table's header, with a bar.
+priv fn is_table_rule(line: str) -> bool {
+    let b: [u8] = line.trim_view()
+    let (from, to, bars) = (0u64, b.len, 0u64)
+    for c in b { if c == '|' { bars += 1 } }
+    if bars == 0 { return false }
+    while from < to && b[from] == '|' { from += 1 }
+    while to > from && b[to - 1] == '|' { to -= 1 }
+    let at = from
+    for i in from..to + 1 {
+        if i < to && b[i] != '|' { continue }
+        let (a, z) = (at, i)
+        while a < z && is_space(b[a]) { a += 1 }
+        while z > a && is_space(b[z - 1]) { z -= 1 }
+        while a < z && b[a] == ':' { a += 1 }
+        while z > a && b[z - 1] == ':' { z -= 1 }
+        if a == z { return false }
+        for k in a..z { if b[k] != '-' { return false } }
+        at = i + 1
+    }
+    true
+}
+
+/// The room around a block, and where it is.
+priv fn Planner.block(r: Planner, text: str, e: Event) -> Standing {
+    let (above, below): (f32, f32) = match e.tag {
+        .Heading => if e.a == 1 { (24.0, 17.0) } else if e.a == 2 { (22.0, 15.0) } else { (18.0, 6.0) },
+        .List => (8.0, 12.0),
+        .Quote => (16.0, 16.0),
+        .Table => (12.0, 16.0),
+        .Code => (12.0, 20.0),
+        .Paragraph if r.pictures && !r.words => (20.0, 20.0),
+        _ => (0.0, 12.0),
+    }
+    Standing { from: e.from, to: trimmed_end(text, e.from, e.to), above, below, rule: e.tag == .Heading && e.a < 3 }
+}
+
+/// Has the block at the top drawn if its source can't be made to look as it reads.
+priv fn Planner.draw(mut r: Planner, doc: Doc, page: str, text: str, o: Open) {
+    let e = o.e
+    let to = trimmed_end(text, e.from, e.to)
+    let stays = false
+    if !r.rich {
+        match e.tag {
+            .Table => {},
+            .Paragraph => {
+                if !r.pictures { return }
+                stays = !r.words
+            },
+            .Html => { if without_html(copied(text[e.from..to])).trim_view().len == 0 { return } },
+            .Code => {
+                if fence_lang(doc.words(page, e)) != "mermaid" { return }
+                stays = true
+            },
+            _ => { return },
+        }
+    }
+    let into = if r.rich { e.from } else if e.tag == .Paragraph && stays {
+        // Before the `)`, as around it the picture would stop being alone.
+        to - 1
+    } else if e.tag == .Code { std.num.min(line_end(text, e.from) + 1, to) } else { e.from }
+    r.p.drawn.push(Drawn { from: e.from, to, stays, into, table: e.tag == .Table })
+}
+
+priv fn Planner.element(mut r: Planner, doc: Doc, page: str, text: str, o: Open, open: Vec<Open>, mut shelf: Shelf) {
+    let e = o.e
+    let (from, to) = (e.from, trimmed_end(text, e.from, e.to))
+    match e.tag {
+        .Heading => {
+            let (size, _) = heading_size(e.a)
+            let end = std.num.min(line_end(text, from), to)
+            r.span(editor.Span { from, to: end, size: .Some(size), bold: .Some(true), color: .Some(kit.rgb(if e.a == 6 { kit.MUTED } else { kit.TEXT })) })
+            let .Some((a, b)) = o.inner else { return }
+            if from < to && text.byte(from) == '#' { r.around(from, to, a, b) } else {
+                // The line of `=` or `-` under it.
+                r.span(editor.Span { from: line_start(text, to), to, color: .Some(kit.rgb(kit.MUTED)) })
+            }
+        },
+        .Strong => {
+            r.around(from, to, from + 2, to.saturating_sub(2))
+            r.span(editor.Span { from, to, bold: .Some(true) })
+        },
+        .Emphasis => {
+            r.around(from, to, from + 1, to.saturating_sub(1))
+            r.span(editor.Span { from, to, italic: .Some(true) })
+        },
+        .Strikethrough => {
+            let n = 0u64
+            while from + n < to && text.byte(from + n) == '~' { n += 1 }
+            r.around(from, to, from + n, to.saturating_sub(n))
+            r.span(editor.Span { from, to, strike: .Some(true) })
+        },
+        .Link => {
+            if o.inner is .Some((a, b)) { r.around(from, to, a, b) }
+            r.span(link_span(from, to))
+            r.p.links.push(Linked { from, to, dest: copied(doc.dest(page, e.a)) })
+        },
+        .Image => {
+            if o.inner is .Some((a, b)) { r.around(from, to, a, b) }
+            r.span(editor.Span { from, to, color: .Some(kit.rgb(kit.MUTED)) })
+        },
+        .Item => {
+            let depth = 0u64
+            for x in open { if x.e.tag == .List { depth += 1 } }
+            r.item(text, from, to, depth)
+        },
+        .Quote => {
+            for x in open { if x.e.tag == .Quote { return } }
+            r.quote(text, from, to)
+        },
+        .Html => r.p.raw.push(Stretch { from, to }),
+        .Code => {
+            let info = copied(doc.words(page, e))
+            r.fenced(text, from, to, fence_lang(info), mut shelf)
+        },
+        .Table => {
+            r.p.raw.push(Stretch { from, to })
+            r.span(editor.Span { from, to, mono: .Some(true), size: .Some(CODE_SIZE) })
+            for l in r.line(from)..r.line(to) + 1 { r.sets[l].nowrap = true }
+        },
+        .TableHead => r.span(editor.Span { from, to, bold: .Some(true) }),
+        _ => {},
+    }
+}
+
+/// Sets a list item in `depth` lists in as far as those are, whatever its source is.
+priv fn Planner.item(mut r: Planner, text: str, from: u64, to: u64, depth: u64) {
+    let n = r.line(from)
+    let start = r.starts[n]
+    let end = line_end(text, from)
+    // In a quote, or on the line of the item around it.
+    let first = true
+    let alone = true
+    for i in start..from {
+        let c = text.byte(i)
+        if !(c == 32 || c == 9 || c == '>') { first = false }
+        if !is_space(c) { alone = false }
+    }
+    let base = if alone { start } else { from }
+    let .Some(m) = marker_in(text[base..end]) else { return }
+    let (at, body) = (base + m.at, base + m.end)
+    let task: Option<Task> = .None
+    for t in r.p.tasks { if t.from == body { task = .Some(t) } }
+    let tall = 13.0 * (LINE_H + ITEM_GAP) / LINE_H
+    let wide = CHAR_W * (13.0 * (m.end - m.at - 1).to_f32() + tall)
+    r.span(editor.Span { from: at, to: body, mono: .Some(true), size: .Some(13.0), color: .Some(kit.rgb(kit.MUTED)) })
+    if task is .Some(t) {
+        r.hide(at, body, NEVER, NEVER)
+        r.hide(t.from, t.to, t.from, t.to)
+        // The space after it is as wide as what is between the box and the text, and a little more.
+        wide = 10.0
+        r.span(editor.Span { from: t.to, to: std.num.min(t.to + 1, end), mono: .Some(true), size: .Some(wide / CHAR_W), line_h: .Some(LINE_H) })
+    } else {
+        r.span(editor.Span { from: body - 1, to: body, size: .Some(tall) })
+        if m.len == 1 { r.hide(at, at + 1, NEVER, NEVER, false, true) }
+    }
+    let x = INDENT * depth.to_f32()
+    if first && !r.settled[n] {
+        r.settled[n] = true
+        r.p.markers.push(Stretch { from: start, to: std.num.min(body + if task is .Some(_) { 4u64 } else { 0 }, end) })
+        r.hide(base, at, NEVER, NEVER)
+        r.set(n, std.num.max(x - wide, 0.0), x)
+    }
+    // The lines it goes on over are indented as far as its text.
+    if end + 1 >= to { return }
+    for l in n + 1..r.line(to - 1) + 1 {
+        if r.settled[l] { continue }
+        r.settled[l] = true
+        let (a, b) = (r.starts[l], line_end(text, r.starts[l]))
+        let spaces = 0u64
+        while a + spaces < b && text.byte(a + spaces) == 32 { spaces += 1 }
+        if text[a..b].trim_view().len > 0 { r.hide(a, a + std.num.min(spaces, body - base), NEVER, NEVER) }
+        r.set(l, x, x)
+    }
+}
+
+priv fn Planner.quote(mut r: Planner, text: str, from: u64, to: u64) {
+    let start = line_start(text, from)
+    r.p.grounds.push(editor.Ground { from: start, to, bar: .Some((3.0, kit.rgb(QUOTE_BAR))) })
+    for l in r.line(start)..r.line(std.num.max(to, 1) - 1) + 1 {
+        let (a, b) = (r.starts[l], line_end(text, r.starts[l]))
+        let i = a
+        while i < b && (text.byte(i) == 32 || text.byte(i) == '>') { i += 1 }
+        r.hide(a, i, a, b)
+        r.set(l, QUOTE_IN, QUOTE_IN)
+    }
+}
+
+priv fn Planner.fenced(mut r: Planner, text: str, from: u64, to: u64, lang: str, mut shelf: Shelf) {
+    let first_to = std.num.min(line_end(text, from), to)
+    let fence: view str = text[from..first_to].trim_start_view()
+    if !fence.starts_with("`") && !fence.starts_with("~") {
+        r.code(text, from, to, "", mut shelf)
+        return
+    }
+    let last = line_start(text, to)
+    let closing: view str = text[last..to].trim_view()
+    let closed = last > from && fence.len >= 3 && closing.starts_with(fence[..3])
+    let end = if closed { last } else { to }
+    let inner = std.num.min(first_to + 1, end)
+    if text[inner..end].trim_view().len > 0 { r.p.code.push(Stretch { from: inner, to: end }) }
+    r.code(text, from, to, "", mut shelf)
+    shelf.colour(lowered(lang), text[inner..end], inner, mut r.p.spans)
+    r.span(editor.Span { from, to: first_to, color: .Some(kit.rgb(kit.MUTED)) })
+    // Not nothing, for the lines to be as high as they are when they show.
+    r.hide(from, first_to, from, to, true)
+    if closed {
+        r.span(editor.Span { from: last, to, color: .Some(kit.rgb(kit.MUTED)) })
+        r.hide(to - closing.len, to, from, to, true)
+    }
+}
+
+/// Lines of code on a ground of their own.
+priv fn Planner.code(mut r: Planner, text: str, from: u64, to: u64, lang: str, mut shelf: Shelf) {
+    r.p.raw.push(Stretch { from, to })
+    r.span(editor.Span { from, to, mono: .Some(true), size: .Some(CODE_SIZE) })
+    shelf.colour(lang, text[from..to], from, mut r.p.spans)
+    r.p.grounds.push(editor.Ground { from, to, color: .Some(kit.rgb(kit.PANEL)) })
+    for l in r.line(from)..r.line(std.num.max(to, 1) - 1) + 1 { r.set(l, CODE_IN, CODE_IN) }
+}
+
+/// Sets the blocks apart, by the empty lines between them if there are any.
+priv fn Planner.space(mut r: Planner, text: str) {
+    for i in 0..r.blocks.len() {
+        let a = r.blocks[i]
+        if a.rule { r.p.rooms.push(Space { at: a.to, h: RULE_AT + 1.0, rule: true }) }
+        if i + 1 >= r.blocks.len() { continue }
+        let b = r.blocks[i + 1]
+        let breaks = 0u64
+        for k in a.to..std.num.max(b.from, a.to) { if text.byte(k) == 10 { breaks += 1 } }
+        let drawn = false
+        for d in r.p.drawn { if d.to == a.to { drawn = true } }
+        if breaks < 2 && !drawn { r.p.rooms.push(Space { at: a.to, h: std.num.max(std.num.max(a.below, b.above) - if a.rule { RULE_AT + 1.0 } else { 0.0 }, 1.0), rule: false }) }
+    }
+    let raw = std.Vec.filled(r.starts.len(), false)
+    for s in r.p.raw { for l in r.line(s.from)..r.line(s.to) + 1 { raw[l] = true } }
+    let run: Vec<Stretch> = []
+    let next = 0u64
+    for l in 0..r.starts.len() {
+        let (a, b) = (r.starts[l], line_end(text, r.starts[l]))
+        let blank = text[a..b].trim_view().len == 0
+        let last = b == text.len
+        if !last && !raw[l] && blank {
+            run.push(Stretch { from: a, to: b })
+            continue
+        }
+        for i in 0..run.len() {
+            let line = run[i]
+            while next < r.blocks.len() && r.blocks[next].from < line.from { next += 1 }
+            let before = next > 0
+            let inside = before && line.from < r.blocks[next - 1].to
+            // Between the first and the last, a caret has a line to itself.
+            let gap = before && (i == 0 || i + 1 == run.len() && !(last && blank) && run.len() > 2)
+            let h = if inside { LOOSE_GAP } else if gap {
+                let above = r.blocks[next - 1].below - if r.blocks[next - 1].rule { RULE_AT + 1.0 } else { 0.0 }
+                std.num.max(above, if next < r.blocks.len() { r.blocks[next].above } else { 0.0 })
+            } else { LINE_H }
+            r.p.blanks.push(Blank { at: line.from, to: line.to, h, gap: gap || inside })
+        }
+        run.clear()
+        if raw[l] {
+            if blank { r.p.blanks.push(Blank { at: a, to: b, h: CODE_H, gap: false }) }
+            continue
+        }
+        if last && blank { r.p.blanks.push(Blank { at: a, to: b, h: if text.trim_view().len == 0 { LINE_H } else { 4.0 }, gap: false }) } else if !blank {
+            let quoted = true
+            for i in a..b { if text.byte(i) != 32 && text.byte(i) != '>' { quoted = false } }
+            if quoted && !last { r.p.blanks.push(Blank { at: a, to: b, h: BLANK_QUOTE_H, gap: false }) }
+        }
+    }
+}
+
+priv fn Planner.finish(move r: Planner, text: str) -> Plan {
+    for i in 0..r.p.soft.len() { r.p.marks.push(Veil { from: r.p.soft[i], to: r.p.soft[i] + 1, blank: true, bullet: false, near_from: NEVER, near_to: NEVER }) }
+    for l in 0..r.starts.len() {
+        let (a, b) = (r.starts[l], line_end(text, r.starts[l]))
+        let i = a
+        while i < b && is_space(text.byte(i)) { i += 1 }
+        if i < b && text.byte(i) == '[' && std.text.find_sub_in(text, i, b, "]:") is .Some(_) {
+            if r.p.names.len() > 0 { r.p.names.push("\n") }
+            r.p.names.push(text[a..b])
+            if !r.p.raw_at(a) { r.span(editor.Span { from: a, to: b, color: .Some(kit.rgb(kit.MUTED)) }) }
+        }
+    }
+    for s in r.sets { if s.first_x != 0.0 || s.wrap_x != 0.0 || s.nowrap { r.p.sets.push(s) } }
+    r.p.marks.sort_by_key() { m => (m.from, std.u64.MAX - m.to) }
+    r.p
+}

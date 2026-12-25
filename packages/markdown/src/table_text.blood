@@ -1,0 +1,208 @@
+/// The source of a table, and changes to it that leave the rest of it as it is written.
+namespace markdown
+
+/// A line of a table, in the pieces that its unescaped bars part it into.
+priv struct TableLine {
+    indent: str
+    /// Whether it starts, and ends, with a bar.
+    opened: bool
+    closed: bool
+    /// What is between the bars, with the spaces around it.
+    cells: Vec<str>
+    after: str
+}
+
+/// A table. Row 0 is its header; the line of dashes is not a row.
+pub struct Table { priv lines: Vec<TableLine> }
+
+const NO_WORDS: str = "   "
+const DASHES: str = " --- "
+
+fn copied(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+fn lowered(s: str) -> str {
+    let out = ""
+    out.push(std.text.ascii_lower_str(s))
+    out
+}
+
+/// How many characters a text has.
+fn count_chars(s: str) -> u64 { std.text.char_count(s) }
+
+priv fn parse_line(line: str) -> TableLine {
+    let b: [u8] = line
+    let (from, to) = (0u64, b.len)
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    let cells: Vec<str> = []
+    let (at, escaped) = (from, false)
+    for i in from..to {
+        if b[i] == '|' && !escaped {
+            cells.push(line[at..i].clone())
+            at = i + 1
+        }
+        escaped = b[i] == '\\' && !escaped
+    }
+    cells.push(line[at..to].clone())
+    let opened = cells.len() > 1 && cells[0].len() == 0
+    if opened { let _ = cells.remove(0) ?? "" }
+    let n = cells.len()
+    let closed = n > 1 && cells[n - 1].len() == 0
+    if closed { cells.truncate(n - 1) }
+    TableLine { indent: line[..from].clone(), opened, closed, cells, after: line[to..].clone() }
+}
+
+/// Gives a line `count` cells at least, and a bar at both ends, so that empty ones count.
+priv fn TableLine.fill(mut l: TableLine, count: u64, with: str) {
+    if !l.opened || !l.closed {
+        for c in mut l.cells {
+            if !c.starts_with(" ") { c = " $c" }
+            if !c.ends_with(" ") { c.push(" ") }
+        }
+    }
+    l.opened = true
+    l.closed = true
+    while l.cells.len() < count { l.cells.push(copied(with)) }
+}
+
+/// Where the line of `row` is in `lines`.
+priv fn line_of_row(row: u64) -> u64 { if row > 0 { row + 1 } else { 0 } }
+
+pub fn Table.parse(source: str) -> Option<Table> {
+    let lines: Vec<TableLine> = []
+    for l in std.text.split_views(source, "\n") { lines.push(parse_line(l)) }
+    if lines.len() > 1 { .Some(Table { lines }) } else { .None }
+}
+
+pub fn Table.text(t: Table) -> str {
+    let out = ""
+    for i in 0..t.lines.len() {
+        let l = t.lines[i]
+        if i > 0 { out.push("\n") }
+        out.push(l.indent)
+        if l.opened { out.push("|") }
+        for k in 0..l.cells.len() {
+            if k > 0 { out.push("|") }
+            out.push(l.cells[k])
+        }
+        if l.closed { out.push("|") }
+        out.push(l.after)
+    }
+    out
+}
+
+pub fn Table.rows(t: Table) -> u64 { t.lines.len() - 1 }
+
+pub fn Table.columns(t: Table) -> u64 { t.lines[1].cells.len() }
+
+pub fn Table.align(t: Table, col: u64) -> Align {
+    if col >= t.columns() { return .None }
+    let dashes: view str = t.lines[1].cells[col].trim_view()
+    let (left, right) = (dashes.starts_with(":"), dashes.ends_with(":"))
+    if left && right { .Center } else if left { .Left } else if right { .Right } else { .None }
+}
+
+/// What a cell says, with its bars as they read.
+pub fn Table.cell(t: Table, row: u64, col: u64) -> str {
+    let l = t.lines[line_of_row(row)]
+    if col >= l.cells.len() { return "" }
+    replaced(l.cells[col].trim_view(), "\\|", "|")
+}
+
+/// Puts `text` in a cell. It keeps the cell's width if there is room.
+pub fn Table.set(mut t: Table, row: u64, col: u64, text: str) {
+    let new = replaced(replaced(text.trim_view(), "\n", " "), "|", "\\|")
+    let right = t.align(col) == .Right
+    let at = line_of_row(row)
+    let had = if col < t.lines[at].cells.len() { copied(t.lines[at].cells[col].trim_view()) } else { "" }
+    if had == new { return }
+    if col >= t.lines[at].cells.len() || new.len() == 0 { t.lines[at].fill(col + 1, NO_WORDS) }
+    let cell = t.lines[at].cells[col].clone()
+    let content = cell.trim_view().len
+    let lead = cell.len() - cell.trim_start_view().len
+    let trail = 0u64
+    // The spaces of an empty one are all in front.
+    if content == 0 {
+        trail = lead.saturating_sub(1)
+        lead = std.num.min(lead, 1)
+    } else {
+        trail = cell.len() - lead - content
+    }
+    let (width, size) = (count_chars(cell), count_chars(new))
+    if right {
+        trail = std.num.min(trail, 1)
+        lead = std.num.max(width.saturating_sub(trail + size), std.num.min(lead, 1))
+    } else {
+        trail = std.num.max(width.saturating_sub(lead + size), std.num.min(trail, 1))
+    }
+    t.lines[at].cells[col] = "${std.text.repeat(" ", lead)}$new${std.text.repeat(" ", trail)}"
+}
+
+/// Adds an empty row, to be `row`, which is not the header.
+pub fn Table.add_row(mut t: Table, row: u64) {
+    let cells: Vec<str> = []
+    for c in t.lines[1].cells { cells.push(std.text.repeat(" ", std.num.max(count_chars(c), 3))) }
+    let line = TableLine { indent: t.lines[1].indent.clone(), opened: true, closed: true, cells, after: t.lines[1].after.clone() }
+    try { t.lines.insert(std.num.max(row, 1) + 1, line)? } catch { std.NotFound { .. } => {} }
+}
+
+/// Adds an empty column, to be `col`.
+pub fn Table.add_column(mut t: Table, col: u64) {
+    for i in 0..t.lines.len() {
+        let with = copied(if i == 1 { DASHES } else { NO_WORDS })
+        t.lines[i].fill(col, with)
+        try { t.lines[i].cells.insert(col, with)? } catch { std.NotFound { .. } => {} }
+    }
+}
+
+pub fn Table.remove_row(mut t: Table, row: u64) {
+    if row > 0 && row < t.rows() { try { let _ = t.lines.remove(line_of_row(row))? } catch { std.NotFound { .. } => {} } }
+}
+
+pub fn Table.remove_column(mut t: Table, col: u64) {
+    if t.columns() < 2 { return }
+    for l in mut t.lines {
+        l.fill(1, NO_WORDS)
+        if col < l.cells.len() { let _ = l.cells.remove(col) ?? "" }
+        l.fill(1, NO_WORDS)
+    }
+}
+
+/// Swaps two rows, neither of them the header.
+pub fn Table.swap_rows(mut t: Table, a: u64, b: u64) { t.lines.swap(line_of_row(a), line_of_row(b)) }
+
+pub fn Table.swap_columns(mut t: Table, a: u64, b: u64) {
+    for l in mut t.lines {
+        l.fill(std.num.max(a, b) + 1, NO_WORDS)
+        l.cells.swap(a, b)
+    }
+}
+
+pub fn Table.set_align(mut t: Table, col: u64, align: Align) {
+    if col >= t.columns() { return }
+    let cell = t.lines[1].cells[col].clone()
+    let n = cell.trim_view().len
+    let lead = cell.len() - cell.trim_start_view().len
+    let left = if align == .Left || align == .Center { ":" } else { "" }
+    let right = if align == .Right || align == .Center { ":" } else { "" }
+    let dashes = std.text.repeat("-", std.num.max(n.saturating_sub(left.len() + right.len()), 1))
+    t.lines[1].cells[col] = "${cell[..lead]}$left$dashes$right${cell[lead + n..]}"
+}
+
+/// What differs between two texts: from where to where in `from`, and in `to`.
+pub fn difference(from: str, to: str) -> (u64, u64, u64, u64) {
+    let a: [u8] = from
+    let b: [u8] = to
+    let most = std.num.min(a.len, b.len)
+    let start = 0u64
+    while start < most && a[start] == b[start] { start += 1 }
+    start = std.text.floor_char_boundary(from, start)
+    let same = 0u64
+    while same < most - start && a[a.len - 1 - same] == b[b.len - 1 - same] { same += 1 }
+    while same > 0 && !std.text.is_char_boundary(from, a.len - same) { same -= 1 }
+    (start, a.len - same, start, b.len - same)
+}

@@ -1,0 +1,129 @@
+/// A table: how wide its columns are and how high its rows, for all there are to show.
+namespace markdown
+
+priv const PAD_X: f32 = 10.0
+priv const PAD_Y: f32 = 6.0
+/// No column is narrower, not even an empty one.
+priv const LEAST_COL: f32 = 48.0
+
+struct Grid {
+    /// Its rows of cells, the first the header.
+    cells: Vec<Vec<editor.Passage>>
+    /// Where the text of each column stands: 0 at the left, 1 at the right.
+    leans: Vec<f32>
+    /// Grounds of cells, by row and column.
+    grounds: Vec<(u64, u64, ui.Color)> = []
+    /// The left edge of each column and the top of each row, and where the last ends.
+    xs: Vec<f32> = []
+    ys: Vec<f32> = []
+    rough: bool = true
+}
+
+fn lean_of(a: Align) -> f32 { if a == .Right { 1.0 } else if a == .Center { 0.5 } else { 0.0 } }
+
+/// The passage of a text with looks. That of a table's header is bold.
+fn passage_of(rich: Rich, level: u64, bold: bool) -> editor.Passage {
+    let sheet = editor.Sheet { base: base_of(level) }
+    if bold || level > 0 { sheet.spans.push(editor.Span { from: 0, to: rich.text.len(), bold: .Some(true) }) }
+    for s in rich.spans { sheet.spans.push(s) }
+    editor.Passage.new(rich.text, move sheet)
+}
+
+fn grid_of(aligns: [Align], rows: [Vec<Rich>]) -> Grid {
+    let cells: Vec<Vec<editor.Passage>> = []
+    for r in 0..rows.len {
+        let line: Vec<editor.Passage> = []
+        for c in 0..aligns.len { line.push(if c < rows[r].len() { passage_of(rows[r][c], 0, r == 0) } else { passage_of(Rich {}, 0, false) }) }
+        cells.push(move line)
+    }
+    Grid { cells, leans: [lean_of(a) for a in aligns] }
+}
+
+/// Gives the columns the room they want if there is enough, and otherwise takes more from the wide
+/// ones, but none so much that a word breaks as long as that can be helped.
+fn share(want: [f32], least: [f32], room: f32) -> Vec<f32> {
+    let (all, few): (f32, f32) = (0.0, 0.0)
+    for w in want { all += w }
+    for w in least { few += w }
+    if all <= room { return [w for w in want] }
+    let out: Vec<f32> = []
+    if few >= room || all <= few {
+        // Not even the words fit, so all give the same part.
+        let k = if few > room && few > 0.0 { room / few } else { 1.0 }
+        for w in least { out.push(std.num.max(w * k, 1.0)) }
+        return out
+    }
+    let k = (room - few) / (all - few)
+    for i in 0..want.len { out.push(least[i] + std.num.max(want[i] - least[i], 0.0) * k) }
+    out
+}
+
+/// Lays the table out in `room`.
+fn Grid.fit(mut g: Grid, room: f32, mut ruler: editor.Ruler) {
+    let columns = g.leans.len()
+    let want: Vec<f32> = std.Vec.filled(columns, LEAST_COL)
+    let least: Vec<f32> = std.Vec.filled(columns, LEAST_COL)
+    g.rough = false
+    for r in 0..g.cells.len() {
+        for c in 0..columns {
+            g.cells[r][c].fit(.None, mut ruler)
+            want[c] = std.num.max(want[c], (g.cells[r][c].wide + PAD_X * 2.0 + 1.0).ceil())
+            least[c] = std.num.max(least[c], (std.num.min(g.cells[r][c].widest_word(), 240.0) + PAD_X * 2.0 + 1.0).ceil())
+        }
+    }
+    let wide = share(want, least, room - 2.0)
+    g.xs = [1.0]
+    for w in wide { g.xs.push(g.xs[g.xs.len() - 1] + w) }
+    g.ys = [1.0]
+    for r in 0..g.cells.len() {
+        let h: f32 = LINE_H
+        for c in 0..columns {
+            g.cells[r][c].fit(.Some(std.num.max(wide[c] - PAD_X * 2.0, 1.0)), mut ruler, g.leans[c])
+            g.rough = g.rough || g.cells[r][c].rough
+            h = std.num.max(h, g.cells[r][c].h)
+        }
+        g.ys.push(g.ys[r] + h + PAD_Y * 2.0)
+    }
+}
+
+fn Grid.w(g: Grid) -> f32 { if g.xs.is_empty() { 0.0 } else { g.xs[g.xs.len() - 1] + 1.0 } }
+fn Grid.h(g: Grid) -> f32 { if g.ys.is_empty() { 0.0 } else { g.ys[g.ys.len() - 1] + 1.0 } }
+
+/// The room for the text of a cell, from the top left corner of the table.
+fn Grid.inside(g: Grid, r: u64, c: u64) -> ui.Rect {
+    ui.Rect.new(g.xs[c] + PAD_X, g.ys[r] + PAD_Y, std.num.max(g.xs[c + 1] - g.xs[c] - PAD_X * 2.0, 1.0), g.ys[r + 1] - g.ys[r] - PAD_Y * 2.0)
+}
+
+/// The cell at a point.
+fn Grid.cell_at(g: Grid, x: f32, y: f32) -> Option<(u64, u64)> {
+    if g.xs.is_empty() || x < 0.0 || y < 0.0 || x >= g.w() || y >= g.h() { return .None }
+    let (r, c) = (0u64, 0u64)
+    while r + 2 < g.ys.len() && g.ys[r + 1] <= y { r += 1 }
+    while c + 2 < g.xs.len() && g.xs[c + 1] <= x { c += 1 }
+    .Some((r, c))
+}
+
+/// Draws the table with its top left corner at `x` and `y`, without the text of the cell `but`.
+fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f32), ruler: editor.Ruler, but: Option<(u64, u64)> = .None) {
+    if g.xs.is_empty() { return }
+    let (w, h) = (g.w(), g.h())
+    for (r, c, color) in g.grounds {
+        let top = y + g.ys[r]
+        if top >= sight.1 || y + g.ys[r + 1] <= sight.0 { continue }
+        kit.fill(mut v, x + g.xs[c], top, g.xs[c + 1] - g.xs[c], g.ys[r + 1] - g.ys[r], color)
+    }
+    for c in 1..g.xs.len() - 1 { kit.fill(mut v, x + g.xs[c] - 1.0, y + 1.0, 1.0, h - 2.0, kit.rgb(TABLE_RULES)) }
+    for r in 0..g.cells.len() {
+        let top = y + g.ys[r]
+        let end = y + g.ys[r + 1]
+        if top >= sight.1 { break }
+        if end <= sight.0 { continue }
+        if r + 1 < g.cells.len() { kit.fill(mut v, x + 1.0, end - 1.0, w - 2.0, 1.0, kit.rgb(TABLE_RULES)) }
+        for c in 0..g.leans.len() {
+            if but == .Some((r, c)) { continue }
+            let at = g.inside(r, c)
+            g.cells[r][c].paint(mut v, x + at.x, y + at.y, x + at.x + at.w + PAD_X, sight, ruler)
+        }
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.clear(), radius: 6.0, border_w: 1.0, border_color: kit.rgb(TABLE_LINE) })
+}

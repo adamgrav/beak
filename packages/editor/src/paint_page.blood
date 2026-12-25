@@ -37,7 +37,7 @@ priv fn Page.paint<Msg>(p: Page, e: Edit, mut v: ui.View<Msg>, caret: bool, hint
         if g.color is .Some(c) { kit.fill(mut v, left, y, w, h, c) }
         if g.bar is .Some((wide, c)) { kit.fill(mut v, left, y, wide, h, c) }
     }
-    for i in first..end { p.paint_backs(mut v, i, left) }
+    for i in first..end { if p.pieces[i].flow is .Some(f) { f.paint_backs(mut v, left, p.top(i), p.sight()) } }
     let i = first_after(p.marks, from)
     while i < p.marks.len() && p.marks[i].from <= to {
         p.paint_range(mut v, p.marks[i].from, p.marks[i].to, p.marks[i].color, p.marks[i].ring, first, end, left, w, false)
@@ -47,7 +47,7 @@ priv fn Page.paint<Msg>(p: Page, e: Edit, mut v: ui.View<Msg>, caret: bool, hint
         if s.is_empty() || s.to() < from || s.from() > to { continue }
         p.paint_range(mut v, s.from(), s.to(), kit.rgb(SELECTED), .None, first, end, left, w, true)
     }
-    for i in first..end { p.paint_words(mut v, i, left) }
+    for i in first..end { if p.pieces[i].flow is .Some(f) { f.paint_words(mut v, left, p.top(i), p.w, p.sight()) } }
     if e.text.is_empty() && p.composing.is_empty() && !hint.is_empty() {
         let b = p.sheet.base
         kit.put(mut v, hint, left, p.frame.top - p.scroll.y, w, b.line_h, kit.rgb(kit.FAINTER), b.ink().font)
@@ -68,25 +68,27 @@ priv fn Page.paint<Msg>(p: Page, e: Edit, mut v: ui.View<Msg>, caret: bool, hint
 /// Where the first row of a paragraph is in the view.
 priv fn Page.top(p: Page, i: u64) -> f32 { p.frame.top + p.tops[i] + p.pieces[i].above - p.scroll.y }
 
-/// The rows of a paragraph that show.
-priv fn Page.rows_in_sight(p: Page, f: Flow, top: f32) -> (u64, u64) {
+/// What shows of a view, from its top: from where to where.
+fn Page.sight(p: Page) -> (f32, f32) { (0.0, p.h) }
+
+/// The rows that are within `sight` if the first is at `top`.
+fn Flow.rows_in_sight(f: Flow, top: f32, sight: (f32, f32)) -> (u64, u64) {
     let (lo, hi) = (0u64, f.rows.len())
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if top + f.rows[mid].y + f.rows[mid].h <= 0.0 { lo = mid + 1 } else { hi = mid }
+        if top + f.rows[mid].y + f.rows[mid].h <= sight.0 { lo = mid + 1 } else { hi = mid }
     }
     let end = lo
-    while end < f.rows.len() && top + f.rows[end].y < p.h { end += 1 }
+    while end < f.rows.len() && top + f.rows[end].y < sight.1 { end += 1 }
     (lo, end)
 }
 
 /// How far under where it would be alone a word stands, to be in line with larger ones.
 priv fn drop_of(r: Row, ink: Ink) -> f32 { (r.size - ink.font.effective_pt()) * DROP }
 
-priv fn Page.paint_backs<Msg>(p: Page, mut v: ui.View<Msg>, i: u64, left: f32) {
-    let .Some(f) = p.pieces[i].flow else { return }
-    let top = p.top(i)
-    let (a, b) = p.rows_in_sight(f, top)
+/// Draws the grounds under some of the letters.
+fn Flow.paint_backs<Msg>(f: Flow, mut v: ui.View<Msg>, left: f32, top: f32, sight: (f32, f32)) {
+    let (a, b) = f.rows_in_sight(top, sight)
     for n in a..b {
         let r = f.rows[n]
         // Words of the same ground beside each other are on one.
@@ -117,23 +119,11 @@ priv fn Page.paint_range<Msg>(p: Page, mut v: ui.View<Msg>, from: u64, to: u64, 
         let lo = if from > k.from { f.shown_at(from) } else { 0 }
         let hi = if to < k.to { f.shown_at(to) } else { f.shown.len() }
         let top = p.top(i)
-        let (r0, r1) = p.rows_in_sight(f, top)
+        let (r0, r1) = f.rows_in_sight(top, p.sight())
+        f.paint_range(mut v, lo, hi, left, top, p.sight(), p.ruler, color, ring)
         for n in r0..r1 {
             let r = f.rows[n]
             let (y, h) = (top + r.y, r.h)
-            let open: Option<(f32, f32)> = .None
-            for q in r.first..r.last {
-                let word = f.words[q]
-                if word.to <= lo || word.from >= hi { continue }
-                let x0 = f.inside(word, std.num.max(lo, word.from), p.ruler)
-                let x1 = f.inside(word, std.num.min(hi, word.to), p.ruler)
-                let (x0, x1) = if word.rtl { (word.x + word.w - x1, word.x + word.w - x0) } else { (word.x + x0, word.x + x1) }
-                if open is .Some((x, right)) && (right - x0).abs() < 0.1 { open = .Some((x, x1)) } else if open is .Some((x, right)) && (x - x1).abs() < 0.1 { open = .Some((x0, right)) } else {
-                    if open is .Some((x, right)) { range_at(mut v, left + x, y, right - x, h, color, ring) }
-                    open = .Some((x0, x1))
-                }
-            }
-            if open is .Some((x, right)) { range_at(mut v, left + x, y, right - x, h, color, ring) }
             // The break after the last row is selected as well.
             if breaks && n + 1 == f.rows.len() && to > k.to && from <= k.to {
                 let x = f.x_of(n, f.shown.len(), p.ruler)
@@ -142,22 +132,43 @@ priv fn Page.paint_range<Msg>(p: Page, mut v: ui.View<Msg>, from: u64, to: u64, 
         }
     }
 }
+/// Marks what shows from `lo` to `hi`.
+fn Flow.paint_range<Msg>(f: Flow, mut v: ui.View<Msg>, lo: u64, hi: u64, left: f32, top: f32, sight: (f32, f32), ruler: Ruler, color: ui.Color, ring: Option<ui.Color>) {
+    let (a, b) = f.rows_in_sight(top, sight)
+    for n in a..b {
+        let r = f.rows[n]
+        let (y, h) = (top + r.y, r.h)
+        let open: Option<(f32, f32)> = .None
+        for q in r.first..r.last {
+            let word = f.words[q]
+            if word.to <= lo || word.from >= hi { continue }
+            let x0 = f.inside(word, std.num.max(lo, word.from), ruler)
+            let x1 = f.inside(word, std.num.min(hi, word.to), ruler)
+            let (x0, x1) = if word.rtl { (word.x + word.w - x1, word.x + word.w - x0) } else { (word.x + x0, word.x + x1) }
+            if open is .Some((x, right)) && (right - x0).abs() < 0.1 { open = .Some((x, x1)) } else if open is .Some((x, right)) && (x - x1).abs() < 0.1 { open = .Some((x0, right)) } else {
+                if open is .Some((x, right)) { range_at(mut v, left + x, y, right - x, h, color, ring) }
+                open = .Some((x0, x1))
+            }
+        }
+        if open is .Some((x, right)) { range_at(mut v, left + x, y, right - x, h, color, ring) }
+    }
+}
+
 priv fn range_at<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, ring: Option<ui.Color>) {
     if w <= 0.0 { return }
     let marks = ring is .Some(_)
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius: if marks { 2.0 } else { 0.0 }, border_w: if marks { 1.0 } else { 0.0 }, border_color: ring ?? ui.Color.clear() })
 }
 
-priv fn Page.paint_words<Msg>(p: Page, mut v: ui.View<Msg>, i: u64, left: f32) {
-    let .Some(f) = p.pieces[i].flow else { return }
-    let top = p.top(i)
-    let (a, b) = p.rows_in_sight(f, top)
+/// Draws the letters that are left of `right`.
+fn Flow.paint_words<Msg>(f: Flow, mut v: ui.View<Msg>, left: f32, top: f32, right: f32, sight: (f32, f32)) {
+    let (a, b) = f.rows_in_sight(top, sight)
     for n in a..b {
         let r = f.rows[n]
         for k in r.first..r.last {
             let w = f.words[k]
             let x = left + w.x
-            if x > p.w || x + w.w < 0.0 { continue }
+            if x > right || x + w.w < 0.0 { continue }
             let ink = f.inks[w.ink.to_u64()]
             let y = top + r.y + drop_of(r, ink)
             if !w.space { kit.put(mut v, f.shown[w.from..w.to], x, y, w.w * 2.0 + 20.0, r.h, ink.color, ink.font) }

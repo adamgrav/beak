@@ -1,0 +1,149 @@
+/// Tables: a line of names, a line of dashes, and rows with cells between `|`.
+namespace markdown
+
+const COLUMNS_MOST: u64 = 1024
+
+/// A cell between two bars: all of it, and its text.
+@derive(Copy)
+struct Cell {
+    all_from: u64
+    all_to: u64
+    from: u64
+    to: u64
+    /// It has a `\|` in it, which stands for a bar.
+    bars: bool
+}
+
+/// A row, and its cells in `Blocks.cells`.
+@derive(Copy)
+struct Row { from: u64, to: u64, a: u64, b: u64 }
+
+/// What came of trying to make a table.
+@derive(Copy, Eq)
+enum Made { Made, Emptied, Not }
+
+/// The part of a line between the bars at its start and end, and whether there are such bars.
+priv fn between_bars(b: [u8], from: u64, to: u64) -> (u64, u64, bool, bool) {
+    let (s, e) = trimmed(b, from, to)
+    let front = s < e && b[s] == '|'
+    if front { s += 1 }
+    let back = e > s && b[e - 1] == '|' && !(e - 1 > s && b[e - 2] == '\\')
+    if back { e -= 1 }
+    (s, e, front, back)
+}
+
+/// Reads a line of dashes. Says whether it is one, which has nothing but `-`, `:` and `|`.
+fn read_aligns(b: [u8], from: u64, to: u64, mut out: Vec<Align>) -> bool {
+    let (s, e, front, back) = between_bars(b, from, to)
+    let (at, i, n) = (s, s, 0u64)
+    while i <= e {
+        if i < e && b[i] != '|' {
+            if b[i] != '-' && b[i] != ':' && !is_gap(b[i]) { return false }
+            i += 1
+            continue
+        }
+        if i < e && n + 1 >= COLUMNS_MOST { return false }
+        let (x, y) = trimmed(b, at, i)
+        if x >= y { return false }
+        let left = b[x] == ':'
+        let right = y - x > 1 && b[y - 1] == ':'
+        if left { x += 1 }
+        if right { y -= 1 }
+        if x >= y { return false }
+        for k in x..y { if b[k] != '-' { return false } }
+        out.push(if left && right { .Center } else if left { .Left } else if right { .Right } else { .None })
+        n += 1
+        i += 1
+        at = i
+    }
+    n > 1 || front || back
+}
+
+/// Splits a row into at most `most` cells, and says how many it has. One more than `most` stands for
+/// any number above it.
+fn read_cells(b: [u8], from: u64, to: u64, most: u64, mut out: Vec<Cell>) -> u64 {
+    let (s, e, _, back) = between_bars(b, from, to)
+    let (at, i, n, bars) = (s, s, 0u64, false)
+    while i < e {
+        if b[i] == '|' {
+            if i > s && b[i - 1] == '\\' {
+                bars = true
+            } else {
+                let (x, y) = trimmed(b, at, i)
+                out.push(Cell { all_from: at, all_to: i, from: x, to: y, bars })
+                n += 1
+                if n >= most { return most + 1 }
+                at = i + 1
+                bars = false
+            }
+        }
+        i += 1
+    }
+    let (x, y) = trimmed(b, at, e)
+    out.push(Cell { all_from: at, all_to: if back { e } else { to }, from: x, to: y, bars })
+    n + 1
+}
+
+/// Whether a paragraph could turn into a table with a line of dashes after it.
+fn Blocks.may_be_table(mut p: Blocks, text: str, id: u64) -> bool {
+    let n = p.nodes[id]
+    if n.b - n.a == 1 || (p.options.tables_after_text && n.header) { return true }
+    // The lines before the last one may all be definitions.
+    let state = n.refs
+    let yes = may_define(text, p.lines[n.a..n.b], mut state)
+    p.nodes[id].refs = state
+    yes
+}
+
+/// Turns the last line of a paragraph into the head of a table whose columns are in `aligns` from
+/// `cols`.
+fn Blocks.make_table(mut p: Blocks, text: str, id: u64, cols: u64, end: u64, mut doc: Doc) -> Made {
+    let b: [u8] = text
+    let n = p.nodes[id]
+    if n.b - n.a > 1 || b[p.lines[n.a].from] == '[' {
+        n.a += take_definitions(text, p.lines[n.a..n.b], mut p.refs, mut doc, mut n.refs, false)
+        p.nodes[id].refs = n.refs
+        p.nodes[id].a = n.a
+    }
+    if n.a == n.b { return .Emptied }
+    p.nodes[id].from = p.lines[n.a].from
+    if n.refs is .Wait { .. } { return .Not }
+    let head = p.lines[n.b - 1]
+    let alone = n.b - n.a == 1
+    if !alone {
+        if !n.header || !p.options.tables_after_text { return .Not }
+        let bar = false
+        for i in head.from..head.to {
+            if b[i] == '|' && (i == head.from || b[i - 1] != '\\') { bar = true }
+        }
+        if !bar { return .Not }
+    }
+    let a = p.cells.len()
+    let most = p.aligns.len() - cols
+    if read_cells(b, head.from, head.to, most, mut p.cells) != most {
+        p.cells.truncate(a)
+        return .Not
+    }
+    let row = p.rows.len()
+    p.rows.push(Row { from: head.from, to: head.to, a, b: p.cells.len() })
+    let table = Node { kind: .Table, from: head.from, to: end, a: row, b: row + 1, n: cols, fence: most }
+    if alone {
+        p.nodes[id] = Node { next: n.next, ..table }
+    } else {
+        p.nodes[id].b -= 1
+        p.nodes[id].to = p.lines[n.b - 2].to
+        p.open.truncate(p.open.len() - 1)
+        let t = p.add(table)
+        p.open.push(t)
+    }
+    p.grow(end)
+    .Made
+}
+
+/// Adds a row to a table.
+fn Blocks.push_row(mut p: Blocks, b: [u8], id: u64, line: Line) {
+    let a = p.cells.len()
+    let _ = read_cells(b, line.from, line.to, p.nodes[id].fence, mut p.cells)
+    p.rows.push(Row { from: line.from, to: line.to, a, b: p.cells.len() })
+    p.nodes[id].b = p.rows.len()
+}

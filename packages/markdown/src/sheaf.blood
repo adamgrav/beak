@@ -1,0 +1,299 @@
+/// The pieces of a text laid out below each other, to be drawn and pressed.
+namespace markdown
+
+/// A piece in its place.
+priv struct Laid {
+    /// Where it starts and how high it is, with all that belongs to it.
+    y: f32
+    h: f32
+    text: Option<editor.Passage> = .None
+    grid: Option<Grid> = .None
+    /// Its picture on the shelf, and how large that shows.
+    picture: Option<u64> = .None
+    pic_w: f32 = 0.0
+    pic_h: f32 = 0.0
+}
+
+struct Sheaf {
+    read: Read
+    laid: Vec<Laid> = []
+    w: f32 = 0.0
+    h: f32 = 0.0
+    rough: bool = true
+}
+
+priv const CODE_PAD: f32 = 12.0
+priv const COPY_SIZE: f32 = 24.0
+
+fn sheaf_of(source: str) -> Sheaf { Sheaf { read: read(source) } }
+
+/// What is at a point.
+enum Spot {
+    Nothing
+    /// A place in the source, and where a link there leads.
+    Text { at: u64, link: Option<str> }
+    /// The box of an item whose mark is at this place of the source.
+    Task { at: u64, done: bool }
+    Picture { i: u64, alt: str }
+    /// The button that copies the code of a piece.
+    Copy { part: u64 }
+}
+
+/// A picture's words, for when there is no picture.
+priv fn words_of(alt: str) -> Rich { Rich { text: copied(alt) } }
+
+/// Lays everything out in `w`. Pictures are those in the folder of the file `from`.
+fn Sheaf.fit(mut s: Sheaf, w: f32, from: str, mut shelf: Shelf, mut ruler: editor.Ruler) {
+    s.w = w
+    s.rough = false
+    let y: f32 = 0.0
+    let old = std.mem.replace(mut s.laid, [])
+    let had = old.len() == s.read.pieces.len()
+    for i in 0..s.read.pieces.len() {
+        let p = s.read.pieces[i]
+        let room = std.num.max(w - p.x, 40.0)
+        y += p.above
+        let l = Laid { y, h: 0.0 }
+        match p.what {
+            .Text { rich, level } => {
+                let t: Option<editor.Passage> = if had { std.mem.replace(mut old[i].text, .None) } else { .None }
+                let t = if move t is .Some(t) { t } else { passage_of(rich, level, false) }
+                t.fit(.Some(room), mut ruler)
+                s.rough = s.rough || t.rough
+                l.h = t.h + if level == 1 { 9.0 } else if level == 2 { 7.0 } else { 0.0 }
+                l.text = .Some(move t)
+            },
+            .Code { info, code, .. } => {
+                let t = code_passage(info, code, mut shelf)
+                t.fit(.Some(room - CODE_PAD * 2.0), mut ruler)
+                s.rough = s.rough || t.rough
+                l.h = t.h + CODE_PAD * 2.0
+                l.text = .Some(move t)
+            },
+            .Table { aligns, rows } => {
+                let g: Option<Grid> = if had { std.mem.replace(mut old[i].grid, .None) } else { .None }
+                let g = if move g is .Some(g) { g } else { grid_of(aligns, rows) }
+                g.fit(room, mut ruler)
+                s.rough = s.rough || g.rough
+                l.h = g.h()
+                l.grid = .Some(move g)
+            },
+            .Picture { src, alt } => {
+                let there = false
+                if image_path(from, src) is .Some(path) {
+                    let n = shelf.want(.File { path })
+                    match shelf.see(n) {
+                        .Ready { w: own, h } => {
+                            l.picture = .Some(n)
+                            l.pic_w = std.num.min(asked_width(src) ?? own, std.num.min(own, room))
+                            l.pic_h = if own > 0.0 { l.pic_w / own * h } else { 0.0 }
+                            l.h = l.pic_h
+                            there = true
+                        },
+                        _ => {},
+                    }
+                }
+                if !there && alt.len() > 0 {
+                    let t = passage_of(words_of(alt), 0, false)
+                    t.fit(.Some(room), mut ruler)
+                    s.rough = s.rough || t.rough
+                    l.h = t.h
+                    l.text = .Some(move t)
+                }
+            },
+            .Diagram { code } => {
+                let n = shelf.want(.Sketch { sketch: .Mermaid, source: copied(code), w: room.floor() })
+                match shelf.see(n) {
+                    .Ready { w: own, h } => {
+                        l.picture = .Some(n)
+                        l.pic_w = std.num.min(own, room)
+                        l.pic_h = if own > 0.0 { l.pic_w / own * h } else { 0.0 }
+                        l.h = l.pic_h
+                    },
+                    // Its source shows until then, or with what is wrong with it.
+                    .Waiting => { l.text = .Some(source_passage(code, "", room, mut ruler)) },
+                    .Bad { why } => { l.text = .Some(source_passage(code, why, room, mut ruler)) },
+                }
+                if l.text is .Some(t) {
+                    s.rough = s.rough || t.rough
+                    l.h = t.h + CODE_PAD * 2.0
+                }
+            },
+            .Rule => { l.h = 1.0 },
+        }
+        y += l.h
+        s.laid.push(move l)
+    }
+    s.h = y
+}
+
+fn code_passage(info: str, code: str, mut shelf: Shelf) -> editor.Passage {
+    let shown: view str = if code.ends_with("\n") { code[..code.len - 1] } else { code[..] }
+    let sheet = editor.Sheet { base: code_base() }
+    shelf.colour(lowered(fence_lang(info)), shown, 0, mut sheet.spans)
+    editor.Passage.new(shown, move sheet)
+}
+
+/// The source of a drawing that can't be shown, under what is wrong with it.
+priv fn source_passage(code: str, why: str, room: f32, mut ruler: editor.Ruler) -> editor.Passage {
+    let text = ""
+    let sheet = editor.Sheet { base: code_base() }
+    if why.len > 0 {
+        text.push(why)
+        text.push("\n")
+        sheet.spans.push(editor.Span { from: 0, to: why.len, color: .Some(kit.rgb(WRONG)), mono: .Some(false) })
+    }
+    text.push(code.trim_end_view())
+    let t = editor.Passage.new(text, move sheet)
+    t.fit(.Some(room - CODE_PAD * 2.0), mut ruler)
+    t
+}
+const WRONG: u32 = 0xff8a93
+
+/// Whether the piece is code, or a drawing whose code shows.
+priv fn Sheaf.is_code(s: Sheaf, i: u64) -> bool {
+    match s.read.pieces[i].what { .Code { .. } => true, .Diagram { .. } => s.laid[i].picture is .None, _ => false }
+}
+
+/// The code of a piece as its button copies it, without the empty lines at its end.
+fn Sheaf.code(s: Sheaf, i: u64) -> str {
+    match s.read.pieces[i].what { .Code { code, .. } | .Diagram { code } => without_ends(code), _ => "" }
+}
+
+fn without_ends(code: str) -> str {
+    let to = code.len
+    while to > 0 && code.byte(to - 1) == 10 { to -= 1 }
+    copied(code[..to])
+}
+
+/// The button that copies code, in the corner of its block. A tick says that it was just done.
+fn copy_button<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, done: bool, over: bool) {
+    if over { kit.fill(mut v, x, y, COPY_SIZE, COPY_SIZE, kit.rgb(kit.SEPARATOR), 5.0) }
+    if done {
+        kit.put(mut v, "\u{2713}", x + 7.0, y, COPY_SIZE, COPY_SIZE, kit.rgb(kit.TEXT), kit.face(13.0))
+        return
+    }
+    let line = kit.rgb(if over { kit.TEXT } else { kit.MUTED })
+    for (dx, dy) in [(9.5f32, 6f32), (6.5, 9.0)] {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + dx, y + dy, 8.0, 9.0), fill: kit.rgb(if over { kit.SEPARATOR } else { kit.PANEL }), radius: 2.0, border_w: 1.2, border_color: line })
+    }
+}
+
+/// How the pointer is on it, and which code was copied last.
+@derive(Copy, Eq)
+struct Touch { over: Option<u64> = .None, copied: Option<u64> = .None }
+
+/// Draws what is within `sight`, with the top left corner at `x` and `y`. Pictures are drawn by
+/// `hang_pictures`, above this.
+fn Sheaf.paint<Msg>(s: Sheaf, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f32), ruler: editor.Ruler, touch: Touch = Touch {}) {
+    for i in 0..s.laid.len() {
+        let l = s.laid[i]
+        let p = s.read.pieces[i]
+        let top = y + l.y
+        if top - p.above >= sight.1 { break }
+        if top + l.h <= sight.0 { continue }
+        for b in p.bars {
+            let joined = false
+            if i > 0 { for c in s.read.pieces[i - 1].bars { if c == b { joined = true } } }
+            let from = if joined { top - p.above } else { top }
+            kit.fill(mut v, x + b.x, from, 3.0, top + l.h - from, kit.rgb(QUOTE_BAR))
+        }
+        let left = x + p.x
+        let room = s.w - p.x
+        paint_lead(mut v, p.lead, left, top)
+        if s.is_code(i) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, room, l.h), fill: kit.rgb(kit.PANEL), radius: 6.0, border_w: 0.5, border_color: kit.rgb(kit.SEPARATOR) })
+            if l.text is .Some(t) { t.paint(mut v, left + CODE_PAD, top + CODE_PAD, left + room, sight, ruler) }
+            copy_button(mut v, left + room - COPY_SIZE - 6.0, top + 6.0, touch.copied == .Some(i), touch.over == .Some(i))
+            continue
+        }
+        if l.text is .Some(t) { t.paint(mut v, left, top, left + room + 40.0, sight, ruler) }
+        if l.grid is .Some(g) { g.paint(mut v, left, top, sight, ruler) }
+        match p.what {
+            .Text { level, .. } => { if level == 1 || level == 2 { kit.fill(mut v, left, top + l.h - 1.0, room, 1.0, kit.rgb(kit.SEPARATOR)) } },
+            .Rule => kit.fill(mut v, left, top, room, 1.0, kit.rgb(kit.SEPARATOR)),
+            _ => {},
+        }
+    }
+}
+
+/// Draws the marker of a list item left of its text at `left`.
+priv fn paint_lead<Msg>(mut v: ui.View<Msg>, lead: Lead, left: f32, top: f32) {
+    let muted = kit.rgb(kit.MUTED)
+    match lead {
+        .None => {},
+        .Bullet => kit.put(mut v, "\u{2022}", left - INDENT + 13.4, top, INDENT, LINE_H, muted, kit.face(SIZE)),
+        .Number { n } => {
+            let words = "$n."
+            let wide = v.measure_text(words, kit.face(SIZE))
+            kit.put(mut v, words, left - (std.num.max(INDENT, wide + 7.8) + wide) / 2.0, top, wide + 20.0, LINE_H, muted, kit.face(SIZE))
+        },
+        .Task { done, .. } => tick_box(mut v, left - 8.0 - BOX, top + 3.5, done, kit.rgb(if done { BOX_DONE } else { BOX_LINE })),
+        .Active => {
+            tick_box(mut v, left - 8.0 - BOX, top + 3.5, false, kit.rgba(kit.MODIFIED, 0.55))
+            kit.fill(mut v, left - 8.0 - BOX + 5.0, top + 8.5, 6.0, 6.0, kit.rgb(kit.MODIFIED), 3.0)
+        },
+    }
+}
+
+/// Puts the pictures in their places, as children of a stack whose top left corner `x` and `y` are
+/// from.
+fn Sheaf.hang_pictures<Msg>(s: Sheaf, mut v: ui.View<Msg>, shelf: Shelf, x: f32, y: f32, sight: (f32, f32), key: str) {
+    for i in 0..s.laid.len() {
+        let l = s.laid[i]
+        let .Some(n) = l.picture else { continue }
+        if y + l.y >= sight.1 || y + l.y + l.h <= sight.0 { continue }
+        let .Some(id) = shelf.image(n) else { continue }
+        let alt = match s.read.pieces[i].what { .Picture { alt, .. } => copied(alt), _ => "" }
+        picture_at(mut v, "$key $i", id, x + s.read.pieces[i].x, y + l.y, l.pic_w, l.pic_h, 4.0, alt)
+    }
+}
+
+/// A picture at a place in a stack.
+fn picture_at<Msg>(mut v: ui.View<Msg>, key: str, id: ui.ImageId, x: f32, y: f32, w: f32, h: f32, radius: f32, label: str) {
+    let around = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    let round = v.style(ui.Style { radius, clip_children: true })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, style: around }) { mut v =>
+        v.stack("round", ui.Box { w: .Fixed(w), h: .Fixed(h), style: round }) { mut v => v.image("picture", ui.Size { w, h }, id) }
+        v.describe(0, if label.len == 0 { "Image preview" } else { copied(label) })
+    }
+}
+
+/// What is at a point from the top left corner.
+fn Sheaf.at(s: Sheaf, x: f32, y: f32, ruler: editor.Ruler) -> Spot {
+    for i in 0..s.laid.len() {
+        let l = s.laid[i]
+        let p = s.read.pieces[i]
+        let last = i + 1 == s.laid.len()
+        if y >= l.y + l.h && !last { continue }
+        let (dx, dy) = (x - p.x, y - l.y)
+        if p.lead is .Task { done, at } && dx < -4.0 && dx >= -12.0 - BOX && dy >= 0.0 && dy < LINE_H { return .Task { at: s.read.source(at), done } }
+        if s.is_code(i) {
+            let left = s.w - p.x - COPY_SIZE - 6.0
+            if dx >= left && dx < left + COPY_SIZE && dy >= 6.0 && dy < 6.0 + COPY_SIZE { return .Copy { part: i } }
+            let .Some(t) = l.text else { return .Nothing }
+            let (at, _) = t.hit(dx - CODE_PAD, dy - CODE_PAD, ruler)
+            let from = if p.what is .Code { at, .. } { at } else { p.from }
+            return .Text { at: s.read.source(from + at), link: .None }
+        }
+        if l.picture is .Some(n) {
+            if dx >= 0.0 && dx < l.pic_w && dy >= 0.0 { return .Picture { i: n, alt: if p.what is .Picture { alt, .. } { copied(alt) } else { "" } } }
+            return .Text { at: s.read.source(p.from), link: .None }
+        }
+        if p.what is .Text { rich, .. } { if l.text is .Some(t) { return s.spot_in(rich, t, dx, dy, ruler, p.from) } }
+        if p.what is .Table { rows, .. } { if l.grid is .Some(g) {
+            let .Some((r, c)) = g.cell_at(dx, dy) else { return .Text { at: s.read.source(p.from), link: .None } }
+            let at = g.inside(r, c)
+            if c < rows[r].len() { return s.spot_in(rows[r][c], g.cells[r][c], dx - at.x, dy - at.y, ruler, p.from) }
+        } }
+        return .Text { at: s.read.source(p.from), link: .None }
+    }
+    .Nothing
+}
+
+priv fn Sheaf.spot_in(s: Sheaf, rich: Rich, t: editor.Passage, x: f32, y: f32, ruler: editor.Ruler, from: u64) -> Spot {
+    let (near, under) = t.hit(x, y, ruler)
+    let link: Option<str> = .None
+    if under is .Some(at) { link = rich.link_at(at) }
+    .Text { at: s.read.source(rich.source(near) ?? from), link }
+}

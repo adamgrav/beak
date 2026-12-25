@@ -1,0 +1,93 @@
+namespace markdown.tests
+
+fn inline(a: [markdown.Word], b: [markdown.Word]) -> str {
+    let out = ""
+    for (fate, i) in markdown.merge(a, b) {
+        match fate {
+            .Same => { out.push(b[i].text) },
+            .Removed => { out.push("[-${a[i].text}-]") },
+            .Added => { out.push("{+${b[i].text}+}") },
+        }
+    }
+    out.replace("-][-", "").replace("+}{+", "").clone()
+}
+
+/// The changes as `[-removed-]` and `{+added+}`, block by block.
+fn shown(a: str, b: str) -> str {
+    let (x, y) = (markdown.blocks(a), markdown.blocks(b))
+    let out: Vec<str> = []
+    for p in markdown.compare(x, y) {
+        out.push(match p {
+            .Same { .. } => "=",
+            .Removed { old } => "- ${a[x[old].from..x[old].to].trim_end()}",
+            .Added { new } => "+ ${b[y[new].from..y[new].to].trim_end()}",
+            .Changed { old, new } => {
+                let each: Vec<str> = []
+                if x[old].body is .Prose { lines: m } {
+                    if y[new].body is .Prose { lines: n } {
+                        for l in markdown.compare_lines(m, n) {
+                            each.push(match l {
+                                .Same { .. } => "=",
+                                .Removed { old: i } => "-$i",
+                                .Added { new: j } => "+$j",
+                                .Changed { old: i, new: j } => inline(m[i].words, n[j].words),
+                            })
+                        }
+                    }
+                }
+                "~ ${std.text.join(each, " / ")}"
+            },
+        })
+    }
+    std.text.join(out, "\n")
+}
+
+test "the words that changed are marked" {
+    assert shown("# A\n\nOne two three.", "# A\n\nOne four three.") == "=\n~ One [-two-]{+four+} three."
+    assert shown("a b c d e f", "a x y d e f") == "~ a [-b c-]{+x y+} d e f"
+    assert shown("a small thing", "a small, new thing") == "~ a small{+, new+} thing"
+    assert shown("one two three", "one **two** three") == "~ one [-two-]{+two+} three"
+}
+
+test "blocks are lined up" {
+    assert shown("a\n\nb\n\nc", "a\n\nc\n\nd") == "=\n- b\n=\n+ d"
+    // Nothing that shows has changed.
+    assert shown("a\nb *c*", "a b _c_\n") == "="
+    assert shown("", "a") == "+ a"
+    assert shown("# Same words here", "Same words here") == "- # Same words here\n+ Same words here"
+}
+
+test "items are lined up" {
+    assert shown("1. one\n2. two\n3. three", "1. one\n2. new\n3. two\n4. three") == "~ = / +1 / = / ="
+    assert shown("- [ ] do it\n- b", "- [x] do it\n- b") == "~ do it / ="
+    let list = markdown.blocks("- a\n  - [x] b\n\n  c\n- d")
+    let got = ""
+    if list[0].body is .Prose { lines } { for l in lines { got.push("${l.depth} ${l.marker};") } }
+    assert got == "1 Marker.Bullet;2 Marker.Task { done: true };1 Marker.None;1 Marker.Bullet;"
+}
+
+test "tables are lined up" {
+    let a = markdown.blocks("| A | B |\n| - | - |\n| x | 1 |\n| y | 2 |")
+    let b = markdown.blocks("| A | N | B |\n| - | - | - |\n| x | n | 1 |\n| z | n | 9 |\n| y | n | 3 |")
+    let done = false
+    if a[0].body is .Table { rows: p, .. } {
+        if b[0].body is .Table { rows: q, .. } {
+            let (columns, rows) = markdown.compare_tables(p, q)
+            assert columns == [.Same { old: 0, new: 0 }, .Added { new: 1 }, .Same { old: 1, new: 2 }]
+            assert rows == [.Same { old: 0, new: 0 }, .Same { old: 1, new: 1 }, .Added { new: 2 }, .Changed { old: 2, new: 3 }]
+            done = true
+        }
+    }
+    assert done
+}
+
+test "what is not made of words is kept whole" {
+    for text in ["![a](b.png)", "```mermaid\na\n```", "<div>a</div>", "- a\n\n  ```\n  b\n  ```"] {
+        let b = markdown.blocks(text)
+        let source = if b[0].body is .Other { source } { source.clone() } else { "" }
+        assert source == text
+    }
+    let front = markdown.blocks("---\na: b\n---\n\nc")
+    assert front.len() == 2
+    assert front[0].from == 0 && front[0].to == 12
+}

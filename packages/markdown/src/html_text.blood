@@ -1,0 +1,175 @@
+/// HTML in Markdown files, read as the Markdown that says the same, since pages don't draw HTML.
+namespace markdown
+
+/// A change to a text: what is from `from` to `to` becomes `with`.
+pub struct Change { pub from: u64, pub to: u64, pub with: str }
+
+/// The length of the lines between `---` that a file may begin with, or 0.
+pub fn front_matter(text: str) -> u64 {
+    if !text.starts_with("---\n") { return 0 }
+    if std.text.find_sub_in(text, 4, text.len, "\n---\n") is .Some(at) { return at + 5 }
+    if text.len >= 8 && text.ends_with("\n---") { text.len } else { 0 }
+}
+
+/// A tag at a place: its name, what is in it after that, and where it ends.
+@derive(Copy)
+priv struct HtmlTag { name_from: u64, name_to: u64, to: u64, end: u64 }
+
+priv fn tag_at(text: str, at: u64) -> Option<HtmlTag> {
+    let b: [u8] = text
+    if at >= b.len || b[at] != '<' { return .None }
+    if starts_loosely(b, at, b.len, "<!--") {
+        let .Some(e) = std.text.find_sub_in(text, at, b.len, "-->") else { return .None }
+        return .Some(HtmlTag { name_from: at + 1, name_to: at + 2, to: at + 2, end: e + 3 })
+    }
+    let name = if at + 1 < b.len && b[at + 1] == '/' { at + 2 } else { at + 1 }
+    let to = name
+    while to < b.len && is_alnum(b[to]) { to += 1 }
+    // An address in angle brackets is no tag.
+    if to == name || to >= b.len || !(is_space(b[to]) || b[to] == '/' || b[to] == '>') { return .None }
+    let (i, quote) = (at + 1, 0u8)
+    while i < b.len {
+        if quote != 0 {
+            if b[i] == quote { quote = 0 }
+        } else if b[i] == '"' || b[i] == '\'' {
+            quote = b[i]
+        } else if b[i] == '>' {
+            return .Some(HtmlTag { name_from: at + 1, name_to: to, to: i, end: i + 1 })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The value of the attribute `name` among `attributes`.
+priv fn attribute(attributes: str, name: str) -> Option<str> {
+    let b: [u8] = attributes
+    let at = 0u64
+    while at < b.len {
+        let eq = std.text.find_byte_in(attributes, at, b.len, '=')
+        if eq >= b.len { return .None }
+        let to = eq
+        while to > at && is_space(b[to - 1]) { to -= 1 }
+        let from = to
+        while from > at && !is_space(b[from - 1]) { from -= 1 }
+        let i = eq + 1
+        while i < b.len && is_space(b[i]) { i += 1 }
+        if i >= b.len { return .None }
+        let end = i
+        if b[i] == '"' || b[i] == '\'' {
+            i += 1
+            end = std.text.find_byte_in(attributes, i, b.len, b[i - 1])
+            if end >= b.len { return .None }
+        } else {
+            while end < b.len && !is_space(b[end]) { end += 1 }
+        }
+        if attributes[from..to].eq_ignore_ascii_case(name) { return .Some(attributes[i..end].clone()) }
+        at = end + 1
+    }
+    .None
+}
+
+/// What a picture's tag says in Markdown. A width is asked for after a `#`.
+priv fn image_text(attributes: str) -> Option<str> {
+    let .Some(src) = attribute(attributes, "src") else { return .None }
+    let alt = replaced(replaced(attribute(attributes, "alt") ?? "", "[", ""), "]", "")
+    let width = ""
+    if attribute(attributes, "width") is .Some(w) {
+        let digits: view str = w
+        while digits.ends_with("px") { digits = digits[..digits.len - 2] }
+        if digits.len > 0 && digits.len < 10 {
+            let ok = true
+            for i in 0..digits.len { if !is_digit(digits.byte(i)) { ok = false } }
+            if ok { width = "#width=${std.text.parse_u64(digits) ?? 0}" }
+        }
+    }
+    .Some("![$alt](<$src$width>)")
+}
+
+/// The changes that turn the HTML in `text` into Markdown. Tags that say nothing there are left, and
+/// aren't shown.
+pub fn html_changes(text: str) -> Vec<Change> {
+    let b: [u8] = text
+    let out: Vec<Change> = []
+    let links: Vec<str> = []
+    // Up to here, a comment or tag that spans lines was dealt with.
+    let done = 0u64
+    if std.text.find_byte_in(text, 0, b.len, '<') >= b.len { return out }
+    let p = Prose {}
+    while p.line(text) is .Some((start, end)) {
+        let at = std.num.max(start, done)
+        // Indentation in front of a tag would make what is left a block of code.
+        let only_tags = true
+        while at < end {
+            if b[at] == '`' {
+                let run = at
+                while run < end && b[run] == '`' { run += 1 }
+                let n = run - at
+                at = if std.text.find_sub_in(text, run, end, text[at..run]) is .Some(e) { e + n } else { run }
+                only_tags = false
+                continue
+            }
+            let .Some(t) = tag_at(text, at) else {
+                if !is_gap(b[at]) { only_tags = false }
+                at += std.text.scalar_len(b[at])
+                continue
+            }
+            let name = lowered(text[t.name_from..t.name_to])
+            let with: Option<str> = match name {
+                "img" => image_text(text[t.name_to..t.to]),
+                "a" => {
+                    let to = attribute(text[t.name_to..t.to], "href") ?? ""
+                    let open = if to.len() == 0 { "" } else { "[" }
+                    links.push(to)
+                    .Some(open)
+                },
+                "/a" => {
+                    let to = links.pop() ?? ""
+                    .Some(if to.len() == 0 { "" } else { "](<$to>)" })
+                },
+                "br" => .Some("\\\n"),
+                "hr" => .Some("\n\n---\n\n"),
+                "b" | "strong" | "/b" | "/strong" => .Some("**"),
+                "i" | "em" | "/i" | "/em" => .Some("*"),
+                "code" | "/code" | "kbd" | "/kbd" => .Some("`"),
+                "summary" => .Some("\n\n**"),
+                "/summary" => .Some("**\n\n"),
+                "li" => .Some("\n- "),
+                "h1" => .Some("\n\n# "),
+                "h2" => .Some("\n\n## "),
+                "h3" => .Some("\n\n### "),
+                "h4" => .Some("\n\n#### "),
+                "h5" => .Some("\n\n##### "),
+                "h6" => .Some("\n\n###### "),
+                "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" | "/p" | "/div" | "/center" | "/details" | "/ul" | "/ol" => .Some("\n\n"),
+                "!" | "p" | "div" | "center" | "details" | "ul" | "ol" | "/li" | "span" | "/span" | "sub" | "/sub" | "sup" | "/sup" => .Some(""),
+                "picture" | "/picture" | "source" | "small" | "/small" => .Some(""),
+                _ => .None,
+            }
+            if with is .Some(w) {
+                out.push(Change { from: if only_tags { std.num.max(start, done) } else { at }, to: t.end, with: w.clone() })
+                done = t.end
+            } else {
+                only_tags = false
+            }
+            at = t.end
+        }
+    }
+    out
+}
+
+/// `text` with `changes` made, which are in order and apart from each other.
+pub fn with_changes(text: str, changes: [Change]) -> str {
+    let out = ""
+    let at = 0u64
+    for c in changes {
+        out.push(text[at..c.from])
+        out.push(c.with)
+        at = c.to
+    }
+    out.push(text[at..])
+    out
+}
+
+/// `text` with its tags read as Markdown.
+pub fn without_html(text: str) -> str { with_changes(text, html_changes(text)) }

@@ -1,0 +1,439 @@
+/// Reading the blocks of a text, line by line: quotes, lists, headings, code, tables, paragraphs.
+namespace markdown
+
+@derive(Copy, Eq)
+enum Kind {
+    Page
+    Quote
+    List
+    Item
+    Heading
+    Paragraph
+    Fenced
+    Indented
+    Html
+    Rule
+    Table
+    /// There is nothing left of it, because it was only definitions.
+    Gone
+}
+
+/// A block. The blocks inside it are `first`, the `next` of that and so on up to `last`, with 0 for
+/// none, because the page itself is block 0.
+@derive(Copy)
+struct Node {
+    kind: Kind
+    from: u64
+    to: u64
+    first: u64 = 0
+    last: u64 = 0
+    next: u64 = 0
+    /// An empty line came after it.
+    blank: bool = false
+    /// The last line of the paragraph could be the head of a table.
+    header: bool = false
+    refs: RefState = .Open
+    /// Its lines in `Blocks.lines`. For a table, its rows in `Blocks.rows`.
+    a: u64 = 0
+    b: u64 = 0
+    /// The level of a heading, the first number of a list, the indentation of an item or a fence, the
+    /// kind of HTML, or the table in `Blocks.tables`.
+    n: u64 = 0
+    /// The character of a fence or of the markers of a list.
+    mark: u8 = 0
+    fence: u64 = 0
+    /// The words after a fence.
+    info_from: u64 = 0
+    info_to: u64 = 0
+    ordered: bool = false
+    /// No empty lines between the items of the list.
+    tight: bool = true
+}
+
+struct Blocks {
+    options: Options
+    nodes: Vec<Node> = []
+    /// The blocks that the next line may still belong to, from the page down.
+    open: Vec<u64> = [0]
+    /// Only the last block of `open` gets lines, so those of one block are next to each other.
+    lines: Vec<Line> = []
+    cells: Vec<Cell> = []
+    rows: Vec<Row> = []
+    aligns: Vec<Align> = []
+    refs: Map<str, Target> = Map.new()
+}
+
+/// Whether other blocks can be in it.
+priv fn holds(k: Kind) -> bool { k == .Quote || k == .List || k == .Item }
+
+/// Reads the blocks of `text`. Definitions of links go to `refs`, and their words to `doc`.
+fn read_blocks(text: str, options: Options, mut doc: Doc) -> Blocks {
+    let b: [u8] = text
+    let p = Blocks { options }
+    p.nodes.push(Node { kind: .Page, from: 0, to: b.len })
+    let returns = std.text.find_byte_in(text, 0, b.len, 13) < b.len
+    let at = 0u64
+    while at < b.len {
+        let to = std.num.min(std.text.find_byte_in(text, at, b.len, 10), b.len)
+        if returns { to = std.num.min(std.text.find_byte_in(text, at, to, 13), to) }
+        let end = if to >= b.len { to } else if b[to] == 13 && to + 1 < b.len && b[to + 1] == 10 { to + 2 } else { to + 1 }
+        p.take_line(text, Line { from: at, to, end }, mut doc)
+        at = end
+    }
+    while p.open.len() > 1 { p.close_last(text, mut doc) }
+    p
+}
+
+fn Blocks.tip(p: Blocks) -> u64 { p.open[p.open.len() - 1] }
+
+/// Adds a block to the last open one.
+fn Blocks.add(mut p: Blocks, move n: Node) -> u64 {
+    let id = p.nodes.len()
+    let parent = p.tip()
+    p.nodes.push(n)
+    let last = p.nodes[parent].last
+    if last > 0 { p.nodes[last].next = id } else { p.nodes[parent].first = id }
+    p.nodes[parent].last = id
+    id
+}
+
+/// Marks the line that ends at `end` as part of all open blocks.
+fn Blocks.grow(mut p: Blocks, end: u64) {
+    for i in 0..p.open.len() {
+        let id = p.open[i]
+        p.nodes[id].blank = false
+        p.nodes[id].to = std.num.max(p.nodes[id].to, end)
+    }
+}
+
+/// Closes the last open block.
+fn Blocks.close_last(mut p: Blocks, text: str, mut doc: Doc) {
+    let id = p.tip()
+    p.open.truncate(p.open.len() - 1)
+    p.close(text, id, mut doc)
+}
+
+fn Blocks.close(mut p: Blocks, text: str, id: u64, mut doc: Doc) {
+    let n = p.nodes[id]
+    if n.kind == .Paragraph {
+        n.a += take_definitions(text, p.lines[n.a..n.b], mut p.refs, mut doc, mut n.refs, true)
+        if n.a == n.b {
+            n.kind = .Gone
+        } else {
+            n.from = p.lines[n.a].from
+            n.to = p.lines[n.b - 1].to
+        }
+    } else if n.kind == .Indented {
+        while n.b > n.a && blank_in(text, p.lines[n.b - 1].from, p.lines[n.b - 1].to) { n.b -= 1 }
+        if n.b > n.a { n.to = p.lines[n.b - 1].end }
+    } else if n.kind == .List {
+        n.tight = p.is_tight(id)
+    }
+    p.nodes[id] = n
+    let parent = p.tip()
+    p.nodes[parent].to = std.num.max(p.nodes[parent].to, n.to)
+}
+
+/// Closes the blocks after place `matched` of `open`, and the list there unless `keep_list`.
+fn Blocks.close_after(mut p: Blocks, text: str, matched: u64, keep_list: bool, mut doc: Doc) {
+    while p.open.len() > matched + 1 { p.close_last(text, mut doc) }
+    if !keep_list && p.nodes[p.tip()].kind == .List { p.close_last(text, mut doc) }
+}
+
+/// Whether there are no empty lines between the items of a list, nor between what is in them.
+priv fn Blocks.is_tight(p: Blocks, list: u64) -> bool {
+    let item = p.nodes[list].first
+    while item > 0 {
+        if p.nodes[item].next > 0 && p.ends_blank(item) { return false }
+        let (sub, seen, blank) = (p.nodes[item].first, false, false)
+        while sub > 0 {
+            if p.nodes[sub].kind == .Gone {
+                if seen && p.nodes[sub].blank { blank = true }
+            } else {
+                if blank { return false }
+                seen = true
+                blank = p.ends_blank(sub)
+            }
+            sub = p.nodes[sub].next
+        }
+        item = p.nodes[item].next
+    }
+    true
+}
+
+/// Whether an empty line follows a block, or the last one in it.
+priv fn Blocks.ends_blank(p: Blocks, id: u64) -> bool {
+    let cur = id
+    while true {
+        if p.nodes[cur].blank { return true }
+        if p.nodes[cur].kind != .List && p.nodes[cur].kind != .Item { return false }
+        let (live, blank) = (p.nodes[cur].last, false)
+        if live > 0 && p.nodes[live].kind == .Gone {
+            let c = p.nodes[cur].first
+            live = 0
+            while c > 0 {
+                if p.nodes[c].kind == .Gone {
+                    if live > 0 && p.nodes[c].blank { blank = true }
+                } else {
+                    live = c
+                    blank = false
+                }
+                c = p.nodes[c].next
+            }
+        }
+        if blank { return true }
+        if live == 0 { return false }
+        cur = live
+    }
+    false
+}
+
+/// Adds a block that is only the line it is on.
+priv fn Blocks.add_line(mut p: Blocks, text: str, matched: u64, move n: Node, end: u64, mut doc: Doc) {
+    p.close_after(text, matched, false, mut doc)
+    let _ = p.add(n)
+    p.grow(end)
+}
+
+/// Adds a block and keeps it open.
+priv fn Blocks.open_new(mut p: Blocks, text: str, matched: u64, move n: Node, mut doc: Doc) {
+    p.close_after(text, matched, false, mut doc)
+    let id = p.add(n)
+    p.open.push(id)
+}
+
+fn Blocks.take_line(mut p: Blocks, text: str, line: Line, mut doc: Doc) {
+    let b: [u8] = text
+    let c = Cursor { at: line.from, to: line.to }
+    let matched = 0u64
+
+    // Which of the open blocks go on in this line.
+    for i in 1..p.open.len() {
+        let id = p.open[i]
+        let n = p.nodes[id]
+        match n.kind {
+            .Quote => {
+                if c.indent(b) > 3 { break }
+                let .Some(next) = quote_start(b, c) else { break }
+                c = next
+            },
+            .List => {},
+            .Item => {
+                if c.blank(b) {
+                    // An item can start with one empty line, not with two.
+                    if n.first == 0 { break }
+                } else if c.indent(b) >= n.n {
+                    c.skip(b, n.n)
+                } else {
+                    break
+                }
+            },
+            .Fenced => {
+                if fence_end(b, c, n.mark, n.fence) {
+                    p.nodes[id].to = line.end
+                    p.close_last(text, mut doc)
+                } else {
+                    c.skip(b, n.n)
+                    p.push_line(id, Line { from: c.at, to: line.to, end: line.end, pad: c.rest })
+                }
+                p.grow(line.end)
+                return
+            },
+            .Indented => {
+                let blank = c.blank(b)
+                if !blank && c.indent(b) < 4 { break }
+                c.skip(b, 4)
+                p.push_line(id, Line { from: c.at, to: line.to, end: line.end, pad: c.rest })
+                if blank {
+                    p.nodes[id].blank = true
+                    p.mark_blank(i)
+                } else {
+                    p.grow(line.end)
+                }
+                return
+            },
+            .Html => {
+                if n.n >= 6 && c.blank(b) { break }
+                p.push_line(id, Line { from: c.at, to: line.to, end: line.end })
+                p.grow(line.end)
+                if html_end(b, n.n, c.at, line.to) { p.close_last(text, mut doc) }
+                return
+            },
+            _ => break,
+        }
+        matched = i
+    }
+
+    let tip = p.tip()
+    let leaf = p.nodes[tip].kind == .Paragraph || p.nodes[tip].kind == .Table
+    let whole = matched + 1 == p.open.len() - (if leaf { 1 } else { 0 })
+    // Text goes on in its paragraph even without the markers of the blocks around that.
+    let lazy = !whole && p.nodes[tip].kind == .Paragraph
+    let opened = false
+
+    // Which blocks begin in this line.
+    while !c.blank(b) {
+        let kind = p.nodes[tip].kind
+        let indent = c.indent(b)
+        if indent >= 4 {
+            if kind != .Paragraph && kind != .Table {
+                let from = c.at
+                c.skip(b, 4)
+                p.open_new(text, matched, Node { kind: .Indented, from, to: line.end, a: p.lines.len(), b: p.lines.len() }, mut doc)
+                p.push_line(p.tip(), Line { from: c.at, to: line.to, end: line.end, pad: c.rest })
+                p.grow(line.end)
+                return
+            }
+            break
+        }
+        let depth = 0u64
+        for i in 1..=matched {
+            if holds(p.nodes[p.open[i]].kind) { depth += 1 }
+        }
+        // At its first character, for all that starts there.
+        let s = c
+        s.skip_all(b)
+        let mark = b[s.at]
+        // Most lines are text.
+        if is_letter(mark) || mark >= 128 { break }
+        if depth < p.options.depth && quote_start(b, c) is .Some(next) {
+            p.open_new(text, matched, Node { kind: .Quote, from: s.at, to: line.end }, mut doc)
+            c = next
+            matched = p.open.len() - 1
+            whole = true
+            lazy = false
+            tip = p.tip()
+            opened = true
+            continue
+        }
+        if mark == '#' && heading_start(b, s, line.end) is .Some(h) {
+            let a = p.lines.len()
+            p.close_after(text, matched, false, mut doc)
+            p.lines.push(h.1)
+            let _ = p.add(Node { kind: .Heading, from: s.at, to: line.end, a, b: a + 1, n: h.0 })
+            p.grow(line.end)
+            return
+        }
+        if fence_start(b, s) is .Some(f) {
+            let a = p.lines.len()
+            p.open_new(text, matched, Node { kind: .Fenced, from: s.at, to: line.end, a, b: a, n: indent, mark, fence: f.0, info_from: f.1, info_to: f.2 }, mut doc)
+            p.grow(line.end)
+            return
+        }
+        if mark == '<' {
+            let k = html_start(text, s.at, line.to, kind != .Paragraph && kind != .Table)
+            if k > 0 {
+                let a = p.lines.len()
+                p.open_new(text, matched, Node { kind: .Html, from: c.at, to: line.end, a, b: a, n: k }, mut doc)
+                p.push_line(p.tip(), Line { from: c.at, to: line.to, end: line.end })
+                p.grow(line.end)
+                if html_end(b, k, c.at, line.to) { p.close_last(text, mut doc) }
+                return
+            }
+        }
+        if whole && kind == .Paragraph {
+            let level = underline_level(b, s)
+            if level > 0 {
+                let n = p.nodes[tip]
+                n.a += take_definitions(text, p.lines[n.a..n.b], mut p.refs, mut doc, mut n.refs, true)
+                if n.a < n.b {
+                    p.nodes[tip] = Node { kind: .Heading, from: p.lines[n.a].from, to: line.end, n: level, ..n }
+                    p.open.truncate(p.open.len() - 1)
+                    p.grow(line.end)
+                    return
+                }
+                p.nodes[tip].kind = .Gone
+                p.open.truncate(p.open.len() - 1)
+                matched = p.open.len() - 1
+                tip = p.tip()
+            }
+        }
+        if whole && p.options.tables && p.nodes[tip].kind == .Paragraph && p.may_be_table(text, tip) {
+            let from = p.aligns.len()
+            if read_aligns(b, s.at, line.to, mut p.aligns) {
+                match p.make_table(text, tip, from, line.end, mut doc) {
+                    .Made => return,
+                    .Emptied => {
+                        p.nodes[tip].kind = .Gone
+                        p.open.truncate(p.open.len() - 1)
+                        matched = p.open.len() - 1
+                        tip = p.tip()
+                    },
+                    .Not => {},
+                }
+            }
+            p.aligns.truncate(from)
+        }
+        if is_rule(b, s) {
+            p.add_line(text, matched, Node { kind: .Rule, from: s.at, to: line.end }, line.end, mut doc)
+            return
+        }
+        if depth >= p.options.depth { break }
+        let .Some(m) = marker_start(b, c) else { break }
+        let list = p.nodes[p.open[matched]]
+        let in_list = list.kind == .List
+        let same = in_list && list.ordered == m.ordered && list.mark == m.mark
+        // Only a list that starts at 1 and has text can follow a line of text.
+        if p.nodes[tip].kind == .Paragraph && !in_list && (m.bare || (m.ordered && m.start != 1)) { break }
+        if depth + (if in_list { 1 } else { 2 }) > p.options.depth { break }
+        p.close_after(text, matched, same, mut doc)
+        if !same {
+            let id = p.add(Node { kind: .List, from: m.from, to: line.end, n: m.start, mark: m.mark, ordered: m.ordered })
+            p.open.push(id)
+        }
+        let id = p.add(Node { kind: .Item, from: m.from, to: line.end, n: m.pad })
+        p.open.push(id)
+        c = m.next
+        matched = p.open.len() - 1
+        whole = true
+        lazy = false
+        tip = id
+        opened = true
+    }
+
+    // What is left of the line.
+    if c.blank(b) {
+        let closed = if matched + 1 < p.open.len() { p.tip() } else { 0 }
+        p.close_after(text, matched, true, mut doc)
+        if opened { return }
+        if closed > 0 { p.nodes[closed].blank = true }
+        let keep = std.num.min(matched + 1, p.open.len())
+        // Also for a block that is closed already, such as a heading.
+        let last = p.nodes[p.open[keep - 1]].last
+        if last > 0 { p.nodes[last].blank = true }
+        p.mark_blank(keep)
+        return
+    }
+    let kind = p.nodes[tip].kind
+    let header = whole && c.indent(b) < 4
+    c.skip_all(b)
+    let rest = Line { from: c.at, to: line.to, end: line.end }
+    if !opened && (lazy || (whole && (kind == .Paragraph || kind == .Table))) {
+        if kind == .Paragraph {
+            p.push_line(tip, rest)
+            p.nodes[tip].header = header
+        } else {
+            p.push_row(b, tip, rest)
+        }
+        p.grow(line.end)
+        return
+    }
+    let a = p.lines.len()
+    p.open_new(text, matched, Node { kind: .Paragraph, from: c.at, to: line.end, a, b: a }, mut doc)
+    p.push_line(p.tip(), rest)
+    p.grow(line.end)
+}
+
+priv fn Blocks.push_line(mut p: Blocks, id: u64, line: Line) {
+    p.lines.push(line)
+    p.nodes[id].b = p.lines.len()
+}
+
+/// Notes an empty line after the open blocks before place `to`. It doesn't matter to quotes, whose
+/// marker would be in the line if it was theirs.
+priv fn Blocks.mark_blank(mut p: Blocks, to: u64) {
+    for i in 1..to {
+        let id = p.open[i]
+        if p.nodes[id].kind != .Quote { p.nodes[id].blank = true }
+    }
+}

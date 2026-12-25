@@ -1,0 +1,227 @@
+/// What the keys do on a page: where the caret may stand, and how Return, Backspace and Tab go by
+/// what a line is.
+namespace markdown
+
+/// The way that a key took the caret.
+@derive(Copy, Eq)
+enum Way { None, Left, Right, Up, Down }
+
+/// Whether the line break at the end of the line at `at` is one that shows.
+fn Plan.raw_at(p: Plan, at: u64) -> bool {
+    for r in p.raw { if r.from <= at && at <= r.to { return true } }
+    false
+}
+
+/// The empty line at `at` that only sets blocks apart.
+fn Plan.gap_at(p: Plan, at: u64) -> Option<Blank> {
+    let (lo, hi) = (0u64, p.blanks.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.blanks[mid].to < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.blanks.len() && p.blanks[lo].gap && p.blanks[lo].at <= at { .Some(p.blanks[lo]) } else { .None }
+}
+
+/// Where the caret goes instead of `at`: a line that only parts two blocks, the one after the last,
+/// or a list item's marker. `went` is the way that it came there.
+fn Plan.settle(p: Plan, text: str, at: u64, went: Way) -> u64 {
+    let at = at
+    for _ in 0..p.markers.len() + p.blanks.len() + 1 {
+        let inside: Option<Stretch> = .None
+        for m in p.markers { if m.from <= at && at < m.to { inside = .Some(m) } }
+        if inside is .Some(m) {
+            if went != .Left || m.from == 0 { return m.to }
+            at = m.from - 1
+            continue
+        }
+        if at == text.len && text.ends_with("\n") { at = text.len - 1 }
+        let .Some(gap) = p.gap_at(at) else { return at }
+        if went != .Right || gap.to + 1 >= text.len { return gap.at.saturating_sub(1) }
+        at = gap.to + 1
+    }
+    at
+}
+
+fn Plan.link_at(p: Plan, at: u64) -> Option<u64> {
+    for i in 0..p.links.len() { if p.links[i].from <= at && at < p.links[i].to { return .Some(i) } }
+    .None
+}
+
+/// The table that `at` is in.
+fn Plan.table_at(p: Plan, at: u64) -> Option<(u64, u64)> {
+    for d in p.drawn { if d.table && d.from <= at && at <= d.to { return .Some((d.from, d.to)) } }
+    .None
+}
+
+/// Where the caret goes from a block on its way up or down.
+fn Plan.beside(p: Plan, text: str, from: u64, to: u64, down: bool) -> Option<u64> {
+    if down { return .Some(p.settle(text, std.num.min(to + 1, text.len), .Right)) }
+    if from == 0 { return .None }
+    let at = p.settle(text, from - 1, .None)
+    if at < from { .Some(at) } else { .None }
+}
+
+/// Where the caret goes in a drawn block, if that is the line below or above `at`.
+fn Plan.enter_drawn(p: Plan, text: str, at: u64, down: bool) -> Option<u64> {
+    let start = line_start(text, at)
+    if !down && start == 0 { return .None }
+    let near = if down { line_end(text, at) + 1 } else { start - 1 }
+    for d in p.drawn {
+        if !(d.from <= near && near <= d.to) || d.from <= at && at <= d.to { continue }
+        return .Some(if down { near } else { line_start(text, d.to) })
+    }
+    .None
+}
+
+/// Whether it is text with nothing that takes a line of its own.
+fn Plan.is_prose(p: Plan) -> bool { p.drawn.is_empty() && p.grounds.is_empty() && p.markers.is_empty() && p.rules.is_empty() }
+
+/// The marks that are left out while `selected` is, and what shows for them.
+fn Plan.hidden(p: Plan, selected: Option<(u64, u64)>) -> Vec<editor.Hidden> {
+    let out: Vec<editor.Hidden> = []
+    let to = 0u64
+    for m in p.marks {
+        if selected is .Some((a, b)) && a <= m.near_to && m.near_from <= b { continue }
+        let from = std.num.max(m.from, to)
+        if from >= m.to { continue }
+        out.push(editor.Hidden { from, to: m.to, shown: if m.bullet { "\u{2022}" } else if m.blank { " " } else { "" } })
+        to = m.to
+    }
+    out
+}
+
+/// Starts a paragraph at the caret, set apart from what is before and after it.
+priv fn new_paragraph(mut e: editor.Edit, soft: Vec<u64>) {
+    let text = e.text.all()
+    let (a, b) = e.range()
+    let line = line_start(text, a)
+    let start = a
+    while start > line && text.byte(start - 1) == 32 { start -= 1 }
+    let end = b
+    while end < text.len && text.byte(end) == 32 { end += 1 }
+    for s in soft { if s == end { end += 1; break } }
+    let last = end == text.len
+    e.select(start, end)
+    e.insert(if last { "\n\n\n" } else { "\n\n" })
+    if last { e.set_caret(e.text.len() - 1) }
+}
+
+/// Whether there is nothing but these characters in a line.
+priv fn only(s: str, a: u8, b: u8) -> bool {
+    for i in 0..s.len { if s.byte(i) != a && s.byte(i) != b { return false } }
+    true
+}
+
+/// Return begins the next paragraph, or the next item in a list or line in a quote. In an empty one
+/// it goes up a level or ends the list. False if it only breaks the line.
+fn new_line(mut e: editor.Edit, p: Plan) -> bool {
+    let all = e.text.all()
+    let (a, b) = e.range()
+    let (from, to) = (line_start(all, a), line_end(all, a))
+    let text: view str = all[from..to]
+    let bare: view str = text.trim_start_view()
+    let front = all.starts_with("---\n") && !all[std.num.min(a, 4)..a].contains("\n---")
+    if p.raw_at(a) || front || bare.len == 0 || bare.starts_with("|") || bare.starts_with("```") || bare.starts_with("~~~") { return false }
+    if text.starts_with(">") {
+        if !only(text, '>', 32) || a != b {
+            e.insert("\n>\n> ")
+            return true
+        }
+        // The empty line above it in the quote goes too.
+        let above = line_start(all, from.saturating_sub(1))
+        let empty = only(all[above..from.saturating_sub(1)], '>', 32)
+        e.group() { mut e =>
+            e.select((if empty { above } else { from }).saturating_sub(1), to)
+            e.insert("")
+            new_paragraph(mut e, [])
+        }
+        return true
+    }
+    let m = Lister { at: 0, len: 0, end: 0 }
+    if marker_in(text) is .Some(found) { m = found }
+    if m.len == 0 || a != b || a < from + m.end {
+        e.group() { mut e => new_paragraph(mut e, p.soft) }
+        return true
+    }
+    let rest: view str = text[m.end..]
+    let task = rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ")
+    if task { rest = rest[4..] }
+    if rest.trim_view().len == 0 {
+        if m.at > 0 { return indent(mut e, true) }
+        e.group() { mut e =>
+            e.select(from.saturating_sub(1), to)
+            e.insert("")
+            new_paragraph(mut e, [])
+        }
+        return true
+    }
+    let mark: view str = text[m.at..m.at + m.len]
+    let next = copied(mark)
+    if m.len > 1 { next = "${(std.text.parse_u64(mark[..m.len - 1]) ?? 0) + 1}${mark[m.len - 1..]}" }
+    e.insert("\n${text[..m.at]}$next${text[m.at + m.len..m.end]}${if task { "[ ] " } else { "" }}")
+    true
+}
+
+/// Deletes backwards what doesn't show as a character: the marker of a list item, or what parts two
+/// paragraphs.
+fn delete_back(mut e: editor.Edit, p: Plan) -> bool {
+    let (a, b) = e.range()
+    if a != b || p.raw_at(a) { return false }
+    let text = e.text.all()
+    let (from, to) = (line_start(text, a), line_end(text, a))
+    if marker_in(text[from..to]) is .Some(m) {
+        let body = from + m.end
+        let task = false
+        for t in p.tasks { if t.from == body { task = true } }
+        if a != body + if task { 4u64 } else { 0 } { return false }
+        if m.at > 0 { return indent(mut e, true) }
+        let apart = from > 0 && text[line_start(text, from - 1)..from].trim_view().len > 0
+        e.select(from, a)
+        e.insert(if apart { "\n" } else { "" })
+        return true
+    }
+    let before = a
+    let breaks = 0u64
+    let two = false
+    while before > 0 && (text.byte(before - 1) == 32 || text.byte(before - 1) == 10) {
+        before -= 1
+        if text.byte(before) == 10 { breaks += 1 } else { breaks = 0 }
+        if breaks >= 2 { two = true }
+    }
+    if a != from || before == 0 || !two { return false }
+    if p.raw_at(before) {
+        if from != to && p.table_at(before) is .None { return false }
+        e.set_caret(before)
+    } else {
+        e.select(before, a)
+        e.insert("")
+    }
+    true
+}
+
+/// Moves the list item at the caret in or out by a level.
+fn indent(mut e: editor.Edit, out: bool) -> bool {
+    let text = e.text.all()
+    let (a, b) = e.range()
+    let (from, to) = (line_start(text, a), line_end(text, a))
+    let .Some(m) = marker_in(text[from..to]) else { return false }
+    if b > to { return false }
+    let wide = m.len + 1
+    if out {
+        let less = std.num.min(wide, m.at)
+        if less == 0 { return true }
+        let to = editor.Caret.over(std.num.max(a.saturating_sub(less), from), std.num.max(b.saturating_sub(less), from))
+        e.change([editor.Change { from, to: from + less, with: "" }], .Some(editor.Carets { all: [to] }))
+    } else {
+        e.change([editor.Change { from, to: from, with: std.text.repeat(" ", wide) }], .Some(editor.Carets { all: [editor.Caret.over(a + wide, b + wide)] }))
+    }
+    true
+}
+
+/// Ticks the box at `at`, or unticks it, and leaves the caret where it is.
+fn toggle(mut e: editor.Edit, at: u64) -> bool {
+    let c = e.text.byte(at + 1) ?? 0
+    if e.locked || !(c == ' ' || c == 'x' || c == 'X') { return false }
+    e.change([editor.Change { from: at + 1, to: at + 2, with: if c == ' ' { "x" } else { " " } }], .Some(e.carets().to_owned()))
+    true
+}

@@ -1,0 +1,202 @@
+/// Reading the start of a line: how far it is indented, and what begins there.
+namespace markdown
+
+/// A line, or what is left of it after the markers of the blocks it is in.
+@derive(Copy)
+struct Line {
+    from: u64
+    /// Where its text ends.
+    to: u64
+    /// Where the next line starts.
+    end: u64
+    /// How many columns of a tab before `from` still belong to it.
+    pad: u64 = 0
+}
+
+/// A place in a line that knows its column, because tabs reach to the next multiple of four.
+@derive(Copy)
+struct Cursor {
+    at: u64
+    to: u64
+    col: u64 = 0
+    /// Columns that are left of the tab before `at`.
+    rest: u64 = 0
+}
+
+fn Cursor.blank(c: Cursor, b: [u8]) -> bool { blank_in(b, c.at, c.to) }
+
+/// How many columns of blank space come next.
+fn Cursor.indent(c: Cursor, b: [u8]) -> u64 {
+    let (n, col, i) = (c.rest, c.col + c.rest, c.at)
+    while i < c.to {
+        if b[i] == 32 {
+            n += 1
+            col += 1
+        } else if b[i] == 9 {
+            let next = (col & ~3u64) + 4
+            n += next - col
+            col = next
+        } else {
+            break
+        }
+        i += 1
+    }
+    n
+}
+
+/// Goes over at most `most` columns of blank space.
+fn Cursor.skip(mut c: Cursor, b: [u8], most: u64) {
+    let left = most
+    while left > 0 {
+        if c.rest > 0 {
+            let take = std.num.min(c.rest, left)
+            c.rest -= take
+            c.col += take
+            left -= take
+            continue
+        }
+        if c.at >= c.to { return }
+        if b[c.at] == 32 {
+            c.at += 1
+            c.col += 1
+            left -= 1
+        } else if b[c.at] == 9 {
+            let width = 4 - (c.col & 3)
+            c.at += 1
+            let take = std.num.min(width, left)
+            c.col += take
+            c.rest = width - take
+            left -= take
+        } else {
+            return
+        }
+    }
+}
+
+/// Goes over all blank space.
+fn Cursor.skip_all(mut c: Cursor, b: [u8]) {
+    c.col += c.rest
+    c.rest = 0
+    while c.at < c.to && is_gap(b[c.at]) {
+        c.col = if b[c.at] == 9 { (c.col & ~3u64) + 4 } else { c.col + 1 }
+        c.at += 1
+    }
+}
+
+fn Cursor.step(mut c: Cursor, n: u64) {
+    c.at += n
+    c.col += n
+}
+
+/// After the marker of a quote.
+fn quote_start(b: [u8], at: Cursor) -> Option<Cursor> {
+    let c = at
+    c.skip_all(b)
+    if c.at >= c.to || b[c.at] != '>' { return .None }
+    c.step(1)
+    c.skip(b, 1)
+    .Some(c)
+}
+
+/// Whether a line draws a rule. `c` is at its first character.
+fn is_rule(b: [u8], c: Cursor) -> bool {
+    let mark = b[c.at]
+    if mark != '*' && mark != '-' && mark != '_' { return false }
+    let n = 0u64
+    for i in c.at..c.to {
+        if b[i] == mark { n += 1 } else if !is_gap(b[i]) { return false }
+    }
+    n >= 3
+}
+
+/// A heading that starts with `#`: its level and its text. `c` is at its first character.
+fn heading_start(b: [u8], c: Cursor, end: u64) -> Option<(u64, Line)> {
+    let level = 0u64
+    while c.at + level < c.to && b[c.at + level] == '#' { level += 1 }
+    if level == 0 || level > 6 { return .None }
+    let at = c.at + level
+    if at < c.to && !is_gap(b[at]) { return .None }
+    let (from, to) = trimmed(b, at, c.to)
+    let tail = to
+    while tail > from && b[tail - 1] == '#' { tail -= 1 }
+    if tail < to && (tail == from || is_gap(b[tail - 1])) { to = trimmed(b, from, tail).1 }
+    .Some((level, Line { from, to, end }))
+}
+
+/// The level of the heading that a line of `=` or `-` makes of the text above, or 0.
+fn underline_level(b: [u8], c: Cursor) -> u64 {
+    let mark = b[c.at]
+    if mark != '=' && mark != '-' { return 0 }
+    let i = c.at
+    while i < c.to && b[i] == mark { i += 1 }
+    if !blank_in(b, i, c.to) { 0 } else if mark == '=' { 1 } else { 2 }
+}
+
+/// The length of the fence at `c`, and the words after it.
+fn fence_start(b: [u8], c: Cursor) -> Option<(u64, u64, u64)> {
+    let mark = b[c.at]
+    if mark != '`' && mark != '~' { return .None }
+    let n = 0u64
+    while c.at + n < c.to && b[c.at + n] == mark { n += 1 }
+    if n < 3 { return .None }
+    let (from, to) = trimmed(b, c.at + n, c.to)
+    if mark == '`' {
+        for i in from..to { if b[i] == mark { return .None } }
+    }
+    .Some((n, from, to))
+}
+
+/// Whether a line ends a block of code that has a fence of `n` times `mark`.
+fn fence_end(b: [u8], at: Cursor, mark: u8, n: u64) -> bool {
+    if at.indent(b) > 3 { return false }
+    let c = at
+    c.skip_all(b)
+    let k = c.at
+    while k < c.to && b[k] == mark { k += 1 }
+    k - c.at >= n && blank_in(b, k, c.to)
+}
+
+/// The marker of an item of a list.
+@derive(Copy)
+struct ListMarker {
+    ordered: bool
+    start: u64
+    /// The character of a bullet, or the one after a number.
+    mark: u8
+    from: u64
+    /// How many columns what belongs to the item is indented.
+    pad: u64
+    /// There is nothing after it.
+    bare: bool
+    next: Cursor
+}
+
+fn marker_start(b: [u8], at: Cursor) -> Option<ListMarker> {
+    let indent = at.indent(b)
+    let c = at
+    c.skip_all(b)
+    let from = c.at
+    let mark = b[from]
+    let (ordered, start, width) = (false, 0u64, 1u64)
+    if is_digit(mark) {
+        let n = 0u64
+        while c.at + n < c.to && n < 9 && is_digit(b[c.at + n]) {
+            start = start * 10 + (b[c.at + n] - '0').to_u64()
+            n += 1
+        }
+        if c.at + n >= c.to { return .None }
+        mark = b[c.at + n]
+        if mark != '.' && mark != ')' { return .None }
+        ordered = true
+        width = n + 1
+    } else if mark != '-' && mark != '+' && mark != '*' {
+        return .None
+    }
+    c.step(width)
+    let bare = c.blank(b)
+    if !bare && !is_gap(b[c.at]) { return .None }
+    let gap = c.indent(b)
+    if bare || gap >= 5 { gap = 1 }
+    if !bare { c.skip(b, gap) }
+    .Some(ListMarker { ordered, start, mark, from, pad: indent + width + gap, bare, next: c })
+}
