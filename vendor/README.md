@@ -1,6 +1,6 @@
 # Copies of Blood's packages
 
-`ui` and what goes with it, from Blood 0.0.22 (`pkg/ui`, `pkg/ui/*` and `pkg/vt`), under the [MIT licence](LICENSE).
+`ui` and what goes with it, from Blood 0.0.23 (`pkg/ui`, `pkg/ui/*` and `pkg/vt`), under the [MIT licence](LICENSE).
 Tests and what is for other systems than macOS are left out. A copy of `ui` has to come with all of
 `ui.*`, and so with `vt`, which uses one of them.
 
