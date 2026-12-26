@@ -91,7 +91,7 @@ impl State {
             any = true;
             match shown {
                 Ok((shown, diffs)) => {
-                    self.commit = Some(shown);
+                    self.keep_commits_still(|s| s.commit = Some(shown));
                     self.commit_diffs = Rc::new(diffs);
                     self.fill_diff();
                 }

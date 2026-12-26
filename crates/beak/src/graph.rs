@@ -1,11 +1,16 @@
-//! The last commits, and how their lines run.
+//! The last commits, how their lines run, and the files of the one that is open.
 use repo::git::{Commit, RefKind};
 use rune::text;
-use rune::{Color, Cursor, El, GrowthSpec, Path, ScrollSpec, Shape, Tx, canvas_with, col, row};
+use rune::{
+    Color, Cursor, El, GrowthSpec, Path, ScrollPos, ScrollSpec, Shape, Tx, canvas_with, col, icon,
+    row,
+};
 use rune_kit::Kit;
 
-use crate::State;
+use crate::sidebar::badge;
+use crate::source::Shown;
 use crate::theme::{ADDED, BG, MODIFIED, MUTED, RENAMED, TEXT, hex};
+use crate::{State, icons};
 
 const ROW_H: f32 = 24.0;
 const LANE_W: f32 = 12.0;
@@ -152,15 +157,49 @@ fn curve(mut path: Path, a: [f32; 2], b: [f32; 2], width: f32) -> Path {
     path
 }
 
-fn draw(place: &Place, hollow: bool) -> El {
-    let place = place.clone();
+/// A row of the list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    Commit(usize),
+    /// A file of the commit that is open.
+    File(usize),
+}
+
+/// The row at `i`, with `files` of them below the commit `open`.
+fn row_at(i: usize, open: Option<(usize, usize)>) -> Row {
+    match open {
+        Some((at, files)) if i > at + files => Row::Commit(i - files),
+        Some((at, _)) if i > at => Row::File(i - at - 1),
+        _ => Row::Commit(i),
+    }
+}
+
+impl Place {
+    /// The lines that go on below it, for the rows between this commit and the next.
+    fn below(&self) -> Vec<Line> {
+        let mut lanes: Vec<_> = self.lines.iter().filter(|l| l.part != Part::Top).collect();
+        lanes.sort_by_key(|l| l.to);
+        lanes.dedup_by_key(|l| l.to);
+        let line = |l: &Line| Line {
+            from: l.to,
+            to: l.to,
+            part: Part::Whole,
+        };
+        lanes.into_iter().map(line).collect()
+    }
+}
+
+/// Draws `lines` through a row and, if given, the dot of a commit: its lane, and whether it is
+/// hollow.
+fn draw(lines: Vec<Line>, dot: Option<(usize, bool)>) -> El {
     let x = |lane: usize| lane.min(LANES - 1) as f32 * LANE_W + LANE_W / 2.0 + 0.5;
-    let shown = place.lines.iter().map(|l| l.from.max(l.to));
-    let widest = shown.max().unwrap_or(0).max(place.lane).min(LANES - 1);
+    let shown = lines.iter().map(|l| l.from.max(l.to));
+    let widest = shown.chain(dot.map(|d| d.0)).max().unwrap_or(0);
+    let widest = widest.min(LANES - 1);
     canvas_with(move |[_, h], _| {
         let middle = h / 2.0;
         let mut shape = Shape::new();
-        for l in &place.lines {
+        for l in &lines {
             let (top, bottom, own) = match l.part {
                 Part::Top => (0.0, middle, l.from),
                 Part::Bottom => (middle, h, l.to),
@@ -169,14 +208,17 @@ fn draw(place: &Place, hollow: bool) -> El {
             let path = curve(Path::new(), [x(l.from), top], [x(l.to), bottom], 1.5);
             shape = shape.fill_path(&path, color(own));
         }
+        let Some((lane, hollow)) = dot else {
+            return shape;
+        };
         let circle = |r: f32| {
             let point = |i: u8| {
                 let a = f32::from(i) / 24.0 * std::f32::consts::TAU;
-                [x(place.lane) + r * a.cos(), middle + r * a.sin()]
+                [x(lane) + r * a.cos(), middle + r * a.sin()]
             };
             Path::new().polygon((0..24).map(point).collect::<Vec<_>>())
         };
-        shape = shape.fill_path(&circle(4.0), color(place.lane));
+        shape = shape.fill_path(&circle(4.0), color(lane));
         if hollow {
             shape = shape.fill_path(&circle(2.25), hex(BG));
         }
@@ -223,6 +265,7 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
         .cursor(Cursor::Pointer)
         .role("option")
         .a11y_selected(on)
+        .expanded(on)
         .label(format!("{} by {}", c.subject, c.author))
         .help(format!(
             "{}\n{}\n{}",
@@ -231,7 +274,10 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
             &c.id[..10.min(c.id.len())]
         ))
         .on_press(move |s: &mut State, tx: &mut Tx| s.show_commit(&id, tx))
-        .child(draw(&graph.places[i], head))
+        .child(draw(
+            graph.places[i].lines.clone(),
+            Some((graph.places[i].lane, head)),
+        ))
         .child(
             text(c.subject.clone())
                 .font(k.ty.ui)
@@ -277,20 +323,109 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
     }
 }
 
+/// A file that the open commit `shown` changed, below that at `at`.
+fn file(s: &State, shown: &Shown, at: usize, i: usize, k: &Kit) -> El {
+    let c = &shown.changes[i];
+    let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
+    let (glyph, tint) = icons::for_path(&c.path);
+    let help = match &c.old_path {
+        Some(old) => format!("{old} \u{2192} {}", c.path),
+        None => c.path.clone(),
+    };
+    row()
+        .w_full()
+        .h(ROW_H)
+        .pl(4.0)
+        .pr(4.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
+        .hover(hex("#19283c59"))
+        .cursor(Cursor::Pointer)
+        .role("option")
+        .label(c.path.clone())
+        .help(help)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.show_commit_file(i, tx))
+        .child(draw(s.commits().places[at].below(), None))
+        .child(row().shrink_by(0.0).child(icon(glyph, 16.0).color(tint)))
+        .child(
+            text(name.to_owned())
+                .font(k.ty.ui)
+                .color(hex(TEXT))
+                .truncate()
+                .min_w(0.0)
+                .shrink_by(crate::LAST),
+        )
+        .child(
+            text(folder.to_owned())
+                .font(k.ty.small)
+                .color(hex(MUTED))
+                .truncate()
+                .min_w(0.0)
+                .shrink()
+                .grow(1.0),
+        )
+        .children(badge(Some(c.status), false, k))
+}
+
+impl State {
+    /// The commit whose files are listed below it, and its place among those listed.
+    fn open_commit(&self) -> Option<(usize, &Shown)> {
+        let shown = self.commit.as_ref()?;
+        // Of a file's history, that file goes without saying.
+        if self.history.is_some() && shown.more > 0 {
+            return None;
+        }
+        let at = self.commits().log.iter();
+        let at = at.clone().position(|c| c.id == shown.about.id)?;
+        Some((at, shown))
+    }
+
+    /// Where the rows of files are in the list, and how many.
+    fn file_rows(&self) -> Option<(usize, usize)> {
+        self.open_commit().map(|(at, c)| (at, c.changes.len()))
+    }
+
+    /// Does `f`, which may open or close a commit, and leaves the rows below where they are if the
+    /// ones that come or go are above what was clicked.
+    pub fn keep_commits_still(&mut self, f: impl FnOnce(&mut State)) {
+        let before = self.file_rows();
+        f(self);
+        if let (Some((old, files)), Some((new, _))) = (before, self.file_rows())
+            && old < new
+        {
+            let to = self.source.graph_at.get() - files as f32 * ROW_H;
+            self.source.graph_to = Some(to.max(0.0));
+        }
+    }
+}
+
 pub fn view(s: &State, k: &Kit) -> El {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let now = now.map_or(0, |t| t.as_secs() as i64);
     let kit = k.clone();
+    let open = s.file_rows();
     let rows = col()
         .key("commits")
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
-            s.commits().log.len(),
+            s.commits().log.len() + open.map_or(0, |(_, files)| files),
             ROW_H,
-            |s: &State, i| s.commits().log[i].id.as_str().into(),
-            move |s: &State, i| commit(s, i, now, &kit),
+            move |s: &State, i| match (row_at(i, open), s.open_commit()) {
+                (Row::Commit(i), _) => s.commits().log[i].id.as_str().into(),
+                (Row::File(i), Some((_, c))) => {
+                    format!("{}/{}", c.about.id, c.changes[i].path).into()
+                }
+                (Row::File(i), None) => format!("file-{i}").into(),
+            },
+            move |s: &State, i| match (row_at(i, open), s.open_commit()) {
+                (Row::Commit(i), _) => commit(s, i, now, &kit),
+                (Row::File(i), Some((at, c))) => file(s, c, at, i, &kit),
+                (Row::File(_), None) => row(),
+            },
         );
+    let scrolled = s.source.graph_at.clone();
     col()
         // The same for a file's history: Rune's painting fails a check if the key changes.
         .key("graph")
@@ -300,6 +435,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .chain_scroll_offset(move |at: ScrollPos| scrolled.set(at.offset[1].max(0.0)))
         .role("listbox")
         .label("Commits")
         .child(rows)
@@ -347,6 +483,26 @@ mod tests {
     fn a_line_of_commits_stays_in_its_lane() {
         let got = places(&log(&[("c", "b"), ("b", "a"), ("a", "")]));
         assert!(got.iter().all(|p| p.lane == 0));
+    }
+
+    #[test]
+    fn lists_files_below_their_commit() {
+        use Row::{Commit, File};
+        let rows = |open| (0..5).map(|i| row_at(i, open)).collect::<Vec<_>>();
+        assert_eq!(rows(None), [0, 1, 2, 3, 4].map(Commit));
+        assert_eq!(
+            rows(Some((1, 2))),
+            [Commit(0), Commit(1), File(0), File(1), Commit(2)]
+        );
+        assert_eq!(rows(Some((1, 0))), [0, 1, 2, 3, 4].map(Commit));
+    }
+
+    #[test]
+    fn lines_go_on_between_a_commit_and_the_next() {
+        let lanes = |p: &Place| p.below().iter().map(|l| l.from).collect::<Vec<_>>();
+        let got = places(&log(&[("m", "a b"), ("b", "r"), ("a", "r"), ("r", "")]));
+        let got: Vec<_> = got.iter().map(lanes).collect();
+        assert_eq!(got, [vec![0, 1], vec![0, 1], vec![0, 1], vec![]]);
     }
 
     #[test]

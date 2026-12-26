@@ -111,7 +111,8 @@ them out.
 ## Source control
 
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
-stage, unstage or discard it. Click a commit to see what it changed, and again to go back.
+stage, unstage or discard it. Click a commit to see what it changed, and again to go back. Its files are
+listed below it: click one to go to it.
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
 that file, also from before it was renamed. Each shows what it did to that file, and a button shows the

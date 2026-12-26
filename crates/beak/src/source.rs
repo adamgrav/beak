@@ -1,4 +1,5 @@
 //! Source control: the message, the staged and other changes, and the commits below them.
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -42,6 +43,9 @@ pub struct Source {
     /// The part of the height that the commits don't take.
     share: f32,
     pub graph_open: bool,
+    /// How far the commits are scrolled down, and where they are to be instead.
+    pub graph_at: Rc<Cell<f32>>,
+    pub graph_to: Option<f32>,
 }
 
 /// The last commit, while its message is in the field to be changed.
@@ -70,6 +74,8 @@ impl Default for Source {
             folder: None,
             share: 0.6,
             graph_open: true,
+            graph_at: Rc::default(),
+            graph_to: None,
         }
     }
 }
@@ -361,6 +367,11 @@ impl State {
             };
             Ok((shown, diffs))
         });
+    }
+
+    /// Scrolls to a file of the commit that shows.
+    pub fn show_commit_file(&mut self, file: usize, tx: &mut Tx) {
+        self.diff.scroll_to_file(file, tx);
     }
 
     pub fn close_commit(&mut self) {

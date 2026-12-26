@@ -711,6 +711,9 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.poll_windows(tx);
             let any = any | s.poll_updates(tx) | s.poll_pill(tx);
             s.stepping = false;
+            if let Some(y) = s.source.graph_to.take() {
+                tx.scroll_to_instant("graph", 0.0, y);
+            }
             s.poll_keeper(tx);
             let any = any | s.poll_blame() | s.caret.poll(tx);
             if any && let Some(then) = s.leaving.take() {
