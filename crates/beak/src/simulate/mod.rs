@@ -2,6 +2,7 @@
 //! every step that no text was lost. `just simulate` starts it.
 mod changes;
 mod tabs;
+mod updates;
 mod windows;
 
 use std::cell::RefCell;

@@ -7,8 +7,9 @@ use crate::carets::More;
 use crate::edit::{Ask, Then};
 use crate::entries::Entry;
 use crate::tabs::Act;
+use crate::update::Phase;
 use crate::windows::Note;
-use crate::{Screen, State, review, settings};
+use crate::{Screen, State, review, settings, update};
 
 struct Command {
     /// Empty for that of the app itself.
@@ -49,8 +50,11 @@ const FOR_OWNER: [&str; 9] = [
     "Copy Review Notes",
 ];
 const TERMINAL: &str = "Terminal";
+const DAILY: &str = "Look for Updates Once a Day";
+const RESTART: &str = "Restart to Update";
+pub const RESTART_KEYS: &str = "mod+shift+u";
 
-static COMMANDS: [Command; 72] = [
+static COMMANDS: [Command; 74] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Window", "mod+shift+n", |_, _| {
@@ -269,6 +273,8 @@ static COMMANDS: [Command; 72] = [
     command("Git", "Pull", "", |s, _| s.pull()),
     command("Git", "Push", "", |s, _| s.push()),
     command("", "Check for Updates\u{2026}", "", |s, _| s.show_updates()),
+    command("", DAILY, "", |s, _| s.set_daily(!update::is_daily())),
+    command("", RESTART, RESTART_KEYS, |s, _| s.restart_updated()),
     command("", "Install beak Command\u{2026}", "", |s, _| {
         s.install_command();
     }),
@@ -305,7 +311,9 @@ impl Command {
 /// What the palette offers: the place of each command, with its title and keys.
 pub fn listed() -> impl Iterator<Item = (usize, String, String)> {
     let all = COMMANDS.iter().enumerate();
-    all.filter(|(_, c)| c.title != PALETTE).map(|(i, c)| {
+    let ready = update::now() == Phase::Ready;
+    let all = all.filter(move |(_, c)| c.title != PALETTE && (ready || c.title != RESTART));
+    all.map(|(i, c)| {
         let title = c.title.trim_end_matches('\u{2026}');
         let title = if c.menu == "Git" {
             format!("Git: {title}")
@@ -356,9 +364,20 @@ pub fn symbols(keys: &str) -> String {
     parts.into_iter().map(part).collect()
 }
 
+/// Whether the menu offers to restart, and has the daily check ticked.
+pub fn menu_shows() -> (bool, bool) {
+    (update::now() == Phase::Ready, update::is_daily())
+}
+
 pub fn menu_items() -> impl Iterator<Item = MenuItem<State>> {
-    COMMANDS.iter().map(|c| {
+    let (ready, daily) = menu_shows();
+    COMMANDS.iter().map(move |c| {
         let item = MenuItem::with_action(c.title, |s: &mut State, tx: &mut Tx| c.run(s, tx));
+        let item = match c.title {
+            DAILY => item.checked(daily),
+            RESTART => item.enabled(ready),
+            _ => item,
+        };
         let item = if c.menu.is_empty() {
             item
         } else {

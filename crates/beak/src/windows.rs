@@ -157,6 +157,11 @@ fn wake(meant: impl Fn(&Window) -> bool, note: Option<Note>) -> bool {
     !wakers.is_empty()
 }
 
+/// Has all windows look at what they share.
+pub fn wake_all() {
+    wake(|_| true, None);
+}
+
 fn any(is: impl Fn(&Window) -> bool) -> bool {
     WINDOWS.with_borrow(|all| all.iter().any(is))
 }

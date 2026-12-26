@@ -124,6 +124,21 @@ pub static REPLACE: Icon = own(
     "replace",
     r#"<g stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M2.75 2.75h4v4h-4zM10 3.5h1.5a1 1 0 0 1 1 1V7M10.9 5.6l1.6 1.6 1.6-1.6"/><path fill="currentColor" d="M9.25 9.75h4v3.5h-4z"/></g>"#,
 );
+/// An arrow onto a line.
+pub static DOWNLOAD: Icon = own(
+    "download",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M8 2.75v7M5 7l3 3 3-3M3.25 13.25h9.5"/>"#,
+);
+/// A tick cut out of a disc.
+pub static DONE: Icon = own(
+    "done",
+    r#"<path fill="currentColor" fill-rule="evenodd" d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1M4.4 8.9l2.7 2.7 4.55-4.75-1.3-1.25-3.28 3.45L5.65 7.6z"/>"#,
+);
+/// An exclamation mark in a circle.
+pub static ALERT: Icon = own(
+    "alert",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M8 1.75a6.25 6.25 0 1 1 0 12.5 6.25 6.25 0 0 1 0-12.5M8 4.75v4M8 11.2v.05"/>"#,
+);
 /// An arrow turning back.
 pub static UNDO: Icon = own(
     "undo",
@@ -173,7 +188,7 @@ static SETTINGS: Icon = own(
     "file-settings",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M2 4.75h5.5M12.5 4.75H14M2 11.25h1.5M8.5 11.25H14"/><path fill="currentColor" d="M10 2.75a2 2 0 1 1 0 4 2 2 0 0 1 0-4M6 9.25a2 2 0 1 1 0 4 2 2 0 0 1 0-4"/>"#,
 );
-static TERMINAL: Icon = own(
+pub static TERMINAL: Icon = own(
     "file-terminal",
     r#"<path fill="currentColor" opacity=".25" d="M3.5 2h9A1.5 1.5 0 0 1 14 3.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-9A1.5 1.5 0 0 1 3.5 2"/><path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="m5 5.5 2.5 2.5L5 10.5M9 10.5h2"/>"#,
 );

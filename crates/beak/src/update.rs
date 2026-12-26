@@ -24,10 +24,9 @@ use rune_update::store::FileUpdateStore;
 use rune_update::transport::{Transport, UreqTransport};
 use rune_update::trust::{MacCertificate, MacTeamPolicy};
 
-use crate::edit::Ask;
 use crate::start::state_dir;
 use crate::theme::{MODIFIED, SEPARATOR, hex};
-use crate::{State, kept, terminal};
+use crate::{State, commands, kept, terminal, windows};
 
 pub const RELEASES: &str = "https://github.com/adamgrav/beak/releases";
 const ID: &str = "io.github.adamgrav.Beak";
@@ -36,10 +35,8 @@ const TARGET: &str = "darwin-aarch64";
 const LARGEST: u64 = 512 * 1024 * 1024;
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
-pub const BUILT_HERE: &str =
-    "This copy was not downloaded as a release, so it can\u{2019}t replace itself.";
-const NO_PLACE: &str = "Beak can\u{2019}t replace itself where it is. Move it to the Applications \
-                        folder, or download the new version.";
+const BUILT_HERE: &str = "This copy was built by hand, so it can\u{2019}t update itself";
+const NO_PLACE: &str = "Move Beak to the Applications folder to update it";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Phase {
@@ -59,6 +56,8 @@ pub enum Phase {
     /// The new version has to be installed by hand, for this reason.
     ByHand(&'static str),
     Failed(String),
+    /// This is the new version, started by the one before.
+    Updated,
 }
 
 enum Event {
@@ -90,11 +89,26 @@ fn set(phase: Phase) {
         u.phase = phase;
         u.changes += 1;
     });
+    windows::wake_all();
 }
 
-/// What there is to say, and the version that it is about.
-pub fn now() -> (Phase, String) {
-    UPDATES.with_borrow(|u| (u.phase.clone(), u.version.clone()))
+/// Forgets what needs no answer once it was seen.
+pub fn settle() {
+    match now() {
+        Phase::Busy(_) => set(Phase::Ready),
+        Phase::Current | Phase::Updated | Phase::ByHand(_) | Phase::Failed(_) => set(Phase::Idle),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+pub fn pretend(phase: Phase) {
+    set(phase);
+}
+
+/// What there is to say.
+pub fn now() -> Phase {
+    UPDATES.with_borrow(|u| u.phase.clone())
 }
 
 /// Tells the windows from another thread.
@@ -300,6 +314,11 @@ pub fn replace_if_asked() {
     std::process::exit(macos::run_supervisor(&a, &Default::default(), None));
 }
 
+/// Names the version that was put in place of this one, until that has started.
+fn updated_file() -> Option<PathBuf> {
+    Some(state_dir()?.join("updated"))
+}
+
 /// Says when it last looked by itself. It is there only if that is turned on.
 fn daily_file() -> Option<PathBuf> {
     Some(state_dir()?.join("daily-check"))
@@ -329,15 +348,14 @@ fn is_due(last: u64, now: u64) -> bool {
 
 impl State {
     pub fn show_updates(&mut self) {
-        let (phase, _) = now();
         if matches!(
-            phase,
-            Phase::Idle | Phase::Current | Phase::ByHand(_) | Phase::Failed(_)
+            now(),
+            Phase::Idle | Phase::Current | Phase::Updated | Phase::ByHand(_) | Phase::Failed(_)
         ) {
             self.check_for_update(false);
         }
         UPDATES.with_borrow_mut(|u| u.quiet = false);
-        self.edits.ask = Some(Ask::Update);
+        self.pill.open = true;
     }
 
     fn check_for_update(&mut self, quiet: bool) {
@@ -361,12 +379,14 @@ impl State {
         if let Err(e) = done {
             self.notice("Couldn\u{2019}t keep this setting", e.to_string());
         }
+        // For the tick in the menu of every window.
+        set(now());
     }
 
     /// Looks for a new version if it is time to.
     pub fn check_daily(&mut self) {
-        let idle = matches!(now().0, Phase::Idle | Phase::Current | Phase::Failed(_));
-        if idle && last_daily().is_some_and(|last| is_due(last, kept::now())) {
+        let idle = matches!(now(), Phase::Idle | Phase::Current | Phase::Failed(_));
+        if idle && !self.pill.open && last_daily().is_some_and(|last| is_due(last, kept::now())) {
             // Noted first: if it fails, tomorrow is soon enough.
             if note_daily(kept::now()).is_ok() {
                 self.check_for_update(true);
@@ -392,19 +412,28 @@ impl State {
         });
     }
 
-    /// Restarts with the new version, unless something is running that would end, and that was not
-    /// said yet.
+    /// Restarts with the new version, unless something is running that would end. That is said first.
     pub fn restart_updated(&mut self) {
-        let warned = matches!(now().0, Phase::Busy(_));
+        if now() != Phase::Ready {
+            return;
+        }
+        self.pill.open = true;
         let running = terminal::running();
-        if !running.is_empty() && !warned {
+        if running.is_empty() {
+            self.restart_anyway();
+        } else {
             set(Phase::Busy(running));
+        }
+    }
+
+    pub fn restart_anyway(&mut self) {
+        if !matches!(now(), Phase::Ready | Phase::Busy(_)) {
             return;
         }
         let (Some(waker), Some(handle)) = (self.waker.clone(), self.handle.get()) else {
+            set(Phase::Failed("Quit Beak and open it again.".to_owned()));
             return;
         };
-        self.edits.ask = None;
         set(Phase::Restarting);
         let teller = teller(waker);
         // Any window may still ask about something, and be told not to go on.
@@ -445,19 +474,51 @@ impl State {
             }
         }
         let changes = UPDATES.with_borrow(|u| u.changes);
-        std::mem::replace(&mut self.updates_seen, changes) != changes
+        let news = std::mem::replace(&mut self.updates_seen, changes) != changes;
+        if news {
+            self.update_menu();
+        }
+        news
+    }
+
+    fn update_menu(&mut self) {
+        let shows = commands::menu_shows();
+        if self.menu_shows != shows
+            && let Some(handle) = self.handle.get()
+            && handle.set_menu(commands::menu_items()).is_ok()
+        {
+            self.menu_shows = shows;
+        }
     }
 
     /// Hands over to the new version, which waits until this one is gone.
     fn replace_app(&mut self, tx: &mut Tx) {
         let app = UPDATES.with_borrow(|u| u.app.clone());
         match app.map_or(Err("It is gone.".to_owned()), |app| app.install()) {
-            Ok(()) => tx.quit(),
+            Ok(()) => {
+                let version = UPDATES.with_borrow(|u| u.version.clone());
+                // Without this, the new version only says nothing.
+                let _ = updated_file().map(|file| fs::write(file, version));
+                tx.quit();
+            }
             Err(e) => {
                 tx.cancel_quit();
                 set(Phase::Failed(e));
-                self.edits.ask = Some(Ask::Update);
+                self.pill.open = true;
             }
+        }
+    }
+
+    /// Says so if this is the first start of a new version.
+    pub fn tell_updated(&mut self) {
+        let Some(file) = updated_file() else {
+            return;
+        };
+        let version = fs::read_to_string(&file);
+        let _ = fs::remove_file(file);
+        if version.is_ok_and(|v| v == VERSION) {
+            set(Phase::Updated);
+            self.pill.open = true;
         }
     }
 
@@ -475,10 +536,9 @@ impl State {
 
 /// In the title bar while there is something to do, for whoever has not asked.
 pub fn button(k: &Kit) -> Option<El> {
-    let (phase, version) = now();
-    let label = match phase {
-        Phase::Available => format!("Beak {version} is available"),
-        Phase::Loading(percent) => format!("Beak {version}: {percent}%"),
+    let label = match now() {
+        Phase::Available => "Update available".to_owned(),
+        Phase::Loading(percent) => format!("Downloading {percent}%"),
         Phase::Ready | Phase::Busy(_) => "Restart to update".to_owned(),
         _ => return None,
     };
@@ -493,7 +553,13 @@ pub fn button(k: &Kit) -> Option<El> {
         .cursor(Cursor::Pointer)
         .role("button")
         .label(label.clone())
-        .on_press(|s: &mut State, _: &mut Tx| s.show_updates())
+        .on_press(|s: &mut State, _: &mut Tx| {
+            if now() == Phase::Ready {
+                s.restart_updated();
+            } else {
+                s.show_updates();
+            }
+        })
         .child(text(label).font(k.ty.ui).color(hex(MODIFIED)));
     Some(button)
 }

@@ -246,12 +246,14 @@ does ask, as that is for good. Terminals don't come back.
 
 ## Updating
 
-"Check for Updates" in the Beak menu asks GitHub for the last release. If there is a newer one, you
-choose when to download it and when to restart. Windows and unsaved text come back, but programs in
-terminals end, so Beak asks first if any are running.
+"Check for Updates" in the Beak menu asks GitHub for the last release. What it finds shows at the bottom
+right of the window, where you choose when to download it and when to restart. Dismiss it, and the title
+bar still says that there is an update. Once it is downloaded, "Restart to update" there or Cmd-Shift-U
+restarts Beak. Windows and unsaved text come back, but programs in terminals end, so Beak asks first if
+any are running.
 
-Beak looks by itself only if you tick "Look for updates once a day" there. It then says in the title
-bar that there is a new version, and nothing more.
+Beak looks by itself only if you tick "Look for Updates Once a Day" in the Beak menu. It then says in the
+title bar that there is an update, and nothing more.
 
 An update has to be signed by Beak's developer, or it is not used. A copy that you built yourself does
 not replace itself: pull and run `just install` again.

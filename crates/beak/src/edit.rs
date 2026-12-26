@@ -10,8 +10,7 @@ use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 use crate::entries;
 use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
-use crate::theme::{BG, MODIFIED, MUTED, SEPARATOR, TEXT, hex};
-use crate::update::{self, Phase};
+use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
 use crate::{Screen, State, icons};
 
@@ -43,8 +42,6 @@ pub enum Ask {
     Discard(Op),
     Replace(Replace),
     Notice(&'static str, String),
-    /// How far updating has come.
-    Update,
 }
 
 /// What to do once a question is settled.
@@ -444,120 +441,6 @@ pub fn some(paths: &[String]) -> String {
     out
 }
 
-/// What there is to say and do about updating Beak.
-fn update_dialog(buttons: El, k: &Kit) -> (&'static str, String, El) {
-    let button = |label: &str, variant, run: fn(&mut State, &mut Tx)| {
-        Button::new(label).variant(variant).on_press(run).build(k)
-    };
-    let close = |label| {
-        button(label, ButtonVariant::Neutral, |s, tx| {
-            s.edits.ask = None;
-            s.focus_editor(tx);
-        })
-    };
-    let releases = || {
-        button("Open Releases", ButtonVariant::Submit, |s, tx| {
-            s.edits.ask = None;
-            if let Err(e) = tx.open_url(update::RELEASES) {
-                s.notice("Couldn\u{2019}t open the page", e.to_string());
-            }
-        })
-    };
-    let restart = |label, variant| button(label, variant, |s, _| s.restart_updated());
-    let (phase, version) = update::now();
-    let (title, message, buttons) = match phase {
-        Phase::Idle | Phase::Checking => (
-            "Looking for updates\u{2026}",
-            "Asking GitHub for the last release.".to_owned(),
-            buttons.child(close("Close")),
-        ),
-        Phase::Current => (
-            "Beak is up to date",
-            format!("{} is the last version.", env!("CARGO_PKG_VERSION")),
-            buttons.child(close("Close")),
-        ),
-        Phase::Available => (
-            "There is a new version",
-            format!(
-                "Beak {version} is available. This is {}. You choose when to restart after it is \
-                 downloaded.",
-                env!("CARGO_PKG_VERSION")
-            ),
-            buttons.child(close("Later")).child(button(
-                "Download",
-                ButtonVariant::Submit,
-                |s, _| {
-                    s.load_update();
-                },
-            )),
-        ),
-        Phase::Loading(percent) => (
-            "Downloading\u{2026}",
-            match percent {
-                100.. => format!("Checking Beak {version}."),
-                _ => format!("{percent}% of Beak {version} is here. You can go on working."),
-            },
-            buttons.child(close("Close")),
-        ),
-        Phase::Ready | Phase::Restarting => (
-            "Ready to update",
-            format!("Beak restarts as {version}. Your windows and unsaved text come back."),
-            buttons
-                .child(close("Later"))
-                .child(restart("Restart", ButtonVariant::Submit)),
-        ),
-        Phase::Busy(programs) => (
-            "Stop what is running?",
-            format!(
-                "These run in a terminal, and end when Beak restarts:\n{}",
-                some(&programs)
-            ),
-            buttons
-                .child(close("Later"))
-                .child(restart("Stop and Restart", ButtonVariant::Danger)),
-        ),
-        Phase::ByHand(why) => (
-            "Beak can\u{2019}t update itself",
-            why.to_owned(),
-            buttons.child(close("Close")).child(releases()),
-        ),
-        Phase::Failed(why) => (
-            "Couldn\u{2019}t update",
-            format!("Nothing has changed.\n{why}"),
-            buttons.child(close("Close")).child(releases()),
-        ),
-    };
-    (title, message, buttons)
-}
-
-/// Whether to look for updates once a day.
-fn daily(k: &Kit) -> El {
-    let on = update::is_daily();
-    let tick = row()
-        .w(16.0)
-        .h(16.0)
-        .center()
-        .radius(4.0)
-        .border(1.0, hex(if on { MODIFIED } else { MUTED }))
-        .fill(hex(if on { MODIFIED } else { BG }))
-        .children(on.then(|| text("\u{2713}").font(k.ty.ui).color(hex(BG))));
-    row()
-        .key("daily")
-        .gap(8.0)
-        .items_center()
-        .role("checkbox")
-        .label("Look for updates once a day")
-        .checked(on)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State, _: &mut Tx| s.set_daily(!on))
-        .child(tick)
-        .child(
-            text("Look for updates once a day")
-                .font(k.ty.ui)
-                .color(hex(MUTED)),
-        )
-}
-
 /// The open question, if any.
 pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
     let mut layer = Vec::new();
@@ -586,13 +469,7 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
     };
     let cancel = || button("Cancel", ButtonVariant::Neutral).on_press(close);
     let buttons = row().w_full().gap(8.0).justify_end();
-    let mut below = None;
     let (title, message, buttons) = match ask {
-        Ask::Update => {
-            let never = update::now().0 == Phase::ByHand(update::BUILT_HERE);
-            below = (!never).then(|| daily(k));
-            update_dialog(buttons, k)
-        }
         Ask::Unsaved(paths, then) => {
             let why = match then {
                 Then::Stay => "Save or discard your edits to:",
@@ -694,8 +571,7 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 .w_full()
                 .padding(16.0)
                 .gap(16.0)
-                .child(text(message).font(k.ty.ui).color(hex(TEXT)).wrap().w_full())
-                .children(below),
+                .child(text(message).font(k.ty.ui).color(hex(TEXT)).wrap().w_full()),
         )
         .footer(buttons)
         .footer_fill(hex(BG))

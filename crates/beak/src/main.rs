@@ -27,6 +27,7 @@ mod pages;
 mod palette;
 mod panes;
 mod pictures;
+mod pill;
 mod prose;
 mod replace;
 mod review;
@@ -156,6 +157,9 @@ struct State {
     handle: Rc<OnceCell<AppHandle<State>>>,
     /// The last change in updating that this window shows.
     updates_seen: u64,
+    pill: pill::Pill,
+    /// Whether the menu offers to restart, and has the daily check ticked.
+    menu_shows: (bool, bool),
     /// Which commit, side and path each file of the diff is of.
     shown: Vec<(Option<String>, bool, String)>,
     /// The blocks of each file of the diff.
@@ -226,6 +230,8 @@ impl State {
             installing: Latest::default(),
             handle: Rc::default(),
             updates_seen: 0,
+            pill: pill::Pill::default(),
+            menu_shows: commands::menu_shows(),
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
@@ -547,7 +553,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             (!s.is_small()).then(|| text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted)),
         )
         .child(row().grow(1.0))
-        .children(update::button(&k).filter(|_| !s.is_small()));
+        .children(update::button(&k).filter(|_| !s.is_small() && !s.pill.open));
     let bar = match (s.screen, s.buffers.current()) {
         (Screen::Changes, _) => bar
             .children(s.has_pages().then(|| {
@@ -629,7 +635,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = col()
         .w_full()
         .h_full()
-        .child(col().key("main").w_full().grow(1.0).min_h(0.0).child(main))
+        .child(
+            col()
+                .key("main")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(main)
+                .children(pill::view(s, width - side, &k)),
+        )
         .children(s.terminals.open.then(|| terminal::panel(s, panel_h, &k)));
     col()
         .w_full()
@@ -661,11 +675,12 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
                 open_as(found.kept.folder(), |key| Some(found.claim(key)));
             }
             s.tell_failed_update();
+            s.tell_updated();
         }),
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
             let gliding = s.zoom.poll(now, tx);
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.poll_windows(tx);
-            let any = any | s.poll_updates(tx);
+            let any = any | s.poll_updates(tx) | s.poll_pill(tx);
             s.stepping = false;
             s.poll_keeper(tx);
             let any = any | s.poll_blame() | s.caret.poll(tx);
