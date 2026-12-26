@@ -12,6 +12,7 @@ use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
 
 use crate::replace::{self, Replace, Replaced, Rewrite};
+use crate::source;
 
 /// How many commits the graph shows.
 const COMMITS: usize = 500;
@@ -382,7 +383,8 @@ impl Desk {
 
     fn fresh(&self) -> io::Result<Fresh> {
         let listing = repo::list(&self.root, self.git)?;
-        let snapshot = repo::snapshot(&self.root, Compare::Stages)?;
+        let mut snapshot = repo::snapshot(&self.root, Compare::Stages)?;
+        source::sort(&mut snapshot.changes);
         let log = if self.git {
             repo::git::log(&self.root, COMMITS)?
         } else {

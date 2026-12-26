@@ -1,5 +1,5 @@
 //! Source control: the message, the staged and other changes, and the commits below them.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use repo::git::Commit;
@@ -130,6 +130,19 @@ fn tree(changes: &[Change]) -> TreeModel<Node> {
     }
     out.expand_all();
     out
+}
+
+/// Puts `changes` in the order in which the tree lists them, for the diffs to follow it.
+pub fn sort(changes: &mut [Change]) {
+    let tree = tree(changes);
+    let ids = (0..tree.visible_len()).filter_map(|i| Some((tree.visible_id(i)?, i)));
+    let places: HashMap<&str, usize> = ids.collect();
+    // A file that a folder took the place of has no row: it goes where the folder is, or last if
+    // the folder shares its row with one inside it.
+    changes.sort_by_cached_key(|c| {
+        let place = places.get(id(c.staged, &c.path).as_str());
+        (!c.staged, place.copied().unwrap_or(usize::MAX))
+    });
 }
 
 /// Whether `path` is at or under `folder`.
@@ -339,6 +352,7 @@ impl State {
             if let Some(path) = &path {
                 changes.retain(|c| c.path == *path);
             }
+            sort(&mut changes);
             let diffs = diffs(&changes);
             let shown = Shown {
                 about,
@@ -871,6 +885,40 @@ mod tests {
         source.list(&all[1..]);
         assert_eq!(rows(&source), ["changed/", "changed/a/b", "changed/d"]);
         assert!(source.tree.is_selected("changed/d"));
+    }
+
+    #[test]
+    fn changes_go_in_the_order_of_the_tree() {
+        let sorted = |mut all: Vec<Change>| {
+            sort(&mut all);
+            let ids = all.iter().map(|c| id(c.staged, &c.path));
+            ids.collect::<Vec<_>>()
+        };
+        let all = [
+            "AGENTS.md",
+            "README.md",
+            "docs/f10",
+            "docs/f2",
+            "docs/sub/x",
+        ];
+        let mut all: Vec<_> = all.iter().map(|path| change(path, false)).collect();
+        all.push(change("z", true));
+        assert_eq!(
+            sorted(all),
+            [
+                "staged/z",
+                "changed/docs/sub/x",
+                "changed/docs/f2",
+                "changed/docs/f10",
+                "changed/AGENTS.md",
+                "changed/README.md"
+            ]
+        );
+        // A folder took the place of a file, which has no row then but is still there.
+        let all = vec![change("c", false), change("a/b", false), change("a", false)];
+        assert_eq!(sorted(all), ["changed/a", "changed/a/b", "changed/c"]);
+        let all = vec![change("a", false), change("a/b/c", false)];
+        assert_eq!(sorted(all), ["changed/a/b/c", "changed/a"]);
     }
 
     #[test]

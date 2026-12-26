@@ -1,0 +1,1 @@
+- The diffs are in the order of the sidebar: folders first, then files by name. A commit's files are as well.
