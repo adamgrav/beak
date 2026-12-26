@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use repo::git::Commit;
-use repo::{Change, Compare, SaveError, Snapshot, Status};
+use repo::{Change, Compare, Listing, SaveError, Snapshot, Status};
 use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
@@ -109,7 +109,7 @@ pub struct Fresh {
     pub snapshot: Snapshot,
     /// One for each change.
     pub diffs: Vec<FileDiff>,
-    pub files: Vec<String>,
+    pub listing: Listing,
     pub log: Vec<Commit>,
 }
 
@@ -381,7 +381,7 @@ impl Desk {
     }
 
     fn fresh(&self) -> io::Result<Fresh> {
-        let files = repo::files(&self.root, self.git)?;
+        let listing = repo::list(&self.root, self.git)?;
         let snapshot = repo::snapshot(&self.root, Compare::Stages)?;
         let log = if self.git {
             repo::git::log(&self.root, COMMITS)?
@@ -391,7 +391,7 @@ impl Desk {
         Ok(Fresh {
             diffs: diffs(&snapshot.changes),
             snapshot,
-            files,
+            listing,
             log,
         })
     }
@@ -504,7 +504,7 @@ mod tests {
             move |a: &Answer| match a {
                 Answer::Fresh(f) => {
                     let mut changes = f.snapshot.changes.iter();
-                    f.files.iter().any(|p| p == path)
+                    f.listing.files.iter().any(|p| p == path)
                         && changes.any(|c| c.path == path && c.staged == staged)
                 }
                 _ => false,

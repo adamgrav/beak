@@ -363,11 +363,32 @@ fn text(bytes: Vec<u8>) -> Option<String> {
 /// interest, and it may be a whole disk.
 pub const FOLDER_LIMIT: usize = 20_000;
 
-/// Every file on disk, sorted by path: tracked and untracked ones, but not ignored ones, in a
-/// Git repository, or all in another folder, up to [`FOLDER_LIMIT`].
-pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
+/// What there is on disk, by path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub files: Vec<String>,
+    /// At least those folders that hold none of the files, which don't tell of them.
+    pub folders: Vec<String>,
+}
+
+/// Every file and folder on disk, sorted: tracked and untracked ones, but not ignored ones, in a
+/// Git repository, or all in another folder, up to [`FOLDER_LIMIT`] of each.
+pub fn list(root: &Path, git: bool) -> io::Result<Listing> {
     if !git {
         return folder(root);
+    }
+    std::thread::scope(|scope| {
+        let folders = scope.spawn(|| untracked_folders(root));
+        let files = files(root, git)?;
+        let folders = folders.join().expect("no panic")?;
+        Ok(Listing { files, folders })
+    })
+}
+
+/// Only the files of [`list`].
+pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
+    if !git {
+        return Ok(folder(root)?.files);
     }
     let list = |args: &[&str]| {
         let out = output(root, &[&["ls-files", "-z"], args].concat())?;
@@ -380,9 +401,52 @@ pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
     Ok(all.difference(&gone).cloned().collect())
 }
 
-/// The files in and under `root`, those nearest to it first when there are too many.
-fn folder(root: &Path) -> io::Result<Vec<String>> {
+/// The folders that hold nothing tracked, and are not ignored. Git knows only the outermost ones,
+/// so those inside are looked up here.
+fn untracked_folders(root: &Path) -> io::Result<Vec<String>> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--directory",
+        "--exclude-standard",
+    ];
+    let out = output(root, &args)?;
+    let mut level: Vec<String> = out
+        .split(|b| *b == 0)
+        .filter_map(|p| p.strip_suffix(b"/"))
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
     let mut found = Vec::new();
+    while !level.is_empty() && found.len() < FOLDER_LIMIT {
+        // Git lists another repository in this one by itself, and says nothing of what is in it.
+        level.retain(|folder| !root.join(folder).join(".git").exists());
+        let mut inside = Vec::new();
+        for folder in &level {
+            // It may be gone by now, or closed to us.
+            let entries = fs::read_dir(root.join(folder)).into_iter().flatten();
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    inside.push(format!("{folder}/{}", entry.file_name().to_string_lossy()));
+                }
+            }
+        }
+        found.append(&mut level);
+        if !inside.is_empty() {
+            let ignored: BTreeSet<String> = git::ignored(root, &inside)?.into_iter().collect();
+            inside.retain(|folder| !ignored.contains(folder));
+        }
+        level = inside;
+    }
+    found.truncate(FOLDER_LIMIT);
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// What is in and under `root`, that nearest to it first when there is too much.
+fn folder(root: &Path) -> io::Result<Listing> {
+    let mut found = Vec::new();
+    let mut seen = Vec::new();
     let mut folders = std::collections::VecDeque::from([String::new()]);
     while let Some(folder) = folders.pop_front() {
         let entries = match fs::read_dir(root.join(&folder)) {
@@ -404,13 +468,20 @@ fn folder(root: &Path) -> io::Result<Vec<String>> {
                 _ => {}
             }
         }
-        if found.len() >= FOLDER_LIMIT {
+        if !folder.is_empty() {
+            seen.push(folder);
+        }
+        if found.len() >= FOLDER_LIMIT || seen.len() >= FOLDER_LIMIT {
             break;
         }
     }
     found.truncate(FOLDER_LIMIT);
     found.sort_unstable();
-    Ok(found)
+    seen.sort_unstable();
+    Ok(Listing {
+        files: found,
+        folders: seen,
+    })
 }
 
 /// A file's text, and why it must not be edited, if so.
@@ -766,7 +837,7 @@ mod tests {
 
         let s = snapshot(&dir.join("sub dir"), Compare::Head).unwrap();
         assert!(s.git);
-        let files = files(&s.root, true).unwrap();
+        let files = list(&s.root, true).unwrap().files;
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(s.branch, "trunk");
         assert_eq!(
@@ -856,16 +927,45 @@ mod tests {
     fn lists_a_folder_outside_git() {
         let dir = std::env::temp_dir().join(format!("repo-folder-{}", std::process::id()));
         fs::create_dir_all(dir.join("b/c")).unwrap();
+        fs::create_dir_all(dir.join("empty/too")).unwrap();
         for name in ["z", "b/c/d", "b/a", ".DS_Store"] {
             fs::write(dir.join(name), "x").unwrap();
         }
         let s = snapshot(&dir, Compare::Stages).unwrap();
-        let files = files(&s.root, s.git).unwrap();
+        let Listing { files, folders } = list(&s.root, s.git).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(!s.git && s.changes.is_empty());
         assert!(s.name.starts_with("repo-folder-"));
         assert_eq!(files, ["b/a", "b/c/d", "z"]);
+        assert_eq!(folders, ["b", "b/c", "empty", "empty/too"]);
         assert!(snapshot(&dir, Compare::Stages).is_err());
+    }
+
+    #[test]
+    fn lists_folders_without_files_in_git() {
+        let dir = std::env::temp_dir().join(format!("repo-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for folder in [
+            "tracked/empty",
+            "new/empty/deep",
+            "new/out/deep",
+            "out/deep",
+            "other",
+        ] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        run(&dir, &["init", "-q"]);
+        run(&dir.join("other"), &["init", "-q"]);
+        fs::write(dir.join(".gitignore"), "out/\n").unwrap();
+        fs::write(dir.join("tracked/file"), "x").unwrap();
+        fs::write(dir.join("new/file"), "x").unwrap();
+        run(&dir, &["add", "tracked"]);
+        let listing = list(&dir, true).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            listing.folders,
+            ["new", "new/empty", "new/empty/deep", "tracked/empty"]
+        );
     }
 
     #[test]

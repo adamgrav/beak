@@ -115,6 +115,21 @@ pub static PLUS: Icon = own(
     "plus",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M8 3.5v9M3.5 8h9"/>"#,
 );
+/// A sheet of paper with a plus.
+pub static NEW_FILE: Icon = own(
+    "new-file",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M12.75 6.75v-2l-3-3h-5a1.5 1.5 0 0 0-1.5 1.5v9.5a1.5 1.5 0 0 0 1.5 1.5h2.5M9.5 2v3h3M11.75 9.25v5M9.25 11.75h5"/>"#,
+);
+/// A folder with a plus.
+pub static NEW_FOLDER: Icon = own(
+    "new-folder",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M14.25 7.25v-1.5a1.5 1.5 0 0 0-1.5-1.5H8l-1.5-1.5H3.25a1.5 1.5 0 0 0-1.5 1.5v7.5a1.5 1.5 0 0 0 1.5 1.5h4M11.75 9.25v5M9.25 11.75h5"/>"#,
+);
+/// Two boxes, the front one with a minus.
+pub static COLLAPSE: Icon = own(
+    "collapse",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M3.75 5.25h5.5a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5h-5.5a1.5 1.5 0 0 1-1.5-1.5v-5.5a1.5 1.5 0 0 1 1.5-1.5M4.75 9.5h3.5M5.25 2.75h6.5a1.5 1.5 0 0 1 1.5 1.5v6.5"/>"#,
+);
 pub static MINUS: Icon = own(
     "minus",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M3.5 8h9"/>"#,

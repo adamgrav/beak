@@ -107,6 +107,8 @@ struct State {
     /// Every file, for the Files screen.
     explorer: TreeModel<FileNode<()>>,
     paths: Vec<String>,
+    /// Folders to show as well, though they may hold none of these files.
+    folders: Vec<String>,
     statuses: Rc<BTreeMap<String, Status>>,
     /// The tabs that are in use: with the editor split, those of one side.
     buffers: Buffers,
@@ -198,6 +200,7 @@ impl State {
             screen: Screen::Files,
             explorer: TreeModel::new(),
             paths: Vec::new(),
+            folders: Vec::new(),
             statuses: Rc::default(),
             buffers: Buffers::default(),
             beside: None,
@@ -262,8 +265,11 @@ impl State {
                 if git {
                     s.review.read(&s.edits.root);
                 }
-                match repo::files(&s.edits.root, git) {
-                    Ok(files) => s.list_files(files),
+                match repo::list(&s.edits.root, git) {
+                    Ok(listing) => {
+                        s.folders = listing.folders;
+                        s.list_files(listing.files);
+                    }
                     Err(e) => s.error = Some(e.to_string()),
                 }
             }

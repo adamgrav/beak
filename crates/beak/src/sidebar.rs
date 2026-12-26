@@ -6,6 +6,8 @@ use rune::{Color, El, Tx, col, row, text};
 use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeStyle};
 
 use crate::State;
+use crate::entries::Entry;
+use crate::source::button;
 use crate::theme::{ADDED, DELETED, MODIFIED, MUTED, PANEL, RENAMED, TEXT, hex};
 use crate::{edit, files, icons, theme};
 
@@ -43,7 +45,7 @@ pub fn style(k: &Kit) -> TreeStyle {
     style
 }
 
-fn panel(tree: El) -> El {
+fn panel(title: Option<El>, tree: El) -> El {
     col()
         .key("sidebar")
         .w_full()
@@ -51,7 +53,49 @@ fn panel(tree: El) -> El {
         .px(10.0)
         .py(1.0)
         .fill(hex(PANEL))
+        .hover_group()
+        .children(title)
         .child(tree.grow(1.0).min_h(0.0))
+}
+
+/// What is above the tree: buttons that show while the pointer is over the sidebar.
+fn title(k: &Kit) -> El {
+    let add = |entry| {
+        move |s: &mut State, tx: &mut Tx| {
+            if s.edits.ask.is_none() {
+                s.add_entry(entry, tx);
+            }
+        }
+    };
+    let buttons = row()
+        .key("actions")
+        .gap(2.0)
+        .group_opacity(0.0, 1.0)
+        .child(button(
+            "New File\u{2026}",
+            &icons::NEW_FILE,
+            add(Entry::New),
+        ))
+        .child(button(
+            "New Folder\u{2026}",
+            &icons::NEW_FOLDER,
+            add(Entry::NewFolder),
+        ))
+        .child(button(
+            "Collapse Folders",
+            &icons::COLLAPSE,
+            |s: &mut State, _: &mut Tx| s.collapse_folders(),
+        ));
+    row()
+        .key("title")
+        .w_full()
+        .h(ROW_H + 4.0)
+        .px(PADDING)
+        .items_center()
+        .shrink_by(0.0)
+        .child(text("Files").font(k.ty.ui).color(hex(TEXT)))
+        .child(row().grow(1.0))
+        .child(buttons)
 }
 
 /// What stands at the right end of a changed file's row: its status, or a dot while unsaved.
@@ -71,7 +115,7 @@ pub fn badge(status: Option<Status>, unsaved: bool, k: &Kit) -> Option<El> {
 /// The tree of every file.
 pub fn explorer(s: &State, k: &Kit) -> El {
     if !s.edits.has_folder() {
-        return panel(files::no_folder(k));
+        return panel(None, files::no_folder(k));
     }
     let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
     let statuses = s.statuses.clone();
@@ -120,5 +164,5 @@ pub fn explorer(s: &State, k: &Kit) -> El {
     .on_rename_cancel(|s: &mut State, id, tx| s.named(id, "", tx))
     .on_open(|s: &mut State, id: &str, tx: &mut Tx| s.open(id, None, true, tx))
     .build(s, k);
-    panel(tree)
+    panel(Some(title(k)), tree)
 }

@@ -86,8 +86,10 @@ one.
 One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.
 
-Right-click in the file tree to make a new file there; a name such as `sub/name.txt` makes the folder
-too. Files from outside the open folder can be edited as well, but Search, Changes and Cmd-P leave
+The buttons above the file tree, which show while the pointer is over the sidebar, make a new file or
+folder in the folder that is selected, and close all folders. Right-clicking in the tree makes them where
+you click, or at the top level below the last row. A name such as `sub/name.txt` makes the folder too.
+Files from outside the open folder can be edited as well, but Search, Changes and Cmd-P leave
 them out.
 
 - Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting a

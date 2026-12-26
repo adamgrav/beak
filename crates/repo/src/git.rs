@@ -562,6 +562,11 @@ pub fn dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Whether Git ignores all of `paths`, which are relative to `root`.
 pub fn ignores_all(root: &Path, paths: &[String]) -> io::Result<bool> {
+    Ok(ignored(root, paths)?.len() == paths.len())
+}
+
+/// Those of `paths` that Git ignores.
+pub fn ignored(root: &Path, paths: &[String]) -> io::Result<Vec<String>> {
     let mut child = git(root)
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(Stdio::piped())
@@ -574,8 +579,10 @@ pub fn ignores_all(root: &Path, paths: &[String]) -> io::Result<bool> {
     let out = child.wait_with_output()?;
     // Git may refuse a path and stop reading; it has not ignored them all then.
     let _ = writer.join().expect("writer thread");
-    let ignored = out.stdout.iter().filter(|b| **b == 0).count();
-    Ok(ignored == paths.len())
+    let ignored = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
+    Ok(ignored
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect())
 }
 
 #[cfg(test)]

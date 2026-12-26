@@ -366,6 +366,16 @@ pub struct Shown {
 }
 
 pub fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {
+    button(label, glyph, move |s, _| run(s))
+}
+
+/// A small button that is only an icon.
+pub fn button(
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    run: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let label = label.into();
     row()
         .key(label.clone())
         .min_w(20.0)
@@ -376,7 +386,7 @@ pub fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 's
         .cursor(Cursor::Pointer)
         .help(label.clone())
         .label(label)
-        .on_press(move |s: &mut State, _: &mut Tx| run(s))
+        .on_press(run)
         .child(icon(glyph, 16.0).color(hex(MUTED)))
 }
 

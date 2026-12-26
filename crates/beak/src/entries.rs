@@ -7,7 +7,7 @@ use std::process::Command;
 use rune::{Chord, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
 
 use crate::edit::Then;
-use crate::files::{UNNAMED, is_untitled, path_of};
+use crate::files::{is_untitled, path_of, unnamed};
 use crate::tabs::Act;
 use crate::windows::Note;
 use crate::work::Op;
@@ -16,6 +16,7 @@ use crate::{Screen, State};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Entry {
     New,
+    NewFolder,
     Rename,
     Duplicate,
     Trash,
@@ -27,7 +28,10 @@ pub enum Entry {
 
 /// The menu of a row, in groups.
 const MENU: [&[(Entry, &str, &str, &str)]; 3] = [
-    &[(Entry::New, "new", "New File\u{2026}", "")],
+    &[
+        (Entry::New, "new", "New File\u{2026}", ""),
+        (Entry::NewFolder, "new-folder", "New Folder\u{2026}", ""),
+    ],
     &[
         (Entry::Rename, "rename", "Rename\u{2026}", "enter"),
         (Entry::Duplicate, "duplicate", "Duplicate", ""),
@@ -137,7 +141,7 @@ impl State {
             }
             for (entry, key, title, keys) in *group {
                 let fits = match entry {
-                    Entry::New | Entry::Reveal | Entry::Copy => true,
+                    Entry::New | Entry::NewFolder | Entry::Reveal | Entry::Copy => true,
                     Entry::Duplicate => !dir && !id.is_empty(),
                     Entry::History => !dir && !id.is_empty() && self.edits.git,
                     _ => !id.is_empty(),
@@ -197,6 +201,22 @@ impl State {
         }
     }
 
+    /// Asks for the name of a new file or folder, in the folder that is chosen in the tree.
+    pub fn add_entry(&mut self, entry: Entry, tx: &mut Tx) {
+        if !self.edits.has_folder() {
+            return;
+        }
+        self.sidebar.set_open(true);
+        self.show(Screen::Files, tx);
+        let id = self.explorer.cursor().unwrap_or_default().to_owned();
+        self.on_entry(entry, &id, tx);
+    }
+
+    pub fn collapse_folders(&mut self) {
+        self.stop_naming();
+        self.explorer.collapse_all();
+    }
+
     /// Does this with the file at `path`, which is open.
     pub fn on_file(&mut self, entry: Entry, path: &str, tx: &mut Tx) {
         let Some(path) = Some(path.to_owned()).filter(|p| !is_untitled(p)) else {
@@ -219,8 +239,9 @@ impl State {
     fn on_entry(&mut self, entry: Entry, id: &str, tx: &mut Tx) {
         let whole = self.edits.root.join(id);
         match entry {
-            Entry::New => {
-                self.name_file(&self.folder_of(id), "");
+            Entry::New | Entry::NewFolder => {
+                self.stop_naming();
+                self.name_new(&self.folder_of(id), entry == Entry::NewFolder, "");
                 if let Some(id) = self.explorer.editing().map(str::to_owned) {
                     self.explorer.reveal(&id, tx);
                 }
@@ -266,10 +287,7 @@ impl State {
 
     /// The row of the tree that is being given another name, and that name so far.
     pub fn renaming(&self) -> Option<(String, String)> {
-        let id = self
-            .explorer
-            .editing()
-            .filter(|id| !id.ends_with(UNNAMED))?;
+        let id = self.explorer.editing().filter(|id| unnamed(id).is_none())?;
         Some((id.to_owned(), self.explorer.editor()?.text.clone()))
     }
 
@@ -297,6 +315,8 @@ impl State {
         let moved = |p: &String| after_move(p, old, &new).unwrap_or_else(|| p.clone());
         let mut paths: Vec<String> = paths.iter().map(moved).collect();
         paths.sort_unstable();
+        self.folders = self.folders.iter().map(moved).collect();
+        self.folders.sort_unstable();
         if new != old {
             self.follow_move(old, &new);
             self.tell_family(Note::Moved(old.to_owned(), new.clone()));

@@ -16,8 +16,15 @@ use crate::{Screen, State};
 /// What the path of a file that was never saved starts with. Paths in the open folder are relative
 /// and nothing is ever written to the top of the disk, so no real file has such a path.
 const UNTITLED: &str = "/Untitled-";
-/// The name in the tree of a file that is still to be named.
-pub const UNNAMED: &str = "\0";
+/// The names in the tree of a file and a folder that are still to be named.
+const UNNAMED: [&str; 2] = ["\0", "\0/"];
+
+/// The folder that the row `id` is for something new in, and whether that is a folder.
+pub fn unnamed(id: &str) -> Option<(&str, bool)> {
+    let [file, folder] = UNNAMED;
+    let inside = |name, dir| Some((id.strip_suffix(name)?.trim_end_matches('/'), dir));
+    inside(file, false).or_else(|| inside(folder, true))
+}
 
 pub fn is_untitled(path: &str) -> bool {
     path.starts_with(UNTITLED)
@@ -47,7 +54,7 @@ pub fn path_of(folder: &str, name: &str) -> io::Result<String> {
     let name = name.trim();
     let plain = |c| matches!(c, Component::Normal(_));
     if name.is_empty() || name.ends_with('/') || !Path::new(name).components().all(plain) {
-        return Err(io::Error::other("this is not a name for a file"));
+        return Err(io::Error::other("this name can\u{2019}t be used"));
     }
     Ok(if folder.is_empty() {
         name.to_owned()
@@ -56,16 +63,23 @@ pub fn path_of(folder: &str, name: &str) -> io::Result<String> {
     })
 }
 
-/// Makes an empty file called `name`, which may lead through new folders, and returns its path in
-/// `root`.
-fn make(root: &Path, folder: &str, name: &str) -> io::Result<String> {
+/// Makes an empty file or folder called `name`, which may lead through new folders, and returns its
+/// path in `root`.
+fn make(root: &Path, folder: &str, dir: bool, name: &str) -> io::Result<String> {
+    let name = name.trim();
+    let name = name.strip_suffix('/').filter(|_| dir).unwrap_or(name);
     let path = path_of(folder, name)?;
     let target = root.join(&path);
-    if let Some(dir) = target.parent() {
-        fs::create_dir_all(dir)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
     }
-    match fs::File::create_new(target) {
-        Ok(_) => Ok(path),
+    let made = if dir {
+        fs::create_dir(target)
+    } else {
+        fs::File::create_new(target).map(drop)
+    };
+    match made {
+        Ok(()) => Ok(path),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             Err(io::Error::other("it exists already"))
         }
@@ -271,15 +285,15 @@ impl State {
         id.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned()
     }
 
-    /// Adds a row to the tree for the name of a new file in `folder`.
-    pub fn name_file(&mut self, folder: &str, typed: &str) {
+    /// Adds a row to the tree for the name of a new file or folder in `folder`.
+    pub fn name_new(&mut self, folder: &str, dir: bool, typed: &str) {
         let parent = (!folder.is_empty()).then_some(folder);
-        let id = format!("{folder}/{UNNAMED}");
+        let id = format!("{folder}/{}", UNNAMED[usize::from(dir)]);
         let node = FileNode {
             name: String::new(),
             path: id.clone(),
-            dir: false,
-            data: Some(()),
+            dir,
+            data: (!dir).then_some(()),
         };
         if !self.explorer.contains(&id) && !self.explorer.insert(parent, id.clone(), node) {
             return;
@@ -292,28 +306,55 @@ impl State {
         }
     }
 
-    /// The folder and the name so far of the file being named.
-    pub fn naming(&self) -> Option<(String, String)> {
-        let folder = self.explorer.editing()?.strip_suffix(UNNAMED)?;
+    /// What is being named: the folder it is in, whether it is one too, and the name so far.
+    pub fn naming(&self) -> Option<(String, bool, String)> {
+        let (folder, dir) = unnamed(self.explorer.editing()?)?;
         let typed = self.explorer.editor()?.text.clone();
-        Some((folder.trim_end_matches('/').to_owned(), typed))
+        Some((folder.to_owned(), dir, typed))
     }
 
-    /// Makes the file that was given a name in the row at `id`, or with no name, does not.
+    /// Gives up the name being typed, with the row of something new.
+    pub fn stop_naming(&mut self) {
+        if self.explorer.cancel_edit().is_some() {
+            let paths = std::mem::take(&mut self.paths);
+            self.list_files(paths);
+        }
+    }
+
+    /// Makes what was given a name in the row at `id`, or with no name, does not.
     pub fn named(&mut self, id: &str, name: &str, tx: &mut Tx) {
-        let Some(folder) = id.strip_suffix(UNNAMED) else {
+        let Some((folder, dir)) = unnamed(id) else {
             return self.renamed(id, name, tx);
         };
-        let folder = folder.trim_end_matches('/').to_owned();
         // Takes the row for the name away.
         let paths = std::mem::take(&mut self.paths);
         self.list_files(paths);
+        // Chosen as before, for another try, unless that is a file in there.
+        let chosen = self.explorer.cursor().map(|id| self.folder_of(id));
+        if chosen.as_deref() != Some(folder) {
+            self.explorer.select(folder);
+        }
         let mut made = None;
         if !name.trim().is_empty() {
-            match make(&self.edits.root, &folder, name) {
+            match make(&self.edits.root, folder, dir, name) {
                 Ok(path) => made = Some(path),
-                Err(e) => self.notice("Couldn\u{2019}t make the file", format!("{name}: {e}")),
+                Err(e) => {
+                    let title = if dir {
+                        "Couldn\u{2019}t make the folder"
+                    } else {
+                        "Couldn\u{2019}t make the file"
+                    };
+                    self.notice(title, format!("{name}: {e}"));
+                }
             }
+        }
+        if let Some(path) = made.take_if(|_| dir) {
+            self.folders.push(path.clone());
+            self.folders.sort_unstable();
+            let paths = std::mem::take(&mut self.paths);
+            self.list_files(paths);
+            self.after_save();
+            self.explorer.reveal(&path, tx);
         }
         if let Some(path) = made {
             self.list_file(&path);
@@ -381,16 +422,29 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         let root = fs::canonicalize(&root).unwrap();
-        assert_eq!(make(&root, "", "a.txt").unwrap(), "a.txt");
-        assert_eq!(make(&root, "sub", " b/c.rs ").unwrap(), "sub/b/c.rs");
+        assert_eq!(make(&root, "", false, "a.txt").unwrap(), "a.txt");
+        assert_eq!(make(&root, "sub", false, " b/c.rs ").unwrap(), "sub/b/c.rs");
         for name in ["a.txt", "../x", "/x", "x/", "."] {
-            assert!(make(&root, "", name).is_err(), "{name}");
+            assert!(make(&root, "", false, name).is_err(), "{name}");
+        }
+        assert_eq!(make(&root, "sub", true, "d/e/").unwrap(), "sub/d/e");
+        assert!(root.join("sub/d/e").is_dir());
+        for name in ["sub", "a.txt", "../x", "/", "/x"] {
+            assert!(make(&root, "", true, name).is_err(), "{name}");
         }
         assert_eq!(path_in(&root, &root.join("sub/new")), "sub/new");
         let outside = path_in(&root.join("sub"), &root.join("a.txt"));
         assert_eq!(Path::new(&outside), root.join("a.txt"));
         assert!(path_in(Path::new(""), &root.join("a.txt")).starts_with('/'));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn knows_the_rows_of_new_things() {
+        assert_eq!(unnamed("/\0"), Some(("", false)));
+        assert_eq!(unnamed("a/b/\0"), Some(("a/b", false)));
+        assert_eq!(unnamed("a/b/\0/"), Some(("a/b", true)));
+        assert_eq!(unnamed("a/b"), None);
     }
 
     #[test]

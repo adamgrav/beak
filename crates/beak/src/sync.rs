@@ -196,13 +196,14 @@ impl State {
         let Fresh {
             snapshot,
             diffs,
-            files,
+            listing,
             log,
         } = fresh;
         self.loading = false;
         self.error = None;
         let changed = snapshot.changes != self.snapshot.changes;
-        let listed = files != self.paths;
+        let listed = listing.files != self.paths;
+        let folders = listing.folders != self.folders;
         self.snapshot = snapshot;
         self.edits.loaded(&self.snapshot);
         self.refresh();
@@ -219,8 +220,9 @@ impl State {
         if (changed || self.stale) && self.commit.is_none() {
             self.fill_diff();
         }
-        if listed {
-            self.list_files(files);
+        if listed || folders {
+            self.folders = listing.folders;
+            self.list_files(listing.files);
         }
         // Without Git, nothing tells whether a file's text changed.
         if (changed || listed || !self.edits.git) && self.screen == Screen::Search {
@@ -301,23 +303,35 @@ impl State {
     pub fn list_files(&mut self, paths: Vec<String>) {
         let mut tree = FileTree::new()
             .key(crate::entries::TREE)
+            .dirs(&self.folders)
             .build(paths.iter().map(|p| (p, ())));
         let mut folders: Vec<&str> = self.explorer.children(None).collect();
         while let Some(id) = folders.pop() {
             if self.explorer.is_expanded(id) {
                 tree.set_expanded(id, true);
+                // A row for several folders comes apart when there is more in one of them.
+                for (at, _) in id.match_indices('/') {
+                    if !self.explorer.contains(&id[..at]) {
+                        tree.set_expanded(&id[..at], true);
+                    }
+                }
             }
             folders.extend(self.explorer.children(Some(id)));
         }
-        if let Some(b) = self.buffers.current() {
+        // A folder stays chosen, as that is where the next new file goes.
+        let chosen = self.explorer.cursor();
+        let chosen = chosen.filter(|id| self.explorer.get(id).is_some_and(|n| n.dir));
+        if let Some(id) = chosen.filter(|id| tree.contains(id)) {
+            tree.select(id);
+        } else if let Some(b) = self.buffers.current() {
             tree.select(&b.path);
         }
         let naming = self.naming();
         let renaming = self.renaming();
         self.explorer = tree;
         self.paths = paths;
-        if let Some((folder, name)) = naming {
-            self.name_file(&folder, &name);
+        if let Some((folder, dir, name)) = naming {
+            self.name_new(&folder, dir, &name);
         }
         if let Some((id, name)) = renaming.filter(|(id, _)| self.explorer.contains(id)) {
             self.explorer.begin_edit(&id, name);

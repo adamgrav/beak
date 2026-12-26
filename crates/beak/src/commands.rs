@@ -38,7 +38,9 @@ const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
 /// Those that a small window leaves to the one it belongs to.
-const FOR_OWNER: [&str; 9] = [
+const FOR_OWNER: [&str; 11] = [
+    "New Folder\u{2026}",
+    "Collapse Folders",
     "Duplicate Window",
     "Replace in All Files",
     "Search",
@@ -54,9 +56,12 @@ const DAILY: &str = "Look for Updates Once a Day";
 const RESTART: &str = "Restart to Update";
 pub const RESTART_KEYS: &str = "mod+shift+u";
 
-static COMMANDS: [Command; 74] = [
+static COMMANDS: [Command; 76] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
+    command("File", "New Folder\u{2026}", "", |s, tx| {
+        s.add_entry(Entry::NewFolder, tx);
+    }),
     command("File", "New Window", "mod+shift+n", |_, _| {
         crate::open_window(None);
     }),
@@ -172,6 +177,7 @@ static COMMANDS: [Command; 74] = [
         s.show(Screen::Files, tx);
         s.focus_editor(tx);
     }),
+    command("View", "Collapse Folders", "", |s, _| s.collapse_folders()),
     command("View", "Changes", "ctrl+shift+g", |s, tx| {
         s.sidebar.set_open(true);
         s.show(Screen::Changes, tx);
