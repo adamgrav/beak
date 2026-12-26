@@ -595,12 +595,24 @@ pub fn save(path: &Path, expected: Option<&str>, new: &str) -> Result<(), SaveEr
             .truncate(true)
             .open(&temp)?;
         f.write_all(new.as_bytes())?;
-        f.sync_all()?;
+        sync(&f)?;
         fs::rename(&temp, path)
     };
     write().map_err(|e| {
         let _ = fs::remove_file(&temp);
         SaveError::Io(e)
+    })
+}
+
+/// Has `file` written to the disk. On macOS the standard library asks the drive to empty its own
+/// cache too, which network volumes refuse, so those are asked for a plain `fsync`.
+fn sync(file: &fs::File) -> io::Result<()> {
+    use rustix::io::Errno;
+    file.sync_all().or_else(|e| match Errno::from_io_error(&e) {
+        Some(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOTTY | Errno::INVAL) => {
+            Ok(rustix::fs::fsync(file)?)
+        }
+        _ => Err(e),
     })
 }
 
