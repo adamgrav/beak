@@ -7,6 +7,7 @@ use crate::buffers::{Buffer, Buffers};
 use crate::entries::Entry;
 use crate::graph::{Graph, ago};
 use crate::sidebar::{GAP, PADDING, ROW_H};
+use crate::source::Wish;
 use crate::source::action;
 use crate::table::difference;
 use crate::tabs::Act;
@@ -126,7 +127,9 @@ impl State {
                 let again = self.history.as_ref().is_some_and(|old| old.path == h.path);
                 if !again {
                     let id = h.graph.log[0].id.clone();
-                    self.ask_for_commit(&id, h.names.first().cloned());
+                    if let Some(path) = h.names.first() {
+                        self.ask_for_commit(&id, Wish::File(path.clone(), None));
+                    }
                 }
                 self.history = Some(h);
             }
@@ -148,7 +151,7 @@ impl State {
         if any {
             self.blame.found = answer;
         }
-        if !self.blame.on || !self.edits.git || self.screen == Screen::Changes {
+        if !self.blame.on || !self.edits.git {
             return any;
         }
         let Some(b) = self.buffers.current() else {
@@ -182,7 +185,7 @@ impl State {
         self.history_request.cancel();
         self.history = None;
         self.show(Screen::Changes, tx);
-        self.ask_for_commit(id, None);
+        self.ask_for_commit(id, Wish::All);
     }
 }
 

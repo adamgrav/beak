@@ -321,7 +321,11 @@ impl State {
         };
         let line = split_line(&p.edit.text).1.filter(|_| p.is_of_files());
         let Some(row) = p.rows.get(at) else {
-            let open = self.buffers.current().map(|b| b.path.clone());
+            let open = self
+                .buffers
+                .current()
+                .and_then(|b| b.file())
+                .map(str::to_owned);
             if let (Some(path), Some(_)) = (open, line) {
                 self.palette = None;
                 self.open(&path, line, true, tx);

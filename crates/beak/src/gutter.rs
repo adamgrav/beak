@@ -12,7 +12,7 @@ use crate::blocks::{self, Block};
 use crate::buffers::{As, Buffer};
 use crate::table::difference;
 use crate::theme::{self, ADDED, DELETED, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, icons, lang, panes, settings};
+use crate::{State, icons, lang, panes, settings};
 
 /// How many of the old lines show without scrolling.
 const MOST: usize = 12;
@@ -152,8 +152,8 @@ impl State {
 
     /// Goes to the next or previous change in the open file, and shows what was there.
     pub fn step_change(&mut self, forward: bool, tx: &mut Tx) {
-        if self.screen == Screen::Changes {
-            self.diff.next_hunk(forward, tx);
+        if self.in_diff() {
+            self.step_in_changes(forward, tx);
             return;
         }
         let view = self.buffers.view.get();

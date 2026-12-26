@@ -41,7 +41,8 @@ The list is in `~/Library/Application Support/Beak/folders`.
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file or the diff, next, previous |
 | Cmd-Option-F, Cmd-Shift-H | Replace in the open file, in all files |
 | Cmd-Shift-E, Cmd-Shift-F, Ctrl-Shift-G | Files, Search, Changes |
-| Option-F5, Option-Shift-F5 | Next change in the file, previous |
+| Option-F5, Option-Shift-F5 | Next change in the file or the diff, previous |
+| J and K, ] and [ in a diff | Next change and previous, next file and previous |
 | Cmd-Shift-V | Show a Markdown file as it reads, or its source |
 | Cmd-B | Show or hide the sidebar |
 | Cmd-J, Cmd-Shift-J | Show or hide the terminal, open another one |
@@ -111,12 +112,24 @@ them out.
 ## Source control
 
 Changes on disk show by themselves, with unsaved edits kept. The buttons on a file, folder or group
-stage, unstage or discard it. Click a commit to see what it changed, and again to go back. Its files are
-listed below it: click one to go to it.
+stage, unstage or discard it. Click a commit to list the files that it changed below it, and again to
+close the list.
+
+Click a file to see its diff in a tab: the whole file, at the first change. As with files, one click
+previews it and a double click keeps the tab. The name of the tab says what the diff is of, such as
+`main.rs (changes)`, `main.rs (staged)` or `main.rs (a41f09c)`. The file itself has another tab.
+
+- The marks at the right edge show where the changes are. Click one to go there.
+- The arrows go to the next and previous change, and on to the next file after the last one, or
+  straight to another file. The button beside them hides the lines that did not change.
+- The button with three sheets, on Changes, Staged and a commit, shows all diffs on one page, which is a
+  tab too. While that is in front, a click on a file goes to it there, and a double click opens its own tab.
+- The tabs with diffs are all on one side of a split editor, and can't be dragged to another window.
+- After a restart, those of commits are not opened again.
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
-that file, also from before it was renamed. Each shows what it did to that file, and a button shows the
-rest of the commit. The cross beside the title goes back to all commits.
+that file, also from before it was renamed. Each opens what it did to that file, and a link there opens
+the rest of the commit. The cross beside the title goes back to all commits.
 
 "Show or Hide Blame" adds a line below the open file with who last changed the line with the caret, when,
 and in which commit. Click the commit to see it.
@@ -142,7 +155,8 @@ checkboxes that changed marked. Source shows their lines again.
 
 - Pages are only to read: the button in a file's header opens it to edit. Finding skips them. Images,
   diagrams and HTML that changed show whole, the old above the new.
-- The diff lists staged changes first. They can't be edited there: a double click opens the file.
+- The page with all changes has the staged ones first. They can't be edited in a diff: a double click on a
+  line opens the file.
 - Finding looks through the lines on show: not in folds and collapsed files, and up to 10,000
   matches. A match in a long line may be past the edge, as the diff can't be scrolled to it.
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
@@ -162,7 +176,7 @@ there is one.
 
 ## Review notes
 
-In Changes, press the + that shows beside the line numbers, or drag over the numbers first for several
+In a diff, press the + that shows beside the line numbers, or drag over the numbers first for several
 lines, and write what should change (⌥⌘N does the same for the selected lines). It works in a commit, too.
 "Copy Notes" in the sidebar, or ⇧⌥⌘N, copies all notes as one message with the file, the lines and
 their code, to paste to a coding agent or a colleague.

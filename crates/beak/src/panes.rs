@@ -10,6 +10,7 @@ use rune::{
 use rune_kit::Kit;
 
 use crate::buffers::{self, Buffer, Buffers, next_id};
+use crate::diff_tabs::is_diff;
 use crate::files::{is_untitled, path_in};
 use crate::theme::{MODIFIED, SEPARATOR, hex};
 use crate::{State, tabs};
@@ -152,6 +153,10 @@ impl State {
 
     /// Puts the tab of the file at `path` on the side `from` elsewhere, or a copy of it.
     pub fn send_tab(&mut self, path: &str, from: u32, to: Target, copy: bool, tx: &mut Tx) {
+        // There is one diff to draw, so all of them stay where they are.
+        if is_diff(path) && !matches!(to, Target::In(id, _) if id == from) {
+            return;
+        }
         self.use_pane(from);
         let open = &self.buffers.open;
         let Some(i) = open.iter().position(|b| b.path == path) else {
@@ -223,7 +228,7 @@ impl State {
     /// Moves the tab of `path` to a small window of its own, at this point of the screen if given.
     pub fn tab_to_window(&mut self, path: &str, at: Option<(i32, i32)>, tx: &mut Tx) {
         let mut open = self.buffers.open.iter();
-        let Some(b) = open.find(|b| b.path == path) else {
+        let Some(b) = open.find(|b| b.path == path && b.diff.is_none()) else {
             return;
         };
         let kept = self.window_of(b, at);
@@ -268,6 +273,9 @@ impl State {
             if to != Target::In(d.side, None) {
                 self.send_tab(&d.path, d.side, to, false, tx);
             }
+            return;
+        }
+        if is_diff(&d.path) {
             return;
         }
         let path = if is_untitled(&d.path) {
@@ -325,6 +333,7 @@ pub fn draggable(s: &State, p: &Buffers, i: usize, tab: El) -> El {
             .on_payload_drag_end(move |s: &mut State, how, tx: &mut Tx| {
                 s.drag_ended(side, &path, how, tx);
             }),
+        Some(side),
         move |at| Spot::Tab(side, place(at)),
     )
     .children(spot(i).then(|| bar(false)))
@@ -334,22 +343,28 @@ pub fn draggable(s: &State, p: &Buffers, i: usize, tab: El) -> El {
 /// Lets tabs be put after the last one of `p`.
 pub fn end_of_tabs(_: &State, p: &Buffers, bar: El) -> El {
     let (side, end) = (p.id, p.open.len());
-    target(bar, move |_| Spot::Tab(side, end))
+    target(bar, Some(side), move |_| Spot::Tab(side, end))
 }
 
-/// Lets tabs be dropped on `el`, where `spot` says.
-fn target(el: El, spot: impl Fn(PointerEvent) -> Spot + Copy + 'static) -> El {
-    el.accepts_payload(|_: &State, payload| payload.is::<Dragged>())
-        .on_payload_hover(move |s: &mut State, ev: &PayloadHover, _: &mut Tx| {
-            s.spot = ev.point().filter(|_| ev.over()).map(spot);
+/// Lets tabs be dropped on `el`, where `spot` says. One with a diff can go only along its own row,
+/// which `el` is in if it is `among` the tabs of that side.
+fn target(el: El, among: Option<u32>, spot: impl Fn(PointerEvent) -> Spot + Copy + 'static) -> El {
+    el.accepts_payload(move |s: &State, payload| {
+        let tab = payload.downcast_ref::<Dragged>();
+        tab.is_some_and(|d| {
+            !is_diff(&d.path) || d.window == s.key && among.is_some_and(|side| side == d.side)
         })
-        .on_payload_drop_as(move |s: &mut State, d: &Dragged, at, tx: &mut Tx| {
-            let to = match spot(at) {
-                Spot::Tab(side, at) => Target::In(side, Some(at)),
-                Spot::Text(_, to) => to,
-            };
-            s.dropped(d, to, tx);
-        })
+    })
+    .on_payload_hover(move |s: &mut State, ev: &PayloadHover, _: &mut Tx| {
+        s.spot = ev.point().filter(|_| ev.over()).map(spot);
+    })
+    .on_payload_drop_as(move |s: &mut State, d: &Dragged, at, tx: &mut Tx| {
+        let to = match spot(at) {
+            Spot::Tab(side, at) => Target::In(side, Some(at)),
+            Spot::Text(_, to) => to,
+        };
+        s.dropped(d, to, tx);
+    })
 }
 
 fn pane(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
@@ -361,7 +376,7 @@ fn pane(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
         .w_full()
         .h(text[1])
         .child(buffers::editor(s, p, text, k));
-    let below = target(below, move |at| {
+    let below = target(below, None, move |at| {
         let right = at.x > at.w / 2.0;
         Spot::Text(
             id,

@@ -56,7 +56,7 @@ const DAILY: &str = "Look for Updates Once a Day";
 const RESTART: &str = "Restart to Update";
 pub const RESTART_KEYS: &str = "mod+shift+u";
 
-static COMMANDS: [Command; 76] = [
+static COMMANDS: [Command; 77] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Folder\u{2026}", "", |s, tx| {
@@ -77,7 +77,7 @@ static COMMANDS: [Command; 76] = [
     command("File", "Save", "mod+s", State::save_current),
     command("File", "Save As\u{2026}", "mod+shift+s", |s, tx| {
         let open = s.buffers.current().map(|b| b.path.clone());
-        if let Some(path) = open.filter(|_| s.screen != Screen::Changes) {
+        if let Some(path) = open.filter(|_| !s.in_diff()) {
             s.save_as(path, Vec::new(), Then::Stay, tx);
         }
     }),
@@ -112,8 +112,8 @@ static COMMANDS: [Command; 76] = [
         }
         let open = s.buffers.current().map(|b| b.path.clone());
         match open {
-            Some(path) if s.screen != Screen::Changes => s.close_tab(path, tx),
-            _ => s.close_window(tx),
+            Some(path) => s.close_tab(path, tx),
+            None => s.close_window(tx),
         }
     }),
     command("File", "Close Other Tabs", "mod+alt+t", |s, tx| {
@@ -182,9 +182,10 @@ static COMMANDS: [Command; 76] = [
         s.sidebar.set_open(true);
         s.show(Screen::Changes, tx);
     }),
+    command("View", "All Changes on One Page", "", State::open_all),
     command("View", "Markdown Source", "mod+shift+v", |s, tx| {
         let shown = s.buffers.current().map(|b| b.shown);
-        if s.screen == Screen::Changes {
+        if s.in_diff() {
             s.show_pages(!s.pages.on);
         } else {
             let page = shown == Some(As::Page);
@@ -245,7 +246,7 @@ static COMMANDS: [Command; 76] = [
         s.diff.set_mode(mode);
     }),
     command("View", "Edit in Diff", "mod+e", |s, tx| {
-        if s.screen == Screen::Changes {
+        if s.in_diff() {
             let file = s.diff.editing().unwrap_or(s.diff.visible_file());
             s.toggle_edit(file, tx);
         }
@@ -267,8 +268,7 @@ static COMMANDS: [Command; 76] = [
             Some(lines) => s.write_note(lines),
             None => s.notice(
                 "No lines selected",
-                "Click or drag over the line numbers in Changes, or press + beside them."
-                    .to_owned(),
+                "Click or drag over the line numbers in a diff, or press + beside them.".to_owned(),
             ),
         }
     }),
@@ -419,8 +419,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.peek.take().is_some() {
         return true;
     }
-    if s.screen == Screen::Changes {
-        return s.diff.key(ev, tx);
+    if s.in_diff() {
+        return s.diff_key(ev, tx);
     }
     !s.terminals.focused && s.undo_unfocused(ev)
 }

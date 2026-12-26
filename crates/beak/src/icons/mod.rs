@@ -164,6 +164,11 @@ pub static CHANGES: Icon = own(
     "changes",
     r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" d="M4.5 5.25v5.5M11.5 7.25c0 2.5-3.5 1.75-6 3.75"/><path fill="none" stroke="currentColor" stroke-width="1.25" d="M4.5 1.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M4.5 10.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5M11.5 3.75a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5"/>"#,
 );
+/// Three sheets one below the other.
+pub static ALL: Icon = own(
+    "all",
+    r#"<path fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" d="M3 2.75h10v2.5H3zM3 6.75h10v2.5H3zM3 10.75h10v2.5H3z"/>"#,
+);
 /// A pushpin.
 pub static PIN: Icon = own(
     "pin",

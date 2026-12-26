@@ -6,13 +6,13 @@ use std::path::{Component, Path};
 use rune::{El, FileDialogOptions, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
+use crate::State;
 use crate::buffers::Buffer;
 use crate::commands::symbols;
 use crate::edit::{Ask, Then};
 use crate::source::within;
 use crate::theme::{MUTED, hex};
 use crate::windows::Note;
-use crate::{Screen, State};
 
 /// What the path of a file that was never saved starts with. Paths in the open folder are relative
 /// and nothing is ever written to the top of the disk, so no real file has such a path.
@@ -108,9 +108,6 @@ impl State {
     /// Opens a tab for a file that has no name yet.
     pub fn new_tab(&mut self, tx: &mut Tx) {
         let path = self.free_name();
-        if self.screen == Screen::Changes {
-            self.show(Screen::Files, tx);
-        }
         self.edits.opened(&path, "");
         let at = self.buffers.open.len().min(self.buffers.active + 1);
         let buffer = Buffer::new(&path, "", None, false);

@@ -99,7 +99,7 @@ impl State {
     /// The text selected in the open file, if it is part of one line.
     pub fn selected_text(&self) -> Option<String> {
         let selected = self.buffers.current()?.edit.selected();
-        let ok = self.screen != Screen::Changes && !selected.is_empty() && !selected.contains('\n');
+        let ok = !self.in_diff() && !selected.is_empty() && !selected.contains('\n');
         ok.then(|| selected.to_owned())
     }
 
@@ -115,16 +115,17 @@ impl State {
         let matcher = field.and_then(Field::matcher).transpose();
         self.find.error = matcher.as_ref().err().cloned();
         let matcher = matcher.ok().flatten();
-        if self.screen == Screen::Changes {
+        if self.in_diff() {
             self.diff_find.set(matcher);
             return;
         }
+        self.diff_find.set(None);
         self.buffers.marks.matcher = matcher;
         self.buffers.mark();
     }
 
     pub fn open_find(&mut self, tx: &mut Tx) {
-        let selected = if self.screen == Screen::Changes {
+        let selected = if self.in_diff() {
             self.diff_find.origin = self.diff.visible_rows().start;
             let selected = tx.text_selection().map(|s| s.text.clone());
             selected.filter(|s| !s.is_empty() && !s.contains('\n'))
@@ -143,7 +144,7 @@ impl State {
     }
 
     pub fn open_replace(&mut self, tx: &mut Tx) {
-        self.find.replacing |= self.screen != Screen::Changes;
+        self.find.replacing |= !self.in_diff();
         self.open_find(tx);
     }
 
@@ -208,7 +209,7 @@ impl State {
             self.find.open = true;
             self.look();
         }
-        if self.screen == Screen::Changes {
+        if self.in_diff() {
             self.step_in_diff(forward, tx);
             return;
         }
@@ -217,7 +218,7 @@ impl State {
 
     fn find_changed(&mut self, tx: &mut Tx) {
         self.look();
-        if self.screen == Screen::Changes {
+        if self.in_diff() {
             self.step_in_diff(true, tx);
             return;
         }
@@ -245,7 +246,7 @@ pub fn bar(s: &State, width: f32, k: &Kit) -> Option<El> {
         return None;
     }
     let narrow = width < NARROW;
-    let in_diff = s.screen == Screen::Changes;
+    let in_diff = s.in_diff();
     let (current, count) = if in_diff {
         s.diff_find.count(&s.diff)
     } else {

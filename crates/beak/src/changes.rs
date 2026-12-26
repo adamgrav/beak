@@ -1,5 +1,7 @@
 //! The diffs, with the headers, fold bars and stripes of `@pierre/diffs`.
+use std::cell::Cell;
 use std::f32::consts::{PI, SQRT_2};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use rune::{Anim, Cursor, El, Icon, Pixels, PixelsWrap, Span, Tx, col, icon, rich, row, text};
@@ -11,8 +13,10 @@ use rune_kit::diff::{
 use crate::theme::{
     self, ADDED, BG, DELETED, EMPTY_GUTTER, FAINT, MODIFIED, MUTED, SEPARATOR, STRIPE, TEXT, hex,
 };
-use crate::{State, blocks, edit, icons, pages, pictures, review, settings};
+use crate::{State, blocks, diff_tabs, edit, icons, pages, pictures, review, settings};
 
+/// How high the header of a file is, as Rune has it.
+pub const HEADER_H: f32 = 44.0;
 const INSET: f32 = 8.0;
 const RADIUS: f32 = 6.0;
 const LINE: f32 = 2.0;
@@ -20,25 +24,34 @@ const BAR_H: f32 = 32.0;
 /// How many lines a press on a fold bar opens, as Rune's own does.
 const STEP: u32 = 20;
 
+/// How high the bar in place of the unchanged lines before hunk `gap` is, with the room around it.
+pub fn gap_h(gap: usize) -> f32 {
+    BAR_H + if gap == 0 { INSET } else { 2.0 * INSET }
+}
+
 fn base(k: &Kit) -> DiffView<State> {
     DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).look(theme::look(k))
 }
 
 /// The diffs, in a column of this width.
-pub fn changes(s: &State, width: f32, k: &Kit) -> El {
+///
+/// Keeps how far it is scrolled down in `scroll`.
+pub fn changes(s: &State, width: f32, scroll: &Rc<Cell<f32>>, k: &Kit) -> El {
+    let scroll = scroll.clone();
     let (header_kit, row_kit) = (k.clone(), k.clone());
     let (find_kit, note_kit) = (k.clone(), k.clone());
     base(k)
         .syntax_theme(theme::syntax(k))
         .fold_row(FoldRow::LineInfo)
         .scroll_bar(true)
+        .on_scroll_offset(move |at| scroll.set(at.offset[1].max(0.0)))
         .on_edit(State::on_edit)
         .on_comment(|s: &mut State, lines, _: &mut Tx| s.write_note(lines))
         .annotation(move |s: &State, a| review::under(s, a, &note_kit))
         .text_highlights(move |s: &State, file, at| {
             s.diff_find.highlights(&s.diff, file, at, &find_kit)
         })
-        .file_header(move |s: &State, file, _| header(s, file, &header_kit))
+        .file_header(move |s: &State, file, _| header(s, file, width, &header_kit))
         .decorate_row(move |s: &State, meta, el| match meta.kind {
             DiffRowKind::Gap(gap) => fold_bar(s, meta.file, gap, &row_kit),
             DiffRowKind::Line => blocks::hovered(s, meta, line(s, meta, el, width, &row_kit)),
@@ -55,7 +68,7 @@ pub fn changes(s: &State, width: f32, k: &Kit) -> El {
         .build(s, k)
 }
 
-fn header(s: &State, file: usize, k: &Kit) -> El {
+fn header(s: &State, file: usize, width: f32, k: &Kit) -> El {
     let f = &s.diff.files()[file];
     let (glyph, color) = match f.status {
         FileStatus::Added => (&icons::SYMBOL_ADDED, ADDED),
@@ -71,33 +84,35 @@ fn header(s: &State, file: usize, k: &Kit) -> El {
             .min_w(0.0)
             .shrink()
     };
-    let mut bar = row()
+    let bar = row()
         .key("header")
         .w_full()
         .h_full()
         .px(16.0)
         .gap(8.0)
         .items_center()
-        .fill(hex(BG))
-        .cursor(Cursor::Pointer)
-        .expanded(!s.is_folded(file))
-        .label(format!(
-            "{} {}",
-            if s.is_folded(file) {
-                "Expand"
-            } else {
-                "Collapse"
-            },
-            f.path()
-        ))
-        .on_press(move |s: &mut State, _: &mut Tx| {
-            let folded = s.is_folded(file);
-            if s.diff.editing() == Some(file) {
-                s.diff.stop_edit();
-            }
-            s.fold(file, !folded);
-        })
-        .child(icon(glyph, 16.0).color(hex(color)));
+        .fill(hex(BG));
+    // With nothing below it, a single file would only be in the way folded.
+    let bar = if s.one_file() {
+        bar
+    } else {
+        let does = if s.is_folded(file) {
+            "Expand"
+        } else {
+            "Collapse"
+        };
+        bar.cursor(Cursor::Pointer)
+            .expanded(!s.is_folded(file))
+            .label(format!("{does} {}", f.path()))
+            .on_press(move |s: &mut State, _: &mut Tx| {
+                let folded = s.is_folded(file);
+                if s.diff.editing() == Some(file) {
+                    s.diff.stop_edit();
+                }
+                s.fold(file, !folded);
+            })
+    };
+    let mut bar = bar.child(icon(glyph, 16.0).color(hex(color)));
     if let (FileStatus::Renamed | FileStatus::Copied, Some(old)) = (f.status, f.old_path.as_deref())
     {
         bar = bar
@@ -117,13 +132,13 @@ fn header(s: &State, file: usize, k: &Kit) -> El {
             bar = bar.child(text(format!("{sign}{count}")).font(code).color(hex(color)));
         }
     }
-    bar.children(edit::controls(s, file, k))
+    bar.children(diff_tabs::steps(s, width, k))
+        .children(edit::controls(s, file, k))
 }
 
 /// Marks a file whose staged changes these are.
 fn staged(s: &State, file: usize, k: &Kit) -> Option<El> {
-    let change = s.snapshot.changes.get(file);
-    let staged = s.commit.is_none() && change.is_some_and(|c| c.staged);
+    let staged = s.viewed_commit().is_none() && s.change(file).is_some_and(|c| c.staged);
     staged.then(|| {
         row()
             .h(16.0)

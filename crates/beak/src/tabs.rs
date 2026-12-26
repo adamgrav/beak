@@ -2,10 +2,11 @@
 use rune::{Cursor, El, PointerPress, PopupMenu, Tx, icon, row, text};
 use rune_kit::Kit;
 
-use crate::buffers::Buffers;
+use crate::buffers::{Buffer, Buffers};
+use crate::diff_tabs::is_diff;
 use crate::edit::{Then, dot};
 use crate::entries::{Entry, item};
-use crate::files::{is_untitled, shown};
+use crate::files::is_untitled;
 use crate::panes::{self, Target};
 use crate::theme::{BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::windows::Note;
@@ -82,9 +83,7 @@ impl State {
     }
 
     fn close_tabs(&mut self, paths: Vec<String>, tx: &mut Tx) {
-        // The other side keeps the text.
-        let last = |p: &&String| !self.beside.as_ref().is_some_and(|b| b.has(p));
-        let lost = paths.iter().filter(last).cloned().collect();
+        let lost = self.lost_with(&paths);
         self.leave(lost, Then::Close(paths), tx);
     }
 
@@ -92,34 +91,48 @@ impl State {
     fn to_close(&self, act: Act, path: &str) -> Vec<String> {
         let open = &self.buffers.open;
         let at = open.iter().position(|b| b.path == path).unwrap_or(0);
-        let closes = |(i, p): &(usize, &String)| match act {
+        let closes = |(i, b): &(usize, &Buffer)| match act {
             Act::Close => *i == at,
             Act::CloseOthers => *i != at,
             Act::CloseRight => *i > at,
-            Act::CloseSaved => !self.edits.is_unsaved(p),
+            Act::CloseSaved => !self.is_dirty(b),
             Act::CloseAll => true,
             _ => false,
         };
-        let paths = open.iter().map(|b| &b.path).enumerate();
-        paths.filter(closes).map(|(_, p)| p.clone()).collect()
+        let tabs = open.iter().enumerate().filter(closes);
+        tabs.map(|(_, b)| b.path.clone()).collect()
     }
 
     /// Whether `act` would do anything to the tab of `path`.
     fn can(&self, act: Act, path: &str) -> bool {
+        let file = self.file_of_tab(path);
+        let file = file.as_deref();
+        let in_tree = file.is_some_and(|p| self.explorer.contains(p));
         match act {
             Act::Keep => {
                 let mut open = self.buffers.open.iter();
                 open.any(|b| b.path == path && b.preview)
             }
+            // There is one diff to draw, so all of them stay where they are.
+            Act::Split | Act::Move | Act::Window if is_diff(path) => false,
             Act::Split => true,
             // Alone, it has one already.
             Act::Window => !self.is_small() || self.beside.is_some() || self.buffers.open.len() > 1,
             Act::Move => self.beside.is_some() || self.buffers.open.len() > 1,
-            Act::ShowInTree | Act::File(Entry::Rename) => self.explorer.contains(path),
-            Act::File(Entry::History) => self.edits.git && self.explorer.contains(path),
-            Act::File(_) => !is_untitled(path),
+            Act::ShowInTree | Act::File(Entry::Rename) => in_tree,
+            Act::File(Entry::History) => self.edits.git && in_tree,
+            Act::File(_) => file.is_some_and(|p| !is_untitled(p)),
             _ => !self.to_close(act, path).is_empty(),
         }
+    }
+
+    /// The file that the tab of `path` is about.
+    fn file_of_tab(&self, path: &str) -> Option<String> {
+        if !is_diff(path) {
+            return Some(path.to_owned());
+        }
+        let b = self.buffers.open.iter().find(|b| b.path == path)?;
+        b.file().map(str::to_owned)
     }
 
     fn tab_menu(&mut self, path: &str, at: PointerPress, tx: &mut Tx) {
@@ -147,7 +160,7 @@ impl State {
     /// Does this with the tab that is open.
     pub fn on_open_tab(&mut self, act: Act, tx: &mut Tx) {
         let open = self.buffers.current().map(|b| b.path.clone());
-        if let Some(path) = open.filter(|_| self.screen != Screen::Changes) {
+        if let Some(path) = open.filter(|path| self.can(act, path)) {
             self.on_tab(act, &path, tx);
         }
     }
@@ -158,7 +171,11 @@ impl State {
         }
         match act {
             Act::Back => self.return_tabs(),
-            Act::File(entry) => self.on_file(entry, path, tx),
+            Act::File(entry) => {
+                if let Some(path) = self.file_of_tab(path) {
+                    self.on_file(entry, &path, tx);
+                }
+            }
             Act::Keep => {
                 let mut open = self.buffers.open.iter_mut();
                 if let Some(b) = open.find(|b| b.path == path) {
@@ -166,6 +183,9 @@ impl State {
                 }
             }
             Act::ShowInTree => {
+                let Some(path) = &self.file_of_tab(path) else {
+                    return;
+                };
                 self.sidebar.set_open(true);
                 self.show(Screen::Files, tx);
                 self.explorer.expand_to(path);
@@ -198,12 +218,18 @@ pub fn view(s: &State, p: &Buffers, k: &Kit) -> El {
         .label("Open files");
     for (i, b) in p.open.iter().enumerate() {
         let on = i == p.active;
-        let name = b.path.rsplit('/').next().unwrap_or(&b.path);
-        let (glyph, color) = icons::for_path(&b.path);
+        let name = match &b.diff {
+            Some(view) => view.name(),
+            None => b.path.rsplit('/').next().unwrap_or(&b.path).to_owned(),
+        };
+        let (glyph, color) = match b.file() {
+            Some(path) => icons::for_path(path),
+            None => (&icons::CHANGES, hex(MUTED)),
+        };
         let mut font = k.ty.ui;
         font.italic = b.preview;
         let path = b.path.clone();
-        let unsaved = s.edits.is_unsaved(&b.path);
+        let unsaved = s.is_dirty(b);
         let close = row()
             .key("close")
             .w(20.0)
@@ -219,7 +245,6 @@ pub fn view(s: &State, p: &Buffers, k: &Kit) -> El {
             } else {
                 icon(&icons::CLOSE, 16.0).color(hex(MUTED))
             });
-        let path = b.path.clone();
         let tab = row()
             .key(format!("tab-{}", b.id))
             .h(HEIGHT)
@@ -229,13 +254,13 @@ pub fn view(s: &State, p: &Buffers, k: &Kit) -> El {
             .gap(6.0)
             .items_center()
             .role("tab")
-            .label(shown(&b.path).to_owned())
+            .label(b.title())
             .a11y_selected(on)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.buffers.activate(i, tx);
                 s.buffers.focus();
-                s.explorer.reveal(&path, tx);
+                s.reveal_open(tx);
             })
             .on_secondary_press({
                 let path = b.path.clone();
@@ -247,11 +272,11 @@ pub fn view(s: &State, p: &Buffers, k: &Kit) -> El {
                 }
             })
             .child(icon(glyph, 16.0).color(color))
-            .child(text(name.to_owned()).font(font).color(hex(if on && in_use {
-                TEXT
-            } else {
-                MUTED
-            })))
+            .child(
+                text(name)
+                    .font(font)
+                    .color(hex(if on && in_use { TEXT } else { MUTED })),
+            )
             .child(close);
         let tab = panes::draggable(s, p, i, tab);
         bar = bar.child(if on {

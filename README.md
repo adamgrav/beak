@@ -6,8 +6,8 @@ A small, native code editor for macOS, built around reading diffs. It is written
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 
-- **Read changes.** All of them on one page, side by side or unified, while files change on disk. Stage,
-  unstage or discard a file or a few lines, commit, and look through the history.
+- **Read changes.** One file at a time or all on one page, side by side or unified, while files change on
+  disk. Stage, unstage or discard a file or a few lines, commit, and look through the history.
 - **Leave notes for an agent.** Write notes on lines of the diff, then copy them all as one message with
   the files, lines and code.
 - **Edit.** Tabs, a split editor, several carets, find and replace in all files, a terminal, and marks for

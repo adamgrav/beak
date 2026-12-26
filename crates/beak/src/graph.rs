@@ -1,4 +1,6 @@
 //! The last commits, how their lines run, and the files of the one that is open.
+use std::rc::Rc;
+
 use repo::git::{Commit, RefKind};
 use rune::text;
 use rune::{
@@ -7,8 +9,9 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::diff_tabs::View;
 use crate::sidebar::badge;
-use crate::source::Shown;
+use crate::source::{Shown, button};
 use crate::theme::{ADDED, BG, MODIFIED, MUTED, RENAMED, TEXT, hex};
 use crate::{State, icons};
 
@@ -310,6 +313,14 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
                 ),
         );
     }
+    let shown = s.commit.as_ref().filter(|_| on && s.history.is_none());
+    out = out.children(shown.map(|shown| {
+        let shown = shown.clone();
+        let label = "Show all on one page";
+        button(label, &icons::ALL, move |s, tx| {
+            s.open_diff(View::all(Some(shown.clone())), true, tx);
+        })
+    }));
     out = out.child(
         text(ago(now - c.time))
             .font(k.ty.small)
@@ -324,7 +335,7 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
 }
 
 /// A file that the open commit `shown` changed, below that at `at`.
-fn file(s: &State, shown: &Shown, at: usize, i: usize, k: &Kit) -> El {
+fn file(s: &State, shown: &Rc<Shown>, at: usize, i: usize, k: &Kit) -> El {
     let c = &shown.changes[i];
     let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
     let (glyph, tint) = icons::for_path(&c.path);
@@ -332,7 +343,11 @@ fn file(s: &State, shown: &Shown, at: usize, i: usize, k: &Kit) -> El {
         Some(old) => format!("{old} \u{2192} {}", c.path),
         None => c.path.clone(),
     };
-    row()
+    let view = View::of(Some(shown.clone()), c);
+    let kept = view.clone();
+    let key = view.key();
+    let on = s.front_diff().is_some_and(|b| b.path == key);
+    let file = row()
         .w_full()
         .h(ROW_H)
         .pl(4.0)
@@ -340,12 +355,15 @@ fn file(s: &State, shown: &Shown, at: usize, i: usize, k: &Kit) -> El {
         .gap(6.0)
         .items_center()
         .radius(6.0)
-        .hover(hex("#19283c59"))
         .cursor(Cursor::Pointer)
         .role("option")
+        .a11y_selected(on)
         .label(c.path.clone())
         .help(help)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.show_commit_file(i, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.show_diff(view.clone(), false, tx);
+        })
+        .on_double_press(move |s: &mut State, tx: &mut Tx| s.show_diff(kept.clone(), true, tx))
         .child(draw(s.commits().places[at].below(), None))
         .child(row().shrink_by(0.0).child(icon(glyph, 16.0).color(tint)))
         .child(
@@ -365,17 +383,19 @@ fn file(s: &State, shown: &Shown, at: usize, i: usize, k: &Kit) -> El {
                 .shrink()
                 .grow(1.0),
         )
-        .children(badge(Some(c.status), false, k))
+        .children(badge(Some(c.status), false, k));
+    if on {
+        file.fill(hex("#19283c99"))
+    } else {
+        file.hover(hex("#19283c59"))
+    }
 }
 
 impl State {
     /// The commit whose files are listed below it, and its place among those listed.
-    fn open_commit(&self) -> Option<(usize, &Shown)> {
-        let shown = self.commit.as_ref()?;
+    fn open_commit(&self) -> Option<(usize, &Rc<Shown>)> {
         // Of a file's history, that file goes without saying.
-        if self.history.is_some() && shown.more > 0 {
-            return None;
-        }
+        let shown = self.commit.as_ref().filter(|_| self.history.is_none())?;
         let at = self.commits().log.iter();
         let at = at.clone().position(|c| c.id == shown.about.id)?;
         Some((at, shown))

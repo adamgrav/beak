@@ -76,9 +76,9 @@ pub fn swap(text: &str, at: Range<usize>, other: &str, from: Range<usize>) -> St
 impl State {
     /// The block that the line `meta` of the diff is in, if it can be staged by itself.
     fn block_at(&self, meta: DiffRowMeta) -> Option<(usize, &Block)> {
-        let change = self.snapshot.changes.get(meta.file)?;
+        let change = self.change(meta.file)?;
         // Until the files are read again, the blocks may be of a newer text than the change.
-        if self.commit.is_some()
+        if self.viewed_commit().is_some()
             || self.stale
             || !change.status.is_edit()
             || change.binary
@@ -86,6 +86,12 @@ impl State {
         {
             return None;
         }
+        let at = self.block_of(meta)?;
+        Some((at, &self.blocks[meta.file][at]))
+    }
+
+    /// Which block of its file the line `meta` of the diff is in.
+    pub fn block_of(&self, meta: DiffRowMeta) -> Option<usize> {
         let blocks = self.blocks.get(meta.file)?;
         // Most of them lie apart, so either side finds it.
         let find = |line: Option<u32>, side: fn(&Block) -> &Range<usize>| {
@@ -93,8 +99,7 @@ impl State {
             let at = blocks.partition_point(|b| side(b).end <= line);
             side(blocks.get(at)?).contains(&line).then_some(at)
         };
-        let at = find(meta.old_line, |b| &b.old).or_else(|| find(meta.new_line, |b| &b.new))?;
-        Some((at, &blocks[at]))
+        find(meta.old_line, |b| &b.old).or_else(|| find(meta.new_line, |b| &b.new))
     }
 
     /// Every block with buttons: its file, and its place there.
@@ -110,7 +115,10 @@ impl State {
 
     /// Stages the block, or unstages it if it is staged.
     pub fn stage_block(&mut self, file: usize, at: usize) {
-        let (c, b) = (&self.snapshot.changes[file], &self.blocks[file][at]);
+        let Some(c) = self.change(file) else {
+            return;
+        };
+        let b = &self.blocks[file][at];
         let (from, to) = if c.staged {
             (&c.new, swap(&c.new, b.new.clone(), &c.old, b.old.clone()))
         } else {
@@ -125,7 +133,10 @@ impl State {
     }
 
     pub fn ask_to_discard_block(&mut self, file: usize, at: usize) {
-        let (c, b) = (&self.snapshot.changes[file], &self.blocks[file][at]);
+        let Some(c) = self.change(file) else {
+            return;
+        };
+        let b = &self.blocks[file][at];
         let op = Op::Rewrite {
             path: c.path.clone(),
             from: c.new.clone(),
@@ -140,7 +151,8 @@ pub fn hovered(s: &State, meta: DiffRowMeta, line: El) -> El {
     let Some((at, block)) = s.block_at(meta) else {
         return line;
     };
-    let (file, staged) = (meta.file, s.snapshot.changes[meta.file].staged);
+    let file = meta.file;
+    let staged = s.change(file).is_some_and(|c| c.staged);
     let line = col()
         .w_full()
         .child(line)

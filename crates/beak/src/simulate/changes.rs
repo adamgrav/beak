@@ -11,10 +11,11 @@ use rune_kit::diff::Side;
 use serde::{Deserialize, Serialize};
 use tear_host::Failure;
 
-use super::{Button, DT, Model, asked, check, send, shown, start, verify_fits};
+use super::{Button, DT, Model, asked, check, send, shown, start, verify_fits, verify_tabs};
+use crate::diff_tabs::View;
 use crate::edit::Ask;
 use crate::work::{Op, Worker};
-use crate::{Screen, State, app, windows};
+use crate::{Screen, State, app, commands, windows};
 
 /// Other line breaks, and none at the end.
 const FILES: [(&str, &str); 3] = [
@@ -63,6 +64,23 @@ pub enum Step {
     DiscardFile(usize),
     Type(usize),
     Save(usize),
+    /// Types in this file of the diff.
+    TypeInDiff(usize),
+    /// Goes to the diff of this one of the changes, and may keep its tab.
+    Diff(usize, bool),
+    /// Shows all diffs on one page.
+    All,
+    /// Goes to the next or previous file, or else change.
+    Walk {
+        file: bool,
+        forward: bool,
+    },
+    Close,
+    Reopen,
+    Split,
+    OtherSide,
+    /// The app ends before it did what it still had to, and starts again from what was kept.
+    Restart,
     Press(Button),
 }
 
@@ -227,7 +245,8 @@ struct Swap {
 impl Swap {
     /// The block `at` of `file` as it is shown.
     fn of(s: &State, file: usize, at: usize, discard: bool) -> Swap {
-        let (c, b) = (&s.snapshot.changes[file], &s.blocks[file][at]);
+        let c = s.change(file).expect("the diff has it");
+        let b = &s.blocks[file][at];
         let old = (c.old.clone(), b.old.clone());
         let new = (c.new.clone(), b.new.clone());
         let (text, other) = if c.staged || discard {
@@ -299,7 +318,10 @@ impl Model for Changes {
             seen: Texts::new(),
             asked: VecDeque::new(),
         };
-        all.run(|s, tx| s.show(Screen::Changes, tx));
+        all.run(|s, tx| {
+            s.show(Screen::Changes, tx);
+            s.open_all(tx);
+        });
         all
     }
 
@@ -322,10 +344,26 @@ impl Model for Changes {
             }
             return steps;
         }
+        steps.extend([Step::All, Step::All, Step::Close, Step::Close]);
+        steps.extend([Step::Reopen, Step::Split, Step::Restart]);
+        if s.beside.is_some() {
+            steps.push(Step::OtherSide);
+        }
+        if s.in_diff() {
+            for file in [false, true] {
+                steps.extend([false, true].map(|forward| Step::Walk { file, forward }));
+            }
+            let files = 0..s.diff.files().len();
+            steps.extend(files.filter(|f| s.is_live(*f)).map(Step::TypeInDiff));
+        }
+        for n in 0..s.snapshot.changes.len() {
+            steps.extend([Step::Diff(n, false), Step::Diff(n, true)]);
+        }
         for _ in 0..4 {
-            for (n, (file, _)) in s.blocks_shown().into_iter().enumerate() {
+            let blocks = s.in_diff().then(|| s.blocks_shown());
+            for (n, (file, _)) in blocks.into_iter().flatten().enumerate() {
                 steps.push(Step::StageBlock(n));
-                if !s.snapshot.changes[file].staged {
+                if s.change(file).is_some_and(|c| !c.staged) {
                     steps.push(Step::DiscardBlock(n));
                 }
             }
@@ -416,10 +454,7 @@ impl Model for Changes {
             }
             Step::Type(i) => {
                 self.count += 1;
-                self.run(move |s, tx| {
-                    s.show(Screen::Files, tx);
-                    s.open(FILES[i].0, None, true, tx);
-                });
+                self.run(move |s, tx| s.open(FILES[i].0, None, true, tx));
                 // It may be gone since.
                 if self.rt.state.edits.ask.is_none() {
                     self.run(|s, _| s.buffers.focus());
@@ -428,7 +463,55 @@ impl Model for Changes {
                     self.rt.frame(DT);
                     self.typed[i] = Some(shown(&self.rt.state));
                 }
-                self.run(|s, tx| s.show(Screen::Changes, tx));
+            }
+            Step::TypeInDiff(file) => {
+                self.run(move |s, tx| s.edit(file, 1, tx));
+                let s = &self.rt.state;
+                if s.diff.editing() == Some(file) {
+                    let name = s.diff.files()[file].path().to_owned();
+                    let i = FILES.iter().position(|(n, _)| *n == name).unwrap();
+                    self.count += 1;
+                    let letter = char::from(b'A' + (self.count % 26) as u8);
+                    self.rt.key(KeyEvent::from(Key::Text(letter.to_string())));
+                    self.rt.frame(DT);
+                    let draft = self.rt.state.edits.draft(&name).map(str::to_owned);
+                    let typed = draft.as_ref().is_some_and(|d| d.contains(letter));
+                    check("types", typed, || format!("{letter} made {draft:?}"))?;
+                    self.typed[i] = draft;
+                }
+            }
+            Step::Diff(n, keep) => {
+                let key = View::of(None, &self.rt.state.snapshot.changes[n]).key();
+                let all = View::all(None).key();
+                self.run(move |s, tx| {
+                    let view = View::of(None, &s.snapshot.changes[n]);
+                    s.show_diff(view, keep, tx);
+                });
+                let front = self.rt.state.front_diff().map(|b| b.path.clone());
+                let is = front.as_ref() == Some(&key) || !keep && front == Some(all);
+                check("opens", is, || format!("{front:?} shows, not {key:?}"))?;
+            }
+            Step::All => self.run(|s, tx| s.open_all(tx)),
+            Step::Walk { file, forward } => self.run(move |s, tx| {
+                if file {
+                    s.step_file(forward, tx);
+                } else {
+                    s.step_in_changes(forward, tx);
+                }
+            }),
+            Step::Close => self.run(|s, tx| commands::choose("Close Tab", s, tx)),
+            Step::Reopen => self.run(|s, tx| commands::choose("Reopen Closed Tab", s, tx)),
+            Step::Split => self.run(|s, tx| commands::choose("Split Editor", s, tx)),
+            Step::OtherSide => self.run(|s, tx| s.use_side(!s.right, tx)),
+            Step::Restart => {
+                let before = serde_json::to_value(self.rt.state.as_kept()).unwrap();
+                let kept = serde_json::from_value(before).unwrap();
+                windows::closed("main");
+                let root = Some(self.root.clone());
+                self.rt = start(app("main".to_owned(), root, Some(kept)));
+                self.rt.state.worker = Some(Worker::hold(self.root.clone()));
+                self.asked.clear();
+                self.rt.frame(DT);
             }
             Step::Save(i) => {
                 let before = self.disk();
@@ -445,13 +528,33 @@ impl Model for Changes {
             }
             Step::Press(button) => {
                 let (paths, _) = asked(&self.rt.state).unwrap_or_default();
-                let i = FILES
-                    .iter()
-                    .position(|(name, _)| paths.iter().any(|p| p == name));
+                let about = (0..FILES.len()).filter(|i| paths.iter().any(|p| p == FILES[*i].0));
+                let about: Vec<usize> = about.collect();
+                // Only what nothing else changed is saved without another question.
+                let disk = self.disk();
+                let same = |i: &usize| {
+                    let name = FILES[*i].0;
+                    disk.get(name).map(String::as_str) == self.rt.state.edits.disk(name)
+                };
+                let same: Vec<bool> = about.iter().map(same).collect();
                 button.press(&mut self.rt)?;
-                match (button, i) {
-                    (Button::Overwrite, Some(i)) => self.saved(i, true)?,
-                    (Button::DiscardMine, Some(i)) => self.typed[i] = None,
+                match button {
+                    Button::Overwrite | Button::Save => {
+                        let over = matches!(button, Button::Overwrite);
+                        let asks = !over && same.contains(&false);
+                        let is = self.rt.state.edits.ask.is_some();
+                        check("asks-first", is == asks, || format!("asks: {is}"))?;
+                        for (i, same) in about.into_iter().zip(same) {
+                            if over || same {
+                                self.written(i)?;
+                            }
+                        }
+                    }
+                    Button::DiscardMine | Button::Discard => {
+                        for i in about {
+                            self.typed[i] = None;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -467,10 +570,15 @@ impl Model for Changes {
             })?;
         }
         verify_fits(&self.rt)?;
-        // Otherwise the lines of one text would be taken for those of another.
         let s = &self.rt.state;
+        verify_tabs(s)?;
+        if !s.in_diff() {
+            return Ok(());
+        }
+        // Otherwise the lines of one text would be taken for those of another.
         for (file, _) in s.blocks_shown() {
-            let (c, shown) = (&s.snapshot.changes[file], &s.diff.files()[file]);
+            let c = s.change(file).expect("the diff has it");
+            let shown = &s.diff.files()[file];
             let shown = [Side::Old, Side::New].map(|side| shown.text(side).unwrap_or_default());
             check(
                 "blocks-are-of-the-text",
@@ -487,11 +595,12 @@ impl Changes {
     fn saved(&mut self, i: usize, is: bool) -> Result<(), Failure> {
         let asks = self.rt.state.edits.ask.is_some();
         check("asks-first", is != asks, || format!("asks: {asks}"))?;
-        if is {
-            let text = self.typed[i].take();
-            let now = self.disk().get(FILES[i].0).cloned();
-            check("saves", now == text, || format!("{now:?}, not {text:?}"))?;
-        }
-        Ok(())
+        if is { self.written(i) } else { Ok(()) }
+    }
+
+    fn written(&mut self, i: usize) -> Result<(), Failure> {
+        let text = self.typed[i].take();
+        let now = self.disk().get(FILES[i].0).cloned();
+        check("saves", now == text, || format!("{now:?}, not {text:?}"))
     }
 }

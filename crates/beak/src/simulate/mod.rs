@@ -347,7 +347,7 @@ fn verify_fits(rt: &Runtime<State>) -> Result<(), Failure> {
 /// Checks what has to be true of the tabs of every window.
 fn verify_tabs(s: &State) -> Result<(), Failure> {
     for path in s.edits.unsaved() {
-        check("unsaved-has-tab", s.has(path), || {
+        check("unsaved-has-tab", s.is_held(path), || {
             format!("{path} has unsaved text and no tab")
         })?;
     }
@@ -373,11 +373,9 @@ fn verify_tabs(s: &State) -> Result<(), Failure> {
             check("tab-shows-text", b.edit.text == is, || {
                 format!("{} shows {:?}, not {is:?}", b.path, b.edit.text)
             })?;
-            check(
-                "preview-is-saved",
-                !b.preview || !s.edits.is_unsaved(&b.path),
-                || b.path.clone(),
-            )?;
+            check("preview-is-saved", !b.preview || !s.is_dirty(b), || {
+                b.path.clone()
+            })?;
         }
     }
     let empty = s.beside.is_some() && s.panes().any(|p| p.open.is_empty());

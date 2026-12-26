@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rune::{El, Key, MultiCaretClick, ScrollPos, TextEdit, Tx, col, el, row, text};
 use rune_kit::{CodeEditor, IndentStyle, Kit};
 
+use crate::diff_tabs::{self, View};
 use crate::edit::Edits;
 use crate::files::{self, is_untitled, shown};
 use crate::find::{self, Marks};
 use crate::table::difference;
 use crate::theme::{self, MUTED, hex};
 use crate::{
-    Screen, State, cells, gutter, history, install, lang, live, markdown, outline, pictures,
+    Screen, State, cells, gutter, history, install, lang, live, markdown, outline, panes, pictures,
     settings,
 };
 
@@ -40,6 +41,10 @@ pub struct Buffer {
     /// The table cell that is being edited, in place of the text around it.
     pub cell: Option<cells::Editing>,
     pub live_scroll: Rc<Cell<f32>>,
+    /// The diff that shows in place of a file. The path is none of a file then.
+    pub diff: Option<View>,
+    /// It is scrolled to where it is to be.
+    pub placed: bool,
 }
 
 /// A number that nothing had yet.
@@ -78,13 +83,41 @@ impl Buffer {
             live: live::Cache::default(),
             cell: None,
             live_scroll: Rc::default(),
+            diff: None,
+            placed: false,
         }
+    }
+
+    /// A tab with a diff.
+    pub fn of_diff(view: View) -> Buffer {
+        let mut b = Buffer::new(&view.key(), "", None, true);
+        b.shown = As::Source;
+        b.diff = Some(view);
+        b
+    }
+
+    /// The path of the file that it is about. A diff of several files is about none.
+    pub fn file(&self) -> Option<&str> {
+        match &self.diff {
+            None => Some(&self.path),
+            Some(view) => view.file.as_ref().map(|(_, path)| path.as_str()),
+        }
+    }
+
+    /// What it is called in full.
+    pub fn title(&self) -> String {
+        let name = |v: &View| match v.file.as_ref().and_then(|(_, p)| p.rsplit_once('/')) {
+            Some((folder, _)) => format!("{folder}/{}", v.name()),
+            None => v.name(),
+        };
+        let diff = self.diff.as_ref().map(name);
+        diff.unwrap_or_else(|| shown(&self.path).to_owned())
     }
 
     /// Lets it be typed in, unless it is a page that nobody has clicked in yet. That is to be read
     /// first.
     pub fn focus(&mut self) {
-        if self.cell.is_some() {
+        if self.cell.is_some() || self.diff.is_some() {
             return;
         }
         let unread = self.shown == As::Page && self.edit.range() == (0, 0);
@@ -283,7 +316,7 @@ impl Buffers {
         self.blur();
         self.active = i;
         let path = self.current().map(|b| b.path.clone());
-        if let Some(path) = path.filter(|p| !is_untitled(p)) {
+        if let Some(path) = path.filter(|p| !is_untitled(p) && !diff_tabs::is_diff(p)) {
             self.recent.retain(|p| *p != path);
             self.recent.insert(0, path);
             self.recent.truncate(20);
@@ -299,7 +332,8 @@ impl Buffers {
     }
 
     pub fn restore_scroll(&self, tx: &mut Tx) {
-        let Some(b) = self.current() else {
+        // The diff is one for all tabs, and `face_diff` scrolls it.
+        let Some(b) = self.current().filter(|b| b.diff.is_none()) else {
             return;
         };
         match b.shown {
@@ -326,7 +360,7 @@ impl Buffers {
             return;
         };
         self.open.remove(i);
-        if !is_untitled(path) {
+        if !is_untitled(path) && !diff_tabs::is_diff(path) {
             self.closed.retain(|p| p != path);
             self.closed.push(path.to_owned());
         }
@@ -348,7 +382,7 @@ impl Buffers {
 
     /// Brings the open files up to date with `edits` and, where nothing is unsaved, the disk.
     pub fn refresh(&mut self, edits: &mut Edits) {
-        for b in &mut self.open {
+        for b in self.open.iter_mut().filter(|b| b.diff.is_none()) {
             if !edits.is_unsaved(&b.path)
                 && let Ok((text, locked)) = repo::read(&edits.root.join(&b.path))
                 && !install::is_part(&edits.root.join(&b.path))
@@ -396,15 +430,23 @@ impl State {
         self.edits.opened(path, &disk);
         let text = self.edits.text(path).unwrap_or(&disk);
         let buffer = Buffer::new(path, text, locked, true);
+        Some(self.put_tab(buffer, replace))
+    }
+
+    /// Puts a new tab in place of the preview if that is to be `replace`d, or else beside the one
+    /// that shows. Returns where.
+    pub fn put_tab(&mut self, new: Buffer, replace: bool) -> usize {
+        let open = &self.buffers.open;
+        let passing = |b: &Buffer| b.preview && !self.is_dirty(b);
+        let at = open.iter().position(|b| replace && passing(b));
         let open = &mut self.buffers.open;
-        let passing = |b: &Buffer| b.preview && !self.edits.is_unsaved(&b.path);
-        if let Some(i) = open.iter().position(|b| replace && passing(b)) {
-            open[i] = buffer;
-            return Some(i);
+        if let Some(i) = at {
+            open[i] = new;
+            return i;
         }
         let i = open.len().min(self.buffers.active + 1);
-        open.insert(i, buffer);
-        Some(i)
+        open.insert(i, new);
+        i
     }
 
     /// The same, whatever other windows have open.
@@ -412,9 +454,6 @@ impl State {
         let Some(at) = self.load_tab(path, true) else {
             return;
         };
-        if self.screen == Screen::Changes {
-            self.show(Screen::Files, tx);
-        }
         if let Some(line) = line {
             self.buffers.open[at].shown = As::Source;
             self.buffers.open[at].go_to_line(line);
@@ -466,12 +505,29 @@ impl State {
                 self.refresh();
             }
             self.stale = true;
+            self.retyped = true;
             self.peek = None;
             self.show_beside();
+            self.keep_tabs_of(&path);
             self.buffers.mark();
             if self.screen == Screen::Search {
                 self.start_search();
             }
+        }
+    }
+
+    /// Has the tabs of the file at `path` stay, as it was edited.
+    pub fn keep_tabs_of(&mut self, path: &str) {
+        for b in panes::all(&mut self.buffers, &mut self.beside) {
+            b.preview &= b.file() != Some(path);
+        }
+    }
+
+    /// Shows the open file in the tree.
+    pub fn reveal_open(&mut self, tx: &mut Tx) {
+        let path = self.buffers.current().and_then(Buffer::file);
+        if let Some(path) = path.map(str::to_owned) {
+            self.explorer.reveal(&path, tx);
         }
     }
 
@@ -488,16 +544,12 @@ impl State {
     /// Goes to the tab beside the open one, and from the last to the first.
     pub fn step_tab(&mut self, forward: bool, tx: &mut Tx) {
         let count = self.buffers.open.len();
-        if self.screen == Screen::Changes {
-            self.show(Screen::Files, tx);
-        } else if count > 1 {
+        if count > 1 {
             let step = if forward { 1 } else { count - 1 };
             self.buffers
                 .activate((self.buffers.active + step) % count, tx);
         }
-        if let Some(path) = self.buffers.current().map(|b| b.path.clone()) {
-            self.explorer.reveal(&path, tx);
-        }
+        self.reveal_open(tx);
         self.focus_editor(tx);
     }
 }
@@ -519,6 +571,9 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
     let Some(b) = p.current() else {
         return files::nothing_open(k);
     };
+    if b.diff.is_some() {
+        return diff_tabs::view(s, p, b, [width, height], k);
+    }
     let list = outline::view(s, b, width, k);
     let width = width - list.as_ref().map_or(0.0, |_| outline::WIDTH);
     let id = b.id;

@@ -5,10 +5,12 @@ use std::rc::Rc;
 use repo::{Change, Status};
 use rune_kit::FileTree;
 
+use crate::diff_tabs::View;
 use crate::edit::Ask;
 use crate::files::unnamed_id;
 use crate::graph::Graph;
 use crate::lang::Colors;
+use crate::source::Shown;
 use crate::windows::Note;
 use crate::work::{Answer, Fresh, Op, Sync, Worker, diff};
 use crate::{Screen, State, windows};
@@ -90,11 +92,11 @@ impl State {
         if let Some(shown) = self.commit_request.take() {
             any = true;
             match shown {
-                Ok((shown, diffs)) => {
-                    self.keep_commits_still(|s| s.commit = Some(shown));
-                    self.commit_diffs = Rc::new(diffs);
-                    self.fill_diff();
-                }
+                Ok((about, changes, diffs)) => self.take_commit(Rc::new(Shown {
+                    about,
+                    changes,
+                    diffs: Rc::new(diffs),
+                })),
                 Err(e) => {
                     self.edits.ask = Some(Ask::Notice("Can\u{2019}t show this commit", e));
                 }
@@ -136,9 +138,7 @@ impl State {
             }
             self.refresh();
             self.compare_open();
-            if self.commit.is_none() {
-                self.fill_diff();
-            }
+            self.refill();
         }
         if matches!(op, Op::Restore(_)) {
             self.start_search();
@@ -218,8 +218,10 @@ impl State {
             self.statuses = Rc::new(statuses(&self.snapshot.changes));
             self.source.list(&self.snapshot.changes);
         }
-        if (changed || self.stale) && self.commit.is_none() {
-            self.fill_diff();
+        if changed || self.stale {
+            self.refill();
+            // They may be on files that the diff doesn't show.
+            self.find_notes();
         }
         if listed || folders {
             self.folders = listing.folders;
@@ -234,37 +236,53 @@ impl State {
 
     /// Whether the diff shows the working tree, not a commit or what is staged, at `file`.
     pub fn is_live(&self, file: usize) -> bool {
-        let live = |c: &Change| !c.staged;
-        self.commit.is_none() && self.snapshot.changes.get(file).is_some_and(live)
+        self.viewed_commit().is_none() && self.change(file).is_some_and(|c| !c.staged)
     }
 
-    /// Fills the diff with the commit to show, or else the changes with their unsaved text.
+    /// Fills the diff with what it is to show of a commit, or of the changes with their unsaved text.
     pub fn fill_diff(&mut self) {
         let old = self.diff.files().iter().zip(&self.shown);
         let folded = old.enumerate().filter(|(i, _)| self.diff.collapsed(*i));
         let folded: BTreeSet<_> = folded.map(|(_, (_, key))| key.clone()).collect();
 
-        let (changes, mut diffs) = match &self.commit {
-            Some(shown) => (&shown.changes, self.commit_diffs.clone()),
-            None => (&self.snapshot.changes, self.diffs.clone()),
+        let commit = self.viewed_commit();
+        let of = commit.map(|c| c.about.id.clone());
+        let all = commit.map_or(&self.diffs, |c| &c.diffs);
+        let changes = self.viewed_changes();
+        let (places, mut diffs): (Vec<usize>, _) = match &self.view {
+            None => (Vec::new(), Rc::default()),
+            Some(View { file: None, .. }) => ((0..changes.len()).collect(), all.clone()),
+            Some(View {
+                file: Some((staged, path)),
+                ..
+            }) => {
+                let mut changes = changes.iter();
+                let at = changes.position(|c| c.staged == *staged && c.path == *path);
+                let diff = at.map(|i| all[i].clone());
+                (at.into_iter().collect(), Rc::new(Vec::from_iter(diff)))
+            }
         };
-        let of = self.commit.as_ref().map(|c| c.about.id.clone());
         if of.is_none() {
-            for (i, c) in changes.iter().enumerate() {
+            for (file, c) in places.iter().map(|i| &changes[*i]).enumerate() {
                 if let (false, None, Some(text)) = (c.staged, c.locked, self.edits.draft(&c.path)) {
                     // The first one copies them all.
-                    Rc::make_mut(&mut diffs)[i] = diff(c, Some(text));
+                    Rc::make_mut(&mut diffs)[file] = diff(c, Some(text));
                 }
             }
         }
-        self.shown = changes
+        self.shown = places
             .iter()
+            .map(|i| &changes[*i])
             .map(|c| (of.clone(), c.staged, c.path.clone()))
             .collect();
+        self.places = places;
         self.colors = Rc::new(Colors::new(diffs.clone()));
         self.blocks = diffs.iter().map(crate::blocks::of).collect();
         self.diff.set_shared_files(diffs);
         self.diff.set_highlight_provider(self.colors.clone());
+        if self.whole && self.one_file() {
+            self.diff.set_gaps_expanded(true);
+        }
         for (i, key) in self.shown.iter().enumerate() {
             if folded.contains(key) {
                 self.diff.set_collapsed(i, true);
@@ -274,29 +292,26 @@ impl State {
         self.find_notes();
         // Rune goes on editing a file whose text came back the same, wherever it is now.
         if let Some(file) = self.diff.editing() {
-            if self.is_live(file) {
-                let c = &self.snapshot.changes[file];
-                self.edits.opened(&c.path, &c.new);
-            } else {
+            if !self.is_live(file) {
                 self.diff.stop_edit();
+            } else if let Some((path, text)) = self.change(file).map(|c| (&c.path, &c.new)) {
+                self.edits.opened(&path.clone(), &text.clone());
             }
         }
         if of.is_none() {
             self.stale = false;
-            self.adopt_lost();
+            self.retyped = false;
         }
+        self.adopt_lost();
         self.count();
     }
 
-    /// Opens a tab for each unsaved file that has no place in the diff any more.
-    fn adopt_lost(&mut self) {
-        let lost: Vec<String> = self.edits.unsaved().map(str::to_owned).collect();
+    /// Opens a tab for each unsaved file that no tab shows any more.
+    pub fn adopt_lost(&mut self) {
+        let lost = self.edits.unsaved().filter(|path| !self.is_held(path));
+        let lost: Vec<String> = lost.map(str::to_owned).collect();
         for path in lost {
-            let mut changes = self.snapshot.changes.iter();
-            let shown = changes.any(|c| !c.staged && c.path == path);
-            if !shown && !self.has(&path) {
-                self.buffers.adopt(&path, &self.edits);
-            }
+            self.buffers.adopt(&path, &self.edits);
         }
     }
 
@@ -368,10 +383,11 @@ impl State {
             }
             return;
         }
-        if self.commit.is_some() {
-            return;
-        }
-        let files = self.diff.files().iter();
+        // The diff has the unsaved text too.
+        let live = self.viewed_commit().is_none();
+        let live = |i: usize| self.places.iter().position(|p| live && *p == i);
+        let files = self.diffs.iter().enumerate();
+        let files = files.map(|(i, f)| live(i).map_or(f, |file| &self.diff.files()[file]));
         let (added, removed) =
             files.fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
         let files = self.statuses.len();

@@ -17,6 +17,7 @@ use rune_kit::diff::DiffMode;
 use serde::{Deserialize, Serialize};
 
 use crate::buffers::{As, Buffer, Buffers, floor, next_id};
+use crate::diff_tabs::View;
 use crate::files::is_untitled;
 use crate::review::Writing;
 use crate::windows::Place;
@@ -591,6 +592,13 @@ impl State {
     }
 
     fn again(&mut self, tab: Tab) -> Option<Buffer> {
+        if let Some(view) = View::from_key(&tab.path) {
+            let mut b = Buffer::of_diff(view);
+            b.preview = tab.preview;
+            b.scroll.set(tab.scroll[1]);
+            b.placed = true;
+            return self.edits.git.then_some(b);
+        }
         let mut locked = None;
         if !self.edits.is_unsaved(&tab.path) {
             let (disk, why) = crate::buffers::read(&self.edits.root, &tab.path).ok()?;
@@ -612,7 +620,10 @@ impl State {
 /// The tabs of `p` that are worth keeping, and which one shows.
 fn tabs_of(p: &Buffers) -> (Vec<Tab>, usize) {
     let empty = |b: &&Buffer| is_untitled(&b.path) && b.edit.text.is_empty();
-    let tabs: Vec<_> = p.open.iter().filter(|b| !empty(b)).map(Tab::of).collect();
+    // What a commit changed would have to be read again.
+    let past = |b: &&Buffer| b.diff.as_ref().is_some_and(|v| v.commit.is_some());
+    let tabs = p.open.iter().filter(|b| !empty(b) && !past(b));
+    let tabs: Vec<_> = tabs.map(Tab::of).collect();
     let current = p.current().map(|b| &b.path);
     let active = tabs.iter().position(|t| Some(&t.path) == current);
     (tabs, active.unwrap_or(0))

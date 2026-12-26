@@ -12,7 +12,7 @@ use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
-use crate::{Screen, State, icons};
+use crate::{State, blocks, icons, panes};
 
 /// The text of every file that was opened for editing, wherever it is edited.
 #[derive(Default)]
@@ -156,7 +156,7 @@ impl State {
             }
             return;
         }
-        if let Some(why) = self.snapshot.changes[file].locked {
+        if let Some(why) = self.change(file).and_then(|c| c.locked) {
             self.edits.refuse(f.path(), why);
             return;
         }
@@ -172,13 +172,10 @@ impl State {
     }
 
     pub fn focus_editor(&mut self, tx: &mut Tx) {
-        match self.screen {
-            Screen::Files | Screen::Search => self.buffers.focus(),
-            Screen::Changes => {
-                if let Some(key) = self.diff.edit_key() {
-                    tx.focus_when_shown_in(key, "field", false);
-                }
-            }
+        if !self.in_diff() {
+            self.buffers.focus();
+        } else if let Some(key) = self.diff.edit_key() {
+            tx.focus_when_shown_in(key, "field", false);
         }
     }
 
@@ -207,7 +204,7 @@ impl State {
             DiffEdit::Started => {
                 if !self.is_live(file) || self.go_elsewhere(&path, None) {
                     self.diff.cancel_edit();
-                } else if let Some(why) = self.snapshot.changes[file].locked {
+                } else if let Some(why) = self.change(file).and_then(|c| c.locked) {
                     self.edits.refuse(&path, why);
                     self.diff.cancel_edit();
                 } else if let Some(text) = self.diff.edit_text() {
@@ -218,7 +215,14 @@ impl State {
             DiffEdit::Changed => {
                 if let Some(text) = self.diff.edit_text() {
                     self.colors.edited(file, text.clone());
+                    for b in panes::all(&mut self.buffers, &mut self.beside) {
+                        if b.path == path {
+                            b.set_text(&text);
+                        }
+                    }
                     self.edits.changed(&path, text);
+                    self.keep_tabs_of(&path);
+                    self.blocks[file] = blocks::of(&self.diff.files()[file]);
                 }
                 self.count();
             }
@@ -230,12 +234,12 @@ impl State {
 
     /// Saves the file being edited, or every file when none is.
     pub fn save_current(&mut self, tx: &mut Tx) {
-        let current = match self.screen {
-            Screen::Files | Screen::Search => self.buffers.current().map(|b| b.path.clone()),
-            Screen::Changes => {
-                let file = self.diff.editing();
-                file.map(|f| self.diff.files()[f].path().to_owned())
-            }
+        let current = if self.in_diff() {
+            let file = self.diff.editing().or(self.one_file().then_some(0));
+            let file = file.filter(|f| self.is_live(*f));
+            file.map(|f| self.diff.files()[f].path().to_owned())
+        } else {
+            self.buffers.current().map(|b| b.path.clone())
         };
         match current {
             Some(path) if is_untitled(&path) => self.save_as(path, Vec::new(), Then::Stay, tx),
@@ -331,9 +335,7 @@ impl State {
         }
         if !leaves {
             self.refresh();
-            if self.commit.is_none() {
-                self.fill_diff();
-            }
+            self.refill();
             self.reload();
         }
         self.go_on(then, tx);

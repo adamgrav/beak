@@ -284,8 +284,8 @@ impl State {
             }
             return;
         }
-        let open = self.buffers.current().map(|b| b.path.clone());
-        if let Some(path) = open {
+        let open = self.buffers.current().and_then(|b| b.file());
+        if let Some(path) = open.map(str::to_owned) {
             self.on_file(entry, &path, tx);
         }
     }

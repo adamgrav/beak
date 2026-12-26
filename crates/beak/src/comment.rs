@@ -3,7 +3,7 @@ use rune::{Caret, TextEdit, Tx};
 
 use crate::buffers::As;
 use crate::table::difference;
-use crate::{Screen, State, lang};
+use crate::{State, lang};
 
 /// What a comment starts with in `lang`, and ends with unless the line ends it.
 fn marks(lang: &str) -> Option<(&'static str, &'static str)> {
@@ -141,7 +141,7 @@ impl State {
         let Some(b) = self.buffers.current_mut() else {
             return;
         };
-        if self.screen == Screen::Changes || b.shown == As::Page || b.locked.is_some() {
+        if b.diff.is_some() || b.shown == As::Page || b.locked.is_some() {
             return;
         }
         let Some(marks) = lang::of(&b.path, &b.edit.text).and_then(marks) else {

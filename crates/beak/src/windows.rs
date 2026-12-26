@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune::{Tx, Waker};
 
 use crate::buffers::Buffer;
+use crate::diff_tabs::View;
 use crate::edit::Then;
 use crate::entries::after_move;
 use crate::files::{is_untitled, path_in};
 use crate::tabs::Act;
-use crate::{Screen, State, commands, panes};
+use crate::{State, commands, panes};
 
 /// What a window asks of another.
 #[derive(Clone)]
@@ -359,6 +360,12 @@ impl State {
 
     /// Gives the tabs to the window that this one belongs to. Without any, this one closes.
     pub fn return_tabs(&mut self) {
+        // Diffs stay behind, but not what was typed in them.
+        let open = self.panes().flat_map(|p| &p.open);
+        let diffs = open.filter(|b| b.diff.is_some()).map(|b| b.path.clone());
+        let diffs: Vec<_> = diffs.collect();
+        self.drop_tabs(&diffs);
+        self.adopt_lost();
         let open = || self.panes().flat_map(|p| &p.open);
         let owner = self.place.owner;
         let taken = open().find(|b| {
@@ -393,9 +400,6 @@ impl State {
     }
 
     fn take_tabs(&mut self, tabs: Vec<Taken>, current: Option<String>, tx: &mut Tx) {
-        if self.screen == Screen::Changes {
-            self.show(Screen::Files, tx);
-        }
         let mut shown = self.buffers.active;
         for t in tabs {
             let Taken {
@@ -440,6 +444,15 @@ impl State {
         self.move_notes(old, new);
         for b in panes::all(&mut self.buffers, &mut self.beside) {
             moved(&mut b.path);
+            // One of a commit stays what it was.
+            if let Some(View {
+                commit: None,
+                file: Some((_, path)),
+            }) = &mut b.diff
+            {
+                moved(path);
+                b.path = b.diff.as_ref().map(View::key).unwrap_or_default();
+            }
         }
         self.buffers.recent.iter_mut().for_each(moved);
     }

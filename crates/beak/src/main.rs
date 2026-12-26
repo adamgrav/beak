@@ -8,6 +8,7 @@ mod changes;
 mod commands;
 mod comment;
 mod diff_find;
+mod diff_tabs;
 mod edit;
 mod entries;
 mod files;
@@ -64,6 +65,7 @@ use rune_kit::{FileNode, Kit, PaneState, SplitView, TreeModel};
 use buffers::As;
 use buffers::Buffers;
 use diff_find::DiffFind;
+use diff_tabs::{Opening, View, Walk};
 use edit::{Edits, Then};
 use find::Find;
 use graph::Graph;
@@ -72,7 +74,7 @@ use lang::Colors;
 use markdown::{Images, is_markdown};
 use palette::Palette;
 use search::Search;
-use source::{Shown, Source};
+use source::{Shown, Source, Wish};
 use start::Start;
 use terminal::Terminals;
 use theme::{BG, MUTED, PANEL, TEXT, hex, kit};
@@ -85,10 +87,10 @@ const LAST: f32 = 0.001;
 /// How small a window can be made.
 const LEAST: (f32, f32) = (640.0, 400.0);
 
+/// What stands beside the open files.
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Files,
-    /// The open files as well, with a search of all files beside them.
     Search,
     Changes,
 }
@@ -156,11 +158,13 @@ struct State {
     /// Whether the headings of Markdown files are listed beside them.
     outline: bool,
     review: review::Review,
-    /// The commit that the diff shows in place of the changes.
-    commit: Option<Shown>,
-    /// The diff of each of its changes.
-    commit_diffs: Rc<Vec<FileDiff>>,
-    commit_request: Latest<Result<(Shown, Vec<FileDiff>), String>>,
+    /// The commit whose files are listed.
+    commit: Option<Rc<Shown>>,
+    commit_request: Latest<Result<source::Read, String>>,
+    /// What to do with the commit that was asked for.
+    wish: Wish,
+    /// A diff to open as soon as that can be done.
+    opening: Option<Opening>,
     /// The branches to choose from.
     branches: Latest<Result<Vec<Branch>, String>>,
     /// How putting the command in its place went.
@@ -172,6 +176,17 @@ struct State {
     pill: pill::Pill,
     /// Whether the menu offers to restart, and has the daily check ticked.
     menu_shows: (bool, bool),
+    /// What the diff shows. It stays filled while another tab is in front.
+    view: Option<View>,
+    /// The tab that the diff is in, if that shows.
+    facing: Option<u32>,
+    /// Where each file of the diff is among the changes.
+    places: Vec<usize>,
+    /// Whether the diff of a single file shows what did not change as well.
+    whole: bool,
+    walk: Walk,
+    /// A file was edited in a tab since the diff was filled.
+    retyped: bool,
     /// Which commit, side and path each file of the diff is of.
     shown: Vec<(Option<String>, bool, String)>,
     /// The blocks of each file of the diff.
@@ -240,14 +255,21 @@ impl State {
             outline: false,
             review: review::Review::default(),
             commit: None,
-            commit_diffs: Rc::default(),
             commit_request: Latest::default(),
+            wish: Wish::default(),
+            opening: None,
             branches: Latest::default(),
             installing: Latest::default(),
             handle: Rc::default(),
             updates_seen: 0,
             pill: pill::Pill::default(),
             menu_shows: commands::menu_shows(),
+            view: None,
+            facing: None,
+            places: Vec::new(),
+            whole: true,
+            walk: Walk::default(),
+            retyped: false,
             shown: Vec::new(),
             blocks: Vec::new(),
             diff: DiffState::new(Vec::new()),
@@ -309,8 +331,8 @@ impl State {
         open.map_or_else(
             || self.title.clone(),
             |b| {
-                let path = files::shown(&b.path);
-                let name = path.rsplit('/').next().unwrap_or(path);
+                let path = b.title();
+                let name = path.rsplit('/').next().unwrap_or(&path);
                 format!("{name} \u{2014} {}", self.title)
             },
         )
@@ -353,28 +375,28 @@ impl State {
         }
     }
 
-    /// Changes what stands beside the editor, or shows the diff in its place.
-    fn show(&mut self, screen: Screen, tx: &mut Tx) {
+    /// Changes what stands beside the editor.
+    fn show(&mut self, screen: Screen, _: &mut Tx) {
         if self.screen == screen {
             return;
         }
-        let before = std::mem::replace(&mut self.screen, screen);
-        if screen == Screen::Changes {
-            if self.stale {
-                self.fill_diff();
-            }
-            self.look();
-            return;
-        }
-        if before == Screen::Changes {
-            self.diff.stop_edit();
-            self.refresh();
-            self.buffers.restore_scroll(tx);
-        }
+        self.screen = screen;
         self.look();
         if screen == Screen::Search {
             self.start_search();
         }
+    }
+}
+
+impl State {
+    /// Starts with all changes on one page.
+    fn show_all(&mut self) {
+        self.screen = Screen::Changes;
+        self.opening = Some(Opening {
+            view: View::all(None),
+            keep: true,
+            line: None,
+        });
     }
 }
 
@@ -589,8 +611,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }))
         .child(row().grow(1.0))
         .children(update::button(&k).filter(|_| !s.is_small() && !s.pill.open));
-    let bar = match (s.screen, s.buffers.current()) {
-        (Screen::Changes, _) => bar
+    let bar = match s.buffers.current() {
+        Some(b) if b.diff.is_some() => bar
             .children(s.has_pages().then(|| {
                 let show = |on| move |s: &mut State, _: &mut Tx| s.show_pages(on);
                 switch("Markdown")
@@ -598,7 +620,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(choice("Page", s.pages.on, &k, show(true)))
             }))
             .children((!s.diff.files().is_empty()).then(|| modes(s, &k))),
-        (_, Some(b)) => bar
+        Some(b) => bar
             .child(
                 text(files::shown(&b.path).to_owned())
                     .font(k.ty.ui)
@@ -618,23 +640,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     ))
                     .child(choice("Page", b.shown == As::Page, &k, show(As::Page)))
             })),
-        _ => bar,
+        None => bar,
     };
 
-    let message = s.error.clone().or_else(|| {
-        (s.screen == Screen::Changes && s.diff.files().is_empty()).then(|| {
-            let none = if s.loading {
-                "Reading the changes\u{2026}"
-            } else if !s.edits.has_folder() {
-                "Open a folder to see its changes."
-            } else if s.edits.git {
-                "No changes in the working tree."
-            } else {
-                "This folder is not in a Git repository, so there are no changes to show."
-            };
-            none.to_owned()
-        })
-    });
     let (width, height) = cx.window_size();
     let panel_h = s.terminals.shown_height(height - BAR_H);
     let side = if s.is_small() {
@@ -642,7 +650,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         RAIL_W + s.sidebar.shown_width()
     };
-    let main = match message {
+    let main = match s.error.clone() {
         _ if s.is_blank() => start::view(s, &k),
         Some(m) => col()
             .w_full()
@@ -650,22 +658,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .padding(48.0)
             .center()
             .child(text(m).font(k.ty.ui).color(k.c.text_muted).wrap()),
-        None if s.screen != Screen::Changes => {
-            panes::view(s, [width - side, height - BAR_H - panel_h], &k)
-        }
-        None => col()
-            .w_full()
-            .h_full()
-            .children(source::commit_bar(s, &k))
-            .child(
-                col()
-                    .key("diff")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(changes::changes(s, width - side, &k))
-                    .children(find::bar(s, width - side, &k)),
-            ),
+        None => panes::view(s, [width - side, height - BAR_H - panel_h], &k),
     };
     let main = col()
         .w_full()
@@ -691,10 +684,10 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
     let spec = AppSpec {
         scenes: &[
             ("unified", |s: &mut State| {
-                s.screen = Screen::Changes;
                 s.diff.set_mode(DiffMode::Unified);
+                s.show_all();
             }),
-            ("changes", |s: &mut State| s.screen = Screen::Changes),
+            ("changes", State::show_all),
         ],
         on_key: Some(commands::on_key),
         setup: Some(|s: &mut State, waker| {
@@ -714,6 +707,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             if let Some(y) = s.source.graph_to.take() {
                 tx.scroll_to_instant("graph", 0.0, y);
             }
+            s.face_diff(tx);
             s.poll_keeper(tx);
             let any = any | s.poll_blame() | s.caret.poll(tx);
             if any && let Some(then) = s.leaving.take() {

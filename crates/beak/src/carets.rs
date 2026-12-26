@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use rune::{Caret, Chord, KeyEvent, TextEdit, Tx, WindowEvent};
 
+use crate::State;
 use crate::buffers::As;
-use crate::{Screen, State};
 
 /// How long the caret goes on blinking after the last key or click. Once nothing is drawn for a
 /// second, macOS takes back about 100 MB that it holds for drawing.
@@ -103,7 +103,7 @@ impl State {
         let Some(b) = self.buffers.current_mut() else {
             return;
         };
-        if self.screen == Screen::Changes || b.cell.is_some() {
+        if b.diff.is_some() || b.cell.is_some() {
             return;
         }
         let before = b.edit.carets();

@@ -11,11 +11,13 @@ use rune_kit::diff::{Annotation, DiffMode, DiffView, LineRange, LineRef, Side};
 use rune_kit::{Button, ButtonVariant, Kit, TextArea};
 use serde::{Deserialize, Serialize};
 
+use crate::diff_tabs::View;
 use crate::entries::after_move;
 use crate::sidebar::{GAP, PADDING, ROW_H};
+use crate::source::Wish;
 use crate::source::action;
 use crate::theme::{MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{Screen, State, icons, kept, lang, start};
+use crate::{State, icons, kept, lang, start};
 
 /// How many lines around those of a note help to find them again.
 const AROUND: usize = 3;
@@ -239,7 +241,7 @@ impl State {
 
     /// The file of the diff that `note` is on, if it is there.
     fn file_of(&self, note: &Note) -> Option<usize> {
-        let commit = self.commit.as_ref().map(|c| &c.about.id);
+        let commit = self.viewed_commit().map(|c| &c.about.id);
         if commit != note.commit.as_ref().map(|c| &c.0) {
             return None;
         }
@@ -260,14 +262,12 @@ impl State {
         self.review.read(&self.edits.root);
         let mut notes = std::mem::take(&mut self.review.notes);
         let before = notes.clone();
-        if self.commit.is_none() {
-            for n in notes.iter_mut().filter(|n| n.commit.is_none()) {
-                self.find_note(n);
-            }
+        for n in notes.iter_mut().filter(|n| n.commit.is_none()) {
+            self.find_note(n);
         }
         self.review.notes = notes;
         if let Some(mut draft) = self.review.draft.take() {
-            if self.commit.is_none() && draft.note.commit.is_none() {
+            if draft.note.commit.is_none() {
                 self.find_note(&mut draft.note);
             }
             let shown = self.file_of(&draft.note).is_some();
@@ -286,12 +286,21 @@ impl State {
     }
 
     fn find_note(&self, n: &mut Note) {
-        let side = if n.old { Side::Old } else { Side::New };
-        if let Some(file) = self.file_of(n) {
-            n.staged = self.shown[file].1;
-            if let Some(text) = self.diff.files()[file].text(side) {
-                n.find(text);
-            }
+        let changes = &self.snapshot.changes;
+        let is = |staged: Option<bool>| {
+            let mut changes = changes.iter();
+            changes.find(|c| c.path == n.path && staged.is_none_or(|w| w == c.staged))
+        };
+        // Staging a file takes its notes along.
+        if let Some(c) = is(Some(n.staged)).or_else(|| is(None)) {
+            n.staged = c.staged;
+            let draft = self.edits.draft(&c.path);
+            let draft = draft.filter(|_| !c.staged && c.locked.is_none());
+            n.find(if n.old {
+                &c.old
+            } else {
+                draft.unwrap_or(&c.new)
+            });
         } else if n.old {
             n.outdated = true;
         } else {
@@ -341,8 +350,7 @@ impl State {
             old: side == Side::Old,
             staged,
             commit: self
-                .commit
-                .as_ref()
+                .viewed_commit()
                 .map(|c| (c.about.id.clone(), c.about.subject.clone())),
             lines,
             ..Note::default()
@@ -437,23 +445,30 @@ impl State {
         let Some(n) = self.review.notes.iter().find(|n| n.id == id).cloned() else {
             return;
         };
+        let side = if n.old { Side::Old } else { Side::New };
+        let line = LineRef::new(side, n.lines.0);
+        if self.front_diff().is_none() || self.file_of(&n).is_none() {
+            let mut changes = self.snapshot.changes.iter();
+            let change = changes.find(|c| c.path == n.path && c.staged == n.staged);
+            if let Some((commit, _)) = &n.commit {
+                self.ask_for_commit(commit, Wish::File(n.path.clone(), Some(line)));
+            } else if let Some(c) = change {
+                let view = View::of(None, c);
+                self.open_diff(view, false, tx);
+            } else if self.paths.contains(&n.path) {
+                self.open(&n.path, Some(n.lines.0), true, tx);
+            }
+        }
         if let Some(file) = self.file_of(&n) {
-            let side = if n.old { Side::Old } else { Side::New };
             if self.is_page(file) {
                 self.show_pages(false);
             }
             self.fold(file, false);
-            self.diff
-                .scroll_to_line(file, LineRef::new(side, n.lines.0), tx);
-        } else if let Some((commit, _)) = &n.commit {
-            self.ask_for_commit(commit, None);
-        } else if self.commit.is_some() {
-            self.close_commit();
-            if self.file_of(&n).is_some() {
-                self.go_to_note(id, tx);
+            if self.one_file() {
+                self.go_to_line(line, tx);
+            } else {
+                self.diff.scroll_to_line(file, line, tx);
             }
-        } else if self.paths.contains(&n.path) {
-            self.open(&n.path, Some(n.lines.0), true, tx);
         }
     }
 }
@@ -686,7 +701,7 @@ pub fn list(s: &State, k: &Kit) -> Option<El> {
 
 /// Whether notes can be put on the diff.
 pub fn can_note(s: &State) -> bool {
-    s.screen == Screen::Changes && s.edits.git
+    s.front_diff().is_some() && s.edits.git
 }
 
 #[cfg(test)]

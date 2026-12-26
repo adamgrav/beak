@@ -6,9 +6,11 @@ use std::rc::Rc;
 use repo::git::Commit;
 use repo::{Change, Link, Status};
 use rune::{Anim, Color, Cursor, El, Icon, Key, Span, TextEdit, Tx, col, icon, rich, row, text};
+use rune_kit::diff::{FileDiff, LineRef};
 use rune_kit::{FileNode, FileTree, Kit, SplitPane, TextArea};
 use rune_kit::{Tree, TreeItem, TreeModel, TreeRow};
 
+use crate::diff_tabs::{Opening, View};
 use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
@@ -184,13 +186,30 @@ impl State {
         changes.filter(move |c| c.staged == staged && within(&c.path, path))
     }
 
-    /// Scrolls to the first change at or under `path`.
-    fn show_change(&mut self, staged: bool, path: &str, tx: &mut Tx) {
-        self.close_commit();
-        let mut changes = self.snapshot.changes.iter();
-        let file = changes.position(|c| c.staged == staged && within(&c.path, path));
-        if let Some(file) = file {
-            self.diff.scroll_to_file(file, tx);
+    /// Shows the diff of the row `id`, if that is a file.
+    fn show_change(&mut self, id: &str, keep: bool, tx: &mut Tx) {
+        let node = self.source.tree.get(id);
+        if let Some(n) = node.filter(|n| matches!(n.kind, Kind::File(_))) {
+            let view = View {
+                commit: None,
+                file: Some((n.staged, n.path.clone())),
+            };
+            self.show_diff(view, keep, tx);
+        }
+    }
+
+    /// Chooses the change whose diff is in front.
+    pub fn choose_change(&mut self) {
+        if let Some(View {
+            commit: None,
+            file: Some((staged, path)),
+        }) = &self.view
+        {
+            let id = id(*staged, path);
+            if self.source.tree.contains(&id) {
+                self.source.folder = None;
+                self.source.tree.select(&id);
+            }
         }
     }
 
@@ -337,59 +356,83 @@ impl State {
         }
     }
 
-    /// Shows what a commit changed, or the working tree again if it is shown already.
+    /// Lists what a commit changed below it, or no longer. In the history of a file, shows what the
+    /// commit did to that.
     pub fn show_commit(&mut self, id: &str, _: &mut Tx) {
-        if self.commit.as_ref().is_some_and(|c| c.about.id == id) {
-            self.close_commit();
-            return;
-        }
         let path = self.history.as_ref().and_then(|h| h.path_at(id));
-        self.ask_for_commit(id, path.map(str::to_owned));
+        if let Some(path) = path.map(str::to_owned) {
+            self.ask_for_commit(id, Wish::File(path, None));
+        } else if self.commit.as_ref().is_some_and(|c| c.about.id == id) {
+            self.close_commit();
+        } else {
+            self.ask_for_commit(id, Wish::List);
+        }
     }
 
-    /// Has the diff show what a commit changed, or only what it did to the file at `path`.
-    pub fn ask_for_commit(&mut self, id: &str, path: Option<String>) {
+    /// Lists what a commit changed, and opens what is wished for.
+    pub fn ask_for_commit(&mut self, id: &str, wish: Wish) {
+        self.wish = wish;
+        if let Some(shown) = self.commit.clone().filter(|c| c.about.id == id) {
+            self.commit_request.cancel();
+            self.take_commit(shown);
+            return;
+        }
         let root = self.edits.root.clone();
         self.commit_request.request(id.to_owned(), move |id| {
             let said = |e: std::io::Error| e.to_string();
             let about = repo::git::find_commit(&root, &id).map_err(said)?;
             let mut changes = repo::git::commit_changes(&root, &id).map_err(said)?;
-            let all = changes.len();
-            if let Some(path) = &path {
-                changes.retain(|c| c.path == *path);
-            }
             sort(&mut changes);
             let diffs = diffs(&changes);
-            let shown = Shown {
-                about,
-                more: all - changes.len(),
-                changes,
-            };
-            Ok((shown, diffs))
+            Ok((about, changes, diffs))
         });
     }
 
-    /// Scrolls to a file of the commit that shows.
-    pub fn show_commit_file(&mut self, file: usize, tx: &mut Tx) {
-        self.diff.scroll_to_file(file, tx);
+    /// Lists the files of `shown`, and has what was wished for opened in the next frame.
+    pub fn take_commit(&mut self, shown: Rc<Shown>) {
+        let opening = |view, keep, line| Opening { view, keep, line };
+        self.opening = match std::mem::replace(&mut self.wish, Wish::List) {
+            Wish::List => None,
+            Wish::All => Some(opening(View::all(Some(shown.clone())), false, None)),
+            Wish::File(path, line) => {
+                let change = shown.changes.iter().find(|c| c.path == path);
+                let view = change.map(|c| View::of(Some(shown.clone()), c));
+                let view = view.unwrap_or_else(|| View::all(Some(shown.clone())));
+                Some(opening(view, false, line))
+            }
+        };
+        self.keep_commits_still(|s| s.commit = Some(shown));
     }
 
+    /// Lists the files of no commit.
     pub fn close_commit(&mut self) {
         self.commit_request.cancel();
-        if self.commit.take().is_some() {
-            self.commit_diffs = Rc::default();
-            self.fill_diff();
-        }
+        self.commit = None;
     }
 }
 
-/// A commit shown in place of the changes.
+/// What to do with a commit once it is read.
+#[derive(Default)]
+pub enum Wish {
+    /// Only list its files.
+    #[default]
+    List,
+    /// Show all of them on one page.
+    All,
+    /// Show what it did to this file, at a line if given.
+    File(String, Option<LineRef>),
+}
+
+/// A commit, and what it changed.
 pub struct Shown {
     pub about: Commit,
-    /// How many other files it changed.
-    pub more: usize,
     pub changes: Vec<Change>,
+    /// The diff of each change.
+    pub diffs: Rc<Vec<FileDiff>>,
 }
+
+/// What a commit was found to be, by a thread that can't share it yet.
+pub type Read = (Commit, Vec<Change>, Vec<FileDiff>);
 
 pub fn action(label: String, glyph: &'static Icon, run: impl Fn(&mut State) + 'static) -> El {
     button(label, glyph, move |s, _| run(s))
@@ -430,6 +473,10 @@ fn actions(n: &Node) -> El {
         .radius(4.0)
         .fill(hex(PANEL))
         .group_opacity(0.0, 1.0);
+    if matches!(n.kind, Kind::Group(_)) {
+        let label = "Show all on one page";
+        out = out.child(button(label, &icons::ALL, State::open_all));
+    }
     if !n.staged {
         let path = n.path.clone();
         let label = format!("Discard {what}");
@@ -587,17 +634,10 @@ fn changes(s: &State, k: &Kit) -> El {
     })
     .on_select(|s: &mut State, id: &str, tx: &mut Tx| {
         s.source.folder = None;
-        if let Some(n) = s.source.tree.get(id) {
-            let (staged, path) = (n.staged, n.path.clone());
-            s.show_change(staged, &path, tx);
-        }
+        s.show_change(id, false, tx);
     })
     .on_open(|s: &mut State, id: &str, tx: &mut Tx| {
-        let file = s.source.tree.get(id);
-        let file = file.filter(|n| matches!(n.kind, Kind::File(s) if s != Status::Deleted));
-        if let Some(path) = file.map(|n| n.path.clone()) {
-            s.open(&path, None, true, tx);
-        }
+        s.show_change(id, true, tx);
     })
     .build(s, k)
 }
@@ -654,14 +694,26 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         .px(10.0)
         .py(1.0)
         .fill(hex(PANEL));
+    let why = if !s.edits.has_folder() {
+        "Open a folder to see its changes."
+    } else if !s.edits.git {
+        "This folder is not in a Git repository, so there are no changes to show."
+    } else if s.loading {
+        "Reading the changes\u{2026}"
+    } else {
+        "No changes in the working tree."
+    };
+    let why = text(why).font(k.ty.ui).color(hex(MUTED)).wrap();
+    let why = row().key("why").w_full().px(PADDING).py(6.0).child(why);
     if !s.edits.git {
-        return panel;
+        return panel.child(why);
     }
     let top = col()
         .key("top")
         .w_full()
         .h_full()
         .child(message(s, k))
+        .children(s.snapshot.changes.is_empty().then_some(why))
         .child(changes(s, k).grow(1.0).min_h(0.0))
         .children(review::list(s, k));
     let open = s.source.graph_open;
@@ -712,17 +764,25 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     panel.child(split.grow(1.0).min_h(0.0))
 }
 
-/// What is above the diff while it shows a commit.
-pub fn commit_bar(s: &State, k: &Kit) -> Option<El> {
-    let shown = s.commit.as_ref()?;
+/// How high the bar of a commit is.
+pub const COMMIT_H: f32 = 36.0;
+
+/// What is above the diff `view`, `width` wide, if that is of a commit.
+pub fn commit_bar(view: &View, width: f32, k: &Kit) -> Option<El> {
+    let shown = view.commit.as_ref()?;
     let (subject, author) = (&shown.about.subject, &shown.about.author);
     let count = shown.changes.len();
     let files = if count == 1 { "file" } else { "files" };
     let id = &shown.about.id[..10.min(shown.about.id.len())];
+    let about = if view.file.is_none() {
+        format!("{author}  \u{b7}  {id}  \u{b7}  {count} {files}")
+    } else {
+        format!("{author}  \u{b7}  {id}")
+    };
     let bar = row()
         .key("commit")
         .w_full()
-        .h(36.0)
+        .h(COMMIT_H)
         .px(16.0)
         .gap(10.0)
         .items_center()
@@ -733,29 +793,25 @@ pub fn commit_bar(s: &State, k: &Kit) -> Option<El> {
                 .font(theme::strong(k))
                 .color(hex(TEXT))
                 .truncate()
+                .min_w(0.0)
                 .shrink(),
         )
-        .child(
-            text(format!("{author}  ·  {id}  ·  {count} {files}"))
+        .children((width >= 480.0).then(|| {
+            text(about)
                 .font(k.ty.ui)
                 .color(hex(MUTED))
-                .shrink_by(0.0),
-        )
-        .children((shown.more > 0).then(|| {
-            let id = shown.about.id.clone();
-            let label = match shown.more {
-                1 => "Show 1 more file".to_owned(),
-                n => format!("Show {n} more files"),
-            };
-            history::link("more", label, k)
-                .on_press(move |s: &mut State, _: &mut Tx| s.ask_for_commit(&id, None))
+                .truncate()
+                .min_w(0.0)
+                .shrink()
         }))
         .child(row().grow(1.0))
-        .child(action(
-            "Back to changes".into(),
-            &icons::CLOSE,
-            State::close_commit,
-        ));
+        .children((view.file.is_some() && count > 1).then(|| {
+            let shown = shown.clone();
+            let label = format!("All {count} files");
+            history::link("all", label, k).on_press(move |s: &mut State, tx: &mut Tx| {
+                s.open_diff(View::all(Some(shown.clone())), true, tx);
+            })
+        }));
     Some(bar)
 }
 
@@ -780,11 +836,10 @@ fn folder_parts(s: &State, n: &Node, r: &TreeRow, font: rune::TextStyle) -> El {
         r,
         font,
         |folder, path| {
-            let (staged, target, id) = (n.staged, path.to_owned(), id.clone());
-            folder.on_press(move |s: &mut State, tx: &mut Tx| {
+            let (target, id) = (path.to_owned(), id.clone());
+            folder.on_press(move |s: &mut State, _: &mut Tx| {
                 s.source.tree.select(&id);
                 s.source.folder = Some(target.clone());
-                s.show_change(staged, &target, tx);
             })
         },
     )

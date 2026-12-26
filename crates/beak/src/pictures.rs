@@ -1,7 +1,6 @@
 //! Pictures: before and after next to each other in the diff, or the open file by itself.
 use std::sync::Arc;
 
-use repo::Change;
 use rune::image::Image;
 use rune::{Color, Cursor, El, Tx, col, row, text};
 use rune_kit::Kit;
@@ -51,17 +50,6 @@ fn picture(image: &Image, name: &str, key: &'static str, scale: f32, border: Col
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State, _: &mut Tx| s.enlarged = Some(shown.clone())),
         )
-}
-
-impl State {
-    /// What `file` of the diff was made from.
-    pub fn change(&self, file: usize) -> Option<&Change> {
-        let changes = match &self.commit {
-            Some(shown) => &shown.changes,
-            None => &self.snapshot.changes,
-        };
-        changes.get(file)
-    }
 }
 
 /// `file` of the diff before and after, if it is a picture.
