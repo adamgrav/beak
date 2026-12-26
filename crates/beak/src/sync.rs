@@ -6,6 +6,7 @@ use repo::{Change, Status};
 use rune_kit::FileTree;
 
 use crate::edit::Ask;
+use crate::files::unnamed_id;
 use crate::graph::Graph;
 use crate::lang::Colors;
 use crate::windows::Note;
@@ -301,40 +302,60 @@ impl State {
 
     /// Lists the files again, leaving open folders open.
     pub fn list_files(&mut self, paths: Vec<String>) {
-        let mut tree = FileTree::new()
-            .key(crate::entries::TREE)
-            .dirs(&self.folders)
-            .build(paths.iter().map(|p| (p, ())));
-        let mut folders: Vec<&str> = self.explorer.children(None).collect();
-        while let Some(id) = folders.pop() {
-            if self.explorer.is_expanded(id) {
-                tree.set_expanded(id, true);
-                // A row for several folders comes apart when there is more in one of them.
-                for (at, _) in id.match_indices('/') {
-                    if !self.explorer.contains(&id[..at]) {
-                        tree.set_expanded(&id[..at], true);
-                    }
-                }
-            }
-            folders.extend(self.explorer.children(Some(id)));
-        }
-        // A folder stays chosen, as that is where the next new file goes.
-        let chosen = self.explorer.cursor();
-        let chosen = chosen.filter(|id| self.explorer.get(id).is_some_and(|n| n.dir));
-        if let Some(id) = chosen.filter(|id| tree.contains(id)) {
-            tree.select(id);
-        } else if let Some(b) = self.buffers.current() {
-            tree.select(&b.path);
-        }
         let naming = self.naming();
         let renaming = self.renaming();
-        self.explorer = tree;
         self.paths = paths;
         if let Some((folder, dir, name)) = naming {
             self.name_new(&folder, dir, &name);
+        } else {
+            self.build_tree(None);
         }
         if let Some((id, name)) = renaming.filter(|(id, _)| self.explorer.contains(id)) {
             self.explorer.begin_edit(&id, name);
+        }
+    }
+
+    /// The folders of the tree that are open, also inside closed ones.
+    pub fn open_folders(&self) -> Vec<String> {
+        let mut open = Vec::new();
+        let mut left: Vec<&str> = self.explorer.children(None).collect();
+        while let Some(id) = left.pop() {
+            if self.explorer.is_expanded(id) {
+                open.push(id.to_owned());
+            }
+            left.extend(self.explorer.children(Some(id)));
+        }
+        open
+    }
+
+    /// Fills the tree, with a row for something new in a folder if given.
+    pub fn build_tree(&mut self, new: Option<(&str, bool)>) {
+        let new = new.map(|(folder, dir)| unnamed_id(folder, dir));
+        let mut tree = FileTree::new()
+            .key(crate::entries::TREE)
+            .dirs(&self.folders)
+            .build(self.paths.iter().chain(&new).map(|p| (p, ())));
+        for id in self.open_folders() {
+            tree.set_expanded(&id, true);
+            // A row for several folders comes apart when there is more in one of them.
+            for (at, _) in id.match_indices('/') {
+                if !self.explorer.contains(&id[..at]) {
+                    tree.set_expanded(&id[..at], true);
+                }
+            }
+        }
+        let open = self.buffers.current().map(|b| b.path.clone());
+        // A folder stays chosen, or nothing, as that says where the next new file goes.
+        let chosen = self.chosen().map(str::to_owned);
+        let nothing =
+            chosen.is_none() && open.as_ref().is_some_and(|id| self.explorer.contains(id));
+        let folder = chosen.filter(|id| self.is_folder(id));
+        self.explorer = tree;
+        if !nothing
+            && !folder.is_some_and(|id| self.choose_entry(&id))
+            && let Some(open) = open
+        {
+            self.explorer.select(&open);
         }
     }
 

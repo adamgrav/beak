@@ -132,7 +132,8 @@ fn tree(changes: &[Change]) -> TreeModel<Node> {
     out
 }
 
-fn within(path: &str, folder: &str) -> bool {
+/// Whether `path` is at or under `folder`.
+pub fn within(path: &str, folder: &str) -> bool {
     let rest = path.strip_prefix(folder);
     folder.is_empty() || rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
@@ -744,33 +745,53 @@ fn part_paths<'a>(path: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str
     })
 }
 
-/// The folders of a compacted row, each underlined under the pointer and selected by a click.
+/// The folders of a compacted row, each selected by a click.
 fn folder_parts(s: &State, n: &Node, r: &TreeRow, font: rune::TextStyle) -> El {
+    let id = id(n.staged, &n.path);
+    parts(
+        (&n.path, &n.name),
+        s.source.folder.as_deref(),
+        r,
+        font,
+        |folder, path| {
+            let (staged, target, id) = (n.staged, path.to_owned(), id.clone());
+            folder.on_press(move |s: &mut State, tx: &mut Tx| {
+                s.source.tree.select(&id);
+                s.source.folder = Some(target.clone());
+                s.show_change(staged, &target, tx);
+            })
+        },
+    )
+}
+
+/// The folders that a row for `path` shows as `name`, each underlined under the pointer or when it
+/// is the one chosen. `wire` says what each does.
+pub fn parts(
+    (path, name): (&str, &str),
+    chosen: Option<&str>,
+    r: &TreeRow,
+    font: rune::TextStyle,
+    wire: impl Fn(El, &str) -> El,
+) -> El {
     let color = hex(if r.selected { TEXT } else { MUTED });
     let x = PADDING + r.depth as f32 * INDENT + CHEVRON + GAP;
     let mut parts = row().key("parts").h(ROW_H).center_y().absolute(x, 0.0);
-    for (i, (part, path)) in part_paths(&n.path, &n.name).enumerate() {
+    for (i, (part, path)) in part_paths(path, name).enumerate() {
         if i > 0 {
             parts = parts.child(text("/").font(font).color(color).mx(2.0).a11y_hidden());
         }
-        let chosen = r.selected && s.source.folder.as_deref() == Some(path);
+        let chosen = r.selected && chosen == Some(path);
         let line = Span::new(0, part.len()).underline(color);
         let underlined = rich(part.to_owned(), vec![line]).font(font).color(color);
-        let (staged, target) = (n.staged, path.to_owned());
-        let id = id(staged, &n.path);
-        let mut folder = row()
+        let folder = row()
             .key(path.to_owned())
             .h(ROW_H)
             .center_y()
             .hover_group()
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .cursor(Cursor::Pointer)
-            .label(format!("Select folder {path}"))
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.source.tree.select(&id);
-                s.source.folder = Some(target.clone());
-                s.show_change(staged, &target, tx);
-            });
+            .label(format!("Select folder {path}"));
+        let mut folder = wire(folder, path);
         folder = if chosen {
             folder.child(underlined)
         } else {

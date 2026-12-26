@@ -4,11 +4,12 @@ use std::io;
 use std::path::{Component, Path};
 
 use rune::{El, FileDialogOptions, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, FileNode, Kit};
+use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::buffers::Buffer;
 use crate::commands::symbols;
 use crate::edit::{Ask, Then};
+use crate::source::within;
 use crate::theme::{MUTED, hex};
 use crate::windows::Note;
 use crate::{Screen, State};
@@ -17,13 +18,23 @@ use crate::{Screen, State};
 /// and nothing is ever written to the top of the disk, so no real file has such a path.
 const UNTITLED: &str = "/Untitled-";
 /// The names in the tree of a file and a folder that are still to be named.
-const UNNAMED: [&str; 2] = ["\0", "\0/"];
+const UNNAMED: [&str; 2] = ["\0", "\0\0"];
 
 /// The folder that the row `id` is for something new in, and whether that is a folder.
 pub fn unnamed(id: &str) -> Option<(&str, bool)> {
     let [file, folder] = UNNAMED;
     let inside = |name, dir| Some((id.strip_suffix(name)?.trim_end_matches('/'), dir));
-    inside(file, false).or_else(|| inside(folder, true))
+    inside(folder, true).or_else(|| inside(file, false))
+}
+
+/// The row for something new in `folder`.
+pub fn unnamed_id(folder: &str, dir: bool) -> String {
+    let name = UNNAMED[usize::from(dir)];
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
 }
 
 pub fn is_untitled(path: &str) -> bool {
@@ -188,7 +199,7 @@ impl State {
             options.message = Some(format!("Save {} as", shown(&path)));
             // Without an extension, as it would stay behind the one that is typed.
             options.file_name = Some("Untitled".to_owned());
-            let chosen = self.explorer.cursor().map(|id| self.folder_of(id));
+            let chosen = self.chosen().map(|id| self.folder_of(id));
             Some(self.edits.root.join(chosen.unwrap_or_default()))
         } else {
             let old = self.edits.root.join(&path);
@@ -279,7 +290,7 @@ impl State {
 
     /// The folder that `id` in the tree is, or is in.
     pub fn folder_of(&self, id: &str) -> String {
-        if self.explorer.get(id).is_some_and(|n| n.dir) {
+        if self.is_folder(id) {
             return id.to_owned();
         }
         id.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned()
@@ -287,17 +298,8 @@ impl State {
 
     /// Adds a row to the tree for the name of a new file or folder in `folder`.
     pub fn name_new(&mut self, folder: &str, dir: bool, typed: &str) {
-        let parent = (!folder.is_empty()).then_some(folder);
-        let id = format!("{folder}/{}", UNNAMED[usize::from(dir)]);
-        let node = FileNode {
-            name: String::new(),
-            path: id.clone(),
-            dir,
-            data: (!dir).then_some(()),
-        };
-        if !self.explorer.contains(&id) && !self.explorer.insert(parent, id.clone(), node) {
-            return;
-        }
+        self.build_tree(Some((folder, dir)));
+        let id = unnamed_id(folder, dir);
         self.buffers.blur();
         self.explorer.expand_to(&id);
         self.explorer.begin_edit(&id, typed);
@@ -324,15 +326,17 @@ impl State {
     /// Makes what was given a name in the row at `id`, or with no name, does not.
     pub fn named(&mut self, id: &str, name: &str, tx: &mut Tx) {
         let Some((folder, dir)) = unnamed(id) else {
-            return self.renamed(id, name, tx);
+            let part = self.renamed_part.take();
+            let old = part.filter(|part| within(id, part));
+            return self.renamed(old.as_deref().unwrap_or(id), name, tx);
         };
         // Takes the row for the name away.
         let paths = std::mem::take(&mut self.paths);
         self.list_files(paths);
         // Chosen as before, for another try, unless that is a file in there.
-        let chosen = self.explorer.cursor().map(|id| self.folder_of(id));
+        let chosen = self.chosen().map(|id| self.folder_of(id));
         if chosen.as_deref() != Some(folder) {
-            self.explorer.select(folder);
+            self.choose_entry(folder);
         }
         let mut made = None;
         if !name.trim().is_empty() {
@@ -354,7 +358,7 @@ impl State {
             let paths = std::mem::take(&mut self.paths);
             self.list_files(paths);
             self.after_save();
-            self.explorer.reveal(&path, tx);
+            self.reveal(&path, tx);
         }
         if let Some(path) = made {
             self.list_file(&path);
@@ -441,9 +445,9 @@ mod tests {
 
     #[test]
     fn knows_the_rows_of_new_things() {
-        assert_eq!(unnamed("/\0"), Some(("", false)));
-        assert_eq!(unnamed("a/b/\0"), Some(("a/b", false)));
-        assert_eq!(unnamed("a/b/\0/"), Some(("a/b", true)));
+        for new in [("", false), ("", true), ("a/b", false), ("a/b", true)] {
+            assert_eq!(unnamed(&unnamed_id(new.0, new.1)), Some(new));
+        }
         assert_eq!(unnamed("a/b"), None);
     }
 

@@ -109,6 +109,12 @@ struct State {
     paths: Vec<String>,
     /// Folders to show as well, though they may hold none of these files.
     folders: Vec<String>,
+    /// The folder chosen in a row of the tree that shows several as one.
+    part: Option<String>,
+    /// The one that is being given another name there.
+    renamed_part: Option<String>,
+    /// The folder that what is being dragged would go to.
+    landing: Option<String>,
     statuses: Rc<BTreeMap<String, Status>>,
     /// The tabs that are in use: with the editor split, those of one side.
     buffers: Buffers,
@@ -201,6 +207,9 @@ impl State {
             explorer: TreeModel::new(),
             paths: Vec::new(),
             folders: Vec::new(),
+            part: None,
+            renamed_part: None,
+            landing: None,
             statuses: Rc::default(),
             buffers: Buffers::default(),
             beside: None,

@@ -89,6 +89,12 @@ double-click a line on the new side to edit it there. Unsaved text is the same i
 The buttons above the file tree, which show while the pointer is over the sidebar, make a new file or
 folder in the folder that is selected, and close all folders. Right-clicking in the tree makes them where
 you click, or at the top level below the last row. A name such as `sub/name.txt` makes the folder too.
+Click below the last row to select nothing, so that the buttons use the top level.
+
+Drag a file or folder onto another folder to move it there, or below the last row for the top level.
+Unsaved edits come along, and nothing is replaced. Folders that hold only one other folder share a row,
+such as `a/b/c`; each name in it can be clicked, right-clicked, dragged and dropped on by itself.
+
 Files from outside the open folder can be edited as well, but Search, Changes and Cmd-P leave
 them out.
 

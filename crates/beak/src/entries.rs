@@ -8,6 +8,7 @@ use rune::{Chord, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
 
 use crate::edit::Then;
 use crate::files::{is_untitled, path_of, unnamed};
+use crate::source::within;
 use crate::tabs::Act;
 use crate::windows::Note;
 use crate::work::Op;
@@ -66,6 +67,25 @@ pub fn item(key: &str, title: &str, keys: &str) -> PopupItem {
 pub fn after_move(path: &str, old: &str, new: &str) -> Option<String> {
     let rest = path.strip_prefix(old)?;
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("{new}{rest}"))
+}
+
+/// Whether the folder at `part` is one of those before the last in the row for `path`, which shows
+/// them as `name`.
+fn is_part(path: &str, name: &str, part: &str) -> bool {
+    part != path && within(path, part) && part.len() > path.len() - name.len()
+}
+
+/// The path of `old` once it is moved into `folder`, if that is possible and makes a difference.
+pub fn place_in(folder: &str, old: &str) -> Option<String> {
+    let (from, name) = old.rsplit_once('/').unwrap_or(("", old));
+    if from == folder || (within(folder, old)) {
+        return None;
+    }
+    Some(if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    })
 }
 
 /// Moves `old` to `new` in `root`, unless something is there.
@@ -131,9 +151,66 @@ fn reveal(path: &Path) -> io::Result<()> {
 }
 
 impl State {
+    /// What is chosen in the tree, which may be one folder of a row that shows several.
+    pub fn chosen(&self) -> Option<&str> {
+        let id = self.explorer.selected().next()?;
+        let node = self.explorer.get(id)?;
+        let part = self.part.as_deref();
+        Some(
+            part.filter(|p| is_part(&node.path, &node.name, p))
+                .unwrap_or(id),
+        )
+    }
+
+    /// Chooses `id` in the tree, or nothing if that is empty. Returns whether it is there.
+    pub fn choose_entry(&mut self, id: &str) -> bool {
+        self.part = None;
+        if id.is_empty() {
+            self.explorer.clear_selection();
+            return true;
+        }
+        let Some(row) = self.row_of(id) else {
+            return false;
+        };
+        self.explorer.select(&row);
+        self.part = (row != id).then(|| id.to_owned());
+        true
+    }
+
+    /// The row of the tree that shows `id`, alone or with the folders in it.
+    fn row_of(&self, id: &str) -> Option<String> {
+        if self.explorer.contains(id) {
+            return Some(id.to_owned());
+        }
+        let mut parent = None;
+        loop {
+            let mut rows = self.explorer.children(parent);
+            let row = rows.find(|row| within(row, id) || within(id, row))?;
+            if within(row, id) {
+                return Some(row.to_owned());
+            }
+            parent = Some(row);
+        }
+    }
+
+    pub fn is_folder(&self, id: &str) -> bool {
+        match self.explorer.get(id) {
+            Some(node) => node.dir,
+            None => !id.is_empty() && self.row_of(id).is_some(),
+        }
+    }
+
+    /// Chooses `id` in the tree and scrolls to it.
+    pub fn reveal(&mut self, id: &str, tx: &mut Tx) {
+        if let Some(row) = self.row_of(id) {
+            self.choose_entry(id);
+            self.explorer.reveal(&row, tx);
+        }
+    }
+
     /// The menu of the row `id` of the tree, or of the folder itself if that is empty.
     pub fn tree_menu(&mut self, id: &str, at: PointerPress, tx: &mut Tx) {
-        let dir = self.explorer.get(id).is_some_and(|n| n.dir);
+        let dir = self.is_folder(id);
         let mut menu = PopupMenu::new();
         for (i, group) in MENU.iter().enumerate() {
             if i > 0 {
@@ -162,7 +239,7 @@ impl State {
 
     /// The row that the keyboard is on, while it is in the tree and no name is being typed.
     fn row_in_use(&self, tx: &Tx) -> Option<String> {
-        let id = self.explorer.cursor().filter(|_| tx.focus_within(TREE))?;
+        let id = self.chosen().filter(|_| tx.focus_within(TREE))?;
         self.explorer.editing().is_none().then(|| id.to_owned())
     }
 
@@ -188,9 +265,7 @@ impl State {
     /// Does this with the row the keyboard is on in the tree, or else with the open file.
     pub fn on_open_file(&mut self, entry: Entry, tx: &mut Tx) {
         if let Some(id) = self.row_in_use(tx) {
-            if !matches!(entry, Entry::Duplicate | Entry::History)
-                || self.explorer.get(&id).is_some_and(|n| !n.dir)
-            {
+            if !matches!(entry, Entry::Duplicate | Entry::History) || !self.is_folder(&id) {
                 self.on_entry(entry, &id, tx);
             }
             return;
@@ -208,7 +283,7 @@ impl State {
         }
         self.sidebar.set_open(true);
         self.show(Screen::Files, tx);
-        let id = self.explorer.cursor().unwrap_or_default().to_owned();
+        let id = self.chosen().unwrap_or_default().to_owned();
         self.on_entry(entry, &id, tx);
     }
 
@@ -247,16 +322,24 @@ impl State {
                 }
             }
             Entry::Rename => {
+                self.stop_naming();
+                if !self.choose_entry(id) {
+                    return;
+                }
+                let Some(row) = self.explorer.selected().next().map(str::to_owned) else {
+                    return;
+                };
+                self.renamed_part = (row != id).then(|| id.to_owned());
                 self.buffers.blur();
-                self.explorer.expand_to(id);
+                self.explorer.expand_to(&row);
                 let name = id.rsplit('/').next().unwrap_or(id);
-                self.explorer.begin_edit(id, name);
+                self.explorer.begin_edit(&row, name);
                 if let Some(edit) = self.explorer.editor_mut() {
                     // What is most likely to change.
                     let end = name.rfind('.').filter(|i| *i > 0);
                     edit.set_selection(0, end.unwrap_or(name.len()));
                 }
-                self.explorer.reveal(id, tx);
+                self.explorer.reveal(&row, tx);
             }
             Entry::Duplicate => match duplicate(&self.edits.root, id) {
                 Ok(path) => {
@@ -293,7 +376,6 @@ impl State {
 
     /// Gives `old` the name that was typed, if any.
     pub fn renamed(&mut self, old: &str, name: &str, tx: &mut Tx) {
-        let paths = std::mem::take(&mut self.paths);
         let folder = old.rsplit_once('/').map_or("", |(dir, _)| dir);
         let done = if name.trim().is_empty() {
             Ok(old.to_owned())
@@ -305,10 +387,33 @@ impl State {
                 Ok(new)
             })
         };
+        let done = done.map_err(|e| ("Couldn\u{2019}t rename", format!("{name}: {e}")));
+        self.settle_move(old, done, tx);
+    }
+
+    /// Moves `old` into `folder`, unless it is there already.
+    pub fn move_into(&mut self, old: &str, folder: &str, tx: &mut Tx) {
+        if let Some(new) = place_in(folder, old) {
+            let done = match rename(&self.edits.root, old, &new) {
+                Ok(()) => Ok(new),
+                Err(e) => Err(("Couldn\u{2019}t move it", format!("{new}: {e}"))),
+            };
+            self.settle_move(old, done, tx);
+        }
+    }
+
+    /// Shows `old` where it is now, or says why it did not move.
+    fn settle_move(
+        &mut self,
+        old: &str,
+        done: Result<String, (&'static str, String)>,
+        tx: &mut Tx,
+    ) {
+        let paths = std::mem::take(&mut self.paths);
         let new = match done {
             Ok(new) => new,
-            Err(e) => {
-                self.notice("Couldn\u{2019}t rename", format!("{name}: {e}"));
+            Err((title, message)) => {
+                self.notice(title, message);
                 old.to_owned()
             }
         };
@@ -322,8 +427,13 @@ impl State {
             self.tell_family(Note::Moved(old.to_owned(), new.clone()));
             self.after_save();
         }
+        let open = self.open_folders();
         self.list_files(paths);
-        self.explorer.reveal(&new, tx);
+        // Those that moved are still open.
+        for id in open.iter().filter_map(|id| after_move(id, old, &new)) {
+            self.explorer.set_expanded(&id, true);
+        }
+        self.reveal(&new, tx);
         self.buffers.restore_scroll(tx);
         self.focus_editor(tx);
     }
@@ -371,5 +481,47 @@ mod tests {
 
         assert_eq!(after_move("a/b", "a", "c").as_deref(), Some("c/b"));
         assert_eq!(after_move("ab", "a", "c"), None);
+    }
+
+    #[test]
+    fn moves_only_to_where_it_is_not() {
+        assert_eq!(place_in("b", "a/x").as_deref(), Some("b/x"));
+        assert_eq!(place_in("", "a/x").as_deref(), Some("x"));
+        assert_eq!(place_in("ab", "a").as_deref(), Some("ab/a"));
+        for (folder, old) in [("a", "a/x"), ("", "a"), ("a", "a"), ("a/b", "a")] {
+            assert_eq!(place_in(folder, old), None, "{old} into {folder}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_a_folder_that_the_row_shows() {
+        assert!(is_part("x/a/b", "a/b", "x/a"));
+        assert!(!is_part("x/a/b", "a/b", "x"));
+        assert!(!is_part("x/a/b", "a/b", "x/a/b"));
+        assert!(!is_part("x/a", "a", "x"));
+    }
+
+    #[test]
+    fn finds_and_keeps_the_folder_chosen_in_a_row_of_several() {
+        let mut s = State::load(String::new(), None);
+        s.folders = vec!["a/b/c".to_owned()];
+        s.list_files(vec!["d".to_owned()]);
+        assert!(s.explorer.contains("a/b/c") && !s.explorer.contains("a"));
+        assert!(s.choose_entry("a/b"));
+        assert_eq!(s.chosen(), Some("a/b"));
+        assert!(s.is_folder("a/b") && !s.is_folder("d") && !s.is_folder("e"));
+
+        // The row comes apart around a new one, and is whole again without it.
+        s.name_new("a/b", true, "");
+        assert!(s.explorer.contains("a/b") && s.explorer.contains("a/b/c"));
+        assert_eq!(s.naming(), Some(("a/b".to_owned(), true, String::new())));
+        s.stop_naming();
+        assert!(s.explorer.contains("a/b/c") && !s.explorer.contains("a/b"));
+
+        s.choose_entry("a");
+        s.list_files(vec!["a/x".to_owned(), "d".to_owned()]);
+        assert_eq!(s.chosen(), Some("a"));
+        s.choose_entry("");
+        assert_eq!(s.chosen(), None);
     }
 }
