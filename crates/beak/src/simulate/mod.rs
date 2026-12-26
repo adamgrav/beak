@@ -1,7 +1,9 @@
 //! Tear uses whole windows without a screen, in ways that nobody would think of, and checks after
 //! every step that no text was lost. `just simulate` starts it.
 mod changes;
+mod layout;
 mod tabs;
+mod tree;
 mod updates;
 mod windows;
 
@@ -11,7 +13,7 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rune::{App, Env, Runtime, Tx};
+use rune::{App, ElementInfo, Env, OverflowKind, Runtime, Tx};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tear_host::{Choice, ErasedTest, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
@@ -105,6 +107,8 @@ fn serve() -> std::io::Result<()> {
         test::<tabs::Tabs>(),
         test::<windows::Windows>(),
         test::<changes::Changes>(),
+        test::<layout::Layout>(),
+        test::<tree::Tree>(),
     ])
 }
 
@@ -296,6 +300,48 @@ fn check(name: &str, ok: bool, what: impl FnOnce() -> String) -> Result<(), Fail
     } else {
         Err(Failure::assert(name, what()))
     }
+}
+
+/// What of a window does not fit in it. Only what scrolls may go on past an edge.
+fn cut_off(rt: &Runtime<State>) -> Vec<String> {
+    let (w, h) = rt.viewport();
+    let all = rt.elements();
+    let scrolls = |e: &ElementInfo| {
+        let mut at = e.parent;
+        while let Some(parent) = at.and_then(|i| all.get(i)) {
+            if parent.scroll_axes != [false; 2] || parent.virtual_extent {
+                return true;
+            }
+            at = parent.parent;
+        }
+        false
+    };
+    let shows = |e: &&ElementInfo| {
+        let [_, _, w, h] = e.rect;
+        !e.exiting && !e.moving && e.opacity > 0.0 && w > 0.0 && h > 0.0
+    };
+    // Both as a corner and a size.
+    let past = |[x, y, w, h]: [f32; 4], [l, t, over, down]: [f32; 4]| {
+        x < l - 1.0 || y < t - 1.0 || x + w > l + over + 1.0 || y + h > t + down + 1.0
+    };
+    let mut found = Vec::new();
+    for e in all.iter().filter(shows).filter(|e| !scrolls(e)) {
+        if past(e.rect, [0.0, 0.0, w, h]) {
+            found.push(format!("{} is at {:?} of {w} x {h}", e.path, e.rect));
+        } else if matches!(e.role, "button" | "status") && past(e.rect, e.visible) {
+            found.push(format!("{} at {:?} shows {:?}", e.path, e.rect, e.visible));
+        }
+    }
+    // A word may be longer than any line has room for.
+    let wide = rt.overflow_warnings().into_iter();
+    let wide = wide.filter(|w| w.kind != OverflowKind::UnbreakableWord);
+    found.extend(wide.map(|w| format!("{} is {} too wide", w.path, w.overflow_pt)));
+    found
+}
+
+fn verify_fits(rt: &Runtime<State>) -> Result<(), Failure> {
+    let cut = cut_off(rt);
+    check("fits", cut.is_empty(), || cut.join("\n"))
 }
 
 /// Checks what has to be true of the tabs of every window.

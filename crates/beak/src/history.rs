@@ -239,7 +239,7 @@ pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
         .key("blame")
         .w_full()
         .h(BAR_H)
-        .px(12.0)
+        .px(8.0)
         .gap(6.0)
         .items_center()
         .fill(hex(PANEL));
@@ -270,7 +270,8 @@ pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
         .h(20.0)
         .px(6.0)
         .shrink()
-        .min_w(0.0)
+        // What is beside the words.
+        .min_w(12.0)
         .items_center()
         .radius(5.0)
         .hover(hex(SEPARATOR))
@@ -285,14 +286,29 @@ pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
                 .shrink(),
         );
     Some(
-        bar.child(icon(&icons::CHANGES, 14.0).color(hex(MUTED)))
-            .child(said(format!("{}, {}", c.author, ago(now - c.time))).shrink_by(0.0))
-            .child(subject)
-            .child(row().grow(1.0))
-            .child(
-                link("history", "File history".to_owned(), k)
-                    .on_press(move |s: &mut State, tx: &mut Tx| s.open_history(&path, tx)),
-            ),
+        bar.child(
+            row()
+                .shrink_by(0.0)
+                .child(icon(&icons::CHANGES, 14.0).color(hex(MUTED))),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    said(format!("{}, {}", c.author, ago(now - c.time)))
+                        .truncate()
+                        .min_w(0.0)
+                        .shrink_by(crate::LAST),
+                )
+                .child(subject),
+        )
+        .child(
+            link("history", "File history".to_owned(), k)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.open_history(&path, tx)),
+        ),
     )
 }
 

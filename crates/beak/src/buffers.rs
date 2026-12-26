@@ -597,7 +597,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
                         .then(|| gutter::peek(s, b, height, k))
                         .flatten(),
                 )
-                .children(in_use.then(|| find::bar(s, k)).flatten()),
+                .children(in_use.then(|| find::bar(s, width, k)).flatten()),
         )
         .children(blame);
     // Laid over the side, as a click soon after the file opens is lost if it is put in a row.

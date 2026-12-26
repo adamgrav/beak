@@ -382,6 +382,7 @@ pub fn button(
         .min_w(20.0)
         .h(20.0)
         .center()
+        .shrink_by(0.0)
         .radius(4.0)
         .hover(hex(SEPARATOR))
         .cursor(Cursor::Pointer)

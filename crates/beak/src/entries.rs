@@ -94,6 +94,10 @@ fn rename(root: &Path, old: &str, new: &str) -> io::Result<()> {
     if fs::symlink_metadata(&to).is_ok() && !same(&from, &to) {
         return Err(io::Error::other("it exists already"));
     }
+    // Found out later, it would have made folders on the way.
+    if new != old && within(new, old) && from.is_dir() {
+        return Err(io::Error::other("a folder can\u{2019}t go into itself"));
+    }
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }

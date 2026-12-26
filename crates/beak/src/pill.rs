@@ -162,8 +162,9 @@ fn action(phase: &Phase, k: &Kit) -> Option<El> {
     })
 }
 
-/// The pill of this window, if it shows one, in a place that is `width` wide.
-pub fn view(s: &State, width: f32, k: &Kit) -> Option<El> {
+/// The pill of this window, if it shows one. The window is `width` wide, and has something of the
+/// height `above` at the bottom that it stays clear of.
+pub fn view(s: &State, width: f32, above: f32, k: &Kit) -> Option<El> {
     if !s.pill.open {
         return None;
     }
@@ -176,7 +177,7 @@ pub fn view(s: &State, width: f32, k: &Kit) -> Option<El> {
     };
     let percent = percent.map(|percent| {
         // As wide with one digit as with three.
-        row().w(36.0).justify_end().shrink_by(0.0).child(
+        row().w(40.0).justify_end().shrink_by(0.0).child(
             text(format!("{percent}%"))
                 .font(k.ty.ui.features("'tnum' 1"))
                 .color(hex(MUTED)),
@@ -202,7 +203,7 @@ pub fn view(s: &State, width: f32, k: &Kit) -> Option<El> {
     });
     let pill = row()
         .key("update-pill")
-        .pin(None, None, Some(INSET), Some(INSET))
+        .pin(None, None, Some(INSET), Some(above + INSET))
         .h(40.0)
         .max_w((width - 2.0 * INSET).max(0.0))
         .pl(13.0)

@@ -11,7 +11,7 @@ use rune_kit::diff::Side;
 use serde::{Deserialize, Serialize};
 use tear_host::Failure;
 
-use super::{Button, DT, Model, asked, check, send, shown, start};
+use super::{Button, DT, Model, asked, check, send, shown, start, verify_fits};
 use crate::edit::Ask;
 use crate::work::{Op, Worker};
 use crate::{Screen, State, app, windows};
@@ -466,6 +466,7 @@ impl Model for Changes {
                 format!("{name}: {draft:?} is unsaved, not {typed:?}")
             })?;
         }
+        verify_fits(&self.rt)?;
         // Otherwise the lines of one text would be taken for those of another.
         let s = &self.rt.state;
         for (file, _) in s.blocks_shown() {

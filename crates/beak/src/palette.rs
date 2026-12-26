@@ -487,6 +487,8 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
         .key("choices")
         .w_full()
         .max_h(ROW_H * 12.0 + 12.0)
+        .shrink()
+        .min_h(0.0)
         .padding(6.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -518,7 +520,9 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
     }
     let card = col()
         .key("card")
-        .w(600.0)
+        .w_full()
+        .max_w(600.0)
+        .max_h_full()
         .radius(10.0)
         .fill(hex("#1c1c1c"))
         .child(row().w_full().px(8.0).child(field))
@@ -530,7 +534,8 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
             .key("palette")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .items_center()
-            .pt(8.0)
+            .px(8.0)
+            .py(8.0)
             .child(
                 card.role("dialog")
                     .label(label)

@@ -415,8 +415,9 @@ pub fn view(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
         (&s.buffers, beside)
     };
     let room = width - 1.0;
-    let most = (room - LEAST_W).max(LEAST_W);
-    let left_w = (room * s.share).clamp(LEAST_W, most).round();
+    let least = LEAST_W.min(room.max(0.0) / 2.0);
+    let most = (room - least).max(least);
+    let left_w = (room * s.share).clamp(least, most).round();
     let grip = row()
         .key("split-grip")
         .absolute(left_w - 3.0, 0.0)
@@ -428,7 +429,7 @@ pub fn view(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             if d.phase == Phase::Down {
                 d.data = left_w;
             }
-            s.share = ((d.data + d.dx).clamp(LEAST_W, most) / room).clamp(0.0, 1.0);
+            s.share = ((d.data + d.dx).clamp(least, most) / room).clamp(0.0, 1.0);
         });
     panes
         .child(pane(s, left, [left_w, height], k))

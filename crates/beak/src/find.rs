@@ -236,11 +236,15 @@ impl State {
     }
 }
 
-/// The find bar, over the top right corner of the editor or the diff.
-pub fn bar(s: &State, k: &Kit) -> Option<El> {
+/// A side of the editor that is less wide has room for the field and the buttons that matter most.
+const NARROW: f32 = 320.0;
+
+/// The find bar, over the top right corner of an editor or diff that is `width` wide.
+pub fn bar(s: &State, width: f32, k: &Kit) -> Option<El> {
     if !s.find.open {
         return None;
     }
+    let narrow = width < NARROW;
     let in_diff = s.screen == Screen::Changes;
     let (current, count) = if in_diff {
         s.diff_find.count(&s.diff)
@@ -255,12 +259,6 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
         .width(None)
         .show_search_icon(false)
         .status_placement(FindBarStatusPlacement::Beside)
-        .option(toggles(
-            &s.find.field,
-            |s| &mut s.find.field,
-            State::find_changed,
-        ))
-        .matches(current, count)
         .on_edit(|s: &mut State| &mut s.find.field.edit)
         .on_change(State::find_changed)
         .on_step(|s: &mut State, forward, tx| s.find_next(forward, tx))
@@ -277,8 +275,14 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
             other
         })
         .appearance(FindBarAppearance::Inline);
-    if let Some(e) = &s.find.error {
-        bar = bar.status_text(e.clone());
+    if !narrow {
+        let field = &s.find.field;
+        bar = bar
+            .option(toggles(field, |s| &mut s.find.field, State::find_changed))
+            .matches(current, count);
+        if let Some(e) = &s.find.error {
+            bar = bar.status_text(e.clone());
+        }
     }
     // The card is ours, to hold the other field as well.
     let bar = bar
@@ -296,19 +300,29 @@ pub fn bar(s: &State, k: &Kit) -> Option<El> {
         .min_w(0.0)
         .gap(4.0)
         .child(bar)
-        .children(replacing.then(|| replace_row(s, k)));
+        .children(replacing.then(|| replace_row(s, narrow, k)));
     let card = row()
-        .key("find")
-        .pin(None, Some(top), Some(20.0), None)
-        .w(480.0)
+        .key("card")
+        .w_full()
+        .max_w(480.0)
         .padding(4.0)
         .gap(2.0)
         .radius(k.radius.md)
         .fill(k.c.surface_raised)
         .border(0.5, k.c.border_base)
-        .children((!in_diff).then(|| expander(replacing, |s| s.find.replacing ^= true)))
+        .children((!in_diff && !narrow).then(|| expander(replacing, |s| s.find.replacing ^= true)))
         .child(fields);
-    Some(k.elevate(card, &k.elevation.floating))
+    // As wide as it likes to be, unless the editor is narrower.
+    let place = row()
+        .key("find")
+        .pin(
+            Some(8.0),
+            Some(top),
+            Some(if narrow { 8.0 } else { 20.0 }),
+            None,
+        )
+        .justify_end();
+    Some(place.child(k.elevate(card, &k.elevation.floating)))
 }
 
 /// Shows or hides the field for the replacement.
@@ -337,7 +351,7 @@ pub fn expander(open: bool, toggle: fn(&mut State)) -> El {
         )
 }
 
-fn replace_row(s: &State, k: &Kit) -> El {
+fn replace_row(s: &State, narrow: bool, k: &Kit) -> El {
     let any = !s.buffers.marks.hits.is_empty();
     let field = TextInput::new(&s.find.with)
         .caret_blink(s.caret.blinks())
@@ -370,13 +384,10 @@ fn replace_row(s: &State, k: &Kit) -> El {
         .gap(4.0)
         .items_center()
         .child(field)
-        .child(button(
-            "Replace",
-            "Replace this match (\u{23ce})",
-            any,
-            k,
-            State::replace_one,
-        ))
+        .children((!narrow).then(|| {
+            let help = "Replace this match (\u{23ce})";
+            button("Replace", help, any, k, State::replace_one)
+        }))
         .child(button("All", all, any, k, |s, _| s.replace_all()))
 }
 

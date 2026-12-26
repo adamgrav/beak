@@ -397,7 +397,7 @@ pub fn nothing_open(k: &Kit) -> El {
             .w_full()
             .h(26.0)
             .items_center()
-            .child(line(title.to_owned()))
+            .child(line(title.to_owned()).truncate().shrink())
             .child(row().grow(1.0))
             .child(line(keys))
     };
@@ -413,7 +413,8 @@ pub fn nothing_open(k: &Kit) -> El {
         .w_full()
         .h_full()
         .center()
-        .child(col().w(240.0).children(hints))
+        .px(16.0)
+        .child(col().w_full().max_w(240.0).children(hints))
 }
 
 #[cfg(test)]

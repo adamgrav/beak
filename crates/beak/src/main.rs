@@ -80,6 +80,10 @@ use work::Worker;
 
 const BAR_H: f32 = 40.0;
 const RAIL_W: f32 = 44.0;
+/// How much something shrinks that gives way only when nothing else in its row can.
+const LAST: f32 = 0.001;
+/// How small a window can be made.
+const LEAST: (f32, f32) = (640.0, 400.0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -385,7 +389,7 @@ fn modes(s: &State, k: &Kit) -> El {
 /// A row for some rounded buttons, the chosen one raised.
 fn switch(label: &'static str) -> El {
     row()
-        .key("modes")
+        .key(label)
         .padding(2.0)
         .radius(7.0)
         .shrink_by(0.0)
@@ -490,8 +494,10 @@ fn rail(s: &State, k: &Kit) -> El {
 
 /// What is below the title bar: `main`, with the sidebar beside it unless there is nothing yet.
 fn body(s: &State, main: El, k: &Kit) -> El {
+    // What is left below the bar, however high that is.
+    let place = row().key("body").w_full().grow(1.0).min_h(0.0);
     if s.is_blank() || s.is_small() {
-        return main;
+        return place.child(main);
     }
     let body = SplitView::new(main)
         .sidebar(
@@ -509,13 +515,7 @@ fn body(s: &State, main: El, k: &Kit) -> El {
         .build(k)
         .grow(1.0)
         .min_w(0.0);
-    row()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(rail(s, k))
-        .child(body)
+    place.child(rail(s, k)).child(body)
 }
 
 /// The branch that is checked out, to choose another one.
@@ -524,6 +524,9 @@ fn branch(s: &State, k: &Kit) -> Option<El> {
     (s.edits.git && !name.is_empty()).then(|| {
         row()
             .key("branch")
+            .shrink()
+            // The icon stays.
+            .min_w(30.0)
             .h(24.0)
             .px(6.0)
             .gap(4.0)
@@ -533,8 +536,18 @@ fn branch(s: &State, k: &Kit) -> Option<El> {
             .cursor(Cursor::Pointer)
             .label(format!("Branch {name}"))
             .on_press(|s: &mut State, _: &mut Tx| s.choose_branch())
-            .child(icon(&icons::CHANGES, 14.0).color(hex(MUTED)))
-            .child(text(name.clone()).font(k.ty.ui).color(hex(MUTED)))
+            .child(
+                row()
+                    .shrink_by(0.0)
+                    .child(icon(&icons::CHANGES, 14.0).color(hex(MUTED))),
+            )
+            .child(
+                text(name.clone())
+                    .font(k.ty.ui)
+                    .color(hex(MUTED))
+                    .truncate()
+                    .shrink(),
+            )
     })
 }
 
@@ -557,16 +570,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             text(s.title.clone())
                 .font(theme::strong(&k))
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .truncate()
+                .min_w(0.0)
+                .shrink_by(LAST),
         )
         .children(branch(s, &k))
         .children(s.is_small().then(|| {
             let label = "Move Back to Main Window".to_owned();
             source::action(label, &icons::UNDO, State::return_tabs)
         }))
-        .children(
-            (!s.is_small()).then(|| text(s.summary.clone()).font(k.ty.ui).color(k.c.text_muted)),
-        )
+        .children((!s.is_small()).then(|| {
+            text(s.summary.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+        }))
         .child(row().grow(1.0))
         .children(update::button(&k).filter(|_| !s.is_small() && !s.pill.open));
     let bar = match (s.screen, s.buffers.current()) {
@@ -644,21 +664,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .child(changes::changes(s, width - side, &k))
-                    .children(find::bar(s, &k)),
+                    .children(find::bar(s, width - side, &k)),
             ),
     };
     let main = col()
         .w_full()
         .h_full()
-        .child(
-            col()
-                .key("main")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(main)
-                .children(pill::view(s, width - side, &k)),
-        )
+        .child(col().key("main").w_full().grow(1.0).min_h(0.0).child(main))
         .children(s.terminals.open.then(|| terminal::panel(s, panel_h, &k)));
     col()
         .w_full()
@@ -667,6 +679,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_paste(|s: &mut State, text, _| s.paste_in_terminal(text))
         .child(bar)
         .child(body(s, main, &k))
+        // Of the window and of nothing in it, for no screen to push it out.
+        .children(pill::view(s, width, panel_h, &k))
         .children(palette::view(s, &k))
         .children(edit::dialog(s, &k))
         .children(markdown::enlarged(s, [width, height], &k))
@@ -710,6 +724,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             any
         }),
         families: settings::families(),
+        min_size: Some(LEAST),
         ..AppSpec::without_init("Beak", (1440.0, 900.0), view)
     };
     let chrome = Chrome {

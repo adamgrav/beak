@@ -4,7 +4,8 @@ use serde_json::Value;
 use tear_host::Failure;
 
 use super::{
-    Button, DT, FILES, Files, Model, OPENED, asked, check, current, send, shown, start, verify_tabs,
+    Button, DT, FILES, Files, Model, OPENED, asked, check, current, send, shown, start,
+    verify_fits, verify_tabs,
 };
 use crate::files::is_untitled;
 use crate::kept::Kept;
@@ -353,8 +354,9 @@ impl Model for Windows {
     fn verify(&self) -> Result<(), Failure> {
         self.files.verify()?;
         self.nothing_lost()?;
-        let states = self.all.iter().map(|(_, rt)| &rt.state);
-        for (w, s) in states.enumerate() {
+        for (w, (_, rt)) in self.all.iter().enumerate() {
+            let s = &rt.state;
+            verify_fits(rt)?;
             verify_tabs(s)?;
             check("others-are-small", s.is_small() == (w > 0), || {
                 format!("window {w}")

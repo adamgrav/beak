@@ -26,14 +26,28 @@ chmod +x "$scratch/host"
 cd "$scratch"
 # The first argument may name one of the models.
 case ${1-} in
-"" | -*) models="tabs windows changes" ;;
+"" | -*) models="tabs windows changes layout tree" ;;
 *) models=$1 && shift ;;
 esac
+# All at once, each in a folder of its own. What they say comes in order.
 for model in $models; do
-    # Git makes that one slow.
-    [ "$model" = changes ] && runs=40 || runs=200
+    # Git makes that one slow, and so does drawing everything until it is at rest.
+    case $model in
+    changes | tree) runs=40 ;;
+    layout) runs=60 ;;
+    *) runs=200 ;;
+    esac
     [ $# -gt 0 ] && runs= || runs="--runs $runs"
+    mkdir "$scratch/$model"
     # shellcheck disable=SC2086
-    HOME=$scratch TMPDIR=$scratch "$here/target/tear-cli/release/tear" \
-        test --host ./host --test "$model" --masks stop $runs "$@"
+    (
+        HOME=$scratch/$model TMPDIR=$scratch/$model "$here/target/tear-cli/release/tear" \
+            test --host "$scratch/host" --test "$model" --masks stop $runs "$@" \
+            >"$scratch/$model.log" 2>&1 || touch "$scratch/failed"
+    ) &
 done
+wait
+for model in $models; do
+    cat "$scratch/$model.log"
+done
+[ ! -e "$scratch/failed" ]

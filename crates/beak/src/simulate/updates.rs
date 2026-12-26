@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rune::Runtime;
 
-use super::{DT, Files, send, start};
+use super::{DT, Files, OPENED, cut_off, send, start};
 use crate::update::{self, Phase};
 use crate::{State, app, commands, windows};
 
@@ -76,4 +76,61 @@ fn restarts_with_its_keys_only_when_there_is_something_to_restart_for() {
     });
     rt.frame(DT);
     assert!(rt.state.pill.open);
+}
+
+/// Lets the line at the bottom come to rest.
+fn rest(rt: &mut Runtime<State>) {
+    for _ in 0..60 {
+        rt.frame(DT);
+    }
+}
+
+#[test]
+fn fits_in_a_window_without_a_folder() {
+    windows::closed("main");
+    let mut rt = start(app("main".to_owned(), None, None));
+    assert_eq!(cut_off(&rt), [""; 0]);
+    update::pretend(Phase::Available);
+    rt.state.pill.open = true;
+    rest(&mut rt);
+    assert!(rt.find_by_role("button", "Download").is_ok());
+    assert_eq!(cut_off(&rt), [""; 0]);
+}
+
+#[test]
+fn shortens_the_path_before_the_name_of_the_folder() {
+    let files = Files::new();
+    let mut rt = window(&files.root);
+    rt.state.title = "a-folder".to_owned();
+    let path = format!("{}b.txt", "folder/".repeat(40));
+    std::fs::create_dir_all(files.root.join(&path).parent().unwrap()).unwrap();
+    std::fs::write(files.root.join(&path), "b").unwrap();
+    let open = path.clone();
+    send(&rt, move |s, tx| s.open(&open, None, true, tx));
+    rest(&mut rt);
+    let cut = |rt: &Runtime<State>, shown: &str| {
+        let all = rt.elements();
+        let bar = all.iter().filter(|e| e.path.starts_with("#0/bar"));
+        let mut texts = bar.filter(|e| e.text.as_deref() == Some(shown));
+        texts.next().expect("it is shown").text_cut
+    };
+    assert!(cut(&rt, &path));
+    assert!(!cut(&rt, "a-folder"));
+}
+
+#[test]
+fn fits_in_a_small_window() {
+    let files = Files::new();
+    let mut rt = window(&files.root);
+    send(&rt, |s, tx| s.open("a.txt", None, true, tx));
+    rt.frame(DT);
+    send(&rt, |s, tx| {
+        commands::choose("Move Tab to a New Window", s, tx)
+    });
+    rt.frame(DT);
+    let (_, small) = OPENED.take().pop().expect("it was asked for");
+    let mut small = start(small);
+    rest(&mut small);
+    assert!(small.state.is_small());
+    assert_eq!(cut_off(&small), [""; 0]);
 }

@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use tear_host::Failure;
 
 use super::{
-    Button, DT, FILES, Files, Model, asked, check, current, send, shown, start, verify_tabs,
+    Button, DT, FILES, Files, Model, asked, check, current, send, shown, start, verify_fits,
+    verify_tabs,
 };
 use crate::{State, app, commands, windows};
 
@@ -159,6 +160,7 @@ impl Model for Tabs {
                 format!("{name}: {draft:?} is unsaved, not {typed:?}")
             })?;
         }
+        verify_fits(&self.rt)?;
         verify_tabs(&self.rt.state)
     }
 }
