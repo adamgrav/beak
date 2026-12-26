@@ -91,6 +91,33 @@ pub fn write_index(root: &Path, path: &str, from: &str, to: &str) -> io::Result<
     run(root, &["update-index", "--cacheinfo", &info], b"")
 }
 
+/// Has the index call the file or folder at `old` what the disk does now, `new`, with all that is
+/// staged and not staged kept. Where case makes no difference, Git doesn't see that by itself.
+pub fn recase(root: &Path, old: &str, new: &str) -> io::Result<()> {
+    let args = ["ls-files", "-s", "-z", "--", old];
+    let listed = finish_with(&mut command(root, &args), b"")?;
+    let (mut gone, mut there) = (Vec::new(), Vec::new());
+    for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(at) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        // A mode, id and stage, and the path.
+        let (what, path) = (&entry[..at], &entry[at + 1..]);
+        let Some(rest) = path.strip_prefix(old.as_bytes()) else {
+            continue;
+        };
+        let id = what.split(|b| *b == b' ').nth(1).unwrap_or_default();
+        gone.extend([b"0 ", &*vec![b'0'; id.len()], b"\t", path, b"\0"].concat());
+        there.extend([what, b"\t", new.as_bytes(), rest, b"\0"].concat());
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    // The old names first, or they would be taken for the new ones.
+    gone.append(&mut there);
+    run(root, &["update-index", "-z", "--index-info"], &gone)
+}
+
 /// Puts back what is staged, or else committed, in place of `tracked` files, and moves
 /// `untracked` ones to the Trash. Does nothing if one of `tracked` is no longer as it was read,
 /// as what is new in it would be lost unseen.
@@ -617,6 +644,36 @@ mod tests {
             .changes;
         changes.retain(|c| !c.staged && c.status != Status::Untracked);
         changes
+    }
+
+    #[test]
+    fn follows_a_change_of_case() {
+        let dir = std::env::temp_dir().join(format!("repo-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        git_run(&dir, &["init", "-q"]);
+        for name in ["a.txt", "sub/b.txt", "sub/c.txt", "subway"] {
+            fs::write(dir.join(name), "one\n").unwrap();
+        }
+        git_run(&dir, &["add", "."]);
+        git_run(&dir, &["commit", "-qm", "all"]);
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+        fs::write(dir.join("sub/new.txt"), "new\n").unwrap();
+        for (old, new) in [("a.txt", "A.txt"), ("sub", "Sub"), ("sub/none", "sub/None")] {
+            let _ = fs::rename(dir.join(old), dir.join(new));
+            recase(&dir, old, new).unwrap();
+        }
+        let files = crate::files(&dir, true).unwrap();
+        let expected = ["A.txt", "Sub/b.txt", "Sub/c.txt", "Sub/new.txt", "subway"];
+        assert_eq!(files, expected);
+        // What was not staged still isn't.
+        let shown = shown(&dir);
+        let modified = row("A.txt", false, Status::Modified, "one\n", "two\n");
+        assert!(shown.contains(&modified), "{shown:?}");
+        let staged = shown.iter().filter(|(_, staged, ..)| *staged);
+        assert!(staged.clone().all(|(.., old, new)| old == new), "{shown:?}");
+        assert_eq!(staged.count(), 3);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

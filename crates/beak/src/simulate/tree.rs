@@ -22,9 +22,9 @@ const FILES: [&str; 5] = [
     "f/g/h/x.txt",
     "f/g/h/y.txt",
 ];
-/// What things are renamed to: names that are free, taken, in other folders, and no names. None
-/// differs from another only by case, as Git goes on listing a file by the name it knows.
-const NAMES: [&str; 9] = [
+/// What things are renamed to: names that are free, taken, in other folders, or differ from
+/// another only by case, and no names.
+const NAMES: [&str; 11] = [
     "a.txt",
     "c.txt",
     "b.txt",
@@ -34,6 +34,8 @@ const NAMES: [&str; 9] = [
     "new/deep/one",
     "../out",
     "",
+    "A.txt",
+    "D",
 ];
 
 /// A folder of which files and folders are made, renamed and moved while some are being edited.
@@ -246,8 +248,15 @@ impl Model for Tree {
         }
         let disk = self.disk();
         let mut steps = vec![Step::Collapse, Step::Read, Step::Read];
-        for (i, (_, text)) in disk.iter().enumerate() {
-            steps.extend((0..NAMES.len()).map(|n| Step::Rename(i, n)));
+        for (i, (path, text)) in disk.iter().enumerate() {
+            let last = path.rsplit('/').next().unwrap_or(path);
+            // Git takes a folder for the file that it knows by that name in another case.
+            let fits = |n: &usize| {
+                let name = NAMES[*n];
+                name.to_lowercase() == name || name.to_lowercase() == last.to_lowercase()
+            };
+            let names = (0..NAMES.len()).filter(fits);
+            steps.extend(names.map(|n| Step::Rename(i, n)));
             steps.extend((0..disk.len()).map(|to| Step::Move(i, Some(to))));
             steps.push(Step::Move(i, None));
             let names = [0, 3, 5, 6];

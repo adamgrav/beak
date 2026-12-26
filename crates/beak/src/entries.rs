@@ -88,10 +88,11 @@ pub fn place_in(folder: &str, old: &str) -> Option<String> {
     })
 }
 
-/// Moves `old` to `new` in `root`, unless something is there.
-fn rename(root: &Path, old: &str, new: &str) -> io::Result<()> {
+/// Moves `old` to `new` in `root`, unless something is there. With `git`, that is a repository.
+fn rename(root: &Path, old: &str, new: &str, git: bool) -> io::Result<()> {
     let (from, to) = (root.join(old), root.join(new));
-    if fs::symlink_metadata(&to).is_ok() && !same(&from, &to) {
+    let taken = fs::symlink_metadata(&to).is_ok();
+    if taken && !same(&from, &to) {
         return Err(io::Error::other("it exists already"));
     }
     // Found out later, it would have made folders on the way.
@@ -101,7 +102,16 @@ fn rename(root: &Path, old: &str, new: &str) -> io::Result<()> {
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::rename(from, to)
+    fs::rename(&from, &to)?;
+    // Two names of one file may also be links to it.
+    let recased = taken && old != new && old.to_lowercase() == new.to_lowercase();
+    if git && recased {
+        // Git goes on with the old name unless it is told.
+        repo::git::recase(root, old, new).inspect_err(|_| {
+            let _ = fs::rename(&to, &from);
+        })?;
+    }
+    Ok(())
 }
 
 /// Whether both are names of one file, as on a disk that doesn't tell `A` from `a`.
@@ -386,7 +396,7 @@ impl State {
         } else {
             path_of(folder, name).and_then(|new| {
                 if new != old {
-                    rename(&self.edits.root, old, &new)?;
+                    rename(&self.edits.root, old, &new, self.edits.git)?;
                 }
                 Ok(new)
             })
@@ -398,7 +408,7 @@ impl State {
     /// Moves `old` into `folder`, unless it is there already.
     pub fn move_into(&mut self, old: &str, folder: &str, tx: &mut Tx) {
         if let Some(new) = place_in(folder, old) {
-            let done = match rename(&self.edits.root, old, &new) {
+            let done = match rename(&self.edits.root, old, &new, self.edits.git) {
                 Ok(()) => Ok(new),
                 Err(e) => Err(("Couldn\u{2019}t move it", format!("{new}: {e}"))),
             };
@@ -468,9 +478,9 @@ mod tests {
         fs::write(root.join("a.txt"), "a").unwrap();
         fs::write(root.join("b/.env"), "b").unwrap();
 
-        assert!(rename(&root, "a.txt", "b/.env").is_err());
-        rename(&root, "a.txt", "A.txt").unwrap();
-        rename(&root, "A.txt", "new/c.tar.gz").unwrap();
+        assert!(rename(&root, "a.txt", "b/.env", false).is_err());
+        rename(&root, "a.txt", "A.txt", false).unwrap();
+        rename(&root, "A.txt", "new/c.tar.gz", false).unwrap();
         assert_eq!(
             duplicate(&root, "new/c.tar.gz").unwrap(),
             "new/c.tar copy.gz"
