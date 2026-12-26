@@ -379,8 +379,12 @@ pub fn list(root: &Path, git: bool) -> io::Result<Listing> {
     }
     std::thread::scope(|scope| {
         let folders = scope.spawn(|| untracked_folders(root));
-        let files = files(root, git)?;
-        let folders = folders.join().expect("no panic")?;
+        let (files, gone) = files_and_gone(root)?;
+        let mut folders = folders.join().expect("no panic")?;
+        folders.extend(emptied_folders(root, &gone));
+        folders.sort_unstable();
+        folders.dedup();
+        folders.truncate(FOLDER_LIMIT);
         Ok(Listing { files, folders })
     })
 }
@@ -390,6 +394,11 @@ pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
     if !git {
         return Ok(folder(root)?.files);
     }
+    Ok(files_and_gone(root)?.0)
+}
+
+/// The files on disk, and those that Git tracks but are no longer there.
+fn files_and_gone(root: &Path) -> io::Result<(Vec<String>, BTreeSet<String>)> {
     let list = |args: &[&str]| {
         let out = output(root, &[&["ls-files", "-z"], args].concat())?;
         let paths = out.split(|b| *b == 0).filter(|p| !p.is_empty());
@@ -398,7 +407,32 @@ pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
     };
     let gone = list(&["--deleted"])?;
     let all = list(&["--cached", "--others", "--exclude-standard"])?;
-    Ok(all.difference(&gone).cloned().collect())
+    Ok((all.difference(&gone).cloned().collect(), gone))
+}
+
+/// The folders on disk that held the files in `gone`. Git takes them for tracked until that is
+/// staged, so it doesn't list them even when nothing is left in them.
+fn emptied_folders(root: &Path, gone: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    for path in gone {
+        // From the outside in, as nothing in a link to a folder is part of the repository.
+        for (end, _) in path.match_indices('/') {
+            let folder = &path[..end];
+            if found.contains(folder) {
+                continue;
+            }
+            if missing.contains(folder) {
+                break;
+            }
+            if !fs::symlink_metadata(root.join(folder)).is_ok_and(|m| m.is_dir()) {
+                missing.insert(folder);
+                break;
+            }
+            found.insert(folder.to_owned());
+        }
+    }
+    found
 }
 
 /// The folders that hold nothing tracked, and are not ignored. Git knows only the outermost ones,
@@ -966,6 +1000,31 @@ mod tests {
             listing.folders,
             ["new", "new/empty", "new/empty/deep", "tracked/empty"]
         );
+    }
+
+    #[test]
+    fn lists_folders_whose_tracked_files_are_gone() {
+        let dir = std::env::temp_dir().join(format!("repo-emptied-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for folder in ["docs", "a/b", "removed", "linked", "elsewhere"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("file"), "x").unwrap();
+        }
+        run(&dir, &["init", "-q"]);
+        run(&dir, &["add", "."]);
+        for folder in ["docs", "a/b"] {
+            fs::remove_file(dir.join(folder).join("file")).unwrap();
+        }
+        fs::remove_dir_all(dir.join("removed")).unwrap();
+        fs::remove_dir_all(dir.join("linked")).unwrap();
+        fs::create_dir(dir.join("target")).unwrap();
+        std::os::unix::fs::symlink("target", dir.join("linked")).unwrap();
+        let before = list(&dir, true).unwrap();
+        run(&dir, &["add", "-A"]);
+        let staged = list(&dir, true).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before.folders, ["a", "a/b", "docs", "target"]);
+        assert_eq!(staged.folders, before.folders);
     }
 
     #[test]
