@@ -6,7 +6,7 @@ use std::process::Command;
 
 use rune::{Chord, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
 
-use crate::edit::Then;
+use crate::edit::{Then, some};
 use crate::files::{is_untitled, path_of, unnamed};
 use crate::source::within;
 use crate::tabs::Act;
@@ -488,18 +488,29 @@ impl State {
         self.run(Op::Copy(from.to_vec(), folder.to_owned()));
     }
 
-    /// Chooses the first of what was copied into `folder`, with the folders around it open.
+    /// Chooses the first of what was copied into `folder`, with the folders around it open. Says
+    /// which of it the tree leaves out, as nothing else would tell that it is there.
     pub fn show_copied(&mut self, from: &[PathBuf], folder: &str) {
-        if self.explorer.editing().is_some() {
+        let names = from.iter().filter_map(|p| p.file_name());
+        let ids = names.filter_map(|name| path_of(folder, &name.to_string_lossy()).ok());
+        let (shown, hidden): (Vec<_>, Vec<_>) = ids.partition(|id| self.row_of(id).is_some());
+        if self.explorer.editing().is_none()
+            && let Some(id) = shown.first()
+            && let Some(row) = self.row_of(id)
+        {
+            self.explorer.expand_to(&row);
+            self.choose_entry(id);
+        }
+        if !self.edits.git || hidden.is_empty() {
             return;
         }
-        let names = from.iter().filter_map(|p| p.file_name());
-        let mut ids = names.filter_map(|name| path_of(folder, &name.to_string_lossy()).ok());
-        // Git may ignore some of them.
-        let shown = ids.find_map(|id| Some((self.row_of(&id)?, id)));
-        if let Some((row, id)) = shown {
-            self.explorer.expand_to(&row);
-            self.choose_entry(&id);
+        let ignored = repo::git::ignored(&self.edits.root, &hidden).unwrap_or_default();
+        if !ignored.is_empty() {
+            let message = format!(
+                "The file tree leaves out what Git ignores:\n{}",
+                some(&ignored)
+            );
+            self.notice("Copied, but not shown", message);
         }
     }
 

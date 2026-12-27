@@ -98,7 +98,8 @@ such as `a/b/c`; each name in it can be clicked, right-clicked, dragged and drop
 
 Drag files or folders from the Finder into the tree to copy them to the folder that you drop them on, or
 to the top level below the last row. Nothing is replaced: what has a name that is taken there is left
-out, and Beak says so. What Git ignores is copied too, but the tree doesn't show it.
+out, and Beak says so. What Git ignores is copied too, but the tree doesn't show it, and Beak says that as
+well.
 
 Files from outside the open folder can be edited as well, but Search, Changes and Cmd-P leave
 them out.

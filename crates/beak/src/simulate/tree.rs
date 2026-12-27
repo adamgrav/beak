@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tear_host::Failure;
 
 use super::{Button, DT, Model, asked, check, send, shown, start, verify_fits, verify_tabs};
+use crate::edit::Ask;
 use crate::entries::{Entry, after_move};
 use crate::files::unnamed_id;
 use crate::source::within;
@@ -482,5 +483,24 @@ fn files_dropped_from_outside_are_copied_to_where_they_land() {
     t.step(Step::Read).unwrap();
     assert_eq!(t.disk(), before);
     assert!(t.rt.state.edits.ask.is_some());
+    t.step(Step::Press(Button::Ok)).unwrap();
+    // Nothing can be dropped until the dialog is gone.
+    for _ in 0..40 {
+        t.rt.frame(DT);
+    }
+
+    // The tree doesn't show what Git ignores, so that is told.
+    fs::write(t.root.join(".gitignore"), ".env\n").unwrap();
+    fs::write(outside.join(".env"), "secret").unwrap();
+    t.rt.drop_files(vec![outside.join(".env")], Some((x, 700.0)));
+    t.rt.frame(DT);
+    t.rt.state.worker.as_ref().unwrap().deliver();
+    t.rt.frame(DT);
+    assert!(t.root.join(".env").exists());
+    let Some(Ask::Notice(title, message)) = &t.rt.state.edits.ask else {
+        panic!("nothing was said");
+    };
+    assert_eq!(*title, "Copied, but not shown");
+    assert!(message.ends_with("\n.env"), "{message}");
     fs::remove_dir_all(&outside).unwrap();
 }
