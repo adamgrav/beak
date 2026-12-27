@@ -136,3 +136,8 @@ mkdir -p "$(dirname "$out")"
 mv "$work/out" "$out"
 [ -n "$rehearse" ] || mv "$work/out.commit" "$out.commit"
 echo "Made $out"
+
+# macOS would offer the copies of the app in there under Open With.
+/usr/bin/hdiutil detach "$work/check/mount" -quiet
+trap - EXIT
+rm -rf "$work"
