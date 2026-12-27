@@ -334,8 +334,8 @@ fn commit(s: &State, i: usize, now: i64, k: &Kit) -> El {
     }
 }
 
-/// A file that the open commit `shown` changed, below that at `at`.
-fn file(s: &State, shown: &Rc<Shown>, at: usize, i: usize, k: &Kit) -> El {
+/// A file that `shown` changed, with `lead` before it.
+pub fn file_row(s: &State, shown: &Rc<Shown>, i: usize, lead: Option<El>, k: &Kit) -> El {
     let c = &shown.changes[i];
     let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
     let (glyph, tint) = icons::for_path(&c.path);
@@ -364,7 +364,7 @@ fn file(s: &State, shown: &Rc<Shown>, at: usize, i: usize, k: &Kit) -> El {
             s.show_diff(view.clone(), false, tx);
         })
         .on_double_press(move |s: &mut State, tx: &mut Tx| s.show_diff(kept.clone(), true, tx))
-        .child(draw(s.commits().places[at].below(), None))
+        .children(lead)
         .child(row().shrink_by(0.0).child(icon(glyph, 16.0).color(tint)))
         .child(
             text(name.to_owned())
@@ -441,7 +441,10 @@ pub fn view(s: &State, k: &Kit) -> El {
             },
             move |s: &State, i| match (row_at(i, open), s.open_commit()) {
                 (Row::Commit(i), _) => commit(s, i, now, &kit),
-                (Row::File(i), Some((at, c))) => file(s, c, at, i, &kit),
+                (Row::File(i), Some((at, c))) => {
+                    let lead = draw(s.commits().places[at].below(), None);
+                    file_row(s, c, i, Some(lead), &kit)
+                }
                 (Row::File(_), None) => row(),
             },
         );

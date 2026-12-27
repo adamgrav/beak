@@ -67,6 +67,7 @@ The list is in `~/Library/Application Support/Beak/folders`.
 | Cmd-Enter | Commit, in the message box |
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
+| Cmd-Option-Shift-B | Compare with another branch |
 | Cmd-Option-N | Write a review note on the selected lines of the diff |
 | Cmd-Option-Shift-N | Copy the review notes |
 | Cmd-Option-J | Send the review notes to the program in the terminal |
@@ -136,6 +137,14 @@ previews it and a double click keeps the tab. The name of the tab says what the 
   tab too. While that is in front, a click on a file goes to it there, and a double click opens its own tab.
 - The tabs with diffs are all on one side of a split editor, and can't be dragged to another window.
 - After a restart, those of commits are not opened again.
+
+"Compare with Branch…" in the Git menu shows all work since this branch and another one parted, to look
+through at once: in commits, staged, not staged, and new files. What came to the other branch since is left
+out. The files are listed above the notes, and follow what changes until you close the list.
+
+- A diff here is only to read: a double click on a line opens the file.
+- Notes on what is there now belong to the file, and show in its other diffs too.
+- Unsaved text isn't compared, and after a restart nothing is.
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
 that file, also from before it was renamed. Each opens what it did to that file, and a link there opens

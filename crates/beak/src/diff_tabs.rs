@@ -82,8 +82,11 @@ impl View {
     /// What its tab is called.
     pub fn name(&self) -> String {
         let id = self.commit.as_ref();
-        let id = id.map(|c| &c.about.id[..7.min(c.about.id.len())]);
-        match (&self.file, id) {
+        let id = id.map(|c| match &c.against {
+            Some(base) => format!("since {}", base.label()),
+            None => c.about.id[..7.min(c.about.id.len())].to_owned(),
+        });
+        match (&self.file, id.as_deref()) {
             (None, None) => "All changes".to_owned(),
             (None, Some(id)) => format!("All changes ({id})"),
             (Some((staged, path)), id) => {
@@ -611,6 +614,10 @@ fn message(s: &State, view: &View) -> String {
         Some((false, path)) if view.commit.is_none() => {
             format!("{path} has no changes any more that aren\u{2019}t staged.")
         }
+        file if view.commit.as_ref().is_some_and(|c| c.against.is_some()) => match file {
+            Some((_, path)) => format!("{path} is as it was."),
+            None => "Nothing changed since.".to_owned(),
+        },
         _ if view.commit.is_some() => "This commit changed no files.".to_owned(),
         _ => "No changes in the working tree.".to_owned(),
     }

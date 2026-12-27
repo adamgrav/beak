@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use repo::git::Commit;
+use repo::git::{Branch, Commit};
 use repo::{Change, Link, Status};
 use rune::{Anim, Color, Cursor, El, Icon, Key, Span, TextEdit, Tx, col, icon, rich, row, text};
 use rune_kit::diff::{FileDiff, LineRef};
@@ -16,7 +16,7 @@ use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::work::{Op, Sync, diffs};
-use crate::{State, graph, history, icons, review};
+use crate::{State, compare, graph, history, icons, review};
 
 /// A row of the tree of changes.
 struct Node {
@@ -456,6 +456,8 @@ pub struct Shown {
     pub changes: Vec<Change>,
     /// The diff of each change.
     pub diffs: Rc<Vec<FileDiff>>,
+    /// The branch that all work since is compared with, if this is no commit.
+    pub against: Option<Branch>,
 }
 
 /// What a commit was found to be, by a thread that can't share it yet.
@@ -757,6 +759,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
                 .on_press(|s: &mut State, _: &mut Tx| s.reload())
         }))
         .child(changes(s, k).grow(1.0).min_h(0.0))
+        .children(compare::list(s, k))
         .children(review::list(s, k));
     let open = s.source.graph_open;
     let title = row()
@@ -816,7 +819,11 @@ pub fn commit_bar(view: &View, width: f32, k: &Kit) -> Option<El> {
     let count = shown.changes.len();
     let files = if count == 1 { "file" } else { "files" };
     let id = &shown.about.id[..10.min(shown.about.id.len())];
-    let about = if view.file.is_none() {
+    let about = if shown.against.is_some() {
+        let since = shown.about.parents.first().map_or("", String::as_str);
+        let since = &since[..10.min(since.len())];
+        format!("{count} {files}, committed or not, since {since}")
+    } else if view.file.is_none() {
         format!("{author}  \u{b7}  {id}  \u{b7}  {count} {files}")
     } else {
         format!("{author}  \u{b7}  {id}")
@@ -960,6 +967,7 @@ mod tests {
             binary: false,
             pictures: [None, None],
             locked: None,
+            print: 1,
         }
     }
 

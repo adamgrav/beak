@@ -8,6 +8,7 @@ mod cells;
 mod changes;
 mod commands;
 mod comment;
+mod compare;
 mod conflicts;
 mod diff_find;
 mod diff_tabs;
@@ -56,7 +57,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use repo::git::Branch;
 use repo::{Snapshot, Status};
 use rune::{
     App, AppHandle, AppSpec, Chrome, CloseResponse, Cursor, Cx, El, Latest, QuitResponse, Tx,
@@ -168,12 +168,19 @@ struct State {
     /// The commit whose files are listed.
     commit: Option<Rc<Shown>>,
     commit_request: Latest<Result<source::Read, String>>,
+    /// All work since the branch parted from another one.
+    comparison: Option<Rc<Shown>>,
+    /// The branch that this is to be, once that is known.
+    compared_with: Option<repo::git::Branch>,
+    compare_request: Latest<Result<compare::Found, String>>,
+    /// What to do with the comparison that was asked for.
+    compare_wish: Option<Wish>,
     /// What to do with the commit that was asked for.
     wish: Wish,
     /// A diff to open as soon as that can be done.
     opening: Option<Opening>,
     /// The branches to choose from.
-    branches: Latest<Result<Vec<Branch>, String>>,
+    branches: Latest<Result<palette::Branches, String>>,
     /// How putting the command in its place went.
     installing: Latest<Result<String, String>>,
     /// Reaches the app from outside of its events.
@@ -265,6 +272,10 @@ impl State {
             review: review::Review::default(),
             commit: None,
             commit_request: Latest::default(),
+            comparison: None,
+            compared_with: None,
+            compare_request: Latest::default(),
+            compare_wish: None,
             wish: Wish::default(),
             opening: None,
             branches: Latest::default(),

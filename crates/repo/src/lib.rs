@@ -1,4 +1,5 @@
 //! Reads what changed in a Git working tree, for both viewers, and saves edited files.
+pub mod compare;
 pub mod env;
 pub mod git;
 mod run;
@@ -27,6 +28,11 @@ pub enum Status {
 }
 
 impl Status {
+    /// Whether the file is only there before or after, which is a change even if it is empty.
+    pub(crate) fn is_there_or_gone(self) -> bool {
+        !matches!(self, Status::Modified | Status::Conflicted)
+    }
+
     /// Whether there is a file before and after, so that a part of the change makes sense alone.
     pub fn is_edit(self) -> bool {
         matches!(self, Status::Modified | Status::Renamed)
@@ -58,11 +64,25 @@ pub struct Change {
     pub pictures: [Option<Arc<[u8]>>; 2],
     /// Why the file must not be edited, when saving it as text would lose something.
     pub locked: Option<&'static str>,
+    /// A number that is another one for other contents, or 0 if what it holds is not known.
+    pub print: u64,
 }
 
 const NOT_TEXT: &str = "it is not UTF-8 text";
 
 impl Change {
+    /// The same, for a file of which the text after the change can't be shown.
+    fn unread(self, why: &'static str) -> Change {
+        Change {
+            binary: true,
+            locked: Some(why),
+            print: 0,
+            old: String::new(),
+            new: String::new(),
+            ..self
+        }
+    }
+
     /// Whether it was read and found not to be text, not just left unread.
     pub fn is_not_text(&self) -> bool {
         self.locked == Some(NOT_TEXT)
@@ -262,11 +282,7 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
                 locked: Some("it is not a regular file"),
                 ..change(text)
             },
-            Some(Err(why)) => Change {
-                binary: true,
-                locked: Some(why),
-                ..change(Vec::new())
-            },
+            Some(Err(why)) => change(Vec::new()).unread(why),
         });
     }
     changes.sort_by(|a, b| (!a.staged, &a.path).cmp(&(!b.staged, &b.path)));
@@ -294,6 +310,7 @@ fn change(
     old: Vec<u8>,
     new: Vec<u8>,
 ) -> Change {
+    let print = print(&[path.as_bytes(), &old, &new]);
     let shows = is_picture(&path);
     let picture = |b: &[u8]| (shows && !b.is_empty()).then(|| Arc::from(b));
     let pictures = [picture(&old), picture(&new)];
@@ -318,7 +335,20 @@ fn change(
         binary,
         pictures,
         locked,
+        print,
     }
+}
+
+/// The same number from one version to the next for the same `parts`, but never 0.
+fn print(parts: &[&[u8]]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut add = |b: u8| hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    for part in parts {
+        // What ends one part and starts the next is not to be mixed up.
+        part.len().to_le_bytes().into_iter().for_each(&mut add);
+        part.iter().copied().for_each(&mut add);
+    }
+    hash.max(1)
 }
 
 fn status(root: &Path) -> io::Result<Head> {

@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use repo::Status;
+use repo::git::Branch;
 use rune::{Key, KeyEvent, Runtime, Tx};
 use rune_kit::diff::Side;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use tear_host::Failure;
 use super::{Button, DT, Model, asked, check, send, shown, start, verify_fits, verify_tabs};
 use crate::diff_tabs::View;
 use crate::edit::Ask;
+use crate::source::Wish;
 use crate::work::{Op, Worker};
 use crate::{Screen, State, app, commands, windows};
 
@@ -79,6 +81,10 @@ pub enum Step {
     Reopen,
     Split,
     OtherSide,
+    /// Compares with the branch that everything started from, or no longer.
+    Compare,
+    /// Shows this file of what is compared.
+    Compared(usize),
     /// The app ends before it did what it still had to, and starts again from what was kept.
     Restart,
     Press(Button),
@@ -232,6 +238,43 @@ impl Changes {
                 format!("{c:?} is shown for {is:?}")
             })?;
         }
+        self.compared()
+    }
+
+    /// Checks that what is compared is how the files are, once that is known.
+    fn compared(&mut self) -> Result<(), Failure> {
+        while self.rt.state.compare_request.is_busy() {
+            std::thread::yield_now();
+            self.rt.frame(DT);
+        }
+        self.rt.frame(DT);
+        let Some(shown) = &self.rt.state.comparison else {
+            return Ok(());
+        };
+        let disk = self.disk();
+        let is = FILES
+            .iter()
+            .map(|(name, old)| (*name, *old, disk.get(*name)));
+        let is = is.filter(|(_, old, new)| new.is_none_or(|new| new != old));
+        let is: Vec<_> = is
+            .map(|(name, old, new)| (name, old, new.map_or("", |t| t)))
+            .collect();
+        let shows = shown.changes.iter();
+        let shows: Vec<_> = shows.map(|c| (&*c.path, &*c.old, &*c.new)).collect();
+        check("compares", shows == is, || {
+            format!("{shows:?} is shown for {is:?}")
+        })?;
+        let view = self.rt.state.view.as_ref();
+        if view.is_some_and(|v| v.commit.is_some()) {
+            let files = self.rt.state.diff.files().iter();
+            let texts = files.map(|f| (f.path(), f.text(Side::New).unwrap_or_default()));
+            let stale = texts
+                .clone()
+                .find(|(p, t)| !is.iter().any(|i| i.0 == *p && i.2 == *t));
+            check("compared-diff", stale.is_none(), || {
+                format!("{stale:?} is not one of {is:?}")
+            })?;
+        }
         Ok(())
     }
 }
@@ -304,6 +347,7 @@ impl Model for Changes {
             &["config", "core.autocrlf", "false"],
             &["add", "-A"],
             &[&who[..], &["commit", "-qm", "a"]].concat(),
+            &["branch", "base"],
         ] {
             git(&root, args).expect("Git works");
         }
@@ -345,7 +389,10 @@ impl Model for Changes {
             return steps;
         }
         steps.extend([Step::All, Step::All, Step::Close, Step::Close]);
-        steps.extend([Step::Reopen, Step::Split, Step::Restart]);
+        steps.extend([Step::Reopen, Step::Split, Step::Restart, Step::Compare]);
+        if let Some(shown) = &s.comparison {
+            steps.extend((0..shown.changes.len()).map(Step::Compared));
+        }
         if s.beside.is_some() {
             steps.push(Step::OtherSide);
         }
@@ -502,6 +549,27 @@ impl Model for Changes {
             Step::Close => self.run(|s, tx| commands::choose("Close Tab", s, tx)),
             Step::Reopen => self.run(|s, tx| commands::choose("Reopen Closed Tab", s, tx)),
             Step::Split => self.run(|s, tx| commands::choose("Split Editor", s, tx)),
+            Step::Compare => {
+                self.run(|s, _| {
+                    if s.comparison.is_some() {
+                        s.close_comparison();
+                    } else {
+                        let base = Branch {
+                            name: "base".to_owned(),
+                            remote: None,
+                            current: false,
+                            time: 0,
+                        };
+                        s.compare_with(base, Wish::All);
+                    }
+                });
+                self.compared()?;
+            }
+            Step::Compared(n) => self.run(move |s, tx| {
+                let shown = s.comparison.clone().unwrap();
+                let view = View::of(Some(shown.clone()), &shown.changes[n]);
+                s.show_diff(view, false, tx);
+            }),
             Step::OtherSide => self.run(|s, tx| s.use_side(!s.right, tx)),
             Step::Restart => {
                 let before = serde_json::to_value(self.rt.state.as_kept()).unwrap();

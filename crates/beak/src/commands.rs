@@ -38,7 +38,7 @@ const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
 /// Those that a small window leaves to the one it belongs to.
-const FOR_OWNER: [&str; 12] = [
+const FOR_OWNER: [&str; 13] = [
     "New Folder\u{2026}",
     "Collapse Folders",
     "Duplicate Window",
@@ -49,6 +49,7 @@ const FOR_OWNER: [&str; 12] = [
     TERMINAL,
     "New Terminal",
     "Amend Last Commit\u{2026}",
+    "Compare with Branch\u{2026}",
     "Copy Review Notes",
     "Send Review Notes to Terminal",
 ];
@@ -57,7 +58,7 @@ const DAILY: &str = "Look for Updates Once a Day";
 const RESTART: &str = "Restart to Update";
 pub const RESTART_KEYS: &str = "mod+shift+u";
 
-static COMMANDS: [Command; 78] = [
+static COMMANDS: [Command; 79] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Folder\u{2026}", "", |s, tx| {
@@ -253,6 +254,12 @@ static COMMANDS: [Command; 78] = [
         }
     }),
     command("Git", "Switch Branch\u{2026}", "", |s, _| s.choose_branch()),
+    command(
+        "Git",
+        "Compare with Branch\u{2026}",
+        "mod+alt+shift+b",
+        |s, _| s.choose_base(),
+    ),
     command("Git", "Amend Last Commit\u{2026}", "", |s, tx| {
         s.sidebar.set_open(true);
         s.show(Screen::Changes, tx);

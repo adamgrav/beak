@@ -1,3 +1,4 @@
+- "Compare with Branch…" shows all work since the branch parted from another one, committed or not, and follows it as it changes.
 - Review notes can be sent to a coding agent in the terminal, with "Send Notes" in the sidebar or Cmd-Option-J.
 - Cmd-click a path such as `src/a.rs:42` in the terminal to open the file at that line, or an address to open it in the browser.
 - Shift-Return in the terminal starts a new line, and programs can tell keys apart that used to be the same.

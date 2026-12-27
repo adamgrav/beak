@@ -250,6 +250,15 @@ pub struct Branch {
 
 /// The branches here and those only on a remote, the one with the latest commit first.
 pub fn branches(root: &Path) -> io::Result<Vec<Branch>> {
+    let mut all = every_branch(root)?;
+    let here = all.iter().filter(|b| b.remote.is_none());
+    let here: std::collections::HashSet<_> = here.map(|b| b.name.clone()).collect();
+    all.retain(|b| b.remote.is_none() || b.name != "HEAD" && !here.contains(&b.name));
+    Ok(all)
+}
+
+/// All that Git has, the same one here and on remotes, the one with the latest commit first.
+pub(crate) fn every_branch(root: &Path) -> io::Result<Vec<Branch>> {
     let args = [
         "for-each-ref",
         "--sort=-committerdate",
@@ -283,9 +292,6 @@ pub fn branches(root: &Path) -> io::Result<Vec<Branch>> {
             time: time.parse().unwrap_or_default(),
         });
     }
-    let here = all.iter().filter(|b| b.remote.is_none());
-    let here: std::collections::HashSet<_> = here.map(|b| b.name.clone()).collect();
-    all.retain(|b| b.remote.is_none() || b.name != "HEAD" && !here.contains(&b.name));
     Ok(all)
 }
 
@@ -529,25 +535,8 @@ pub fn commit_changes(root: &Path, id: &str) -> io::Result<Vec<Change>> {
         "--",
     ];
     let out = output(root, &args)?;
-    let mut fields = out.split(|b| *b == 0).map(|f| {
-        String::from_utf8_lossy(f)
-            .trim_start_matches('\n')
-            .to_owned()
-    });
     let mut entries = Vec::new();
-    while let Some(kind) = fields.next().filter(|k| !k.is_empty()) {
-        let Some(mut path) = fields.next() else { break };
-        let mut old_path = None;
-        let status = match kind.as_bytes()[0] {
-            b'A' => Status::Added,
-            b'D' => Status::Deleted,
-            b'R' => {
-                old_path = Some(path);
-                path = fields.next().unwrap_or_default();
-                Status::Renamed
-            }
-            _ => Status::Modified,
-        };
+    for (path, old_path, status) in crate::compare::names(&out) {
         let old = (status != Status::Added)
             .then(|| format!("{id}^1:{}", old_path.as_ref().unwrap_or(&path)));
         let new = (status != Status::Deleted).then(|| format!("{id}:{path}"));

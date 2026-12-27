@@ -5,6 +5,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rune::{Cursor, El, Key, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::diff::{Annotation, DiffMode, DiffView, LineRange, LineRef, Side};
@@ -14,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use crate::diff_tabs::View;
 use crate::entries::after_move;
 use crate::sidebar::{GAP, PADDING, ROW_H};
+use crate::source::Shown;
 use crate::source::Wish;
 use crate::source::action;
 use crate::theme::{MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
-use crate::{State, icons, kept, lang, start};
+use crate::{State, compare, icons, kept, lang, start};
 
 /// How many lines around those of a note help to find them again.
 const AROUND: usize = 3;
@@ -196,7 +198,9 @@ fn message(notes: &[&Note], title: &str) -> String {
                 " (a removed line, numbered as before the change)"
             };
         }
-        if let Some((id, subject)) = &n.commit {
+        if let Some(branch) = n.commit.as_ref().and_then(|c| compare::branch_of(&c.0)) {
+            out += &format!(" when compared with {branch}");
+        } else if let Some((id, subject)) = &n.commit {
             let id = &id[..10.min(id.len())];
             out += &format!(" in commit {id}, \u{201c}{subject}\u{201d}");
         }
@@ -241,8 +245,13 @@ impl State {
 
     /// The file of the diff that `note` is on, if it is there.
     fn file_of(&self, note: &Note) -> Option<usize> {
-        let commit = self.viewed_commit().map(|c| &c.about.id);
-        if commit != note.commit.as_ref().map(|c| &c.0) {
+        let commit = self.viewed_commit();
+        let here = match &note.commit {
+            // The new side of a comparison is the file as it is.
+            None => commit.is_none_or(|c| c.against.is_some() && !note.old),
+            Some((id, _)) => commit.is_some_and(|c| c.about.id == *id),
+        };
+        if !here {
             return None;
         }
         let is = |staged: Option<bool>| {
@@ -344,14 +353,15 @@ impl State {
             range.end.line
         };
         let lines = (start.min(range.end.line), start.max(range.end.line));
+        let commit = self.viewed_commit();
+        let commit = commit.filter(|c| c.against.is_none() || side == Side::Old);
+        let commit = commit.map(|c| (c.about.id.clone(), c.about.subject.clone()));
         let mut note = Note {
             id: kept::now(),
             path,
             old: side == Side::Old,
             staged,
-            commit: self
-                .viewed_commit()
-                .map(|c| (c.about.id.clone(), c.about.subject.clone())),
+            commit,
             lines,
             ..Note::default()
         };
@@ -486,7 +496,28 @@ impl State {
         if self.front_diff().is_none() || self.file_of(&n).is_none() {
             let mut changes = self.snapshot.changes.iter();
             let change = changes.find(|c| c.path == n.path && c.staged == n.staged);
-            if let Some((commit, _)) = &n.commit {
+            let shown = self.comparison.clone();
+            let compared = shown.filter(|c| c.changes.iter().any(|c| c.path == n.path));
+            let is_old = |c: &Rc<Shown>| n.commit.as_ref().is_some_and(|n| n.0 == c.about.id);
+            if let Some((id, _)) = n
+                .commit
+                .as_ref()
+                .filter(|c| compare::branch_of(&c.0).is_some())
+            {
+                let branch = compare::branch_of(id).unwrap_or_default();
+                match compared.filter(is_old) {
+                    Some(shown) => {
+                        let file = Some((false, n.path.clone()));
+                        let commit = Some(shown);
+                        self.open_diff(View { commit, file }, false, tx);
+                    }
+                    None => {
+                        let message = format!("Compare with {branch} to see the removed lines.");
+                        self.notice("Not shown now", message);
+                        return;
+                    }
+                }
+            } else if let Some((commit, _)) = &n.commit {
                 self.ask_for_commit(commit, Wish::File(n.path.clone(), Some(line)));
             } else if let Some(c) = change {
                 let view = View::of(None, c);

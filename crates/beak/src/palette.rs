@@ -11,18 +11,25 @@ use rune_kit::{Kit, TextInput};
 use crate::edit::{Ask, Then};
 use crate::graph::ago;
 use crate::markdown::{headings, is_markdown};
+use crate::source::Wish;
 use crate::theme::{MODIFIED, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::Op;
-use crate::{State, commands, icons};
+use crate::{Screen, State, commands, icons};
 
 const SHOWN: usize = 50;
 const ROW_H: f32 = 28.0;
+
+/// Branches to switch to, or to compare with.
+pub struct Branches {
+    all: Vec<Branch>,
+    compares: bool,
+}
 
 pub struct Palette {
     edit: TextEdit,
     rows: Vec<Row>,
     /// The branches, when they are what there is to choose from.
-    branches: Option<Vec<Branch>>,
+    branches: Option<Branches>,
     at: usize,
     matcher: Matcher,
 }
@@ -191,13 +198,30 @@ impl State {
         if !self.edits.git {
             return;
         }
+        self.offer_branches(false);
+    }
+
+    /// Offers the branches to compare with.
+    pub fn choose_base(&mut self) {
+        if self.edits.git {
+            self.offer_branches(true);
+        }
+    }
+
+    fn offer_branches(&mut self, compares: bool) {
         let root = self.edits.root.clone();
         self.branches.request((), move |()| {
-            repo::git::branches(&root).map_err(|e| e.to_string())
+            let all = if compares {
+                repo::compare::bases(&root)
+            } else {
+                repo::git::branches(&root)
+            };
+            let all = all.map_err(|e| e.to_string())?;
+            Ok(Branches { all, compares })
         });
     }
 
-    pub fn list_branches(&mut self, branches: Result<Vec<Branch>, String>) {
+    pub fn list_branches(&mut self, branches: Result<Branches, String>) {
         match branches {
             Ok(branches) => {
                 self.open_palette("");
@@ -215,12 +239,11 @@ impl State {
             return;
         };
         p.at = 0;
-        if let Some(branches) = &p.branches {
+        if let Some(Branches { all, compares }) = &p.branches {
+            let (branches, compares) = (all, *compares);
             let typed = p.edit.text.trim();
-            let all = branches
-                .iter()
-                .map(|b| (b.name.clone(), b.clone()))
-                .collect();
+            let name = |b: &Branch| if compares { b.label() } else { b.name.clone() };
+            let all = branches.iter().map(|b| (name(b), b.clone())).collect();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             let now = now.map_or(0, |d| d.as_secs() as i64);
             let rows = among(all, typed, &mut p.matcher).into_iter();
@@ -228,14 +251,14 @@ impl State {
                 name,
                 note: match &branch.remote {
                     _ if branch.current => "current".to_owned(),
-                    Some(remote) => format!("{remote}, {}", ago(now - branch.time)),
-                    None => ago(now - branch.time),
+                    Some(remote) if !compares => format!("{remote}, {}", ago(now - branch.time)),
+                    _ => ago(now - branch.time),
                 },
                 what: What::Branch(branch),
             });
             let new = branch_name(typed);
             let taken = new.is_empty() || branches.iter().any(|b| b.name == new);
-            let new = (!taken).then(|| Row {
+            let new = (!taken && !compares).then(|| Row {
                 what: What::NewBranch,
                 name: Match {
                     path: new,
@@ -342,6 +365,13 @@ impl State {
                 let at = *at;
                 self.close_palette(tx);
                 commands::run(at, self, tx);
+            }
+            What::Branch(branch) if p.branches.as_ref().is_some_and(|b| b.compares) => {
+                let branch = branch.clone();
+                self.close_palette(tx);
+                self.sidebar.set_open(true);
+                self.show(Screen::Changes, tx);
+                self.compare_with(branch, Wish::All);
             }
             What::Branch(branch) => {
                 let op = Op::Switch(name, branch.remote.clone());

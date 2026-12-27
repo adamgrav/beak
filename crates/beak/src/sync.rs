@@ -39,6 +39,7 @@ impl State {
         windows::shows(&self.key, self.place, &self.edits.root, waker.clone());
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
+        self.compare_request.set_waker(waker.clone());
         self.branches.set_waker(waker.clone());
         self.installing.set_waker(waker.clone());
         self.history_request.set_waker(waker.clone());
@@ -92,6 +93,10 @@ impl State {
             any = true;
             self.list_branches(branches);
         }
+        if let Some(found) = self.compare_request.take() {
+            any = true;
+            self.take_comparison(found);
+        }
         if let Some(history) = self.history_request.take() {
             any = true;
             self.show_history(history);
@@ -103,6 +108,7 @@ impl State {
                     about,
                     changes,
                     diffs: Rc::new(diffs),
+                    against: None,
                 })),
                 Err(e) => {
                     self.edits.ask = Some(Ask::Notice("Can\u{2019}t show this commit", e));
@@ -247,6 +253,7 @@ impl State {
             // They may be on files that the diff doesn't show.
             self.find_notes();
         }
+        self.compare_again();
         let ignored = self.hold_ignored(listing.ignored);
         if listed || folders || ignored {
             self.folders = listing.folders;
@@ -457,6 +464,7 @@ mod tests {
             binary: false,
             pictures: [None, None],
             locked: None,
+            print: 1,
         };
         let got = statuses(&[
             change("new", true, Status::Added),

@@ -140,7 +140,10 @@ fn header(s: &State, file: usize, width: f32, k: &Kit) -> El {
 /// Says why a file does not show that may well be text.
 fn unread(s: &State, file: usize, k: &Kit) -> Option<El> {
     let c = s.change(file).filter(|c| c.binary)?;
-    let why = c.locked.filter(|_| s.is_live(file) && !c.is_not_text())?;
+    let why = c.locked.filter(|_| {
+        let committed = s.viewed_commit().is_some_and(|c| c.against.is_none());
+        !committed && !c.staged && !c.is_not_text()
+    })?;
     let why = format!("Not shown, because {why}.");
     let why = text(why).font(k.ty.ui).color(hex(MUTED));
     let row = row().w_full().h(HEADER_H).px(16.0).items_center();
