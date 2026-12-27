@@ -322,7 +322,9 @@ impl Model for Conflicts {
         }
         let shows = |words| {
             let all = self.rt.elements();
-            all.iter().any(|e| e.label.as_deref() == Some(words))
+            // One that fades out can't be pressed any more.
+            all.iter()
+                .any(|e| e.label.as_deref() == Some(words) && !e.exiting)
         };
         if shows("Mark as Resolved") {
             steps.extend([Step::Resolved; 6]);
