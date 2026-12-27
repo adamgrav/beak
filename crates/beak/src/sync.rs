@@ -7,8 +7,10 @@ use rune_kit::FileTree;
 
 use crate::diff_tabs::View;
 use crate::edit::Ask;
+use crate::entries::row_in;
 use crate::files::unnamed_id;
 use crate::graph::Graph;
+use crate::ignored::Ignored;
 use crate::lang::Colors;
 use crate::source::Shown;
 use crate::windows::Note;
@@ -57,7 +59,10 @@ impl State {
             any = true;
             match answer {
                 Answer::Fresh(fresh) => self.take_in(fresh),
-                Answer::Touched => self.refresh(),
+                Answer::Touched => {
+                    self.refresh();
+                    self.look_in_ignored(None);
+                }
                 Answer::Failed(e) => {
                     self.loading = false;
                     self.error = Some(e);
@@ -227,7 +232,8 @@ impl State {
             // They may be on files that the diff doesn't show.
             self.find_notes();
         }
-        if listed || folders {
+        let ignored = self.hold_ignored(listing.ignored);
+        if listed || folders || ignored {
             self.folders = listing.folders;
             self.list_files(listing.files);
         }
@@ -350,11 +356,24 @@ impl State {
     /// Fills the tree, with a row for something new in a folder if given.
     pub fn build_tree(&mut self, new: Option<(&str, bool)>) {
         let new = new.map(|(folder, dir)| unnamed_id(folder, dir));
+        let Ignored { outer, inside } = &*self.ignored;
+        let folders = outer.folders.iter().chain(&inside.folders);
+        let ignored = outer.files.iter().chain(&inside.files);
+        // A new one is among the others until everything is read again.
+        let ignored = ignored.filter(|p| self.paths.binary_search(p).is_err());
+        let files = self.paths.iter().chain(ignored);
         let mut tree = FileTree::new()
             .key(crate::entries::TREE)
-            .dirs(&self.folders)
-            .build(self.paths.iter().chain(&new).map(|p| (p, ())));
+            .dirs(self.folders.iter().chain(folders))
+            .build(files.chain(&new).map(|p| (p, ())));
         for id in self.open_folders() {
+            if !tree.contains(&id)
+                && self.ignored.holds(&id)
+                && let Some(row) = row_in(&tree, &id)
+            {
+                // It was read since, and shares a row with the only folder in it.
+                tree.set_expanded(&row, true);
+            }
             tree.set_expanded(&id, true);
             // A row for several folders comes apart when there is more in one of them.
             for (at, _) in id.match_indices('/') {

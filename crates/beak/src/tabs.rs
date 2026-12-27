@@ -107,7 +107,7 @@ impl State {
     fn can(&self, act: Act, path: &str) -> bool {
         let file = self.file_of_tab(path);
         let file = file.as_deref();
-        let in_tree = file.is_some_and(|p| self.explorer.contains(p));
+        let in_tree = file.is_some_and(|p| self.explorer.contains(p) || self.ignored.holds(p));
         match act {
             Act::Keep => {
                 let mut open = self.buffers.open.iter();
@@ -186,6 +186,7 @@ impl State {
                 let Some(path) = &self.file_of_tab(path) else {
                     return;
                 };
+                self.find_ignored(path);
                 self.sidebar.set_open(true);
                 self.show(Screen::Files, tx);
                 self.explorer.expand_to(path);

@@ -3,10 +3,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use rune::{Chord, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
+use rune_kit::{FileNode, TreeModel};
 
-use crate::edit::{Then, some};
+use crate::edit::Then;
 use crate::files::{is_untitled, path_of, unnamed};
 use crate::source::within;
 use crate::tabs::Act;
@@ -231,6 +233,22 @@ fn reveal(path: &Path) -> io::Result<()> {
     command.spawn().map(drop)
 }
 
+/// The row of `tree` that shows `id`, alone or with the folders in it.
+pub fn row_in(tree: &TreeModel<FileNode<()>>, id: &str) -> Option<String> {
+    if tree.contains(id) {
+        return Some(id.to_owned());
+    }
+    let mut parent = None;
+    loop {
+        let mut rows = tree.children(parent);
+        let row = rows.find(|row| within(row, id) || within(id, row))?;
+        if within(row, id) {
+            return Some(row.to_owned());
+        }
+        parent = Some(row);
+    }
+}
+
 impl State {
     /// What is chosen in the tree, which may be one folder of a row that shows several.
     pub fn chosen(&self) -> Option<&str> {
@@ -258,20 +276,8 @@ impl State {
         true
     }
 
-    /// The row of the tree that shows `id`, alone or with the folders in it.
     fn row_of(&self, id: &str) -> Option<String> {
-        if self.explorer.contains(id) {
-            return Some(id.to_owned());
-        }
-        let mut parent = None;
-        loop {
-            let mut rows = self.explorer.children(parent);
-            let row = rows.find(|row| within(row, id) || within(id, row))?;
-            if within(row, id) {
-                return Some(row.to_owned());
-            }
-            parent = Some(row);
-        }
+        row_in(&self.explorer, id)
     }
 
     pub fn is_folder(&self, id: &str) -> bool {
@@ -283,6 +289,7 @@ impl State {
 
     /// Chooses `id` in the tree and scrolls to it.
     pub fn reveal(&mut self, id: &str, tx: &mut Tx) {
+        self.find_ignored(id);
         if let Some(row) = self.row_of(id) {
             self.choose_entry(id);
             self.explorer.reveal(&row, tx);
@@ -301,7 +308,9 @@ impl State {
                 let fits = match entry {
                     Entry::New | Entry::NewFolder | Entry::Reveal | Entry::Copy => true,
                     Entry::Duplicate => !dir && !id.is_empty(),
-                    Entry::History => !dir && !id.is_empty() && self.edits.git,
+                    Entry::History => {
+                        !dir && !id.is_empty() && self.edits.git && !self.ignored.holds(id)
+                    }
                     _ => !id.is_empty(),
                 };
                 if fits {
@@ -381,6 +390,9 @@ impl State {
         // That needs its place in the tree.
         if entry == Entry::Rename && self.ask_owner(Note::Tab(Act::File(entry), path.clone())) {
             return;
+        }
+        if entry == Entry::Rename {
+            self.find_ignored(&path);
         }
         if entry == Entry::Rename && !self.explorer.contains(&path) {
             return;
@@ -488,29 +500,20 @@ impl State {
         self.run(Op::Copy(from.to_vec(), folder.to_owned()));
     }
 
-    /// Chooses the first of what was copied into `folder`, with the folders around it open. Says
-    /// which of it the tree leaves out, as nothing else would tell that it is there.
+    /// Chooses the first of what was copied into `folder`, with the folders around it open.
     pub fn show_copied(&mut self, from: &[PathBuf], folder: &str) {
-        let names = from.iter().filter_map(|p| p.file_name());
-        let ids = names.filter_map(|name| path_of(folder, &name.to_string_lossy()).ok());
-        let (shown, hidden): (Vec<_>, Vec<_>) = ids.partition(|id| self.row_of(id).is_some());
+        let first = from.first().and_then(|p| p.file_name());
+        let Some(id) = first.and_then(|name| path_of(folder, &name.to_string_lossy()).ok()) else {
+            return;
+        };
+        if self.ignored.is_inside(&id) {
+            self.look_in_ignored(Some(folder));
+        }
         if self.explorer.editing().is_none()
-            && let Some(id) = shown.first()
-            && let Some(row) = self.row_of(id)
+            && let Some(row) = self.row_of(&id)
         {
             self.explorer.expand_to(&row);
-            self.choose_entry(id);
-        }
-        if !self.edits.git || hidden.is_empty() {
-            return;
-        }
-        let ignored = repo::git::ignored(&self.edits.root, &hidden).unwrap_or_default();
-        if !ignored.is_empty() {
-            let message = format!(
-                "The file tree leaves out what Git ignores:\n{}",
-                some(&ignored)
-            );
-            self.notice("Copied, but not shown", message);
+            self.choose_entry(&id);
         }
     }
 
@@ -535,6 +538,8 @@ impl State {
         self.folders = self.folders.iter().map(moved).collect();
         self.folders.sort_unstable();
         if new != old {
+            let is_folder = self.edits.root.join(&new).is_dir();
+            Rc::make_mut(&mut self.ignored).moved(old, &new, is_folder);
             self.follow_move(old, &new);
             self.tell_family(Note::Moved(old.to_owned(), new.clone()));
             self.after_save();

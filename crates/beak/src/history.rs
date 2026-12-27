@@ -160,7 +160,7 @@ impl State {
         let head = self.graph.log.first().map(|c| &c.id);
         let disk = self.edits.disk(&b.path).unwrap_or_default();
         let known = |a: &Asked| a.path == b.path && a.disk == disk && a.head.as_ref() == head;
-        if self.blame.asked.as_ref().is_some_and(known) || !self.explorer.contains(&b.path) {
+        if self.blame.asked.as_ref().is_some_and(known) || !self.is_in_git(&b.path) {
             return any;
         }
         let asked = Asked {
@@ -175,6 +175,11 @@ impl State {
             (asked, blame)
         });
         any
+    }
+
+    /// Whether Git may know something about the file at `path`.
+    fn is_in_git(&self, path: &str) -> bool {
+        self.explorer.contains(path) && !self.ignored.holds(path)
     }
 
     /// Shows the commit that a line is from.
@@ -235,7 +240,7 @@ pub fn title(s: &State, k: &Kit) -> Option<El> {
 
 /// Says below the open file `b` who wrote the line with the caret, when and why.
 pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
-    if !s.blame.on || !s.edits.git || p.id != s.buffers.id || !s.explorer.contains(&b.path) {
+    if !s.blame.on || !s.edits.git || p.id != s.buffers.id || !s.is_in_git(&b.path) {
         return None;
     }
     let bar = row()

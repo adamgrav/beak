@@ -9,19 +9,22 @@ use serde::{Deserialize, Serialize};
 use tear_host::Failure;
 
 use super::{Button, DT, Model, asked, check, send, shown, start, verify_fits, verify_tabs};
-use crate::edit::Ask;
 use crate::entries::{Entry, after_move};
 use crate::files::unnamed_id;
 use crate::source::within;
 use crate::work::Worker;
 use crate::{State, app, windows};
 
-const FILES: [&str; 5] = [
+const FILES: [&str; 8] = [
     "a.txt",
     "d/b.txt",
     "d/e/c.txt",
     "f/g/h/x.txt",
     "f/g/h/y.txt",
+    // Git ignores these.
+    "run.log",
+    "skip/deep/z.txt",
+    "skip/deep/er/w.txt",
 ];
 /// What things are renamed to: names that are free, taken, in other folders, or differ from
 /// another only by case, and no names.
@@ -70,6 +73,8 @@ pub enum Step {
     /// Makes a file or folder with one of the names beside or in it.
     New(usize, usize, bool),
     Collapse,
+    /// Opens or closes a folder.
+    Toggle(usize),
     /// Something else writes, or takes away, a file.
     Written(usize),
     Removed(usize),
@@ -228,6 +233,7 @@ impl Model for Tree {
         }
         let root = fs::canonicalize(root).unwrap();
         git(&root, &["init", "-q"]);
+        fs::write(root.join(".git/info/exclude"), "*.log\nskip/\n").unwrap();
         // Git tracks some of them.
         git(&root, &["add", "a.txt", "d/e", "f/g/h/x.txt"]);
         let mut rt = start(app("main".to_owned(), Some(root.clone()), None));
@@ -250,13 +256,27 @@ impl Model for Tree {
         let disk = self.disk();
         let mut steps = vec![Step::Collapse, Step::Read, Step::Read];
         for (i, (path, text)) in disk.iter().enumerate() {
+            // Nobody can do anything with what doesn't show.
+            if s.ignored.is_inside(path) && !s.explorer.contains(path) {
+                continue;
+            }
+            if text.is_none() && s.explorer.contains(path) {
+                steps.extend([Step::Toggle(i); 3]);
+            }
             let last = path.rsplit('/').next().unwrap_or(path);
             // Git takes a folder for the file that it knows by that name in another case.
             let fits = |n: &usize| {
                 let name = NAMES[*n];
                 name.to_lowercase() == name || name.to_lowercase() == last.to_lowercase()
             };
-            let names = (0..NAMES.len()).filter(fits);
+            // Nor does it list all of a folder called what a file is that it tracks.
+            let beside = path.strip_suffix(last).unwrap_or_default();
+            let clear = |n: &usize| {
+                text.is_some()
+                    || !NAMES[*n].ends_with(".txt")
+                    || disk.contains_key(&format!("{beside}{}", NAMES[*n]))
+            };
+            let names = (0..NAMES.len()).filter(fits).filter(clear);
             steps.extend(names.map(|n| Step::Rename(i, n)));
             steps.extend((0..disk.len()).map(|to| Step::Move(i, Some(to))));
             steps.push(Step::Move(i, None));
@@ -343,6 +363,13 @@ impl Model for Tree {
                     })?;
                 }
             }
+            Step::Toggle(i) => {
+                let id = self.at(i);
+                self.run(move |s, _| {
+                    s.explorer.toggle(&id);
+                    s.toggled(&id);
+                });
+            }
             Step::Collapse => self.run(|s, _| s.collapse_folders()),
             Step::Written(i) => {
                 self.count += 1;
@@ -402,18 +429,51 @@ impl Model for Tree {
             .filter(|(_, t)| t.is_some())
             .map(|(p, _)| p)
             .collect();
-        let listed: Vec<_> = s.paths.iter().collect();
-        check("lists-files", listed == files, || {
-            format!("{listed:?}, not {files:?}")
-        })?;
+        // What is in an ignored folder may not have been read.
+        for file in &files {
+            let shows = s.explorer.contains(file) || s.ignored.is_inside(file);
+            check("lists-files", shows, || {
+                format!("{file} is not in the tree")
+            })?;
+        }
+        let ignored = s.ignored.outer.files.iter().chain(&s.ignored.inside.files);
+        for file in s.paths.iter().chain(ignored) {
+            // Git goes on listing one that it tracks when a folder takes its name.
+            check("no-old-files", disk.contains_key(file), || {
+                format!("{file} is no longer there")
+            })?;
+        }
         // Which folders are left is only known once they are read.
         if !self.read {
             return Ok(());
         }
         for folder in disk.iter().filter(|(_, t)| t.is_none()).map(|(p, _)| p) {
-            check("lists-folders", s.is_folder(folder), || {
+            let shows = s.is_folder(folder) || s.ignored.is_inside(folder);
+            check("lists-folders", shows, || {
                 format!("{folder} is not in the tree")
             })?;
+        }
+        for (path, text) in &disk {
+            let mut folders = above(path).chain(text.is_none().then_some(&**path));
+            let is = path.ends_with(".log")
+                || folders.any(|folder| folder.rsplit('/').next() == Some("skip"));
+            check("greys-ignored", s.ignored.holds(path) == is, || {
+                format!(
+                    "{path} is taken for {}",
+                    if is { "known" } else { "ignored" }
+                )
+            })?;
+        }
+        // An open one shows all that is in it.
+        for path in disk.keys().filter(|p| s.ignored.is_inside(p)) {
+            let (folder, _) = path.rsplit_once('/').expect("it is inside");
+            if s.explorer.is_expanded(folder) {
+                check(
+                    "reads-open-folders",
+                    s.explorer.contains(path) || s.is_folder(path),
+                    || format!("{path} is not in the tree"),
+                )?;
+            }
         }
         for folder in &s.folders {
             let is = disk.keys().any(|p| within(p, folder));
@@ -489,18 +549,52 @@ fn files_dropped_from_outside_are_copied_to_where_they_land() {
         t.rt.frame(DT);
     }
 
-    // The tree doesn't show what Git ignores, so that is told.
-    fs::write(t.root.join(".gitignore"), ".env\n").unwrap();
-    fs::write(outside.join(".env"), "secret").unwrap();
-    t.rt.drop_files(vec![outside.join(".env")], Some((x, 700.0)));
+    // What Git ignores shows as well, also in a folder that was not read yet.
+    fs::write(outside.join("new.log"), "log").unwrap();
+    let log = vec![outside.join("new.log")];
+    t.rt.drop_files(log.clone(), Some((x, 700.0)));
     t.rt.frame(DT);
-    t.rt.state.worker.as_ref().unwrap().deliver();
+    t.step(Step::Read).unwrap();
+    assert!(t.rt.state.edits.ask.is_none());
+    assert!(t.rt.state.ignored.holds("new.log"));
+    row_at(&t.rt, "new.log");
+    let at = row_at(&t.rt, "skip");
+    t.rt.drop_files(log, Some(at));
     t.rt.frame(DT);
-    assert!(t.root.join(".env").exists());
-    let Some(Ask::Notice(title, message)) = &t.rt.state.edits.ask else {
-        panic!("nothing was said");
-    };
-    assert_eq!(*title, "Copied, but not shown");
-    assert!(message.ends_with("\n.env"), "{message}");
+    t.step(Step::Read).unwrap();
+    assert_eq!(t.rt.state.chosen(), Some("skip/new.log"));
+    t.verify().unwrap();
     fs::remove_dir_all(&outside).unwrap();
+}
+
+#[test]
+fn a_click_opens_what_git_ignores() {
+    let mut t = Tree::start();
+    fs::write(t.root.join("skip/y.txt"), "why").unwrap();
+    // Longer than a double click takes, between them.
+    let click = |t: &mut Tree, name: &str| {
+        let (x, y) = row_at(&t.rt, name);
+        t.rt.pointer_move(x, y);
+        t.rt.pointer_down(x, y);
+        t.rt.pointer_up(x, y);
+        for _ in 0..60 {
+            t.rt.frame(DT);
+        }
+    };
+    click(&mut t, "skip");
+    // This one shares a row with the only folder in it once that is known.
+    click(&mut t, "deep");
+    assert!(t.rt.state.explorer.contains("skip/deep/z.txt"));
+    click(&mut t, "y.txt");
+    let open = t.rt.state.buffers.current().unwrap();
+    assert_eq!((&*open.path, &*open.edit.text), ("skip/y.txt", "why"));
+
+    // One that is alone in the folder opens along with it.
+    fs::remove_file(t.root.join("skip/y.txt")).unwrap();
+    fs::remove_file(t.root.join("skip/deep/z.txt")).unwrap();
+    t.run(|s, _| s.collapse_folders());
+    t.step(Step::Read).unwrap();
+    click(&mut t, "skip");
+    assert!(t.rt.state.explorer.contains("skip/deep/er/w.txt"));
+    assert!(t.rt.state.explorer.is_expanded("skip/deep/er"));
 }

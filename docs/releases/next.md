@@ -1,1 +1,2 @@
 - Drag files and folders from the Finder into the file tree to copy them there.
+- The file tree shows what Git ignores as well, in grey, so that files such as `.env` can be opened and edited.

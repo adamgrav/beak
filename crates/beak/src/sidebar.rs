@@ -11,7 +11,7 @@ use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeRow, TreeStyle};
 use crate::State;
 use crate::entries::{Entry, place_in};
 use crate::source::{button, parts, within};
-use crate::theme::{ADDED, DELETED, MODIFIED, MUTED, PANEL, RENAMED, TEXT, hex};
+use crate::theme::{ADDED, DELETED, IGNORED, MODIFIED, MUTED, PANEL, RENAMED, TEXT, hex};
 use crate::{edit, files, icons, theme};
 
 pub const INDENT: f32 = 18.0;
@@ -122,6 +122,7 @@ pub fn explorer(s: &State, k: &Kit) -> El {
     }
     let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
     let statuses = s.statuses.clone();
+    let ignored = s.ignored.clone();
     let folders: BTreeSet<String> = statuses
         .keys()
         .flat_map(|path| path.match_indices('/').map(|(i, _)| path[..i].to_owned()))
@@ -135,7 +136,8 @@ pub fn explorer(s: &State, k: &Kit) -> El {
     )
     .name("Files")
     .style(style(k))
-    .row(move |n, _| {
+    .row(move |n, r| {
+        let grey = ignored.holds(&n.path) && !r.selected;
         let item = TreeItem::new(n.name.clone());
         if let Some((_, true)) = files::unnamed(&n.path) {
             return item;
@@ -144,6 +146,8 @@ pub fn explorer(s: &State, k: &Kit) -> El {
             // `parts` draws these over the row, each on its own.
             let item = if n.name.contains('/') {
                 item.label_color(Color::TRANSPARENT)
+            } else if grey {
+                item.label_color(hex(IGNORED))
             } else {
                 item
             };
@@ -155,7 +159,14 @@ pub fn explorer(s: &State, k: &Kit) -> El {
         }
         let status = statuses.get(&n.path).copied();
         let (icon, icon_color) = icons::for_path(&n.path);
-        let mut item = item.icon(icon).icon_color(icon_color);
+        let mut item = item.icon(icon).icon_color(if ignored.holds(&n.path) {
+            icon_color.alpha(0.5)
+        } else {
+            icon_color
+        });
+        if grey {
+            item = item.label_color(hex(IGNORED));
+        }
         if let Some(status) = status {
             item = item.label_color(mark(status).1);
         }
@@ -190,6 +201,7 @@ pub fn explorer(s: &State, k: &Kit) -> El {
             s.open(id, None, false, tx);
         }
     })
+    .on_toggle(|s: &mut State, id, _, _| s.toggled(id))
     .on_menu(|s: &mut State, id, at, tx| s.tree_menu(id, at, tx))
     .on_background_menu(|s: &mut State, at, tx| s.tree_menu("", at, tx))
     .on_rename(|s: &mut State, id, name, tx| s.named(id, name, tx))
@@ -267,7 +279,13 @@ fn landing(el: El, folder: String) -> El {
 
 /// The folders of a row that shows several, each to be used as if it had a row of its own.
 fn folders_of_row(s: &State, n: &FileNode<()>, r: &TreeRow, font: TextStyle) -> El {
-    parts((&n.path, &n.name), s.chosen(), r, font, |el, path| {
+    let rest = if s.ignored.holds(&n.path) {
+        IGNORED
+    } else {
+        MUTED
+    };
+    let look = (font, rest);
+    parts((&n.path, &n.name), s.chosen(), r, look, |el, path| {
         let [pick, menu, drag] = [(); 3].map(|()| path.to_owned());
         let row = n.path.clone();
         let el = el
@@ -275,6 +293,7 @@ fn folders_of_row(s: &State, n: &FileNode<()>, r: &TreeRow, font: TextStyle) -> 
             .on_press(move |s: &mut State, _: &mut Tx| {
                 s.choose_entry(&pick);
                 s.explorer.toggle(&row);
+                s.toggled(&row);
             })
             .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.tree_menu(&menu, at, tx))
             .on_drag_payload(move |s: &State| Some(s.dragged_entry(&drag)))

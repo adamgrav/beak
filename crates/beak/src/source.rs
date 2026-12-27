@@ -834,7 +834,7 @@ fn folder_parts(s: &State, n: &Node, r: &TreeRow, font: rune::TextStyle) -> El {
         (&n.path, &n.name),
         s.source.folder.as_deref(),
         r,
-        font,
+        (font, MUTED),
         |folder, path| {
             let (target, id) = (path.to_owned(), id.clone());
             folder.on_press(move |s: &mut State, _: &mut Tx| {
@@ -846,15 +846,15 @@ fn folder_parts(s: &State, n: &Node, r: &TreeRow, font: rune::TextStyle) -> El {
 }
 
 /// The folders that a row for `path` shows as `name`, each underlined under the pointer or when it
-/// is the one chosen. `wire` says what each does.
+/// is the one chosen, and in the colour `rest` otherwise. `wire` says what each does.
 pub fn parts(
     (path, name): (&str, &str),
     chosen: Option<&str>,
     r: &TreeRow,
-    font: rune::TextStyle,
+    (font, rest): (rune::TextStyle, &str),
     wire: impl Fn(El, &str) -> El,
 ) -> El {
-    let color = hex(if r.selected { TEXT } else { MUTED });
+    let color = hex(if r.selected { TEXT } else { rest });
     let x = PADDING + r.depth as f32 * INDENT + CHEVRON + GAP;
     let mut parts = row().key("parts").h(ROW_H).center_y().absolute(x, 0.0);
     for (i, (part, path)) in part_paths(path, name).enumerate() {

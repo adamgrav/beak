@@ -11,6 +11,8 @@ pub const BG: &str = "#0a0a0a";
 pub const PANEL: &str = "#171717";
 pub const TEXT: &str = "#fafafa";
 pub const MUTED: &str = "#a3a3a3";
+/// What Git ignores.
+pub const IGNORED: &str = "#6b6b6b";
 pub const FAINT: &str = "#9d9d9d";
 pub const ADDED: &str = "#07c480";
 pub const DELETED: &str = "#ff2e3f";

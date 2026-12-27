@@ -98,8 +98,11 @@ such as `a/b/c`; each name in it can be clicked, right-clicked, dragged and drop
 
 Drag files or folders from the Finder into the tree to copy them to the folder that you drop them on, or
 to the top level below the last row. Nothing is replaced: what has a name that is taken there is left
-out, and Beak says so. What Git ignores is copied too, but the tree doesn't show it, and Beak says that as
-well.
+out, and Beak says so.
+
+What Git ignores is in the tree as well, in grey, and can be opened, edited, renamed and moved like the
+rest. Cmd-P, Search and Changes leave it out. A folder that Git ignores, such as `node_modules`, is read
+when you open it.
 
 Files from outside the open folder can be edited as well, but Search, Changes and Cmd-P leave
 them out.
@@ -108,7 +111,7 @@ them out.
   version that changed on disk since it was loaded.
 - Symlinks, binary files and files that mix line endings can't be edited: saving would damage them.
 - A folder outside Git opens too, without its changes, up to its first 20,000 files.
-- The file tree and the search leave out what Git ignores. The search also skips symlinks and
+- The search leaves out what Git ignores. It also skips symlinks and
   files that aren't UTF-8 text, looks through unsaved text, and stops at 10,000 matches.
 - Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
   selection can't span lines. Whole files have no such limit.

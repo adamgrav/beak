@@ -369,23 +369,45 @@ pub struct Listing {
     pub files: Vec<String>,
     /// At least those folders that hold none of the files, which don't tell of them.
     pub folders: Vec<String>,
+    /// What Git ignores, with a folder of which it ignores everything standing for all in it.
+    pub ignored: Paths,
 }
 
-/// Every file and folder on disk, sorted: tracked and untracked ones, but not ignored ones, in a
-/// Git repository, or all in another folder, up to [`FOLDER_LIMIT`] of each.
+/// Some files and folders, sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Paths {
+    pub files: Vec<String>,
+    pub folders: Vec<String>,
+}
+
+impl Paths {
+    pub fn sort(&mut self) {
+        self.files.sort_unstable();
+        self.folders.sort_unstable();
+    }
+}
+
+/// Every file and folder on disk, sorted: tracked and untracked ones, and apart from them ignored
+/// ones, in a Git repository, or all in another folder, up to [`FOLDER_LIMIT`] of each.
 pub fn list(root: &Path, git: bool) -> io::Result<Listing> {
     if !git {
         return folder(root);
     }
     std::thread::scope(|scope| {
         let folders = scope.spawn(|| untracked_folders(root));
+        let ignored = scope.spawn(|| ignored(root));
         let (files, gone) = files_and_gone(root)?;
+        let ignored = ignored.join().expect("no panic")?;
         let mut folders = folders.join().expect("no panic")?;
         folders.extend(emptied_folders(root, &gone));
         folders.sort_unstable();
         folders.dedup();
         folders.truncate(FOLDER_LIMIT);
-        Ok(Listing { files, folders })
+        Ok(Listing {
+            files,
+            folders,
+            ignored,
+        })
     })
 }
 
@@ -515,7 +537,64 @@ fn folder(root: &Path) -> io::Result<Listing> {
     Ok(Listing {
         files: found,
         folders: seen,
+        ignored: Paths::default(),
     })
+}
+
+/// Whether what is called `name` is of no interest to anyone.
+fn is_noise(name: &str) -> bool {
+    matches!(name, ".DS_Store" | ".git")
+}
+
+/// What Git ignores, but not what is in a folder that is ignored as a whole.
+fn ignored(root: &Path) -> io::Result<Paths> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--directory",
+        "--exclude-standard",
+    ];
+    let out = output(root, &args)?;
+    let paths = out.split(|b| *b == 0).filter(|p| !p.is_empty());
+    let mut paths: Vec<_> = paths
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    paths.sort_unstable();
+    let mut found = Paths::default();
+    for (i, path) in paths.iter().enumerate() {
+        match path.strip_suffix('/') {
+            // Git also names a folder that merely holds nothing else, with what is in it.
+            Some(_) if paths.get(i + 1).is_some_and(|next| next.starts_with(path)) => {}
+            Some(folder) => found.folders.push(folder.to_owned()),
+            None if is_noise(path.rsplit('/').next().unwrap_or(path)) => {}
+            None => found.files.push(path.clone()),
+        }
+    }
+    found.files.truncate(FOLDER_LIMIT);
+    found.folders.truncate(FOLDER_LIMIT);
+    found.sort();
+    Ok(found)
+}
+
+/// What is right in `folder`, by its path in `root`.
+pub fn look_in(root: &Path, folder: &str) -> io::Result<Paths> {
+    let mut found = Paths::default();
+    for entry in fs::read_dir(root.join(folder))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_noise(&name) {
+            continue;
+        }
+        let path = format!("{folder}/{name}");
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            found.folders.push(path);
+        } else {
+            found.files.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// A file's text, and why it must not be edited, if so.
@@ -978,7 +1057,7 @@ mod tests {
             fs::write(dir.join(name), "x").unwrap();
         }
         let s = snapshot(&dir, Compare::Stages).unwrap();
-        let Listing { files, folders } = list(&s.root, s.git).unwrap();
+        let Listing { files, folders, .. } = list(&s.root, s.git).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(!s.git && s.changes.is_empty());
         assert!(s.name.starts_with("repo-folder-"));
@@ -1011,6 +1090,41 @@ mod tests {
         assert_eq!(
             listing.folders,
             ["new", "new/empty", "new/empty/deep", "tracked/empty"]
+        );
+        assert_eq!(listing.ignored.folders, ["new/out", "out"]);
+    }
+
+    #[test]
+    fn lists_what_git_ignores_apart() {
+        let dir = std::env::temp_dir().join(format!("repo-ignored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for folder in ["out/deep", "only/here", "tracked"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            "out/a",
+            "out/deep/b",
+            "only/here/.env",
+            "tracked/.env",
+            "tracked/file",
+            ".DS_Store",
+        ] {
+            fs::write(dir.join(file), "x").unwrap();
+        }
+        fs::write(dir.join(".gitignore"), "out/\n.env\n.DS_Store\n").unwrap();
+        run(&dir, &["init", "-q"]);
+        run(&dir, &["add", "."]);
+        let listing = list(&dir, true).unwrap();
+        let inside = look_in(&dir, "out").unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(listing.files, [".gitignore", "tracked/file"]);
+        // `only` is not ignored itself.
+        assert_eq!(listing.folders, ["only", "only/here"]);
+        assert_eq!(listing.ignored.files, ["only/here/.env", "tracked/.env"]);
+        assert_eq!(listing.ignored.folders, ["out"]);
+        assert_eq!(
+            (inside.files, inside.folders),
+            (vec!["out/a".to_owned()], vec!["out/deep".to_owned()])
         );
     }
 

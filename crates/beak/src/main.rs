@@ -18,6 +18,7 @@ mod graph;
 mod gutter;
 mod history;
 mod icons;
+mod ignored;
 mod install;
 mod kept;
 mod lang;
@@ -69,6 +70,7 @@ use diff_tabs::{Opening, View, Walk};
 use edit::{Edits, Then};
 use find::Find;
 use graph::Graph;
+use ignored::Ignored;
 use kept::{Found, Kept};
 use lang::Colors;
 use markdown::{Images, is_markdown};
@@ -115,6 +117,8 @@ struct State {
     paths: Vec<String>,
     /// Folders to show as well, though they may hold none of these files.
     folders: Vec<String>,
+    /// What Git ignores, to show as well.
+    ignored: Rc<Ignored>,
     /// The folder chosen in a row of the tree that shows several as one.
     part: Option<String>,
     /// The one that is being given another name there.
@@ -226,6 +230,7 @@ impl State {
             explorer: TreeModel::new(),
             paths: Vec::new(),
             folders: Vec::new(),
+            ignored: Rc::default(),
             part: None,
             renamed_part: None,
             landing: None,
@@ -303,6 +308,7 @@ impl State {
                 match repo::list(&s.edits.root, git) {
                     Ok(listing) => {
                         s.folders = listing.folders;
+                        s.hold_ignored(listing.ignored);
                         s.list_files(listing.files);
                     }
                     Err(e) => s.error = Some(e.to_string()),

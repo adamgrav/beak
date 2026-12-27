@@ -1,12 +1,13 @@
 //! Reads the repository and runs Git away from the window, one thing at a time, and again
 //! whenever something changes on disk.
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use repo::git::Commit;
-use repo::{Change, Compare, Listing, SaveError, Snapshot, Status};
+use repo::{Change, Compare, Listing, Paths, SaveError, Snapshot, Status};
 use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
@@ -120,7 +121,7 @@ pub struct Fresh {
 
 pub enum Answer {
     Fresh(Fresh),
-    /// Only files that Git ignores changed.
+    /// Only what is in files that Git ignores changed, or in folders that it does.
     Touched,
     Failed(String),
     Done(Op, Result<(), String>),
@@ -165,6 +166,7 @@ impl Worker {
                 git: true,
                 git_dirs,
                 inbox,
+                ignored: RefCell::default(),
             }),
         }
     }
@@ -200,6 +202,7 @@ impl Worker {
             git,
             git_dirs,
             inbox,
+            ignored: RefCell::default(),
         };
         let (to, wake) = (outbox.clone(), waker.clone());
         std::thread::spawn(move || {
@@ -280,6 +283,8 @@ struct Desk {
     git: bool,
     git_dirs: Vec<PathBuf>,
     inbox: Receiver<Ask>,
+    /// What Git ignored when that was read last.
+    ignored: RefCell<Paths>,
 }
 
 impl Desk {
@@ -375,7 +380,24 @@ impl Desk {
         if files.is_empty() {
             return false;
         }
-        !self.git || !repo::git::ignores_all(&self.root, &files).unwrap_or(false)
+        if !self.git {
+            return true;
+        }
+        // A build writes any number of files into one of these, without a change to the list.
+        let known = self.ignored.borrow();
+        let has = |all: &[String], path: &str| all.binary_search_by(|p| (**p).cmp(path)).is_ok();
+        files.retain(|f| {
+            let mut above = f.match_indices('/').map(|(i, _)| &f[..i]);
+            !above.any(|folder| has(&known.folders, folder))
+        });
+        // The others are shown, so one that came or went does matter.
+        let came_or_went = |f: &String| {
+            let is_known = has(&known.files, f) || has(&known.folders, f);
+            is_known != std::fs::symlink_metadata(self.root.join(f)).is_ok()
+        };
+        !files.is_empty()
+            && (files.iter().any(came_or_went)
+                || !repo::git::ignores_all(&self.root, &files).unwrap_or(false))
     }
 
     fn read(&self) -> Answer {
@@ -387,6 +409,7 @@ impl Desk {
 
     fn fresh(&self) -> io::Result<Fresh> {
         let listing = repo::list(&self.root, self.git)?;
+        self.ignored.replace(listing.ignored.clone());
         let mut snapshot = repo::snapshot(&self.root, Compare::Stages)?;
         source::sort(&mut snapshot.changes);
         let log = if self.git {
@@ -520,6 +543,12 @@ mod tests {
         std::fs::write(dir.join("new"), "x\n").unwrap();
         assert!(until(&has("new", false)));
         std::fs::write(dir.join("out"), "x\n").unwrap();
+        let ignored = |a: &Answer| match a {
+            Answer::Fresh(f) => f.listing.ignored.files == ["out"],
+            _ => false,
+        };
+        assert!(until(&ignored));
+        std::fs::write(dir.join("out"), "y\n").unwrap();
         assert!(until(&|a| matches!(a, Answer::Touched)));
         worker.run(Op::Stage(vec!["new".into()]));
         assert!(until(&has("new", true)));

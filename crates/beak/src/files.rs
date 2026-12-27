@@ -278,6 +278,9 @@ impl State {
         if path.starts_with('/') {
             return;
         }
+        if self.ignored.is_inside(path) {
+            return self.find_ignored(path);
+        }
         if let Err(at) = self.paths.binary_search_by(|p| (**p).cmp(path)) {
             let mut paths = std::mem::take(&mut self.paths);
             paths.insert(at, path.to_owned());
@@ -295,6 +298,9 @@ impl State {
 
     /// Adds a row to the tree for the name of a new file or folder in `folder`.
     pub fn name_new(&mut self, folder: &str, dir: bool, typed: &str) {
+        if self.ignored.holds(folder) {
+            self.read_ignored(Some(folder));
+        }
         self.build_tree(Some((folder, dir)));
         let id = unnamed_id(folder, dir);
         self.buffers.blur();
@@ -350,10 +356,13 @@ impl State {
             }
         }
         if let Some(path) = made.take_if(|_| dir) {
-            self.folders.push(path.clone());
-            self.folders.sort_unstable();
-            let paths = std::mem::take(&mut self.paths);
-            self.list_files(paths);
+            // Those in an ignored folder are read when they are shown.
+            if !self.ignored.is_inside(&path) {
+                self.folders.push(path.clone());
+                self.folders.sort_unstable();
+                let paths = std::mem::take(&mut self.paths);
+                self.list_files(paths);
+            }
             self.after_save();
             self.reveal(&path, tx);
         }
