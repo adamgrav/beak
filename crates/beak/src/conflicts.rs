@@ -368,7 +368,8 @@ pub fn banner(s: &State, k: &Kit) -> Option<El> {
                     .color(hex(TEXT)),
             )
             .child(text(how).font(k.ty.ui).color(hex(MUTED)).wrap())
-            .child(row().gap(4.0).children(go).child(abort)),
+            // Their words line up with the rest.
+            .child(row().ml(-6.0).gap(4.0).children(go).child(abort)),
     )
 }
 

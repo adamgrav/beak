@@ -458,7 +458,11 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
         out.push(
             button("reviewed", label)
                 .w(24.0)
-                .child(glyph.color(hex(if on { ADDED } else { MUTED })))
+                .child(glyph.color(if on {
+                    hex(ADDED)
+                } else {
+                    hex(MUTED).alpha(0.4)
+                }))
                 .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_reviewed(file, tx)),
         );
     }

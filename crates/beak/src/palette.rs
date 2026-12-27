@@ -493,7 +493,12 @@ fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
 
 pub fn view(s: &State, k: &Kit) -> Option<El> {
     let p = s.palette.as_ref()?;
-    let (label, hint) = if p.branches.is_some() {
+    let (label, hint) = if p.branches.as_ref().is_some_and(|b| b.compares) {
+        (
+            "Compare with branch",
+            "Type part of the name of the branch to compare with",
+        )
+    } else if p.branches.is_some() {
         (
             "Switch branch",
             "Type part of a branch\u{2019}s name, or a new one",
