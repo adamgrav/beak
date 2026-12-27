@@ -144,6 +144,11 @@ impl State {
         }
     }
 
+    /// Has the page of a file that does not show be open the next time.
+    pub fn unfold_page(&mut self, key: &Key) {
+        self.pages.folded.remove(key);
+    }
+
     /// Shows Markdown files as they read, or their lines.
     pub fn show_pages(&mut self, on: bool) {
         if self.pages.on == on {

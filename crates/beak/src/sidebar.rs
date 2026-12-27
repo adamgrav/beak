@@ -115,6 +115,12 @@ pub fn badge(status: Option<Status>, unsaved: bool, k: &Kit) -> Option<El> {
     Some(row().w(16.0).center().child(mark))
 }
 
+/// Marks a file that was looked through.
+pub fn reviewed(k: &Kit) -> El {
+    let tick = text("\u{2713}").font(k.ty.small).color(hex(MUTED));
+    tick.label("Reviewed").shrink_by(0.0)
+}
+
 /// The tree of every file.
 pub fn explorer(s: &State, k: &Kit) -> El {
     if !s.edits.has_folder() {

@@ -168,10 +168,13 @@ pub fn list(s: &State, k: &Kit) -> Option<El> {
         )
         .child(row().grow(1.0))
         .child(
-            text(count.to_string())
-                .font(k.ty.small)
-                .color(hex(MUTED))
-                .shrink_by(0.0),
+            text(match s.reviewed.count(&shown.changes) {
+                0 => count.to_string(),
+                seen => format!("{seen} of {count}"),
+            })
+            .font(k.ty.small)
+            .color(hex(MUTED))
+            .shrink_by(0.0),
         )
         .children((count > 0).then(|| {
             let label = "Show all on one page";

@@ -118,33 +118,34 @@ pub struct Review {
     draft: Option<Draft>,
 }
 
-/// Where the notes on the repository at `root` are kept.
-fn file(root: &Path) -> Option<PathBuf> {
+/// Where something about the repository at `root` is kept, in `folder`.
+pub fn file(folder: &str, root: &Path) -> Option<PathBuf> {
     // The same from one version to the next, which Rust's own hashes need not be.
     let bytes = root.as_os_str().as_encoded_bytes().iter();
     let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     });
-    Some(start::state_dir()?.join(format!("notes/{hash:016x}.json")))
+    Some(start::state_dir()?.join(format!("{folder}/{hash:016x}.json")))
 }
 
-fn write(file: &Path, notes: &[Note]) -> io::Result<()> {
-    if notes.is_empty() {
+/// Keeps `all` in `file`, or no file if there is nothing.
+pub fn write<T: Serialize>(file: &Path, all: Option<T>) -> io::Result<()> {
+    let Some(all) = all else {
         return match fs::remove_file(file) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-    }
+    };
     kept::private(file.parent().expect("in a folder"))?;
     let new = file.with_extension("new");
-    fs::write(&new, serde_json::to_vec(notes)?)?;
+    fs::write(&new, serde_json::to_vec(&all)?)?;
     fs::rename(new, file)
 }
 
 impl Review {
     /// Reads the notes on the repository at `root`. Says whether they are others than before.
     pub fn read(&mut self, root: &Path) -> bool {
-        let Some(file) = file(root) else {
+        let Some(file) = file("notes", root) else {
             return false;
         };
         let notes = match fs::read(&file) {
@@ -229,8 +230,9 @@ impl State {
     /// Keeps the notes as they are now, and shows them under their lines.
     fn notes_changed(&mut self) {
         self.show_notes();
-        if let Some(file) = file(&self.edits.root)
-            && let Err(e) = write(&file, &self.review.notes)
+        let notes = &self.review.notes;
+        if let Some(file) = file("notes", &self.edits.root)
+            && let Err(e) = write(&file, (!notes.is_empty()).then_some(notes))
         {
             self.notice("Couldn\u{2019}t keep the notes", e.to_string());
         }
@@ -238,9 +240,14 @@ impl State {
 
     /// Takes in what another window did to the notes.
     pub fn read_notes(&mut self) {
-        if self.edits.git && self.review.read(&self.edits.root) {
+        if !self.edits.git {
+            return;
+        }
+        if self.review.read(&self.edits.root) {
             self.show_notes();
         }
+        self.reviewed.read(&self.edits.root);
+        self.fold_reviewed();
     }
 
     /// The file of the diff that `note` is on, if it is there.
@@ -850,11 +857,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("beak-notes-{}", std::process::id()));
         let file = dir.join("notes/x.json");
         let notes = vec![on(CODE, 2, 1)];
-        write(&file, &notes).unwrap();
+        write(&file, Some(&notes)).unwrap();
         let read: Vec<Note> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(read, notes);
-        write(&file, &[]).unwrap();
-        write(&file, &[]).unwrap();
+        write(&file, None::<&[Note]>).unwrap();
+        write(&file, None::<&[Note]>).unwrap();
         assert!(!file.exists());
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -13,7 +13,7 @@ use rune_kit::{Tree, TreeItem, TreeModel, TreeRow};
 use crate::conflicts::has_markers;
 use crate::diff_tabs::{Opening, View};
 use crate::edit::{Ask, Then};
-use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
+use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, reviewed, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::work::{Op, Sync, diffs};
 use crate::{State, compare, graph, history, icons, review};
@@ -612,6 +612,8 @@ fn changes(s: &State, k: &Kit) -> El {
     let font = k.ty.ui;
     let kit = k.clone();
     let unsaved: BTreeSet<String> = s.edits.unsaved().map(str::to_owned).collect();
+    let seen = s.snapshot.changes.iter().filter(|c| s.reviewed.has(c));
+    let seen: BTreeSet<_> = seen.map(|c| (c.staged, c.path.clone())).collect();
     Tree::new(
         |s: &State| &s.source.tree,
         |s: &mut State| &mut s.source.tree,
@@ -638,7 +640,13 @@ fn changes(s: &State, k: &Kit) -> El {
                     .icon(icon)
                     .icon_color(icon_color)
                     .label_color(mark(status).1);
-                match badge(Some(status), !n.staged && unsaved.contains(&n.path), &kit) {
+                let is_unsaved = !n.staged && unsaved.contains(&n.path);
+                let badge = badge(Some(status), is_unsaved, &kit);
+                if !is_unsaved && seen.contains(&(n.staged, n.path.clone())) {
+                    let marks = row().items_center().gap(4.0).child(reviewed(&kit));
+                    return item.label_color(hex(MUTED)).trailing(marks.children(badge));
+                }
+                match badge {
                     Some(badge) => item.trailing(badge),
                     None => item,
                 }
@@ -813,7 +821,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
 pub const COMMIT_H: f32 = 36.0;
 
 /// What is above the diff `view`, `width` wide, if that is of a commit.
-pub fn commit_bar(view: &View, width: f32, k: &Kit) -> Option<El> {
+pub fn commit_bar(s: &State, view: &View, width: f32, k: &Kit) -> Option<El> {
     let shown = view.commit.as_ref()?;
     let (subject, author) = (&shown.about.subject, &shown.about.author);
     let count = shown.changes.len();
@@ -827,6 +835,10 @@ pub fn commit_bar(view: &View, width: f32, k: &Kit) -> Option<El> {
         format!("{author}  \u{b7}  {id}  \u{b7}  {count} {files}")
     } else {
         format!("{author}  \u{b7}  {id}")
+    };
+    let about = match s.reviewed.count(&shown.changes) {
+        0 => about,
+        seen => format!("{about}  \u{b7}  {seen} of {count} reviewed"),
     };
     let bar = row()
         .key("commit")

@@ -10,7 +10,7 @@ use rune::{
 use rune_kit::Kit;
 
 use crate::diff_tabs::View;
-use crate::sidebar::badge;
+use crate::sidebar::{badge, reviewed};
 use crate::source::{Shown, button};
 use crate::theme::{ADDED, BG, MODIFIED, MUTED, RENAMED, TEXT, hex};
 use crate::{State, icons};
@@ -369,7 +369,7 @@ pub fn file_row(s: &State, shown: &Rc<Shown>, i: usize, lead: Option<El>, k: &Ki
         .child(
             text(name.to_owned())
                 .font(k.ty.ui)
-                .color(hex(TEXT))
+                .color(hex(if s.reviewed.has(c) { MUTED } else { TEXT }))
                 .truncate()
                 .min_w(0.0)
                 .shrink_by(crate::LAST),
@@ -383,6 +383,7 @@ pub fn file_row(s: &State, shown: &Rc<Shown>, i: usize, lead: Option<El>, k: &Ki
                 .shrink()
                 .grow(1.0),
         )
+        .children(s.reviewed.has(c).then(|| reviewed(k)))
         .children(badge(Some(c.status), false, k));
     if on {
         file.fill(hex("#19283c99"))

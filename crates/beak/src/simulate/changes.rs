@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,8 @@ pub struct Changes {
     seen: Texts,
     /// The blocks that are to be staged or unstaged.
     asked: VecDeque<Swap>,
+    /// The path and both texts of each change that is marked as reviewed.
+    marked: BTreeSet<[String; 3]>,
 }
 
 /// The text of each file, without those that are not there.
@@ -83,6 +85,8 @@ pub enum Step {
     OtherSide,
     /// Compares with the branch that everything started from, or no longer.
     Compare,
+    /// Marks this file of the diff as reviewed, or no longer.
+    Mark(usize),
     /// Shows this file of what is compared.
     Compared(usize),
     /// The app ends before it did what it still had to, and starts again from what was kept.
@@ -110,6 +114,10 @@ fn bare(text: &str) -> Vec<&str> {
 }
 
 impl Changes {
+    fn mark(c: &repo::Change) -> [String; 3] {
+        [&c.path, &c.old, &c.new].map(String::clone)
+    }
+
     fn run(&mut self, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
         send(&self.rt, f);
         self.rt.frame(DT);
@@ -361,6 +369,7 @@ impl Model for Changes {
             locked: false,
             seen: Texts::new(),
             asked: VecDeque::new(),
+            marked: BTreeSet::new(),
         };
         all.run(|s, tx| {
             s.show(Screen::Changes, tx);
@@ -401,6 +410,7 @@ impl Model for Changes {
                 steps.extend([false, true].map(|forward| Step::Walk { file, forward }));
             }
             let files = 0..s.diff.files().len();
+            steps.extend(files.clone().filter(|f| s.can_review(*f)).map(Step::Mark));
             steps.extend(files.filter(|f| s.is_live(*f)).map(Step::TypeInDiff));
         }
         for n in 0..s.snapshot.changes.len() {
@@ -570,6 +580,13 @@ impl Model for Changes {
                 let view = View::of(Some(shown.clone()), &shown.changes[n]);
                 s.show_diff(view, false, tx);
             }),
+            Step::Mark(file) => {
+                let mark = Self::mark(self.rt.state.change(file).unwrap());
+                if !self.marked.remove(&mark) {
+                    self.marked.insert(mark);
+                }
+                self.run(move |s, tx| s.toggle_reviewed(file, tx));
+            }
             Step::OtherSide => self.run(|s, tx| s.use_side(!s.right, tx)),
             Step::Restart => {
                 let before = serde_json::to_value(self.rt.state.as_kept()).unwrap();
@@ -579,6 +596,7 @@ impl Model for Changes {
                 self.rt = start(app("main".to_owned(), root, Some(kept)));
                 self.rt.state.worker = Some(Worker::hold(self.root.clone()));
                 self.asked.clear();
+                self.marked.clear();
                 self.rt.frame(DT);
             }
             Step::Save(i) => {
@@ -642,6 +660,14 @@ impl Model for Changes {
         verify_tabs(s)?;
         if !s.in_diff() {
             return Ok(());
+        }
+        for file in (0..s.shown.len()).filter(|f| s.can_review(*f)) {
+            let c = s.change(file).expect("the diff has it");
+            let marked = self.marked.contains(&Self::mark(c));
+            let is = s.is_reviewed(file);
+            check("reviewed", is == marked, || {
+                format!("{c:?} is marked: {is}")
+            })?;
         }
         // Otherwise the lines of one text would be taken for those of another.
         for (file, _) in s.blocks_shown() {

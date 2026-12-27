@@ -58,7 +58,7 @@ const DAILY: &str = "Look for Updates Once a Day";
 const RESTART: &str = "Restart to Update";
 pub const RESTART_KEYS: &str = "mod+shift+u";
 
-static COMMANDS: [Command; 79] = [
+static COMMANDS: [Command; 80] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Folder\u{2026}", "", |s, tx| {
@@ -270,6 +270,11 @@ static COMMANDS: [Command; 79] = [
     }),
     command("Git", "Show or Hide Blame", "mod+alt+b", |s, _| {
         s.blame.on = !s.blame.on;
+    }),
+    command("Git", "Mark as Reviewed or Not", "mod+alt+m", |s, tx| {
+        if s.in_diff() {
+            s.toggle_reviewed(s.diff.visible_file(), tx);
+        }
     }),
     command("Git", "Add Review Note", "mod+alt+n", |s, _| {
         match s.diff.selection().filter(|_| review::can_note(s)) {

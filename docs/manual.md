@@ -68,6 +68,7 @@ The list is in `~/Library/Application Support/Beak/folders`.
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
 | Cmd-Option-Shift-B | Compare with another branch |
+| Cmd-Option-M | Mark the file in the diff as reviewed, or not |
 | Cmd-Option-N | Write a review note on the selected lines of the diff |
 | Cmd-Option-Shift-N | Copy the review notes |
 | Cmd-Option-J | Send the review notes to the program in the terminal |
@@ -145,6 +146,13 @@ out. The files are listed above the notes, and follow what changes until you clo
 - A diff here is only to read: a double click on a line opens the file.
 - Notes on what is there now belong to the file, and show in its other diffs too.
 - Unsaved text isn't compared, and after a restart nothing is.
+
+The tick in a file's header, or Cmd-Option-M, marks it as reviewed. Then the next file without a mark
+opens or, on the page with all diffs, the file folds. The lists show which files are marked.
+
+- A mark is on the change that you saw. When the file changes, the mark is gone; staged or committed as it
+  is, the change keeps it. A file with unsaved text can't be marked.
+- Marks are kept in `~/Library/Application Support/Beak/reviewed`, not in the repository.
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
 that file, also from before it was renamed. Each opens what it did to that file, and a link there opens

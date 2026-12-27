@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 use crate::entries;
 use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
-use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
+use crate::theme::{ADDED, BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
 use crate::{State, blocks, icons, panes, terminal};
 
@@ -423,6 +423,21 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
                 })
                 .child(dot())
                 .child(text("Save").font(k.ty.ui).color(hex(TEXT))),
+        );
+    }
+    if s.can_review(file) {
+        let on = s.is_reviewed(file);
+        let label = if on {
+            format!("{path} is reviewed: take the mark away")
+        } else {
+            format!("Mark {path} as reviewed")
+        };
+        let glyph = icon(&icons::DONE, 16.0);
+        out.push(
+            button("reviewed", label)
+                .w(24.0)
+                .child(glyph.color(hex(if on { ADDED } else { MUTED })))
+                .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_reviewed(file, tx)),
         );
     }
     if f.status != FileStatus::Deleted && s.paths.binary_search_by(|p| (**p).cmp(path)).is_ok() {

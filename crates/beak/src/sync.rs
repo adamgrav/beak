@@ -321,6 +321,7 @@ impl State {
             }
         }
         self.keep_pages();
+        self.fold_reviewed();
         self.find_notes();
         // Rune goes on editing a file whose text came back the same, wherever it is now.
         if let Some(file) = self.diff.editing() {

@@ -36,6 +36,7 @@ mod pill;
 mod prose;
 mod replace;
 mod review;
+mod reviewed;
 mod search;
 mod settings;
 mod sidebar;
@@ -165,6 +166,7 @@ struct State {
     /// Whether the headings of Markdown files are listed beside them.
     outline: bool,
     review: review::Review,
+    reviewed: reviewed::Reviewed,
     /// The commit whose files are listed.
     commit: Option<Rc<Shown>>,
     commit_request: Latest<Result<source::Read, String>>,
@@ -270,6 +272,7 @@ impl State {
             blame: history::Blames::default(),
             outline: false,
             review: review::Review::default(),
+            reviewed: reviewed::Reviewed::default(),
             commit: None,
             commit_request: Latest::default(),
             comparison: None,
@@ -319,6 +322,7 @@ impl State {
                 s.edits.git = git;
                 if git {
                     s.review.read(&s.edits.root);
+                    s.reviewed.read(&s.edits.root);
                 }
                 match repo::env::hastily(|| repo::list(&s.edits.root, git)) {
                     Ok(listing) => {

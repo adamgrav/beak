@@ -634,7 +634,7 @@ pub fn view(s: &State, p: &Buffers, b: &Buffer, [width, height]: [f32; 2], k: &K
         // It is filled before the next frame.
         return out;
     }
-    let bar = commit_bar(view, width, k);
+    let bar = commit_bar(s, view, width, k);
     let height = height - bar.as_ref().map_or(0.0, |_| crate::source::COMMIT_H);
     let out = out.children(bar);
     if !faces || s.diff.files().is_empty() {
