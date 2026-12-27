@@ -68,6 +68,7 @@ The list is in `~/Library/Application Support/Beak/folders`.
 | Cmd-R | Read the files from disk again, keeping unsaved edits |
 | Cmd-E | Edit inside the diff |
 | Cmd-Option-Shift-B | Compare with another branch |
+| Ctrl-Shift-W | Switch to another worktree |
 | Cmd-Option-M | Mark the file in the diff as reviewed, or not |
 | Cmd-Option-N | Write a review note on the selected lines of the diff |
 | Cmd-Option-Shift-N | Copy the review notes |
@@ -162,7 +163,15 @@ the rest of the commit. The cross beside the title goes back to all commits.
 and in which commit. Click the commit to see it.
 
 Click the branch at the top to switch to another one or to make one, by typing its name. Changes that
-are not committed come along; if they are in the way, nothing happens and Beak says which files.
+are not committed come along; if they are in the way, nothing happens and Beak says which files. A
+branch that is checked out in another worktree leads to that worktree.
+
+"Switch Worktree…" in the Git menu lists the folders that the repository is checked out in, with their
+branch and the number of changes. Return shows one in this window, or goes to the window that has it, and
+Cmd-Return opens it in a new window. Each worktree keeps its tabs and the commit message you were writing;
+one that you see for the first time opens the same files. A comparison with a branch goes on in the other
+worktree. So do programs in terminals: those started in another worktree have its name in their tab,
+paths in them lead to its files, and review notes are not sent to them.
 
 Pictures (PNG, JPEG, GIF and WebP) show before and after next to each other, both at the same scale.
 Press one to enlarge it.

@@ -52,6 +52,8 @@ pub struct Kept {
     /// The other side of a split editor.
     beside: Option<Side>,
     drafts: Vec<Draft>,
+    /// Other worktrees that the window showed before, as they were left.
+    pub aside: Vec<Kept>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -506,6 +508,7 @@ impl State {
             tabs,
             beside: beside.filter(|b| !b.tabs.is_empty()),
             drafts: self.edits.drafts().map(Draft::of).collect(),
+            aside: self.aside.clone(),
         }
     }
 
@@ -524,6 +527,7 @@ impl State {
             self.loading = false;
             self.start_page.focus();
         }
+        self.aside = kept.aside;
         self.place.owner = kept.owner;
         if kept.id != 0 {
             self.place.id = kept.id;
@@ -614,6 +618,43 @@ impl State {
         b.scroll.set(tab.scroll[1]);
         b.live_scroll.set(tab.page_scroll);
         Some(b)
+    }
+}
+
+impl Kept {
+    /// This window on the worktree at `root`: with the tabs and texts that were `there`, or for the
+    /// first time with the same files as here.
+    pub fn for_worktree(&self, root: &Path, there: Option<Kept>) -> Kept {
+        let there = there.unwrap_or_else(|| {
+            // Other changes were made there, and a file by its whole path is still that one.
+            let same = |t: &&Tab| View::from_key(&t.path).is_none_or(|v| v.file.is_none());
+            let tabs = |all: &[Tab]| all.iter().filter(same).cloned().collect::<Vec<_>>();
+            let active = |all: &[Tab], at: usize| all.iter().take(at).filter(same).count();
+            Kept {
+                active: active(&self.tabs, self.active),
+                tabs: tabs(&self.tabs),
+                beside: self.beside.as_ref().map(|b| Side {
+                    active: active(&b.tabs, b.active),
+                    tabs: tabs(&b.tabs),
+                    ..b.clone()
+                }),
+                ..Kept::default()
+            }
+        });
+        Kept {
+            root: root.to_owned(),
+            // Small windows with files from here stay with those.
+            id: 0,
+            owner: None,
+            message: there.message,
+            note: there.note,
+            tabs: there.tabs,
+            active: there.active,
+            beside: there.beside,
+            drafts: Vec::new(),
+            aside: Vec::new(),
+            ..self.clone()
+        }
     }
 }
 

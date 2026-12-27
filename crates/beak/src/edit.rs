@@ -65,6 +65,8 @@ pub enum Then {
     Quit,
     /// Open this folder in place of the one that is.
     Folder(PathBuf),
+    /// Show this worktree in place of the one that is, which may be gone back to.
+    Worktree(PathBuf),
     Run(Op),
 }
 
@@ -350,7 +352,10 @@ impl State {
     }
 
     fn discard(&mut self, paths: &[String], then: Then, tx: &mut Tx) {
-        let leaves = matches!(then, Then::Quit | Then::CloseWindow | Then::Folder(_));
+        let leaves = matches!(
+            then,
+            Then::Quit | Then::CloseWindow | Then::Folder(_) | Then::Worktree(_)
+        );
         if leaves && self.ask_again(paths, &then) {
             return;
         }
@@ -371,7 +376,7 @@ impl State {
         match then {
             Then::Stay => {}
             Then::Close(paths) => self.close_here(&paths, tx),
-            Then::Quit | Then::CloseWindow | Then::Folder(_) => {
+            Then::Quit | Then::CloseWindow | Then::Folder(_) | Then::Worktree(_) => {
                 if !self.ask_again(&[], &then) {
                     self.give_up(then, tx);
                 }
@@ -545,6 +550,7 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 Then::Close(_) => "Closing would lose your edits to:",
                 Then::CloseWindow => "Closing the window would lose your edits to:",
                 Then::Folder(_) => "Opening another folder would lose your edits to:",
+                Then::Worktree(_) => "Save or discard these before switching worktrees:",
                 Then::Quit => "Quitting would lose your edits to:",
                 Then::Run(Op::Trash(_)) => "In the Trash, your edits to these would be missing:",
                 Then::Run(Op::Switch(..)) => "Save or discard these before switching branches:",

@@ -267,6 +267,7 @@ mod tests {
             name: name.to_owned(),
             remote: None,
             current: false,
+            worktree: None,
             time: 0,
         }
     }

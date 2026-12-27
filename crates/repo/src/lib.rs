@@ -5,6 +5,7 @@ pub mod git;
 pub mod merge;
 mod run;
 pub mod search;
+pub mod worktrees;
 
 pub use run::{STOPPED, Stop};
 

@@ -1,8 +1,10 @@
-//! Choosing a file, a command or a branch by typing part of its name.
+//! Choosing a file, a command, a branch or a worktree by typing part of its name.
 use std::ops::Range;
+use std::path::PathBuf;
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use repo::Glance;
 use repo::git::Branch;
 use rune::text;
 use rune::{Cursor, El, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, Tx, col, icon, rich, row};
@@ -12,24 +14,28 @@ use crate::edit::{Ask, Then};
 use crate::graph::ago;
 use crate::markdown::{headings, is_markdown};
 use crate::source::Wish;
+use crate::start::{home, short};
 use crate::theme::{MODIFIED, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::Op;
+use crate::worktrees::Worktrees;
 use crate::{Screen, State, commands, icons};
 
 const SHOWN: usize = 50;
 const ROW_H: f32 = 28.0;
 
-/// Branches to switch to, or to compare with.
-pub struct Branches {
-    all: Vec<Branch>,
-    compares: bool,
+/// What there is to choose from when it is not what the window holds.
+pub enum List {
+    /// Branches to switch to.
+    Branches(Vec<Branch>),
+    /// Branches to compare with.
+    Bases(Vec<Branch>),
+    Worktrees(Worktrees),
 }
 
 pub struct Palette {
     edit: TextEdit,
     rows: Vec<Row>,
-    /// The branches, when they are what there is to choose from.
-    branches: Option<Branches>,
+    list: Option<List>,
     at: usize,
     matcher: Matcher,
 }
@@ -56,6 +62,7 @@ enum What {
     Command(usize),
     Branch(Branch),
     NewBranch,
+    Worktree(PathBuf),
     /// Where in the open file the heading is.
     Heading(usize),
 }
@@ -64,13 +71,20 @@ impl Palette {
     /// What was typed after the `>` that asks for commands.
     fn command(&self) -> Option<&str> {
         let typed = self.edit.text.strip_prefix('>');
-        typed.filter(|_| self.branches.is_none())
+        typed.filter(|_| self.list.is_none())
     }
 
     /// What was typed after the `@` that asks for the headings of the open file.
     fn heading(&self) -> Option<&str> {
         let typed = self.edit.text.strip_prefix('@');
-        typed.filter(|_| self.branches.is_none())
+        typed.filter(|_| self.list.is_none())
+    }
+
+    /// The names and notes of the choices.
+    #[cfg(test)]
+    pub fn shown(&self) -> impl Iterator<Item = (&str, &str)> {
+        let rows = self.rows.iter();
+        rows.map(|r| (r.name.path.as_str(), r.note.as_str()))
     }
 
     pub fn is_of_commands(&self) -> bool {
@@ -78,7 +92,7 @@ impl Palette {
     }
 
     pub fn is_of_files(&self) -> bool {
-        self.branches.is_none() && !self.is_of_commands() && self.heading().is_none()
+        self.list.is_none() && !self.is_of_commands() && self.heading().is_none()
     }
 }
 
@@ -103,6 +117,37 @@ fn among<T>(mut all: Vec<(String, T)>, typed: &str, matcher: &mut Matcher) -> Ve
         Some((m, all.swap_remove(at).1))
     });
     found.collect()
+}
+
+/// The worktrees whose folder or branch holds what was typed.
+fn worktree_rows(w: &Worktrees, typed: &str, matcher: &mut Matcher) -> Vec<Row> {
+    let home = home();
+    let shown = w
+        .all
+        .iter()
+        .map(|it| (short(&it.path, home.as_deref()), it));
+    let mut found = among(shown.collect(), typed, matcher);
+    // Letters from here and there on the way to a folder say little.
+    let name = |path: &str| path.rfind('/').map_or(0, |i| i + 1);
+    found.retain(|(m, _)| typed.contains('/') || m.marks.iter().all(|at| *at >= name(&m.path)));
+    let left = w
+        .all
+        .iter()
+        .filter(|it| found.iter().all(|(_, f)| f.path != it.path));
+    let left = left
+        .filter_map(|it| Some((it.branch.clone()?, it)))
+        .collect();
+    let by_branch = among(left, typed, matcher).into_iter().map(|(_, it)| {
+        let path = short(&it.path, home.as_deref());
+        let marks = Vec::new();
+        (Match { path, marks }, it)
+    });
+    let rows = found.into_iter().chain(by_branch).map(|(name, it)| Row {
+        what: What::Worktree(it.path.clone()),
+        name,
+        note: w.note(it),
+    });
+    rows.collect()
 }
 
 /// A name for a branch from what was typed: Git allows no spaces.
@@ -181,10 +226,19 @@ impl State {
         self.palette = Some(Palette {
             edit,
             rows: Vec::new(),
-            branches: None,
+            list: None,
             at: 0,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
         });
+        self.fill_palette();
+    }
+
+    #[cfg(test)]
+    pub fn type_in_palette(&mut self, words: &str) {
+        if let Some(p) = &mut self.palette {
+            p.edit = TextEdit::new(words);
+            p.edit.focused = true;
+        }
         self.fill_palette();
     }
 
@@ -198,39 +252,53 @@ impl State {
         if !self.edits.git {
             return;
         }
-        self.offer_branches(false);
+        let root = self.edits.root.clone();
+        self.choices.request((), move |()| {
+            let all = repo::git::branches(&root).map_err(|e| e.to_string())?;
+            Ok(List::Branches(all))
+        });
     }
 
     /// Offers the branches to compare with.
     pub fn choose_base(&mut self) {
-        if self.edits.git {
-            self.offer_branches(true);
+        if !self.edits.git {
+            return;
         }
-    }
-
-    fn offer_branches(&mut self, compares: bool) {
         let root = self.edits.root.clone();
-        self.branches.request((), move |()| {
-            let all = if compares {
-                repo::compare::bases(&root)
-            } else {
-                repo::git::branches(&root)
-            };
-            let all = all.map_err(|e| e.to_string())?;
-            Ok(Branches { all, compares })
+        self.choices.request((), move |()| {
+            let all = repo::compare::bases(&root).map_err(|e| e.to_string())?;
+            Ok(List::Bases(all))
         });
     }
 
-    pub fn list_branches(&mut self, branches: Result<Branches, String>) {
-        match branches {
-            Ok(branches) => {
+    pub fn offer(&mut self, list: Result<List, String>) {
+        match list {
+            Ok(list) => {
+                if let List::Worktrees(w) = &list {
+                    self.look_at_worktrees(w.all.iter().map(|w| w.path.clone()).collect());
+                }
                 self.open_palette("");
                 if let Some(p) = &mut self.palette {
-                    p.branches = Some(branches);
+                    p.list = Some(list);
                 }
                 self.fill_palette();
             }
-            Err(e) => self.edits.ask = Some(Ask::Notice("Can\u{2019}t list the branches", e)),
+            Err(e) => self.edits.ask = Some(Ask::Notice("Git can\u{2019}t list them", e)),
+        }
+    }
+
+    /// Shows how the worktrees are, if they are still what there is to choose from.
+    pub fn saw_worktrees(&mut self, seen: Vec<(PathBuf, Glance)>) {
+        let Some(p) = &mut self.palette else {
+            return;
+        };
+        if let Some(List::Worktrees(w)) = &mut p.list {
+            w.seen = seen;
+            let at = p.at;
+            self.fill_palette();
+            if let Some(p) = &mut self.palette {
+                p.at = at;
+            }
         }
     }
 
@@ -239,8 +307,12 @@ impl State {
             return;
         };
         p.at = 0;
-        if let Some(Branches { all, compares }) = &p.branches {
-            let (branches, compares) = (all, *compares);
+        if let Some(List::Worktrees(w)) = &p.list {
+            p.rows = worktree_rows(w, &p.edit.text, &mut p.matcher);
+            return;
+        }
+        if let Some(List::Branches(branches) | List::Bases(branches)) = &p.list {
+            let compares = matches!(p.list, Some(List::Bases(_)));
             let typed = p.edit.text.trim();
             let name = |b: &Branch| if compares { b.label() } else { b.name.clone() };
             let all = branches.iter().map(|b| (name(b), b.clone())).collect();
@@ -251,6 +323,9 @@ impl State {
                 name,
                 note: match &branch.remote {
                     _ if branch.current => "current".to_owned(),
+                    _ if let Some(folder) = branch.worktree.as_ref().filter(|_| !compares) => {
+                        format!("in {}, {}", repo::name(folder), ago(now - branch.time))
+                    }
                     Some(remote) if !compares => format!("{remote}, {}", ago(now - branch.time)),
                     _ => ago(now - branch.time),
                 },
@@ -338,7 +413,8 @@ impl State {
         p.rows = files.into_iter().map(row).collect();
     }
 
-    fn pick(&mut self, at: usize, tx: &mut Tx) {
+    /// Goes to the choice `at`, in a window of its own if it is to be `apart` and can be.
+    fn pick(&mut self, at: usize, apart: bool, tx: &mut Tx) {
         let Some(p) = &self.palette else {
             return;
         };
@@ -366,12 +442,21 @@ impl State {
                 self.close_palette(tx);
                 commands::run(at, self, tx);
             }
-            What::Branch(branch) if p.branches.as_ref().is_some_and(|b| b.compares) => {
+            What::Branch(branch) if matches!(p.list, Some(List::Bases(_))) => {
                 let branch = branch.clone();
                 self.close_palette(tx);
                 self.sidebar.set_open(true);
                 self.show(Screen::Changes, tx);
                 self.compare_with(branch, Wish::All);
+            }
+            What::Branch(Branch {
+                worktree: Some(path),
+                ..
+            })
+            | What::Worktree(path) => {
+                let path = path.clone();
+                self.close_palette(tx);
+                self.go_to_worktree(&path, apart, tx);
             }
             What::Branch(branch) => {
                 let op = Op::Switch(name, branch.remote.clone());
@@ -404,7 +489,7 @@ impl State {
         match ev.key {
             Key::Enter => {
                 let at = p.at;
-                self.pick(at, tx);
+                self.pick(at, ev.mods.cmd, tx);
                 return true;
             }
             Key::Down if ev.mods == Mods::default() && count > 0 => p.at = (p.at + 1) % count,
@@ -437,6 +522,7 @@ fn choice_key(r: &Row) -> String {
         What::Command(_) => "command ",
         What::Branch(b) => b.remote.as_deref().unwrap_or("branch "),
         What::NewBranch => "new ",
+        What::Worktree(path) => return format!("worktree {}", path.display()),
         What::Heading(at) => return format!("heading {at}"),
     };
     format!("{of}{}", r.name.path)
@@ -444,7 +530,7 @@ fn choice_key(r: &Row) -> String {
 
 fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
     let m = &r.name;
-    let file = matches!(r.what, What::File);
+    let file = matches!(r.what, What::File | What::Worktree(_));
     let split = m.path.rfind('/').filter(|_| file).map_or(0, |i| i + 1);
     let part = |from, to, color| marked(&m.path, from..to, &m.marks, color);
     let glyph = match r.what {
@@ -454,6 +540,7 @@ fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
         }
         What::Command(_) | What::Heading(_) => None,
         What::Branch(_) => Some(icon(&icons::CHANGES, 16.0).color(hex(MUTED))),
+        What::Worktree(_) => Some(icon(&icons::FILES, 16.0).color(hex(MUTED))),
         What::NewBranch => Some(icon(&icons::PLUS, 16.0).color(hex(MUTED))),
     };
     let e = row()
@@ -469,7 +556,7 @@ fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
         .label(m.path.clone())
         .a11y_selected(on)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.pick(i, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.pick(i, false, tx))
         .children(glyph)
         .child(part(split, m.path.len(), TEXT).font(k.ty.ui));
     let e = if split > 0 {
@@ -493,20 +580,23 @@ fn choice(r: &Row, i: usize, on: bool, k: &Kit) -> El {
 
 pub fn view(s: &State, k: &Kit) -> Option<El> {
     let p = s.palette.as_ref()?;
-    let (label, hint) = if p.branches.as_ref().is_some_and(|b| b.compares) {
-        (
+    let (label, hint) = match p.list {
+        Some(List::Bases(_)) => (
             "Compare with branch",
             "Type part of the name of the branch to compare with",
-        )
-    } else if p.branches.is_some() {
-        (
+        ),
+        Some(List::Branches(_)) => (
             "Switch branch",
             "Type part of a branch\u{2019}s name, or a new one",
-        )
-    } else {
-        let hint =
-            "Type part of a file\u{2019}s name, :12 for a line, @ for headings, or > for commands";
-        ("Open file", hint)
+        ),
+        Some(List::Worktrees(_)) => (
+            "Switch worktree",
+            "Type part of a worktree\u{2019}s folder or branch, \u{2318}\u{21a9} for a new window",
+        ),
+        None => (
+            "Open file",
+            "Type part of a file\u{2019}s name, :12 for a line, @ for headings, or > for commands",
+        ),
     };
     let field = TextInput::new(&p.edit)
         .caret_blink(s.caret.blinks())
@@ -543,7 +633,8 @@ pub fn view(s: &State, k: &Kit) -> Option<El> {
         let note = match line {
             _ if p.is_of_commands() => "No commands match.".to_owned(),
             _ if p.heading().is_some() => "No headings match.".to_owned(),
-            _ if p.branches.is_some() => "There are no branches yet.".to_owned(),
+            _ if matches!(p.list, Some(List::Worktrees(_))) => "No worktrees match.".to_owned(),
+            _ if p.list.is_some() => "There are no branches yet.".to_owned(),
             _ if !name.trim().is_empty() => "No files match.".to_owned(),
             _ if !open => "Open a file first to go to a line in it.".to_owned(),
             Some(line) => format!("Return goes to line {line}."),

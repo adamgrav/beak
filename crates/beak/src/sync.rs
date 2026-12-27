@@ -40,7 +40,8 @@ impl State {
         self.search.set_waker(waker.clone());
         self.commit_request.set_waker(waker.clone());
         self.compare_request.set_waker(waker.clone());
-        self.branches.set_waker(waker.clone());
+        self.choices.set_waker(waker.clone());
+        self.glances.set_waker(waker.clone());
         self.installing.set_waker(waker.clone());
         self.history_request.set_waker(waker.clone());
         self.blame.request.set_waker(waker.clone());
@@ -89,9 +90,13 @@ impl State {
             any = true;
             self.installed(how);
         }
-        if let Some(branches) = self.branches.take() {
+        if let Some(list) = self.choices.take() {
             any = true;
-            self.list_branches(branches);
+            self.offer(list);
+        }
+        if let Some(seen) = self.glances.take() {
+            any = true;
+            self.saw_worktrees(seen);
         }
         if let Some(found) = self.compare_request.take() {
             any = true;

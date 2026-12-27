@@ -6,6 +6,8 @@ mod session;
 
 pub use session::{agree, running, to_end, users_shell};
 
+use std::path::Path;
+
 use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -89,6 +91,16 @@ impl Terminals {
         !self.list.is_empty()
     }
 
+    /// Brings one to the front that was started in `folder`, if there is any.
+    pub fn go_to(&mut self, folder: &Path) {
+        let is = |s: &Session| s.folder.as_deref() == Some(folder);
+        if !self.current().is_some_and(is)
+            && let Some(at) = self.list.iter().rposition(is)
+        {
+            self.active = at;
+        }
+    }
+
     /// Whether the user looks at the one that is in front.
     fn is_watched(&self) -> bool {
         self.open && self.focused && !self.away
@@ -115,11 +127,15 @@ impl Terminals {
     }
 
     /// The one with a program that can be handed text as a whole, the one in front if possible.
-    fn taker(&self) -> Option<usize> {
+    /// Nobody expects it in one that is `off` for being started elsewhere.
+    fn taker(&self, off: impl Fn(&Path) -> bool) -> Option<usize> {
         let all = std::iter::once(self.active).chain(0..self.list.len());
         let mut all = all.filter(|i| self.list.get(*i).is_some());
         all.find(|i| {
             let s = &self.list[*i];
+            if s.folder.as_deref().is_some_and(&off) {
+                return false;
+            }
             // Without that, each line would be sent off by itself.
             let whole = s.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
             whole && !session::running_in(&[s.shell]).is_empty()
@@ -297,7 +313,14 @@ impl State {
         found.into_iter().find_map(|(place, link)| match link {
             Link::Web(_) => Some((place, link)),
             Link::File(path, line) => {
-                let path = links::file(&self.edits.root, &self.paths, &path)?;
+                let root = &self.edits.root;
+                let path = match s.folder.as_ref().filter(|f| self.is_aside(f)) {
+                    Some(folder) => {
+                        let path = links::file(folder, &[], &path)?;
+                        crate::files::path_in(root, &folder.join(path))
+                    }
+                    None => links::file(root, &self.paths, &path)?,
+                };
                 Some((place, Link::File(path, line)))
             }
         })
@@ -336,7 +359,8 @@ impl State {
     /// Puts `text` where a program in a terminal takes what is typed, for the user to look at and
     /// send. Says whether there is such a program.
     pub fn hand_to_program(&mut self, text: &str, tx: &mut Tx) -> bool {
-        let Some(at) = self.terminals.taker() else {
+        // A program in another worktree would take the paths for its own.
+        let Some(at) = self.terminals.taker(|folder| self.is_aside(folder)) else {
             return false;
         };
         self.terminals.active = at;
@@ -586,6 +610,11 @@ fn tabs(s: &State, k: &Kit) -> El {
         .label("Terminals");
     for (i, session) in t.list.iter().enumerate() {
         let on = i == t.active;
+        let elsewhere = session.folder.as_deref().filter(|f| s.is_aside(f));
+        let title = match elsewhere {
+            Some(folder) => format!("{} \u{2014} {}", session.title, repo::name(folder)),
+            None => session.title.clone(),
+        };
         let close = row()
             .key("close")
             .w(18.0)
@@ -594,7 +623,7 @@ fn tabs(s: &State, k: &Kit) -> El {
             .radius(4.0)
             .hover(hex(SEPARATOR))
             .cursor(Cursor::Pointer)
-            .label(format!("Close {}", session.title))
+            .label(format!("Close {title}"))
             .on_press(move |s: &mut State, tx: &mut Tx| s.close_terminal(i, tx))
             .child(icon(&icons::CLOSE, 14.0).color(hex(MUTED)));
         let tab = row()
@@ -609,9 +638,9 @@ fn tabs(s: &State, k: &Kit) -> El {
             .radius(5.0)
             .role("tab")
             .label(if session.rang {
-                format!("{}, wants attention", session.title)
+                format!("{title}, wants attention")
             } else {
-                session.title.clone()
+                title.clone()
             })
             .a11y_selected(on)
             .cursor(Cursor::Pointer)
@@ -622,7 +651,7 @@ fn tabs(s: &State, k: &Kit) -> El {
             })
             .children(session.rang.then(dot))
             .child(
-                text(session.title.clone())
+                text(title)
                     .font(k.ty.ui)
                     .color(hex(if on { TEXT } else { MUTED }))
                     .truncate()
@@ -868,5 +897,40 @@ mod tests {
         s.until(|s| s.terminals.current().unwrap().text().contains("Say more"));
         assert!(s.screen().contains("1. a.txt:2"));
         assert!(s.shows("Send Again"));
+    }
+
+    #[test]
+    fn terminals_belong_to_the_worktree_they_were_started_in() {
+        let mut s = Scene::terminal("belongs");
+        s.write("a.txt", "1\n2\n");
+        s.commit("a");
+        let other = s.worktree("other");
+        s.command(
+            "printf '\\033[?2004h'; echo a.txt:2 rea''dy; cat -v",
+            "ready",
+        );
+        s.until(|s| s.terminals.to_end() == ["cat"]);
+        let (at, root) = (s.place("a.txt:2"), s.root.clone());
+
+        let there = other.clone();
+        s.run(move |s, tx| s.go_to_worktree(&there, false, tx));
+        assert_eq!(s.rt.state.edits.root, other);
+        assert_eq!(s.rt.state.terminals.to_end(), ["cat"], "it goes on");
+        let name = root.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(s.shows(&format!("sh \u{2014} {name}")));
+        // It would look for the files in its own folder.
+        s.run(|s, tx| assert!(!s.hand_to_program("note", tx)));
+        s.run(move |s, tx| assert!(s.follow_in_terminal(at.0, at.1, tx)));
+        let path = s.rt.state.buffers.current().unwrap().path.clone();
+        assert_eq!(std::path::Path::new(&path), root.join("a.txt"));
+
+        s.run(|s, tx| s.new_terminal(tx));
+        s.until(|s| s.terminals.list.len() == 2);
+        assert_eq!(s.rt.state.terminals.active, 1);
+        let back = root.clone();
+        s.run(move |s, tx| s.go_to_worktree(&back, false, tx));
+        assert_eq!(s.rt.state.terminals.active, 0, "the one of this worktree");
+        assert!(s.shows("sh"));
+        s.run(|s, tx| assert!(s.hand_to_program("note", tx)));
     }
 }

@@ -7,6 +7,7 @@ mod tabs;
 mod tree;
 mod updates;
 mod windows;
+mod worktrees;
 
 use std::cell::RefCell;
 use std::fs;
@@ -111,6 +112,7 @@ fn serve() -> std::io::Result<()> {
         test::<layout::Layout>(),
         test::<tree::Tree>(),
         test::<conflicts::Conflicts>(),
+        test::<worktrees::Worktrees>(),
     ])
 }
 
@@ -121,6 +123,11 @@ thread_local! {
 
 pub fn opened(key: String, app: App<State>) {
     OPENED.with_borrow_mut(|all| all.push((key, app)));
+}
+
+/// The windows that were asked for since this was last looked at.
+pub fn take_opened() -> Vec<(String, App<State>)> {
+    OPENED.take()
 }
 
 pub fn start(app: App<State>) -> Runtime<State> {
@@ -469,6 +476,13 @@ impl Scene {
 
     pub fn text(&self, name: &str) -> String {
         fs::read_to_string(self.root.join(name)).unwrap()
+    }
+
+    /// Adds a worktree on a branch called `name`, and says where it is.
+    pub fn worktree(&self, name: &str) -> PathBuf {
+        let path = self.root.join(".git/beside").join(name);
+        self.git(&["worktree", "add", "-q", "-b", name, path.to_str().unwrap()]);
+        path
     }
 
     pub fn commit(&self, message: &str) {

@@ -165,6 +165,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         run(&dir, &["init", "-q", "-b", "main"]);
         let base = |name: &str, remote: Option<&str>| Branch {
+            worktree: None,
             name: name.to_owned(),
             remote: remote.map(str::to_owned),
             current: false,

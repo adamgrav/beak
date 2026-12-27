@@ -244,6 +244,8 @@ pub struct Branch {
     pub remote: Option<String>,
     /// Whether it is checked out.
     pub current: bool,
+    /// The other folder that it is checked out in, which keeps it from being checked out here.
+    pub worktree: Option<PathBuf>,
     /// When its last commit was made, in Unix seconds.
     pub time: i64,
 }
@@ -262,7 +264,7 @@ pub(crate) fn every_branch(root: &Path) -> io::Result<Vec<Branch>> {
     let args = [
         "for-each-ref",
         "--sort=-committerdate",
-        "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)",
+        "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)%00%(worktreepath)",
         "refs/heads",
         "refs/remotes",
     ];
@@ -270,9 +272,8 @@ pub(crate) fn every_branch(root: &Path) -> io::Result<Vec<Branch>> {
     let out = String::from_utf8_lossy(&out);
     let mut all = Vec::new();
     for line in out.lines() {
-        let mut fields = line.split('\0');
-        let (Some(name), Some(head), Some(time)) = (fields.next(), fields.next(), fields.next())
-        else {
+        let fields: Vec<&str> = line.splitn(4, '\0').collect();
+        let [name, head, time, folder] = fields[..] else {
             continue;
         };
         let (name, remote) = if let Some(name) = name.strip_prefix("refs/heads/") {
@@ -289,6 +290,9 @@ pub(crate) fn every_branch(root: &Path) -> io::Result<Vec<Branch>> {
             name: name.to_owned(),
             remote,
             current: head == "*",
+            worktree: (head != "*" && !folder.is_empty())
+                .then(|| PathBuf::from(folder))
+                .filter(|folder| folder.is_dir()),
             time: time.parse().unwrap_or_default(),
         });
     }

@@ -565,6 +565,7 @@ impl Model for Changes {
                         s.close_comparison();
                     } else {
                         let base = Branch {
+                            worktree: None,
                             name: "base".to_owned(),
                             remote: None,
                             current: false,

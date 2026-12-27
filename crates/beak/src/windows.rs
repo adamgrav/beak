@@ -158,6 +158,12 @@ fn wake(meant: impl Fn(&Window) -> bool, note: Option<Note>) -> bool {
     !wakers.is_empty()
 }
 
+/// Goes to the window that shows `folder`, if there is one.
+pub fn go_to_folder(folder: &Path) -> bool {
+    let shows = |w: &Window| w.place.owner.is_none() && w.root == folder;
+    wake(shows, Some(Note::Open(folder.to_owned())))
+}
+
 /// Has all windows look at what they share.
 pub fn wake_all() {
     wake(|_| true, None);

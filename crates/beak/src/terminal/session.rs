@@ -76,6 +76,8 @@ pub struct Session {
     pub term: Arc<FairMutex<Term<Listener>>>,
     /// What the program calls itself.
     pub title: String,
+    /// Where it was started.
+    pub folder: Option<PathBuf>,
     /// It rang the bell when nobody was looking.
     pub rang: bool,
     pub size: Size,
@@ -208,7 +210,7 @@ impl Session {
         }
         let options = tty::Options {
             shell: Some(Shell::new(shell.to_owned(), vec!["-l".to_owned()])),
-            working_directory: folder,
+            working_directory: folder.clone(),
             drain_on_exit: true,
             env,
         };
@@ -234,6 +236,7 @@ impl Session {
         Ok(Session {
             term,
             title: name.to_owned(),
+            folder,
             rang: false,
             size,
             input,

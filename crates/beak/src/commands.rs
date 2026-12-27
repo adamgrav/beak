@@ -38,7 +38,7 @@ const GO_TO_FILE: &str = "Go to File\u{2026}";
 const PALETTE: &str = "Command Palette\u{2026}";
 
 /// Those that a small window leaves to the one it belongs to.
-const FOR_OWNER: [&str; 13] = [
+const FOR_OWNER: [&str; 14] = [
     "New Folder\u{2026}",
     "Collapse Folders",
     "Duplicate Window",
@@ -48,6 +48,7 @@ const FOR_OWNER: [&str; 13] = [
     "Changes",
     TERMINAL,
     "New Terminal",
+    "Switch Worktree\u{2026}",
     "Amend Last Commit\u{2026}",
     "Compare with Branch\u{2026}",
     "Copy Review Notes",
@@ -58,7 +59,7 @@ const DAILY: &str = "Look for Updates Once a Day";
 const RESTART: &str = "Restart to Update";
 pub const RESTART_KEYS: &str = "mod+shift+u";
 
-static COMMANDS: [Command; 80] = [
+static COMMANDS: [Command; 81] = [
     command("File", "New Tab", "mod+t", State::new_tab),
     command("File", "New File", "mod+n", State::new_tab),
     command("File", "New Folder\u{2026}", "", |s, tx| {
@@ -254,6 +255,9 @@ static COMMANDS: [Command; 80] = [
         }
     }),
     command("Git", "Switch Branch\u{2026}", "", |s, _| s.choose_branch()),
+    command("Git", "Switch Worktree\u{2026}", "ctrl+shift+w", |s, _| {
+        s.choose_worktree();
+    }),
     command(
         "Git",
         "Compare with Branch\u{2026}",

@@ -52,6 +52,7 @@ mod theme;
 mod update;
 mod windows;
 mod work;
+mod worktrees;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -181,8 +182,11 @@ struct State {
     wish: Wish,
     /// A diff to open as soon as that can be done.
     opening: Option<Opening>,
-    /// The branches to choose from.
-    branches: Latest<Result<palette::Branches, String>>,
+    /// The branches or worktrees to choose from.
+    choices: Latest<Result<palette::List, String>>,
+    glances: Latest<Vec<(PathBuf, repo::Glance)>>,
+    /// The other worktrees that this window showed, as they were left.
+    aside: Vec<Kept>,
     /// How putting the command in its place went.
     installing: Latest<Result<String, String>>,
     /// Reaches the app from outside of its events.
@@ -281,7 +285,9 @@ impl State {
             compare_wish: None,
             wish: Wish::default(),
             opening: None,
-            branches: Latest::default(),
+            choices: Latest::default(),
+            glances: Latest::default(),
+            aside: Vec::new(),
             installing: Latest::default(),
             handle: Rc::default(),
             updates_seen: 0,
@@ -377,6 +383,7 @@ impl State {
                 Then::Quit => tx.request_quit(),
                 Then::CloseWindow => tx.close_window(),
                 Then::Folder(folder) => self.change_folder(&folder, tx),
+                Then::Worktree(folder) => self.change_worktree(&folder, tx),
                 _ => {}
             }
         }

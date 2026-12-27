@@ -26,7 +26,7 @@ chmod +x "$scratch/host"
 cd "$scratch"
 # The first argument may name one of the models.
 case ${1-} in
-"" | -*) models="tabs windows changes layout tree conflicts" ;;
+"" | -*) models="tabs windows changes layout tree conflicts worktrees" ;;
 *) models=$1 && shift ;;
 esac
 # All at once, each in a folder of its own. What they say comes in order.
@@ -34,7 +34,7 @@ for model in $models; do
     # Git makes that one slow, and so does drawing everything until it is at rest.
     case $model in
     changes | tree | conflicts) runs=40 ;;
-    layout) runs=60 ;;
+    layout | worktrees) runs=60 ;;
     *) runs=200 ;;
     esac
     [ $# -gt 0 ] && runs= || runs="--runs $runs"
