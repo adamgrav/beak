@@ -129,6 +129,9 @@ impl State {
             self.drop_tabs(paths);
             self.tell_family(Note::Gone(paths.clone()));
         }
+        if let (Op::Copy(from, folder), Ok(())) = (op, &result) {
+            self.show_copied(from, folder);
+        }
         if let (Op::Discard { unsaved, .. }, Ok(())) = (op, &result) {
             for (path, text) in unsaved {
                 // What was typed after the question stays.
@@ -154,6 +157,7 @@ impl State {
                 Op::Index { staged: true, .. } => "Couldn\u{2019}t unstage",
                 Op::Rewrite { .. } => "Couldn\u{2019}t discard",
                 Op::Trash(_) => "Couldn\u{2019}t move to the Trash",
+                Op::Copy(..) => "Couldn\u{2019}t copy everything",
                 Op::Switch(..) => "Couldn\u{2019}t switch branches",
                 Op::Branch(_) => "Couldn\u{2019}t make the branch",
                 Op::FastForward => "Couldn\u{2019}t pull",

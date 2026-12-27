@@ -423,3 +423,64 @@ impl Model for Tree {
         Ok(())
     }
 }
+
+/// Where the row for `name` is.
+fn row_at(rt: &Runtime<State>, name: &str) -> (f32, f32) {
+    let all = rt.elements();
+    let row = all.iter().find(|e| {
+        e.path.contains("explorer") && e.text.as_deref() == Some(name) && e.rect[3] > 0.0
+    });
+    let [x, y, w, h] = row.unwrap_or_else(|| panic!("no row {name}")).rect;
+    (x + w / 2.0, y + h / 2.0)
+}
+
+#[test]
+fn files_dropped_from_outside_are_copied_to_where_they_land() {
+    let mut t = Tree::start();
+    let outside = t.root.with_extension("outside");
+    let _ = fs::remove_dir_all(&outside);
+    fs::create_dir_all(outside.join("pack")).unwrap();
+    fs::write(outside.join("new.txt"), "new").unwrap();
+    fs::write(outside.join("pack/in.txt"), "in").unwrap();
+    t.step(Step::Read).unwrap();
+    let mut before = t.disk();
+
+    // Onto a closed folder, which opens to show what came.
+    let file = vec![outside.join("new.txt")];
+    let at = row_at(&t.rt, "d");
+    t.rt.drag_files(file.clone(), Some(at));
+    t.rt.frame(DT);
+    t.rt.frame(DT);
+    assert_eq!(t.rt.state.landing.as_deref(), Some("d"));
+    t.rt.drag_files_leave();
+    t.rt.frame(DT);
+    assert_eq!(t.rt.state.landing, None);
+    t.rt.drop_files(file.clone(), Some(at));
+    t.rt.frame(DT);
+    t.step(Step::Read).unwrap();
+    before.insert("d/new.txt".to_owned(), Some("new".to_owned()));
+    assert_eq!(t.disk(), before);
+    assert_eq!(t.rt.state.landing, None);
+    assert_eq!(t.rt.state.chosen(), Some("d/new.txt"));
+    row_at(&t.rt, "new.txt");
+
+    // Below the rows is the folder that is open.
+    let (x, _) = at;
+    let both = vec![outside.join("new.txt"), outside.join("pack")];
+    t.rt.drop_files(both, Some((x, 700.0)));
+    t.rt.frame(DT);
+    t.step(Step::Read).unwrap();
+    before.insert("new.txt".to_owned(), Some("new".to_owned()));
+    before.insert("pack".to_owned(), None);
+    before.insert("pack/in.txt".to_owned(), Some("in".to_owned()));
+    assert_eq!(t.disk(), before);
+
+    // Nothing is replaced, and it says so.
+    fs::write(outside.join("new.txt"), "newer").unwrap();
+    t.rt.drop_files(file, Some((x, 700.0)));
+    t.rt.frame(DT);
+    t.step(Step::Read).unwrap();
+    assert_eq!(t.disk(), before);
+    assert!(t.rt.state.edits.ask.is_some());
+    fs::remove_dir_all(&outside).unwrap();
+}

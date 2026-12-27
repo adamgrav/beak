@@ -228,9 +228,11 @@ fn drag_ended(s: &mut State, _: PayloadDragOutcome, _: &mut Tx) {
     s.landing = None;
 }
 
-/// Lets files and folders be dropped on `el`, to move them into `folder`.
+/// Lets files and folders be dropped on `el`: those of the tree move into `folder`, and those from
+/// other apps are copied there.
 fn landing(el: El, folder: String) -> El {
     let target = folder.clone();
+    let (over_from_outside, from_outside) = (folder.clone(), folder.clone());
     el.accepts_payload(|_: &State, payload| payload.is::<Dragged>())
         .on_payload_hover(move |s: &mut State, ev: &PayloadHover, _: &mut Tx| {
             let fits = ev
@@ -249,6 +251,17 @@ fn landing(el: El, folder: String) -> El {
             if d.root == s.edits.root {
                 s.move_into(&d.path, &target, tx);
             }
+        })
+        .on_drop_hover(move |s: &mut State, over, _: &mut Tx| {
+            if over {
+                s.landing = Some(over_from_outside.clone());
+            } else if s.landing.as_ref() == Some(&over_from_outside) {
+                s.landing = None;
+            }
+        })
+        .on_drop_files(move |s: &mut State, files, _: &mut Tx| {
+            s.landing = None;
+            s.copy_into(files, &from_outside);
         })
 }
 

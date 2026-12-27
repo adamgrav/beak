@@ -1,7 +1,7 @@
 //! What can be done with a file or folder of the tree, besides opening it.
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rune::{Chord, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx};
@@ -149,6 +149,73 @@ fn duplicate(root: &Path, path: &str) -> io::Result<String> {
         }
     }
     unreachable!("there is no end to names")
+}
+
+/// Copies all of `from`, which may be anywhere, into `folder` in `root`. What can't be copied is
+/// left out, and told in the end.
+pub fn copy_all(root: &Path, from: &[PathBuf], folder: &str) -> Result<(), String> {
+    let into = root.join(folder);
+    let failed = from.iter().filter_map(|from| {
+        let e = copy_in(from, &into).err()?;
+        let name = from.file_name().unwrap_or(from.as_os_str());
+        Some(format!("{}: {e}", name.to_string_lossy()))
+    });
+    let failed: Vec<String> = failed.collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\n"))
+    }
+}
+
+/// Copies `from` into the folder `into`, whole or not at all, unless its name is taken there.
+fn copy_in(from: &Path, into: &Path) -> io::Result<()> {
+    let name = from
+        .file_name()
+        .ok_or_else(|| io::Error::other("it has no name"))?;
+    let to = into.join(name);
+    if fs::symlink_metadata(&to).is_ok() {
+        return Err(io::Error::other("it exists already"));
+    }
+    let is_dir = fs::symlink_metadata(from)?.is_dir();
+    // There would be no end to it.
+    if is_dir && fs::canonicalize(into)?.starts_with(fs::canonicalize(from)?) {
+        return Err(io::Error::other("a folder can\u{2019}t go into itself"));
+    }
+    copy(from, &to)
+}
+
+/// Copies a file, a link or a folder with all that is in it to `to`, where nothing may be. Takes
+/// away again what it made if that fails.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_symlink() {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(fs::read_link(from)?, to);
+    }
+    if meta.is_dir() {
+        fs::create_dir(to)?;
+        let copied = fs::read_dir(from).and_then(|mut all| {
+            all.try_for_each(|entry| {
+                let entry = entry?;
+                copy(&entry.path(), &to.join(entry.file_name()))
+            })
+        });
+        // Not before, as nothing could be put in a folder that is read-only.
+        return copied
+            .and_then(|()| fs::set_permissions(to, meta.permissions()))
+            .inspect_err(|_| {
+                let _ = fs::remove_dir_all(to);
+            });
+    }
+    if !meta.is_file() {
+        // Reading a pipe could wait forever.
+        return Err(io::Error::other("it is no file or folder"));
+    }
+    fs::File::create_new(to)?;
+    fs::copy(from, to).map(drop).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
 }
 
 fn reveal(path: &Path) -> io::Result<()> {
@@ -416,6 +483,26 @@ impl State {
         }
     }
 
+    /// Copies files and folders from outside into `folder`, away from the window as they may be large.
+    pub fn copy_into(&mut self, from: &[PathBuf], folder: &str) {
+        self.run(Op::Copy(from.to_vec(), folder.to_owned()));
+    }
+
+    /// Chooses the first of what was copied into `folder`, with the folders around it open.
+    pub fn show_copied(&mut self, from: &[PathBuf], folder: &str) {
+        if self.explorer.editing().is_some() {
+            return;
+        }
+        let names = from.iter().filter_map(|p| p.file_name());
+        let mut ids = names.filter_map(|name| path_of(folder, &name.to_string_lossy()).ok());
+        // Git may ignore some of them.
+        let shown = ids.find_map(|id| Some((self.row_of(&id)?, id)));
+        if let Some((row, id)) = shown {
+            self.explorer.expand_to(&row);
+            self.choose_entry(&id);
+        }
+    }
+
     /// Shows `old` where it is now, or says why it did not move.
     fn settle_move(
         &mut self,
@@ -495,6 +582,54 @@ mod tests {
 
         assert_eq!(after_move("a/b", "a", "c").as_deref(), Some("c/b"));
         assert_eq!(after_move("ab", "a", "c"), None);
+    }
+
+    #[test]
+    fn copies_whole_folders_without_writing_over() {
+        let root = std::env::temp_dir().join(format!("beak-copies-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (outside, open) = (root.join("outside"), root.join("open"));
+        fs::create_dir_all(outside.join("d/empty")).unwrap();
+        fs::create_dir_all(open.join("sub")).unwrap();
+        fs::write(outside.join("a.txt"), "new").unwrap();
+        fs::write(outside.join("d/b.txt"), "b").unwrap();
+        fs::write(open.join("a.txt"), "old").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("b.txt", outside.join("d/link")).unwrap();
+
+        // What can't be copied doesn't keep the rest from it.
+        let both = [outside.join("a.txt"), outside.join("d")];
+        let said = copy_all(&open, &both, "").unwrap_err();
+        assert_eq!(said, "a.txt: it exists already");
+        assert_eq!(fs::read_to_string(open.join("a.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(open.join("d/b.txt")).unwrap(), "b");
+        assert!(open.join("d/empty").is_dir());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(open.join("d/link")).unwrap(),
+            Path::new("b.txt")
+        );
+
+        copy_all(&open, &both, "sub").unwrap();
+        assert_eq!(fs::read_to_string(open.join("sub/a.txt")).unwrap(), "new");
+        assert!(outside.join("a.txt").exists() && outside.join("d/b.txt").exists());
+
+        for (from, folder) in [(&root, ""), (&open, "sub"), (&open.join("sub"), "sub")] {
+            let said = copy_all(&open, std::slice::from_ref(from), folder).unwrap_err();
+            assert!(said.ends_with("into itself"), "{said}");
+        }
+        assert!(!open.join("sub/open").exists() && !open.join("sub/sub").exists());
+
+        // A folder that can't be copied whole leaves nothing behind.
+        #[cfg(unix)]
+        {
+            let pipe = outside.join("d/pipe");
+            assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+            fs::create_dir(open.join("other")).unwrap();
+            assert!(copy_all(&open, &both[1..], "other").is_err());
+            assert!(!open.join("other/d").exists());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

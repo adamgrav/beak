@@ -1,0 +1,1 @@
+- Drag files and folders from the Finder into the file tree to copy them there.

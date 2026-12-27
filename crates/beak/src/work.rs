@@ -11,6 +11,7 @@ use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
 
+use crate::entries;
 use crate::replace::{self, Replace, Replaced, Rewrite};
 use crate::source;
 
@@ -49,6 +50,8 @@ pub enum Op {
     },
     /// Moves files or folders to the Trash.
     Trash(Vec<String>),
+    /// Copies files or folders from anywhere into this folder.
+    Copy(Vec<PathBuf>, String),
     /// Moves on to what was fetched.
     FastForward,
     /// Checks out this branch, which may only be on this remote.
@@ -85,6 +88,7 @@ impl Op {
             Op::Switch(name, remote) => repo::git::switch(root, name, remote.as_deref()),
             Op::Branch(name) => repo::git::create_branch(root, name),
             Op::Trash(paths) => repo::git::trash(root, paths),
+            Op::Copy(from, folder) => return entries::copy_all(root, from, folder),
             Op::FastForward => repo::git::fast_forward(root),
             Op::Restore(files) => return replace::restore(root, files),
             // Has more to say than whether it worked.
