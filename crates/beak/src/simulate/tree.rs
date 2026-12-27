@@ -598,3 +598,85 @@ fn a_click_opens_what_git_ignores() {
     assert!(t.rt.state.explorer.contains("skip/deep/er/w.txt"));
     assert!(t.rt.state.explorer.is_expanded("skip/deep/er"));
 }
+
+/// Has a file with this unsaved text take the place of one that something else deleted while it
+/// was open, with unsaved text or not. Tells the tabs, and the unsaved text of each file.
+fn takes_the_place(gone: Option<&str>, coming: Option<&str>) -> (Tree, Vec<String>) {
+    let mut t = Tree::start();
+    for (path, typed) in [("d/b.txt", gone), ("a.txt", coming)] {
+        t.run(move |s, tx| s.open(path, None, true, tx));
+        if let Some(letter) = typed {
+            t.rt.key(KeyEvent::from(Key::Text(letter.to_owned())));
+            t.rt.frame(DT);
+        }
+    }
+    fs::remove_file(t.root.join("d/b.txt")).unwrap();
+    // It is called that first, then goes there.
+    t.run(|s, tx| s.renamed("a.txt", "b.txt", tx));
+    t.run(|s, tx| s.move_into("b.txt", "d", tx));
+    let open = t.rt.state.buffers.open.iter();
+    let open = open.map(|b| b.path.clone()).collect();
+    (t, open)
+}
+
+#[test]
+fn a_file_that_takes_the_place_of_a_deleted_one_takes_its_tab() {
+    for coming in [None, Some("X")] {
+        let (t, open) = takes_the_place(None, coming);
+        assert_eq!(open, ["d/b.txt"]);
+        let text = &t.rt.state.buffers.open[0].edit.text;
+        assert!(text.contains("a.txt"), "{text}");
+        assert_eq!(text.contains('X'), coming.is_some());
+        assert_eq!(
+            t.rt.state.edits.draft("d/b.txt").is_some(),
+            coming.is_some()
+        );
+        verify_tabs(&t.rt.state).unwrap();
+    }
+}
+
+#[test]
+fn unsaved_text_of_a_deleted_file_keeps_its_place() {
+    for coming in [None, Some("X")] {
+        let (t, open) = takes_the_place(Some("Y"), coming);
+        assert_eq!(open, ["d/b.txt", "b.txt"]);
+        let s = &t.rt.state;
+        assert!(s.edits.draft("d/b.txt").unwrap().contains('Y'));
+        assert_eq!(s.edits.draft("b.txt").is_some(), coming.is_some());
+        assert!(s.edits.ask.is_some() && t.root.join("b.txt").exists());
+        verify_tabs(s).unwrap();
+    }
+}
+
+#[test]
+fn a_moved_folder_takes_the_tabs_of_deleted_files_on_both_sides() {
+    let mut t = Tree::start();
+    t.run(|s, tx| s.open("f/g/h/x.txt", None, true, tx));
+    t.run(|s, tx| {
+        let from = s.buffers.id;
+        s.send_tab(
+            "f/g/h/x.txt",
+            from,
+            crate::panes::Target::Side(true),
+            true,
+            tx,
+        );
+    });
+    assert!(t.rt.state.beside.is_some());
+    // Another folder with a file of that name, open on one side.
+    fs::create_dir(t.root.join("other")).unwrap();
+    fs::write(t.root.join("other/x.txt"), "other").unwrap();
+    t.run(|s, tx| s.open("other/x.txt", None, true, tx));
+    fs::remove_dir_all(t.root.join("f/g/h")).unwrap();
+    t.run(|s, tx| s.renamed("other", "h", tx));
+    t.run(|s, tx| s.move_into("h", "f/g", tx));
+    let s = &t.rt.state;
+    let open: Vec<_> = s.panes().flat_map(|p| &p.open).collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        (&*open[0].path, &*open[0].edit.text),
+        ("f/g/h/x.txt", "other")
+    );
+    assert!(s.beside.is_none());
+    verify_tabs(s).unwrap();
+}

@@ -467,6 +467,15 @@ impl State {
         Some((id.to_owned(), self.explorer.editor()?.text.clone()))
     }
 
+    /// Moves `old` to `new`, unless something is there, or unsaved text of what was.
+    fn rename(&self, old: &str, new: &str) -> io::Result<()> {
+        if self.is_taken_by_text(old, new) {
+            let message = "a deleted file with that name is still open with unsaved text";
+            return Err(io::Error::other(message));
+        }
+        rename(&self.edits.root, old, new, self.edits.git)
+    }
+
     /// Gives `old` the name that was typed, if any.
     pub fn renamed(&mut self, old: &str, name: &str, tx: &mut Tx) {
         let folder = old.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -475,7 +484,7 @@ impl State {
         } else {
             path_of(folder, name).and_then(|new| {
                 if new != old {
-                    rename(&self.edits.root, old, &new, self.edits.git)?;
+                    self.rename(old, &new)?;
                 }
                 Ok(new)
             })
@@ -487,7 +496,7 @@ impl State {
     /// Moves `old` into `folder`, unless it is there already.
     pub fn move_into(&mut self, old: &str, folder: &str, tx: &mut Tx) {
         if let Some(new) = place_in(folder, old) {
-            let done = match rename(&self.edits.root, old, &new, self.edits.git) {
+            let done = match self.rename(old, &new) {
                 Ok(()) => Ok(new),
                 Err(e) => Err(("Couldn\u{2019}t move it", format!("{new}: {e}"))),
             };

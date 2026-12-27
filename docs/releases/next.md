@@ -1,2 +1,3 @@
 - Drag files and folders from the Finder into the file tree to copy them there.
 - The file tree shows what Git ignores as well, in grey, so that files such as `.env` can be opened and edited.
+- Moving a file to where an open one was deleted no longer leaves two tabs for it, or loses unsaved text.

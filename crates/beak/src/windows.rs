@@ -433,8 +433,67 @@ impl State {
         self.scroll_back();
     }
 
+    /// Whether an open file at or in `old` would get the path of another one once that is `new`,
+    /// which is no longer on disk but may be the last there is of its text.
+    pub fn is_taken_by_text(&self, old: &str, new: &str) -> bool {
+        let family = self.place.family();
+        let mut open: Vec<String> = WINDOWS.with_borrow(|all| {
+            let others = all.iter();
+            let others = others.filter(|w| w.key != self.key && w.place.family() == family);
+            others.flat_map(|w| w.open.iter().cloned()).collect()
+        });
+        let own = self.panes().flat_map(|p| &p.open);
+        open.extend(own.map(|b| b.path.clone()));
+        let mut targets = open.iter().filter_map(|p| after_move(p, old, new));
+        // Nobody knows here what is unsaved in another window.
+        targets.any(|p| {
+            after_move(&p, old, new).is_none()
+                && (self.edits.is_unsaved(&p) || self.is_elsewhere(&p))
+        })
+    }
+
+    /// Closes the tabs of deleted files whose paths open ones get as `old` becomes `new`.
+    fn make_way(&mut self, old: &str, new: &str) {
+        let stays = |p: &str| after_move(p, old, new).is_none();
+        let path_of = |b: &Buffer| match &b.diff {
+            Some(View {
+                commit: None,
+                file: Some((_, path)),
+            }) => Some(path.clone()),
+            Some(_) => None,
+            None => Some(b.path.clone()),
+        };
+        // A diff and a file may both be open for one path.
+        let kind = |b: &Buffer| match &b.diff {
+            Some(View { file, .. }) => file.as_ref().map(|(staged, _)| *staged),
+            None => None,
+        };
+        let open = self.panes().flat_map(|p| &p.open);
+        let coming: Vec<_> = open
+            .filter_map(|b| Some((kind(b), after_move(&path_of(b)?, old, new)?)))
+            .collect();
+        let mut any = false;
+        for pane in std::iter::once(&mut self.buffers).chain(&mut self.beside) {
+            let goes = |b: &Buffer| {
+                path_of(b).is_some_and(|p| stays(&p) && coming.contains(&(kind(b), p)))
+            };
+            while let Some(i) = pane.open.iter().position(goes) {
+                pane.take(i);
+                any = true;
+            }
+        }
+        for (_, path) in coming.iter().filter(|(kind, p)| kind.is_none() && stays(p)) {
+            self.edits.forget(path);
+            self.buffers.recent.retain(|p| p != path);
+        }
+        if any {
+            self.settle();
+        }
+    }
+
     /// Has the tabs of what was `old` go by its new name.
     pub fn follow_move(&mut self, old: &str, new: &str) {
+        self.make_way(old, new);
         let moved = |p: &mut String| {
             if let Some(new) = after_move(p, old, new) {
                 *p = new;
