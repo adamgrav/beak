@@ -124,7 +124,7 @@ fn resolve(from: &str, to: &str) -> Option<String> {
 }
 
 /// `text` with its `%20` and the like read.
-fn percent(text: &str) -> String {
+pub fn percent(text: &str) -> String {
     let mut out = Vec::new();
     let mut bytes = text.as_bytes().iter();
     while let Some(&b) = bytes.next() {

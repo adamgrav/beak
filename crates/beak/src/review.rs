@@ -440,6 +440,42 @@ impl State {
         self.notes_changed();
     }
 
+    /// Puts a note on a line of the new side.
+    #[cfg(test)]
+    pub fn note_for_test(&mut self, file: usize, line: u32, text: &str) {
+        let at = LineRef::new(Side::New, line);
+        self.write_note(LineRange {
+            file,
+            start: at,
+            end: at,
+        });
+        self.review.draft.as_mut().unwrap().edit = TextEdit::new(text);
+        self.keep_note();
+    }
+
+    /// Hands the notes that copying would copy to the program in a terminal, as if they were pasted
+    /// there.
+    pub fn send_notes(&mut self, tx: &mut Tx) {
+        self.keep_note();
+        self.review.read(&self.edits.root);
+        let notes = self.review.to_copy();
+        if notes.is_empty() {
+            return;
+        }
+        let message = message(&notes, &self.title);
+        if self.hand_to_program(&message, tx) {
+            self.review.notes.iter_mut().for_each(|n| n.copied = true);
+            self.notes_changed();
+        } else {
+            self.notice(
+                "Nothing to send the notes to",
+                "Start a coding agent in the terminal first. A shell would take the notes for \
+                 commands."
+                    .to_owned(),
+            );
+        }
+    }
+
     /// Goes to the lines of a note.
     fn go_to_note(&mut self, id: u64, tx: &mut Tx) {
         let Some(n) = self.review.notes.iter().find(|n| n.id == id).cloned() else {
@@ -567,7 +603,7 @@ fn chip(label: &'static str, color: &str, k: &Kit) -> El {
 
 fn chips(n: &Note, k: &Kit) -> Vec<El> {
     let outdated = n.outdated.then(|| chip("Outdated", "#ffca00", k));
-    let copied = n.copied.then(|| chip("Copied", MUTED, k));
+    let copied = n.copied.then(|| chip("Passed on", MUTED, k));
     outdated.into_iter().chain(copied).collect()
 }
 
@@ -606,26 +642,39 @@ pub fn list(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let new = notes.iter().filter(|n| !n.copied).count();
-    let label = match new {
-        0 => "Copy Again".to_owned(),
-        1 => "Copy 1 Note".to_owned(),
-        n => format!("Copy {n} Notes"),
+    let label = |does: &str| match new {
+        0 => format!("{does} Again"),
+        1 => format!("{does} 1 Note"),
+        n => format!("{does} {n} Notes"),
     };
-    let copy = row()
-        .key("copy-notes")
-        .h(22.0)
-        .px(8.0)
-        .items_center()
-        .shrink_by(0.0)
-        .radius(5.0)
-        .fill(hex(if new > 0 { "#0a84d6" } else { "#242424" }))
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(label.clone())
-        .on_press(|s: &mut State, tx: &mut Tx| s.copy_notes(tx))
-        .child(text(label).font(k.ty.small).color(hex(TEXT)));
+    let button = |key: &'static str, label: String, first: bool| {
+        row()
+            .key(key)
+            .h(22.0)
+            .px(8.0)
+            .items_center()
+            .shrink_by(0.0)
+            .radius(5.0)
+            .fill(hex(if first { "#0a84d6" } else { "#242424" }))
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(label.clone())
+            .child(text(label).font(k.ty.small).color(hex(TEXT)))
+    };
+    let sends = s.terminals.any();
+    let send = sends.then(|| {
+        button("send-notes", label("Send"), new > 0)
+            .help("Send to the program in the terminal")
+            .on_press(State::send_notes)
+    });
+    let does = if sends {
+        "Copy".to_owned()
+    } else {
+        label("Copy")
+    };
+    let copy = button("copy-notes", does, new > 0 && !sends).on_press(State::copy_notes);
     let copied = notes.iter().any(|n| n.copied).then(|| {
-        action("Remove Copied Notes".to_owned(), &icons::CLOSE, |s| {
+        action("Remove Notes Passed On".to_owned(), &icons::CLOSE, |s| {
             s.drop_notes(|n| n.copied);
         })
     });
@@ -639,6 +688,7 @@ pub fn list(s: &State, k: &Kit) -> Option<El> {
         .shrink_by(0.0)
         .child(text("Notes").font(k.ty.ui).color(hex(TEXT)))
         .child(row().grow(1.0))
+        .children(send)
         .child(copy)
         .children(copied);
     let rows = notes.iter().map(|n| {

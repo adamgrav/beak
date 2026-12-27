@@ -1,5 +1,6 @@
 //! The panel of terminals below the editor.
 mod keys;
+mod links;
 mod screen;
 mod session;
 
@@ -15,9 +16,10 @@ use rune::{Cursor, Drag, El, Ime, Key, KeyEvent, Phase, Tx, WheelEvent, col, ico
 use rune_kit::Kit;
 
 use crate::edit::Ask;
-use crate::theme::{BG, MUTED, PANEL, SEPARATOR, TEXT, hex};
+use crate::theme::{BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::{State, icons, settings};
 use keys::Mouse;
+use links::Link;
 use session::{Session, Size};
 
 const HEADER_H: f32 = 32.0;
@@ -40,6 +42,16 @@ pub struct Terminals {
     wheel: f32,
     /// What the input method is still putting together.
     preedit: String,
+    /// Where the pointer is on the screen.
+    pointer: Option<(f32, f32)>,
+    /// Command is held, which makes links of paths and addresses.
+    command: bool,
+    /// The one under the pointer.
+    link: Option<links::Place>,
+    /// The mouse was pressed on a link, and is of no other use until it is let go.
+    following: bool,
+    /// Another app is in front.
+    away: bool,
     /// Programs that are taken to run, for models.
     #[cfg(test)]
     pub pretended: Vec<String>,
@@ -57,6 +69,11 @@ impl Default for Terminals {
             focused: false,
             wheel: 0.0,
             preedit: String::new(),
+            pointer: None,
+            command: false,
+            link: None,
+            following: false,
+            away: false,
             #[cfg(test)]
             pretended: Vec::new(),
         }
@@ -68,9 +85,45 @@ impl Terminals {
         self.list.get(self.active)
     }
 
-    #[cfg(test)]
     pub fn any(&self) -> bool {
         !self.list.is_empty()
+    }
+
+    /// Whether the user looks at the one that is in front.
+    fn is_watched(&self) -> bool {
+        self.open && self.focused && !self.away
+    }
+
+    /// Notes that whoever looks at a terminal has heard its bell.
+    fn watched(&mut self) {
+        if self.is_watched()
+            && let Some(s) = self.list.get_mut(self.active)
+        {
+            s.rang = false;
+        }
+    }
+
+    pub fn window_focused(&mut self, on: bool) {
+        self.away = !on;
+        self.watched();
+    }
+
+    /// Whether Command is held, or no longer. Says whether that makes a difference.
+    pub fn held(&mut self, command: bool) -> bool {
+        self.command = command;
+        self.pointer.is_some()
+    }
+
+    /// The one with a program that can be handed text as a whole, the one in front if possible.
+    fn taker(&self) -> Option<usize> {
+        let all = std::iter::once(self.active).chain(0..self.list.len());
+        let mut all = all.filter(|i| self.list.get(*i).is_some());
+        all.find(|i| {
+            let s = &self.list[*i];
+            // Without that, each line would be sent off by itself.
+            let whole = s.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+            whole && !session::running_in(&[s.shell]).is_empty()
+        })
     }
 
     fn shells(&self) -> Vec<u32> {
@@ -204,6 +257,7 @@ impl State {
     /// Takes in what the shells did. Says whether anything has to be drawn.
     pub fn poll_terminals(&mut self, tx: &mut Tx) -> bool {
         let mut any = false;
+        let watched = self.terminals.is_watched();
         for at in (0..self.terminals.list.len()).rev() {
             let active = at == self.terminals.active;
             let s = &mut self.terminals.list[at];
@@ -221,6 +275,7 @@ impl State {
                         s.send(reply(Rgb { r, g, b }).into_bytes());
                     }
                     Event::Exit => ended = true,
+                    Event::Bell => s.rang |= !(watched && active),
                     _ => {}
                 }
             }
@@ -228,7 +283,68 @@ impl State {
                 self.close_terminal(at, tx);
             }
         }
-        any
+        any | self.look_for_link()
+    }
+
+    /// The link at `x`, `y` of the screen, and what it leads to.
+    fn link_at(&self, x: f32, y: f32) -> Option<(links::Place, Link)> {
+        let s = self.terminals.current()?;
+        let (column, line, _) = cell(x, y, s.size);
+        let term = s.term.lock();
+        let line = Line(line as i32 - term.grid().display_offset() as i32);
+        let found = links::at(&term, Point::new(line, Column(column)));
+        drop(term);
+        found.into_iter().find_map(|(place, link)| match link {
+            Link::Web(_) => Some((place, link)),
+            Link::File(path, line) => {
+                let path = links::file(&self.edits.root, &self.paths, &path)?;
+                Some((place, Link::File(path, line)))
+            }
+        })
+    }
+
+    /// Finds the link under the pointer, if Command is held. Says whether that is another one.
+    fn look_for_link(&mut self) -> bool {
+        let t = &self.terminals;
+        let at = t.pointer.filter(|_| t.command && t.open);
+        let link = at.and_then(|(x, y)| Some(self.link_at(x, y)?.0));
+        std::mem::replace(&mut self.terminals.link, link) != link
+    }
+
+    /// Goes to what is at `x`, `y` of the screen, if that is a path or an address.
+    fn follow_in_terminal(&mut self, x: f32, y: f32, tx: &mut Tx) -> bool {
+        match self.link_at(x, y) {
+            Some((_, Link::Web(url))) => {
+                if let Err(e) = tx.open_url(&url) {
+                    self.notice("Couldn\u{2019}t open the page", e.to_string());
+                }
+            }
+            Some((_, Link::File(path, line))) => self.open(&path, line, true, tx),
+            None => return false,
+        }
+        true
+    }
+
+    /// Shows the terminal that rang its bell.
+    fn answer_bell(&mut self, tx: &mut Tx) {
+        if let Some(at) = self.terminals.list.iter().position(|s| s.rang) {
+            self.terminals.active = at;
+            self.show_terminal(tx);
+        }
+    }
+
+    /// Puts `text` where a program in a terminal takes what is typed, for the user to look at and
+    /// send. Says whether there is such a program.
+    pub fn hand_to_program(&mut self, text: &str, tx: &mut Tx) -> bool {
+        let Some(at) = self.terminals.taker() else {
+            return false;
+        };
+        self.terminals.active = at;
+        let s = &self.terminals.list[at];
+        let mode = *s.term.lock().mode();
+        s.typed(keys::paste(text, mode));
+        self.show_terminal(tx);
+        true
     }
 
     fn terminal_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -348,6 +464,12 @@ impl State {
     }
 
     fn terminal_drag(&mut self, d: &Drag, tx: &mut Tx) {
+        if d.phase == Phase::Down {
+            self.terminals.following = tx.mods().cmd && self.follow_in_terminal(d.x, d.y, tx);
+        }
+        if self.terminals.following {
+            return;
+        }
         let Some(s) = self.terminals.current() else {
             return;
         };
@@ -415,6 +537,43 @@ fn button(label: &'static str, glyph: &'static rune::Icon) -> El {
         .child(icon(glyph, 16.0).color(hex(MUTED)))
 }
 
+/// Marks what rang its bell.
+fn dot() -> El {
+    let dot = row().w(6.0).h(6.0).radius(3.0).fill(hex(MODIFIED));
+    row().shrink_by(0.0).child(dot)
+}
+
+/// Says that a terminal rang its bell while the panel is hidden.
+pub fn bell(s: &State, k: &Kit) -> Option<El> {
+    let mut all = s.terminals.list.iter();
+    let one = all.find(|t| t.rang).filter(|_| !s.terminals.open)?;
+    let label = format!("{} wants attention", one.title);
+    Some(
+        row()
+            .key("bell")
+            .h(24.0)
+            .px(6.0)
+            .gap(6.0)
+            .items_center()
+            .min_w(24.0)
+            .shrink()
+            .radius(5.0)
+            .hover(hex(SEPARATOR))
+            .cursor(Cursor::Pointer)
+            .label(label.clone())
+            .on_press(State::answer_bell)
+            .child(dot())
+            .child(
+                text(label)
+                    .font(k.ty.ui)
+                    .color(hex(MUTED))
+                    .truncate()
+                    .min_w(0.0)
+                    .shrink(),
+            ),
+    )
+}
+
 fn tabs(s: &State, k: &Kit) -> El {
     let t = &s.terminals;
     let mut tabs = row()
@@ -449,13 +608,19 @@ fn tabs(s: &State, k: &Kit) -> El {
             .items_center()
             .radius(5.0)
             .role("tab")
-            .label(session.title.clone())
+            .label(if session.rang {
+                format!("{}, wants attention", session.title)
+            } else {
+                session.title.clone()
+            })
             .a11y_selected(on)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.terminals.active = i;
+                s.terminals.watched();
                 tx.focus(SCREEN, false);
             })
+            .children(session.rang.then(dot))
             .child(
                 text(session.title.clone())
                     .font(k.ty.ui)
@@ -499,7 +664,11 @@ pub fn panel(s: &State, height: f32, k: &Kit) -> El {
         .clip_y()
         .focusable(true)
         .no_focus_ring()
-        .cursor(Cursor::Text)
+        .cursor(if t.link.is_some() {
+            Cursor::Pointer
+        } else {
+            Cursor::Text
+        })
         .role("terminal")
         .label("Terminal")
         .on_key(State::terminal_key)
@@ -508,10 +677,25 @@ pub fn panel(s: &State, height: f32, k: &Kit) -> El {
             true
         })
         .on_drag(|s: &mut State, d: &mut Drag, tx| s.terminal_drag(d, tx))
+        .on_pointer_move_local(|s: &mut State, p, tx| {
+            s.terminals.pointer = Some((p.x, p.y));
+            if !s.look_for_link() {
+                tx.live_only();
+            }
+        })
+        .on_hover_change(|s: &mut State, on, tx| {
+            if !on {
+                s.terminals.pointer = None;
+            }
+            if !s.look_for_link() {
+                tx.live_only();
+            }
+        })
         .on_focus_change(|s: &mut State, on, _| {
             s.terminals.focused = on;
             if on {
                 s.buffers.blur();
+                s.terminals.watched();
             } else {
                 s.terminals.preedit.clear();
             }
@@ -524,7 +708,8 @@ pub fn panel(s: &State, height: f32, k: &Kit) -> El {
             s.size_terminals(size);
         });
     if let Some(session) = t.current() {
-        screen = screen.child(screen::draw(session, t.focused, &t.preedit, k).absolute(PAD, 0.0));
+        screen = screen
+            .child(screen::draw(session, t.focused, &t.preedit, t.link, k).absolute(PAD, 0.0));
     }
     let grip = row()
         .key("terminal-grip")
@@ -549,4 +734,139 @@ pub fn panel(s: &State, height: f32, k: &Kit) -> El {
         .child(tabs(s, k))
         .child(screen)
         .child(grip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulate::{Button, Scene};
+
+    impl Scene {
+        fn screen(&self) -> String {
+            let t = &self.rt.state.terminals;
+            t.current().map(Session::text).unwrap_or_default()
+        }
+
+        fn terminal(name: &str) -> Scene {
+            let mut s = Scene::new(name);
+            s.run(|s, tx| s.new_terminal(tx));
+            s.until(|s| s.terminals.any());
+            s
+        }
+
+        /// Types a command, and waits until `said` is on the screen.
+        fn command(&mut self, command: &str, said: &str) {
+            self.rt.state.type_in_terminal(&format!("{command}\r"));
+            self.until(|s| s.terminals.current().unwrap().text().contains(said));
+        }
+
+        /// The middle of the last `words` on the screen.
+        fn place(&self, words: &str) -> (f32, f32) {
+            let screen = self.screen();
+            let lines = screen.lines().enumerate();
+            let (line, column) = lines
+                .filter(|(_, l)| l.contains(words))
+                .last()
+                .map(|(i, l)| (i, l[..l.find(words).unwrap()].chars().count()))
+                .unwrap();
+            let x = PAD + (column as f32 + 1.5) * settings::char_w();
+            (x, (line as f32 + 0.5) * settings::cell_h())
+        }
+    }
+
+    #[test]
+    fn goes_to_a_path_in_what_a_program_wrote() {
+        let mut s = Scene::terminal("follows");
+        s.write("src/a.rs", "1\n2\n3\n4\n");
+        s.commit("a");
+        s.work();
+        s.command(
+            "printf 'at %s/a.rs:3:1 or x.rs:3\\n' src",
+            "at src/a.rs:3:1",
+        );
+        let at = s.place("src/a.rs");
+        s.rt.state.terminals.pointer = Some(at);
+        assert!(!s.rt.state.look_for_link());
+        assert!(s.rt.state.terminals.held(true) && s.rt.state.look_for_link());
+        let (from, to) = s.rt.state.terminals.link.unwrap();
+        assert_eq!(to.column.0 - from.column.0 + 1, "src/a.rs:3:1".len());
+
+        // There is no such file.
+        let other = s.place("x.rs");
+        s.run(move |s, tx| assert!(!s.follow_in_terminal(other.0, other.1, tx)));
+        s.run(move |s, tx| assert!(s.follow_in_terminal(at.0, at.1, tx)));
+        let b = s.rt.state.buffers.current().unwrap();
+        assert_eq!(b.path, "src/a.rs");
+        assert_eq!(b.edit.focus, "1\n2\n".len());
+    }
+
+    #[test]
+    fn marks_the_bell_until_someone_looks() {
+        let mut s = Scene::terminal("bell");
+        let rang = |s: &State| s.terminals.list[0].rang;
+        s.until(|s| s.terminals.focused);
+        s.command("printf 'x\\007y\\n'", "xy");
+        s.frames();
+        assert!(!rang(&s.rt.state), "it is in front");
+
+        s.rt.state.type_in_terminal("sleep 0.2; printf '\\007'\r");
+        s.run(|s, tx| s.hide_terminal(tx));
+        s.until(rang);
+        s.frames();
+        assert!(s.shows("sh wants attention"));
+        s.run(State::answer_bell);
+        s.frames();
+        assert!(!rang(&s.rt.state) && !s.shows("sh wants attention"));
+
+        s.rt.state.terminals.window_focused(false);
+        s.rt.state.type_in_terminal("printf '\\007'\r");
+        s.until(rang);
+        s.rt.state.terminals.window_focused(true);
+        assert!(!rang(&s.rt.state));
+    }
+
+    #[test]
+    fn hands_text_only_to_programs_that_take_it_whole() {
+        let mut s = Scene::terminal("hands");
+        s.run(|s, tx| assert!(!s.hand_to_program("rm\n", tx)));
+        // This one runs, but would take each line by itself.
+        s.rt.state.type_in_terminal("cat -v\r");
+        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.run(|s, tx| assert!(!s.hand_to_program("rm\n", tx)));
+        s.rt.state.type_in_terminal("\x03");
+        s.until(|s| s.terminals.to_end().is_empty());
+        s.command("printf '\\033[?2004h'; echo rea''dy; cat -v", "ready");
+        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.run(|s, tx| s.hide_terminal(tx));
+        s.run(|s, tx| assert!(s.hand_to_program("one\ntwo", tx)));
+        assert!(s.rt.state.terminals.open);
+        s.until(|s| s.terminals.current().unwrap().text().contains("two"));
+    }
+
+    #[test]
+    fn sends_notes_to_an_agent() {
+        let mut s = Scene::terminal("notes");
+        s.write("a.txt", "1\n2\n");
+        s.commit("a");
+        s.write("a.txt", "1\nnew\n");
+        s.work();
+        s.run(|s, tx| {
+            s.show(crate::Screen::Changes, tx);
+            s.open_all(tx);
+        });
+        s.frames();
+        s.run(|s, _| s.note_for_test(0, 2, "Say more"));
+        assert!(s.shows("Send 1 Note"));
+        s.run(State::send_notes);
+        assert!(matches!(s.rt.state.edits.ask, Some(Ask::Notice(..))));
+        s.press(Button::Ok);
+        assert!(s.shows("Send 1 Note"), "it is still to be sent");
+
+        s.command("printf '\\033[?2004h'; echo rea''dy; cat -v", "ready");
+        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.run(State::send_notes);
+        s.until(|s| s.terminals.current().unwrap().text().contains("Say more"));
+        assert!(s.screen().contains("1. a.txt:2"));
+        assert!(s.shows("Send Again"));
+    }
 }

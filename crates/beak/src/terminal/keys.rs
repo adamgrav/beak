@@ -22,6 +22,11 @@ pub fn encode(ev: &KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
     }
     // Shift, Option and Control, as xterm counts them.
     let held = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    if mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC)
+        && let Some(told) = tell_apart(&ev.key, shift, ctrl, held, mode)
+    {
+        return told;
+    }
     let letter = |c: char| {
         if held > 1 {
             format!("\x1b[1;{held}{c}")
@@ -50,6 +55,9 @@ pub fn encode(ev: &KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
         Key::Text(text) if ctrl => return control(text, shift).map(|b| vec![b]),
         // With Option, this is already the character that the layout makes of it.
         Key::Text(text) => text.clone(),
+        // Most shells and coding agents take this for a new line in what is typed. Programs that
+        // have the whole screen would see Escape first.
+        Key::Enter if shift && !mode.contains(TermMode::ALT_SCREEN) => "\x1b\r".to_owned(),
         Key::Enter => meta("\r"),
         Key::Backspace => meta(if ctrl { "\x08" } else { "\x7f" }),
         Key::Tab if shift => "\x1b[Z".to_owned(),
@@ -81,6 +89,84 @@ pub fn encode(ev: &KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(out.into_bytes())
+}
+
+/// The bytes for `key` in the way that kitty came up with, where no two keys send the same. None
+/// if it is sent as ever, and `Some(None)` if it is not for the program.
+/// <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>
+fn tell_apart(
+    key: &Key,
+    shift: bool,
+    ctrl: bool,
+    held: u8,
+    mode: TermMode,
+) -> Option<Option<Vec<u8>>> {
+    let all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let coded = |code: u32| {
+        Some(Some(if held > 1 {
+            format!("\x1b[{code};{held}u").into_bytes()
+        } else {
+            format!("\x1b[{code}u").into_bytes()
+        }))
+    };
+    let letter = |c: char| {
+        Some(Some(if held > 1 {
+            format!("\x1b[1;{held}{c}").into_bytes()
+        } else {
+            format!("\x1b[{c}").into_bytes()
+        }))
+    };
+    match key {
+        Key::Escape => coded(27),
+        Key::Enter if all || held > 1 => coded(13),
+        Key::Tab if ctrl => Some(None),
+        Key::Tab if all || held > 1 => coded(9),
+        Key::Backspace if all || held > 1 => coded(127),
+        Key::Text(text) if ctrl => {
+            // What is the app's own stays that.
+            if control(text, shift).is_none() {
+                return Some(None);
+            }
+            coded(u32::from(text.chars().next()?.to_ascii_lowercase()))
+        }
+        Key::Text(text) if all => {
+            let mut chars = text.chars();
+            let (c, None) = (chars.next()?, chars.next()) else {
+                return None;
+            };
+            let code = u32::from(c.to_lowercase().next()?);
+            // Option made another character of it already.
+            let held = 1 + u8::from(shift);
+            let shifted = shift && mode.contains(TermMode::REPORT_ALTERNATE_KEYS);
+            let mut out = format!("\x1b[{code}");
+            if shifted && u32::from(c) != code {
+                out += &format!(":{}", u32::from(c));
+            }
+            let says = mode.contains(TermMode::REPORT_ASSOCIATED_TEXT);
+            if held > 1 || says {
+                out += &format!(";{held}");
+            }
+            if says {
+                out += &format!(";{}", u32::from(c));
+            }
+            Some(Some((out + "u").into_bytes()))
+        }
+        Key::Up => letter('A'),
+        Key::Down => letter('B'),
+        Key::Right => letter('C'),
+        Key::Left => letter('D'),
+        Key::Home => letter('H'),
+        Key::End => letter('F'),
+        Key::Function(1) => letter('P'),
+        Key::Function(2) => letter('Q'),
+        Key::Function(3) => Some(Some(if held > 1 {
+            format!("\x1b[13;{held}~").into_bytes()
+        } else {
+            b"\x1b[13~".to_vec()
+        })),
+        Key::Function(4) => letter('S'),
+        _ => None,
+    }
 }
 
 /// The control character of `text`.
@@ -191,6 +277,36 @@ mod tests {
         }
         let app = TermMode::APP_CURSOR;
         assert_eq!(sent(Key::Up, "", app).as_deref(), Some("\x1bOA"));
+        assert_eq!(sent(Key::Enter, "s", none).as_deref(), Some("\x1b\r"));
+        let whole = TermMode::ALT_SCREEN;
+        assert_eq!(sent(Key::Enter, "s", whole).as_deref(), Some("\r"));
+
+        // Programs that ask for it can tell keys apart.
+        let apart = TermMode::DISAMBIGUATE_ESC_CODES;
+        let all = apart | TermMode::REPORT_ALL_KEYS_AS_ESC;
+        let full = all | TermMode::REPORT_ALTERNATE_KEYS | TermMode::REPORT_ASSOCIATED_TEXT;
+        for (key, held, mode, want) in [
+            (Key::Enter, "", apart, "\r"),
+            (Key::Enter, "s", apart, "\x1b[13;2u"),
+            (Key::Enter, "s", apart | TermMode::ALT_SCREEN, "\x1b[13;2u"),
+            (Key::Escape, "", apart, "\x1b[27u"),
+            (Key::Tab, "s", apart, "\x1b[9;2u"),
+            (Key::Backspace, "a", apart, "\x1b[127;3u"),
+            (text("c"), "c", apart, "\x1b[99;5u"),
+            (text("c"), "", apart, "c"),
+            (text("å"), "a", apart, "å"),
+            (Key::Left, "a", apart, "\x1b[1;3D"),
+            (Key::Up, "", apart | app, "\x1b[A"),
+            (Key::Delete, "", apart, "\x1b[3~"),
+            (Key::Enter, "", all, "\x1b[13u"),
+            (text("A"), "s", all, "\x1b[97;2u"),
+            (text("A"), "s", full, "\x1b[97:65;2;65u"),
+        ] {
+            let name = format!("{key:?} {held} {mode:?}");
+            assert_eq!(sent(key, held, mode).as_deref(), Some(want), "{name}");
+        }
+        assert_eq!(sent(text("`"), "c", apart), None);
+        assert_eq!(sent(Key::Tab, "c", apart), None);
         // The app's own.
         for (key, held) in [
             (Key::Command('s'), "m"),

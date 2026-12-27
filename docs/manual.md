@@ -69,6 +69,8 @@ The list is in `~/Library/Application Support/Beak/folders`.
 | Cmd-E | Edit inside the diff |
 | Cmd-Option-N | Write a review note on the selected lines of the diff |
 | Cmd-Option-Shift-N | Copy the review notes |
+| Cmd-Option-J | Send the review notes to the program in the terminal |
+| Cmd-click in the terminal | Open the path or address under the pointer |
 
 Right-click a file or folder to rename, duplicate or move it to the Trash, to see it in the Finder or
 to copy its path. The command palette does the same for the open file. A new name such as
@@ -193,8 +195,13 @@ lines, and write what should change (⌥⌘N does the same for the selected line
 "Copy Notes" in the sidebar, or ⇧⌥⌘N, copies all notes as one message with the file, the lines and
 their code, to paste to a coding agent or a colleague.
 
+If a coding agent runs in the terminal, "Send Notes" or ⌥⌘J puts that message where you type to it, for
+you to add to and send with Return. Without a program that takes pasted text as a whole, such as with only
+a shell, Beak says so and sends nothing.
+
 - A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
-- Copied notes stay, marked as such, until you remove them. The next copy has only the new ones.
+- Notes that you copied or sent stay, marked as passed on, until you remove them. The next time, only the
+  new ones go along.
 - They are kept in `~/Library/Application Support/Beak/notes`, not in the repository.
 - Markdown shown as a page has no line numbers: switch to its source to add a note.
 
@@ -249,7 +256,13 @@ Cmd-W hides it while it has the keyboard, and Shift selects text in programs tha
 - Hidden terminals keep running, also when the window changes to another folder.
 - Closing a window ends its terminals, and quitting ends all of them. Beak asks first if programs run
   in them.
-- It scrolls back 10,000 lines. Links can't be clicked, and there is no search.
+- Hold Cmd and click a path to open the file, at the line in `src/a.rs:42`, `src/a.rs#L42` or
+  `a.ts(42,7)`, and an address to open it in the browser. A path from another folder than the open one works
+  if only one file ends like that.
+- Shift-Return starts a new line in what you type to a shell or a coding agent, without sending it.
+- When a program rings the bell while you are elsewhere, as coding agents can when they are done or need an
+  answer, its tab gets a dot. With the panel hidden, the title bar says so.
+- It scrolls back 10,000 lines, and there is no search.
 
 ## Settings
 

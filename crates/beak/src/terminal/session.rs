@@ -76,6 +76,8 @@ pub struct Session {
     pub term: Arc<FairMutex<Term<Listener>>>,
     /// What the program calls itself.
     pub title: String,
+    /// It rang the bell when nobody was looking.
+    pub rang: bool,
     pub size: Size,
     input: EventLoopSender,
     events: Receiver<Event>,
@@ -124,7 +126,8 @@ pub fn to_end(shells: Option<&[u32]>) -> Vec<String> {
     running_in(&left)
 }
 
-fn running_in(shells: &[u32]) -> Vec<String> {
+/// Those that one of `shells` waits for.
+pub fn running_in(shells: &[u32]) -> Vec<String> {
     if shells.is_empty() {
         return Vec::new();
     }
@@ -211,7 +214,12 @@ impl Session {
         };
         let pty = tty::new(&options, size.window(), 0)?;
         let shell_id = pty.child().id();
-        let term = Term::new(Config::default(), &size, listener.clone());
+        let config = Config {
+            // For programs that want to know Shift-Return from Return.
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let term = Term::new(config, &size, listener.clone());
         let term = Arc::new(FairMutex::new(term));
         let thread = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let input = thread.channel();
@@ -226,6 +234,7 @@ impl Session {
         Ok(Session {
             term,
             title: name.to_owned(),
+            rang: false,
             size,
             input,
             events,
@@ -268,6 +277,20 @@ impl Session {
         !self.drawn.swap(true, Relaxed)
     }
 
+    /// What is on the screen, line by line.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        let term = self.term.lock();
+        let mut out = String::new();
+        for cell in term.grid().display_iter() {
+            if cell.point.column.0 == 0 && !out.is_empty() {
+                out.push('\n');
+            }
+            out.push(cell.c);
+        }
+        out
+    }
+
     pub fn event(&self) -> Option<Event> {
         self.events.try_recv().ok()
     }
@@ -287,9 +310,7 @@ mod tests {
     use super::*;
 
     fn text(s: &Session) -> String {
-        let term = s.term.lock();
-        let cells = term.grid().display_iter();
-        cells.map(|c| c.c).collect()
+        s.text().replace('\n', "")
     }
 
     fn until(done: impl Fn() -> bool) -> bool {

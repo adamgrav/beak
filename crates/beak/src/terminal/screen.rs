@@ -6,6 +6,7 @@ use alacritty_terminal::vte::ansi::{Color as Ansi, CursorShape, NamedColor};
 use rune::{Color, El, Span, col, rich, row, text};
 use rune_kit::Kit;
 
+use super::links::Place;
 use super::session::Session;
 use crate::settings;
 use crate::theme::{self, PANEL, hex};
@@ -155,7 +156,8 @@ fn draw_run(run: &Run, y: f32, k: &Kit) -> Option<El> {
 }
 
 /// The screen of `session`. `preedit` is what the input method is putting together at the cursor.
-pub fn draw(session: &Session, focused: bool, preedit: &str, k: &Kit) -> El {
+/// The link at `link` is underlined.
+pub fn draw(session: &Session, focused: bool, preedit: &str, link: Option<Place>, k: &Kit) -> El {
     let term = session.term.lock();
     let content = term.renderable_content();
     let scrolled = content.display_offset as i32;
@@ -216,7 +218,8 @@ pub fn draw(session: &Session, focused: bool, preedit: &str, k: &Kit) -> El {
             color: fore,
             bold: flags.contains(Flags::BOLD),
             italic: flags.contains(Flags::ITALIC),
-            underline: flags.intersects(Flags::ALL_UNDERLINES),
+            underline: flags.intersects(Flags::ALL_UNDERLINES)
+                || link.is_some_and(|(from, to)| from <= point && point <= to),
             strike: flags.contains(Flags::STRIKEOUT),
         };
         line.put(point.column.0, cell, look);

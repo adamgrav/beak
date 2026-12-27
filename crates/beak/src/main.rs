@@ -620,6 +620,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .shrink()
         }))
         .children(busy::view(s, &k))
+        .children(terminal::bell(s, &k))
         .child(row().grow(1.0))
         .children(update::button(&k).filter(|_| !s.is_small() && !s.pill.open));
     let bar = match s.buffers.current() {
@@ -761,6 +762,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
         .chrome(chrome)
         .on_ime(|s, ime, _| s.terminal_ime(ime))
         .on_focus(|s, on, _| {
+            s.terminals.window_focused(on);
             if on {
                 windows::focused(&s.key);
                 s.used();
@@ -771,8 +773,14 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             }
         })
         .on_key_capture(|s, ev, tx| s.tree_key(ev, tx) || s.caret_key(ev, tx))
-        .on_window_event(|s, ev, _| {
+        .on_window_event(|s, ev, tx| {
             s.caret.saw(ev);
+            if let rune::WindowEvent::ModifiersChanged(mods) = ev
+                && s.terminals.held(mods.cmd)
+            {
+                // Links are looked for then.
+                tx.wake_after(std::time::Duration::ZERO);
+            }
             false
         })
         .on_open_files(State::open_from_outside)
