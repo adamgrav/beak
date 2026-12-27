@@ -62,6 +62,7 @@ pub fn changes(s: &State, width: f32, scroll: &Rc<Cell<f32>>, k: &Kit) -> El {
                 col().w_full().child(el).children(page)
             }
             DiffRowKind::FileNote => pictures::compared(s, meta.file, width, &row_kit)
+                .or_else(|| unread(s, meta.file, &row_kit))
                 .map_or(el, |p| DiffView::<State>::sticky_annotation(&s.diff, p)),
             _ => el,
         })
@@ -134,6 +135,16 @@ fn header(s: &State, file: usize, width: f32, k: &Kit) -> El {
     }
     bar.children(diff_tabs::steps(s, width, k))
         .children(edit::controls(s, file, k))
+}
+
+/// Says why a file does not show that may well be text.
+fn unread(s: &State, file: usize, k: &Kit) -> Option<El> {
+    let c = s.change(file).filter(|c| c.binary)?;
+    let why = c.locked.filter(|_| s.is_live(file) && !c.is_not_text())?;
+    let why = format!("Not shown, because {why}.");
+    let why = text(why).font(k.ty.ui).color(hex(MUTED));
+    let row = row().w_full().h(HEADER_H).px(16.0).items_center();
+    Some(row.child(why))
 }
 
 /// Marks a file whose staged changes these are.

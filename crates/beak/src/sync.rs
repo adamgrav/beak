@@ -64,16 +64,18 @@ impl State {
                     self.look_in_ignored(None);
                 }
                 Answer::Failed(e) => {
+                    // The files can still be edited, whatever is wrong with the repository.
                     self.loading = false;
-                    self.error = Some(e);
+                    self.trouble = Some(e);
+                    self.count();
                 }
                 Answer::Done(op, result) => {
-                    self.running -= 1;
+                    self.finished();
                     self.done(&op, result);
                 }
                 Answer::Synced(sync, result) => self.synced(&sync, result),
                 Answer::Replaced(replaced, result) => {
-                    self.running -= 1;
+                    self.finished();
                     self.replaced(replaced);
                     if let Err(e) = result {
                         let title = "Couldn\u{2019}t replace in every file";
@@ -108,6 +110,14 @@ impl State {
             }
         }
         any
+    }
+
+    /// Notes that the worker is done with what it was asked for first.
+    fn finished(&mut self) {
+        self.busy.end();
+        if let Some(Ask::Busy(then)) = self.edits.ask.take_if(|a| matches!(a, Ask::Busy(_))) {
+            self.leaving = Some(then);
+        }
     }
 
     fn done(&mut self, op: &Op, result: Result<(), String>) {
@@ -151,7 +161,10 @@ impl State {
         if matches!(op, Op::Restore(_)) {
             self.start_search();
         }
-        if let Err(e) = result {
+        // Whoever stopped it knows.
+        if let Err(e) = result
+            && e != repo::STOPPED
+        {
             let title = match op {
                 Op::Stage(_) => "Couldn\u{2019}t stage",
                 Op::Unstage(_) => "Couldn\u{2019}t unstage",
@@ -182,7 +195,9 @@ impl State {
         if let Some(worker) = &self.worker {
             worker.read();
         }
-        if let Err(e) = result {
+        if let Err(e) = result
+            && e != repo::STOPPED
+        {
             let title = match sync {
                 Sync::Fetch => "Couldn\u{2019}t fetch",
                 Sync::Pull => "Couldn\u{2019}t pull",
@@ -210,7 +225,7 @@ impl State {
             log,
         } = fresh;
         self.loading = false;
-        self.error = None;
+        self.trouble = None;
         let changed = snapshot.changes != self.snapshot.changes;
         let listed = listing.files != self.paths;
         let folders = listing.folders != self.folders;
@@ -399,6 +414,10 @@ impl State {
 
     /// Counts the changes for the title bar.
     pub fn count(&mut self) {
+        if self.trouble.is_some() {
+            self.summary = "Couldn\u{2019}t read the changes".to_owned();
+            return;
+        }
         if !self.edits.git {
             self.summary.clear();
             if self.paths.len() == repo::FOLDER_LIMIT {

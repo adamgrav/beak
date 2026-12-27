@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tear_host::{Choice, ErasedTest, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
 use crate::State;
-use crate::edit::Ask;
+use crate::edit::{Ask, Then};
 
 const DT: f64 = 1.0 / 60.0;
 const FILES: [(&str, &str); 3] = [("a.txt", "a\n"), ("b.txt", "b\r\nb\r\n"), ("c.rs", "")];
@@ -121,7 +121,7 @@ pub fn opened(key: String, app: App<State>) {
     OPENED.with_borrow_mut(|all| all.push((key, app)));
 }
 
-fn start(app: App<State>) -> Runtime<State> {
+pub fn start(app: App<State>) -> Runtime<State> {
     let mut rt = app.headless_runtime((1200.0, 800.0), Env::new(true, 1.0));
     // The steps say when files changed.
     rt.state.loading = false;
@@ -206,7 +206,7 @@ impl Files {
                 Button::Save => self.saved(i, false),
                 Button::Overwrite => self.saved(i, true),
                 Button::Discard | Button::DiscardMine => self.typed[i] = None,
-                Button::Cancel | Button::Ok | Button::Lose => {}
+                _ => {}
             }
         }
         self.follow();
@@ -255,6 +255,13 @@ pub enum Button {
     Ok,
     /// Of the question whether to lose changes.
     Lose,
+    /// Ends programs in terminals.
+    CloseAnyway,
+    QuitAnyway,
+    StopIt,
+    /// Stages files with conflict markers in them, or only the others.
+    StageAnyway,
+    StageOthers,
 }
 
 impl Button {
@@ -267,10 +274,15 @@ impl Button {
             Button::Overwrite => "Overwrite",
             Button::Ok => "OK",
             Button::Lose => "Discard",
+            Button::CloseAnyway => "Close Anyway",
+            Button::QuitAnyway => "Quit Anyway",
+            Button::StopIt => "Stop It",
+            Button::StageAnyway => "Stage Anyway",
+            Button::StageOthers => "Stage the Others",
         }
     }
 
-    fn press(self, rt: &mut Runtime<State>) -> Result<(), Failure> {
+    pub fn press(self, rt: &mut Runtime<State>) -> Result<(), Failure> {
         let pressed = rt.try_click_by_role("button", self.label());
         pressed.map_err(|e| Failure::assert("button", e.to_string()))?;
         rt.frame(DT);
@@ -290,6 +302,14 @@ fn asked(s: &State) -> Option<(Vec<String>, Vec<Button>)> {
             vec![Button::DiscardMine, Button::Overwrite, Button::Cancel],
         ),
         Ask::Discard(_) => (Vec::new(), vec![Button::Lose, Button::Cancel]),
+        Ask::Ends(_, Then::Quit) => (Vec::new(), vec![Button::QuitAnyway, Button::Cancel]),
+        Ask::Ends(..) => (Vec::new(), vec![Button::CloseAnyway, Button::Cancel]),
+        Ask::Busy(_) => (Vec::new(), vec![Button::StopIt, Button::Cancel]),
+        Ask::Markers(marked, all) => {
+            let others = (marked.len() < all.len()).then_some(Button::StageOthers);
+            let buttons = [Button::StageAnyway, Button::Cancel].into_iter();
+            (Vec::new(), buttons.chain(others).collect())
+        }
         _ => (Vec::new(), vec![Button::Ok]),
     })
 }
@@ -380,4 +400,107 @@ fn verify_tabs(s: &State) -> Result<(), Failure> {
     }
     let empty = s.beside.is_some() && s.panes().any(|p| p.open.is_empty());
     check("no-empty-side", !empty, String::new)
+}
+
+/// A window on a repository of its own, for a test. What the worker is asked for waits until
+/// [`Scene::work`].
+pub struct Scene {
+    pub root: PathBuf,
+    pub rt: Runtime<State>,
+}
+
+impl Scene {
+    pub fn new(name: &str) -> Scene {
+        let root = std::env::temp_dir().join(format!("beak-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        crate::windows::closed("main");
+        let git = |args: &[&str]| assert!(git(&root, args).0, "{args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "a"]);
+        git(&["config", "user.email", "a@example.com"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let mut rt = start(crate::app("main".to_owned(), Some(root.clone()), None));
+        rt.state.worker = Some(crate::work::Worker::hold(root.clone()));
+        Scene { root, rt }
+    }
+
+    /// Runs Git, which has to work, and returns what it says.
+    pub fn git(&self, args: &[&str]) -> String {
+        let (worked, said) = git(&self.root, args);
+        assert!(worked, "{args:?}");
+        said
+    }
+
+    /// Runs Git, which may well stop at a conflict.
+    pub fn try_git(&self, args: &[&str]) -> bool {
+        git(&self.root, args).0
+    }
+
+    pub fn write(&self, name: &str, text: &str) {
+        let path = self.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    pub fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.root.join(name)).unwrap()
+    }
+
+    pub fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", message]);
+    }
+
+    /// Has the worker do what comes next, and read the repository.
+    pub fn work(&mut self) {
+        self.rt.state.worker.as_ref().unwrap().deliver();
+        self.frames();
+    }
+
+    pub fn run(&mut self, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
+        send(&self.rt, f);
+        self.frames();
+    }
+
+    pub fn frames(&mut self) {
+        self.rt.frame(DT);
+        self.rt.frame(DT);
+    }
+
+    pub fn press(&mut self, button: Button) {
+        button.press(&mut self.rt).unwrap();
+        self.frames();
+    }
+
+    /// Waits for what other threads do.
+    pub fn until(&mut self, done: impl Fn(&State) -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done(&self.rt.state) {
+            assert!(std::time::Instant::now() < end, "it takes too long");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.rt.frame(DT);
+        }
+    }
+
+    /// Whether anything on show is called `words`.
+    pub fn shows(&self, words: &str) -> bool {
+        let all = self.rt.elements();
+        all.iter().any(|e| e.label.as_deref() == Some(words))
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git(root: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let mut git = std::process::Command::new("git");
+    let out = git.arg("-C").arg(root).args(args).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.success(), said)
 }

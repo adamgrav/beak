@@ -1,14 +1,19 @@
 //! Reads what changed in a Git working tree, for both viewers, and saves edited files.
 pub mod env;
 pub mod git;
+mod run;
 pub mod search;
+
+pub use run::{STOPPED, Stop};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
+
+use run::Place;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -53,6 +58,15 @@ pub struct Change {
     pub pictures: [Option<Arc<[u8]>>; 2],
     /// Why the file must not be edited, when saving it as text would lose something.
     pub locked: Option<&'static str>,
+}
+
+const NOT_TEXT: &str = "it is not UTF-8 text";
+
+impl Change {
+    /// Whether it was read and found not to be text, not just left unread.
+    pub fn is_not_text(&self) -> bool {
+        self.locked == Some(NOT_TEXT)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +115,8 @@ fn git(root: &Path) -> Command {
     let mut c = Command::new("git");
     // Reading must never take the index lock from a Git command the user is running.
     c.arg("--no-optional-locks").arg("-C").arg(root);
+    // There may be another Git than the one that the user has set up.
+    env::apply(&mut c);
     c
 }
 
@@ -109,7 +125,7 @@ fn output(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
 }
 
 fn output_of(command: &mut Command) -> io::Result<Vec<u8>> {
-    let out = command.output()?;
+    let (out, _) = run::run(command, b"")?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -121,10 +137,10 @@ fn output_of(command: &mut Command) -> io::Result<Vec<u8>> {
 
 /// The folder at the top of the repository containing `dir`, if it is in one.
 fn top(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let out = git(dir)
-        .env("LC_ALL", "C")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
+    let mut ask = git(dir);
+    ask.env("LC_ALL", "C")
+        .args(["rev-parse", "--show-toplevel"]);
+    let (out, _) = run::run(&mut ask, b"")?;
     if out.status.success() {
         let top = String::from_utf8_lossy(&out.stdout);
         return Ok(Some(PathBuf::from(top.trim_end_matches('\n'))));
@@ -214,28 +230,44 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
         let there = side.staged && side.status != Status::Deleted;
         there.then(|| format!(":{path}"))
     };
-    let wanted = sides.iter().flat_map(|s| [s.1.old.clone(), staged(s)]);
+    let on_disk = |(path, side): &(String, Side)| {
+        let there = !side.staged && side.status != Status::Deleted;
+        there.then(|| worktree(&root.join(path)))
+    };
+    let news: Vec<_> = sides.iter().map(on_disk).collect();
+    let shows = |new: &Option<Result<_, _>>| !matches!(new, Some(Err(_)));
+    let wanted = sides.iter().zip(&news).filter(|(_, new)| shows(new));
+    let wanted = wanted.flat_map(|(s, _)| [s.1.old.clone(), staged(s)]);
     let blobs = Blobs::read(&root, wanted.flatten().collect())?;
 
     let mut changes = Vec::with_capacity(sides.len());
-    for entry in sides {
+    for (entry, new) in sides.into_iter().zip(news) {
         let index = staged(&entry);
         let (path, side) = entry;
-        let (new, regular) = if side.status == Status::Deleted {
-            (Vec::new(), false)
-        } else if side.staged {
-            (blobs.get(index), true)
-        } else {
-            worktree(&root.join(&path))?
-        };
-        let mut change = change(path, side.old_path, side.status, blobs.get(side.old), new);
-        if side.staged {
-            change.staged = true;
-            change.locked = Some("it is staged");
-        } else if !regular {
-            change.locked = Some("it is not a regular file");
-        }
-        changes.push(change);
+        let old = blobs.get(side.old);
+        let is_staged = side.staged;
+        let change = |new| change(path, side.old_path, side.status, old, new);
+        changes.push(match new {
+            _ if is_staged => Change {
+                staged: true,
+                locked: Some("it is staged"),
+                ..change(blobs.get(index))
+            },
+            None => Change {
+                locked: Some("it is not a regular file"),
+                ..change(Vec::new())
+            },
+            Some(Ok(Contents::Regular(text))) => change(text),
+            Some(Ok(Contents::Other(text))) => Change {
+                locked: Some("it is not a regular file"),
+                ..change(text)
+            },
+            Some(Err(why)) => Change {
+                binary: true,
+                locked: Some(why),
+                ..change(Vec::new())
+            },
+        });
     }
     changes.sort_by(|a, b| (!a.staged, &a.path).cmp(&(!b.staged, &b.path)));
     Ok(Snapshot {
@@ -270,7 +302,7 @@ fn change(
         _ => (String::new(), String::new(), true),
     };
     let locked = if binary {
-        Some("it is not UTF-8 text")
+        Some(NOT_TEXT)
     } else if !uniform_breaks(&new) {
         Some("it mixes different line endings")
     } else {
@@ -297,8 +329,7 @@ fn status(root: &Path) -> io::Result<Head> {
         "-z",
         "--untracked-files=all",
     ];
-    // Git may have to run a filter, such as that of LFS, to tell whether a file changed.
-    let mut head = parse(&output_of(env::apply(git(root).args(args)))?);
+    let mut head = parse(&output(root, &args)?);
     if head.link == Link::None && head.can_publish {
         let remotes = String::from_utf8_lossy(&output(root, &["remote"])?).into_owned();
         let origin = remotes.lines().find(|r| *r == "origin");
@@ -347,7 +378,7 @@ pub fn glance(dir: &Path) -> io::Result<Glance> {
         "--branch",
         "--untracked-files=all",
     ];
-    let out = output_of(env::apply(git(dir).args(args)))?;
+    let out = output(dir, &args)?;
     Ok(Glance::parse(&String::from_utf8_lossy(&out)))
 }
 
@@ -394,8 +425,10 @@ pub fn list(root: &Path, git: bool) -> io::Result<Listing> {
         return folder(root);
     }
     std::thread::scope(|scope| {
-        let folders = scope.spawn(|| untracked_folders(root));
-        let ignored = scope.spawn(|| ignored(root));
+        let place = Place::here();
+        let folders = place.clone();
+        let folders = scope.spawn(|| folders.with(|| untracked_folders(root)));
+        let ignored = scope.spawn(|| place.with(|| ignored(root)));
         let (files, gone) = files_and_gone(root)?;
         let ignored = ignored.join().expect("no panic")?;
         let mut folders = folders.join().expect("no panic")?;
@@ -603,7 +636,7 @@ pub fn read(path: &Path) -> io::Result<(String, Option<&'static str>)> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::other("it is not a regular file"));
     }
-    let text = text(fs::read(path)?).ok_or_else(|| io::Error::other("it is not UTF-8 text"))?;
+    let text = text(fs::read(path)?).ok_or_else(|| io::Error::other(NOT_TEXT))?;
     let locked = if link {
         Some("it is a symbolic link")
     } else if !uniform_breaks(&text) {
@@ -701,7 +734,11 @@ fn is_still(root: &Path, change: &Change) -> io::Result<bool> {
     if change.status == Status::Deleted {
         return Ok(fs::symlink_metadata(&path).is_err());
     }
-    let (now, _) = worktree(&path)?;
+    if change.binary && change.pictures[1].is_none() {
+        return Ok(true);
+    }
+    let (Contents::Regular(now) | Contents::Other(now)) =
+        worktree(&path).map_err(|why| io::Error::other(format!("{}: {why}", change.path)))?;
     Ok(match &change.pictures[1] {
         _ if !change.binary => now == change.new.as_bytes(),
         Some(picture) => now == **picture,
@@ -709,22 +746,37 @@ fn is_still(root: &Path, change: &Change) -> io::Result<bool> {
     })
 }
 
-/// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
-/// file.
-fn worktree(path: &Path) -> io::Result<(Vec<u8>, bool)> {
+/// How large a file may be for its changes to be shown. All of them are in memory.
+const MOST: u64 = 50 << 20;
+
+/// What is at a path, as Git would store it.
+#[derive(Debug, PartialEq)]
+enum Contents {
+    Regular(Vec<u8>),
+    /// Where a symbolic link goes, or nothing.
+    Other(Vec<u8>),
+}
+
+/// What is at `path`, or why that can't be shown.
+fn worktree(path: &Path) -> Result<Contents, &'static str> {
+    let closed = "it can\u{2019}t be read";
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         // Deleted between `git status` and now.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Contents::Other(Vec::new())),
+        Err(_) => return Err(closed),
     };
     if meta.is_symlink() {
-        let target = fs::read_link(path)?.to_string_lossy().into_owned();
-        Ok((target.into_bytes(), false))
-    } else if meta.is_dir() {
-        Ok((Vec::new(), false))
+        let target = fs::read_link(path).map_err(|_| closed)?;
+        let target = target.to_string_lossy().into_owned();
+        Ok(Contents::Other(target.into_bytes()))
+    } else if !meta.is_file() {
+        // To read from a pipe would wait for someone to write to it.
+        Ok(Contents::Other(Vec::new()))
+    } else if meta.len() > MOST {
+        Err("it is too large to show")
     } else {
-        Ok((fs::read(path)?, true))
+        fs::read(path).map(Contents::Regular).map_err(|_| closed)
     }
 }
 
@@ -861,22 +913,15 @@ impl Blobs {
         if names.is_empty() {
             return Ok(Blobs(blobs));
         }
-        let mut child = git(root)
-            .args(["cat-file", "--batch", "-z"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut stdin = child.stdin.take().expect("piped");
+        let mut ask = git(root);
+        ask.args(["cat-file", "--batch", "-z"]);
         let request: Vec<u8> = names
             .iter()
             .flat_map(|name| format!("{name}\0").into_bytes())
             .collect();
-        let writer = std::thread::spawn(move || stdin.write_all(&request));
-        let mut out = Vec::new();
-        child.stdout.take().expect("piped").read_to_end(&mut out)?;
-        writer.join().expect("writer thread")?;
-        child.wait()?;
+        let (said, written) = run::run(&mut ask, &request)?;
+        written?;
+        let out = said.stdout;
 
         let mut rest = &out[..];
         for name in names {
@@ -1161,5 +1206,53 @@ mod tests {
         for mixed in ["a\r\nb\n", "a\rb", "a\nb\r", "a\r\r\n"] {
             assert!(!uniform_breaks(mixed), "{mixed:?}");
         }
+    }
+
+    #[test]
+    fn shows_the_rest_when_a_file_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("repo-closed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q"]);
+        for name in ["closed", "fine", "pipe"] {
+            fs::write(dir.join(name), "one\n").unwrap();
+        }
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "all"]);
+        for name in ["closed", "fine", "new"] {
+            fs::write(dir.join(name), "two\n").unwrap();
+        }
+        // Takes no room on the disk.
+        let large = fs::File::create(dir.join("large")).unwrap();
+        large.set_len(MOST + 1).unwrap();
+        fs::remove_file(dir.join("pipe")).unwrap();
+        let pipe = Command::new("mkfifo").arg(dir.join("pipe")).status();
+        assert!(pipe.unwrap().success());
+        let close = |name: &str, mode| {
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        close("closed", 0);
+        close("new", 0);
+        let changes = snapshot(&dir, Compare::Stages).unwrap().changes;
+        let of = |name: &str| changes.iter().find(|c| c.path == name).unwrap();
+        for (name, why) in [
+            ("closed", "it can\u{2019}t be read"),
+            ("new", "it can\u{2019}t be read"),
+            ("large", "it is too large to show"),
+        ] {
+            let c = of(name);
+            assert_eq!((c.binary, c.locked), (true, Some(why)), "{name}");
+            assert!(c.old.is_empty() && c.new.is_empty());
+        }
+        let fine = of("fine");
+        assert_eq!((&*fine.old, &*fine.new), ("one\n", "two\n"));
+        assert_eq!(fine.locked, None);
+        assert!(changes.iter().all(|c| c.path != "pipe" || c.new.is_empty()));
+        // What can't be read can still be given up.
+        git::discard(&dir, &[of("closed").clone()], &[]).unwrap();
+        close("closed", 0o600);
+        assert_eq!(fs::read_to_string(dir.join("closed")).unwrap(), "one\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

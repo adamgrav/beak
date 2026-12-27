@@ -171,7 +171,11 @@ checkboxes that changed marked. Source shows their lines again.
   unsaved edits to those files, and refuses while a file has conflicts.
 - Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
 - Beak uses the Git and the environment of your login shell, also when opened from the Dock.
-- Git runs the repository's hooks, and what it says when a commit fails is shown.
+- Git runs the repository's hooks, and what it says when a commit fails is shown. When Git takes longer
+  than a second, the title bar says what it does, with a link that stops it.
+- To Git, a conflict is settled once its file is staged. Beak asks before it stages a file that still has
+  conflict markers in it.
+- A file that can't be read, or is larger than 50 MB, is listed without its text.
 
 The buttons beside Commits, and the Git menu, fetch, pull and push. They count the commits to pull,
 as of the last fetch, and to push. A branch that is on no remote yet can be published, to `origin` if
@@ -243,7 +247,8 @@ The panel below the editor runs your login shell in the open folder, on the term
 Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
 
 - Hidden terminals keep running, also when the window changes to another folder.
-- Closing a window ends its terminals without asking, whatever runs in them.
+- Closing a window ends its terminals, and quitting ends all of them. Beak asks first if programs run
+  in them.
 - It scrolls back 10,000 lines. Links can't be clicked, and there is no search.
 
 ## Settings
@@ -267,13 +272,14 @@ back memory. The find bar and text edited within the diff take a minute.
 
 ## Quitting and closing
 
-Quitting asks nothing: the next start brings back the windows, their tabs, how far they were scrolled
+Quitting asks nothing, unless programs run in terminals: the next start brings back the windows, their tabs, how far they were scrolled
 and what was not saved, which also outlasts a crash, but for the last second. Closing a tab or window
 does ask, as that is for good. Terminals don't come back.
 
 - This is kept in `~/Library/Application Support/Beak/windows`, unsaved text included, readable only
   by you.
 - If a file changed on disk meanwhile, saving asks which text to keep.
+- Closing and quitting wait for Git to finish. If that takes long, you can stop it.
 
 ## Updating
 

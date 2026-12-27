@@ -336,7 +336,8 @@ impl State {
         any(|w| w.place.owner == Some(self.place.id) && !w.unsaved.is_empty())
     }
 
-    /// Closes the window, after asking about what is not saved in it and those that belong to it.
+    /// Closes the window, after asking about what runs in its terminals, and what is not saved in it and
+    /// those that belong to it.
     pub fn close_window(&mut self, tx: &mut Tx) {
         if self.waits_for_small() {
             // One question for all is asked here, once they gave their tabs back.
@@ -346,6 +347,10 @@ impl State {
                 |w| w.place.owner == id && !w.unsaved.is_empty(),
                 Some(Note::Return),
             );
+            return;
+        }
+        // First, as text that is thrown away for a window that stays would be a loss.
+        if self.asks_to_end(&Then::CloseWindow) {
             return;
         }
         let unsaved = self.edits.unsaved().map(str::to_owned).collect();

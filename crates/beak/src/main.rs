@@ -2,11 +2,13 @@
 //! dark palette.
 mod blocks;
 mod buffers;
+mod busy;
 mod carets;
 mod cells;
 mod changes;
 mod commands;
 mod comment;
+mod conflicts;
 mod diff_find;
 mod diff_tabs;
 mod edit;
@@ -104,8 +106,9 @@ struct State {
     /// The changes were not read yet.
     loading: bool,
     worker: Option<Worker>,
-    /// How many things the worker was asked to do and has not finished.
-    running: usize,
+    /// Why the changes could not be read when they were last.
+    trouble: Option<String>,
+    busy: busy::Busy,
     /// What to do as soon as nothing is running: a file must not be left half replaced.
     leaving: Option<Then>,
     waker: Option<Waker>,
@@ -222,7 +225,8 @@ impl State {
             error: None,
             loading: folder.is_some(),
             worker: None,
-            running: 0,
+            trouble: None,
+            busy: busy::Busy::default(),
             leaving: None,
             waker: None,
             titled: String::new(),
@@ -296,7 +300,7 @@ impl State {
             s.start_page.focus();
             return s;
         };
-        match repo::open(folder) {
+        match repo::env::hastily(|| repo::open(folder)) {
             Ok((root, git)) => {
                 start::opened(&root);
                 s.title = repo::name(&root);
@@ -305,7 +309,7 @@ impl State {
                 if git {
                     s.review.read(&s.edits.root);
                 }
-                match repo::list(&s.edits.root, git) {
+                match repo::env::hastily(|| repo::list(&s.edits.root, git)) {
                     Ok(listing) => {
                         s.folders = listing.folders;
                         s.hold_ignored(listing.ignored);
@@ -349,7 +353,7 @@ impl State {
         if self.edits.ask.is_some() {
             self.leaving = None;
             tx.cancel_quit();
-        } else if self.running > 0 {
+        } else if self.busy.any() {
             self.leaving = Some(then);
         } else {
             self.leaving = None;
@@ -615,6 +619,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .truncate()
                 .shrink()
         }))
+        .children(busy::view(s, &k))
         .child(row().grow(1.0))
         .children(update::button(&k).filter(|_| !s.is_small() && !s.pill.open));
     let bar = match s.buffers.current() {
@@ -708,7 +713,7 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
         poll: Some(|s: &mut State, now, tx: &mut Tx| {
             let gliding = s.zoom.poll(now, tx);
             let any = gliding | s.poll() | s.poll_terminals(tx) | s.poll_windows(tx);
-            let any = any | s.poll_updates(tx) | s.poll_pill(tx);
+            let any = any | s.poll_updates(tx) | s.poll_pill(tx) | s.poll_busy(tx);
             s.stepping = false;
             if let Some(y) = s.source.graph_to.take() {
                 tx.scroll_to_instant("graph", 0.0, y);
@@ -780,18 +785,24 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             s.close_window(tx);
             CloseResponse::Defer
         })
-        .on_quit_request(|s, tx| {
+        .on_quit_request_with_reason(|s, why, tx| {
             let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
             let kept = s.keep(true);
-            if !unsaved.is_empty() && !kept {
+            // What a restart would end was said before it.
+            let asks = !why.is_session_end() && !why.is_update();
+            if asks && s.asks_to_end(&Then::Quit) {
+                // Nothing is to be thrown away before that is settled.
+            } else if !unsaved.is_empty() && !kept {
                 s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
-                if let Some(key) = tx.window_key().map(str::to_owned) {
-                    tx.focus_window(key);
-                }
-            } else if s.running > 0 {
+            } else if s.busy.any() {
                 s.leaving = Some(Then::Quit);
             } else {
                 return QuitResponse::Quit;
+            }
+            if s.edits.ask.is_some()
+                && let Some(key) = tx.window_key().map(str::to_owned)
+            {
+                tx.focus_window(key);
             }
             QuitResponse::Defer
         })
@@ -842,7 +853,8 @@ fn main() {
     kept::sort(&mut found);
     let first = match &folder {
         Some(folder) => {
-            let root = repo::open(folder).map(|(root, _)| root).ok();
+            let root = repo::env::hastily(|| repo::open(folder));
+            let root = root.map(|(root, _)| root).ok();
             found
                 .iter()
                 .position(|f| Some(&f.kept.root) == root.as_ref() && !f.kept.is_small())

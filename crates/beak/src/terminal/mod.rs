@@ -3,7 +3,7 @@ mod keys;
 mod screen;
 mod session;
 
-pub use session::{running, users_shell};
+pub use session::{agree, running, to_end, users_shell};
 
 use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -40,6 +40,9 @@ pub struct Terminals {
     wheel: f32,
     /// What the input method is still putting together.
     preedit: String,
+    /// Programs that are taken to run, for models.
+    #[cfg(test)]
+    pub pretended: Vec<String>,
 }
 
 impl Default for Terminals {
@@ -54,6 +57,8 @@ impl Default for Terminals {
             focused: false,
             wheel: 0.0,
             preedit: String::new(),
+            #[cfg(test)]
+            pretended: Vec::new(),
         }
     }
 }
@@ -61,6 +66,31 @@ impl Default for Terminals {
 impl Terminals {
     fn current(&self) -> Option<&Session> {
         self.list.get(self.active)
+    }
+
+    #[cfg(test)]
+    pub fn any(&self) -> bool {
+        !self.list.is_empty()
+    }
+
+    fn shells(&self) -> Vec<u32> {
+        self.list.iter().map(|s| s.shell).collect()
+    }
+
+    /// The programs in them that would end with the window, unless the user agreed to that.
+    pub fn to_end(&self) -> Vec<String> {
+        #[cfg(test)]
+        if !self.pretended.is_empty() {
+            return self.pretended.clone();
+        }
+        session::to_end(Some(&self.shells()))
+    }
+
+    /// Notes that the user agreed to end them.
+    pub fn agree(&mut self) {
+        #[cfg(test)]
+        self.pretended.clear();
+        session::agree(Some(&self.shells()));
     }
 
     /// The height of the panel in a window that has room for `height`.
@@ -137,7 +167,11 @@ impl State {
         } else {
             std::env::var_os("HOME").map(Into::into)
         };
-        match Session::start(&session::users_shell(), folder, size, waker) {
+        #[cfg(test)]
+        let shell = "/bin/sh";
+        #[cfg(not(test))]
+        let shell = &session::users_shell();
+        match Session::start(shell, folder, size, waker) {
             Ok(session) => {
                 t.list.push(session);
                 t.active = t.list.len() - 1;
@@ -244,6 +278,12 @@ impl State {
             s.typed(bytes);
         }
         taken
+    }
+
+    #[cfg(test)]
+    pub fn type_in_terminal(&self, text: &str) {
+        let session = self.terminals.current().expect("there is one");
+        session.typed(text.as_bytes().to_vec());
     }
 
     /// Text that was pasted while no text field had the keyboard.

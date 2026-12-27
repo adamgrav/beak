@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use repo::git::Commit;
-use repo::{Change, Compare, Listing, Paths, SaveError, Snapshot, Status};
+use repo::{Change, Compare, Listing, Paths, SaveError, Snapshot, Status, Stop};
 use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
 use rune_kit::diff::{DiffOptions, FileDiff};
@@ -69,6 +69,23 @@ pub enum Op {
 }
 
 impl Op {
+    /// What it is called while it is done, and whether it is up to Git, which can be stopped.
+    pub fn doing(&self) -> (&'static str, bool) {
+        match self {
+            Op::Stage(_) | Op::Index { staged: false, .. } => ("Staging\u{2026}", true),
+            Op::Unstage(_) | Op::Index { staged: true, .. } => ("Unstaging\u{2026}", true),
+            Op::Discard { .. } => ("Discarding\u{2026}", true),
+            Op::Commit(..) | Op::Amend(..) => ("Committing\u{2026}", true),
+            Op::Switch(..) | Op::Branch(_) => ("Switching branches\u{2026}", true),
+            Op::FastForward => ("Pulling\u{2026}", true),
+            Op::Rewrite { .. } => ("Discarding\u{2026}", false),
+            Op::Trash(_) => ("Moving to the Trash\u{2026}", false),
+            Op::Copy(..) => ("Copying\u{2026}", false),
+            Op::Replace(_) => ("Replacing\u{2026}", false),
+            Op::Restore(_) => ("Undoing\u{2026}", false),
+        }
+    }
+
     fn run(&self, root: &Path) -> Result<(), String> {
         let done = match self {
             Op::Stage(paths) => repo::git::stage(root, paths),
@@ -141,6 +158,9 @@ pub struct Worker {
     outbox: Sender<Answer>,
     root: PathBuf,
     waker: Waker,
+    /// For what it does, and for what talks to a remote meanwhile.
+    stop: Stop,
+    stop_sync: Stop,
     /// Stops watching when dropped.
     watcher: Option<Watcher>,
     /// Works when it is told to, in place of a thread.
@@ -160,12 +180,15 @@ impl Worker {
             outbox,
             root: root.clone(),
             waker: std::sync::Arc::new(|| {}),
+            stop: Stop::default(),
+            stop_sync: Stop::default(),
             watcher: None,
             held: Some(Desk {
                 root,
                 git: true,
                 git_dirs,
                 inbox,
+                stop: Stop::default(),
                 ignored: RefCell::default(),
             }),
         }
@@ -197,11 +220,13 @@ impl Worker {
             Vec::new()
         };
         let watcher = watch(&root, &git_dirs, asks.clone());
+        let stop = Stop::default();
         let desk = Desk {
             root: root.clone(),
             git,
             git_dirs,
             inbox,
+            stop: stop.clone(),
             ignored: RefCell::default(),
         };
         let (to, wake) = (outbox.clone(), waker.clone());
@@ -218,6 +243,8 @@ impl Worker {
             outbox,
             root,
             waker,
+            stop,
+            stop_sync: Stop::default(),
             watcher,
             #[cfg(test)]
             held: None,
@@ -244,12 +271,13 @@ impl Worker {
 
     pub fn sync(&self, sync: Sync) {
         let (root, to, wake) = (self.root.clone(), self.outbox.clone(), self.waker.clone());
+        let stop = self.stop_sync.clone();
         std::thread::spawn(move || {
-            let done = match &sync {
+            let done = stop.watch(|| match &sync {
                 Sync::Fetch | Sync::Pull => repo::git::fetch(&root),
                 Sync::Push => repo::git::push(&root),
                 Sync::Publish(remote) => repo::git::publish(&root, remote),
-            };
+            });
             let _ = to.send(Answer::Synced(sync, done.map_err(|e| e.to_string())));
             wake();
         });
@@ -257,6 +285,24 @@ impl Worker {
 
     pub fn answer(&self) -> Option<Answer> {
         self.answers.try_recv().ok()
+    }
+
+    /// Stops Git in what it does for the first thing that was asked for. That fails then.
+    pub fn stop(&self) {
+        self.stop.stop();
+    }
+
+    /// The same for what talks to a remote.
+    pub fn stop_sync(&self) {
+        self.stop_sync.stop();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Nobody waits for what it reads any more.
+        self.stop();
+        self.stop_sync();
     }
 }
 
@@ -283,6 +329,7 @@ struct Desk {
     git: bool,
     git_dirs: Vec<PathBuf>,
     inbox: Receiver<Ask>,
+    stop: Stop,
     /// What Git ignored when that was read last.
     ignored: RefCell<Paths>,
 }
@@ -352,13 +399,15 @@ impl Desk {
     }
 
     fn run(&self, op: Op) -> Answer {
-        if let Op::Replace(replace) = &op {
-            let (replaced, result) = replace.run(&self.root);
-            Answer::Replaced(replaced, result)
-        } else {
-            let result = op.run(&self.root);
-            Answer::Done(op, result)
-        }
+        self.stop.watch(|| {
+            if let Op::Replace(replace) = &op {
+                let (replaced, result) = replace.run(&self.root);
+                Answer::Replaced(replaced, result)
+            } else {
+                let result = op.run(&self.root);
+                Answer::Done(op, result)
+            }
+        })
     }
 
     /// Whether a change of `paths` may change what the window shows.
@@ -401,7 +450,7 @@ impl Desk {
     }
 
     fn read(&self) -> Answer {
-        match self.fresh() {
+        match self.stop.watch(|| self.fresh()) {
             Ok(fresh) => Answer::Fresh(fresh),
             Err(e) => Answer::Failed(e.to_string()),
         }
@@ -555,6 +604,29 @@ mod tests {
         assert!(until(&|a| matches!(a, Answer::Done(_, Ok(())))));
         worker.run(Op::Commit(String::new(), Vec::new()));
         assert!(until(&|a| matches!(a, Answer::Done(_, Err(_)))));
+
+        // A hook that never ends keeps nothing from going on once it is stopped.
+        let hook = dir.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ntouch .git/waits\nsleep 600\n").unwrap();
+        let open = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&hook, open).unwrap();
+        worker.run(Op::Commit("a".into(), Vec::new()));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !dir.join(".git/waits").exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.stop();
+        assert!(until(&|a| match a {
+            Answer::Done(Op::Commit(..), Err(e)) => e == repo::STOPPED,
+            _ => false,
+        }));
+        assert!(!dir.join(".git/index.lock").exists());
+        worker.run(Op::Unstage(vec!["new".into()]));
+        assert!(until(&|a| matches!(
+            a,
+            Answer::Done(Op::Unstage(_), Ok(()))
+        )));
         drop(worker);
         std::fs::remove_dir_all(&dir).unwrap();
     }

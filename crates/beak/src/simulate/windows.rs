@@ -21,6 +21,8 @@ pub struct Windows {
     files: Files,
     /// The texts that were typed in files without a name, which change when they move.
     untitled: Vec<String>,
+    /// A program runs in a terminal of the main window.
+    program: bool,
 }
 
 /// The first number says in which window.
@@ -44,6 +46,8 @@ pub enum Step {
     /// Moves all tabs back to the main window.
     Back(usize),
     CloseWindow(usize),
+    /// Starts something in a terminal of the main window.
+    Program,
     /// Something else writes this file.
     Written(usize),
     /// The app ends, and starts again from what was kept.
@@ -186,6 +190,7 @@ impl Model for Windows {
             all: Vec::new(),
             files: Files::new(),
             untitled: Vec::new(),
+            program: false,
         };
         all.open_main(None);
         all
@@ -229,6 +234,8 @@ impl Model for Windows {
         }
         steps.extend((0..FILES.len()).map(Step::Written));
         steps.push(Step::Restart);
+        let starts = !self.program && self.state(0).edits.ask.is_none();
+        steps.extend(starts.then_some(Step::Program));
         steps
     }
 
@@ -293,7 +300,12 @@ impl Model for Windows {
                 }
                 self.settle();
             }
+            Step::Program => {
+                self.run(0, |s, _| s.terminals.pretended.push("vim".to_owned()));
+                self.program = true;
+            }
             Step::Restart => {
+                self.program = false;
                 let before = self.kept();
                 self.forget_windows();
                 let (main, small): (Vec<_>, Vec<_>) =
@@ -328,6 +340,7 @@ impl Model for Windows {
                 if again && matches!(button, Button::Discard | Button::DiscardMine) {
                     return self.nothing_lost();
                 }
+                self.program &= !matches!(button, Button::CloseAnyway);
                 self.files.answered(button, &paths);
                 if matches!(button, Button::Discard) {
                     untitled.iter().for_each(|t| self.forget(t));
@@ -336,6 +349,7 @@ impl Model for Windows {
         }
         self.nothing_lost()?;
         if self.all.first().is_none_or(|(key, _)| key != "main") {
+            check("asks-before-it-ends-programs", !self.program, String::new)?;
             // Those with text that was typed meanwhile ask about it, on their own from now on.
             for (_, rt) in &self.all {
                 let asks = asked(&rt.state).is_some() && !rt.state.is_small();

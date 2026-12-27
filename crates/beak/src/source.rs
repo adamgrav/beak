@@ -10,6 +10,7 @@ use rune_kit::diff::{FileDiff, LineRef};
 use rune_kit::{FileNode, FileTree, Kit, SplitPane, TextArea};
 use rune_kit::{Tree, TreeItem, TreeModel, TreeRow};
 
+use crate::conflicts::has_markers;
 use crate::diff_tabs::{Opening, View};
 use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, style};
@@ -216,7 +217,7 @@ impl State {
     pub fn run(&mut self, op: Op) {
         if let Some(worker) = &self.worker {
             self.source.committing |= matches!(op, Op::Commit(..) | Op::Amend(..));
-            self.running += 1;
+            self.busy.begin(&op);
             worker.run(op);
         }
     }
@@ -225,21 +226,47 @@ impl State {
         let changes = self.changes_in(staged, path);
         let paths = changes.flat_map(|c| [Some(&c.path), c.old_path.as_ref()]);
         let paths = paths.flatten().cloned().collect();
-        self.run(if staged {
-            Op::Unstage(paths)
-        } else {
-            Op::Stage(paths)
+        if staged {
+            self.run(Op::Unstage(paths));
+            return;
+        }
+        // To Git, a conflict is settled once the file is staged, whatever is in it.
+        let conflicts = self.changes_in(false, path);
+        let conflicts = conflicts.filter(|c| c.status == Status::Conflicted);
+        let marked = conflicts.filter(|c| {
+            let text = repo::read(&self.edits.root.join(&c.path));
+            text.is_ok_and(|(text, _)| has_markers(&text))
         });
+        let marked: Vec<String> = marked.map(|c| c.path.clone()).collect();
+        if marked.is_empty() {
+            self.run(Op::Stage(paths));
+        } else {
+            self.edits.ask = Some(Ask::Markers(marked, paths));
+        }
     }
 
     pub fn ask_to_discard(&mut self, path: &str) {
-        let (untracked, tracked): (Vec<_>, Vec<_>) = self
-            .changes_in(false, path)
+        // There is no version to go back to before one is chosen.
+        let settled = |c: &&Change| c.status != Status::Conflicted;
+        let changes = self.changes_in(false, path);
+        let (untracked, tracked): (Vec<_>, Vec<_>) = changes
+            .filter(settled)
             .partition(|c| c.status == Status::Untracked);
+        if untracked.is_empty() && tracked.is_empty() {
+            let conflicts = self.changes_in(false, path).map(|c| c.path.clone());
+            let conflicts = crate::edit::some(&conflicts.collect::<Vec<_>>());
+            let message = format!("Resolve the conflicts in these files first:\n{conflicts}");
+            self.notice("Can\u{2019}t discard yet", message);
+            return;
+        }
         let paths = |changes: Vec<&Change>| changes.iter().map(|c| c.path.clone()).collect();
         let unsaved = |c: &Change| Some((c.path.clone(), self.edits.draft(&c.path)?.to_owned()));
         let op = Op::Discard {
-            unsaved: self.changes_in(false, path).filter_map(unsaved).collect(),
+            unsaved: self
+                .changes_in(false, path)
+                .filter(settled)
+                .filter_map(unsaved)
+                .collect(),
             tracked: tracked.into_iter().cloned().collect(),
             untracked: paths(untracked),
         };
@@ -662,7 +689,16 @@ fn remote(s: &State, k: &Kit) -> Option<El> {
     });
     let out = row().key("remote").h(20.0).items_center().gap(2.0);
     if let Some(doing) = doing {
-        return Some(out.child(text(doing).font(k.ty.small).color(hex(MUTED))));
+        let stop = |s: &mut State| {
+            if let Some(worker) = &s.worker {
+                worker.stop_sync();
+            }
+        };
+        let doing = text(doing).font(k.ty.small).color(hex(MUTED));
+        return Some(
+            out.child(doing)
+                .child(action("Stop".to_owned(), &icons::CLOSE, stop)),
+        );
     }
     let button = |label: String, glyph, count: usize, run: fn(&mut State)| {
         let b = action(label, glyph, run);
@@ -698,6 +734,8 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         "Open a folder to see its changes."
     } else if !s.edits.git {
         "This folder is not in a Git repository, so there are no changes to show."
+    } else if let Some(trouble) = &s.trouble {
+        trouble
     } else if s.loading {
         "Reading the changes\u{2026}"
     } else {
@@ -713,7 +751,11 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         .w_full()
         .h_full()
         .child(message(s, k))
-        .children(s.snapshot.changes.is_empty().then_some(why))
+        .children((s.trouble.is_some() || s.snapshot.changes.is_empty()).then_some(why))
+        .children(s.trouble.is_some().then(|| {
+            history::link("again", "Try Again".to_owned(), k)
+                .on_press(|s: &mut State, _: &mut Tx| s.reload())
+        }))
         .child(changes(s, k).grow(1.0).min_h(0.0))
         .children(review::list(s, k));
     let open = s.source.graph_open;

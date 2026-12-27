@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -79,18 +80,51 @@ pub struct Session {
     input: EventLoopSender,
     events: Receiver<Event>,
     drawn: Arc<AtomicBool>,
-    shell: u32,
+    pub shell: u32,
 }
 
 // Windows are all on one thread.
 thread_local! {
     /// The shells that run, in all windows.
-    static SHELLS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static SHELLS: RefCell<Vec<Running>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Running {
+    shell: u32,
+    /// When the user agreed to end what runs in it.
+    agreed: Option<Instant>,
+}
+
+/// How long that holds: windows close and the app quits one after the other, but may also stay.
+const HOLDS: Duration = Duration::from_secs(20);
+
+/// Notes that what runs in `shells` may end, or in all of them.
+pub fn agree(shells: Option<&[u32]>) {
+    SHELLS.with_borrow_mut(|all| {
+        let meant = all.iter_mut();
+        for s in meant.filter(|s| shells.is_none_or(|of| of.contains(&s.shell))) {
+            s.agreed = Some(Instant::now());
+        }
+    });
 }
 
 /// The programs that shells wait for, in all windows.
 pub fn running() -> Vec<String> {
-    let shells = SHELLS.with_borrow(Vec::clone);
+    running_in(&SHELLS.with_borrow(|all| all.iter().map(|s| s.shell).collect::<Vec<_>>()))
+}
+
+/// Those in `shells`, or in all, that the user has not agreed to end.
+pub fn to_end(shells: Option<&[u32]>) -> Vec<String> {
+    let agreed = |s: &Running| s.agreed.is_some_and(|at| at.elapsed() < HOLDS);
+    let left: Vec<u32> = SHELLS.with_borrow(|all| {
+        let left = all.iter().filter(|s| !agreed(s)).map(|s| s.shell);
+        left.filter(|s| shells.is_none_or(|of| of.contains(s)))
+            .collect()
+    });
+    running_in(&left)
+}
+
+fn running_in(shells: &[u32]) -> Vec<String> {
     if shells.is_empty() {
         return Vec::new();
     }
@@ -98,7 +132,7 @@ pub fn running() -> Vec<String> {
     let out = ps.args(["-axo", "pid=,pgid=,tpgid=,comm="]).output();
     out.map_or_else(
         |_| Vec::new(),
-        |out| in_front(&String::from_utf8_lossy(&out.stdout), &shells),
+        |out| in_front(&String::from_utf8_lossy(&out.stdout), shells),
     )
 }
 
@@ -182,7 +216,12 @@ impl Session {
         let thread = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let input = thread.channel();
         thread.spawn();
-        SHELLS.with_borrow_mut(|all| all.push(shell_id));
+        SHELLS.with_borrow_mut(|all| {
+            all.push(Running {
+                shell: shell_id,
+                agreed: None,
+            });
+        });
         let name = shell.rsplit('/').next().unwrap_or(shell);
         Ok(Session {
             term,
@@ -237,7 +276,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         // The list is gone already when the app ends.
-        let _ = SHELLS.try_with(|all| all.borrow_mut().retain(|id| *id != self.shell));
+        let _ = SHELLS.try_with(|all| all.borrow_mut().retain(|s| s.shell != self.shell));
         // The thread hangs up on the shell as it ends.
         let _ = self.input.send(Msg::Shutdown);
     }
@@ -246,7 +285,6 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn text(s: &Session) -> String {
         let term = s.term.lock();
@@ -300,7 +338,8 @@ mod tests {
             ps.unwrap().status.success()
         };
         assert!(runs());
-        assert_eq!(running(), Vec::<String>::new());
+        // The shell may still be taking the terminal back.
+        assert!(until(|| running().is_empty()));
         s.send(&b"sleep 60\r"[..]);
         assert!(until(|| running() == ["sleep"]));
         drop(s);

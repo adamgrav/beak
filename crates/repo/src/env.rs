@@ -1,12 +1,14 @@
 //! The environment that Git runs in. The Finder and the Dock start apps with hardly any, where
 //! hooks and credential helpers would not find their programs, so that of a login shell is used.
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
+
+use crate::run::Place;
 
 const MARK: &[u8] = b"--environment--";
 /// A shell may wait for something that never comes.
@@ -25,7 +27,24 @@ pub fn adopt(shell: String) {
 }
 
 pub(crate) fn apply(command: &mut Command) -> &mut Command {
-    command.envs(VARS.iter().map(|(name, value)| (name, value)))
+    let vars = if Place::here().hasty {
+        LazyLock::get(&VARS)
+    } else {
+        Some(&*VARS)
+    };
+    let vars = vars.into_iter().flatten();
+    command.envs(vars.map(|(name, value)| (name, value)))
+}
+
+/// Does `f`, which a window waits for, without first waiting to be told of the environment. If
+/// that fails, it may be for want of it, so that `f` is done again with it.
+pub fn hastily<T>(f: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    if SHELL.get().is_none() || LazyLock::get(&VARS).is_some() {
+        return f();
+    }
+    let mut place = Place::here();
+    place.hasty = true;
+    place.with(&f).or_else(|_| f())
 }
 
 fn ask(shell: &str) -> Option<Vec<(OsString, OsString)>> {

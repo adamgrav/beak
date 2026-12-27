@@ -1,0 +1,5 @@
+- A changed file that can't be read no longer hides everything else, and one larger than 50 MB is not read at all.
+- Beak asks before it stages files that still have conflict markers in them.
+- Closing a window or quitting asks first if programs run in its terminals.
+- Git can be stopped when a hook, or a prompt that nobody sees, keeps it from finishing.
+- Opened from the Dock, Beak uses your own Git for everything, not only for some of it.

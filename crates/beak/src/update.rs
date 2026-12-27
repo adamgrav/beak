@@ -435,6 +435,7 @@ impl State {
             return;
         };
         set(Phase::Restarting);
+        terminal::agree(None);
         let teller = teller(waker);
         // Any window may still ask about something, and be told not to go on.
         handle.request_quit_then(QuitReason::Update, move |yes| {

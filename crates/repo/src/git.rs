@@ -1,5 +1,5 @@
 //! What the viewers ask Git to do, and the history it keeps.
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -29,16 +29,7 @@ fn finish(command: &mut Command, input: &[u8]) -> io::Result<()> {
 
 /// Runs `command` with `input`, and returns what it writes.
 fn finish_with(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let input = input.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output()?;
-    let written = writer.join().expect("writer thread");
+    let (out, written) = crate::run::run(command, input)?;
     if out.status.success() {
         return written.map(|()| out.stdout);
     }
@@ -594,18 +585,10 @@ pub fn ignores_all(root: &Path, paths: &[String]) -> io::Result<bool> {
 
 /// Those of `paths` that Git ignores.
 pub fn ignored(root: &Path, paths: &[String]) -> io::Result<Vec<String>> {
-    let mut child = git(root)
-        .args(["check-ignore", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let input = paths.join("\0").into_bytes();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output()?;
+    let mut ask = git(root);
+    ask.args(["check-ignore", "-z", "--stdin"]);
     // Git may refuse a path and stop reading; it has not ignored them all then.
-    let _ = writer.join().expect("writer thread");
+    let (out, _) = crate::run::run(&mut ask, paths.join("\0").as_bytes())?;
     let ignored = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
     Ok(ignored
         .map(|p| String::from_utf8_lossy(p).into_owned())

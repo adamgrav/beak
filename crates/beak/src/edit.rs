@@ -12,7 +12,7 @@ use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
-use crate::{State, blocks, icons, panes};
+use crate::{State, blocks, icons, panes, terminal};
 
 /// The text of every file that was opened for editing, wherever it is edited.
 #[derive(Default)]
@@ -40,6 +40,12 @@ pub enum Ask {
     Changed(Vec<String>, Then),
     /// This would throw away changes for good.
     Discard(Op),
+    /// The first of these have conflict markers in them, and all were to be staged.
+    Markers(Vec<String>, Vec<String>),
+    /// Going on has to wait for Git, which takes long.
+    Busy(Then),
+    /// Going on would end these programs in terminals.
+    Ends(Vec<String>, Then),
     Replace(Replace),
     Notice(&'static str, String),
 }
@@ -169,6 +175,19 @@ impl State {
         if self.diff.start_edit(file, line, diff_options()) {
             self.focus_editor(tx);
         }
+    }
+
+    /// Asks before `then` ends programs in terminals, if there are any. Says whether it asked.
+    pub fn asks_to_end(&mut self, then: &Then) -> bool {
+        let programs = match then {
+            Then::Quit => terminal::to_end(None),
+            _ => self.terminals.to_end(),
+        };
+        if programs.is_empty() {
+            return false;
+        }
+        self.edits.ask = Some(Ask::Ends(programs, then.clone()));
+        true
     }
 
     pub fn focus_editor(&mut self, tx: &mut Tx) {
@@ -333,8 +352,9 @@ impl State {
         for path in paths {
             self.edits.drafts.remove(path);
         }
+        // The window may still stay.
+        self.refresh();
         if !leaves {
-            self.refresh();
             self.refill();
             self.reload();
         }
@@ -450,7 +470,13 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
         return layer;
     };
     let close = |s: &mut State, tx: &mut Tx| {
-        if let Some(Ask::Unsaved(_, Then::Quit) | Ask::Changed(_, Then::Quit)) = s.edits.ask.take()
+        let ask = s.edits.ask.take();
+        if let Some(
+            Ask::Unsaved(_, Then::Quit)
+            | Ask::Changed(_, Then::Quit)
+            | Ask::Busy(Then::Quit)
+            | Ask::Ends(_, Then::Quit),
+        ) = ask
         {
             tx.cancel_quit();
         }
@@ -536,6 +562,68 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 .on_press(move |s: &mut State, tx: &mut Tx| s.go_on(then.clone(), tx));
             let buttons = buttons.child(cancel().build(k)).child(go.build(k));
             ("Discard changes?", message.join("\n\n"), buttons)
+        }
+        Ask::Markers(marked, paths) => {
+            let stage = |label: &str, variant, paths: Vec<String>| {
+                button(label, variant).on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.go_on(Then::Run(Op::Stage(paths.clone())), tx);
+                })
+            };
+            let rest = paths.iter().filter(|p| !marked.contains(p));
+            let rest: Vec<String> = rest.cloned().collect();
+            let anyway = stage("Stage Anyway", ButtonVariant::Danger, paths.clone());
+            let others = (!rest.is_empty())
+                .then(|| stage("Stage the Others", ButtonVariant::Submit, rest).build(k));
+            let buttons = buttons
+                .child(anyway.build(k))
+                .child(row().grow(1.0))
+                .child(cancel().build(k))
+                .children(others);
+            let message = format!(
+                "Git takes a conflict for settled once its file is staged. These still have both \
+                 versions in them, between markers:\n{}",
+                some(marked)
+            );
+            ("Not resolved yet", message, buttons)
+        }
+        Ask::Busy(then) => {
+            let (doing, stops) = s.doing().unwrap_or_default();
+            let then = then.clone();
+            let stop = stops.then(|| {
+                button("Stop It", ButtonVariant::Danger)
+                    .on_press(move |s: &mut State, _: &mut Tx| s.stop_git(Some(then.clone())))
+                    .build(k)
+            });
+            let buttons = buttons
+                .children(stop)
+                .child(row().grow(1.0))
+                .child(cancel().build(k));
+            let mut message = format!("{doing}\nBeak goes on as soon as that is done.");
+            if stops {
+                message += " A hook or a prompt for a key may keep Git from it.";
+            }
+            ("Still working", message, buttons)
+        }
+        Ask::Ends(programs, then) => {
+            let (does, label) = match then {
+                Then::Quit => ("Quitting", "Quit Anyway"),
+                _ => ("Closing the window", "Close Anyway"),
+            };
+            let quits = matches!(then, Then::Quit);
+            let go =
+                button(label, ButtonVariant::Danger).on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.edits.ask = None;
+                    if quits {
+                        terminal::agree(None);
+                        tx.request_quit();
+                    } else {
+                        s.terminals.agree();
+                        s.close_window(tx);
+                    }
+                });
+            let buttons = buttons.child(cancel().build(k)).child(go.build(k));
+            let message = format!("{does} ends what runs in terminals:\n{}", some(programs));
+            ("Programs are running", message, buttons)
         }
         Ask::Replace(replace) => {
             let what = amount(replace.hits(), replace.files.len());
