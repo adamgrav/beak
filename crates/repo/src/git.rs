@@ -6,11 +6,11 @@ use std::process::{Command, Stdio};
 use crate::{Blobs, Change, Link, Status, change, env, git, output, output_of};
 
 /// Runs Git with `input`, and fails with what it says if it fails.
-fn run(root: &Path, args: &[&str], input: &[u8]) -> io::Result<()> {
+pub(crate) fn run(root: &Path, args: &[&str], input: &[u8]) -> io::Result<()> {
     finish(&mut command(root, args), input)
 }
 
-fn command(root: &Path, args: &[&str]) -> Command {
+pub(crate) fn command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -28,7 +28,7 @@ fn finish(command: &mut Command, input: &[u8]) -> io::Result<()> {
 }
 
 /// Runs `command` with `input`, and returns what it writes.
-fn finish_with(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn finish_with(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
     let (out, written) = crate::run::run(command, input)?;
     if out.status.success() {
         return written.map(|()| out.stdout);

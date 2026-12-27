@@ -2,6 +2,7 @@
 pub mod compare;
 pub mod env;
 pub mod git;
+pub mod merge;
 mod run;
 pub mod search;
 
@@ -66,6 +67,8 @@ pub struct Change {
     pub locked: Option<&'static str>,
     /// A number that is another one for other contents, or 0 if what it holds is not known.
     pub print: u64,
+    /// Whether we and they still have the file, if it is in conflict.
+    pub sides: Option<[bool; 2]>,
 }
 
 const NOT_TEXT: &str = "it is not UTF-8 text";
@@ -97,6 +100,8 @@ pub struct Snapshot {
     pub name: String,
     pub branch: String,
     pub link: Link,
+    /// What Git waits for someone to finish.
+    pub doing: Option<merge::Doing>,
     pub changes: Vec<Change>,
 }
 
@@ -197,6 +202,7 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
             git: false,
             branch: String::new(),
             link: Link::None,
+            doing: None,
             changes: Vec::new(),
         });
     }
@@ -207,6 +213,10 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
         ..
     } = status(&root)?;
 
+    let sides_of: BTreeMap<String, [bool; 2]> = entries
+        .iter()
+        .filter_map(|e| Some((e.path.clone(), e.sides?)))
+        .collect();
     struct Side {
         status: Status,
         staged: bool,
@@ -285,13 +295,17 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
             Some(Err(why)) => change(Vec::new()).unread(why),
         });
     }
+    for c in &mut changes {
+        c.sides = sides_of.get(&c.path).copied();
+    }
     changes.sort_by(|a, b| (!a.staged, &a.path).cmp(&(!b.staged, &b.path)));
     Ok(Snapshot {
-        name: name(&root),
-        root,
         git: true,
         branch,
         link,
+        doing: merge::doing(&root),
+        name: name(&root),
+        root,
         changes,
     })
 }
@@ -336,6 +350,7 @@ fn change(
         pictures,
         locked,
         print,
+        sides: None,
     }
 }
 
@@ -820,6 +835,8 @@ struct Entry {
     staged: Option<Status>,
     /// From what is staged to the working tree.
     unstaged: Option<Status>,
+    /// Whether we and they still have it, if it is in conflict.
+    sides: Option<[bool; 2]>,
 }
 
 struct Head {
@@ -895,6 +912,7 @@ fn parse(out: &[u8]) -> Head {
                 },
                 staged,
                 unstaged,
+                sides: None,
             },
             "2" => Entry {
                 path: path(8),
@@ -902,6 +920,7 @@ fn parse(out: &[u8]) -> Head {
                 status: Some(Status::Renamed),
                 staged,
                 unstaged,
+                sides: None,
             },
             "u" => Entry {
                 path: path(9),
@@ -909,6 +928,13 @@ fn parse(out: &[u8]) -> Head {
                 status: Some(Status::Modified),
                 staged: None,
                 unstaged: Some(Status::Conflicted),
+                // Of these, "AU" is one that only we have, and "UD" one that they deleted.
+                sides: Some(match &rest[..2.min(rest.len())] {
+                    "DD" => [false, false],
+                    "AU" | "UD" => [true, false],
+                    "UA" | "DU" => [false, true],
+                    _ => [true, true],
+                }),
             },
             "?" => Entry {
                 path: rest.to_owned(),
@@ -916,6 +942,7 @@ fn parse(out: &[u8]) -> Head {
                 status: Some(Status::Untracked),
                 staged: None,
                 unstaged: Some(Status::Untracked),
+                sides: None,
             },
             _ => continue,
         });

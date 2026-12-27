@@ -1,3 +1,4 @@
+- Conflicts can be resolved in Beak: keep ours, theirs or both, then continue the merge or rebase, or abort it.
 - "Compare with Branch…" shows all work since the branch parted from another one, committed or not, and follows it as it changes.
 - Files in a diff can be marked as reviewed with the tick in their header. The mark goes when the change is no longer the one you saw.
 - Review notes can be sent to a coding agent in the terminal, with "Send Notes" in the sidebar or Cmd-Option-J.

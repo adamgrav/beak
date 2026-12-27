@@ -16,7 +16,7 @@ use crate::edit::{Ask, Then};
 use crate::sidebar::{CHEVRON, GAP, INDENT, PADDING, ROW_H, badge, mark, reviewed, style};
 use crate::theme::{self, BG, MODIFIED, MUTED, PANEL, SEPARATOR, TEXT, hex};
 use crate::work::{Op, Sync, diffs};
-use crate::{State, compare, graph, history, icons, review};
+use crate::{State, compare, conflicts, graph, history, icons, review};
 
 /// A row of the tree of changes.
 struct Node {
@@ -188,13 +188,19 @@ impl State {
     }
 
     /// Shows the diff of the row `id`, if that is a file.
-    fn show_change(&mut self, id: &str, keep: bool, tx: &mut Tx) {
+    pub fn show_change(&mut self, id: &str, keep: bool, tx: &mut Tx) {
         let node = self.source.tree.get(id);
         if let Some(n) = node.filter(|n| matches!(n.kind, Kind::File(_))) {
             let view = View {
                 commit: None,
                 file: Some((n.staged, n.path.clone())),
             };
+            let mut changes = self.snapshot.changes.iter();
+            let conflict = changes.find(|c| c.path == n.path && c.status == Status::Conflicted);
+            let conflict = conflict.cloned();
+            if conflict.is_some_and(|c| self.open_conflict(&c, keep, tx)) {
+                return;
+            }
             self.show_diff(view, keep, tx);
         }
     }
@@ -326,7 +332,7 @@ impl State {
                 ..
             }
         );
-        !pushed && !self.graph.log.is_empty()
+        !pushed && !self.graph.log.is_empty() && self.snapshot.doing.is_none()
     }
 
     /// Puts the message of the last commit in the field, to change that commit.
@@ -760,6 +766,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         .key("top")
         .w_full()
         .h_full()
+        .children(conflicts::banner(s, k))
         .child(message(s, k))
         .children((s.trouble.is_some() || s.snapshot.changes.is_empty()).then_some(why))
         .children(s.trouble.is_some().then(|| {
@@ -980,6 +987,7 @@ mod tests {
             pictures: [None, None],
             locked: None,
             print: 1,
+            sides: None,
         }
     }
 

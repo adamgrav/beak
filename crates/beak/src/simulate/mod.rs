@@ -1,6 +1,7 @@
 //! Tear uses whole windows without a screen, in ways that nobody would think of, and checks after
 //! every step that no text was lost. `just simulate` starts it.
 mod changes;
+mod conflicts;
 mod layout;
 mod tabs;
 mod tree;
@@ -109,6 +110,7 @@ fn serve() -> std::io::Result<()> {
         test::<changes::Changes>(),
         test::<layout::Layout>(),
         test::<tree::Tree>(),
+        test::<conflicts::Conflicts>(),
     ])
 }
 
@@ -262,6 +264,12 @@ pub enum Button {
     /// Stages files with conflict markers in them, or only the others.
     StageAnyway,
     StageOthers,
+    /// Calls off a merge.
+    Abort,
+    KeepFile,
+    DeleteFile,
+    KeepOurs,
+    KeepTheirs,
 }
 
 impl Button {
@@ -279,6 +287,11 @@ impl Button {
             Button::StopIt => "Stop It",
             Button::StageAnyway => "Stage Anyway",
             Button::StageOthers => "Stage the Others",
+            Button::Abort => "Abort",
+            Button::KeepFile => "Keep the File",
+            Button::DeleteFile => "Delete the File",
+            Button::KeepOurs => "Keep Ours",
+            Button::KeepTheirs => "Keep Theirs",
         }
     }
 
@@ -309,6 +322,15 @@ fn asked(s: &State) -> Option<(Vec<String>, Vec<Button>)> {
             let others = (marked.len() < all.len()).then_some(Button::StageOthers);
             let buttons = [Button::StageAnyway, Button::Cancel].into_iter();
             (Vec::new(), buttons.chain(others).collect())
+        }
+        Ask::Abort(_) => (Vec::new(), vec![Button::Abort, Button::Cancel]),
+        Ask::Version(_, sides) => {
+            let choices = match sides {
+                [true, true] => vec![Button::KeepOurs, Button::KeepTheirs, Button::Cancel],
+                [false, false] => vec![Button::DeleteFile, Button::Cancel],
+                _ => vec![Button::KeepFile, Button::DeleteFile, Button::Cancel],
+            };
+            (Vec::new(), choices)
         }
         _ => (Vec::new(), vec![Button::Ok]),
     })

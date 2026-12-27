@@ -16,8 +16,8 @@ use crate::find::{self, Marks};
 use crate::table::difference;
 use crate::theme::{self, MUTED, hex};
 use crate::{
-    Screen, State, cells, gutter, history, install, lang, live, markdown, outline, panes, pictures,
-    settings,
+    Screen, State, cells, conflicts, gutter, history, install, lang, live, markdown, outline,
+    panes, pictures, settings,
 };
 
 pub struct Buffer {
@@ -579,8 +579,11 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
     let id = b.id;
     // What there is one of goes with the one that is in use.
     let in_use = p.id == s.buffers.id;
+    let conflicts = s.conflicts_in(b);
     // Only made when it shows: a long text takes a while.
     let code = || {
+        let (lines, mut gutter) = conflicts::fills(b, &conflicts);
+        gutter.extend(gutter::fills(b));
         CodeEditor::new(&b.edit)
             .caret_blink(s.caret.blinks())
             .label(shown(&b.path).to_owned())
@@ -594,7 +597,8 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
             .multi_caret_click(MultiCaretClick::Alt)
             .text_highlights(p.marks.highlights(b.edit.range(), k))
             .cache_key(b.key())
-            .gutter_line_fills(gutter::fills(b))
+            .line_fills(lines)
+            .gutter_line_fills(gutter)
             // Without this, the key would leave the text as well.
             .on_key(|s: &mut State, ev, _: &mut Tx| {
                 ev.key == Key::Escape && s.peek.take().is_some()
@@ -619,6 +623,13 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
                     .color(hex(MUTED)),
             ),
         );
+    }
+    // Its buttons are for the tab in use.
+    let settle = in_use.then(|| conflicts::bar(s, b, &conflicts, width, k));
+    if let Some(bar) = settle.flatten() {
+        height -= conflicts::BAR_H;
+        top += conflicts::BAR_H;
+        out = out.child(bar);
     }
     let blame = history::blame_bar(s, p, b, k);
     if blame.is_some() {

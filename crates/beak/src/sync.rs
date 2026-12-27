@@ -184,6 +184,9 @@ impl State {
                 Op::Copy(..) => "Couldn\u{2019}t copy everything",
                 Op::Switch(..) => "Couldn\u{2019}t switch branches",
                 Op::Branch(_) => "Couldn\u{2019}t make the branch",
+                Op::Take(..) => "Couldn\u{2019}t take that version",
+                Op::Continue(_) => "Couldn\u{2019}t continue",
+                Op::Abort(_) => "Couldn\u{2019}t abort",
                 Op::FastForward => "Couldn\u{2019}t pull",
                 Op::Replace(_) => "Couldn\u{2019}t replace",
                 Op::Restore(_) => "Couldn\u{2019}t undo everything",
@@ -466,6 +469,7 @@ mod tests {
             pictures: [None, None],
             locked: None,
             print: 1,
+            sides: None,
         };
         let got = statuses(&[
             change("new", true, Status::Added),

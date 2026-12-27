@@ -4,8 +4,7 @@ Bug reports are welcome. Say what you did, what happened and what you expected, 
 macOS, and a small file or repository that shows it if you can.
 
 For anything larger than a small fix, open an issue first, so that no work goes to waste on something
-that doesn't fit. Beak stays small: language servers, extensions and tools for merge conflicts are not
-planned.
+that doesn't fit. Beak stays small: language servers and extensions are not planned.
 
 For a pull request:
 

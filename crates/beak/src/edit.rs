@@ -2,7 +2,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use repo::{SaveError, Snapshot};
+use repo::merge::Doing;
+use repo::{SaveError, Snapshot, Status};
 use rune::{Cursor, El, Icon, Tx, col, icon, row, text};
 use rune_kit::diff::{DiffEdit, DiffRowKind, FileStatus, Side};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
@@ -12,7 +13,7 @@ use crate::files::{is_untitled, shown};
 use crate::replace::{Replace, amount};
 use crate::theme::{ADDED, BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::work::{Op, diff_options};
-use crate::{State, blocks, icons, panes, terminal};
+use crate::{State, blocks, conflicts, icons, panes, terminal};
 
 /// The text of every file that was opened for editing, wherever it is edited.
 #[derive(Default)]
@@ -42,6 +43,10 @@ pub enum Ask {
     Discard(Op),
     /// The first of these have conflict markers in them, and all were to be staged.
     Markers(Vec<String>, Vec<String>),
+    /// The file at this path is in conflict as a whole. We and they may still have it.
+    Version(String, [bool; 2]),
+    /// This would throw away what was resolved so far.
+    Abort(Doing),
     /// Going on has to wait for Git, which takes long.
     Busy(Then),
     /// Going on would end these programs in terminals.
@@ -425,6 +430,23 @@ pub fn controls(s: &State, file: usize, k: &Kit) -> Vec<El> {
                 .child(text("Save").font(k.ty.ui).color(hex(TEXT))),
         );
     }
+    let is_live = s.is_live(file);
+    let whole = s
+        .change(file)
+        .filter(|c| is_live && c.status == Status::Conflicted);
+    if whole.is_some_and(|c| c.binary || c.sides != Some([true, true])) {
+        let target = path.to_owned();
+        out.push(
+            button("version", format!("Choose a version of {path}"))
+                .px(8.0)
+                .on_press(move |s: &mut State, _: &mut Tx| s.choose_version(&target))
+                .child(
+                    text("Choose a Version\u{2026}")
+                        .font(k.ty.ui)
+                        .color(hex(TEXT)),
+                ),
+        );
+    }
     if s.can_review(file) {
         let on = s.is_reviewed(file);
         let label = if on {
@@ -522,6 +544,9 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 Then::Quit => "Quitting would lose your edits to:",
                 Then::Run(Op::Trash(_)) => "In the Trash, your edits to these would be missing:",
                 Then::Run(Op::Switch(..)) => "Save or discard these before switching branches:",
+                Then::Run(Op::Take(..) | Op::Continue(_) | Op::Abort(_)) => {
+                    "Save or discard these first:"
+                }
                 Then::Run(_) => "The commit would not have your unsaved edits to:",
             };
             let without = if let Then::Run(Op::Commit(..)) = then {
@@ -600,6 +625,44 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 some(marked)
             );
             ("Not resolved yet", message, buttons)
+        }
+        Ask::Version(path, sides) => {
+            let (message, takes) = conflicts::versions(path, *sides, s.snapshot.doing);
+            let takes = takes.into_iter().map(|(label, ours)| {
+                let path = path.clone();
+                let go = move |s: &mut State, tx: &mut Tx| {
+                    s.edits.ask = None;
+                    let then = Then::Run(Op::Take(path.clone(), ours));
+                    s.leave(vec![path.clone()], then, tx);
+                };
+                let variant = if label.starts_with("Delete") {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                };
+                button(label, variant).on_press(go).build(k)
+            });
+            let buttons = buttons
+                .child(cancel().build(k))
+                .child(row().grow(1.0))
+                .children(takes);
+            ("Which version?", message, buttons)
+        }
+        Ask::Abort(doing) => {
+            let doing = *doing;
+            let go = button("Abort", ButtonVariant::Danger).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.edits.ask = None;
+                    let unsaved = s.edits.unsaved().map(str::to_owned).collect();
+                    s.leave(unsaved, Then::Run(Op::Abort(doing)), tx);
+                },
+            );
+            let buttons = buttons.child(cancel().build(k)).child(go.build(k));
+            let message = format!(
+                "Git goes back to how things were before the {}. What you resolved so far is lost.",
+                doing.name().to_lowercase()
+            );
+            ("Abort?", message, buttons)
         }
         Ask::Busy(then) => {
             let (doing, stops) = s.doing().unwrap_or_default();

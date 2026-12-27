@@ -21,7 +21,7 @@ A small, native code editor for macOS, built around reading diffs. It is written
 
 The [manual](docs/manual.md) has all keys and the details, limits included.
 
-There are no language servers, extensions or tools for merge conflicts, and only a dark theme.
+There are no language servers or extensions, and only a dark theme.
 
 ## Installing
 

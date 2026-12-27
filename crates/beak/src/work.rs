@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use repo::git::Commit;
+use repo::merge::Doing;
 use repo::{Change, Compare, Listing, Paths, SaveError, Snapshot, Status, Stop};
 use rune::Waker;
 use rune_fs_watch::{RecursiveMode, Watcher};
@@ -59,6 +60,12 @@ pub enum Op {
     Switch(String, Option<String>),
     /// Makes a branch and checks it out.
     Branch(String),
+    /// Settles the conflict in a file with our version of all of it, or else theirs.
+    Take(String, bool),
+    /// Finishes what Git is in the middle of.
+    Continue(Doing),
+    /// Goes back to how it was before that.
+    Abort(Doing),
     /// Stages the files first, if any.
     Commit(String, Vec<String>),
     /// Gives the last commit this message, and what is staged as well, if it still is this one.
@@ -78,6 +85,9 @@ impl Op {
             Op::Commit(..) | Op::Amend(..) => ("Committing\u{2026}", true),
             Op::Switch(..) | Op::Branch(_) => ("Switching branches\u{2026}", true),
             Op::FastForward => ("Pulling\u{2026}", true),
+            Op::Take(..) => ("Resolving\u{2026}", true),
+            Op::Continue(_) => ("Continuing\u{2026}", true),
+            Op::Abort(_) => ("Aborting\u{2026}", true),
             Op::Rewrite { .. } => ("Discarding\u{2026}", false),
             Op::Trash(_) => ("Moving to the Trash\u{2026}", false),
             Op::Copy(..) => ("Copying\u{2026}", false),
@@ -105,6 +115,9 @@ impl Op {
             },
             Op::Switch(name, remote) => repo::git::switch(root, name, remote.as_deref()),
             Op::Branch(name) => repo::git::create_branch(root, name),
+            Op::Take(path, ours) => repo::merge::take(root, path, *ours),
+            Op::Continue(doing) => repo::merge::go_on(root, *doing),
+            Op::Abort(doing) => repo::merge::abort(root, *doing),
             Op::Trash(paths) => repo::git::trash(root, paths),
             Op::Copy(from, folder) => return entries::copy_all(root, from, folder),
             Op::FastForward => repo::git::fast_forward(root),
@@ -485,7 +498,11 @@ fn state_of_git(path: &Path) -> bool {
     name.split('/').any(|part| part == "refs")
         || matches!(
             name.rsplit('/').next(),
-            Some("HEAD" | "index" | "packed-refs" | "MERGE_HEAD" | "config" | "exclude")
+            Some(
+                "HEAD" | "index" | "packed-refs" | "config" | "exclude"
+                // What it is in the middle of.
+                | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "rebase-merge" | "rebase-apply"
+            )
         ) && !name.contains("logs/")
 }
 
@@ -531,6 +548,9 @@ mod tests {
             "packed-refs",
             "worktrees/a/HEAD",
             "refs/remotes/origin/main",
+            "MERGE_HEAD",
+            "rebase-merge",
+            "worktrees/a/CHERRY_PICK_HEAD",
         ] {
             assert!(state_of_git(Path::new(yes)), "{yes}");
         }
@@ -538,6 +558,7 @@ mod tests {
             "index.lock",
             "objects/ab/cdef",
             "logs/HEAD",
+            "rebase-merge/done",
             "FETCH_HEAD",
             "COMMIT_EDITMSG",
         ] {

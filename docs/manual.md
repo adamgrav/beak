@@ -196,6 +196,21 @@ checkboxes that changed marked. Source shows their lines again.
   conflict markers in it.
 - A file that can't be read, or is larger than 50 MB, is listed without its text.
 
+### Conflicts
+
+When a merge, rebase, cherry-pick or revert stops at conflicts, the sidebar says so, with links to continue
+once all are resolved and to abort. Click a file with conflicts to open it at the first one: ours is
+marked in blue, theirs in green, each with the name that Git gives it. The bar above the file keeps ours,
+theirs or both, ours first, and goes on to the next. You can also edit the text yourself, and undo.
+
+When none are left, "Mark as Resolved" saves and stages the file.
+
+- A file that one side deleted, or that isn't text, has no such places. "Choose a Version…" in the header of
+  its diff takes one side's version whole.
+- In a rebase, ours is the branch that your commits go on top of, and theirs is your commit.
+- Continuing takes the message that Git has ready. To write your own for a merge, commit as usual.
+- Going to the next or previous change goes from conflict to conflict in such a file.
+
 The buttons beside Commits, and the Git menu, fetch, pull and push. They count the commits to pull,
 as of the last fetch, and to push. A branch that is on no remote yet can be published, to `origin` if
 there is one.

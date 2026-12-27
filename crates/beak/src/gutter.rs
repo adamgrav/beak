@@ -156,6 +156,9 @@ impl State {
             self.step_in_changes(forward, tx);
             return;
         }
+        if self.step_conflict(forward, tx) {
+            return;
+        }
         let view = self.buffers.view.get();
         let Some(b) = self.buffers.current_mut().filter(|b| b.shown == As::Source) else {
             return;
