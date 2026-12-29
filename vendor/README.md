@@ -16,6 +16,8 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `mac/metal_mac.m` draws text using the same smoothing weights as AppKit. Monochrome masks vary by luminance. Color emoji keep one shape across text colors. Labels aligned on their cap height use the original outlines. The renderer also shares a conversion table for eight-bit sRGB.
 - The input pass in `paint_text.blood` and `gpu/paint_rect.blood` omits marks that cannot affect hit testing.
 - `mac/shell_mac.m`, `ui_host_abi.h`, `window/core.blood`, `step.blood` and `view.blood` preserve the modifiers of a typed character and distinguish it from a commit made by an input method. This matters when a terminal program asks for the Kitty keyboard protocol.
+- `gpu/encode.blood` skips overlap checks that cannot raise a glyph's layer. It groups nearby bounds on the same row when they share a layer and rank and fit inside its height.
+- `mac/metal_mac.m` also keeps the glyphs and positions of repeated Core Text lines, including truncated labels. Each renderer can use up to 2 MiB for these arrays. A line with over 4096 glyphs or 256 runs goes through Core Text as before. Changes to scale, face or binding clear the retained data.
 
 ## Checking the changes
 

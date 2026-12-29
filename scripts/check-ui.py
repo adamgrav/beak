@@ -39,13 +39,17 @@ def verify(checkout, raw):
                 raise SystemExit(f'Unexpected upstream file for {path}')
             dest.write_bytes(new)
 
-        tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction']
+        tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction',
+                 'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi']
         if not raw:
             check_weighted_letters(work)
         env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))
         failed = []
+        if not raw:
+            tests.append('gpu/encode')
         for name in tests:
-            result = subprocess.run(['blood', 'test', f'pkg/ui/{name}_tests.blood'], cwd=work, env=env)
+            test = f'pkg/ui/{name}.blood' if name == 'gpu/encode' else f'pkg/ui/{name}_tests.blood'
+            result = subprocess.run(['blood', 'test', test], cwd=work, env=env)
             if result.returncode:
                 failed.append(name)
         if failed:
