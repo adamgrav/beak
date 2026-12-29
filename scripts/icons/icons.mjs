@@ -86,6 +86,8 @@ const taken = (name, symbol) => {
   console.log(`${name} stays as it is: compare it with ${symbol.id}`);
   return now.find((i) => i.name === name);
 };
+// The horizontal arrows are rotations of the same symbol as ExpandUp.
+for (const name of ['ExpandLeft', 'ExpandRight']) turned(name, 'Expand', status('expand'));
 const icons16 = [
   ...own,
   taken('TreeChevron', chevron),

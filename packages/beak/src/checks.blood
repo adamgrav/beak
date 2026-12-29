@@ -1,0 +1,90 @@
+/// Which files of the diff were looked through already: marks on what changed in them, and what the
+/// marks do to the page.
+namespace beak
+
+/// Whether `file` of the diff can be marked: not while it has unsaved text in the working tree, or
+/// if what it holds could not be read or has no fingerprint.
+pub fn Window.can_review(s: Window, file: u64) -> bool {
+    let .Some(c) = s.change(file) else { return false }
+    if !repo.can_mark(c) { return false }
+    !(s.is_live(file) && s.edits.is_unsaved(c.path))
+}
+
+/// Whether `file` of the diff is marked. Unsaved text was not there when it was.
+pub fn Window.is_reviewed(s: Window, file: u64) -> bool {
+    s.can_review(file) && s.change(file) is .Some(c) && s.reviewed.has(c)
+}
+
+/// The next file of the diff without a mark at or after `from`, wrapping around, or none if all
+/// are marked. Without `from`, it starts at the first file.
+pub fn Window.next_unreviewed(s: Window, from: Option<u64>) -> Option<u64> {
+    let changes = s.viewed_changes()
+    let count = changes.len
+    if count == 0 { return .None }
+    let start = match from { .Some(i) if i + 1 < count => i + 1, _ => 0u64 }
+    for step in 0..count {
+        let i = (start + step) % count
+        if !s.reviewed.has(changes[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Window.go_to_unreviewed(mut s: Window, mut tx: Tx) needs { Machine } {
+    let at: Option<u64> = if s.changes.places.is_empty() { .None } else { .Some(s.changes.places[0]) }
+    let .Some(i) = s.next_unreviewed(at) else { return }
+    let c = s.viewed_changes()[i]
+    let tab = DiffTab.of(s.changes.of, Side { path: c.path.clone(), staged: c.staged })
+    s.open_diff(move tab, false, mut tx)
+}
+
+/// Marks `file` of the diff as reviewed, or takes the mark away. Reads the marks again first, keeps
+/// the change in the state folder, and folds the marked file on the page with all files.
+pub fn Window.toggle_reviewed(mut s: Window, file: u64, mut tx: Tx) needs { Machine } {
+    if !s.can_review(file) { return }
+    let on = !s.is_reviewed(file)
+    let print = match s.change(file) {
+        .Some(c) => c.print
+        .None => return
+    }
+    let root = s.edits.root.clone()
+    if s.dirs.state is .Some(state) { let state = state.clone(); s.reviewed.read(state, root) }
+    s.reviewed.set(print, on, repo.now_ms())
+    s.save_reviewed()
+    if !s.one_file() { s.fold_reviewed() } else if on { s.go_to_unreviewed(mut tx) }
+}
+
+/// Reads the marks of the repository into the window, which another window may have changed.
+pub fn Window.read_reviewed(mut s: Window) needs { Machine } {
+    if !s.edits.git { return }
+    let .Some(state) = s.dirs.state else { return }
+    let state = state.clone()
+    let root = s.edits.root.clone()
+    s.reviewed.read(state, root)
+}
+
+/// Writes the marks of the repository into the state folder, or removes its file when there are
+/// none.
+pub fn Window.save_reviewed(mut s: Window) needs { Machine } {
+    let .Some(state) = s.dirs.state else { return }
+    let state = state.clone()
+    let root = s.edits.root.clone()
+    if (try s.reviewed.save(state, root)) is .Err(why) {
+        s.notice("Couldn’t keep the mark", why.text)
+    }
+}
+
+/// Change only folds whose mark changed. If a reviewed file was expanded
+/// by hand the next Git refresh must leave it open.
+pub fn Window.fold_reviewed(mut s: Window) {
+    let was = std.mem.replace(mut s.changes.review_folds, std.Map.new())
+    let n = std.num.min(s.changes.files.len(), s.changes.d.rows.files.len())
+    for i in 0..n {
+        let key = s.changes.d.rows.files[i].key.clone()
+        let on = !s.one_file() && s.is_reviewed(i)
+        if on != was.contains(key) || s.one_file() && s.changes.d.rows.files[i].collapsed {
+            if s.changes.d.editing.file == .Some(i.to_u32()) { s.stop_diff_edit() }
+            s.changes.d.rows.set_collapsed(s.changes.files, i.to_u32(), on)
+        }
+        if on { let _ = s.changes.review_folds.insert(key, true) }
+    }
+}
