@@ -2,12 +2,13 @@
 namespace beak
 
 @derive(Copy, Eq, Show)
-pub enum Deed { New, Rename, Duplicate, Trash, Reveal, Copy, CopyRelative, History }
+pub enum Deed { New, NewFolder, Rename, Duplicate, Trash, Reveal, Copy, CopyRelative, History }
 
 /// The menu of a row, with `None` between its groups.
 priv fn row_choices() -> Vec<(Option<Deed>, str, str)> {
     [
         (.Some(.New), "New File…", "")
+        (.Some(.NewFolder), "New Folder…", "")
         (.None, "", "")
         (.Some(.Rename), "Rename…", "enter")
         (.Some(.Duplicate), "Duplicate", "")
@@ -27,9 +28,9 @@ pub fn Window.tree_menu(s: Window, id: str, mut tx: Tx) {
     let deeds: Vec<Option<Deed>> = []
     for (deed, title, keys) in row_choices() {
         let fits = match deed {
-            .None | .Some(.New | .Reveal | .Copy) => true
+            .None | .Some(.New | .NewFolder | .Reveal | .Copy) => true
             .Some(.Duplicate) => !folder && !id.is_empty()
-            .Some(.History) => !folder && !id.is_empty() && s.edits.git
+            .Some(.History) => !folder && !id.is_empty() && s.edits.git && !s.ignored.holds(id)
             _ => !id.is_empty()
         }
         // No two lines in a row.
@@ -54,16 +55,18 @@ pub fn Window.on_file(mut s: Window, deed: Deed, path: str, mut tx: Tx) needs { 
     if is_untitled(path) { return }
     if deed is .Rename {
         // That needs its place in the tree.
-        if s.ask_owner(.Tab { act: .File { what: deed }, path: path.clone() }, mut tx) || !s.lists(path) { return }
+        if s.ask_owner(.Tab { act: .File { what: deed }, path: path.clone() }, mut tx) || (!s.lists(path) && !s.ignored.holds(path)) { return }
         s.sidebar_open = true
         s.show(.Files, mut tx)
+        s.show_entry(path, true, mut tx)
+        return
     }
     s.on_deed(deed, path, mut tx)
 }
 
 pub fn Window.on_deed(mut s: Window, deed: Deed, id: str, mut tx: Tx) needs { Machine } {
     match deed {
-        .New => { let folder = s.folder_of(id); s.name_file(folder, ""); tx.wish(.Focus { on: .Name }) }
+        .New | .NewFolder => { let folder = s.folder_of(id); s.name_file(folder, "", deed is .NewFolder); tx.wish(.Focus { on: .Name }) }
         .Rename => { s.start_rename(id); tx.wish(.Focus { on: .Name }) }
         .Duplicate => match (try duplicate(s.edits.root, id)) {
             .Ok(path) => {
@@ -81,7 +84,7 @@ pub fn Window.on_deed(mut s: Window, deed: Deed, id: str, mut tx: Tx) needs { Ma
         .Reveal => tx.wish(.Reveal { path: whole(s.edits.root, id) })
         .Copy => tx.wish(.Copy { text: if id.is_empty() { s.edits.root.clone() } else { whole(s.edits.root, id) } })
         .CopyRelative => tx.wish(.Copy { text: id.clone() })
-        .History => s.open_history(id, mut tx)
+        .History => if !s.ignored.holds(id) { s.open_history(id, mut tx) }
     }
 }
 

@@ -65,7 +65,7 @@ pub fn Window.has_changes_in(s: Window, path: str) -> bool {
 pub fn Window.answered(mut s: Window, move a: repo.Answer<Diff>, mut tx: Tx) needs { Machine } {
     match move a {
         .Fresh { fresh } => s.take_in(move fresh, mut tx)
-        .Touched => s.refresh()
+        .Touched => { s.refresh(); s.look_ignored(mut tx) }
         .Failed { why } => {
             s.loading = false
             s.source.trouble = .Some(why)
@@ -91,6 +91,7 @@ pub fn Window.answered(mut s: Window, move a: repo.Answer<Diff>, mut tx: Tx) nee
 /// Takes in what a question was answered with.
 pub fn Window.replied(mut s: Window, of: Matter, move r: repo.Reply<Diff>, mut tx: Tx) needs { Machine } {
     match move r {
+        .Expanded { serial, paths } => s.saw_ignored(serial, move paths, mut tx)
         .Found { found } => s.search_found(found)
         .Branches { branches } => s.list_branches(branches, mut tx)
         .Worktrees { worktrees } => s.list_worktrees(worktrees, mut tx)
@@ -191,7 +192,8 @@ fn Window.take_in(mut s: Window, move fresh: repo.Fresh<Diff>, mut tx: Tx) needs
     s.source.trouble = .None
     let changed = snapshot.changes != s.snapshot.changes
     let marks = changed || !s.edits.git
-    let listed = files != s.paths || listing.folders != s.folders
+    let ignored = s.ignored.hold(listing.ignored)
+    let listed = ignored || files != s.paths || listing.folders != s.folders
     s.folders = listing.folders
     s.snapshot = snapshot
     s.source.message.hint = "Message for ${s.snapshot.branch}"
@@ -213,6 +215,10 @@ fn Window.take_in(mut s: Window, move fresh: repo.Fresh<Diff>, mut tx: Tx) needs
     }
     if (changed || s.stale) && s.changes.of is .None { s.fill_diff() }
     if listed { s.list_files(move files) }
+    if ignored && s.pane.path() is .Some(path) && s.ignored.holds(path) && !s.explorer.contains(path) {
+        s.ignored.reveal = .Some(path.clone())
+    }
+    s.look_ignored(mut tx)
     // Without Git, nothing tells whether a file's text changed.
     if (changed || listed || !s.edits.git) && s.screen is .Search { s.start_search(mut tx) }
     s.count()

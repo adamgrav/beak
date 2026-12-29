@@ -1,0 +1,139 @@
+/// Git reports whole ignored directories. Read only the ones the user opens, on a worker.
+namespace beak
+
+/// What Git ignores, and what was read inside the ignored folders that are open.
+@derive(Eq)
+pub struct Ignored {
+    /// An older listing cannot reopen or reselect something after a more recent click.
+    serial: u64 = 0
+    reveal: Option<str> = .None
+    rename: bool = false
+    /// Of the folders only the outermost ones, as Git says it.
+    pub outer: repo.Paths = repo.Paths {}
+    /// What is in those that are open.
+    pub inside: repo.Paths = repo.Paths {}
+}
+
+/// Whether `path` is in a folder that `folders` holds, from the outside in.
+priv fn ignored_above(path: str, folders: [str]) -> bool {
+    let at: u64 = 0
+    while at < path.len {
+        let slash = std.bytes.find_byte(path, at, path.len, '/')
+        if slash == path.len { break }
+        let folder: view str = path[..slash]
+        if ignored_has(folders, folder) { return true }
+        at = slash + 1
+    }
+    false
+}
+
+/// Whether the sorted `sorted` holds `path`.
+priv fn ignored_has(sorted: [str], path: str) -> bool {
+    let (low, high): (u64, u64) = (0, sorted.len)
+    while low < high {
+        let mid = (low + high) / 2
+        match sorted[mid].cmp(path) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return true
+        }
+    }
+    false
+}
+
+/// Where what was at `path` is once `old` is `new`.
+priv fn ignored_move_paths(mut paths: repo.Paths, old: str, new: str) {
+    let moved = false
+    for i in 0..paths.files.len() {
+        if after_move(paths.files[i], old, new) is .Some(path) {
+            paths.files[i] = path
+            moved = true
+        }
+    }
+    for i in 0..paths.folders.len() {
+        if after_move(paths.folders[i], old, new) is .Some(path) {
+            paths.folders[i] = path
+            moved = true
+        }
+    }
+    if moved { paths.sort() }
+}
+
+/// Whether `path` is in a folder that Git ignores as a whole.
+pub fn Ignored.is_inside(i: Ignored, path: str) -> bool {
+    ignored_above(path, i.outer.folders.view_of())
+}
+
+/// Whether Git ignores `path`.
+pub fn Ignored.holds(i: Ignored, path: str) -> bool {
+    ignored_has(i.outer.files.view_of(), path)
+        || ignored_has(i.outer.folders.view_of(), path)
+        || i.is_inside(path)
+}
+
+/// Takes in what Git ignores now. Says whether that changed.
+pub fn Ignored.hold(mut i: Ignored, move outer: repo.Paths) -> bool {
+    let news = i.outer != outer
+    if news { i.outer = outer; i.inside = repo.Paths {} }
+    news
+}
+
+/// Has what is at or in `old`, which may be a folder, be called `new`.
+pub fn Ignored.moved(mut i: Ignored, old: str, new: str, is_folder: bool) {
+    // What left an ignored folder is only known once Git says what it is now.
+    if i.is_inside(old) && !i.is_inside(new) {
+        if is_folder {
+            i.outer.folders.push(old.clone())
+        } else {
+            i.outer.files.push(old.clone())
+        }
+    }
+    ignored_move_paths(mut i.outer, old, new)
+    ignored_move_paths(mut i.inside, old, new)
+}
+
+/// Show a path even if its parent is currently an unread ignored directory.
+fn Window.show_entry(mut s: Window, path: str, rename: bool, mut tx: Tx) {
+    s.ignored.reveal = .None
+    if !s.explorer.contains(path) && s.ignored.is_inside(path) {
+        s.ignored.reveal = .Some(path.clone())
+        s.ignored.rename = rename
+        s.look_ignored(mut tx)
+        return
+    }
+    if rename { s.start_rename(path); tx.wish(.Focus { on: .Name }) } else { s.reveal(path) }
+}
+
+/// A single job covers all the expanded rows, so opening another while this runs
+/// only supersedes work that is included in the replacement.
+fn Window.look_ignored(mut s: Window, mut tx: Tx) {
+    s.ignored.serial += 1
+    if s.ignored.outer.folders.is_empty() { s.ignored.reveal = .None; return }
+    let open = s.explorer.expanded()
+    if s.ignored.reveal is .Some(path) { open.push(folder_part(path).to_owned()) }
+    open.retain { path => s.ignored.holds(path) }
+    if open.is_empty() {
+        if !s.ignored.inside.files.is_empty() || !s.ignored.inside.folders.is_empty() {
+            s.ignored.inside = repo.Paths {}
+            let paths = std.mem.take(mut s.paths)
+            s.list_files(move paths)
+        }
+        return
+    }
+    open.sort_unstable()
+    open.dedup()
+    tx.wish(.Ask { question: .Expand { root: s.edits.root.clone(), folders: s.ignored.outer.folders.clone(), open, serial: s.ignored.serial } })
+}
+
+fn Window.saw_ignored(mut s: Window, serial: u64, move inside: repo.Paths, mut tx: Tx) {
+    if serial != s.ignored.serial { return }
+    if s.ignored.inside != inside {
+        s.ignored.inside = inside
+        let paths = std.mem.take(mut s.paths)
+        s.list_files(move paths)
+    }
+    if std.mem.take(mut s.ignored.reveal) is .Some(path) && s.explorer.contains(path) {
+        s.reveal(path)
+        if s.ignored.rename { s.start_rename(path); tx.wish(.Focus { on: .Name }) }
+    }
+}
