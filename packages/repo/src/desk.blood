@@ -24,7 +24,8 @@ pub struct Fresh<D> {
     pub snapshot: Snapshot
     /// One for each change.
     pub diffs: Vec<D>
-    pub files: Vec<str>
+    /// Every file and folder on disk, and what Git ignores.
+    pub listing: Listing
     pub log: Vec<Commit>
 }
 
@@ -98,6 +99,8 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
     // something writes to it.
     let rest_until = 0u64
     let next: Option<Ask> = .None
+    // What Git ignored when the repository was read last.
+    let known = Paths {}
     loop {
         let ask = match std.mem.take(mut next) {
             .Some(ask) => ask
@@ -112,7 +115,12 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
             .Run { op } => {
                 let done = desk.run(move op)
                 // The new state first, so that no one sees the old one as the outcome.
-                if !out.send(desk.read()) || !out.send(move done) { return }
+                let fresh = desk.read()
+                match ignored_of(fresh) {
+                    .Some(ignored) => known = ignored,
+                    .None => {}
+                }
+                if !out.send(move fresh) || !out.send(move done) { return }
                 reads = false
             }
             .Sync { sync } => {
@@ -145,7 +153,7 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
                     }
                     if std.sys.Clock.now() >= patience { break }
                 }
-                if !missed && !desk.matters(move paths) {
+                if !missed && !matters_with(desk, known, move paths) {
                     reads = false
                     if !out.send(.Touched) { return }
                 }
@@ -156,6 +164,10 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
         let fresh = desk.read()
         let end = std.sys.Clock.now()
         rest_until = end + std.num.min((end - start) * 4, REST_NS)
+        match ignored_of(fresh) {
+            .Some(ignored) => known = ignored,
+            .None => {}
+        }
         if !out.send(move fresh) { return }
     }
 }
@@ -174,10 +186,15 @@ fn synced<D>(root: str, sync: Sync) -> Answer<D> needs { std.sys.Process, Shell 
     .Synced { sync: sync.clone(), failed }
 }
 
+/// What Git ignored when `answer` read the repository, if it did.
+priv fn ignored_of<D>(answer: Answer<D>) -> Option<Paths> {
+    if answer is .Fresh { fresh } { .Some(fresh.listing.ignored.clone()) } else { .None }
+}
+
 priv fn reason(done: Result<(), Fault>) -> Option<str> { if done is .Err(e) { .Some(e.text.clone()) } else { .None } }
 
-/// Whether a change of `paths` may change what the window shows.
-fn Desk.matters(desk: Desk, move paths: Vec<str>) -> bool needs { std.sys.Process, Shell } {
+/// The files in `paths` under `root` that may show, or none when Git's own state changed.
+priv fn affected_files(desk: Desk, move paths: Vec<str>) -> Option<Vec<str>> {
     paths.sort()
     paths.dedup()
     let files: Vec<str> = []
@@ -187,13 +204,73 @@ fn Desk.matters(desk: Desk, move paths: Vec<str>) -> bool needs { std.sys.Proces
             if gits is .None { gits = within(path, dir) }
         }
         if gits is .Some(inside) {
-            if state_of_git(inside) { return true }
+            if state_of_git(inside) { return .None }
         } else if within(path, desk.root) is .Some(file) {
             if folder_name(file) != ".DS_Store" { files.push(file) }
         }
     }
+    .Some(files)
+}
+
+/// Whether a change of `paths` may change what the window shows.
+fn Desk.matters(desk: Desk, move paths: Vec<str>) -> bool needs { std.sys.Process, Shell } {
+    let .Some(files) = affected_files(desk, move paths) else { return true }
     if files.is_empty() { return false }
     !desk.git || !(ignores_all(desk.root, files) ?? false)
+}
+
+/// Whether a change of `paths` may change what the window shows, knowing what Git ignored when it
+/// was last read.
+priv fn matters_with(desk: Desk, known: Paths, move paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, Shell } {
+    let .Some(files) = affected_files(desk, move paths) else { return true }
+    if files.is_empty() { return false }
+    if !desk.git { return true }
+    let folders: [str] = known.folders.view_of()
+    let ignored_files: [str] = known.files.view_of()
+    // A build writes any number of files into one of these, without a change to the list.
+    files.retain { file => !under_known_folder(folders, file) }
+    if files.is_empty() { return false }
+    // The others are shown, so one that came or went does matter.
+    let came_or_went = files.any { file =>
+        let is_known = sorted_has(ignored_files, file) || sorted_has(folders, file)
+        let exists = match (try std.sys.Fs.stat(std.path.join(desk.root, file))) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        is_known != exists
+    }
+    came_or_went || !(ignores_all(desk.root, files) ?? false)
+}
+
+/// Whether `file` is inside one of the sorted ignored `folders`.
+priv fn under_known_folder(folders: [str], file: str) -> bool {
+    let found = false
+    let at: u64 = 0
+    while at < file.len {
+        let end = std.bytes.find_byte(file, at, file.len, '/')
+        if end == file.len { break }
+        if sorted_has(folders, file[..end]) {
+            found = true
+            break
+        }
+        at = end + 1
+    }
+    found
+}
+
+/// Whether `path` is one of `all`, which is sorted.
+priv fn sorted_has(all: [str], path: str) -> bool {
+    let low: u64 = 0
+    let high = all.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        match all[mid].cmp(path) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return true,
+        }
+    }
+    false
 }
 
 /// Where `path` is in the folder `dir`, if it is.
@@ -206,10 +283,14 @@ priv fn within(path: str, dir: str) -> Option<str> {
 
 /// Whether the file at `path` in Git's own folder says what is checked out, staged or committed.
 fn state_of_git(path: str) -> bool {
-    if path.ends_with(".lock") { return false }
+    if path.ends_with(".lock") || path.starts_with("logs/") || path.contains("/logs/") { return false }
     // Refs of a linked worktree, or of a submodule, are further down.
-    if "/$path/".contains("/refs/") { return true }
-    (folder_name(path) is "HEAD" | "index" | "packed-refs" | "MERGE_HEAD" | "config" | "exclude") && !path.contains("logs/")
+    if path == "refs" || path.starts_with("refs/") || path.ends_with("/refs") || path.contains("/refs/") {
+        return true
+    }
+    // What it is in the middle of.
+    (folder_name(path) is "HEAD" | "index" | "packed-refs" | "config" | "exclude"
+        | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "rebase-merge" | "rebase-apply")
 }
 
 fn Desk.read<D: Diffed + std.Portable + std.Storable>(desk: Desk) -> Answer<D> needs { Machine, std.tasks.Tasks } {
@@ -220,13 +301,13 @@ fn Desk.fresh<D: Diffed + std.Portable + std.Storable>(desk: Desk) -> Fresh<D> n
     let root = desk.root
     // Each waits for a Git of its own.
     let read = all {
-        files(root, desk.git)?,
+        list(root, desk.git)?,
         snapshot(root, .Stages)?,
         if desk.git { log(root, COMMITS)? } else { Vec.new<Commit>() },
     }
-    let (files, snapshot, log) = move read
+    let (listing, snapshot, log) = move read
     let diffs = std.tasks.par_map(snapshot.changes) { c => Diffed.of_change<D>(c) }
-    Fresh { snapshot, diffs, files, log }
+    Fresh { snapshot, diffs, listing, log }
 }
 
 /// Tells `asks` what changes in the folder until `ended`.

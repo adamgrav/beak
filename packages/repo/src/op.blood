@@ -20,12 +20,20 @@ pub enum Op {
     Rewrite { path: str, from: str, to: str }
     /// Moves files or folders to the Trash.
     Trash { paths: Vec<str> }
+    /// Copies files or folders from anywhere into this folder.
+    Copy { from: Vec<str>, folder: str }
     /// Moves on to what was fetched.
     FastForward
     /// Checks out this branch, which may only be on this remote.
     Switch { name: str, remote: Option<str> }
     /// Makes a branch and checks it out.
     Branch { name: str }
+    /// Settles the conflict in a file with our version of all of it, or else theirs.
+    Take { path: str, ours: bool }
+    /// Finishes what Git is in the middle of.
+    GoOn { doing: Doing }
+    /// Goes back to how it was before that.
+    Abort { doing: Doing }
     /// Stages the files first, if any.
     Commit { message: str, paths: Vec<str> }
     /// Gives the last commit this message, and what is staged as well, if it still is this one.
@@ -46,6 +54,26 @@ pub enum Sync {
     Publish { remote: str }
 }
 
+/// What it is called while it is done, and whether it is up to Git, which can be stopped.
+pub fn Op.doing(op: Op) -> (str, bool) {
+    match op {
+        .Stage { .. } | .Index { staged: false, .. } => ("Staging…", true)
+        .Unstage { .. } | .Index { staged: true, .. } => ("Unstaging…", true)
+        .Discard { .. } => ("Discarding…", true)
+        .Commit { .. } | .Amend { .. } => ("Committing…", true)
+        .Switch { .. } | .Branch { .. } => ("Switching branches…", true)
+        .FastForward => ("Pulling…", true)
+        .Take { .. } => ("Resolving…", true)
+        .GoOn { .. } => ("Continuing…", true)
+        .Abort { .. } => ("Aborting…", true)
+        .Rewrite { .. } => ("Discarding…", false)
+        .Trash { .. } => ("Moving to the Trash…", false)
+        .Copy { .. } => ("Copying…", false)
+        .Replace { .. } => ("Replacing…", false)
+        .Restore { .. } => ("Undoing…", false)
+    }
+}
+
 /// Does `op` in `root`. [[Op.Replace]] is not done here, as it has more to say than whether it worked.
 fn Op.run(op: Op, root: str) needs { Machine, Trash, std.tasks.Tasks } fails { Fault } {
     match op {
@@ -60,9 +88,13 @@ fn Op.run(op: Op, root: str) needs { Machine, Trash, std.tasks.Tasks } fails { F
             }
         }
         .Trash { paths } => trash(root, paths)?
+        .Copy { from, folder } => copy_entries(root, from, folder)?
         .FastForward => fast_forward(root)?
         .Switch { name, remote } => switch(root, name, remote)?
         .Branch { name } => create_branch(root, name)?
+        .Take { path, ours } => take(root, path, ours)?
+        .GoOn { doing } => go_on(root, doing)?
+        .Abort { doing } => abort(root, doing)?
         .Commit { message, paths } => {
             stage(root, paths)?
             commit(root, message)?

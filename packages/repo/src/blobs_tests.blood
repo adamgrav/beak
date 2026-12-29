@@ -1,0 +1,103 @@
+namespace repo
+
+priv fn capture_refused(name: str, out: str) -> bool {
+    let names: Vec<str> = [name.clone()]
+    (try parse_captured(move names, std.bytes.of_str(out))) is .Err(_)
+}
+
+test "parses captured missing, binary, newline names and gitlinks" {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes("0000000000000000000000000000000000000001 blob 6\nfirst\n\n")
+    out.push_bytes("0000000000000000000000000000000000000002 blob 4\n")
+    out.push_bytes([0xff, 0, '\n', 'x'])
+    out.push('\n')
+    out.push_bytes("0000000000000000000000000000000000000003 commit 6\ncommit\n")
+    out.push_bytes("HEAD:gone\nname missing\n")
+    let names: Vec<str> = ["HEAD:first", "HEAD:bin", "HEAD:sub", "HEAD:gone\nname"]
+    let blobs = parse_captured(move names, move out)?
+    assert std.bytes.eq(blobs.get(.Some("HEAD:first")), "first\n")
+    assert std.bytes.eq(blobs.get(.Some("HEAD:bin")), [0xff, 0, '\n', 'x'])
+    assert blobs.get(.Some("HEAD:sub")).len == 0
+    assert blobs.get(.Some("HEAD:gone\nname")).len == 0
+    assert blobs.get(.Some("HEAD:unasked")).len == 0
+    assert blobs.get(.None).len == 0
+}
+
+test "rejects malformed and truncated captured output" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    assert capture_refused("HEAD:a", "not a header\n")
+    assert capture_refused("HEAD:a", "$id thing 1\nx\n")
+    assert capture_refused("HEAD:a", "xyz blob 1\nx\n")
+    assert capture_refused("HEAD:a", "$id blob\n")
+    assert capture_refused("HEAD:a", "$id blob nope\nx\n")
+    assert capture_refused("HEAD:a", "$id blob 1 2\nx\n")
+    assert capture_refused("HEAD:a", "$id blob 1")
+    assert capture_refused("HEAD:a", "$id blob 5\nabc")
+    assert capture_refused("HEAD:a", "$id blob 3\nabcX")
+    assert capture_refused("HEAD:a", "$id blob 0\n")
+    assert capture_refused("HEAD:a", "HEAD:a missing")
+    assert capture_refused("HEAD:a", "HEAD:a missing\nextra")
+}
+
+test "accepts captured output when every name is missing" {
+    let names: Vec<str> = ["HEAD:one", "HEAD:two\nlines"]
+    let out = std.bytes.of_str("HEAD:one missing\nHEAD:two\nlines missing\n")
+    let blobs = parse_captured(move names, out)?
+    assert blobs.get(.Some("HEAD:one")).len == 0
+    assert blobs.get(.Some("HEAD:two\nlines")).len == 0
+}
+
+test "reads all missing blobs and no names without failing" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("blobs-missing")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put("$dir/one", "one\n")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "first"])?
+        let names: Vec<str> = ["HEAD:gone", "HEAD:line\nbreak"]
+        let blobs = Blobs.read(dir, move names)?
+        assert blobs.get(.Some("HEAD:gone")).len == 0
+        assert blobs.get(.Some("HEAD:line\nbreak")).len == 0
+        let none: Vec<str> = []
+        let empty = Blobs.read(dir, none)?
+        assert empty.get(.Some("HEAD:gone")).len == 0
+    }
+}
+
+test "reads actual blobs with binary, newline names and gitlinks" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("blobs-shapes")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put("$dir/line\nbreak", "two\n")?
+        put_bytes("$dir/data.bin", [0, 0xff, '\n', 10])?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        let head = std.text.trim(lossy(output(dir, ["rev-parse", "HEAD"])?))
+        git_run(dir, ["update-index", "--add", "--cacheinfo", "160000,$head,sub"])?
+        git_run(dir, ["commit", "-qm", "link"])?
+        let names: Vec<str> = ["HEAD:sub", "HEAD:data.bin", "HEAD:line\nbreak", "HEAD:gone", "HEAD:"]
+        let blobs = Blobs.read(dir, move names)?
+        assert blobs.get(.Some("HEAD:sub")).len == 0
+        assert std.bytes.eq(blobs.get(.Some("HEAD:data.bin")), [0, 0xff, '\n', 10])
+        assert std.bytes.eq(blobs.get(.Some("HEAD:line\nbreak")), "two\n")
+        assert blobs.get(.Some("HEAD:gone")).len == 0
+        assert blobs.get(.Some("HEAD:")).len == 0
+    }
+}
+
+test "propagates Git failing when reading blobs" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("blobs-fail")?
+        defer remove_folder(dir)
+        let none: Vec<str> = []
+        let empty = Blobs.read(dir, none)?
+        assert empty.get(.Some("HEAD:a")).len == 0
+        let names: Vec<str> = ["HEAD:a"]
+        assert (try Blobs.read(dir, names)) is .Err(_)
+    }
+}

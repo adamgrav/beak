@@ -25,6 +25,10 @@ fn told(replies: Vec<Reply<Size>>) -> str {
         .Commit { commit, changes, diffs } => "${commit.subject}: ${changes[0].path} ${diffs[0].len}"
         .History { history } => "${history.path}: ${history.graph.log.len()}"
         .Blame { blame } => "blame"
+        .Worktrees { worktrees } => "${worktrees.len()} worktrees"
+        .Bases { bases } => std.text.join(bases.map { b => b.label() }, ", ")
+        .Compare { base, changes, diffs, .. } => "${base.label()}: ${changes.len()} ${diffs.len()}"
+        .LookIn { parent, paths } => "$parent ${paths.files.len()} ${paths.folders.len()}"
         .Seen { folder, .. } => folder.clone()
         .Nearby { folders } => std.text.join(folders, ", ")
         .Update { step } => std.text.show(step)
@@ -83,5 +87,181 @@ test "answers questions" {
         assert said.contains("a trunk 0")
         assert said.contains("gone is gone")
         assert said[8] == "b"
+    }
+}
+
+test "answers worktrees questions" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("question-worktrees")?
+        defer remove_folder(dir)
+        let base = io(try std.sys.Fs.resolve(dir))?
+        let main = "$base/main"
+        let linked = "$base/linked"
+        let plain = "$base/plain"
+        io(try std.sys.Fs.make_dir_all(main))?
+        io(try std.sys.Fs.make_dir_all(plain))?
+        git_run(main, ["init", "-q", "-b", "main"])?
+        put("$main/a", "a\n")?
+        git_run(main, ["add", "."])?
+        git_run(main, ["commit", "-qm", "start"])?
+        git_run(main, ["worktree", "add", "-q", "-b", "side", linked.clone()])?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let (got, failed) = scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let got = replies(desks, .Worktrees { root: linked.clone() }, wake)
+            let failed = replies(desks, .Worktrees { root: plain.clone() }, wake)
+            desks.close()
+            serving.join_ok()
+            (got, failed)
+        }
+        desks.release()
+        assert got.len() == 1
+        match got[0] {
+            .Worktrees { worktrees } => {
+                assert worktrees.len() == 2
+                assert worktrees[0].path == main && worktrees[0].branch == .Some("main") && !worktrees[0].current
+                assert worktrees[1].path == linked && worktrees[1].branch == .Some("side") && worktrees[1].current
+            }
+            _ => { fail Fault.new("expected worktrees") }
+        }
+        assert failed.len() == 1
+        match failed[0] {
+            .Failed { why } => assert !why.is_empty()
+            _ => { fail Fault.new("expected worktrees failure") }
+        }
+    }
+}
+
+test "answers bases questions" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("question-bases")?
+        defer remove_folder(dir)
+        let plain = temp_folder("question-bases-plain")?
+        defer remove_folder(plain)
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        put("$dir/a", "one\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        git_run(dir, ["branch", "main"])?
+        git_run(dir, ["branch", "feature"])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/HEAD", "HEAD"])?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let (got, failed) = scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let got = replies(desks, .Bases { root: dir.clone() }, wake)
+            let failed = replies(desks, .Bases { root: plain.clone() }, wake)
+            desks.close()
+            serving.join_ok()
+            (got, failed)
+        }
+        desks.release()
+        assert got.len() == 1
+        match got[0] {
+            .Bases { bases } => {
+                let labels: Vec<str> = bases.map { b => b.label() }
+                assert labels.len() == 3
+                assert labels.contains("main") && labels.contains("feature") && labels.contains("origin/main")
+                assert !labels.contains("trunk") && !labels.contains("origin/HEAD")
+            }
+            _ => { fail Fault.new("expected bases") }
+        }
+        assert failed.len() == 1
+        match failed[0] {
+            .Failed { why } => assert !why.is_empty()
+            _ => { fail Fault.new("expected bases failure") }
+        }
+    }
+}
+
+test "answers compare questions with diffs" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("question-compare")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "main"])?
+        put("$dir/a", "one\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        git_run(dir, ["switch", "-qc", "work"])?
+        put("$dir/a", "work\n")?
+        git_run(dir, ["commit", "-qam", "work"])?
+        let base = Branch { name: "main", remote: .None, current: false, time: 0 }
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let (got, failed) = scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let got = replies(desks, .Compare { root: dir.clone(), base: base.clone() }, wake)
+            let gone = Branch { name: "gone", remote: .None, current: false, time: 0 }
+            let failed = replies(desks, .Compare { root: dir.clone(), base: gone }, wake)
+            desks.close()
+            serving.join_ok()
+            (got, failed)
+        }
+        desks.release()
+        assert got.len() == 1
+        match got[0] {
+            .Compare { base: answered, since, changes, diffs } => {
+                assert answered == base
+                assert since.len == 40
+                assert changes.len() == 1 && diffs.len() == 1
+                assert changes[0].path == "a" && changes[0].status is .Modified
+                assert diffs[0].len == 5
+            }
+            _ => { fail Fault.new("expected compare") }
+        }
+        assert failed.len() == 1
+        match failed[0] {
+            .Failed { why } => assert why == "There is no branch gone any more."
+            _ => { fail Fault.new("expected compare failure") }
+        }
+    }
+}
+
+test "answers look in questions for ignored folders" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("question-look-in")?
+        defer remove_folder(dir)
+        for folder in ["out/deep", "out/empty"] { io(try std.sys.Fs.make_dir_all("$dir/$folder"))? }
+        put("$dir/out/a", "x")?
+        put("$dir/out/.DS_Store", "x")?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let (got, failed) = scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let got = replies(desks, .LookIn { root: dir.clone(), folder: "out" }, wake)
+            let failed = replies(desks, .LookIn { root: dir.clone(), folder: "gone" }, wake)
+            desks.close()
+            serving.join_ok()
+            (got, failed)
+        }
+        desks.release()
+        assert got.len() == 1
+        match got[0] {
+            .LookIn { parent, paths } => {
+                assert parent == "out"
+                assert paths.files == ["out/a"]
+                assert paths.folders == ["out/deep", "out/empty"]
+            }
+            _ => { fail Fault.new("expected look in") }
+        }
+        assert failed.len() == 1
+        match failed[0] {
+            .Failed { why } => assert !why.is_empty()
+            _ => { fail Fault.new("expected look in failure") }
+        }
     }
 }
