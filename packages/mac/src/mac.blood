@@ -54,6 +54,7 @@ pub extern service Mac {
     priv fn point_with(object: u64, sel: u64, x: f64, y: f64, a: u64) -> Point = "objc_msgSend";
     priv fn send_double(object: u64, sel: u64, value: f64) -> u64 = "objc_msgSend";
     priv fn rect_of(object: u64, sel: u64) -> Rect = "objc_msgSend";
+    priv fn rect_from_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) -> Rect = "objc_msgSend";
     priv fn set_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) = "objc_msgSend";
     priv fn set_rect_now(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, display: u64) = "objc_msgSend";
     priv fn mark(object: u64, sel: u64, text: u64, from: u64, len: u64, at: u64, over: u64) -> u64 = "objc_msgSend";
@@ -414,10 +415,14 @@ pub fn double_click(host: u64) needs { Mac } {
 pub struct Placement {
     /// The frame of the window in points, from the top left of the main screen.
     pub frame: Rect
+    /// The content of the window in the same points.
+    pub content: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     pub scale: f64
     pub full_screen: bool = false
     pub maximized: bool = false
     pub minimized: bool = false
+    /// The display the window is on: its top left and size, in physical pixels.
+    pub display: Option<(i32, i32, u32, u32)> = .None
 }
 
 /// The height of the main screen, from whose bottom AppKit counts.
@@ -427,18 +432,53 @@ priv fn main_height() -> f64 needs { Mac } {
     Mac.rect_of(Mac.send1(screens, Mac.selector(c"objectAtIndex:"), 0), Mac.selector(c"frame")).h
 }
 
+/// A rectangle from AppKit's bottom left to the top left of the main screen.
+priv fn top_down(r: Rect, main: f64) -> Rect { Rect { x: r.x, y: main - r.y - r.h, w: r.w, h: r.h } }
+
+priv fn to_px(x: f64, scale: f64) -> i32 { (x * scale).round().to_i32() }
+
+/// The display that holds the window, in the same physical pixels as its placement.
+priv fn display_of(window: u64, main: f64) -> Option<(i32, i32, u32, u32)> needs { Mac } {
+    let screens = Mac.send(Mac.find_class(c"NSScreen"), Mac.selector(c"screens"))
+    let screen = Mac.send(window, Mac.selector(c"screen"))
+    let screen = if screen != 0 { screen } else if Mac.send(screens, Mac.selector(c"count")) > 0 { Mac.send1(screens, Mac.selector(c"objectAtIndex:"), 0) } else { 0 }
+    if screen == 0 { return .None }
+    let f = top_down(Mac.rect_of(screen, Mac.selector(c"frame")), main)
+    let raw = Mac.double_of(screen, Mac.selector(c"backingScaleFactor"))
+    let scale = if raw > 0.0 && std.f64.is_finite(raw) { raw } else { 1.0 }
+    .Some((to_px(f.x, scale), to_px(f.y, scale), std.num.max(to_px(f.w, scale), 0).to_u32(), std.num.max(to_px(f.h, scale), 0).to_u32()))
+}
+
 pub fn placement(host: u64) -> Option<Placement> needs { Mac } {
     let window = window_of(host)
     if window == 0 { return .None }
     let f = Mac.rect_of(window, Mac.selector(c"frame"))
+    let main = main_height()
+    let c = Mac.rect_from_rect(window, Mac.selector(c"contentRectForFrameRect:"), f.x, f.y, f.w, f.h)
     let full = Mac.send(window, Mac.selector(c"styleMask")) & FULL_SCREEN != 0
     .Some(Placement {
-        frame: Rect { x: f.x, y: main_height() - f.y - f.h, w: f.w, h: f.h }
+        frame: top_down(f, main)
+        content: top_down(c, main)
         scale: Mac.double_of(window, Mac.selector(c"backingScaleFactor"))
         full_screen: full
         maximized: !full && Mac.send(window, Mac.selector(c"isZoomed")) & 0xff != 0
         minimized: Mac.send(window, Mac.selector(c"isMiniaturized")) & 0xff != 0
+        display: display_of(window, main)
     })
+}
+
+priv fn rect_finite(r: Rect) -> bool {
+    std.f64.is_finite(r.x) && std.f64.is_finite(r.y) && std.f64.is_finite(r.w) && std.f64.is_finite(r.h)
+}
+
+/// Whether `frame` still has enough of its top strip on a display with `bounds` and `work`.
+pub fn reachable(frame: Rect, full_screen: bool, bounds: Rect, work: Rect) -> bool {
+    if !(frame.w > 0.0 && frame.h > 0.0 && rect_finite(frame) && rect_finite(bounds) && bounds.w > 0.0 && bounds.h > 0.0) { return false }
+    let target = if !full_screen && work.w > 0.0 && work.h > 0.0 && rect_finite(work) { work } else { bounds }
+    let strip = if full_screen { frame.h } else { frame.h.min(32.0) }
+    let across = (frame.x + frame.w).min(target.x + target.w) - frame.x.max(target.x)
+    let down = (frame.y + strip).min(target.y + target.h) - frame.y.max(target.y)
+    across >= frame.w.min(64.0) && down >= strip.min(16.0)
 }
 
 /// Whether restoring `p` should zoom the window, which AppKit toggles.
@@ -450,17 +490,22 @@ fn should_zoom(p: Placement, zoomed: bool) -> bool {
 pub fn place(host: u64, p: Placement) needs { Mac } {
     let window = window_of(host)
     if window == 0 { return }
+    let main = main_height()
     let screens = Mac.send(Mac.find_class(c"NSScreen"), Mac.selector(c"screens"))
-    let f = Rect { x: p.frame.x, y: main_height() - p.frame.y - p.frame.h, w: p.frame.w, h: p.frame.h }
+    let count = Mac.send(screens, Mac.selector(c"count"))
+    let want = Rect { x: p.frame.x, y: p.frame.y, w: if p.content.w > 0.0 { p.content.w } else { p.frame.w }, h: if p.content.h > 0.0 { p.content.h } else { p.frame.h } }
     let seen = false
-    for i in 0..Mac.send(screens, Mac.selector(c"count")) {
-        let s = Mac.rect_of(Mac.send1(screens, Mac.selector(c"objectAtIndex:"), i), Mac.selector(c"visibleFrame"))
-        let across = (f.x + f.w).min(s.x + s.w) - f.x.max(s.x)
-        // The title bar has to be within reach.
-        let top = f.y + f.h
-        if across >= 100.0 && top > s.y + BAR_H && top <= s.y + s.h + 1.0 { seen = true }
+    for i in 0..count {
+        let screen = Mac.send1(screens, Mac.selector(c"objectAtIndex:"), i)
+        let bounds = top_down(Mac.rect_of(screen, Mac.selector(c"frame")), main)
+        let work = top_down(Mac.rect_of(screen, Mac.selector(c"visibleFrame")), main)
+        if reachable(want, p.full_screen, bounds, work) { seen = true; break }
     }
-    if seen { Mac.set_rect_now(window, Mac.selector(c"setFrame:display:"), f.x, f.y, f.w, f.h, 1) }
+    if seen {
+        let outer = if p.content.w > 0.0 && p.content.h > 0.0 { Mac.rect_from_rect(window, Mac.selector(c"frameRectForContentRect:"), 0.0, 0.0, p.content.w, p.content.h) } else { p.frame }
+        let f = Rect { x: p.frame.x, y: main - p.frame.y - outer.h, w: outer.w, h: outer.h }
+        Mac.set_rect_now(window, Mac.selector(c"setFrame:display:"), f.x, f.y, f.w, f.h, 1)
+    }
     let zoomed = Mac.send(window, Mac.selector(c"isZoomed")) & 0xff != 0
     if should_zoom(p, zoomed) { let _ = Mac.send1(window, Mac.selector(c"performZoom:"), 0) }
     if p.full_screen { let _ = Mac.send1(window, Mac.selector(c"toggleFullScreen:"), 0) }
