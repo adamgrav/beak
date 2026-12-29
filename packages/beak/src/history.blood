@@ -3,6 +3,12 @@
 namespace beak
 
 priv const BLAME_H: f32 = 26.0
+/// The padding, gaps, icon and link padding around the three texts of a blame line.
+priv const BLAME_PAD: f32 = 8.0
+priv const BLAME_GAP: f32 = 6.0
+priv const BLAME_ICON: f32 = 14.0
+priv const BLAME_LINK_PAD: f32 = 6.0
+priv const BLAME_FIXED: f32 = 2.0 * BLAME_PAD + BLAME_ICON + 3.0 * BLAME_GAP + 4.0 * BLAME_LINK_PAD
 priv const LANE_W: f32 = 12.0
 /// Further lanes are drawn over the last one.
 priv const LANES: u64 = 8
@@ -191,27 +197,49 @@ priv fn Window.blamed(s: Window, b: Buffer) -> Option<view repo.Commit> from { s
     blame.commits.get_view(commit.to_u64())
 }
 
+/// The text widths of the author and subject that fit in `w`, given the widths of the file
+/// history label, author and subject. The subject gives way first, down to an empty link, then
+/// the author shortens.
+priv fn blame_span(w: f32, history: f32, author: f32, subject: f32) -> (f32, f32) {
+    let room = std.num.max(0.0, w - BLAME_FIXED - history)
+    let author_room = std.num.min(author, room)
+    let subject_room = std.num.min(subject, std.num.max(0.0, room - author_room))
+    (author_room, subject_room)
+}
+
+/// A link on the blame line, as wide as the line lets it be.
+priv fn blame_link(mut v: ui.View<What>, key: str, label: str, width: f32, move msg: What) {
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(BLAME_LINK_PAD, 0.0), radius: 5.0, bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(kit.rgb(kit.SEPARATOR)), color: .Some(kit.rgb(kit.TEXT)), font: kit.face(13.0)
+    })
+    v.button_box(key, label, .Fixed(width), .Fixed(20.0), style, move msg)
+}
+
 /// Says below the open file who wrote the line with the caret, when and why.
 pub fn Window.draw_blame(s: Window, mut v: ui.View<What>, side: u64, b: Buffer, w: f32) {
     if !s.blames(side, b.path) { return }
     let font = kit.face(13.0)
-    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
-    v.row("blame", ui.Box { w: .Fixed(w), h: .Fixed(BLAME_H), gap: 6.0, align: .Center, style }) { mut v =>
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(BLAME_PAD, 0.0) })
+    v.row("blame", ui.Box { w: .Fixed(w), h: .Fixed(BLAME_H), gap: BLAME_GAP, align: .Center, style }) { mut v =>
         // The room for it, at least.
         if s.blame.of != b.path { return }
         let .Some(c) = s.blamed(b) else { words(mut v, "none", "Not committed yet", kit.MUTED, font); return }
-        v.stack("icon", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, 14.0, kit.rgb(kit.MUTED)) }
+        v.stack("icon", ui.Box { w: .Fixed(BLAME_ICON), h: .Fixed(BLAME_ICON) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, BLAME_ICON, kit.rgb(kit.MUTED)) }
         let who = "${c.author}, ${repo.ago(s.clock - c.time)}"
         // Keep the icon, both link targets and the file history label visible. As space
         // runs out the subject shortens before the author.
-        let room = w - 16.0 - 14.0 - 24.0 - 24.0 - v.measure_text("File history", font)
-        let by = bar_label(mut v, who, room, font)
-        words(mut v, "who", by, kit.MUTED, font)
-        let remaining = room - v.measure_text(by, font)
-        let subject = bar_label(mut v, c.subject, remaining, font)
-        widgets.link(mut v, "commit", subject, 13.0, kit.TEXT, kit.SEPARATOR, .Commit { id: c.id.clone() })
-        v.space()
-        widgets.link(mut v, "history", "File history", 13.0, kit.TEXT, kit.SEPARATOR, .History { path: b.path.clone() })
+        let history = v.measure_text("File history", font)
+        let (author_span, subject_span) = blame_span(w, history, v.measure_text(who, font), v.measure_text(c.subject, font))
+        let who_style = v.style(ui.Style { color: .Some(kit.rgb(kit.MUTED)), font })
+        v.row("info", ui.Box { w: .Fill, gap: BLAME_GAP, align: .Center }) { mut v =>
+            let by = bar_label(mut v, who, author_span, font)
+            v.text_box("who", by, .Fixed(author_span), .Hug, who_style)
+            let subject = bar_label(mut v, c.subject, subject_span, font)
+            blame_link(mut v, "commit", subject, subject_span + 2.0 * BLAME_LINK_PAD, .Commit { id: c.id.clone() })
+            v.describe_label("Show the commit ${c.subject}")
+        }
+        blame_link(mut v, "history", "File history", history + 2.0 * BLAME_LINK_PAD, .History { path: b.path.clone() })
     }
 }
 
