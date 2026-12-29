@@ -1,0 +1,199 @@
+/// Edge hits, coalesced hover renders, generations, cache bounds and drawn ink.
+namespace beak
+
+priv fn hover_scene_look(source: str, look: diagrams.Look) -> diagrams.Scene fails { diagrams.Error } {
+    provide { diagrams.Type.Plain } { diagrams.scene(source, look)? }
+}
+
+priv fn hover_scene(source: str) -> diagrams.Scene fails { diagrams.Error } {
+    hover_scene_look(source, diagrams.Look.beak())?
+}
+
+/// Where a point of a scene is shown on its card.
+priv fn hover_shown(scene: diagrams.Scene, p: diagrams.Pt) -> (f32, f32) {
+    let shown = scene.shown()
+    let top: f32 = match scene.title { .Some(t) => t.size.h + diagrams.TITLE_GAP, .None => 0.0 }
+    let left = (shown.w - scene.size.w) / 2.0
+    (left + p.x * scene.scale, top + p.y * scene.scale)
+}
+
+/// A local point on the card `width` points wide that hits drawn edge `edge`.
+priv fn hover_card_point(scene: diagrams.Scene, width: f32, edge: u64) -> Option<(f32, f32)> {
+    for shape in scene.shapes {
+        if shape.pen is .Some(pen) {
+            if !pen.closed && shape.points.len() >= 2 {
+                let (sx, sy) = hover_shown(scene, shape.points[shape.points.len() / 2])
+                let x = (width - scene.shown().w) / 2.0 + sx
+                let y = diagrams.CARD_PAD + sy
+                if scene.edge_at_card(width, x, y) == .Some(edge) { return .Some((x, y)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn hover_tile(mark: u64) -> markdown.Raster {
+    let b = (mark % 255).to_u8()
+    markdown.Raster { w: 1, h: 1, rgba: [b, 0u8, 0u8, 255u8].to_vec(), shown_w: 1.0, shown_h: 1.0 }
+}
+
+priv struct HoverProbe {}
+impl ui.App<u64> for HoverProbe {
+    fn draw(_s: HoverProbe, mut v: ui.View<u64>) { v.rect("root", ui.Box { w: .Fill, h: .Fill }) }
+    fn on(mut _s: HoverProbe, _msg: u64, mut _cmds: ui.Cmds<u64>) {}
+}
+
+test "clip text stays within its byte bound and on a character boundary" {
+    let text = "αβγδεζηθικλμνξοπρστυφχψω"
+    let clipped = clip_text(text, 5)
+    assert clipped.len <= 5 && clipped.len == 4
+    assert text.starts_with(clipped) && clipped.is_char_boundary(clipped.len)
+    assert clip_text("short", 10) == "short"
+    assert clip_text("anything", 0) == ""
+}
+
+test "an edge is hit at its shown scale, title offset and card padding" {
+    let source = "---\ntitle: Checkout flow overview\n---\nflowchart LR\nA[Start] -->|go| B[End]"
+    let narrow = diagrams.Look { max_width: 70.0, min_scale: 0.0, ..diagrams.Look.beak() }
+    let scene = hover_scene_look(source, narrow)?
+    assert scene.scale < 0.99
+    let width: f32 = 320.0
+    let .Some((x, y)) = hover_card_point(scene, width, 0) else { assert false; return }
+    let h = DiagramHover {}
+    let shelf = markdown.Shelf {}
+    let item = shelf.want(.Sketch { sketch: .Mermaid, source: source.clone(), w: width })
+    let _ = h.set_base(mut shelf, item, width, 2.0, "", .Some(scene))
+    assert h.hit(item, width, x, y) == .Some(0)
+    // A card shown at half size takes half-size points.
+    assert h.hit(item, width / 2.0, x / 2.0, y / 2.0) == .Some(0)
+    assert h.hit(item, width, x + 120.0, y + 120.0) == .None
+    assert h.hit(item, width, std.f32.NAN, y) == .None
+    assert h.hit(item, width, 0.0, 0.0) == .None
+    assert h.hit(item + 1, width, x, y) == .None
+}
+
+test "moving while a scene is out coalesces and a stale edge never lights" {
+    let source = "flowchart LR\nA --> B\nB --> C"
+    let scene = hover_scene(source)?
+    let width: f32 = 360.0
+    let .Some((x0, y0)) = hover_card_point(scene, width, 0) else { assert false; return }
+    let .Some((x1, y1)) = hover_card_point(scene, width, 1) else { assert false; return }
+    let h = DiagramHover {}
+    let shelf = markdown.Shelf {}
+    let item = shelf.want(.Sketch { sketch: .Mermaid, source: source.clone(), w: width })
+    let _ = h.set_base(mut shelf, item, width, 2.0, "", .Some(scene))
+    assert h.point(item, width, x0, y0, mut shelf)
+    assert h.active_edge() == .Some((item, 0))
+    let .Some(first) = h.next_order() else { assert false; return }
+    let HoverOrder { item: i0, generation: g0, edge: e0, serial: s0, scene: scene0, .. } = move first
+    assert e0 == 0
+    // A second movement while the first order is out makes no second order.
+    let _ = h.point(item, width, x1, y1, mut shelf)
+    assert h.next_order() is .None
+    // The first card comes back after the pointer moved to edge 1: its ink is dropped and edge 1 is next.
+    assert !h.take_hover(mut shelf, i0, g0, e0, s0, hover_tile(1), scene0)
+    assert !h.has_pending()
+    assert h.active_edge() == .Some((item, 1))
+    let .Some(second) = h.next_order() else { assert false; return }
+    assert second.edge == 1 && second.serial > s0
+}
+
+test "a newer measurement expires the old scene and its late reply" {
+    let source = "flowchart LR\nA --> B"
+    let width: f32 = 360.0
+    let first = hover_scene(source)?
+    let second = hover_scene(source)?
+    let .Some((x, y)) = hover_card_point(first, width, 0) else { assert false; return }
+    let h = DiagramHover {}
+    let shelf = markdown.Shelf {}
+    let item = shelf.want(.Sketch { sketch: .Mermaid, source: source.clone(), w: width })
+    let _ = h.set_base(mut shelf, item, width, 2.0, "", .Some(first))
+    assert h.point(item, width, x, y, mut shelf)
+    let .Some(order) = h.next_order() else { assert false; return }
+    let HoverOrder { item: oi, generation: og, edge: oe, serial: os, scene: oscene, .. } = move order
+    let _ = h.set_base(mut shelf, item, width, 2.0, "", .Some(second))
+    assert h.active_edge() is .None
+    assert h.hit(item, width, x, y) == .Some(0)
+    assert !h.take_hover(mut shelf, oi, og, oe, os, hover_tile(2), oscene)
+    assert !h.has_pending() && h.active_edge() is .None
+}
+
+test "a hovered edge changes its ink and its words stay bounded" {
+    provide { vector.CoreText } {
+        let source = "---\ntitle: Checkout flow overview\n---\nflowchart LR\nA[Start] -->|go| B[End]"
+        let look = diagrams.Look.beak()
+        let width: f32 = 360.0
+        let scale: f32 = 2.0
+        let (base, scene) = diagrams.render_prepared(source, look, "", width, scale)?
+        let words = diagram_text(scene)
+        assert words.contains("Checkout") && words.contains("Start") && words.contains("go")
+        assert words.len <= DESCRIPTION_MOST
+        let .Some((x, y)) = hover_card_point(scene, width, 0) else { assert false; return }
+        let lit = diagrams.rerender_prepared(scene, look, "", width, scale, .Some(0))
+        let changed: u64 = 0
+        for i in 0..base.pixels.len() { if base.pixels[i] != lit.pixels[i] { changed += 1 } }
+        assert changed > 20
+        let h = DiagramHover {}
+        let shelf = markdown.Shelf {}
+        let item = shelf.want(.Sketch { sketch: .Mermaid, source: source.clone(), w: width })
+        let _ = h.set_base(mut shelf, item, width, scale, "", .Some(scene))
+        assert h.hit(item, width, x, y) == .Some(0)
+        assert h.edge_text(item, 0) == .Some("go")
+        assert h.edge_text(item, 9) is .None
+        assert h.point(item, width, x, y, mut shelf)
+        let .Some(order) = h.next_order() else { assert false; return }
+        let HoverOrder { item: oi, generation: og, edge: oe, serial: os, scene: oscene, .. } = move order
+        let (lw, lh, sw, sh) = (lit.w, lit.h, lit.size.w, lit.size.h)
+        let raster = markdown.Raster { w: lw, h: lh, rgba: move lit.pixels, shown_w: sw, shown_h: sh }
+        assert h.take_hover(mut shelf, oi, og, oe, os, raster, oscene)
+        assert h.has_pending()
+    }
+}
+
+test "hover textures stay bounded and leaving restores the base picture" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r: kit.Rig<HoverProbe, u64> = kit.Rig.open(HoverProbe {}, 32.0, 32.0)
+        r.turn()
+        let h = DiagramHover {}
+        let shelf = markdown.Shelf {}
+        let width: f32 = 300.0
+        let last: u64 = 0
+        let total = HOVER_TEXTURES + 2
+        for i in 0..total {
+            let source = "flowchart LR\nA$i --> B$i"
+            let scene = hover_scene(source)?
+            let .Some((x, y)) = hover_card_point(scene, width, 0) else { assert false; continue }
+            let item = shelf.want(.Sketch { sketch: .Mermaid, source: source.clone(), w: width })
+            let _ = h.set_base(mut shelf, item, width, 2.0, "", .Some(scene))
+            let base = hover_tile(i)
+            base.description = "flow $i"
+            let _ = shelf.put(item, .Ok(move base))
+            let _ = r.run.with_window(1) { mut window => let _ = shelf.hang(mut window) }
+            let base_id = shelf.image(item)
+            assert base_id is .Some(_) && shelf.description(item) == "flow $i"
+            assert h.point(item, width, x, y, mut shelf)
+            let .Some(order) = h.next_order() else { assert false; continue }
+            let HoverOrder { item: oi, generation: og, edge: oe, serial: os, scene: oscene, .. } = move order
+            assert h.take_hover(mut shelf, oi, og, oe, os, hover_tile(i), oscene)
+            let _ = r.run.with_window(1) { mut window => let _ = h.settle(mut window, mut shelf) }
+            assert shelf.over_image(item) is .Some(_)
+            assert shelf.image(item) == shelf.over_image(item)
+            last = item
+            if i == 0 {
+                assert h.leave(mut shelf)
+                assert shelf.over_image(item) is .None && shelf.image(item) == base_id
+                assert h.point(item, width, x, y, mut shelf)
+                assert h.next_order() is .None
+                assert shelf.over_image(item) is .Some(_) && shelf.image(item) != base_id
+            }
+        }
+        assert h.texture_count() == HOVER_TEXTURES
+        assert h.texture_bytes() <= HOVER_BYTES
+        assert h.leave(mut shelf)
+        assert shelf.over_image(last) is .None
+        assert h.active_edge() is .None
+        let _ = r.run.with_window(1) { mut window => h.release(mut window, mut shelf) }
+        assert h.texture_count() == 0
+        r.close()
+    }
+}

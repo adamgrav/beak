@@ -10,7 +10,8 @@ fn Live.place_of(l: Live, i: u64) -> Option<ui.Rect> {
 /// The drawn block at a point, with that point from its corner. Beside and under a table are the
 /// buttons that add to it.
 priv fn Live.block_at(l: Live, x: f32, y: f32) -> Option<(u64, f32, f32)> {
-    for n in 0..l.rooms.len() {
+    let (first, end) = l.rooms_in_sight((y - RAIL, y + 1.0))
+    for n in first..end {
         if !(l.rooms[n] is .Drawn { .. }) { continue }
         let at = l.page.room(n)
         if at.y > y { return .None }
@@ -93,6 +94,7 @@ priv fn Live.over_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Over {
         if l.blocks[i].sheaf is .Some(s) {
             match s.at(dx, dy, l.page.ruler) {
                 .Copy { part } => return .CopyIn { i, part },
+                .Picture { diagram: .Some(target), .. } => return .Diagram { target },
                 .Task { .. } | .Picture { .. } => return .Link,
                 .Text { link, .. } => return if link is .Some(_) { .Link } else { .Nothing },
                 .Nothing => {},
@@ -114,13 +116,28 @@ priv fn Live.over_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Over {
     .Nothing
 }
 
+/// The card at a point in the page, excluding its scrollbar.
+pub fn Live.diagram_at(l: Live, x: f32, y: f32) -> Option<DiagramTarget> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= l.w - kit.BAR_W || y >= l.h { return .None }
+    let (i, dx, dy) = l.block_at(x, y)?
+    let .Some(s) = l.blocks[i].sheaf else { return .None }
+    if s.at(dx, dy, l.page.ruler) is .Picture { diagram, .. } { diagram } else { .None }
+}
+
+pub fn Live.over_diagram(l: Live) -> Option<DiagramTarget> {
+    if l.over is .Diagram { target } { .Some(target) } else { .None }
+}
+
 /// Whether the pointer is over something that a press does something with.
-pub fn Live.is_over_link(l: Live) -> bool { l.over is .Link }
+pub fn Live.is_over_link(l: Live) -> bool { l.over is .Link || l.over is .Diagram { .. } }
 
 /// Whether an event is for the page.
 pub fn Live.wants(l: Live, e: editor.Edit, ev: ui.InputEvent) -> bool {
     match ev.kind {
-        .Move => l.held_cell || l.page.wants(e, ev) || l.over_at(e, ev.x, ev.y) != l.over
+        .Move => {
+            let over = l.over_at(e, ev.x, ev.y)
+            l.held_cell || l.page.wants(e, ev) || over != l.over
+        }
         .Leave => l.over != .Nothing || l.page.wants(e, ev)
         .Down { button, .. } => button == .Left || button == .Right && l.cell_under(ev.x, ev.y) is .Some(_)
         .Key { key, .. } => {
@@ -215,7 +232,7 @@ priv fn Live.to_cell(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.I
     let at = l.cell_rect() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
     let changed = false
     if std.mem.replace(mut l.cell, .None) is .Some(c) {
-        let o = c.page.handle(mut c.edit, ui.InputEvent { kind: ev.kind.clone(), x: ev.x - at.x, y: ev.y - at.y, rect: ev.rect, mods: ev.mods, time_ns: ev.time_ns })
+        let o = c.page.handle(mut c.edit, ui.InputEvent { kind: ev.kind.clone(), x: ev.x - at.x, y: ev.y - at.y, rect: ev.rect, mods: ev.mods, time_ns: ev.time_ns, composed: ev.composed })
         out.did = move o.did
         changed = o.changed
         l.cell = .Some(move c)

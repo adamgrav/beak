@@ -1,0 +1,111 @@
+/// Points over a rendered Mermaid card: where the card is and how movement reaches the app.
+namespace markdown.tests
+
+priv fn diagram_target_event(move kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x, y, rect: ui.Rect.new(0.0, 0.0, 700.0, 400.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+/// A page with one drawn block whose picture on the shelf is ready, at `card_h` points high.
+priv fn diagram_target_page(text: str, w: f32, h: f32, card_h: f32) -> (editor.Edit, markdown.Live, markdown.Shelf, u64, f32) {
+    let e = editor.Edit.new(text, .Page)
+    let l = markdown.Live {}
+    let shelf = markdown.Shelf {}
+    l.fit(e, mut shelf, "README.md", w, h)
+    let wanted = shelf.wanted()
+    assert wanted.len() == 1
+    let id = wanted[0]
+    let card_w = if shelf.what(id) is .Sketch { w: width, .. } { width } else { 0.0 }
+    shelf.put(id, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: card_w, shown_h: card_h }))
+    l.fit(e, mut shelf, "README.md", w, h)
+    (e, l, shelf, id, card_w)
+}
+
+test "a diagram target gives local coordinates through scroll and view clipping" {
+    let (_e, l, shelf, id, card_w) = diagram_target_page("```mermaid\ngraph TD\nA-->B\n```\n", 700.0, 400.0, 180.0)
+    let at = l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert at.w == card_w && at.h == 180.0
+    if l.diagram_at(at.x + 10.0, at.y + 20.0) is .Some(target) {
+        assert target.id == id && target.x == 10.0 && target.y == 20.0
+    } else { assert false }
+    assert l.diagram_at(at.x + card_w, at.y + 10.0) is .None
+    assert l.diagram_at(at.x + 10.0, at.y + 180.0) is .None
+    assert l.diagram_at(at.x + 10.0, at.y - 1.0) is .None
+    assert l.diagram_at(-1.0, at.y + 10.0) is .None
+    assert l.diagram_at(l.w - kit.BAR_W, at.y + 10.0) is .None
+    assert shelf.wanted().is_empty()
+    // Scrolled, the same point of the view is another point from the card's corner.
+    l.page.scroll.y = 20.0
+    if l.diagram_at(at.x + 10.0, at.y + 10.0) is .Some(target) {
+        assert target.id == id && target.x == 10.0 && target.y == 30.0
+    } else { assert false }
+    if l.diagram_at(at.x + 10.0, at.y - 20.0 + 7.0) is .Some(target) {
+        assert target.x == 10.0 && target.y == 7.0
+    } else { assert false }
+    l.page.scroll.y = 80.0
+    if l.diagram_at(at.x + 10.0, 5.0) is .Some(target) {
+        assert target.x == 10.0 && target.y == 5.0 - (at.y - 80.0)
+    } else { assert false }
+    assert l.diagram_at(at.x + 10.0, -1.0) is .None
+}
+
+test "only a rendered Mermaid card is a diagram target" {
+    // A diagram whose drawing is not ready shows its source, not a card.
+    let e = editor.Edit.new("```mermaid\npie\n```\n", .Page)
+    let l = markdown.Live {}
+    let shelf = markdown.Shelf {}
+    l.fit(e, mut shelf, "README.md", 700.0, 400.0)
+    let at = l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert l.diagram_at(at.x + 10.0, at.y + 10.0) is .None
+
+    // A picture from a file is a shelf card too, but not a diagram.
+    let image = editor.Edit.new("![pic](pic.png)\n", .Page)
+    let page = markdown.Live {}
+    let pictures = markdown.Shelf {}
+    page.fit(image, mut pictures, "README.md", 700.0, 400.0)
+    let wanted = pictures.wanted()
+    assert wanted.len() == 1
+    pictures.put(wanted[0], .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 300.0, shown_h: 100.0 }))
+    page.fit(image, mut pictures, "README.md", 700.0, 400.0)
+    let box = page.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert page.diagram_at(box.x + 10.0, box.y + 10.0) is .None
+
+    // The card is clipped to the view.
+    let (_e, clipped, _shelf, _id, _w) = diagram_target_page("```mermaid\ngraph TD\nA-->B\n```\n", 700.0, 100.0, 180.0)
+    let top = clipped.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if clipped.diagram_at(top.x + 10.0, 50.0) is .Some(target) {
+        assert target.x == 10.0 && target.y == 50.0 - top.y
+    } else { assert false }
+    assert clipped.diagram_at(top.x + 10.0, 100.0) is .None
+}
+
+test "moves over a diagram card and its leave reach the app" {
+    let (e, l, shelf, id, _card_w) = diagram_target_page("```mermaid\ngraph TD\nA-->B\n```\n", 700.0, 400.0, 180.0)
+    let at = l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let (x, y) = (at.x + 20.0, at.y + 30.0)
+    let enter = diagram_target_event(.Move, x, y)
+    assert l.wants(e, enter)
+    let _ = l.handle(mut e, mut shelf, enter)
+    assert l.is_over_link()
+    // Movement within the same card is still for the app, to follow the pointer over its edges.
+    let within = diagram_target_event(.Move, x + 2.0, y + 1.0)
+    assert l.wants(e, within)
+    let _ = l.handle(mut e, mut shelf, within)
+    // A press on the card still enlarges it.
+    let down = diagram_target_event(.Down { button: .Left, clicks: 1 }, x + 2.0, y + 1.0)
+    let out = l.handle(mut e, mut shelf, down)
+    assert out.picture == .Some(id)
+    // Moving off the card reaches the app, and clears what the pointer is over.
+    let (ox, oy): (f32, f32) = (10.0, 5.0)
+    let away = diagram_target_event(.Move, ox, oy)
+    assert l.wants(e, away)
+    let _ = l.handle(mut e, mut shelf, away)
+    assert !l.is_over_link() && l.diagram_at(ox, oy) is .None
+    // Coming back, then leaving the page, reaches the app as well.
+    let back = diagram_target_event(.Move, x, y)
+    let _ = l.handle(mut e, mut shelf, back)
+    assert l.is_over_link()
+    let leave = diagram_target_event(.Leave, 0.0, 0.0)
+    assert l.wants(e, leave)
+    let _ = l.handle(mut e, mut shelf, leave)
+    assert !l.is_over_link()
+}

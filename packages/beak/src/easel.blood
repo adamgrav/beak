@@ -19,9 +19,37 @@ enum Motif {
     File { path: str }
     Bytes { bytes: Vec<u8> }
     Sketch { sketch: markdown.Sketch, source: str, w: f32 }
+    /// One edge of a Mermaid diagram drawn again from the geometry it was laid out with.
+    Hover { scene: diagrams.Scene, width: f32, generation: u64, edge: u64, serial: u64 }
 }
 
-struct Painted { win: u32, at: u64, w: f32, picture: Result<markdown.Raster, str> }
+/// A picture, and the measured scene of a Mermaid diagram when it was drawn.
+priv struct MadePicture {
+    raster: markdown.Raster
+    scene: Option<diagrams.Scene> = .None
+}
+
+/// What a painter made for a window.
+enum Painted {
+    Picture {
+        win: u32
+        at: u64
+        w: f32
+        pixels: f32
+        face: str
+        picture: Result<markdown.Raster, str>
+        scene: Option<diagrams.Scene>
+    }
+    Hover {
+        win: u32
+        at: u64
+        generation: u64
+        edge: u64
+        serial: u64
+        raster: markdown.Raster
+        scene: diagrams.Scene
+    }
+}
 
 pub linear struct Easel { orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted> }
 
@@ -43,22 +71,38 @@ pub fn Easel.release(move e: Easel) {
 /// Makes pictures until the easel is closed.
 fn paint_pictures(orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) needs { std.sys.Fs, repo.WakePipe, vector.CoreText } {
     while (try orders.recv()) is .Ok(o) {
-        let w = if o.what is .Sketch { w, .. } { w } else { 0.0 }
-        let _ = made.send(Painted { win: o.win, at: o.at, w, picture: paint(o.what, o.pixels, o.face) })
+        let Order { win, at, what, pixels, face } = move o
+        let painted: Painted = match move what {
+            .Hover { scene, width, generation, edge, serial } => {
+                let drawing = diagrams.rerender_prepared(scene, diagrams.Look.beak(), face, width, pixels, .Some(edge))
+                let raster = markdown.Raster { w: drawing.w, h: drawing.h, rgba: std.mem.take(mut drawing.pixels), shown_w: drawing.size.w, shown_h: drawing.size.h }
+                Painted.Hover { win, at, generation, edge, serial, raster, scene }
+            },
+            other => {
+                let w = if other is .Sketch { w, .. } { w } else { 0.0 }
+                let (picture, scene): (Result<markdown.Raster, str>, Option<diagrams.Scene>) = match paint(other, pixels, face.clone()) {
+                    .Ok(m) => { let MadePicture { raster, scene } = move m; (.Ok(raster), scene) },
+                    .Err(e) => (.Err(e), .None),
+                }
+                Painted.Picture { win, at, w, pixels, face, picture, scene }
+            },
+        }
+        let _ = made.send(move painted)
         wake.wake()
     }
 }
 
-priv fn paint(what: Motif, pixels: f32, face: str) -> Result<markdown.Raster, str> needs { std.sys.Fs, vector.CoreText } {
+priv fn paint(what: Motif, pixels: f32, face: str) -> Result<MadePicture, str> needs { std.sys.Fs, vector.CoreText } {
     match what {
-        .Bytes { bytes } => pictured(bytes, pixels)
-        .Sketch { sketch, source, w } => sketched(sketch, source, w, pixels, face)
+        .Bytes { bytes } => match pictured(bytes, pixels) { .Ok(raster) => .Ok(MadePicture { raster }), .Err(e) => .Err(e) },
+        .Sketch { sketch, source, w } => sketched(sketch, source, w, pixels, face),
+        .Hover { .. } => .Err("A hover is drawn from its scene."),
         .File { path } => {
             let len = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.len, .Err(_) => return .Err("There is no such picture.") }
             if len > markdown.MOST_BYTES { return .Err("This picture is too large.") }
             match (try std.sys.Fs.read(path)) {
-                .Ok(bytes) => pictured(bytes, pixels)
-                .Err(_) => .Err("There is no such picture.")
+                .Ok(bytes) => match pictured(bytes, pixels) { .Ok(raster) => .Ok(MadePicture { raster }), .Err(e) => .Err(e) },
+                .Err(_) => .Err("There is no such picture."),
             }
         }
     }
@@ -76,13 +120,20 @@ priv fn drawing(bytes: [u8], w: f32, pixels: f32) -> Result<markdown.Raster, str
     }
 }
 
-priv fn sketched(sketch: markdown.Sketch, source: str, w: f32, pixels: f32, face: str) -> Result<markdown.Raster, str> needs { vector.CoreText } {
+priv fn sketched(sketch: markdown.Sketch, source: str, w: f32, pixels: f32, face: str) -> Result<MadePicture, str> needs { vector.CoreText } {
     match sketch {
-        .Svg => drawing(source, w, pixels)
-        .Mermaid => match move (try diagrams.render_as(source, diagrams.Look.beak(), face, w, pixels)) {
-            .Ok(d) => .Ok(markdown.Raster { w: d.w, h: d.h, rgba: std.mem.take(mut d.pixels), shown_w: d.size.w, shown_h: d.size.h })
-            .Err(e) => .Err(e.message())
-        }
+        .Svg => match drawing(source, w, pixels) {
+            .Ok(raster) => .Ok(MadePicture { raster }),
+            .Err(e) => .Err(e),
+        },
+        .Mermaid => match move (try diagrams.render_prepared(source, diagrams.Look.beak(), face, w, pixels)) {
+            .Ok((drawing, scene)) => {
+                let words = diagram_text(scene)
+                let raster = markdown.Raster { w: drawing.w, h: drawing.h, rgba: std.mem.take(mut drawing.pixels), shown_w: drawing.size.w, shown_h: drawing.size.h, description: move words }
+                .Ok(MadePicture { raster, scene: .Some(scene) })
+            }
+            .Err(e) => .Err(e.message()),
+        },
     }
 }
 
@@ -102,15 +153,23 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
         let small = match what {
             .File { path } => !path.ends_with(".svg") && !path.ends_with(".svgz") && match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(f) => f.len <= SMALL, .Err(_) => true }
             .Bytes { bytes } => bytes.len() <= SMALL && !markdown.is_svg(bytes)
-            .Sketch { .. } => false
+            .Sketch { .. } | .Hover { .. } => false
         }
         if small && std.sys.Clock.now() < begun + PATIENCE_NS {
-            s.shelf.put(at, paint(what, s.pixels, s.code_face))
+            s.shelf.put(at, match paint(what, s.pixels, s.code_face) {
+                .Ok(m) => .Ok(m.raster),
+                .Err(e) => .Err(e),
+            })
             any = true
             continue
         }
         s.ordered.push((at, w))
         let _ = e.orders.send(Order { win: s.key, at, what, pixels: s.pixels, face: s.code_face.clone() })
+    }
+    // Hover work is coalesced here: one edge is on the easel, and only the latest edge is next.
+    if move s.diagram_hover.next_order() is .Some(h) {
+        let HoverOrder { item, generation, edge, serial, scene, width, pixels, face } = move h
+        let _ = e.orders.send(Order { win: s.key, at: item, pixels, face, what: .Hover { scene, width, generation, edge, serial } })
     }
     if any || !s.ordered.is_empty() { s.check_pictures() }
     any
@@ -125,14 +184,29 @@ pub fn Window.check_pictures(mut s: Window) needs { std.sys.Fs } {
 /// Takes in the pictures that are done.
 fn World.take_pictures(mut w: World, e: Easel) {
     while e.made.try_recv() is .Ok(m) {
-        let .Some(i) = w.app.at(m.win) else { continue }
-        w.app.windows[i].take_picture(m)
+        let win = match m { .Picture { win, .. } | .Hover { win, .. } => win }
+        let .Some(i) = w.app.at(win) else { continue }
+        w.app.windows[i].take_picture(move m)
     }
 }
 
 priv fn Window.take_picture(mut s: Window, move m: Painted) {
-    s.ordered.retain { o => !(o.0 == m.at && o.1 == m.w) }
-    // It may be wanted in another size by now.
-    let w = if s.shelf.what(m.at) is .Sketch { w, .. } { w } else { 0.0 }
-    if w == m.w { s.shelf.put(m.at, move m.picture) }
+    match move m {
+        .Picture { at, w, pixels, face, picture, scene, .. } => {
+            s.ordered.retain { o => !(o.0 == at && o.1 == w) }
+            // It may be wanted in another size by now.
+            let wanted_w = if s.shelf.what(at) is .Sketch { w: sketch_w, .. } { sketch_w } else { 0.0 }
+            if wanted_w == w {
+                let mermaid = s.shelf.what(at) is .Sketch { sketch: .Mermaid, .. }
+                if mermaid {
+                    let card = if picture is .Ok(raster) { raster.shown_w } else { w }
+                    let _ = s.diagram_hover.set_base(mut s.shelf, at, card, pixels, face, scene)
+                }
+                s.shelf.put(at, move picture)
+            }
+        },
+        .Hover { at, generation, edge, serial, raster, scene, .. } => {
+            let _ = s.diagram_hover.take_hover(mut s.shelf, at, generation, edge, serial, move raster, move scene)
+        },
+    }
 }

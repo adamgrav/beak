@@ -1,0 +1,428 @@
+/// Only one edge is drawn at once. Until its scene comes back, keep the newest pointer position.
+namespace beak
+
+/// Most hovered edges whose textures a window keeps.
+const HOVER_TEXTURES: u64 = 6
+/// Most bytes those textures take together.
+const HOVER_BYTES: u64 = 25_165_824
+/// Most bytes kept from the words of one diagram or edge.
+const DESCRIPTION_MOST: u64 = 1000
+
+priv fn bounded_text(move s: str, most: u64) -> str {
+    if s.len <= most { return s }
+    let cut = s.floor_char_boundary(most)
+    s[..cut].clone()
+}
+
+/// The first `most` bytes of `s`, never cutting a character in two.
+pub fn clip_text(s: str, most: u64) -> str { bounded_text(s.clone(), most) }
+
+/// All the words of a rendered diagram, bounded for a screen reader.
+pub fn diagram_text(scene: diagrams.Scene) -> str { bounded_text(scene.text(), DESCRIPTION_MOST) }
+
+/// The edge of `scene` at a point (`x`, `y`) on a card shown `shown` points wide. `card` is the
+/// width the scene was drawn for; when the shown width differs, the point is scaled to the card.
+pub fn hit_edge(scene: diagrams.Scene, card: f32, shown: f32, x: f32, y: f32) -> Option<u64> {
+    if !card.is_finite() || card <= 0.0 || !shown.is_finite() || shown <= 0.0 || !x.is_finite() || !y.is_finite() { return .None }
+    let k = card / shown
+    scene.edge_at_card(card, x * k, y * k)
+}
+
+/// What the easel needs to light one edge again from its measured scene.
+pub struct HoverOrder {
+    pub item: u64
+    pub generation: u64
+    pub edge: u64
+    pub serial: u64
+    pub scene: diagrams.Scene
+    pub width: f32
+    pub pixels: f32
+    pub face: str
+}
+
+@derive(Copy, Eq)
+priv struct HoverTarget { item: u64, generation: u64, edge: u64 }
+
+@derive(Copy, Eq)
+priv struct HoverInFlight { item: u64, generation: u64, edge: u64, serial: u64 }
+
+@derive(Copy)
+priv struct HoverPoint { item: u64, shown_w: f32, x: f32, y: f32 }
+
+priv struct HoverCard {
+    item: u64
+    /// None while the scene is out on the easel, to draw an edge again.
+    scene: Option<diagrams.Scene>
+    width: f32
+    pixels: f32
+    face: str
+    generation: u64
+}
+
+priv struct HoverPending {
+    item: u64
+    generation: u64
+    edge: u64
+    raster: markdown.Raster
+}
+
+priv struct HoverTexture {
+    item: u64
+    generation: u64
+    edge: u64
+    id: ui.ImageId
+    bytes: u64
+    used: u64
+}
+
+/// The measured diagrams of a window, one hovered edge, and its bounded texture cache.
+pub struct DiagramHover {
+    cards: Vec<HoverCard> = []
+    active: Option<HoverTarget> = .None
+    refused: Option<HoverTarget> = .None
+    inflight: Option<HoverInFlight> = .None
+    pending: Option<HoverPending> = .None
+    pointer: Option<HoverPoint> = .None
+    textures: Vec<HoverTexture> = []
+    retired: Vec<ui.ImageId> = []
+    shown: Option<(u64, ui.ImageId)> = .None
+    clock: u64 = 0
+    generation: u64 = 0
+}
+
+
+priv fn card_width(width: f32) -> f32 {
+    if width.is_finite() { width.max(1.0) } else { diagrams.Look.beak().max_width }
+}
+
+priv fn DiagramHover.card_index(h: DiagramHover, item: u64) -> Option<u64> {
+    for i in 0..h.cards.len() { if h.cards[i].item == item { return .Some(i) } }
+    .None
+}
+
+priv fn DiagramHover.texture_index(h: DiagramHover, item: u64, generation: u64, edge: u64) -> Option<u64> {
+    for i in 0..h.textures.len() {
+        if h.textures[i].item == item && h.textures[i].generation == generation && h.textures[i].edge == edge { return .Some(i) }
+    }
+    .None
+}
+
+pub fn DiagramHover.texture_count(h: DiagramHover) -> u64 { h.textures.len() }
+
+pub fn DiagramHover.texture_bytes(h: DiagramHover) -> u64 {
+    let total: u64 = 0
+    for t in h.textures { total += t.bytes }
+    total
+}
+
+pub fn DiagramHover.has_pending(h: DiagramHover) -> bool { h.pending is .Some(_) }
+
+/// The edge that the pointer is over, as its shelf picture and edge number.
+pub fn DiagramHover.active_edge(h: DiagramHover) -> Option<(u64, u64)> {
+    if h.active is .Some(a) { .Some((a.item, a.edge)) } else { .None }
+}
+
+/// The edge of picture `item` at a local point on a card `shown_w` points wide.
+pub fn DiagramHover.hit(h: DiagramHover, item: u64, shown_w: f32, x: f32, y: f32) -> Option<u64> {
+    let .Some(ci) = h.card_index(item) else { return .None }
+    let width = h.cards[ci].width
+    if h.cards[ci].scene is .Some(scene) { return hit_edge(scene, width, shown_w, x, y) }
+    .None
+}
+
+/// The words of edge `edge` of picture `item`, bounded for a hint or screen reader.
+pub fn DiagramHover.edge_text(h: DiagramHover, item: u64, edge: u64) -> Option<str> {
+    let .Some(ci) = h.card_index(item) else { return .None }
+    if h.cards[ci].scene is .Some(scene) {
+        if scene.edge_text(edge) is .Some(text) { return .Some(bounded_text(text, DESCRIPTION_MOST)) }
+    }
+    .None
+}
+
+pub fn DiagramHover.next_generation(mut h: DiagramHover) -> u64 {
+    h.generation += 1
+    h.generation
+}
+
+priv fn DiagramHover.oldest_texture(h: DiagramHover) -> u64 {
+    let k: u64 = 0
+    if h.textures.len() > 1 {
+        for i in 1..h.textures.len() {
+            if h.textures[i].used < h.textures[k].used { k = i }
+        }
+    }
+    k
+}
+
+priv fn DiagramHover.expire(mut h: DiagramHover, item: u64) {
+    let i: u64 = 0
+    while i < h.textures.len() {
+        if h.textures[i].item == item {
+            if move h.textures.try_remove(i) is .Some(t) { h.retired.push(t.id) }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Shows the cached texture of `key` on the shelf, or the shelf's own picture when there is none.
+priv fn DiagramHover.show(mut h: DiagramHover, mut shelf: markdown.Shelf, key: Option<(u64, u64, u64)>) -> bool {
+    let next: Option<(u64, ui.ImageId)> = .None
+    if key is .Some((item, generation, edge)) {
+        if h.texture_index(item, generation, edge) is .Some(i) {
+            let id = h.textures[i].id
+            h.clock += 1
+            h.textures[i].used = h.clock
+            next = .Some((item, id))
+        }
+    }
+    if h.shown == next {
+        if next is .Some((item, id)) {
+            if shelf.over_image(item) != .Some(id) {
+                shelf.set_over(item, .Some(id))
+                return true
+            }
+        }
+        return false
+    }
+    if h.shown is .Some((old, _)) { shelf.set_over(old, .None) }
+    if next is .Some((item, id)) { shelf.set_over(item, .Some(id)) }
+    h.shown = next
+    true
+}
+
+priv fn DiagramHover.aim(mut h: DiagramHover, mut shelf: markdown.Shelf, item: u64, generation: u64, edge: Option<u64>) -> bool {
+    let .Some(e) = edge else {
+        let changed = h.active is .Some(_) || h.pending is .Some(_)
+        h.active = .None
+        h.pending = .None
+        let shown = h.show(mut shelf, .None)
+        return changed || shown
+    }
+    if h.active == .Some(HoverTarget { item, generation, edge: e }) {
+        return h.show(mut shelf, .Some((item, generation, e)))
+    }
+    let keep = h.pending is .Some(p) && p.item == item && p.generation == generation && p.edge == e
+    if !keep { h.pending = .None }
+    h.active = .Some(HoverTarget { item, generation, edge: e })
+    let _ = h.show(mut shelf, .Some((item, generation, e)))
+    true
+}
+
+/// Records the pointer at a local point on picture `item` and lights the edge there. Returns
+/// whether what the shelf shows may have changed.
+pub fn DiagramHover.point(mut h: DiagramHover, item: u64, shown_w: f32, x: f32, y: f32, mut shelf: markdown.Shelf) -> bool {
+    let .Some(ci) = h.card_index(item) else {
+        h.pointer = .None
+        let changed = h.active is .Some(_) || h.pending is .Some(_)
+        h.active = .None
+        h.pending = .None
+        let shown = h.show(mut shelf, .None)
+        return changed || shown
+    }
+    let generation = h.cards[ci].generation
+    h.pointer = .Some(HoverPoint { item, shown_w, x, y })
+    let width = h.cards[ci].width
+    let available = h.cards[ci].scene is .Some(_)
+    let edge: Option<u64> = .None
+    if h.cards[ci].scene is .Some(scene) { edge = hit_edge(scene, width, shown_w, x, y) }
+    if available { return h.aim(mut shelf, item, generation, edge) }
+    // The scene is out on the easel. Keep the edge that shows until it comes back and is hit again.
+    if h.active is .Some(a) && a.item == item && a.generation == generation { return false }
+    let changed = h.active is .Some(_) || h.pending is .Some(_)
+    h.active = .None
+    h.pending = .None
+    let shown = h.show(mut shelf, .None)
+    changed || shown
+}
+
+priv fn DiagramHover.retake(mut h: DiagramHover, mut shelf: markdown.Shelf) -> bool {
+    let .Some(p) = h.pointer else { return false }
+    let .Some(ci) = h.card_index(p.item) else { return false }
+    let generation = h.cards[ci].generation
+    let width = h.cards[ci].width
+    let available = h.cards[ci].scene is .Some(_)
+    let edge: Option<u64> = .None
+    if h.cards[ci].scene is .Some(scene) { edge = hit_edge(scene, width, p.shown_w, p.x, p.y) }
+    if !available { return false }
+    h.aim(mut shelf, p.item, generation, edge)
+}
+
+/// Takes the pointer off every diagram. Returns whether what the shelf shows may have changed.
+pub fn DiagramHover.leave(mut h: DiagramHover, mut shelf: markdown.Shelf) -> bool {
+    let had = h.pointer is .Some(_) || h.active is .Some(_) || h.pending is .Some(_)
+    h.pointer = .None
+    h.active = .None
+    h.pending = .None
+    let shown = h.show(mut shelf, .None)
+    had || shown
+}
+
+/// Keeps the measured scene of a picture that was drawn, or forgets one that has none. A newer
+/// measurement expires the hovered textures and replies of the old one.
+pub fn DiagramHover.set_base(
+    mut h: DiagramHover, mut shelf: markdown.Shelf, item: u64, width: f32, pixels: f32, face: str, move scene: Option<diagrams.Scene>
+) -> bool {
+    let old_active = h.active is .Some(a) && a.item == item
+    let old_point = h.pointer is .Some(p) && p.item == item
+    if h.card_index(item) is .Some(i) { let _ = h.cards.try_remove(i) }
+    if h.active is .Some(a) && a.item == item { h.active = .None }
+    if h.pending is .Some(p) && p.item == item { h.pending = .None }
+    if h.pointer is .Some(p) && p.item == item { h.pointer = .None }
+    h.expire(item)
+    let generation = h.next_generation()
+    let held = move scene
+    if std.mem.take(mut held) is .Some(measured) {
+        h.cards.push(HoverCard { item, scene: .Some(measured), width: card_width(width), pixels, face: face.clone(), generation })
+    }
+    let shown = if old_active || (h.shown is .Some((shown_item, _)) && shown_item == item) {
+        h.show(mut shelf, .None)
+    } else {
+        false
+    }
+    old_active || old_point || shown
+}
+
+/// Takes an edge drawn again on the easel: its scene comes back, and its raster waits to upload
+/// when it is still the edge under the pointer.
+pub fn DiagramHover.take_hover(
+    mut h: DiagramHover, mut shelf: markdown.Shelf, item: u64, generation: u64, edge: u64, serial: u64,
+    move raster: markdown.Raster, move scene: diagrams.Scene
+) -> bool {
+    let matched = h.inflight is .Some(f) && f.item == item && f.generation == generation && f.edge == edge && f.serial == serial
+    if matched { h.inflight = .None }
+    let held: Option<diagrams.Scene> = .Some(move scene)
+    let restored = false
+    if h.card_index(item) is .Some(ci) {
+        if h.cards[ci].generation == generation && h.cards[ci].scene is .None {
+            if matched {
+                h.cards[ci].scene = std.mem.take(mut held)
+                restored = true
+            }
+        }
+    }
+    if restored && h.pointer is .Some(p) && p.item == item {
+        let _ = h.retake(mut shelf)
+    }
+    let accept = matched && restored && h.pending is .None
+    if accept {
+        if h.active is .Some(a) && a.item == item && a.generation == generation && a.edge == edge {
+            h.pending = .Some(HoverPending { item, generation, edge, raster: move raster })
+            return true
+        }
+    }
+    false
+}
+
+/// The next hovered edge for the easel to draw again, if one is wanted and none is on its way.
+pub fn DiagramHover.next_order(mut h: DiagramHover) -> Option<HoverOrder> {
+    if h.inflight is .Some(_) { return .None }
+    let target = h.active
+    let .Some(t) = target else { return .None }
+    if h.pending is .Some(_) || h.refused == .Some(t) { return .None }
+    if h.texture_index(t.item, t.generation, t.edge) is .Some(_) { return .None }
+    let .Some(ci) = h.card_index(t.item) else { return .None }
+    if h.cards[ci].generation != t.generation { return .None }
+    let width = h.cards[ci].width
+    let pixels = h.cards[ci].pixels
+    let face = h.cards[ci].face.clone()
+    let taken = std.mem.take(mut h.cards[ci].scene)
+    let .Some(scene) = taken else { return .None }
+    h.clock += 1
+    let serial = h.clock
+    h.inflight = .Some(HoverInFlight { item: t.item, generation: t.generation, edge: t.edge, serial })
+    .Some(HoverOrder { item: t.item, generation: t.generation, edge: t.edge, serial, scene, width, pixels, face })
+}
+
+/// Uploads a hovered card that came back and keeps the texture cache bounded, releasing every
+/// texture that expired. Says whether what the shelf shows may have changed.
+pub fn DiagramHover.settle(mut h: DiagramHover, mut window: ui.Window, mut shelf: markdown.Shelf) -> bool needs { ui.WindowHost } {
+    // Base images can be evicted by the shelf. Release their layout and all derived textures too.
+    let i = h.cards.len()
+    while i > 0 {
+        i -= 1
+        let item = h.cards[i].item
+        if shelf.image(item) is .None { let _ = h.set_base(mut shelf, item, 0.0, 0.0, "", .None) }
+    }
+    let retired = std.mem.take(mut h.retired)
+    for id in move retired { window.release_image(id) }
+    if std.mem.take(mut h.pending) is .Some(p) {
+        let HoverPending { item, generation, edge, raster } = move p
+        let current = h.active is .Some(a) && a.item == item && a.generation == generation && a.edge == edge
+        if current {
+            let markdown.Raster { w, h: high, rgba, .. } = move raster
+            let bytes = rgba.len()
+            let refuse = bytes > HOVER_BYTES
+            if !refuse {
+                let id = window.upload_image(rgba, w.to_u64(), high.to_u64())
+                if id.is_none() { refuse = true } else {
+                    if h.texture_index(item, generation, edge) is .Some(k) {
+                        if move h.textures.try_remove(k) is .Some(old) { window.release_image(old.id) }
+                    }
+                    h.clock += 1
+                    h.textures.push(HoverTexture { item, generation, edge, id, bytes, used: h.clock })
+                    while h.textures.len() > HOVER_TEXTURES || h.texture_bytes() > HOVER_BYTES {
+                        let k = h.oldest_texture()
+                        if move h.textures.try_remove(k) is .Some(old) {
+                            if h.shown is .Some((shown_item, shown_id)) && shown_item == old.item && shown_id == old.id {
+                                shelf.set_over(old.item, .None)
+                                h.shown = .None
+                            }
+                            window.release_image(old.id)
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            // Avoid an endless wake/draw/upload loop when the host cannot fit this texture.
+            if refuse { h.refused = .Some(HoverTarget { item, generation, edge }) }
+        }
+    }
+    let key: Option<(u64, u64, u64)> = if h.active is .Some(a) { .Some((a.item, a.generation, a.edge)) } else { .None }
+    h.show(mut shelf, key)
+}
+
+/// Lets go of every texture and scene of a window that is closing.
+pub fn DiagramHover.release(mut h: DiagramHover, mut window: ui.Window, mut shelf: markdown.Shelf) needs { ui.WindowHost } {
+    let retired = std.mem.take(mut h.retired)
+    for id in move retired { window.release_image(id) }
+    if h.shown is .Some((item, _)) {
+        shelf.set_over(item, .None)
+        h.shown = .None
+    }
+    let textures = std.mem.take(mut h.textures)
+    for t in move textures { window.release_image(t.id) }
+    h.cards = []
+    h.active = .None
+    h.inflight = .None
+    h.pending = .None
+    h.pointer = .None
+    h.refused = .None
+    h.generation = 0
+}
+
+
+fn Window.pointed_at(mut s: Window, target: Option<markdown.DiagramTarget>) {
+    if target is .Some(t) {
+        let _ = s.diagram_hover.point(t.id, t.w, t.x, t.y, mut s.shelf)
+    } else {
+        let _ = s.diagram_hover.leave(mut s.shelf)
+    }
+}
+
+/// Uploads a finished hover card and releases expired textures. Call beside `Shelf.hang`.
+pub fn Window.settle_diagram_hover(mut s: Window, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    s.diagram_hover.settle(mut window, mut s.shelf)
+}
+
+/// Releases the hover textures of a window that is closing.
+pub fn Window.release_diagram_hover(mut s: Window, mut window: ui.Window) needs { ui.WindowHost } {
+    s.diagram_hover.release(mut window, mut s.shelf)
+}
+
+/// The words of the edge under the pointer, if there is one.
+pub fn Window.hover_diagram_text(s: Window) -> Option<str> {
+    let .Some((item, edge)) = s.diagram_hover.active_edge() else { return .None }
+    s.diagram_hover.edge_text(item, edge)
+}

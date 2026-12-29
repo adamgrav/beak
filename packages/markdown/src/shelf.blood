@@ -3,7 +3,15 @@
 namespace markdown
 
 /// A picture as it goes to the window: straight RGBA, and how large it is to be shown.
-pub struct Raster { pub w: u32, pub h: u32, pub rgba: Vec<u8>, pub shown_w: f32, pub shown_h: f32 }
+pub struct Raster {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+    pub shown_w: f32
+    pub shown_h: f32
+    /// What a screen reader says about it, when it says more than "Picture".
+    pub description: str = ""
+}
 
 /// Something that a page wants to show.
 pub enum Want {
@@ -27,6 +35,10 @@ priv struct Item {
     stamp: u64 = 0
     /// The picture that shows until the new one is there.
     old: Option<(ui.ImageId, u64)> = .None
+    /// What a screen reader says about the picture, from the host that made it.
+    description: str = ""
+    /// The host's picture shown in place of this one while the pointer is on a drawing.
+    over: Option<ui.ImageId> = .None
 }
 
 /// What there is to show for a picture.
@@ -124,6 +136,7 @@ pub fn Shelf.want(mut s: Shelf, move want: Want) -> u64 {
 /// Has a picture made once more. The old one shows until then.
 priv fn Shelf.again(mut s: Shelf, i: u64) {
     if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
+    s.items[i].over = .None
     s.items[i].state = .Wanted
 }
 
@@ -166,12 +179,19 @@ pub fn Shelf.what(s: Shelf, i: u64) -> view Want { s.items[i].want }
 
 /// Puts a picture there, or says why there is none.
 pub fn Shelf.put(mut s: Shelf, i: u64, move made: Result<Raster, str>) {
+    s.items[i].over = .None
     match move made {
         .Ok(r) => {
-            s.items[i].size = .Some((r.shown_w, r.shown_h))
-            s.items[i].state = .Made { raster: move r }
+            let raster = r
+            let description = std.mem.replace(mut raster.description, "")
+            s.items[i].description = move description
+            s.items[i].size = .Some((raster.shown_w, raster.shown_h))
+            s.items[i].state = .Made { raster: move raster }
         },
-        .Err(why) => { s.items[i].state = .Bad { why: move why } },
+        .Err(why) => {
+            s.items[i].description = ""
+            s.items[i].state = .Bad { why: move why }
+        },
     }
     s.rev += 1
 }
@@ -240,6 +260,7 @@ pub fn Shelf.hang(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.Window
             window.release_image(id)
             full -= bytes
         }
+        s.items[i].over = .None
         s.items[i].state = .Gone
     }
     if any { s.rev += 1 }
@@ -250,6 +271,7 @@ pub fn Shelf.hang(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.Window
 pub fn Shelf.fall(mut s: Shelf) {
     for i in 0..s.items.len() {
         s.items[i].old = .None
+        s.items[i].over = .None
         if s.items[i].state is .Hung { .. } { s.items[i].state = .Gone }
     }
 }
@@ -273,10 +295,26 @@ pub fn Shelf.see(s: Shelf, i: u64) -> View {
     if s.items[i].size is .Some((w, h)) { .Ready { w, h } } else { .Waiting }
 }
 
-/// What the window calls the picture, if it has it.
+/// What the window calls the picture, if it has it. A host may show another picture in its place.
 pub fn Shelf.image(s: Shelf, i: u64) -> Option<ui.ImageId> {
-    if s.items[i].state is .Hung { id, .. } { return .Some(id) }
-    if s.items[i].old is .Some((id, _)) { .Some(id) } else { .None }
+    let own: Option<ui.ImageId> = if s.items[i].state is .Hung { id, .. } { .Some(id) } else if s.items[i].old is .Some((id, _)) { .Some(id) } else { .None }
+    if own is .None { return .None }
+    if s.items[i].over is .Some(id) { .Some(id) } else { own }
+}
+
+/// What a screen reader says about picture `i`, when the host that made it gave words.
+pub fn Shelf.description(s: Shelf, i: u64) -> str {
+    if i < s.items.len() { s.items[i].description.clone() } else { "" }
+}
+
+/// The picture that the host shows in place of `i` while the pointer is on it.
+pub fn Shelf.over_image(s: Shelf, i: u64) -> Option<ui.ImageId> {
+    if i < s.items.len() { s.items[i].over } else { .None }
+}
+
+/// Shows `id` in place of picture `i`, or its own picture when `id` is none.
+pub fn Shelf.set_over(mut s: Shelf, i: u64, id: Option<ui.ImageId>) {
+    if i < s.items.len() { s.items[i].over = id }
 }
 
 fn kind_of(k: highlights.Kind) -> kit.Syntax {
