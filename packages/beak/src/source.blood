@@ -35,17 +35,44 @@ pub fn Source.typed(s: Source) -> str { match s.amending { .Some(a) => a.typed.c
 /// a path alone does not name a row: before it stands which of the two.
 pub fn Source.list(mut s: Source, changes: Vec<repo.Change>) {
     s.conflicts = conflict_count(changes)
+    let tree = change_tree(changes)
+    tree.keep(s.tree)
+    if tree.used() is .None { s.part = .None }
+    s.tree = tree
+}
+
+priv fn change_tree(changes: Vec<repo.Change>) -> widgets.Tree {
     let tree = widgets.Tree.new([])
     for staged in [true, false] {
         let paths = [c.path.clone() for c in changes if c.staged == staged]
         if paths.is_empty() { continue }
         paths.sort()
+        // If a folder replaced a file only the folder has a row.
+        let hidden: std.Set<str> = std.Set.new()
+        for i in 1..paths.len() {
+            if !paths[i].starts_with(paths[i - 1]) { continue }
+            let prefix = "${paths[i - 1]}/"
+            let (at, _) = place_among(paths, prefix)
+            if at < paths.len() && paths[at].starts_with(prefix) { let _ = hidden.insert(paths[i - 1].clone()) }
+        }
+        if !hidden.is_empty() { paths.retain { path => !hidden.contains(path) } }
         tree.add_group(side_of(staged), paths)
     }
     tree.open_all()
-    tree.keep(s.tree)
-    if tree.used() is .None { s.part = .None }
-    s.tree = tree
+    tree
+}
+
+/// Follow the expanded tree, including natural file-name order within a folder. A file whose
+/// folder row has been compressed into its child comes last on that side.
+fn order_changes(mut changes: Vec<repo.Change>) {
+    if changes.len() < 2 { return }
+    let tree = change_tree(changes)
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..tree.len() { let _ = places.insert(tree.row(i).id.to_owned(), i) }
+    changes.sort_by_key { c =>
+        let place = places.get_cloned("${side_of(c.staged)}/${c.path}") ?? tree.len()
+        if c.staged { place } else { place + tree.len() + 1 }
+    }
 }
 
 priv fn side_of(staged: bool) -> str { if staged { "staged" } else { "changed" } }
