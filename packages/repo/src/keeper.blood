@@ -23,10 +23,9 @@ pub linear struct Keeper {
 }
 
 pub linear enum KeepJob {
-    Write { file: str, kept: Kept, force: bool }
-    Remove { file: str }
-    /// Says whether everything before it since the last such question worked.
-    Reached { done: std.sync.Sink<bool> }
+    Write { file: str, kept: Kept }
+    Wait { file: str, kept: Kept, done: std.sync.Sink<bool> }
+    Together { dir: str, changes: Vec<MovedWindow> }
 }
 
 /// Starts keeping windows in the folder `state`, and returns those of runs that ended, the one used
@@ -80,6 +79,7 @@ priv fn take_over(dir: str, into: str, mut found: Vec<Ended>) needs { std.sys.Fs
     let .Ok(lock) = (try lock_file(dir)) else { return }
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { return }
+    if (std.sys.Fs.exists("$dir/$TRANSFER") ?? true) && !finish_move(dir) { return }
     let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
     let leftover = false
     for entry in entries {
@@ -138,41 +138,29 @@ pub fn sort_ended(mut found: Vec<Ended>) {
 priv fn rank(f: Ended) -> u8 { if f.kept.is_small() { 1 } else { 0 } }
 
 /// Writes and removes files until [[Keeper.end]], one thing after the other.
+/// An acknowledgement belongs to one window and one request. A failed
+/// background write never answers a later, successful save on quit.
 pub fn write_kept(jobs: std.sync.Channel<KeepJob>) needs { std.sys.Fs } {
-    // Only the writer knows what was written successfully. Move a successful snapshot
-    // here for the next comparison, without another copy of every open draft.
-    let written: Map<str, Kept> = Map.new()
-    let (fine, open) = (true, true)
-    while open {
+    let journal = Journal {}
+    loop {
         match move (try jobs.recv()) {
-            .Ok(.Write { file, kept, force }) => {
-                if !force && written.get_view_str(file) is .Some(last) && last == kept { continue }
-                if (try put_whole(file, std.json.encode(kept), true)) is .Err(_) {
-                    let _ = written.remove(file)
-                    fine = false
-                } else {
-                    written.insert(move file, move kept)
-                }
-            }
-            .Ok(.Remove { file }) => {
-                let _ = written.remove(file)
-                if (try std.sys.Fs.remove(file)) is .Err(e) && !(e.kind is .NotFound) { fine = false }
-            }
-            .Ok(.Reached { done }) => {
-                // Nobody may wait for it.
-                let _ = done.send(fine)
+            .Ok(.Write { file, kept }) => { let _ = Journal.put(mut journal, move file, move kept, false) }
+            .Ok(.Wait { file, kept, done }) => {
+                let saved = Journal.put(mut journal, move file, move kept, true)
+                let _ = done.send(saved)
                 std.sync.Sink.release(move done)
-                fine = true
             }
-            .Err(_) => open = false
+            .Ok(.Together { dir, changes }) => { let _ = Journal.together(mut journal, move dir, move changes) }
+            .Err(_) => break
         }
     }
+    let _ = Journal.flush(mut journal)
 }
 
 priv fn KeepJob.refuse(move job: KeepJob) {
     match move job {
-        .Reached { done } => std.sync.Sink.release(move done)
-        .Write { .. } | .Remove { .. } => {}
+        .Wait { done, .. } => std.sync.Sink.release(move done)
+        .Write { .. } | .Together { .. } => {}
     }
 }
 
@@ -190,10 +178,14 @@ priv fn Keeper.give(k: Keeper, move job: KeepJob) -> bool {
     }
 }
 
-/// Waits until all that was given to it so far is on disk. Says whether that worked.
-priv fn Keeper.settled(k: Keeper) -> bool {
+/// Queues a cross-window action before either window's next ordinary save.
+pub fn Keeper.together(k: Keeper, move changes: Vec<MovedWindow>) -> bool {
+    k.give(.Together { dir: k.dir.clone(), changes: move changes })
+}
+
+priv fn Keeper.write_now(k: Keeper, move file: str, move kept: Kept) -> bool {
     let answer: std.sync.Channel<bool> = std.sync.Channel.new(1)
-    let given = k.give(.Reached { done: answer.sink() })
+    let given = k.give(.Wait { file, kept: move kept, done: answer.sink() })
     let fine = given && (answer.recv() ?? false)
     std.sync.Channel.release(move answer)
     fine
@@ -235,13 +227,12 @@ pub fn Keeping.keep(mut w: Keeping, k: Keeper, move kept: Kept, wait: bool) -> b
     w.due = .None
     if w.closed { return false }
     let file = k.file(w.key)
-    let given = k.give(if kept.is_empty() { .Remove { file } } else { .Write { file, kept: move kept, force: wait } })
-    given && (!wait || k.settled())
+    if wait { k.write_now(move file, move kept) } else { k.give(.Write { file, kept: move kept }) }
 }
 
 /// Forgets the window, which the user closed. The app may end with its last window, so this waits.
 pub fn Keeping.no_more(mut w: Keeping, k: Keeper) {
     w.closed = true
     w.due = .None
-    if k.give(.Remove { file: k.file(w.key) }) { let _ = k.settled() }
+    let _ = k.write_now(k.file(w.key), Kept {})
 }

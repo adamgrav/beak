@@ -1,0 +1,87 @@
+/// A tab can leave one window and enter another in a single action. Saving
+/// only one half can lose a draft or make two copies of it after a crash.
+namespace repo
+
+/// The files in this run are window-1.json, window-2.json and so on. An
+/// empty window means its file should be removed. Never take a path from
+/// the contents of a recovery file.
+@derive(std.Json)
+pub struct MovedWindow {
+    pub number: u32
+    pub kept: Kept
+}
+
+priv const TRANSFER: str = "transfer-v1"
+
+priv fn MovedWindow.file(m: MovedWindow, dir: str) -> str { "$dir/window-${m.number}.json" }
+
+priv fn forget_file(file: str) needs { std.sys.Fs } fails { Fault } {
+    if (try std.sys.Fs.remove(file)) is .Err(e) {
+        if e.kind is .NotFound { return }
+        fail Fault.io(e)
+    }
+    let dir = std.path.parent(file) ?? "."
+    io(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)))?
+}
+
+priv fn store_kept(file: str, kept: Kept) needs { std.sys.Fs } fails { Fault } {
+    if kept.is_empty() { forget_file(file)? } else { put_whole(file, std.json.encode(kept), true)? }
+}
+
+/// The receipt is authoritative until every individual file is current.
+/// Repeating the operation after an interruption is harmless.
+priv fn apply_move(dir: str, changes: Vec<MovedWindow>) needs { std.sys.Fs } fails { Fault } {
+    for w in changes { store_kept(w.file(dir), w.kept)? }
+    forget_file("$dir/$TRANSFER")?
+}
+
+/// Called under the old run's lock, before claiming any of its windows.
+priv fn finish_move(dir: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/$TRANSFER") ?? return false
+    let .Ok(changes) = (try std.json.decode<Vec<MovedWindow>>(text)) else { return false }
+    if changes.is_empty() || changes.any({ w => w.number == 0 }) { return false }
+    (try apply_move(dir, changes)) is .Ok(_)
+}
+
+/// Only the writer holds this. A failed transfer stays together until it can
+/// be written, even if a newer edit, close or transfer arrives in between.
+priv struct Journal {
+    written: Map<str, Kept> = Map.new()
+    dir: str = ""
+    pending: Vec<MovedWindow> = []
+}
+
+fn Journal.flush(mut j: Journal) -> bool needs { std.sys.Fs } {
+    if j.pending.is_empty() { return true }
+    if (try put_whole("${j.dir}/$TRANSFER", std.json.encode(j.pending), true)) is .Err(_) { return false }
+    if (try apply_move(j.dir, j.pending)) is .Err(_) { return false }
+    let saved = std.mem.take(mut j.pending)
+    saved.drain_with { move w =>
+        let file = w.file(j.dir)
+        if !w.kept.is_empty() { j.written.insert(move file, move w.kept) }
+    }
+    true
+}
+
+fn Journal.together(mut j: Journal, move dir: str, move changes: Vec<MovedWindow>) -> bool needs { std.sys.Fs } {
+    j.dir = dir
+    changes.drain_with { move w =>
+        let _ = j.written.remove(w.file(j.dir))
+        if j.pending.find_index({ old => old.number == w.number }) is .Some(i) {
+            j.pending[i] = w
+        } else { j.pending.push(move w) }
+    }
+    j.flush()
+}
+
+fn Journal.put(mut j: Journal, move file: str, move kept: Kept, force: bool) -> bool needs { std.sys.Fs } {
+    if j.pending.find_index({ w => w.file(j.dir) == file }) is .Some(i) {
+        j.pending[i].kept = kept
+        return j.flush()
+    }
+    if !force && j.written.get_view_str(file) is .Some(last) && last == kept { return true }
+    let _ = j.written.remove(file)
+    if (try store_kept(file, kept)) is .Err(_) { return false }
+    if !kept.is_empty() { j.written.insert(move file, move kept) }
+    true
+}

@@ -13,6 +13,8 @@ pub struct App {
     peers: Vec<Peer> = []
     /// A window was opened that has not seen to what became of the others.
     fresh: bool = false
+    /// All windows that exchanged tabs during this step, destinations first.
+    moved: Vec<u32> = []
 }
 
 /// Something that a window asked of the world outside the app.
@@ -65,6 +67,7 @@ pub fn App.used(mut a: App, win: u32) {
 /// Has the window `win` do this, and all windows what follows from it. Returns what is left to ask of
 /// the world outside.
 pub fn App.step(mut a: App, win: u32, f: |mut Window, mut Tx|) -> Vec<Asked> needs { Machine } {
+    a.moved.clear()
     let out: Vec<Asked> = []
     let notes: Vec<(u32, Note)> = []
     if a.at(win) is .Some(i) { a.turn(i, mut out, mut notes, f) }
@@ -108,7 +111,11 @@ priv fn App.turn(mut a: App, i: u64, mut out: Vec<Asked>, mut notes: Vec<(u32, N
     let wishes = std.mem.take(mut tx.wishes)
     wishes.drain_with { move w =>
         match move w {
-            .Tell { win: to, note } => notes.push((to, note))
+            .Tell { win: to, note } => {
+                if note is .Take { .. } { a.record_move(win, to) }
+                if note is .LetGo { .. } { a.record_move(to, win) }
+                notes.push((to, note))
+            }
             .CloseWindow => { out.push(Asked { win, wish: .Forget }); a.close(win, mut notes) }
             .Open { folder, kept } => {
                 let new = a.open(folder, .None, kept)
@@ -119,11 +126,27 @@ priv fn App.turn(mut a: App, i: u64, mut out: Vec<Asked>, mut notes: Vec<(u32, N
                 let root = match a.at(win) { .Some(i) => a.windows[i].edits.root.clone(), .None => "" }
                 let new = a.open(if root.is_empty() { .None } else { .Some(root) }, .Some(owner))
                 out.push(Asked { win: new, wish: .PlaceTab { source: win, at } })
+                a.record_move(win, new)
                 notes.push((new, .Take { tabs, current }))
             }
             other => out.push(Asked { win, wish: other })
         }
     }
+}
+
+priv fn App.record_move(mut a: App, from: u32, to: u32) {
+    for number in [to, from] { if !a.moved.contains(number) { a.moved.push(number) } }
+}
+
+/// Wait until all the windows have exchanged their tabs, including any
+/// small windows that have since closed. The writer needs the final state.
+fn App.movement(a: App) -> Vec<repo.MovedWindow> {
+    let changes: Vec<repo.MovedWindow> = []
+    for number in a.moved {
+        let kept = match a.at(number) { .Some(i) => a.windows[i].as_kept(), .None => repo.Kept {} }
+        changes.push(repo.MovedWindow { number, kept })
+    }
+    changes
 }
 
 /// Forgets the window, and has those that belong to it close too.

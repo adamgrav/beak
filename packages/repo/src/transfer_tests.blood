@@ -1,0 +1,100 @@
+/// Faults during a transfer must leave one complete version recoverable.
+namespace repo
+
+priv fn with_draft(text: str, now: u64) -> Kept {
+    Kept { root: "/code", used: now, tabs: [KeptTab { path: "a" }], drafts: [KeptDraft { path: "a", disk: "first", text: text.clone() }] }
+}
+
+priv fn detached(text: str) -> Vec<MovedWindow> {
+    [
+        MovedWindow { number: 2, kept: with_draft(text, 20) }
+        MovedWindow { number: 1, kept: kept_at("/code", 10) }
+    ]
+}
+
+test "transfer recovery replays any interrupted prefix exactly once" {
+    provide { std.sys.Host } {
+        for done in 0..3 {
+            let temp = std.r#test.TempDir.with_prefix("beak-replay")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let state = temp.path().clone()
+            let old = "$state/windows/1000-1"
+            put("$old/window-1.json", std.json.encode(with_draft("older", 9)))?
+            let moves = detached("newer")
+            put_whole("$old/$TRANSFER", std.json.encode(moves), true)?
+            for i in 0..done { store_kept("$old/window-${moves[i].number}.json", moves[i].kept)? }
+            {
+                let (k, found) = Keeper.begin(state)?
+                defer k.release()
+                assert found.len() == 2
+                assert found[0].kept == kept_at("/code", 10)
+                assert found[1].kept == with_draft("newer", 20)
+            }
+            let (next, again) = Keeper.begin(state)?
+            defer next.release()
+            assert again.len() == 2 && again[0].kept.drafts.is_empty()
+            assert again[1].kept == with_draft("newer", 20)
+        }
+    }
+}
+
+test "transfer recovery leaves old snapshots intact if it cannot publish" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-receipt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let journal = Journal {}
+        let from = "$dir/window-1.json"
+        let to = "$dir/window-2.json"
+        let was = with_draft("old", 9)
+        assert Journal.put(mut journal, from.clone(), was.clone(), false)
+        provide { PutWholeFailRename } {
+            assert !Journal.together(mut journal, dir.clone(), detached("new"))
+            assert !Journal.put(mut journal, from.clone(), Kept {}, true)
+        }
+        assert text_at(from)? == std.json.encode(was)
+        assert !std.sys.Fs.exists(to)?
+        assert Journal.put(mut journal, to.clone(), with_draft("newest", 21), true)
+        assert !std.sys.Fs.exists(from)?
+        assert text_at(to)? == std.json.encode(with_draft("newest", 21))
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "transfer recovery protects pending destinations from later timers and closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("beak-together")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.path().clone()
+        let block = {
+            let (k, _) = Keeper.begin(state)?
+            defer k.release()
+            let block = k.file("window-2")
+            std.sys.Fs.create_dir_mode(block, 0o700)?
+            let ok: Vec<bool> = []
+            scope {
+                let jobs = k.jobs
+                let writing = fork { write_kept(jobs) }
+                let src = Keeping.new("window-1")
+                let dest = Keeping.new("window-2")
+                let other = Keeping.new("window-3")
+                ok.push(src.keep(k, with_draft("old", 9), true))
+                ok.push(k.together(detached("new")))
+                ok.push(!src.keep(k, kept_at("/code", 11), true))
+                ok.push(!dest.keep(k, with_draft("latest", 21), true))
+                src.no_more(k)
+                ok.push(other.keep(k, kept_at("/elsewhere", 80), true))
+                k.end()
+                writing.join_ok()
+            }
+            assert ok == [true, true, true, true, true]
+            block
+        }
+        std.sys.Fs.remove_tree(block)?
+        let (next, found) = Keeper.begin(state)?
+        defer next.release()
+        assert found.len() == 2
+        assert found[0].kept == with_draft("latest", 21)
+        assert found[1].kept == kept_at("/elsewhere", 80)
+    }
+}
