@@ -1,0 +1,168 @@
+/// Random line and hunk staging against a reference model of the working tree and the index.
+namespace repo
+
+/// Raise this locally to exercise more turns; the seed keeps every run identical.
+priv const REPLAY_TURNS: u64 = 24
+
+/// `text` as lines, each with its break, so the last may end without one.
+priv fn replay_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len {
+        let to = std.num.min(std.text.find_byte_in(text, from, text.len, '\n') + 1, text.len)
+        out.push(text[from..to].clone())
+        from = to
+    }
+    out
+}
+
+priv fn replay_join(lines: Vec<str>) -> str {
+    let out = ""
+    for line in lines { out.push(line.clone()) }
+    out
+}
+
+/// Lines `at..at_to` of the current text became `from..from_to` of another.
+@derive(Copy, Eq, Show)
+priv struct ReplaySpan { at: u64, at_to: u64, from: u64, from_to: u64 }
+
+/// The runs that differ between `a` and `b`, from top to bottom.
+priv fn replay_spans(a: Vec<str>, b: Vec<str>) -> Vec<ReplaySpan> {
+    let (n, m) = (a.len(), b.len())
+    let w = m + 1
+    let dp: Vec<u64> = Vec.filled((n + 1) * w, 0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            if a[i] == b[j] {
+                dp[i * w + j] = dp[(i + 1) * w + j + 1] + 1
+            } else {
+                let down = dp[(i + 1) * w + j]
+                let right = dp[i * w + j + 1]
+                dp[i * w + j] = if down >= right { down } else { right }
+            }
+        }
+    }
+    let out: Vec<ReplaySpan> = []
+    let (i, j) = (0u64, 0u64)
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        let (at, from) = (i, j)
+        while i < n || j < m {
+            if i < n && j < m && a[i] == b[j] { break }
+            if i < n && (j == m || dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { i += 1 } else { j += 1 }
+        }
+        out.push(ReplaySpan { at, at_to: i, from, from_to: j })
+    }
+    out
+}
+
+/// `text` with one span made `other`.
+priv fn replay_swap(text: Vec<str>, other: Vec<str>, span: ReplaySpan) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..span.at { out.push(text[i].clone()) }
+    for i in span.from..span.from_to { out.push(other[i].clone()) }
+    for i in span.at_to..text.len() { out.push(text[i].clone()) }
+    out
+}
+
+/// One line of a span moved from `text` to `other`.
+priv fn replay_line(text: Vec<str>, other: Vec<str>, span: ReplaySpan, pick: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let gone = span.at_to - span.at
+    let come = span.from_to - span.from
+    if gone == 0 {
+        let k = pick % come
+        for i in 0..span.at { out.push(text[i].clone()) }
+        out.push(other[span.from + k].clone())
+        for i in span.at..text.len() { out.push(text[i].clone()) }
+    } else if come == 0 {
+        let drop = span.at + pick % gone
+        for i in 0..text.len() { if i != drop { out.push(text[i].clone()) } }
+    } else {
+        let k = pick % std.num.min(gone, come)
+        let replace = span.at + k
+        for i in 0..text.len() {
+            if i == replace { out.push(other[span.from + k].clone()) } else { out.push(text[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn replay_git_text(dir: str, path: str) -> str needs { std.sys.Process, Shell } fails { Fault } {
+    lossy(output(dir, ["show", ":$path"])?)
+}
+
+test "replays consecutive stage and unstage hunks and lines" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let tmp = provide { Rig, Shell.Fixed(vars.clone()) } { temp_folder("replay")? }
+    provide { Rig, Shell.Fixed(move vars), Trash.Folder("$tmp/trash") } {
+        let dir = "$tmp/repo"
+        defer remove_folder(tmp)
+        std.sys.Fs.make_dir_all(dir)?
+        new_repo(dir)?
+        let path = "notes.txt"
+        // Repeated lines, and no final newline in the commit but one in the worktree.
+        let committed = "alpha\nrepeat\nbeta\nrepeat\ngamma"
+        let changed = "alpha\nrepeat\nchanged\nrepeat\nnew\nrepeat\ngamma\n"
+        save_as(dir, path, committed.clone(), "base")?
+        put("$dir/$path", changed.clone())?
+
+        let index_text = committed.clone()
+        let work_text = changed.clone()
+        let rng = std.rand.seeded(0x5eed_1229)
+        for _ in 0..REPLAY_TURNS {
+            let do_stage = rng.below(2) == 0
+            let use_line = rng.below(2) == 0
+            let target = if do_stage { work_text.clone() } else { committed.clone() }
+            if index_text == target {
+                do_stage = !do_stage
+                target = if do_stage { work_text.clone() } else { committed.clone() }
+            }
+            assert index_text != target
+            let spans = replay_spans(replay_lines(index_text.clone()), replay_lines(target.clone()))
+            assert !spans.is_empty()
+            let span = spans[rng.below(spans.len())]
+            let next = if use_line {
+                let one = replay_join(replay_line(replay_lines(index_text.clone()), replay_lines(target.clone()), span, rng.below(1000)))
+                if one == index_text { replay_join(replay_swap(replay_lines(index_text.clone()), replay_lines(target.clone()), span)) } else { one }
+            } else {
+                replay_join(replay_swap(replay_lines(index_text.clone()), replay_lines(target.clone()), span))
+            }
+            assert next != index_text
+            write_index(dir, path.clone(), index_text.clone(), next.clone())?
+            index_text = next
+            assert text_at("$dir/$path")? == work_text
+            assert replay_git_text(dir, path)? == index_text
+        }
+
+        // Restore the worktree to what is staged, as Discard does.
+        let changes = snapshot(dir, .Stages)?.changes
+        let tracked: Vec<Change> = []
+        for c in changes { if !c.staged && !(c.status is .Untracked) { tracked.push(c.clone()) } }
+        discard(dir, tracked, [])?
+        work_text = index_text.clone()
+        assert text_at("$dir/$path")? == work_text
+        assert replay_git_text(dir, path)? == index_text
+
+        // Unstage everything and restore the commit, including its missing final newline.
+        unstage(dir, [path.clone()])?
+        index_text = committed.clone()
+        let remaining = snapshot(dir, .Stages)?.changes
+        let unstaged_now: Vec<Change> = []
+        for c in remaining { if !c.staged && !(c.status is .Untracked) { unstaged_now.push(c.clone()) } }
+        discard(dir, unstaged_now, [])?
+        work_text = committed.clone()
+        assert text_at("$dir/$path")? == work_text
+        assert replay_git_text(dir, path)? == committed
+        assert lossy(output(dir, ["diff", "--cached", "--name-only", "--", path.clone()])?) == ""
+        assert lossy(output(dir, ["diff", "--name-only", "--", path.clone()])?) == ""
+    }
+}
