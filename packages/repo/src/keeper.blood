@@ -23,7 +23,7 @@ pub linear struct Keeper {
 }
 
 pub linear enum KeepJob {
-    Write { file: str, kept: Kept }
+    Write { file: str, kept: Kept, force: bool }
     Remove { file: str }
     /// Says whether everything before it since the last such question worked.
     Reached { done: std.sync.Sink<bool> }
@@ -116,11 +116,25 @@ priv fn rank(f: Ended) -> u8 { if f.kept.is_small() { 1 } else { 0 } }
 
 /// Writes and removes files until [[Keeper.end]], one thing after the other.
 pub fn write_kept(jobs: std.sync.Channel<KeepJob>) needs { std.sys.Fs } {
+    // Only the writer knows what was written successfully. Move a successful snapshot
+    // here for the next comparison, without another copy of every open draft.
+    let written: Map<str, Kept> = Map.new()
     let (fine, open) = (true, true)
     while open {
         match move (try jobs.recv()) {
-            .Ok(.Write { file, kept }) => if (try put_whole(file, std.json.encode(kept), true)) is .Err(_) { fine = false }
-            .Ok(.Remove { file }) => { let _ = try std.sys.Fs.remove(file) }
+            .Ok(.Write { file, kept, force }) => {
+                if !force && written.get_view_str(file) is .Some(last) && last == kept { continue }
+                if (try put_whole(file, std.json.encode(kept), true)) is .Err(_) {
+                    let _ = written.remove(file)
+                    fine = false
+                } else {
+                    written.insert(move file, move kept)
+                }
+            }
+            .Ok(.Remove { file }) => {
+                let _ = written.remove(file)
+                if (try std.sys.Fs.remove(file)) is .Err(e) && !(e.kind is .NotFound) { fine = false }
+            }
             .Ok(.Reached { done }) => {
                 // Nobody may wait for it.
                 let _ = done.send(fine)
@@ -179,8 +193,6 @@ pub struct Keeping {
     /// When the window was used last, in milliseconds since 1970.
     pub used: u64 = 0
     pub frame: Option<Frame> = .None
-    /// As it was kept last.
-    priv last: Kept = Kept {}
     /// When it is to be looked at again, on the clock that measures time.
     priv due: Option<u64> = .None
     priv closed: bool = false
@@ -196,13 +208,11 @@ pub fn Keeping.due(w: Keeping) -> Option<u64> { w.due }
 
 /// Keeps the window as it is now. Says whether that is certain, if `wait`ed for. When it isn't, it is
 /// tried again when something else happens.
-pub fn Keeping.keep(mut w: Keeping, k: Keeper, kept: Kept, wait: bool) -> bool {
+pub fn Keeping.keep(mut w: Keeping, k: Keeper, move kept: Kept, wait: bool) -> bool {
     w.due = .None
     if w.closed { return false }
-    if kept == w.last && !wait { return true }
     let file = k.file(w.key)
-    let given = k.give(if kept.is_empty() { .Remove { file } } else { .Write { file, kept: kept.clone() } })
-    w.last = kept.clone()
+    let given = k.give(if kept.is_empty() { .Remove { file } } else { .Write { file, kept: move kept, force: wait } })
     given && (!wait || k.settled())
 }
 

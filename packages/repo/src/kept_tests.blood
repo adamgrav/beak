@@ -201,3 +201,38 @@ test "places windows that are made of others" {
     assert twin.drafts.is_empty()
     assert (twin.stood() ?? Frame {}).position == pair(70, 80)
 }
+
+test "the same queued window retries a failed write and a final save repairs a missing file" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let state = temp_folder("kept-retry")?
+        defer remove_folder(state)
+        let (k, _) = Keeper.begin(state)?
+        let file = k.file("main")
+        let blocked = "$file.new"
+        let seen: Vec<bool> = []
+        scope {
+            let jobs = k.jobs
+            let writing = fork { write_kept(jobs) }
+            let w = Keeping.new("main")
+            let other = Keeping.new("other")
+            assert (try make_private(blocked)) is .Ok(_)
+            seen.push(w.keep(k, kept_at("/a", 1), false))
+            // The barrier of another window reports that first, failed write.
+            seen.push(!other.keep(k, kept_at("/b", 2), true))
+            remove_folder(blocked)
+            seen.push(w.keep(k, kept_at("/a", 1), false))
+            seen.push(other.keep(k, kept_at("/b", 3), true))
+            seen.push((text_at(file) ?? "") == std.json.encode(kept_at("/a", 1)))
+            let _ = try std.sys.Fs.remove(file)
+            seen.push(w.keep(k, kept_at("/a", 1), true))
+            seen.push((text_at(file) ?? "") == std.json.encode(kept_at("/a", 1)))
+            w.no_more(k)
+            other.no_more(k)
+            k.end()
+            writing.join_ok()
+        }
+        k.release()
+        assert seen == [true, true, true, true, true, true, true]
+    }
+}
