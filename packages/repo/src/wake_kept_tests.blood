@@ -1,0 +1,131 @@
+/// Timer snapshots wait in one coalescing batch per segment, behind the writer.
+namespace repo
+
+/// Stalls the writer's first sync until `gate` is opened, then counts every finished sync.
+priv layer WakeStall(gate: std.sync.Shared<std.sync.WaitFlag>, entered: std.sync.Shared<std.sync.WaitFlag>, syncs: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        entered.with { f => f.notify_all() }
+        let opened = gate.with { f => f.wait_timeout(2_000_000_000) }
+        if !opened { fail std.sys.io_of(std.os.ETIMEDOUT, "") }
+        let _ = syncs.with { c => c.fetch_add(1, .Relaxed) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "stalled disk coalesces timers to one latest snapshot per window" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let state = temp_folder("wake-coalesce")?
+        defer remove_folder(state)
+        let gate = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move gate)
+        let entered = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move entered)
+        let syncs = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move syncs)
+        let (k, _) = Keeper.begin(state)?
+        defer k.release()
+        let file = k.file("main")
+        let other_file = k.file("other")
+        let seen: Vec<bool> = []
+        provide { WakeStall(gate, entered, syncs) } {
+            scope {
+                let jobs = k.jobs
+                let writing = fork { write_kept(jobs) }
+                let w = Keeping.new("main")
+                let other = Keeping.new("other")
+                seen.push(w.keep(k, kept_at("/first", 1), false))
+                seen.push(entered.with { f => f.wait_timeout(2_000_000_000) })
+                for i in 0..5 { seen.push(w.keep(k, kept_at("/latest", 10 + i), false)) }
+                seen.push(other.keep(k, kept_at("/other", 9), false))
+                gate.with { f => f.notify_all() }
+                k.end()
+                writing.join_ok()
+            }
+        }
+        let count = syncs.with { c => c.load(.Relaxed) }
+        assert seen == [true, true, true, true, true, true, true, true]
+        assert count == 3
+        assert (text_at(file) ?? "") == std.json.encode(kept_at("/latest", 14))
+        assert (text_at(other_file) ?? "") == std.json.encode(kept_at("/other", 9))
+    }
+}
+
+test "timer batches respect wait together and close order" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let state = temp_folder("wake-order")?
+        defer remove_folder(state)
+        let gate = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move gate)
+        let entered = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move entered)
+        let syncs = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move syncs)
+        let (k, _) = Keeper.begin(state)?
+        defer k.release()
+        let w1 = Keeping.new("window-1")
+        let w3 = Keeping.new("window-3")
+        let seen: Vec<bool> = []
+        provide { WakeStall(gate, entered, syncs) } {
+            scope {
+                let jobs = k.jobs
+                let writing = fork { write_kept(jobs) }
+                seen.push(w1.keep(k, kept_at("/first", 1), false))
+                seen.push(entered.with { f => f.wait_timeout(2_000_000_000) })
+                seen.push(w1.keep(k, kept_at("/timer1", 2), false))
+                seen.push(w1.keep(k, kept_at("/timer2", 3), false))
+                let changes: Vec<MovedWindow> = [
+                    MovedWindow { number: 2, kept: kept_at("/two", 20) }
+                    MovedWindow { number: 3, kept: kept_at("/three-before", 30) }
+                ]
+                seen.push(k.together(changes))
+                seen.push(w3.keep(k, kept_at("/three-after", 31), false))
+                gate.with { f => f.notify_all() }
+                seen.push(w1.keep(k, kept_at("/wait", 4), true))
+                seen.push(w1.keep(k, kept_at("/closed", 5), false))
+                k.end()
+                writing.join_ok()
+            }
+        }
+        assert seen == [true, true, true, true, true, true, true, true]
+        assert (text_at(k.file("window-1")) ?? "") == std.json.encode(kept_at("/closed", 5))
+        assert (text_at(k.file("window-2")) ?? "") == std.json.encode(kept_at("/two", 20))
+        assert (text_at(k.file("window-3")) ?? "") == std.json.encode(kept_at("/three-after", 31))
+    }
+}
+
+test "timer replacement retains one snapshot and never copies its draft on the UI thread" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let state = temp_folder("wake-bounded")?
+        defer remove_folder(state)
+        let (k, _) = Keeper.begin(state)?
+        defer k.release()
+        let w = Keeping.new("window-1")
+        // The writer is deliberately absent. Count only the cost of
+        // handing off already-owned snapshots, including replacement.
+        let sizes: Vec<u64> = []
+        for i in 0..32u64 {
+            let d = KeptDraft { path: "a", text: "x".repeat(262144) }
+            let kept = Kept { root: "/here", drafts: [d], used: i }
+            let before = std.perf.heap_bytes()
+            let sent = w.keep(k, move kept, false)
+            let cost = std.perf.heap_bytes() - before
+            assert sent
+            sizes.push(cost)
+        }
+        let last = k.waiting.with_mutex { mut b =>
+            let .Some(batch) = b.current else { return 0u64 }
+            batch.with_mutex { mut items =>
+                if items.len() == 1 { items[0].1.used } else { 0u64 }
+            }
+        }
+        assert last == 31
+        assert sizes.all({ n => n < 65536 })
+        k.end()
+        assert !w.keep(k, kept_at("/closed", 32), false)
+        assert !w.keep(k, kept_at("/closed", 32), true)
+    }
+}

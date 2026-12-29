@@ -20,12 +20,20 @@ pub linear struct Keeper {
     pub jobs: std.sync.Channel<KeepJob>
     priv dir: str
     priv lock: std.os.Fd
+    priv waiting: std.sync.Shared<std.sync.Mutex<WakeBatches>>
+}
+
+/// Timer snapshots waiting for the writer, one per window, and the batch that the next one joins.
+priv struct WakeBatches {
+    current: Option<std.sync.Shared<std.sync.Mutex<Vec<(str, Kept)>>>> = .None
 }
 
 pub linear enum KeepJob {
     Write { file: str, kept: Kept }
     Wait { file: str, kept: Kept, done: std.sync.Sink<bool> }
     Together { dir: str, changes: Vec<MovedWindow> }
+    /// A batch of timer snapshots that are ready to be written, after the producer has put them in.
+    Batch { batch: std.sync.Shared<std.sync.Mutex<Vec<(str, Kept)>>> }
 }
 
 /// Starts keeping windows in the folder `state`, and returns those of runs that ended, the one used
@@ -49,7 +57,8 @@ pub fn Keeper.begin(state: str) -> (Keeper, Vec<Ended>) needs { std.sys.Fs, std.
         if entry.kind is .Dir { take_over("$all/${entry.name}", dir, mut found) }
     }
     found.sort_by { a, b => a.kept.used.cmp(b.kept.used) }
-    (Keeper { jobs: std.sync.Channel.unbounded(), dir, lock }, found)
+    let waiting = std.sync.Shared.new_mutex<WakeBatches>(WakeBatches {})
+    (Keeper { jobs: std.sync.Channel.unbounded(), dir, lock, waiting }, found)
 }
 
 priv fn lock_file(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
@@ -164,6 +173,11 @@ pub fn write_kept(jobs: std.sync.Channel<KeepJob>) needs { std.sys.Fs } {
                 std.sync.Sink.release(move done)
             }
             .Ok(.Together { dir, changes }) => { let _ = Journal.together(mut journal, move dir, move changes) }
+            .Ok(.Batch { batch }) => {
+                let items = batch.with_mutex { mut items => std.mem.take(mut items) }
+                std.sync.Shared.release_mutex(move batch)
+                for (file, kept) in move items { let _ = Journal.put(mut journal, move file, move kept, false) }
+            }
             .Err(_) => break
         }
     }
@@ -174,11 +188,12 @@ priv fn KeepJob.refuse(move job: KeepJob) {
     match move job {
         .Wait { done, .. } => std.sync.Sink.release(move done)
         .Write { .. } | .Together { .. } => {}
+        .Batch { batch } => std.sync.Shared.release_mutex(move batch)
     }
 }
 
 priv fn Keeper.give(k: Keeper, move job: KeepJob) -> bool {
-    match move k.jobs.send(move job) {
+    match move k.jobs.try_send(move job) {
         .Ok(_) => true
         .Err(.Full { item }) => {
             item.refuse()
@@ -191,26 +206,82 @@ priv fn Keeper.give(k: Keeper, move job: KeepJob) -> bool {
     }
 }
 
+/// A timer can replace an older timer for this window only until the
+/// writer takes the batch or a move, explicit save or close seals it.
+priv fn WakeBatches.replace(mut b: WakeBatches, move next: Option<std.sync.Shared<std.sync.Mutex<Vec<(str, Kept)>>>>) {
+    if move std.mem.replace(mut b.current, move next) is .Some(old) {
+        std.sync.Shared.release_mutex(move old)
+    }
+}
+
+priv fn Keeper.write_soon(k: Keeper, move path: str, move value: Kept) -> bool {
+    let incoming: Option<(str, Kept)> = .Some((path, value))
+    k.waiting.with_mutex { mut batches =>
+        if batches.current is .Some(held) {
+            let joined = held.with_mutex { mut items =>
+                if items.is_empty() { return false }
+                let .Some((window, snapshot)) = std.mem.take(mut incoming) else { return false }
+                if items.find_index({ old => old.0 == window }) is .Some(i) {
+                    items[i] = (window, snapshot)
+                } else { items.push((window, snapshot)) }
+                true
+            }
+            if joined { return true }
+        }
+        let .Some(item) = std.mem.take(mut incoming) else { return false }
+        let items: Vec<(str, Kept)> = [item]
+        let batch = std.sync.Shared.new_mutex<Vec<(str, Kept)>>(move items)
+        if k.give(.Batch { batch: batch.share() }) {
+            batches.replace(.Some(batch))
+            true
+        } else {
+            std.sync.Shared.release_mutex(move batch)
+            false
+        }
+    }
+}
+
+/// A synchronous write or multi-window move must stay in order.
+priv fn Keeper.after_batch(k: Keeper, move job: KeepJob) -> bool {
+    let next: Option<KeepJob> = .Some(move job)
+    let given = k.waiting.with_mutex { mut batches =>
+        batches.replace(.None)
+        let .Some(job) = move std.mem.take(mut next) else { return false }
+        k.give(move job)
+    }
+    if move next is .Some(left) { left.refuse() }
+    given
+}
+
 /// Queues a cross-window action before either window's next ordinary save.
 pub fn Keeper.together(k: Keeper, move changes: Vec<MovedWindow>) -> bool {
-    k.give(.Together { dir: k.dir.clone(), changes: move changes })
+    k.after_batch(.Together { dir: k.dir.clone(), changes: move changes })
 }
 
 priv fn Keeper.write_now(k: Keeper, move file: str, move kept: Kept) -> bool {
     let answer: std.sync.Channel<bool> = std.sync.Channel.new(1)
-    let given = k.give(.Wait { file, kept: move kept, done: answer.sink() })
+    let given = k.after_batch(.Wait { file, kept: move kept, done: answer.sink() })
     let fine = given && (answer.recv() ?? false)
     std.sync.Channel.release(move answer)
     fine
 }
 
 /// Ends [[write_kept]] once it has done what it was given.
-pub fn Keeper.end(k: Keeper) { k.jobs.close() }
+pub fn Keeper.end(k: Keeper) {
+    k.waiting.with_mutex { mut batches =>
+        batches.replace(.None)
+        k.jobs.close()
+    }
+}
 
 pub fn Keeper.release(move k: Keeper) needs { std.sys.Fs } {
-    let Keeper { jobs, dir: _, lock } = move k
+    let Keeper { jobs, dir: _, lock, waiting } = move k
     jobs.close_drain() { move job => job.refuse() }
     std.sys.Fs.close_quiet(move lock)
+    std.sync.Shared.release_mutex_with(move waiting) { move batches =>
+        let WakeBatches { current } = move batches
+        if move current is .Some(batch) { std.sync.Shared.release_mutex(move batch) }
+    }
 }
 
 /// What a window knows of how it is kept. It is part of its state.
@@ -240,7 +311,7 @@ pub fn Keeping.keep(mut w: Keeping, k: Keeper, move kept: Kept, wait: bool) -> b
     w.due = .None
     if w.closed { return false }
     let file = k.file(w.key)
-    if wait { k.write_now(move file, move kept) } else { k.give(.Write { file, kept: move kept }) }
+    if wait { k.write_now(move file, move kept) } else { k.write_soon(move file, move kept) }
 }
 
 /// Forgets the window, which the user closed. The app may end with its last window, so this waits.
