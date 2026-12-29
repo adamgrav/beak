@@ -10,6 +10,11 @@ pub struct Since {
     /// The state of the text that they are of, and whether they are to be found again.
     rev: u64 = 0
     stale: bool = true
+    /// Bytes shared with the base at each end. Both equal the size
+    /// of the file when it is clean.
+    head: u64 = 0
+    tail: u64 = 0
+    size: u64 = 0
 }
 
 /// The block whose old text shows: that of the file at `path` marked at `line`.
@@ -42,16 +47,20 @@ fn Since.set(mut s: Since, move base: Option<str>) {
 
 /// The blocks that differ between two texts.
 fn between(old: str, new: editor.Text) -> Vec<diffs.Block> {
-    if new.same(old) { return [] }
-    // Most of a file is the same at both ends, which is quicker to tell than to compare.
-    let (from, to, a, b) = new.difference(old)
+    let (from, to, _, b) = new.difference(old)
+    within_lines(old, new, from, to, b)
+}
+
+/// Keep exactly the line context of a full comparison, including the line
+/// following a change that ends at a newline.
+priv fn within_lines(old: str, new: editor.Text, from: u64, to: u64, b: u64) -> Vec<diffs.Block> {
+    if from == to && from == b { return [] }
     let above = new.line_of(from)
     let start = new.line_start(above)
     let last = new.line_of(to) + 1
     let end = if last < new.lines() { new.line_start(last) } else { new.len() }
-    let old_start = a - (from - start)
     let old_end = std.num.min(std.text.find_byte_in(old, b, old.len, '\n') + 1, old.len)
-    let d = diffs.diff(.Some(""), .Some(""), old[old_start..old_end].clone(), new.slice(start, end))
+    let d = diffs.diff(.Some(""), .Some(""), old[start..old_end].clone(), new.slice(start, end))
     let more = above.to_u32()
     [diffs.Block { old: b.old + more, old_to: b.old_to + more, new: b.new + more, new_to: b.new_to + more } for b in d.blocks()]
 }
@@ -62,12 +71,39 @@ priv fn marked(b: diffs.Block) -> (u64, u64) {
     (b.new.to_u64(), b.new_to.to_u64() - 1)
 }
 
+/// Only an edit touching a known common end invalidates bytes there.
+/// Missing history or a different base requires a fresh comparison.
+priv fn Since.known(s: Since, e: editor.Edit) -> (u64, u64) {
+    if s.stale { return (0, 0) }
+    let .Some(deltas) = e.since(s.rev) else { return (0, 0) }
+    let (head, tail, n) = (s.head, s.tail, s.size)
+    for d in deltas {
+        if d.at > n || d.removed > n - d.at { return (0, 0) }
+        head = std.num.min(head, d.at)
+        tail = std.num.min(tail, n - d.at - d.removed)
+        n = n - d.removed + d.inserted
+    }
+    if n == e.text.len() { (head, tail) } else { (0, 0) }
+}
+
 /// Finds out again how the file differs, if it is another text or compared with another.
 fn Buffer.compare(mut b: Buffer) {
     if !b.since.stale && b.since.rev == b.edit.rev() { return }
+    let len = b.edit.text.len()
+    if b.since.base is .Some(base) {
+        let (head, tail) = b.since.known(b.edit)
+        let (from, to, _, end) = b.edit.text.difference_inside(base, head, tail)
+        b.since.head = from
+        b.since.tail = if from == len && end == from { len } else { len - to }
+        b.since.blocks = within_lines(base, b.edit.text, from, to, end)
+    } else {
+        b.since.blocks.clear()
+        b.since.head = 0
+        b.since.tail = 0
+    }
+    b.since.size = len
     b.since.stale = false
     b.since.rev = b.edit.rev()
-    b.since.blocks = match b.since.base { .Some(base) => between(base, b.edit.text), .None => [] }
     let beside: Vec<editor.Beside> = []
     for k in b.since.blocks {
         let (first, last) = marked(k)
