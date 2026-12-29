@@ -86,6 +86,7 @@ priv fn Live.over_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Over {
     if l.block_at(x, y) is .Some((i, dx, dy)) {
         if l.blocks[i].grid is .Some(g) {
             let rail = rail_at(g, dx, dy)
+            if rail == .None && g.picture_under(dx, dy) is .Some(_) { return .Link }
             if dy < g.h() || rail != .None { return .Table { i, rail } }
         }
         if l.blocks[i].sheaf is .Some(s) {
@@ -291,32 +292,39 @@ priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
 priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, i: u64, dx: f32, dy: f32, mut out: Outcome) {
     let d = l.plan.drawn[i]
     if d.table {
-        let hit: Option<(u64, u64, u64, Option<str>)> = .None
+        let hit: Option<(u64, u64, u64, u64, Option<str>)> = .None
         let rail: Rail = .None
+        let picture: Option<u64> = .None
         let (rows, columns) = (0u64, 0u64)
         if l.blocks[i].grid is .Some(g) {
             rail = rail_at(g, dx, dy)
             rows = g.cells.len()
             columns = g.leans.len()
-            if g.cell_at(dx, dy) is .Some((r, c)) {
+            if rail == .None { picture = g.picture_under(dx, dy) }
+            if picture is .None && g.cell_at(dx, dy) is .Some((r, c)) {
                 let at = g.inside(r, c)
-                let (near, under) = g.cells[r][c].hit(dx - at.x, dy - at.y, l.page.ruler)
+                let (near, under, piece) = g.text_under(r, c, dx - at.x, dy - at.y, l.page.ruler)
                 let link: Option<str> = .None
-                if under is .Some(u) { if l.table(d.from) is .Some((t, _, _)) { link = link_in_cell(t.cell(r, c), l.plan.names, u) } }
-                hit = .Some((r, c, near, move link))
+                if under is .Some(u) { if l.table(d.from) is .Some((t, _, _)) { link = link_in_cell(t.cell(r, c), l.plan.names, piece, u) } }
+                hit = .Some((r, c, near, piece, move link))
             }
+        }
+        if picture is .Some(n) {
+            out.picture = .Some(n)
+            l.be_quiet(ev)
+            return
         }
         if rail != .None {
             if !e.locked { l.change_table(mut e, mut shelf, d.from, if rail == .Row { .AddRow { at: rows } } else { .AddColumn { at: columns } }) }
             return
         }
-        let .Some((r, c, near, link)) = hit else { return }
+        let .Some((r, c, near, piece, link)) = hit else { return }
         if link is .Some(to) {
             out.link = .Some(copied(to))
             l.be_quiet(ev)
             return
         }
-        if l.table(d.from) is .Some((t, _, _)) { l.edit_cell(mut e, mut shelf, d.from, r, c, .At { at: cell_source(t.cell(r, c), l.plan.names, near) }) }
+        if l.table(d.from) is .Some((t, _, _)) { l.edit_cell(mut e, mut shelf, d.from, r, c, .At { at: cell_source(t.cell(r, c), l.plan.names, piece, near) }) }
         return
     }
     let into = d.into
@@ -359,8 +367,9 @@ priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: 
 }
 
 /// Where a link in a cell leads, by a place in what shows of it.
-fn link_in_cell(cell: str, names: str, at: u64) -> Option<str> {
-    for p in read_cell(cell, names).pieces { if p.what is .Text { rich, .. } { return rich.link_at(at) } }
+fn link_in_cell(cell: str, names: str, piece: u64, at: u64) -> Option<str> {
+    let read = read_cell(cell, names)
+    if piece < read.pieces.len() && read.pieces[piece].what is .Text { rich, .. } { return rich.link_at(at) }
     .None
 }
 

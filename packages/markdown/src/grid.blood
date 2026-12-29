@@ -13,8 +13,14 @@ struct Grid {
     leans: Vec<f32>
     /// Grounds of cells, by row and column.
     grounds: Vec<(u64, u64, ui.Color)> = []
-    /// Pictures in cells, under the text there.
+    /// Pictures in cells.
     pictures: Vec<InCell> = []
+    /// Text of cells after the first piece, by their place in `parts`.
+    extras: Vec<editor.Passage> = []
+    /// Only mixed and picture cells need pieces. Consecutive cells share offsets.
+    parts: Vec<CellPart> = []
+    starts: Vec<u64> = []
+    editing: Option<(u64, u64)> = .None
     /// The left edge of each column and the top of each row, and where the last ends.
     xs: Vec<f32> = []
     ys: Vec<f32> = []
@@ -23,6 +29,29 @@ struct Grid {
 
 /// A picture in a cell: its number on the shelf, and how large it is.
 struct InCell { r: u64, c: u64, n: u64, alt: str, w: f32, h: f32, shown_w: f32 = 0.0, shown_h: f32 = 0.0, y: f32 = 0.0 }
+
+/// What part of a cell a piece is.
+@derive(Copy, Eq)
+enum CellKind { Main, Extra, Picture }
+
+/// A piece of a cell in the order that it reads.
+@derive(Copy)
+struct CellPart {
+    kind: CellKind
+    /// Its place in `Grid.extras` or `Grid.pictures`, or 0 for the main passage.
+    slot: u64
+    /// Which text piece of the cell it is, for a place in the source.
+    source: u64
+    /// How far down the cell it starts.
+    y: f32 = 0.0
+}
+
+/// A cell being edited uses just its editor. Dropping that editor rebuilds the grid.
+priv fn Grid.pieces(g: Grid, r: u64, c: u64) -> (u64, u64) {
+    if g.starts.is_empty() || g.editing == .Some((r, c)) { return (0, 0) }
+    let i = r * g.leans.len() + c
+    (g.starts[i], g.starts[i + 1])
+}
 
 fn lean_of(a: Align) -> f32 { if a == .Right { 1.0 } else if a == .Center { 0.5 } else { 0.0 } }
 
@@ -86,11 +115,26 @@ fn Grid.fit(mut g: Grid, room: f32, mut ruler: editor.Ruler) {
             g.cells[r][c].fit(.None, mut ruler)
             want[c] = std.num.max(want[c], (g.cells[r][c].wide + PAD_X * 2.0 + 1.0).ceil())
             least[c] = std.num.max(least[c], (std.num.min(g.cells[r][c].widest_word(), 240.0) + PAD_X * 2.0 + 1.0).ceil())
+            let (start, end) = g.pieces(r, c)
+            if start != end {
+                for k in start..end {
+                    let part = g.parts[k]
+                    if part.kind == .Extra {
+                        let slot = part.slot
+                        g.extras[slot].fit(.None, mut ruler)
+                        want[c] = std.num.max(want[c], (g.extras[slot].wide + PAD_X * 2.0 + 1.0).ceil())
+                        least[c] = std.num.max(least[c], (std.num.min(g.extras[slot].widest_word(), 240.0) + PAD_X * 2.0 + 1.0).ceil())
+                    }
+                }
+            }
         }
     }
-    for p in g.pictures {
-        want[p.c] = std.num.max(want[p.c], p.w + PAD_X * 2.0 + 1.0)
-        least[p.c] = std.num.max(least[p.c], std.num.min(p.w, 120.0) + PAD_X * 2.0 + 1.0)
+    for i in 0..g.pictures.len() {
+        let (r, c) = (g.pictures[i].r, g.pictures[i].c)
+        if g.editing == .Some((r, c)) { continue }
+        let w = g.pictures[i].w
+        want[c] = std.num.max(want[c], w + PAD_X * 2.0 + 1.0)
+        least[c] = std.num.max(least[c], std.num.min(w, 120.0) + PAD_X * 2.0 + 1.0)
     }
     let wide = share(want, least, room - 2.0)
     g.xs = [1.0]
@@ -99,21 +143,45 @@ fn Grid.fit(mut g: Grid, room: f32, mut ruler: editor.Ruler) {
     for r in 0..g.cells.len() {
         let h: f32 = LINE_H
         for c in 0..columns {
-            g.cells[r][c].fit(.Some(std.num.max(wide[c] - PAD_X * 2.0, 1.0)), mut ruler, g.leans[c])
+            let cell_room = std.num.max(wide[c] - PAD_X * 2.0, 1.0)
+            g.cells[r][c].fit(.Some(cell_room), mut ruler, g.leans[c])
             g.rough = g.rough || g.cells[r][c].rough
-            let high = g.cells[r][c].h
-            let none = g.cells[r][c].text.is_empty()
-            for i in 0..g.pictures.len() {
-                if g.pictures[i].r != r || g.pictures[i].c != c { continue }
-                let (w, own_h) = (g.pictures[i].w, g.pictures[i].h)
-                if none { high = 0.0 }
-                none = false
-                g.pictures[i].shown_w = std.num.min(w, std.num.max(wide[c] - PAD_X * 2.0, 1.0))
-                g.pictures[i].shown_h = if w > 0.0 { g.pictures[i].shown_w / w * own_h } else { 0.0 }
-                g.pictures[i].y = high
-                high += g.pictures[i].shown_h
+            let (start, end) = g.pieces(r, c)
+            if start != end {
+                let high: f32 = 0.0
+                for k in start..end {
+                    let part = g.parts[k]
+                    match part.kind {
+                        .Main => {
+                            let ph = if g.cells[r][c].text.is_empty() { 0.0 } else { g.cells[r][c].h }
+                            g.parts[k].y = high
+                            high += ph
+                        },
+                        .Extra => {
+                            let slot = part.slot
+                            g.extras[slot].fit(.Some(cell_room), mut ruler, g.leans[c])
+                            g.rough = g.rough || g.extras[slot].rough
+                            g.parts[k].y = high
+                            high += g.extras[slot].h
+                        },
+                        .Picture => {
+                            let slot = part.slot
+                            let (w, own_h) = (g.pictures[slot].w, g.pictures[slot].h)
+                            let shown_w = std.num.min(w, cell_room)
+                            let shown_h = if w > 0.0 { shown_w / w * own_h } else { 0.0 }
+                            g.pictures[slot].shown_w = shown_w
+                            g.pictures[slot].shown_h = shown_h
+                            g.pictures[slot].y = high
+                            g.parts[k].y = high
+                            high += shown_h
+                        },
+                    }
+                }
+                h = std.num.max(h, high)
+            } else {
+                let high = g.cells[r][c].h
+                h = std.num.max(h, high)
             }
-            h = std.num.max(h, high)
         }
         g.ys.push(g.ys[r] + h + PAD_Y * 2.0)
     }
@@ -136,6 +204,45 @@ fn Grid.cell_at(g: Grid, x: f32, y: f32) -> Option<(u64, u64)> {
     .Some((r, c))
 }
 
+/// The picture of a cell under a point of the table, as its number on the shelf.
+fn Grid.picture_under(g: Grid, x: f32, y: f32) -> Option<u64> {
+    if g.pictures.is_empty() { return .None }
+    let .Some((r, c)) = g.cell_at(x, y) else { return .None }
+    let at = g.inside(r, c)
+    let (from, to) = g.pieces(r, c)
+    for i in from..to {
+        if g.parts[i].kind != .Picture { continue }
+        let p = g.pictures[g.parts[i].slot]
+        let left = at.x + std.num.max(at.w - p.shown_w, 0.0) * g.leans[c]
+        let top = at.y + p.y
+        if x >= left && x < left + p.shown_w && y >= top && y < top + p.shown_h { return .Some(p.n) }
+    }
+    .None
+}
+
+/// What is at a point in a cell: its nearest place, the character under it, and which text of the
+/// cell that is.
+fn Grid.text_under(g: Grid, r: u64, c: u64, x: f32, y: f32, ruler: editor.Ruler) -> (u64, Option<u64>, u64) {
+    let (start, end) = g.pieces(r, c)
+    let pick: Option<(u64, f32)> = .None
+    for i in start..end {
+        let p = g.parts[i]
+        let h = match p.kind { .Main => g.cells[r][c].h, .Extra => g.extras[p.slot].h, .Picture => continue }
+        let gap = std.num.max(p.y - y, std.num.max(0.0, y - (p.y + h)))
+        if pick is .Some((_, d)) && d <= gap { continue }
+        pick = .Some((i, gap))
+        if gap == 0.0 { break }
+    }
+    if pick is .Some((i, _)) {
+        let p = g.parts[i]
+        let t: view editor.Passage = if p.kind == .Extra { g.extras[p.slot] } else { g.cells[r][c] }
+        let (near, under) = t.hit(x, y - p.y, ruler)
+        return (near, under, p.source)
+    }
+    let (near, under) = g.cells[r][c].hit(x, y, ruler)
+    (near, under, 0)
+}
+
 /// Draws the table with its top left corner at `x` and `y`, without the text of the cell `but`.
 fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f32), ruler: editor.Ruler, but: Option<(u64, u64)> = .None) {
     if g.xs.is_empty() { return }
@@ -155,7 +262,19 @@ fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f3
         for c in 0..g.leans.len() {
             if but == .Some((r, c)) { continue }
             let at = g.inside(r, c)
-            g.cells[r][c].paint(mut v, x + at.x, y + at.y, x + at.x + at.w + PAD_X, sight, ruler)
+            let (start, end) = g.pieces(r, c)
+            if start != end {
+                for k in start..end {
+                    let part = g.parts[k]
+                    match part.kind {
+                        .Main => { g.cells[r][c].paint(mut v, x + at.x, y + at.y + part.y, x + at.x + at.w + PAD_X, sight, ruler) },
+                        .Extra => { g.extras[part.slot].paint(mut v, x + at.x, y + at.y + part.y, x + at.x + at.w + PAD_X, sight, ruler) },
+                        .Picture => {},
+                    }
+                }
+            } else {
+                g.cells[r][c].paint(mut v, x + at.x, y + at.y, x + at.x + at.w + PAD_X, sight, ruler)
+            }
         }
     }
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.clear(), radius: 6.0, border_w: 1.0, border_color: kit.rgb(TABLE_LINE) })

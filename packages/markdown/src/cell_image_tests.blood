@@ -1,0 +1,102 @@
+namespace markdown.tests
+
+/// A ramp over a picture in a cell.
+fn cell_picture_ramp(w: u32, h: u32) -> markdown.Raster {
+    let rgba: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        rgba.push((x * 255 / w).to_u8())
+        rgba.push((y * 255 / h).to_u8())
+        rgba.push(128)
+        rgba.push(255)
+    } }
+    markdown.Raster { w, h, rgba: move rgba, shown_w: w.to_f32(), shown_h: h.to_f32() }
+}
+
+const CELL_PICTURE: str = "x\n\n| A | B |\n| --- | --- |\n| note ![Pic](pic.png) by | other |\n\ny\n"
+
+/// A desk with a ready picture in the first cell of the table, without reading a file.
+fn cell_picture_desk() -> kit.Rig<Desk, Msg> needs { ui.WindowHost, kit.Fonts, std.sys.Fs } {
+    let r = desk(CELL_PICTURE, 700.0, 400.0)
+    let n = r.s.shelf.want(.File { path: "pic.png" })
+    r.s.shelf.put(n, .Ok(cell_picture_ramp(120, 60)))
+    rest(mut r)
+    r
+}
+
+/// The middle of the first picture of drawn block `i`.
+fn cell_picture_point(r: kit.Rig<Desk, Msg>, i: u64) -> (f32, f32) {
+    let at = r.s.l.place_of(i) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if r.s.l.blocks[i].grid is .Some(g) {
+        if !g.pictures.is_empty() {
+            let inside = g.inside(g.pictures[0].r, g.pictures[0].c)
+            let x = at.x + inside.x + std.num.max(inside.w - g.pictures[0].shown_w, 0.0) * g.leans[g.pictures[0].c] + g.pictures[0].shown_w / 2.0
+            let y = at.y + inside.y + g.pictures[0].y + g.pictures[0].shown_h / 2.0
+            return (x, y)
+        }
+    }
+    (0.0, 0.0)
+}
+
+/// A point on the text before (`which` 0) or after (1) the picture in the first cell of row 1.
+fn cell_text_point(r: kit.Rig<Desk, Msg>, which: u64) -> (f32, f32) {
+    let at = r.s.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if r.s.l.blocks[0].grid is .Some(g) {
+        let inside = g.inside(1, 0)
+        let x = if which == 0 { inside.x + 1.0 } else { inside.x + inside.w - 2.0 }
+        let y = if which == 0 { 11.0 } else { g.pictures[0].y + g.pictures[0].shown_h + 11.0 }
+        return (at.x + x, at.y + inside.y + y)
+    }
+    (0.0, 0.0)
+}
+
+test "a picture in a table cell enlarges and the text around it edits" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = cell_picture_desk()
+        let n = r.s.shelf.want(.File { path: "pic.png" })
+        if r.s.l.blocks[0].grid is .Some(g) {
+            assert g.pictures.len() == 1 && g.pictures[0].y == g.cells[1][0].h
+        } else {
+            assert false
+        }
+        let (px, py) = cell_picture_point(r, 0)
+        r.click(px, py)
+        rest(mut r)
+        assert r.s.picture == .Some(n)
+        assert in_cell(r) == "-" && !r.s.l.is_focused()
+        // The text after the picture is below it and still puts the caret there.
+        let (tx, ty) = cell_text_point(r, 1)
+        r.click(tx, ty)
+        rest(mut r)
+        assert in_cell(r) == "1,0 note ![Pic](pic.png) by|"
+        r.key(kit.KEY_ESCAPE)
+        rest(mut r)
+        // The text before the picture is above it.
+        let (bx, by) = cell_text_point(r, 0)
+        r.click(bx, by)
+        rest(mut r)
+        assert in_cell(r) == "1,0 |note ![Pic](pic.png) by"
+        r.close()
+    }
+}
+
+test "cell images respect alignment and the editor takes the entire cell" {
+    let source = "| a wide first column of prose | Another |\n| ---: | :---: |\n| ![pic](pic.png) [link](next) | ![one](pic.png) ![two](pic.png) |"
+    let .Some(t) = markdown.Table.parse(source) else { assert false; return }
+    let shelf = markdown.Shelf {}
+    let n = shelf.want(.File { path: "pic.png" })
+    shelf.put(n, .Ok(cell_picture_ramp(32, 16)))
+    let g = markdown.grid_of_table(t, "", "README.md", mut shelf)
+    let ruler = editor.Ruler {}
+    g.fit(680.0, mut ruler)
+    assert g.pictures.len() == 3 && g.pictures[0].y == 0.0
+    assert g.pictures[2].y == g.pictures[1].shown_h
+    let at = g.inside(1, 0)
+    assert g.picture_under(at.x, at.y + 2.0) is .None
+    assert g.picture_under(at.x + at.w - 8.0, at.y + 2.0) == .Some(n)
+    let other = g.inside(1, 1)
+    assert g.picture_under(other.x + other.w / 2.0, other.y + 24.0) == .Some(n)
+    assert markdown.link_in_cell(t.cell(1, 0), "", 1, 0) == .Some("next")
+    assert markdown.cell_source(t.cell(1, 0), "", 1, 0) == 17
+    g.editing = .Some((1, 0))
+    assert g.picture_under(at.x + at.w - 8.0, at.y + 2.0) is .None
+}
