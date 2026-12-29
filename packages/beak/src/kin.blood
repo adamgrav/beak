@@ -24,6 +24,11 @@ pub enum Note {
     Commit { id: str }
     /// Takes these tabs, of which the one at this path shows.
     Take { tabs: Vec<Taken>, current: Option<str> }
+    /// When several windows return at once, the owner accepts each offer
+    /// against its current drafts before the sender lets any tab go.
+    Offer { from: u32, owner: u64, root: str, tabs: Vec<Taken>, current: Option<str> }
+    Accepted { paths: Vec<str> }
+    Refused { path: str }
     /// Gives its tabs to the window that it belongs to.
     Return
     /// The tabs that were to come stay where they are.
@@ -145,6 +150,26 @@ pub fn Window.on_note(mut s: Window, move note: Note, mut tx: Tx) needs { Machin
         .Tab { act, path } => s.on_tab(act, path, mut tx)
         .Commit { id } => s.go_to_commit(id, mut tx)
         .Take { tabs, current } => s.take_tabs(move tabs, current, mut tx)
+        .Offer { from, owner, root, tabs, current } => {
+            if s.kin.id != owner || s.edits.root != root { s.closing = false; return }
+            let paths = tabs.map { t => t.tab.path.clone() }
+            for path in paths {
+                if !is_untitled(path) && s.edits.is_unsaved(path) {
+                    s.closing = false
+                    tx.wish(.Tell { win: from, note: .Refused { path: path.clone() } })
+                    return
+                }
+            }
+            s.take_tabs(move tabs, current, mut tx)
+            tx.wish(.Tell { win: from, note: .Accepted { paths } })
+        }
+        .Accepted { paths } => {
+            for path in paths { s.edits.forget(path) }
+            s.edits.ask = .None
+            s.drop_tabs(paths)
+            return
+        }
+        .Refused { path } => s.notice("Can’t move back", "$path has other changes in the main window. Save them first.")
         .Return => { s.return_tabs(mut tx); return }
         .Stay => { s.closing = false; return }
         .Close => { s.close_window(mut tx); return }
@@ -220,23 +245,12 @@ pub fn Window.return_tabs(mut s: Window, mut tx: Tx) needs { Machine } {
     diffs.retain { path => is_diff(path) }
     if !diffs.is_empty() { s.drop_tabs(diffs) }
     s.keep_drafts(mut tx)
-    let open = s.open_paths()
-    for path in open {
-        if is_untitled(path) { continue }
-        if !tx.peers.any({ p => s.kin.owner == .Some(p.kin.id) && p.unsaved.contains(path) }) { continue }
-        let _ = s.ask_owner(.Stay, mut tx)
-        s.notice("Can’t move back", "$path has other changes in the main window. Save them first.")
-        return
-    }
+    let .Some(owner) = s.kin.owner else { return }
     let tabs: Vec<Taken> = []
     for b in s.pane.open { tabs.push(s.taken(b, mut tx)) }
     // What is on both sides goes there once.
     for p in s.beside { for b in p.open { if !s.pane.has(b.path) { tabs.push(s.taken(b, mut tx)) } } }
-    if !s.ask_owner(.Take { tabs, current: s.pane.path() }, mut tx) { return }
-    for path in open { s.edits.forget(path) }
-    // Whatever was asked about them no longer is for this window.
-    s.edits.ask = .None
-    s.drop_tabs(open)
+    let _ = s.ask_owner(.Offer { from: s.key, owner, root: s.edits.root.clone(), tabs, current: s.pane.path() }, mut tx)
 }
 
 pub fn Window.taken(s: Window, b: Buffer, mut tx: Tx) -> Taken {

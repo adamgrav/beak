@@ -135,3 +135,50 @@ test "a dirty tab detaches to a small window and returns to the main one" {
         assert app.windows[0].edits.draft("a") == .Some("small main a\n")
     }
 }
+
+test "a rejected handoff to a window that cannot read the file leaves no second draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("failed-drop", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let other = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("draft ")
+            s.typed(mut tx)
+        } })
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, "a") }
+        std.sys.Fs.remove("$root/a")?
+        let _ = app.drop(d, other, .None)
+        assert app.movement().is_empty()
+        assert app.windows[0].edits.draft("a") == .Some("draft a\n")
+        assert app.windows[1].edits.draft("a") is .None && !app.windows[1].has("a")
+        assert app.windows[1].edits.ask is .Some(.Notice { .. })
+    }
+}
+
+test "two simultaneous handoffs cannot overwrite one another during close" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("two-returns", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let id = app.windows[0].kin.id
+        for word in ["one ", "two "] {
+            let small = app.open(.Some(root.clone()), .Some(id))
+            let _ = app.step(small, { mut s, mut tx => {
+                s.open_in_window("a", .None, true, mut tx)
+                s.pane.open[0].edit.insert(word)
+                s.typed(mut tx)
+            } })
+        }
+        let _ = app.step(main, { mut s, mut tx => s.close_window(mut tx) })
+        assert app.windows.len() == 2 && !app.windows[0].closing
+        let first = app.windows[0].edits.draft("a") ?? ""
+        let second = app.windows[1].edits.draft("a") ?? ""
+        let both: Vec<str> = [first, second]
+        assert both.contains("one a\n") && both.contains("two a\n")
+        assert app.windows[1].edits.ask is .Some(.Notice { .. })
+    }
+}
