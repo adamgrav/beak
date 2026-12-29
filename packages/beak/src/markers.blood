@@ -1,0 +1,178 @@
+/// What a merge left for the user to settle: both versions of some lines, between markers.
+namespace beak
+
+/// One place where the versions differ, by its lines counted from 0. Ranges are `(start, end)`,
+/// with `end` one past the last line.
+@derive(Eq)
+pub struct Conflict {
+    /// With the markers.
+    pub all: (u64, u64)
+    pub ours: (u64, u64)
+    /// What both came from, if Git was set up to say so.
+    pub base: Option<(u64, u64)> = .None
+    pub theirs: (u64, u64)
+    /// What Git calls ours, from the opening marker.
+    pub ours_label: str = ""
+    /// What Git calls theirs, from the closing marker.
+    pub theirs_label: str = ""
+}
+
+/// What to keep of a conflict.
+@derive(Copy, Eq, Show)
+pub enum Keep {
+    Ours,
+    Theirs,
+    /// Ours first.
+    Both,
+}
+
+/// Whether `line` is a marker made of seven of `c`, and maybe a name.
+priv fn is_marker(line: str, c: u8) -> bool {
+    let end = line.len
+    while end > 0 {
+        let b = line.byte(end - 1)
+        if b != '\r' && b != '\n' { break }
+        end -= 1
+    }
+    if end < 7 { return false }
+    let at: u64 = 0
+    while at < 7 && line.byte(at) == c { at += 1 }
+    if at != 7 { return false }
+    end == 7 || line.byte(7) == ' '
+}
+
+/// The byte span of each line of `text`, including its line ending if it has one.
+priv fn line_spans(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < text.len {
+        let nl = std.text.find_byte_in(text, start, text.len, '\n')
+        if nl < text.len {
+            out.push((start, nl + 1))
+            start = nl + 1
+        } else {
+            out.push((start, text.len))
+            start = text.len
+        }
+    }
+    out
+}
+
+/// The name Git put on the marker at `line`, shortened as the bar shows it.
+priv fn marker_label(line: str) -> str {
+    if line.len < 7 { return "" }
+    let raw = line[7..]
+    let name = raw.trim()
+    let gap = name.find(" ") ?? name.len
+    let id = name[..gap]
+    let rest = if gap < name.len { name[gap + 1..] } else { "" }
+    let hex = id.len >= 40
+    if hex {
+        for i in 0..id.len {
+            let c = id.byte(i)
+            if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f') {
+                hex = false
+                break
+            }
+        }
+    }
+    let chosen = if hex && rest.is_empty() { id[..7] } else if hex { rest } else { name[..] }
+    let end = chosen.len
+    let seen: u64 = 0
+    for (at, _) in std.text.char_indices(chosen) {
+        if seen == 24 {
+            end = at
+            break
+        }
+        seen += 1
+    }
+    let short = ""
+    short.push(chosen[..end])
+    if end < chosen.len { short.push("\u{2026}") }
+    short
+}
+
+/// The conflicts in `text`, from top to bottom. What is not a whole one is left out.
+pub fn conflicts(text: str) -> Vec<Conflict> {
+    let out: Vec<Conflict> = []
+    if !text.contains("<<<<<<<") { return out }
+    let spans = line_spans(text)
+    let start: Option<u64> = .None
+    let base: Option<u64> = .None
+    let middle: Option<u64> = .None
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let line = text[span.0..span.1]
+        if is_marker(line, '<') {
+            start = .Some(i)
+            base = .None
+            middle = .None
+        } else if start is .Some(_) && middle is .None && base is .None && is_marker(line, '|') {
+            base = .Some(i)
+        } else if start is .Some(_) && middle is .None && is_marker(line, '=') {
+            middle = .Some(i)
+        } else if is_marker(line, '>') {
+            let opened = start
+            let mid_at = middle
+            match (opened, mid_at) {
+                (.Some(open), .Some(mid)) => {
+                    let open_span = spans[open]
+                    let close_span = spans[i]
+                    let open_line = text[open_span.0..open_span.1]
+                    let close_line = text[close_span.0..close_span.1]
+                    let (ours_end, base_range): (u64, Option<(u64, u64)>) = match base {
+                        .Some(at) => (at, .Some((at + 1, mid))),
+                        .None => (mid, .None),
+                    }
+                    out.push(Conflict {
+                        all: (open, i + 1),
+                        ours: (open + 1, ours_end),
+                        base: base_range,
+                        theirs: (mid + 1, i),
+                        ours_label: marker_label(open_line),
+                        theirs_label: marker_label(close_line),
+                    })
+                    base = .None
+                }
+                _ => {}
+            }
+            // A close takes both open markers, whether or not it completed a conflict.
+            start = .None
+            middle = .None
+        }
+    }
+    out
+}
+
+/// Whether a marker is left in `text`, be it of a whole conflict or not.
+pub fn has_markers(text: str) -> bool {
+    for line in text.lines_views() {
+        if is_marker(line, '<') || is_marker(line, '>') { return true }
+    }
+    false
+}
+
+/// Settle only this conflict. Keep line endings and any incomplete last line.
+pub fn settled(text: str, c: Conflict, keep: Keep) -> str {
+    let spans = line_spans(text)
+    if c.all.1 > spans.len() || c.all.0 >= c.all.1 { return text.clone() }
+    let out = std.text.with_capacity(text.len)
+    out.push(text[..spans[c.all.0].0])
+    if keep != .Theirs && c.ours.0 < c.ours.1 {
+        out.push(text[spans[c.ours.0].0..spans[c.ours.1 - 1].1])
+    }
+    if keep != .Ours && c.theirs.0 < c.theirs.1 {
+        out.push(text[spans[c.theirs.0].0..spans[c.theirs.1 - 1].1])
+    }
+    out.push(text[spans[c.all.1 - 1].1..])
+    out
+}
+
+/// The conflict that the line `at` is in, or else the next one, or the last.
+pub fn nearest_conflict(all: [Conflict], at: u64) -> Option<u64> {
+    for i in 0..all.len() {
+        if at < all[i].all.1 { return .Some(i) }
+    }
+    if all.len() == 0 { return .None }
+    .Some(all.len() - 1)
+}
