@@ -141,7 +141,7 @@ pub fn Diff.show(mut d: Diff, files: [diffs.FileDiff], move keys: Vec<str>) requ
 /// they are, and what is selected stays if its file is the same.
 pub fn Diff.refresh(mut d: Diff, was: [diffs.FileDiff], now: [diffs.FileDiff], move keys: Vec<str>) requires keys.len() == now.len {
     if d.editing.file is .Some(file) {
-        if now_at(d.rows.files[file.to_u64()].key, keys) is .Some(to) && now[to.to_u64()].new.text == was[file.to_u64()].new.text { d.editing.file = .Some(to) } else {
+        if d.follow_file(file, was, now, keys, true) is .Some(to) { d.editing.file = .Some(to) } else {
             d.editing = Editing {}
             d.rows.set_editing(was, .None)
         }
@@ -155,7 +155,7 @@ pub fn Diff.refresh(mut d: Diff, was: [diffs.FileDiff], now: [diffs.FileDiff], m
             d.pick = .Some(diffs.Pick { from: diffs.Point { file: a, ..p.from }, to: diffs.Point { file: b, ..p.to }, side: p.side })
         }
     }
-    let y = d.rows.refresh(was, now, move keys, d.scroll.y.to_f64()).to_f32()
+    let y = d.rows.refresh(was, now, move keys, d.scroll.y.to_f64(), d.editing.file).to_f32()
     d.held = .Nothing
     d.nav = .None
     d.release_hbar()
@@ -165,21 +165,17 @@ pub fn Diff.refresh(mut d: Diff, was: [diffs.FileDiff], now: [diffs.FileDiff], m
     d.look_under(now)
 }
 
-/// At most four positions can survive a reload. Look up only those, keeping the last
-/// exact match for a duplicated key. Most frames have no selection at all.
-priv fn Diff.follow_file(d: Diff, file: u32, was: [diffs.FileDiff], now: [diffs.FileDiff], keys: [str]) -> Option<u32> {
+/// Only look up positions that need to survive a reload. Prefer the last
+/// exact match for a duplicated key. A live edit can survive a new base.
+priv fn Diff.follow_file(d: Diff, file: u32, was: [diffs.FileDiff], now: [diffs.FileDiff], keys: [str], editing: bool = false) -> Option<u32> {
     let i = file.to_u64()
     if i >= was.len || i >= d.rows.files.len() { return .None }
     let j = keys.len
     while j > 0 {
         j -= 1
-        if keys[j] == d.rows.files[i].key && was[i].new.text == now[j].new.text && was[i].old.text == now[j].old.text { return .Some(j.to_u32()) }
+        if keys[j] != d.rows.files[i].key || was[i].new.text != now[j].new.text { continue }
+        if (if editing { can_edit(now[j]) } else { was[i].old.text == now[j].old.text }) { return .Some(j.to_u32()) }
     }
-    .None
-}
-
-priv fn now_at(key: str, keys: [str]) -> Option<u32> {
-    for i in 0..keys.len { if keys[i] == key { return .Some(i.to_u32()) } }
     .None
 }
 
@@ -250,21 +246,40 @@ pub fn Diff.body_sight(d: Diff, file: u32) -> (f32, f32) {
     (from, from + d.h)
 }
 
-/// The line at the top of the view, and how far below the top it is.
+/// Keep the same line, file header or fold bar below the sticky header.
 @derive(Copy)
-priv struct Anchor { file: u32, at: diffs.LineRef, below: f64, rev: u64 }
+priv enum AnchorAt { Line(diffs.LineRef), Header, Fold(u32) }
+
+@derive(Copy)
+priv struct Anchor { file: u32, at: AnchorAt, below: f64, rev: u64 }
 
 priv fn Diff.anchor(d: Diff) -> Option<Anchor> {
     let .Some(s) = d.top() else { return .None }
-    let .Some(at) = d.any_line(s) else { return .None }
+    let at: AnchorAt = match d.rows.band(s).kind {
+        .Header => .Header
+        .Fold { gap } => .Fold(gap)
+        _ => .Line(d.any_line(s)?)
+    }
     .Some(Anchor { file: s.file, at, below: d.rows.y(s) - d.scroll.y.to_f64(), rev: d.rows.rev })
 }
 
-/// After the rows have changed: puts the line that was at the top back there.
+priv fn Anchor.find(a: Anchor, r: diffs.Rows) -> Option<diffs.Spot> {
+    if a.file.to_u64() >= r.files.len() { return .None }
+    match a.at {
+        .Line(at) => r.find(a.file, at)
+        .Header => .Some(diffs.Spot { file: a.file, band: 0 })
+        .Fold(gap) => {
+            let at = r.files[a.file.to_u64()].bands.find_index({ b => b.kind == (.Fold { gap }) })?
+            .Some(diffs.Spot { file: a.file, band: at.to_u32() })
+        }
+    }
+}
+
+/// Put the anchored row back at its previous screen position after reflow.
 priv fn Diff.hold(mut d: Diff, files: [diffs.FileDiff], seen: Option<Anchor>) {
     if seen is .Some(a) && a.rev == d.rows.rev { return }
     d.keep(files)
-    if seen is .Some(a) && d.rows.find(a.file, a.at) is .Some(s) {
+    if seen is .Some(a) && a.find(d.rows) is .Some(s) {
         let _ = d.scroll.to(d.scroll.x, (d.rows.y(s) - a.below).to_f32())
         d.keep(files)
     }
