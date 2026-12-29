@@ -2,7 +2,7 @@
 namespace beak
 
 /// All that the running app needs.
-pub bundle Around = { Machine, vector.CoreText, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe, pty.PtySys, std.os.Libc }
+pub bundle Around = { Machine, std.sys.Env, vector.CoreText, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe, pty.PtySys, std.os.Libc }
 
 /// A window's worker. It is no part of the state, as that has to be plain data.
 linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
@@ -226,6 +226,18 @@ priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmd
 
 /// Quits unless a window has something that would be lost, which it then asks about.
 fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    if !w.updating {
+        let programs = benches.shells.to_end(.None, w.now)
+        if !programs.is_empty() && !w.app.windows.is_empty() {
+            let win = w.front()
+            let _ = w.keep(win, benches, true)
+            w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                s.edits.ask = .Some(.Ends { programs: programs.clone(), quitting: true })
+                tx.wish(.FocusWindow)
+            }
+            return
+        }
+    }
     for win in w.app.windows.map({ s => s.key }) {
         let .Some(at) = w.app.at(win) else { continue }
         let kept = w.keep(win, benches, true)
@@ -286,6 +298,18 @@ priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Bench
                 }
             }
             .Quit => w.quit(mut benches, mut cmds)
+            .CheckEnd => {
+                let programs = benches.shells.to_end(.Some(win), w.now)
+                w.step(win, mut benches, mut cmds) { mut s, mut tx => s.after_programs(programs.clone(), mut tx) }
+            }
+            .AgreeEnd { quitting } => {
+                benches.shells.agree(if quitting { .None } else { .Some(win) }, w.now)
+                if quitting {
+                    w.quit(mut benches, mut cmds)
+                } else {
+                    w.step(win, mut benches, mut cmds) { mut s, mut tx => s.close_window(mut tx) }
+                }
+            }
             .Stay => w.stays()
             .Forget => if !benches.keeper.is_empty() { let gone = repo.Keeping.new("window-$win"); gone.no_more(benches.keeper[0]) }
             .Update { what } => w.on_updating(win, what, mut benches, mut cmds)
