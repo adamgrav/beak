@@ -9,6 +9,10 @@ namespace mac
 pub const OPEN_FILES: u32 = 100001
 /// The window moved, or went in or out of full screen.
 pub const PLACED: u32 = 100002
+/// Files were dragged onto a window. `drops` returns what happened.
+pub const DROP_FILES: u32 = 100003
+/// The trackpad was pinched over a window. `magnify` returns it.
+pub const MAGNIFY: u32 = 100004
 /// Choices in a menu are below this.
 pub const LAST_CHOICE: u32 = 100000
 
@@ -47,6 +51,8 @@ pub extern service Mac {
     priv fn double_of(object: u64, sel: u64) -> f64 = "objc_msgSend";
     priv fn date_in(object: u64, sel: u64, seconds: f64) -> u64 = "objc_msgSend";
     priv fn point_of(object: u64, sel: u64) -> Point = "objc_msgSend";
+    priv fn point_with(object: u64, sel: u64, x: f64, y: f64, a: u64) -> Point = "objc_msgSend";
+    priv fn send_double(object: u64, sel: u64, value: f64) -> u64 = "objc_msgSend";
     priv fn rect_of(object: u64, sel: u64) -> Rect = "objc_msgSend";
     priv fn set_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) = "objc_msgSend";
     priv fn set_rect_now(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, display: u64) = "objc_msgSend";
@@ -59,6 +65,7 @@ pub extern service Mac {
     priv fn key_event(object: u64, sel: u64, kind: u64, x: f64, y: f64, flags: u64, time: f64, window: u64, context: u64, chars: u64, plain: u64, again: u8, code: u16) -> u64 = "objc_msgSend";
     priv fn text_of(object: u64, sel: u64) -> Option<str> = "objc_msgSend";
     priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
+    priv fn ui_scale(host: u64) -> f32 = "blood_ui_ui_scale";
     @c_symbol("beak_next_event")
     priv fn next_event_body() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u8) -> u64>;
     @c_symbol("beak_stays_put")
@@ -69,10 +76,29 @@ pub extern service Mac {
     priv fn placed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_open_urls")
     priv fn open_urls() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("beak_drop_periodic")
+    priv fn drop_periodic() -> std.ffi.CFn<fn(u64, u64) -> u8>;
+    @c_symbol("beak_drop_entered")
+    priv fn drop_entered() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("beak_drop_updated")
+    priv fn drop_updated() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("beak_drop_exited")
+    priv fn drop_exited() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_drop_ended")
+    priv fn drop_ended() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_drop_prepare")
+    priv fn drop_prepare() -> std.ffi.CFn<fn(u64, u64, u64) -> u8>;
+    @c_symbol("beak_drop_performed")
+    priv fn drop_performed() -> std.ffi.CFn<fn(u64, u64, u64) -> u8>;
+    @c_symbol("beak_drop_concluded")
+    priv fn drop_concluded() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_magnified")
+    priv fn magnified() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
 }
 
 priv const EV_HOTKEY: u64 = 11
 priv const FULL_SCREEN: u64 = 1 << 14
+priv const COPY_OPERATION: u64 = 1
 
 priv fn app() -> u64 needs { Mac } { Mac.send(Mac.find_class(c"NSApplication"), Mac.selector(c"sharedApplication")) }
 
@@ -225,6 +251,15 @@ priv fn stand_in(cls: u64, sel: std.ffi.CStr, old: std.ffi.CStr, body: u64, type
 pub fn prepare() needs { Mac } {
     let view = Mac.find_class(c"UiMetalView")
     let _ = Mac.add_method(view, Mac.selector(c"mouseDownCanMoveWindow"), Mac.stays_put().raw(), c"B@:")
+    let _ = Mac.add_method(view, Mac.selector(c"wantsPeriodicDraggingUpdates"), Mac.drop_periodic().raw(), c"B@:")
+    let _ = Mac.add_method(view, Mac.selector(c"draggingEntered:"), Mac.drop_entered().raw(), c"Q@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"draggingUpdated:"), Mac.drop_updated().raw(), c"Q@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"draggingExited:"), Mac.drop_exited().raw(), c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"draggingEnded:"), Mac.drop_ended().raw(), c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"prepareForDragOperation:"), Mac.drop_prepare().raw(), c"B@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"performDragOperation:"), Mac.drop_performed().raw(), c"B@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"concludeDragOperation:"), Mac.drop_concluded().raw(), c"v@:@")
+    let _ = Mac.add_method(view, Mac.selector(c"magnifyWithEvent:"), Mac.magnified().raw(), c"v@:@")
     stand_in(Mac.find_class(c"NSApplication"), c"nextEventMatchingMask:untilDate:inMode:dequeue:", c"beakNextEvent:untilDate:inMode:dequeue:", Mac.next_event_body().raw(), c"@@:Q@@B")
     let window = Mac.find_class(c"UiWinDelegate")
     let placed = Mac.placed().raw()
@@ -503,6 +538,324 @@ pub fn popup(items: [Item]) needs { Mac } {
     let _ = Mac.show_menu(menu, Mac.selector(c"popUpMenuPositioningItem:atLocation:inView:"), 0, at.x, at.y, 0)
 }
 
+// ---- File drags and pinch gestures ----
+
+/// What happened to files dragged in from Finder or another app.
+@derive(Copy, Eq, Show)
+pub enum DropKind { Enter, Update, Leave, Drop }
+
+/// One file-drag event for a window. Coordinates are host logical points from the top left.
+pub struct Drop {
+    pub kind: DropKind
+    pub x: f64
+    pub y: f64
+    /// Paths from `file://` URLs only. Empty while hovering or leaving.
+    pub paths: Vec<str>
+}
+
+/// One pinch gesture for a window. Coordinates are host logical points from the top left.
+pub struct Magnify {
+    pub x: f64
+    pub y: f64
+    /// `NSEvent.magnification`, positive when spreading.
+    pub delta: f64
+    /// `CMD`, `SHIFT`, `OPT` and `CTRL` bits.
+    pub mods: u64
+    /// `NSEventPhase` bitmask.
+    pub phase: u64
+}
+
+priv fn mods_of(flags: u64) -> u64 {
+    let out: u64 = 0
+    if flags & 0x10_0000 != 0 { out = out | CMD }
+    if flags & 0x2_0000 != 0 { out = out | SHIFT }
+    if flags & 0x8_0000 != 0 { out = out | OPT }
+    if flags & 0x4_0000 != 0 { out = out | CTRL }
+    out
+}
+
+/// Maps a point in a view's points to host logical points from the top left.
+priv fn logical_xy(x: f64, y: f64, height: f64, flipped: bool, scale: f32) -> (f64, f64) {
+    // UI zoom changes the shell's logical point size; the backing scale is already in the view points.
+    let factor = if scale > 0.0 && std.f32.is_finite(scale) { scale.to_f64() } else { 1.0 }
+    let down = if flipped { y } else { height - y }
+    (x / factor, down / factor)
+}
+
+priv fn view_point(view: u64, host: u64, at: Point) -> (f64, f64) needs { Mac } {
+    let local = Mac.point_with(view, Mac.selector(c"convertPoint:fromView:"), at.x, at.y, 0)
+    let height = Mac.rect_of(view, Mac.selector(c"bounds")).h
+    let flipped = Mac.send(view, Mac.selector(c"isFlipped")) & 0xff != 0
+    logical_xy(local.x, local.y, height, flipped, Mac.ui_scale(host))
+}
+
+priv fn kind_code(kind: DropKind) -> f64 {
+    match kind { .Enter => 0.0, .Update => 1.0, .Leave => 2.0, .Drop => 3.0 }
+}
+
+priv fn pending_list(view: u64, key: u64) -> u64 needs { Mac } {
+    let all = Mac.associated(view, key)
+    if all != 0 { return all }
+    let made = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    Mac.associate(view, key, made, 0x301) // retained until drained or the view is released
+    made
+}
+
+priv fn add_number(list: u64, value: f64) needs { Mac } {
+    let number = Mac.send_double(Mac.find_class(c"NSNumber"), Mac.selector(c"numberWithDouble:"), value)
+    let _ = Mac.send1(list, Mac.selector(c"addObject:"), number)
+}
+
+priv fn array_number(list: u64, at: u64) -> f64 needs { Mac } {
+    Mac.double_of(Mac.send1(list, Mac.selector(c"objectAtIndex:"), at), Mac.selector(c"doubleValue"))
+}
+
+priv fn keep_drop(view: u64, kind: DropKind, x: f64, y: f64, paths: Vec<str>) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let all = pending_list(view, Mac.selector(c"beakDrops"))
+    // Collapse intermediate hover events, but never lose a performed drop.
+    let count = Mac.send(all, Mac.selector(c"count"))
+    if count > 0 && kind is .Update | .Leave {
+        let last = Mac.send1(all, Mac.selector(c"objectAtIndex:"), count - 1)
+        if array_number(last, 0) == 1.0 { let _ = Mac.send(all, Mac.selector(c"removeLastObject")) }
+    }
+    let item = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    add_number(item, kind_code(kind))
+    add_number(item, x)
+    add_number(item, y)
+    let list = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    for i in 0..paths.len() {
+        let _ = Mac.send1(list, Mac.selector(c"addObject:"), native(paths[i]))
+    }
+    let _ = Mac.send1(item, Mac.selector(c"addObject:"), list)
+    let _ = Mac.send1(all, Mac.selector(c"addObject:"), item)
+}
+
+priv fn record_drop(view: u64, kind: DropKind, info: u64, paths: Vec<str>) -> bool needs { Mac } {
+    if view == 0 || info == 0 { return false }
+    let host = Mac.send(view, Mac.selector(c"shellHandle"))
+    if host == 0 { return false }
+    let at = Mac.point_of(info, Mac.selector(c"draggingLocation"))
+    let (x, y) = view_point(view, host, at)
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return false }
+    let on = accepts(view, x, y)
+    if !on && kind is .Drop { return false }
+    keep_drop(view, if on { kind } else { .Leave }, x, y, paths)
+    tell(host, DROP_FILES.to_u64())
+    on
+}
+
+priv fn dragged_urls(info: u64) -> u64 needs { Mac } {
+    let board = Mac.send(info, Mac.selector(c"draggingPasteboard"))
+    if board == 0 { return 0 }
+    let classes = Mac.send1(Mac.find_class(c"NSArray"), Mac.selector(c"arrayWithObject:"), Mac.find_class(c"NSURL"))
+    let options = Mac.send(Mac.find_class(c"NSDictionary"), Mac.selector(c"dictionary"))
+    Mac.send2(board, Mac.selector(c"readObjectsForClasses:options:"), classes, options)
+}
+
+priv fn has_file_urls(info: u64) -> bool needs { Mac } {
+    let urls = dragged_urls(info)
+    if urls == 0 { return false }
+    let url_class = Mac.find_class(c"NSURL")
+    for i in 0..Mac.send(urls, Mac.selector(c"count")) {
+        let one = Mac.send1(urls, Mac.selector(c"objectAtIndex:"), i)
+        if Mac.send1(one, Mac.selector(c"isKindOfClass:"), url_class) & 0xff == 0 { continue }
+        if Mac.send(one, Mac.selector(c"isFileURL")) & 0xff != 0 { return true }
+    }
+    false
+}
+
+priv fn file_paths(info: u64) -> Vec<str> needs { Mac } {
+    let out: Vec<str> = []
+    let urls = dragged_urls(info)
+    if urls == 0 { return out }
+    let url_class = Mac.find_class(c"NSURL")
+    for i in 0..Mac.send(urls, Mac.selector(c"count")) {
+        let one = Mac.send1(urls, Mac.selector(c"objectAtIndex:"), i)
+        if Mac.send1(one, Mac.selector(c"isKindOfClass:"), url_class) & 0xff == 0 { continue }
+        // Remote URLs are never reported; only file URLs become paths.
+        if Mac.send(one, Mac.selector(c"isFileURL")) & 0xff == 0 { continue }
+        let url = if Mac.send(one, Mac.selector(c"isFileReferenceURL")) & 0xff == 0 { one } else { Mac.send(one, Mac.selector(c"filePathURL")) }
+        if url == 0 { continue }
+        let text = Mac.send(url, Mac.selector(c"path"))
+        if text == 0 { continue }
+        let .Some(path) = Mac.text_of(text, Mac.selector(c"UTF8String")) else { continue }
+        if !path.starts_with("/") { continue }
+        out.push(path.clone())
+    }
+    out
+}
+
+/// Takes the file-drag events for the window with this host. Each event is one of `Enter`,
+/// `Update`, `Leave` or `Drop`; `Drop` carries paths from file URLs, never remote URLs.
+pub fn drops(host: u64) -> Vec<Drop> needs { Mac } {
+    let out: Vec<Drop> = []
+    let window = window_of(host)
+    if window == 0 { return out }
+    let view = view_in(window)
+    if view == 0 { return out }
+    let key = Mac.selector(c"beakDrops")
+    let all = Mac.associated(view, key)
+    if all == 0 { return out }
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let item = Mac.send1(all, Mac.selector(c"objectAtIndex:"), i)
+        if item == 0 || Mac.send(item, Mac.selector(c"count")) < 4 { continue }
+        let kind = match array_number(item, 0).to_u64() {
+            0 => DropKind.Enter
+            1 => DropKind.Update
+            2 => DropKind.Leave
+            _ => DropKind.Drop
+        }
+        let paths: Vec<str> = []
+        let list = Mac.send1(item, Mac.selector(c"objectAtIndex:"), 3)
+        if list != 0 {
+            for j in 0..Mac.send(list, Mac.selector(c"count")) {
+                let text = Mac.send1(list, Mac.selector(c"objectAtIndex:"), j)
+                if Mac.text_of(text, Mac.selector(c"UTF8String")) is .Some(path) { paths.push(path.clone()) }
+            }
+        }
+        out.push(Drop { kind, x: array_number(item, 1), y: array_number(item, 2), paths })
+    }
+    Mac.associate(view, key, 0, 0x301)
+    out
+}
+
+/// Takes the pinch gestures for the window with this host.
+pub fn magnify(host: u64) -> Vec<Magnify> needs { Mac } {
+    let out: Vec<Magnify> = []
+    let window = window_of(host)
+    if window == 0 { return out }
+    let view = view_in(window)
+    if view == 0 { return out }
+    let key = Mac.selector(c"beakMagnify")
+    let all = Mac.associated(view, key)
+    if all == 0 { return out }
+    for i in 0..Mac.send(all, Mac.selector(c"count")) {
+        let item = Mac.send1(all, Mac.selector(c"objectAtIndex:"), i)
+        if item == 0 || Mac.send(item, Mac.selector(c"count")) < 5 { continue }
+        out.push(Magnify {
+            x: array_number(item, 0)
+            y: array_number(item, 1)
+            delta: array_number(item, 2)
+            mods: array_number(item, 3).to_u64()
+            phase: array_number(item, 4).to_u64()
+        })
+    }
+    Mac.associate(view, key, 0, 0x301)
+    out
+}
+
+priv fn record_magnify(event: u64) needs { Mac } {
+    let window = Mac.send(event, Mac.selector(c"window"))
+    if window == 0 { return }
+    let view = view_in(window)
+    if view == 0 { return }
+    let host = Mac.send(view, Mac.selector(c"shellHandle"))
+    if host == 0 { return }
+    let delta = Mac.double_of(event, Mac.selector(c"magnification"))
+    let at = Mac.point_of(event, Mac.selector(c"locationInWindow"))
+    let (x, y) = view_point(view, host, at)
+    if !std.f64.is_finite(delta) || !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let all = pending_list(view, Mac.selector(c"beakMagnify"))
+    let item = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    add_number(item, x)
+    add_number(item, y)
+    add_number(item, delta)
+    add_number(item, mods_of(Mac.send(event, Mac.selector(c"modifierFlags"))).to_f64())
+    add_number(item, Mac.send(event, Mac.selector(c"phase")).to_f64())
+    let _ = Mac.send1(all, Mac.selector(c"addObject:"), item)
+    tell(host, MAGNIFY.to_u64())
+}
+
+/// Register only the Files tree as a destination. Its logical rectangle changes
+/// with the window and the sidebar. A dialog or a closed sidebar disables it.
+pub fn file_target(host: u64, area: Option<Rect>) needs { Mac } {
+    let view = view_in(window_of(host))
+    if view == 0 { return }
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let key = Mac.selector(c"beakFileTarget")
+    let .Some(box) = area else {
+        Mac.associate(view, key, 0, 0x301)
+        let _ = Mac.send(view, Mac.selector(c"unregisterDraggedTypes"))
+        return
+    }
+    if Mac.associated(view, key) == 0 {
+        let types = Mac.send1(Mac.find_class(c"NSArray"), Mac.selector(c"arrayWithObject:"), native("public.file-url"))
+        let _ = Mac.send1(view, Mac.selector(c"registerForDraggedTypes:"), types)
+    }
+    let values = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    for v in [box.x, box.y, box.w, box.h] { add_number(values, v) }
+    Mac.associate(view, key, values, 0x301)
+}
+
+priv fn accepts(view: u64, x: f64, y: f64) -> bool needs { Mac } {
+    let values = Mac.associated(view, Mac.selector(c"beakFileTarget"))
+    if values == 0 { return false }
+    let (a, b) = (array_number(values, 0), array_number(values, 1))
+    x >= a && x < a + array_number(values, 2) && y >= b && y < b + array_number(values, 3)
+}
+
+@c_fn("beak_drop_periodic")
+pub fn beak_drop_periodic(_view: u64, _sel: u64) -> u8 { 0 }
+
+@c_fn("beak_drop_entered")
+pub fn beak_drop_entered(view: u64, _sel: u64, info: u64) -> u64 needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    if !has_file_urls(info) || !record_drop(view, .Enter, info, []) { return 0 }
+    COPY_OPERATION
+}
+
+@c_fn("beak_drop_updated")
+pub fn beak_drop_updated(view: u64, _sel: u64, info: u64) -> u64 needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    if !record_drop(view, .Update, info, []) { return 0 }
+    COPY_OPERATION
+}
+
+@c_fn("beak_drop_exited")
+pub fn beak_drop_exited(view: u64, _sel: u64, info: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let _ = record_drop(view, .Leave, info, [])
+}
+
+@c_fn("beak_drop_ended")
+pub fn beak_drop_ended(view: u64, _sel: u64, info: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let _ = record_drop(view, .Leave, info, [])
+}
+
+@c_fn("beak_drop_prepare")
+pub fn beak_drop_prepare(_view: u64, _sel: u64, info: u64) -> u8 needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    if has_file_urls(info) { 1 } else { 0 }
+}
+
+@c_fn("beak_drop_performed")
+pub fn beak_drop_performed(view: u64, _sel: u64, info: u64) -> u8 needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let paths = file_paths(info)
+    if paths.is_empty() { return 0 }
+    if !record_drop(view, .Drop, info, paths) { return 0 }
+    1
+}
+
+/// Accepting the drop only reports it to the app; no file is copied here.
+@c_fn("beak_drop_concluded")
+pub fn beak_drop_concluded(_view: u64, _sel: u64, _info: u64) {}
+
+@c_fn("beak_magnified")
+pub fn beak_magnified(_view: u64, _sel: u64, event: u64) needs { Mac } { record_magnify(event) }
+
 // ---- Files ----
 
 /// Moves what is at `path` to the Trash. Returns why that failed.
@@ -726,4 +1079,24 @@ pub fn set_tips(host: u64, tips: Vec<Tip>) needs { Mac } {
         let _ = Mac.add_tip(view, Mac.selector(c"addToolTipRect:owner:userData:"), t.rect.x, t.rect.y, t.rect.w, t.rect.h, text, 0)
     }
     Mac.associate(view, Mac.selector(c"beakTips"), words, 0x301)
+}
+
+test "modifier flags keep the mac package bits" {
+    assert mods_of(0x10_0000) == CMD
+    assert mods_of(0x2_0000) == SHIFT
+    assert mods_of(0x8_0000) == OPT
+    assert mods_of(0x4_0000) == CTRL
+    assert mods_of(0x10_0000 | 0x2_0000 | 0x4_0000) == (CMD | SHIFT | CTRL)
+    assert mods_of(0) == 0
+}
+
+test "drag points flip to the top left and follow ui scale" {
+    let (bx, by) = logical_xy(100.0, 40.0, 200.0, true, 2.0)
+    assert bx == 50.0 && by == 20.0
+    let (ux, uy) = logical_xy(100.0, 40.0, 200.0, false, 1.0)
+    assert ux == 100.0 && uy == 160.0
+    let (sx, sy) = logical_xy(30.0, 50.0, 80.0, true, 0.0)
+    assert sx == 30.0 && sy == 50.0
+    let (zx, zy) = logical_xy(30.0, 50.0, 80.0, true, 1.25)
+    assert zx == 24.0 && zy == 40.0
 }
