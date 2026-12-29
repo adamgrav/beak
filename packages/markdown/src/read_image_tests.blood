@@ -1,0 +1,76 @@
+/// Pictures among text: what stays formatted, what becomes a picture, and what falls back to words.
+namespace markdown.tests
+
+/// The text of a part, its styles and links, as a line.
+fn image_rich(rich: markdown.Rich, level: u64) -> str {
+    let look = ""
+    for s in rich.spans {
+        if s.bold == .Some(true) || s.italic == .Some(true) || s.strike == .Some(true) || s.mono == .Some(true) {
+            if s.bold == .Some(true) { look.push("b") }
+            if s.italic == .Some(true) { look.push("i") }
+            if s.strike == .Some(true) { look.push("s") }
+            if s.mono == .Some(true) { look.push("m") }
+            look.push("${s.from}-${s.to},")
+        }
+    }
+    for l in rich.links { look.push("link ${l.from}-${l.to}=${l.dest},") }
+    "${if level > 0 { "h$level" } else { "text" }} ${rich.text}|$look"
+}
+
+/// The pieces of an image text, each on a line.
+fn image_read(source: str) -> str {
+    let out: Vec<str> = []
+    for p in markdown.read(source).pieces {
+        let what = match p.what {
+            .Text { rich, level } => image_rich(rich, level),
+            .Picture { src, alt } => "picture $src|$alt",
+            .Code { .. } => "code",
+            .Table { .. } => "table",
+            .Diagram { .. } => "diagram",
+            .Rule => "rule",
+        }
+        out.push(what)
+    }
+    std.text.join(out, "\n")
+}
+
+test "images keep the marks around them" {
+    assert image_read("**before** ![foo](file.jpg) *after*") == "text before |b0-6,\npicture file.jpg|foo\ntext after|i0-5,"
+    // Rune's Markdown builder only lifts a plain image out of a paragraph.
+    assert image_read("**![foo](file.jpg)**") == "text foo|b0-3,"
+    assert image_read("**before ![foo](file.jpg) after**") == "text before foo after|b0-16,"
+    assert image_read("**a *b ![foo](file.jpg) c* d**") == "text a b foo c d|i2-9,b0-11,"
+    assert image_read("![text]()") == "text text|"
+    assert image_read("![outer ![inner](i.png)](o.png)") == "picture o.png|outer inner"
+}
+
+test "a linked image stays its words and link" {
+    assert image_read("[![three](badge.svg)](tables.md)") == "text three|link 0-5=tables.md,"
+    let r = markdown.read("[![three](badge.svg)](tables.md)")
+    assert r.pieces.len() == 1
+    if r.pieces[0].what is .Text { rich, level } {
+        assert level == 0 && rich.text == "three"
+        assert rich.link_at(0) == .Some("tables.md") && rich.link_at(5) == .None
+        assert rich.spans.len() == 1
+        assert rich.spans[0].from == 0 && rich.spans[0].to == 5
+    }
+    assert image_read("[![three](badge.svg)](tables.md) ![one](badge.svg)") == "text three |link 0-5=tables.md,\npicture badge.svg|one"
+}
+
+test "alt is flattened and the address is kept" {
+    assert image_read("![**bold** *alt*](<a b.png#width=20> \"caption\")") == "picture a b.png#width=20|bold alt"
+    assert image_read("pre ![**bold** *alt*](<a b.png#width=20> \"caption\") post") == "text pre |\npicture a b.png#width=20|bold alt\ntext post|"
+    assert image_read("![alt][id]\n\n[id]: path.png \"caption\"") == "picture path.png|alt"
+    assert image_read("![](empty.png)") == "picture empty.png|"
+}
+
+test "headings and cells keep an image's words" {
+    assert image_read("# ![foo](bar.png)") == "h1 foo|"
+    let t = markdown.read("| ![a](b.png) |\n| - |\n| c |")
+    assert t.pieces.len() == 1
+    if t.pieces[0].what is .Table { rows, .. } {
+        assert rows.len() == 2 && rows[0][0].text == "a" && rows[1][0].text == "c"
+    } else {
+        assert false
+    }
+}
