@@ -47,6 +47,14 @@ pub fn Source.list(mut s: Source, changes: Vec<repo.Change>) {
 
 priv fn side_of(staged: bool) -> str { if staged { "staged" } else { "changed" } }
 
+fn Window.choose_change(mut s: Window) {
+    if s.changes.of is .Some(_) || !s.one_file() || s.changes.keys.is_empty() { return }
+    let k = s.changes.keys[0]
+    let id = "${side_of(k.staged)}/${k.path}"
+    s.source.part = .None
+    s.source.tree.select(id)
+}
+
 /// Which side a row is on, and the path that it stands for: none for all of them.
 priv fn row_path(id: str) -> (bool, str) {
     let staged = id.starts_with("staged")
@@ -98,8 +106,8 @@ fn Window.choose_version(mut s: Window, path: str) {
 
 priv fn Window.show_change(mut s: Window, staged: bool, path: str, keep: bool, mut tx: Tx) needs { Machine } {
     if !staged && s.open_conflict(path, keep, mut tx) { return }
-    s.close_commit()
-    if s.snapshot.changes.find_index({ c => c.staged == staged && within(c.path, path) }) is .Some(file) { s.scroll_to_file(file) }
+    if !s.snapshot.changes.any({ c => c.staged == staged && c.path == path }) { return }
+    s.show_diff(DiffTab.of(.None, Side { staged, path: path.clone() }), keep, mut tx)
 }
 
 pub fn Window.run(mut s: Window, move op: repo.Op, mut tx: Tx) {
@@ -267,20 +275,22 @@ pub fn Window.on_changes(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) n
         .Chosen { id, .. } => { s.source.part = .None; let (staged, path) = row_path(id); s.show_change(staged, path, false, mut tx) }
         .Open { id } => {
             let (staged, path) = row_path(id)
-            if !staged && s.open_conflict(path, true, mut tx) { return }
-            let gone = s.snapshot.changes.any { c => c.staged == staged && c.path == path && c.status is .Deleted }
-            if !s.source.tree.is_folder(id) && !gone { s.open(path, .None, true, mut tx) }
+            s.show_change(staged, path, true, mut tx)
         }
         .Part { id, at } => {
             let (staged, path) = row_path(id)
             let .Some(row) = s.source.tree.row_of(id) else { return }
             let target = part_path(path, s.source.tree.row(row).name, at)
             s.source.part = .Some(at)
-            s.show_change(staged, target, false, mut tx)
+            if s.front_diff() is .Some(b) && b.diff is .Some(t) && t.shared() {
+                if s.changes.keys.find_index({ k => k.staged == staged && within(k.path, target) }) is .Some(i) { s.scroll_to_file(i) }
+            }
         }
         .Act { id, at } => {
             let (staged, path) = row_path(id)
-            if !staged && at == 0 { s.ask_to_discard(path) } else { s.stage(staged, path, mut tx) }
+            if path.is_empty() && at == 0 { s.open_all(mut tx) }
+            else if !staged && at == (if path.is_empty() { 1 } else { 0 }) { s.ask_to_discard(path) }
+            else { s.stage(staged, path, mut tx) }
         }
     }
 }
@@ -358,6 +368,7 @@ priv fn Window.look_of_change(s: Window, row: widgets.Row) -> widgets.Look {
     let (staged, path) = row_path(row.id.to_owned())
     let acts: Vec<kit.Icon> = if staged { [.Minus] } else { [.Undo, .Plus] }
     if path.is_empty() {
+        let _ = try acts.insert(0, .Changes)
         let n = s.staged_count()
         return widgets.Look { title: .Some(if staged { "Staged Changes" } else { "Changes" }), color: .Some(kit.TEXT), count: .Some(if staged { n } else { s.snapshot.changes.len() - n }), ringed: true, acts }
     }

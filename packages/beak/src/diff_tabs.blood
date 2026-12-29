@@ -1,0 +1,262 @@
+/// A diff belongs to a tab. All such tabs share a single viewport in one
+/// pane. The sidebar, the focused editor and the visible diff are independent.
+namespace beak
+
+fn Window.in_diff(s: Window) -> bool { s.pane.current() is .Some(b) && b.diff is .Some(_) }
+
+fn Window.front_diff(s: Window) -> Option<view Buffer> {
+    if s.in_diff() { return s.pane.current() }
+    if !s.beside.is_empty() && s.beside[0].current() is .Some(b) && b.diff is .Some(_) { return s.beside[0].current() }
+    .None
+}
+
+fn Window.one_file(s: Window) -> bool { s.changes.tab is .Some(t) && t.file is .Some(_) }
+
+fn Window.shown_for(s: Window, id: str) -> Option<view Shown> from { s } {
+    if s.commit is .Some(shown) && shown.about.id == id { return .Some(shown) }
+    s.archive.find(id)
+}
+
+fn Window.viewed_commit(s: Window) -> Option<view Shown> {
+    let .Some(id) = s.changes.of else { return .None }
+    s.shown_for(id)
+}
+
+fn Window.shown_commit(s: Window) -> Option<repo.Pair<str, str>> {
+    let c = s.viewed_commit()?
+    .Some(repo.pair(c.about.id.clone(), c.about.subject.clone()))
+}
+
+fn Window.viewed_changes(s: Window) -> [repo.Change] {
+    if s.viewed_commit() is .Some(shown) { return shown.changes.view_of() }
+    s.snapshot.changes.view_of()
+}
+
+/// The source index of file zero in a single-file tab need not be zero.
+fn Window.change(s: Window, file: u64) -> Option<view repo.Change> from { s } {
+    if file >= s.changes.places.len() { return .None }
+    let at = s.changes.places[file]
+    if s.viewed_commit() is .Some(shown) { return shown.changes.get_view(at) }
+    if s.changes.of is .Some(_) { return .None }
+    s.snapshot.changes.get_view(at)
+}
+
+fn Window.has_text(s: Window, b: Buffer, path: str) -> bool {
+    let .Some(tab) = b.diff else { return b.path == path }
+    if tab.commit is .Some(_) { return false }
+    if tab.file is .Some(f) && (f.staged || f.path != path) { return false }
+    s.snapshot.changes.any { c => !c.staged && c.path == path }
+}
+
+fn Window.is_held(s: Window, path: str) -> bool {
+    if s.pane.open.any({ b => s.has_text(b, path) }) { return true }
+    s.beside.any { p => p.open.any { b => s.has_text(b, path) } }
+}
+
+fn Window.is_dirty(s: Window, b: Buffer) -> bool {
+    if b.diff is .None { return s.edits.is_unsaved(b.path) }
+    if b.diff is .Some(t) {
+        if t.commit is .Some(_) { return false }
+        if t.file is .Some(f) { return !f.staged && s.edits.is_unsaved(f.path) && s.has_text(b, f.path) }
+    }
+    s.edits.unsaved().any { path => s.has_text(b, path) }
+}
+
+/// Ask only for text that would have no other tab left.
+fn Window.lost_with(s: Window, paths: Vec<str>) -> Vec<str> {
+    let lost: Vec<str> = []
+    for path in move s.edits.unsaved() {
+        let (held, kept) = (false, false)
+        for b in s.pane.open {
+            if !s.has_text(b, path) { continue }
+            if paths.contains(b.path) { held = true } else { kept = true }
+        }
+        if !held || kept { continue }
+        if s.beside.any({ p => p.open.any { b => s.has_text(b, path) } }) { continue }
+        lost.push(path)
+    }
+    lost
+}
+
+fn Window.open_diff(mut s: Window, move tab: DiffTab, keep: bool, mut tx: Tx) needs { Machine } {
+    if !s.beside.is_empty() && s.beside[0].open.any({ b => b.diff is .Some(_) }) {
+        let there = s.beside[0].id
+        s.use_pane(there)
+    }
+    let key = tab.key()
+    let at = match s.pane.find(key) {
+        .Some(i) => i
+        .None => {
+            let b = Buffer.diff_tab(tx.number(), move tab, true)
+            if s.pane.open.find_index({ old => old.preview && !s.is_dirty(old) }) is .Some(i) {
+                s.pane.open[i] = b
+                i
+            } else {
+                let i = std.num.min(s.pane.active + 1, s.pane.open.len())
+                let _ = try s.pane.open.insert(i, move b)
+                i
+            }
+        }
+    }
+    s.activate(at)
+    if keep || s.is_dirty(s.pane.open[at]) { s.pane.open[at].preview = false }
+    s.face_diff()
+}
+
+fn Window.open_all(mut s: Window, mut tx: Tx) needs { Machine } {
+    if s.edits.git { s.open_diff(DiffTab.all(.None), true, mut tx) }
+}
+
+/// A click while the matching page is open just brings that file into view.
+/// A double click always opens and keeps its own tab.
+fn Window.show_diff(mut s: Window, move tab: DiffTab, keep: bool, mut tx: Tx) needs { Machine } {
+    if !keep && tab.file is .Some(f) && s.front_diff() is .Some(b) && b.diff is .Some(t) && t.is_all() && t.commit == tab.commit {
+        if side_at(s.changes.keys, f) is .Some(i) { s.scroll_to_file(i) }
+        return
+    }
+    s.open_diff(move tab, keep, mut tx)
+}
+
+/// Archive a commit only while some tab still refers to it.
+fn Window.shelve(mut s: Window) {
+    if std.mem.take(mut s.commit) is .Some(shown) { s.archive.insert(move shown) }
+}
+
+priv fn Window.prune_shown(mut s: Window) {
+    if s.archive.len() == 0 { return }
+    let keep: Vec<str> = []
+    for b in s.pane.open { if b.diff is .Some(t) && t.commit is .Some(id) { keep.push(id.clone()) } }
+    for p in s.beside {
+        for b in p.open { if b.diff is .Some(t) && t.commit is .Some(id) { keep.push(id.clone()) } }
+    }
+    s.archive.prune(keep)
+}
+
+fn Window.face_diff(mut s: Window) needs { Machine } {
+    s.prune_shown()
+    let .Some(b) = s.front_diff() else {
+        if s.changes.facing is .Some(_) {
+            s.changes.facing = .None
+            s.stop_diff_edit()
+            s.look()
+        }
+        if s.changes.tab is .Some(t) && !s.has(t.key()) {
+            s.changes.tab = .None
+            s.fill_diff()
+        }
+        return
+    }
+    let .Some(t) = b.diff else { return }
+    if s.loading && t.commit is .None { return }
+    let id = b.id
+    let pos = (b.view.scroll.x, b.view.scroll.y, b.placed)
+    let comes = s.changes.facing != .Some(id)
+    let typed = s.retyped && (t.file is .Some(_) || s.in_diff())
+    if !(s.changes.tab is .Some(old) && old == t) {
+        let next = t.clone()
+        s.stop_diff_edit()
+        s.changes.tab = .Some(next)
+        s.fill_diff()
+    } else if (s.stale && comes || typed) && s.changes.of is .None {
+        s.fill_diff()
+    }
+    if !comes { return }
+    s.changes.facing = .Some(id)
+    s.changes.d.nav = .None
+    s.choose_change()
+    s.look()
+    s.fit_diff()
+    let _ = s.changes.d.scroll.to(pos.0, pos.1)
+    s.changes.d.scroll_to(s.changes.files, pos.1)
+    if !pos.2 && s.one_file() { let _ = s.changes.d.go_to_change(s.changes.files, 0) }
+    s.remember_diff()
+}
+
+fn Window.remember_diff(mut s: Window) {
+    let .Some(id) = s.changes.facing else { return }
+    let scroll = s.changes.d.scroll
+    if s.pane.active < s.pane.open.len() && s.pane.open[s.pane.active].id == id {
+        s.pane.open[s.pane.active].view.scroll.x = scroll.x
+        s.pane.open[s.pane.active].view.scroll.y = scroll.y
+        s.pane.open[s.pane.active].placed = true
+    }
+    for p in mut s.beside {
+        if p.active >= p.open.len() || p.open[p.active].id != id { continue }
+        p.open[p.active].view.scroll.x = scroll.x
+        p.open[p.active].view.scroll.y = scroll.y
+        p.open[p.active].placed = true
+    }
+}
+
+fn Window.step_file(mut s: Window, forward: bool, mut tx: Tx) -> bool needs { Machine } {
+    if !s.one_file() { return s.changes.d.next_file(s.changes.files, forward) }
+    let i = if s.changes.places.is_empty() { 0u64 } else {
+        let at = s.changes.places[0]
+        if forward { at + 1 } else if at > 0 { at - 1 } else { return false }
+    }
+    let changes = s.viewed_changes()
+    if i >= changes.len { return false }
+    let f = Side { staged: changes[i].staged, path: changes[i].path.clone() }
+    let tab = DiffTab.of(s.changes.of, f)
+    s.open_diff(move tab, false, mut tx)
+    true
+}
+
+fn Window.step_in_changes(mut s: Window, forward: bool, mut tx: Tx) needs { Machine } {
+    if !s.one_file() { let _ = s.changes.d.next_hunk(s.changes.files, forward); return }
+    if s.changes.d.step_in_changes(s.changes.files, forward) { return }
+    if s.step_file(forward, mut tx) && !forward {
+        let last = s.changes.walk.rows.len().saturating_sub(1).to_u32()
+        let _ = s.changes.d.go_to_change(s.changes.files, last)
+    }
+}
+
+fn Window.diff_message(s: Window, tab: DiffTab) -> str {
+    if s.loading && tab.commit is .None { return "Reading the changes…" }
+    if tab.file is .Some(f) && f.staged { return "${f.path} has no staged changes any more." }
+    if tab.file is .Some(f) && tab.commit is .None { return "${f.path} has no changes any more that aren’t staged." }
+    if tab.commit is .Some(id) && is_compared(id) {
+        if tab.file is .Some(f) { return "${f.path} is as it was." }
+        return "Nothing changed since."
+    }
+    if tab.commit is .Some(_) { "This commit changed no files." } else { "No changes in the working tree." }
+}
+
+/// Keep the other pane in step with an inline diff edit without reading
+/// any unrelated paths back from disk.
+fn Window.edited_diff(mut s: Window, move path: str, text: str) {
+    for b in mut s.pane.open {
+        if b.path == path { b.set_text(text); b.preview = false }
+        if b.diff is .Some(t) && t.commit is .None && t.contains(Side { path: path.clone(), staged: false }) { b.preview = false }
+    }
+    for p in mut s.beside {
+        for b in mut p.open { if b.path == path { b.set_text(text); b.preview = false } }
+    }
+}
+
+fn Changes.set_whole(mut c: Changes, on: bool) {
+    if c.files.is_empty() || c.d.rows.files.is_empty() { return }
+    for f in mut c.d.rows.files[0].folds { f.all = on; f.top = 0; f.bottom = 0 }
+    c.d.rows.build_one(c.files, 0)
+}
+
+fn Window.show_whole(mut s: Window) {
+    let at = s.changes.d.change_at(s.changes.walk.rows)
+    s.whole = !s.whole
+    s.changes.set_whole(s.whole)
+    s.fit_diff()
+    if at is .Some(i) { let _ = s.changes.d.go_to_change(s.changes.files, i) }
+}
+
+fn Buffer.tab_label(b: Buffer) -> str {
+    if b.diff is .Some(t) { return t.label() }
+    name_of(b.path).to_owned()
+}
+
+fn Window.tab_file(s: Window, path: str) -> Option<str> {
+    if !is_diff(path) { return .Some(path.clone()) }
+    let i = s.pane.find(path)?
+    let .Some(tab) = s.pane.open[i].diff else { return .None }
+    let .Some(f) = tab.file else { return .None }
+    .Some(f.path.clone())
+}

@@ -1,0 +1,101 @@
+namespace beak
+
+priv fn diff_window(root: str, mut tx: Tx) -> Window needs { Machine } {
+    let s = Window.load(1, .Some(root.clone()), mut tx)
+    s.loading = false
+    s.edits.git = true
+    s.snapshot.changes = [
+        repo.Change { staged: true, path: "c", status: .Modified, old: "before", new: "index" }
+        repo.Change { path: "a", status: .Modified, old: "alpha", new: "a" }
+        repo.Change { path: "c", status: .Modified, old: "index", new: "c" }
+    ]
+    s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+    s.list_changes()
+    s.fit()
+    s
+}
+
+priv fn of_file(path: str, staged: bool = false) -> DiffTab {
+    DiffTab.of(.None, Side { path: path.clone(), staged })
+}
+
+test "a preview keeps the index of the selected side, including when both sides of one file changed" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("indexed-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("a", .None, true, mut tx)
+        s.show(.Changes, mut tx)
+        assert !s.in_diff()
+        s.show_diff(of_file("c"), false, mut tx)
+        assert s.in_diff() && s.pane.open.len() == 2 && s.pane.open[1].preview
+        assert s.changes.places == [2] && s.changes.files.len() == 1
+        assert s.has_blocks(0)
+        let block = s.changes.files[0].blocks()[0]
+        s.stage_block(0, block, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Index { path, from, to, staged } } && path == "c" && from == "index" && to == "c" && !staged }
+        s.ask_to_discard_block(0, block)
+        assert s.edits.ask is .Some(.Discard { op: .Rewrite { path, from, to } }) && path == "c" && from == "c" && to == "index"
+        s.edits.ask = .None
+        s.open_diff(of_file("c", true), false, mut tx)
+        assert s.pane.open.len() == 2 && s.changes.places == [0] && s.has_blocks(0)
+        let undo = s.changes.files[0].blocks()[0]
+        s.stage_block(0, undo, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Index { path, from, to, staged } } && path == "c" && from == "index" && to == "before" && staged }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "step through files and changes, reveal in all changes, or keep a separate tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("step-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open_all(mut tx)
+        assert s.changes.owns_page && s.changes.files.len() == 3 && s.pane.open.len() == 1
+        s.show_diff(of_file("c"), false, mut tx)
+        assert s.pane.open.len() == 1 && !s.one_file()
+        s.show_diff(of_file("c"), true, mut tx)
+        assert s.pane.open.len() == 2 && s.one_file() && !s.pane.open[1].preview
+        assert !s.step_file(true, mut tx)
+        s.step_in_changes(false, mut tx)
+        assert s.changes.places == [1] && s.pane.open.len() == 3
+        assert s.step_file(false, mut tx)
+        assert s.changes.places == [0] && s.pane.open.len() == 3
+        assert !s.step_file(false, mut tx)
+        s.step_in_changes(true, mut tx)
+        assert s.changes.places == [1]
+        s.open_all(mut tx)
+        assert s.changes.owns_page && s.changes.files.len() == 3
+        assert s.changes.files[0].new.text == "index" && s.changes.files[2].old.text == "index"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "only closing the last editable view risks a draft and a dirty preview survives" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("dirty-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open_diff(of_file("c"), false, mut tx)
+        s.edits.opened("c", "c")
+        s.edits.changed("c", "draft")
+        assert s.is_dirty(s.pane.open[0])
+        let key = of_file("c").key()
+        assert s.lost_with([key.clone()]) == ["c"]
+        s.open_diff(of_file("c", true), false, mut tx)
+        assert s.pane.open.len() == 2 && !s.is_dirty(s.pane.open[1])
+        assert s.lost_with([key.clone()]) == ["c"]
+        s.open_all(mut tx)
+        assert s.lost_with([key.clone()]).is_empty()
+        assert s.lost_with([key.clone(), DiffTab.all(.None).key()]) == ["c"]
+        assert s.changes.files[2].new.text == "draft"
+        let _ = s.snapshot.changes.try_pop()
+        s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+        s.fill_diff()
+        s.adopt_lost(mut tx)
+        assert s.has("c") && s.is_held("c")
+        assert s.pane.open[s.pane.find("c") ?? 0].edit.text.same("draft")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

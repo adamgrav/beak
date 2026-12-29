@@ -54,6 +54,7 @@ pub fn Pane.take(mut p: Pane, i: u64) -> Option<Buffer> {
 /// Brings the open files up to date with `edits` and, where nothing is unsaved, the disk.
 pub fn Pane.refresh(mut p: Pane, mut edits: Edits) needs { repo.Machine } {
     for b in mut p.open {
+        if b.diff is .Some(_) { continue }
         let file = whole(edits.root, b.path)
         if !edits.is_unsaved(b.path) && !is_untitled(b.path) && !is_part(file) {
             if (try repo.read(file)) is .Ok(read) {
@@ -157,7 +158,7 @@ pub fn Window.activate(mut s: Window, i: u64) {
     s.pane.blur()
     s.pane.active = i
     s.pane.strip.follows = true
-    if s.pane.path() is .Some(path) && !is_untitled(path) {
+    if s.pane.path() is .Some(path) && !is_untitled(path) && !is_diff(path) {
         s.recent.retain { p => p != path }
         let _ = try s.recent.insert(0, path)
         s.recent.truncate(20)
@@ -168,7 +169,7 @@ pub fn Window.activate(mut s: Window, i: u64) {
 priv fn Window.close_one(mut s: Window, path: str) {
     let .Some(i) = s.pane.find(path) else { return }
     let _ = s.pane.take(i)
-    if !is_untitled(path) {
+    if !is_untitled(path) && !is_diff(path) {
         s.closed.retain { p => p != path }
         s.closed.push(path.clone())
     }
@@ -179,6 +180,7 @@ priv fn Window.close_one(mut s: Window, path: str) {
 
 /// Puts the tab of the file at `path` on the side `from` elsewhere, or a copy of it.
 pub fn Window.send_tab(mut s: Window, path: str, from: u64, to: Target, copy: bool, mut tx: Tx) {
+    if is_diff(path) && (copy || !(to is .In { side, .. } && side == from)) { return }
     s.use_pane(from)
     let .Some(i) = s.pane.find(path) else { return }
     // Alone, it would only change sides with nothing.
@@ -236,6 +238,7 @@ pub fn Window.let_go(mut s: Window, path: str) {
 /// Moves the tab of `path` to a small window of its own, at this place on the screen if given.
 pub fn Window.tab_to_window(mut s: Window, path: str, at: Option<(f64, f64)>, mut tx: Tx) needs { Machine } {
     let .Some(i) = s.pane.find(path) else { return }
+    if is_diff(path) { return }
     let tab = s.taken(s.pane.open[i], mut tx)
     s.let_go(path)
     tx.wish(.Detach { tabs: [tab], current: .Some(path.clone()), at })
@@ -259,6 +262,7 @@ pub fn Window.dropped(mut s: Window, d: Dragged, to: Target, mut tx: Tx) -> bool
         if to != (.In { side: d.side, at: .None }) { s.send_tab(d.path, d.side, to, false, mut tx) }
         return false
     }
+    if is_diff(d.path) { return false }
     let path = if is_untitled(d.path) {
         s.new_tab(mut tx)
         s.pane.path() ?? return false
