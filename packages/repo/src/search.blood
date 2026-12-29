@@ -33,6 +33,8 @@ pub struct Found {
 
 /// What a file is judged by: with a zero byte in its first ones it isn't text.
 priv const HEAD: u64 = 8000
+/// How much is read at a time after the first bytes, so a stop can be seen soon.
+priv const READ_CHUNK: u64 = 1_048_576
 
 /// Finds up to `limit` matches in the files that [[files]] lists, taking the text in `drafts` over
 /// what is on disk, and what `with` would make of each. Gives up soon after `stop` is set.
@@ -47,7 +49,8 @@ pub fn search(
 ) -> Found needs { Machine, std.tasks.Tasks } fails { Fault } {
     if stop.is_set() { return Found { files: [], more: false } }
     let paths = files(root, git)?
-    if paths.is_empty() { return Found { files: Vec.new(), more: false } }
+    if stop.is_set() || paths.is_empty() { return Found { files: Vec.new(), more: false } }
+    let cap = limit.saturating_add(1)
     let next = std.sync.Atomic.new<u64>(0)
     let count = std.sync.Atomic.new<u64>(0)
     let workers = std.num.min(std.tasks.Tasks.width(), paths.len())
@@ -60,13 +63,15 @@ pub fn search(
             if at >= paths.len() { break }
             let path = paths[at]
             let hits = if drafts.get_view(path) is .Some(text) {
-                hits(matcher, with, text, limit + 1, mut scratch)
+                hits(matcher, with, text, cap, mut scratch)
             } else {
-                if !read_head_first("$root/$path", mut bytes) { continue }
+                if !read_head_first("$root/$path", stop, mut bytes) { continue }
                 // Take the buffer as text without copying the whole file again.
                 let text = std.bytes.Bytes.into_str(std.mem.replace(mut bytes, std.bytes.Bytes.new())) ?? continue
-                hits(matcher, with, text, limit + 1, mut scratch)
+                if stop.is_set() { break }
+                hits(matcher, with, text, cap, mut scratch)
             }
+            if stop.is_set() { break }
             if !hits.is_empty() {
                 count.fetch_add(hits.len(), .Relaxed)
                 found.push(FileHits { path: path.clone(), hits })
@@ -89,20 +94,24 @@ pub fn search(
 }
 
 /// Reads a regular file into `into`, unless it looks binary from its first bytes. Returns whether
-/// it did.
-priv fn read_head_first(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+/// it did, or false if `stop` was set while reading.
+priv fn read_head_first(path: str, stop: Stop, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     into.clear()
     let stat = std.sys.Fs.stat(path) ?? return false
     if !(stat.kind is .File) { return false }
     let fd = std.sys.Fs.open(path, .Read) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
-    // One byte more than there should be, to see the end without asking again.
-    let want = std.num.min(stat.len + 1, HEAD)
+    // Ask for one extra byte to notice EOF, including when the file grew
+    // after stat. Cap the size of a single read to bound cancellation latency.
     loop {
+        if stop.is_set() { return false }
+        let first = into.is_empty()
+        let cap = if first { HEAD } else { READ_CHUNK }
+        let want = if into.len() <= stat.len { std.num.min(cap, stat.len - into.len() + 1) } else { HEAD }
         let got = std.sys.Fs.read_at(fd, into.len(), want, mut into) ?? return false
-        if into.len() <= HEAD && std.bytes.find_byte_opt(into.view_of(), 0) is .Some(_) { return false }
+        if stop.is_set() { return false }
+        if first && std.bytes.find_byte_opt(into.view_of(), 0) is .Some(_) { return false }
         if got < want { return true }
-        want = if stat.len + 1 > into.len() { stat.len + 1 - into.len() } else { HEAD }
     }
 }
 
