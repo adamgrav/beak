@@ -22,13 +22,73 @@ pub fn Live.draw<Msg>(l: Live, e: editor.Edit, shelf: Shelf, mut v: ui.View<Msg>
     v.on_input() { move ev => if l.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
 }
 
+/// The rooms whose boxes overlap `sight`, in their order. Rooms that only touch an edge of it are
+/// left out, so geometry is not made for what is offscreen.
+fn Live.rooms_in_sight(l: Live, sight: (f32, f32)) -> (u64, u64) {
+    let (lo, hi) = (0u64, l.rooms.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = l.page.room(mid)
+        if at.y + at.h <= sight.0 { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let (lo, hi) = (first, l.rooms.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = l.page.room(mid)
+        if at.y < sight.1 { lo = mid + 1 } else { hi = mid }
+    }
+    (first, lo)
+}
+
+/// The tasks whose marks start in `from..=to`, in their order.
+fn Live.tasks_in_sight(l: Live, from: u64, to: u64) -> (u64, u64) {
+    let count = l.plan.tasks.len()
+    let (lo, hi) = (0u64, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.tasks[mid].from < from { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let (lo, hi) = (first, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.tasks[mid].from <= to { lo = mid + 1 } else { hi = mid }
+    }
+    (first, lo)
+}
+
+/// The code blocks whose stretches overlap `from..=to`, in their order.
+fn Live.code_in_sight(l: Live, from: u64, to: u64) -> (u64, u64) {
+    let count = l.plan.code.len()
+    let (lo, hi) = (0u64, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.code[mid].to < from { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let (lo, hi) = (first, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.code[mid].from <= to { lo = mid + 1 } else { hi = mid }
+    }
+    (first, lo)
+}
+
+/// Limit the visible buttons further to the copies near the selection on large pages.
+fn Live.visible_copies(l: Live, e: editor.Edit, selected: Option<(u64, u64)>, from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = l.plan.copy_range(l.text.len, e.range().0, selected)
+    let (c, d) = l.code_in_sight(from, to)
+    let first = std.num.max(a, c)
+    (first, std.num.max(first, std.num.min(b, d)))
+}
+
 priv fn Live.paint<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, now: u64) {
     let sight = (0.0f32, l.h)
     let fresh = l.last != .None && now < l.last_at + COPIED_NS
-    for n in 0..l.rooms.len() {
+    let (room_from, room_end) = l.rooms_in_sight(sight)
+    for n in room_from..room_end {
         let at = l.page.room(n)
-        if at.y >= l.h { break }
-        if at.y + at.h <= 0.0 { continue }
         match l.rooms[n] {
             .Space { rule } => { if rule { kit.fill(mut v, at.x, at.y + RULE_AT, at.w, 1.0, kit.rgb(kit.SEPARATOR)) } },
             .Across => kit.fill(mut v, at.x, at.y, at.w, 1.0, kit.rgb(kit.SEPARATOR)),
@@ -47,20 +107,19 @@ priv fn Live.paint<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, now: u64) 
             },
         }
     }
+    if l.plan.tasks.is_empty() && l.plan.code.is_empty() { return }
     let (from, to) = l.in_sight()
     let selected = l.selected(e)
-    for t in l.plan.tasks {
-        if t.from < from { continue }
-        if t.from > to { break }
+    let (task_from, task_end) = l.tasks_in_sight(from, to)
+    for i in task_from..task_end {
+        let t = l.plan.tasks[i]
         if shows_raw(selected, t.from, t.to) || l.is_covered(t.from, selected) { continue }
         let at = l.box_of(t)
         tick_box(mut v, at.x, at.y, t.done, kit.rgb(BOX_LINE))
     }
-    let (first, end) = l.plan.copy_range(l.text.len, e.range().0, selected)
+    let (first, end) = l.visible_copies(e, selected, from, to)
     for i in first..end {
         let c = l.plan.code[i]
-        if c.to < from { continue }
-        if c.from > to { break }
         if l.is_covered(c.from, selected) { continue }
         let at = l.copy_at(i)
         copy_button(mut v, at.x, at.y, fresh && l.last == .Code { i }, l.over == .Copy { i })
@@ -69,11 +128,10 @@ priv fn Live.paint<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, now: u64) 
 
 /// Puts the pictures in their places.
 priv fn Live.hang<Msg>(l: Live, mut v: ui.View<Msg>, shelf: Shelf) {
-    for n in 0..l.rooms.len() {
+    let (room_from, room_end) = l.rooms_in_sight((0.0, l.h))
+    for n in room_from..room_end {
         let .Drawn { i } = l.rooms[n] else { continue }
         let at = l.page.room(n)
-        if at.y >= l.h { break }
-        if at.y + at.h <= 0.0 { continue }
         if l.blocks[i].sheaf is .Some(s) { s.hang_pictures(mut v, shelf, at.x, at.y, (0.0, l.h), "drawn $i") }
         if l.blocks[i].grid is .Some(g) {
             let but: Option<(u64, u64)> = .None

@@ -1,0 +1,87 @@
+namespace markdown.tests
+
+/// A laid out page, enough to test what is in sight without a window.
+fn drawn_live(text: str, w: f32 = 700.0, h: f32 = 260.0) -> markdown.Live {
+    let e = editor.Edit.new(text, .Page)
+    let shelf = markdown.Shelf {}
+    let l = markdown.Live {}
+    l.fit(e, mut shelf, "a.md", w, h)
+    l
+}
+
+/// What the rooms that overlap `sight` are, by drawing every one of them.
+fn rooms_wanted(l: markdown.Live, sight: (f32, f32)) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..l.rooms.len() {
+        let at = l.page.room(n)
+        if at.y < sight.1 && at.y + at.h > sight.0 { out.push(n) }
+    }
+    out
+}
+
+fn check_rooms(l: markdown.Live, sight: (f32, f32)) {
+    let want = rooms_wanted(l, sight)
+    let (from, end) = l.rooms_in_sight(sight)
+    assert end >= from
+    assert end - from == want.len()
+    for i in 0..want.len() { assert from + i == want[i] }
+}
+
+test "rooms in sight skip offscreen geometry and keep edge overlaps" {
+    let text = "# One\n\nsome words\n\n- [ ] task\n\n| a | b |\n| --- | --- |\n| c | d |\n\n```rust\nlet x = 1;\n```\n\n> quote\n\n\n\nlast\n"
+    let l = drawn_live(std.text.repeat("$text\n", 12))
+    assert l.rooms.len() > 4
+    let sights: [(f32, f32); 6] = [(-100.0, 0.0), (0.0, 1.0), (10.0, 40.0), (120.0, 180.0), (0.0, 260.0), (850.0, 950.0)]
+    for (a, b) in sights {
+        check_rooms(l, (a, b))
+    }
+    for i in 0..l.rooms.len() {
+        let at = l.page.room(i)
+        let (a0, a1) = l.rooms_in_sight((at.y, at.y + at.h))
+        assert a0 <= i && i < a1
+        // A room that only touches an edge is not in sight.
+        let (b0, b1) = l.rooms_in_sight((at.y + at.h, at.y + at.h + 20.0))
+        assert i < b0 || i >= b1
+        let (c0, c1) = l.rooms_in_sight((at.y - 20.0, at.y))
+        assert i < c0 || i >= c1
+        // A room that overlaps by a little is.
+        let (d0, d1) = l.rooms_in_sight((at.y - 0.5, at.y + at.h + 0.5))
+        assert d0 <= i && i < d1
+    }
+    // A shifted viewport moves the rooms and still keeps exactly those that overlap.
+    let y = l.page.room(0).y
+    l.page.scroll.y = 80.0
+    assert (l.page.room(0).y - (y - 80.0)).abs() < 0.01
+    check_rooms(l, (0.0, 260.0))
+    check_rooms(l, (40.0, 120.0))
+}
+
+test "tasks and code in sight keep edge overlaps" {
+    let text = "- [ ] one\n- [x] two\n\n```rust\nlet a = 1;\n```\n\ntext\n\n```rust\nlet b = 2;\n```\n"
+    let l = drawn_live(text, 600.0, 300.0)
+    assert l.plan.tasks.len() == 2 && l.plan.code.len() == 2
+    for i in 0..l.plan.tasks.len() {
+        let at = l.plan.tasks[i].from
+        let (a, b) = l.tasks_in_sight(at, at)
+        assert a <= i && i < b
+        let (a, b) = l.tasks_in_sight(at + 1, at + 100)
+        assert i < a || i >= b
+        if at > 0 {
+            let (a, b) = l.tasks_in_sight(at.saturating_sub(50), at - 1)
+            assert i < a || i >= b
+        }
+    }
+    for i in 0..l.plan.code.len() {
+        let c = l.plan.code[i]
+        let (a, b) = l.code_in_sight(c.to, c.to)
+        assert a <= i && i < b
+        let (a, b) = l.code_in_sight(c.from, c.from)
+        assert a <= i && i < b
+        let (a, b) = l.code_in_sight(c.to + 1, c.to + 50)
+        assert i < a || i >= b
+        if c.from > 0 {
+            let (a, b) = l.code_in_sight(c.from.saturating_sub(50), c.from - 1)
+            assert i < a || i >= b
+        }
+    }
+}
