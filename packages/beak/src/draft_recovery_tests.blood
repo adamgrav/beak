@@ -1,0 +1,42 @@
+/// A draft can have less information than its last known contents on disk.
+namespace beak
+
+test "draft recovery keeps CRLF when a one-line edit is split or restored" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("crlf-recovery", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "a\r\nb\r\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.select(0, 4)
+        s.pane.open[0].edit.insert("x")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("x")
+        let split = s.pane.open[0].again(tx.number())
+        split.edit.insert("\n")
+        assert split.text() == "x\r\n"
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(s.as_kept(), mut tx)
+        there.pane.open[0].edit.insert("\n")
+        there.typed(mut tx)
+        assert there.edits.draft("a") == .Some("x\r\n")
+    }
+}
+
+test "draft recovery drops discarded text even when the file is gone" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("discard-recovery", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        std.sys.Fs.remove("$root/a")?
+        s.discard(["a"], .Stay, mut tx)
+        assert s.edits.text("a") == .Some("a")
+        assert !s.edits.is_unsaved("a")
+        assert s.pane.open[0].text() == "a"
+    }
+}
