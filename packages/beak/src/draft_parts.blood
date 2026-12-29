@@ -12,6 +12,7 @@ enum Writing {
 struct Parts {
     buffer: u64
     rev: u64
+    /// Exact saved size, including any CRLF expansion.
     size: u64
     /// The editor uses LF throughout. Only a CRLF buffer needs another base.
     plain: Option<str> = .None
@@ -22,7 +23,7 @@ struct Parts {
 
 fn Writing.text(w: Writing, disk: str) -> str {
     match w {
-        .Whole { text } => text.clone()
+        .Whole { text } => std.text.Builder.from_str(text).finish()
         .Parts { parts } => parts.text(disk)
     }
 }
@@ -33,22 +34,74 @@ priv fn draft_base(plain: Option<str>, disk: str) -> view str from { plain, disk
     match plain { .Some(s) => s[..], .None => disk[..] }
 }
 
+/// Compare the bytes a draft would write without allocating a file-sized string.
+fn Writing.same(w: Writing, disk: str, other: str) -> bool {
+    match w {
+        .Whole { text } => text == other,
+        .Parts { parts } => parts.same(disk, other),
+    }
+}
+
+priv fn Parts.same(p: Parts, disk: str, other: str) -> bool {
+    let crlf = p.plain is .Some(_)
+    if p.size != other.len { return false }
+    let base: view str = draft_base(p.plain, disk)
+    let at: u64 = 0
+    let out: u64 = 0
+    for i in 0..p.changes.len() {
+        let c = p.changes[i]
+        let between: view str = base[at..c.at]
+        if !same_piece(between, crlf, other, mut out) { return false }
+        if !same_piece(p.strings[i], crlf, other, mut out) { return false }
+        at = c.at + c.removed
+    }
+    let tail: view str = base[at..]
+    same_piece(tail, crlf, other, mut out) && out == other.len
+}
+
+priv fn same_piece(piece: str, crlf: bool, other: str, mut out: u64) -> bool {
+    if !crlf {
+        if !std.text.matches_at(other, out, piece) { return false }
+        out += piece.len
+        return true
+    }
+    let at: u64 = 0
+    while at < piece.len {
+        let nl = std.text.find_byte_in(piece, at, piece.len, '\n')
+        let run: view str = piece[at..nl]
+        if !std.text.matches_at(other, out, run) { return false }
+        out += nl - at
+        if nl == piece.len { return true }
+        if !std.text.matches_at(other, out, "\r\n") { return false }
+        out += 2
+        at = nl + 1
+    }
+    true
+}
+
 priv fn same_endings(plain: Option<str>, disk: str) -> bool {
-    match plain { .None => true, .Some(s) => s.replace("\n", "\r\n") == disk }
+    let at: u64 = 0
+    match plain {
+        .None => true
+        .Some(s) => same_piece(s, true, disk, mut at) && at == disk.len
+    }
 }
 
 fn Parts.text(p: Parts, disk: str) -> str {
     let base: view str = draft_base(p.plain, disk)
-    let out = std.text.with_capacity(p.size)
+    let out = std.text.Builder.with_capacity(p.size)
+    let crlf = p.plain is .Some(_)
     let at: u64 = 0
     for i in 0..p.changes.len() {
         let c = p.changes[i]
-        out.push(base[at..c.at])
-        out.push(p.strings[i])
+        let between: view str = base[at..c.at]
+        editor.push_encoded(mut out, between, crlf)
+        editor.push_encoded(mut out, p.strings[i], crlf)
         at = c.at + c.removed
     }
-    out.push(base[at..])
-    if p.plain is .Some(_) { out.replace("\n", "\r\n") } else { out }
+    let tail: view str = base[at..]
+    editor.push_encoded(mut out, tail, crlf)
+    out.finish()
 }
 
 /// Follow a batch of edits in the order they happened. Inserted bytes are
@@ -63,13 +116,13 @@ fn writing(move old: Option<Writing>, b: Buffer, disk: str) -> Option<Writing> {
                 highlights.follow(mut p.changes, highlights.Change { at: d.at, removed: d.removed, added: d.inserted })
             }
             p.rev = rev
-            p.size = b.edit.text.len()
+            p.size = b.edit.text.encoded_len(b.crlf)
             return keep_parts(move p, b.edit.text, disk)
         }
     }
 
     // First edit, a different pane, or older than the editor's history.
-    let p = Parts { buffer: b.id, rev, size: b.edit.text.len() }
+    let p = Parts { buffer: b.id, rev, size: b.edit.text.encoded_len(b.crlf) }
     if b.crlf { p.plain = .Some(disk.replace("\r\n", "\n")) }
     let (a, z, from, to) = b.edit.text.difference(draft_base(p.plain, disk))
     if a != z || from != to { p.changes.push(highlights.Change { at: from, removed: to - from, added: z - a }) }
