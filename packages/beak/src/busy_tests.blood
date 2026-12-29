@@ -1,0 +1,52 @@
+namespace beak
+
+test "a queue gives each operation a second before offering to stop Git" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.now = 93
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.run(.Restore { files: [] }, mut tx)
+        assert s.busy.due() == .Some(1_000_000_093)
+        s.give_up(.CloseWindow, mut tx)
+        s.now = 1_000_000_092
+        s.poll_busy()
+        assert !s.busy.long && s.edits.ask is .None
+        s.now += 1
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .CloseWindow })
+        assert s.asking() is .Some(a) && a.message.starts_with("Staging…") && a.choices[0].answer == .StopIt
+        s.answer(.StopIt, mut tx)
+        assert s.busy.stopping && s.leaving is .Some(.CloseWindow)
+        assert tx.wishes.any { w => w is .StopGit }
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .Some(repo.STOPPED) }, mut tx)
+        assert s.edits.ask is .None && !s.busy.stopping
+        assert s.busy.due() == .Some(2_000_000_093)
+        s.now += 1_000_000_000
+        s.poll_busy()
+        assert s.asking() is .Some(a) && a.message.starts_with("Undoing…") && a.choices.len() == 1
+        s.answer(.Cancel, mut tx)
+        s.answered(.Done { op: .Restore { files: [] }, failed: .None }, mut tx)
+        assert !s.busy.any() && !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "an operation may finish while the still working question is open" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.run(.Stage { paths: ["a"] }, mut tx)
+        s.give_up(.Quit, mut tx)
+        s.now = 2_000_000_000
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .Quit })
+        s.answered(.Done { op: .Stage { paths: ["a"] }, failed: .None }, mut tx)
+        assert s.edits.ask is .None && tx.wishes.any({ w => w is .Quit })
+        tx.wishes.clear()
+        s.run(.Stage { paths: ["b"] }, mut tx)
+        s.give_up(.Quit, mut tx)
+        s.answered(.Done { op: .Stage { paths: ["b"] }, failed: .Some("index locked") }, mut tx)
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message == "index locked"
+        assert !tx.wishes.any({ w => w is .Quit })
+    }
+}
