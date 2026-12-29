@@ -142,13 +142,12 @@ priv fn Window.select_in_strip(mut s: Window, tab: u64, mut tx: Tx) needs { Mach
 }
 
 priv fn Window.on_tabs(mut s: Window, side: u64, move e: TabEvent, mut tx: Tx) needs { Machine } {
-    let used = s.pane.id == side
     match move e {
         .Down { tab, x, y, clicks } => {
+            s.clear_tab_drag()
             s.use_pane(side)
-            if tab >= s.pane.open.len() { return }
-            s.pane.strip.held = .Some((tab, x, y))
-            s.pane.strip.dragging = false
+            if s.pane.id != side || tab >= s.pane.open.len() { return }
+            s.pane.strip.held = .Some((s.pane.open[tab].id, x, y))
             if clicks == 2 { s.pane.open[tab].preview = false; return }
             s.select_in_strip(tab, mut tx)
         }
@@ -165,21 +164,42 @@ priv fn Window.on_tabs(mut s: Window, side: u64, move e: TabEvent, mut tx: Tx) n
             if tab < s.pane.open.len() { let path = s.pane.open[tab].path.clone(); s.tab_menu(path, mut tx) }
         }
         .Over { tab, close, x, y } => {
-            if used && s.pane.strip.held is .Some((_, from_x, from_y)) {
-                if (x - from_x).abs() > DRAG_FROM || (y - from_y).abs() > DRAG_FROM { s.pane.strip.dragging = true }
-                if s.pane.strip.dragging { tx.wish(.Drag { side, dropped: false }) }
+            if s.pane.strip.held is .Some((_, from_x, from_y)) {
+                if side != s.pane.id || (x - from_x).abs() > DRAG_FROM || (y - from_y).abs() > DRAG_FROM { s.pane.strip.dragging = true }
+                if s.pane.strip.dragging { tx.wish(.Drag { side: s.pane.id, dropped: false }) }
                 return
             }
             s.strip_of(side) { mut strip => strip.over = tab; strip.over_close = close }
         }
         .Up { .. } => {
-            let dragged = used && s.pane.strip.dragging
-            if dragged { tx.wish(.Drag { side, dropped: true }) } else { s.strip_of(side) { mut strip => strip.held = .None } }
+            if s.pane.strip.dragging && s.pane.held_path() is .Some(_) {
+                tx.wish(.Drag { side: s.pane.id, dropped: true })
+            } else { s.cancel_tab_drag(mut tx) }
         }
-        .Cancel => { s.strip_of(side) { mut strip => strip.held = .None; strip.dragging = false }; s.spot = .None }
+        .Cancel => s.cancel_tab_drag(mut tx)
         .Leave => s.strip_of(side) { mut strip => strip.over = .None; strip.over_close = false }
         .Wheel { to } => s.strip_of(side) { mut strip => strip.x = std.num.max(to, 0.0); strip.follows = false }
     }
+}
+
+fn Pane.held_path(p: Pane) -> Option<str> {
+    let .Some((id, _, _)) = p.strip.held else { return .None }
+    let i = p.open.find_index({ b => b.id == id })?
+    .Some(p.open[i].path.clone())
+}
+
+fn Window.clear_tab_drag(mut s: Window) {
+    s.pane.strip.held = .None
+    s.pane.strip.dragging = false
+    for other in mut s.beside { other.strip.held = .None; other.strip.dragging = false }
+    s.spot = .None
+}
+
+priv fn Window.cancel_tab_drag(mut s: Window, mut tx: Tx) {
+    let dragging = s.pane.strip.dragging || s.beside.any { p => p.strip.dragging }
+    s.clear_tab_drag()
+    // Clear the drop indicator in any other window as well.
+    if dragging { tx.wish(.Drag { side: s.pane.id, dropped: false }) }
 }
 
 priv fn Window.strip_of(mut s: Window, side: u64, f: |mut Strip|) {

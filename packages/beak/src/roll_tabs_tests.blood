@@ -182,3 +182,47 @@ test "two simultaneous handoffs cannot overwrite one another during close" {
         assert app.windows[1].edits.ask is .Some(.Notice { .. })
     }
 }
+
+test "the tab drag follows the pressed buffer through a reorder and stops if it closes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("held-tab", ["a", "b", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 17 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for path in ["a", "b", "c"] { s.open(path, .None, true, mut tx) }
+        let side = s.pane.id
+        let first = s.pane.open[0].id
+        s.dispatch(.Tabs { side, e: .Down { tab: 0, x: 8.0, y: 8.0, clicks: 1 } }, mut tx)
+        s.dispatch(.Tabs { side, e: .Over { tab: .Some(1), close: false, x: 90.0, y: 10.0 } }, mut tx)
+        assert s.pane.strip.dragging
+        s.send_tab("a", side, .In { side, at: .Some(3) }, false, mut tx)
+        assert s.pane.open[0].path == "b" && s.pane.open[2].id == first
+        assert s.pane.strip.held is .Some((id, _, _)) && id == first
+        s.close_here(["a"], mut tx)
+        tx.wishes.clear()
+        s.dispatch(.Tabs { side, e: .Up { x: 110.0, y: 11.0 } }, mut tx)
+        assert !tx.wishes.any({ w => w is .Drag { dropped: true, .. } })
+        assert !s.pane.strip.dragging && s.pane.strip.held is .None
+        assert s.open_paths() == ["b", "c"]
+    }
+}
+
+test "releasing a tab over the other side ends its original drag" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("up-on-beside", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for path in ["a", "b"] { s.open(path, .None, true, mut tx) }
+        let old = s.pane.id
+        s.send_tab("b", old, .Side { right: true }, false, mut tx)
+        let side = s.pane.id
+        s.dispatch(.Tabs { side, e: .Down { tab: 0, x: 7.0, y: 7.0, clicks: 1 } }, mut tx)
+        s.dispatch(.Tabs { side, e: .Over { tab: .None, close: false, x: 140.0, y: 9.0 } }, mut tx)
+        tx.wishes.clear()
+        s.dispatch(.Tabs { side: old, e: .Up { x: 81.0, y: 11.0 } }, mut tx)
+        assert tx.wishes.any({ w => w is .Drag { side: source, dropped: true } && source == side })
+        s.dispatch(.Tabs { side: old, e: .Cancel }, mut tx)
+        assert !s.pane.strip.dragging && s.pane.strip.held is .None
+    }
+}

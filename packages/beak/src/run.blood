@@ -309,6 +309,14 @@ fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs 
 fn World.host(w: World, win: u32) -> u64 { match w.ready.find_index({ r => r.0 == win }) { .Some(i) => w.ready[i].1, .None => 0 } }
 
 priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    if !w.app.moved.is_empty() {
+        let frames: Vec<(u32, repo.Frame)> = []
+        for number in w.app.moved {
+            let host = w.host(number)
+            if host != 0 && mac.placement(host) is .Some(p) && !p.minimized { frames.push((number, frame_of(p))) }
+        }
+        w.app.arrange_tabs(asked, frames, repo.now_ms())
+    }
     // Also called for a drag between windows, which bypasses World.step.
     // Queue both sides before a close can remove its individual journal.
     if !benches.keeper.is_empty() {
@@ -346,12 +354,7 @@ priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Bench
             }
             .Focus { on } => cmds.focus(w.place(win, on))
             .FocusWindow => mac.focus(host)
-            .PlaceTab { source, at } => {
-                let frame: Option<repo.Frame> = if mac.placement(w.host(source)) is .Some(p) { .Some(frame_of(p)) }
-                    else if w.app.at(source) is .Some(i) { w.app.windows[i].keeping.frame.clone() }
-                    else { .None }
-                if frame is .Some(f) && w.app.at(win) is .Some(i) { w.app.windows[i].place_tab(f, at) }
-            }
+            .PlaceTab { .. } => {} // Applied before the recovery snapshot.
             .Quit => w.quit(mut benches, mut cmds)
             .CheckEnd => {
                 let programs = benches.shells.to_end(.Some(win), w.now)
@@ -434,10 +437,15 @@ priv fn World.place(w: World, win: u32, on: Place) -> ui.Id {
 
 /// Shows where the dragged tab would go, or puts it there: here, in another window or in one of its own.
 priv fn World.drag(mut w: World, win: u32, side: u64, dropped: bool, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
-    let .Some(from) = w.app.at(win) else { return }
-    let .Some((tab, _, _)) = w.app.windows[from].pane.strip.held else { return }
-    if tab >= w.app.windows[from].pane.open.len() { return }
-    let path = w.app.windows[from].pane.open[tab].path.clone()
+    let source = w.app.at(win)
+    let held: Option<str> = match source {
+        .Some(i) if w.app.windows[i].pane.id == side => w.app.windows[i].pane.held_path()
+        _ => .None
+    }
+    let (.Some(from), .Some(path)) = (source, held) else {
+        for s in mut w.app.windows { s.clear_tab_drag() }
+        return
+    }
     let (x, y) = w.mouse()
     // The one in front of all that the mouse is over.
     let over: Option<u32> = .None
@@ -453,7 +461,7 @@ priv fn World.drag(mut w: World, win: u32, side: u64, dropped: bool, mut benches
     }
     for s in mut w.app.windows { s.spot = if !dropped && over == .Some(s.key) { spot } else { .None } }
     if !dropped { return }
-    for s in mut w.app.windows { s.pane.strip.held = .None; s.pane.strip.dragging = false }
+    for s in mut w.app.windows { s.clear_tab_drag() }
     if over is .Some(to) {
         let .Some(spot) = spot else { return }
         let target: Target = match spot { .Tab { side, at } => .In { side, at: .Some(at) }, .Text { to, .. } => to }
