@@ -74,6 +74,10 @@ pub extern service Mac {
     priv fn picked() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_placed")
     priv fn placed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_quit_event")
+    priv fn quit_event() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("beak_should_terminate")
+    priv fn should_terminate() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
     @c_symbol("beak_open_urls")
     priv fn open_urls() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_drop_periodic")
@@ -170,6 +174,50 @@ pub fn beak_placed(_delegate: u64, _sel: u64, note: u64) needs { Mac } {
     let window = Mac.send(note, Mac.selector(c"object"))
     place_lights(window)
     tell(host_of(window), PLACED.to_u64())
+}
+
+/// A quit can be part of logout, restart or shutdown. Only those six
+/// kAEQuitReason values count. Unknown and absent reasons are ordinary quits.
+priv fn ends_session(reason: u64) -> bool {
+    match reason {
+        0x6c6f676f | 0x726c676f => true // log out
+        0x72727374 | 0x72657374 => true // restart
+        0x7273646e | 0x73687574 => true // shut down
+        _ => false
+    }
+}
+
+/// Keep the reason until the app handles the quit. The Apple event is
+/// current only within the delegate call, before Blood drains the queue.
+priv fn remember_quit(event: u64) needs { Mac } {
+    if event == 0 || Mac.send(event, Mac.selector(c"eventClass")) != 0x61657674 || Mac.send(event, Mac.selector(c"eventID")) != 0x71756974 { return }
+    let why = 0x7768793fu64
+    let value = Mac.send1(event, Mac.selector(c"attributeDescriptorForKeyword:"), why)
+    if value == 0 { value = Mac.send1(event, Mac.selector(c"paramDescriptorForKeyword:"), why) }
+    if value == 0 { return }
+    let reason = Mac.send(value, Mac.selector(c"enumCodeValue"))
+    if reason == 0 { reason = Mac.send(value, Mac.selector(c"typeCodeValue")) }
+    if ends_session(reason) { Mac.associate(app(), Mac.selector(c"beakSessionEnd"), 1, 0) }
+}
+
+pub fn take_session_end() -> bool needs { Mac } {
+    let key = Mac.selector(c"beakSessionEnd")
+    if Mac.associated(app(), key) == 0 { return false }
+    Mac.associate(app(), key, 0, 0)
+    true
+}
+
+@c_fn("beak_quit_event")
+pub fn beak_quit_event(delegate: u64, _sel: u64, event: u64, reply: u64) needs { Mac } {
+    remember_quit(event)
+    let _ = Mac.send2(delegate, Mac.selector(c"beakQuitEvent:withReplyEvent:"), event, reply)
+}
+
+@c_fn("beak_should_terminate")
+pub fn beak_should_terminate(delegate: u64, _sel: u64, sender: u64) -> u64 needs { Mac } {
+    let manager = Mac.send(Mac.find_class(c"NSAppleEventManager"), Mac.selector(c"sharedAppleEventManager"))
+    remember_quit(Mac.send(manager, Mac.selector(c"currentAppleEvent")))
+    Mac.send1(delegate, Mac.selector(c"beakShouldTerminate:"), sender)
 }
 
 @c_fn("beak_open_urls")
@@ -273,7 +321,10 @@ pub fn prepare() needs { Mac } {
     for name in [c"windowDidMove:", c"windowDidResize:", c"windowDidEndLiveResize:", c"windowDidEnterFullScreen:", c"windowDidExitFullScreen:", c"windowDidDeminiaturize:"] {
         let _ = Mac.add_method(window, Mac.selector(name), placed, c"v@:@")
     }
-    let _ = Mac.add_method(Mac.find_class(c"UiAppDelegate"), Mac.selector(c"application:openURLs:"), Mac.open_urls().raw(), c"v@:@@")
+    let delegate = Mac.find_class(c"UiAppDelegate")
+    stand_in(delegate, c"handleQuitAppleEvent:withReplyEvent:", c"beakQuitEvent:withReplyEvent:", Mac.quit_event().raw(), c"v@:@@")
+    stand_in(delegate, c"applicationShouldTerminate:", c"beakShouldTerminate:", Mac.should_terminate().raw(), c"Q@:@")
+    let _ = Mac.add_method(delegate, Mac.selector(c"application:openURLs:"), Mac.open_urls().raw(), c"v@:@@")
 }
 
 // ---- The title bar ----
@@ -1115,4 +1166,15 @@ test "drag points flip to the top left and follow ui scale" {
     assert sx == 30.0 && sy == 50.0
     let (zx, zy) = logical_xy(30.0, 50.0, 80.0, true, 1.25)
     assert zx == 24.0 && zy == 40.0
+}
+
+test "the menu and an unknown quit reason leave the terminal prompt in place" {
+    assert !ends_session(0)
+    assert !ends_session(0x71756974)
+    assert !ends_session(0x61657674)
+    for reason in ["logo", "rlgo", "rrst", "rest", "rsdn", "shut"] {
+        let code = 0u64
+        for b in std.bytes.of_str(reason) { code = code * 256 + b.to_u64() }
+        assert ends_session(code)
+    }
 }
