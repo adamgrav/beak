@@ -74,6 +74,10 @@ pub extern service Mac {
     priv fn picked() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_placed")
     priv fn placed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_entered_fullscreen")
+    priv fn entered_fullscreen() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_exited_fullscreen")
+    priv fn exited_fullscreen() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_quit_event")
     priv fn quit_event() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_should_terminate")
@@ -169,11 +173,27 @@ pub fn beak_stays_put(_view: u64, _sel: u64) -> u8 { 0 }
 @c_fn("beak_picked")
 pub fn beak_picked(_target: u64, _sel: u64, item: u64) needs { Mac } { tell(front(), Mac.send(item, Mac.selector(c"tag"))) }
 
-@c_fn("beak_placed")
-pub fn beak_placed(_delegate: u64, _sel: u64, note: u64) needs { Mac } {
+priv fn placed_now(note: u64) needs { Mac } {
     let window = Mac.send(note, Mac.selector(c"object"))
     place_lights(window)
     tell(host_of(window), PLACED.to_u64())
+}
+
+@c_fn("beak_placed")
+pub fn beak_placed(_delegate: u64, _sel: u64, note: u64) needs { Mac } { placed_now(note) }
+
+/// The UI's delegate already handles these transitions for its toolbar and wakeup.
+/// Keep that work under its new selector before placing the lights and telling the host.
+@c_fn("beak_entered_fullscreen")
+pub fn beak_entered_fullscreen(delegate: u64, _sel: u64, note: u64) needs { Mac } {
+    let _ = Mac.send1(delegate, Mac.selector(c"beakWindowDidEnterFullScreen:"), note)
+    placed_now(note)
+}
+
+@c_fn("beak_exited_fullscreen")
+pub fn beak_exited_fullscreen(delegate: u64, _sel: u64, note: u64) needs { Mac } {
+    let _ = Mac.send1(delegate, Mac.selector(c"beakWindowDidExitFullScreen:"), note)
+    placed_now(note)
 }
 
 /// A quit can be part of logout, restart or shutdown. Only those six
@@ -318,9 +338,13 @@ pub fn prepare() needs { Mac } {
     stand_in(Mac.find_class(c"NSApplication"), c"nextEventMatchingMask:untilDate:inMode:dequeue:", c"beakNextEvent:untilDate:inMode:dequeue:", Mac.next_event_body().raw(), c"@@:Q@@B")
     let window = Mac.find_class(c"UiWinDelegate")
     let placed = Mac.placed().raw()
-    for name in [c"windowDidMove:", c"windowDidResize:", c"windowDidEndLiveResize:", c"windowDidEnterFullScreen:", c"windowDidExitFullScreen:", c"windowDidDeminiaturize:"] {
+    for name in [c"windowDidMove:", c"windowDidResize:", c"windowDidEndLiveResize:", c"windowDidDeminiaturize:"] {
         let _ = Mac.add_method(window, Mac.selector(name), placed, c"v@:@")
     }
+    // Blood 0.0.26's delegate already implements these two, so wrap them instead of
+    // calling class_addMethod, which would leave them unchanged.
+    stand_in(window, c"windowDidEnterFullScreen:", c"beakWindowDidEnterFullScreen:", Mac.entered_fullscreen().raw(), c"v@:@")
+    stand_in(window, c"windowDidExitFullScreen:", c"beakWindowDidExitFullScreen:", Mac.exited_fullscreen().raw(), c"v@:@")
     let delegate = Mac.find_class(c"UiAppDelegate")
     stand_in(delegate, c"handleQuitAppleEvent:withReplyEvent:", c"beakQuitEvent:withReplyEvent:", Mac.quit_event().raw(), c"v@:@@")
     stand_in(delegate, c"applicationShouldTerminate:", c"beakShouldTerminate:", Mac.should_terminate().raw(), c"Q@:@")
@@ -410,6 +434,11 @@ pub fn placement(host: u64) -> Option<Placement> needs { Mac } {
     })
 }
 
+/// Whether restoring `p` should zoom the window, which AppKit toggles.
+fn should_zoom(p: Placement, zoomed: bool) -> bool {
+    p.maximized && !p.full_screen && !zoomed
+}
+
 /// Puts the window where it was, unless too little of it would be on any screen.
 pub fn place(host: u64, p: Placement) needs { Mac } {
     let window = window_of(host)
@@ -425,6 +454,8 @@ pub fn place(host: u64, p: Placement) needs { Mac } {
         if across >= 100.0 && top > s.y + BAR_H && top <= s.y + s.h + 1.0 { seen = true }
     }
     if seen { Mac.set_rect_now(window, Mac.selector(c"setFrame:display:"), f.x, f.y, f.w, f.h, 1) }
+    let zoomed = Mac.send(window, Mac.selector(c"isZoomed")) & 0xff != 0
+    if should_zoom(p, zoomed) { let _ = Mac.send1(window, Mac.selector(c"performZoom:"), 0) }
     if p.full_screen { let _ = Mac.send1(window, Mac.selector(c"toggleFullScreen:"), 0) }
     place_lights(window)
 }
