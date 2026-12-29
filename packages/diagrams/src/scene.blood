@@ -17,6 +17,7 @@ pub struct Scene {
     pub pill: Color
     /// The edges of layered diagrams, with the shapes and labels that belong to each.
     priv edges: Vec<DrawnEdge> = []
+    priv nodes: Vec<Rect> = []
     /// The ink of an edge under the pointer.
     priv hover_ink: Color = CLEAR
 }
@@ -25,6 +26,9 @@ pub struct Scene {
 struct DrawnEdge {
     /// Its number in the diagram.
     id: u64
+    source: u64
+    dest: u64
+    back: Color
     /// The shapes of its line and heads.
     from: u64
     ink_end: u64
@@ -35,11 +39,14 @@ struct DrawnEdge {
 }
 
 /// The shapes of an edge that a hover lights, and its label.
-struct EdgeLit { from: u64, to: u64, label: u64 }
+struct EdgeLit { from: u64, to: u64, label: u64, back: Color }
+
+/// Edge indices are bounded by the diagram's item limit. The high bit denotes a node.
+priv const NODE_ID: u64 = 1 << 63
 
 const NO_EDGE_LABEL: u64 = std.u64.MAX
 /// How near an edge a point must be, in points on the screen, to choose it.
-priv const EDGE_REACH: f32 = 5.0
+priv const EDGE_REACH: f32 = 8.0
 
 /// The least that a drawing shrinks to, whatever the look says.
 priv const LEAST_SCALE: f32 = 0.001
@@ -69,22 +76,24 @@ fn Canvas.finish_at(move c: Canvas, at: f32, look: Look) -> Option<Scene> {
     for s in mut c.shapes { for p in mut s.points { p = p.shift(dx, dy) } }
     for l in mut c.labels { l.at = pt(l.at.x - b.x0 + pad, l.at.y - b.y0 + pad) }
     let full = Size { w: b.width() + 2.0 * pad, h: b.height() + 2.0 * pad }
-    let Canvas { shapes, labels, drawn } = move c
+    for n in mut c.nodes { n.x0 += dx; n.x1 += dx; n.y0 += dy; n.y1 += dy }
+    let Canvas { shapes, labels, drawn, nodes } = move c
     .Some(Scene {
         title: .None, size: Size { w: full.w * scale, h: full.h * scale }, full, scale, shapes, labels, pill: look.pill()
-        edges: drawn, hover_ink: look.hover
+        edges: drawn, nodes, hover_ink: look.hover
     })
 }
 
-/// The drawn edge with number `hover`, and what of it is lit.
-fn Scene.lit(s: Scene, hover: Option<u64>) -> Option<EdgeLit> {
-    let .Some(id) = hover else { return .None }
+/// The hovered edge, or all edges of the hovered node, in paint order.
+fn Scene.lit(s: Scene, hover: Option<u64>) -> Vec<EdgeLit> {
+    let .Some(id) = hover else { return [] }
+    let marks: Vec<EdgeLit> = []
     for e in s.edges {
-        if e.id == id && e.ink_end > e.from {
-            return .Some(EdgeLit { from: e.from, to: e.ink_end, label: e.label })
+        if e.id == id || NODE_ID + e.source == id || NODE_ID + e.dest == id {
+            marks.push(EdgeLit { from: e.from, to: e.ink_end, label: e.label, back: e.back })
         }
     }
-    .None
+    marks
 }
 
 /// How far `p` is from the inside or edge of a shape, less half the width of a line.
@@ -137,6 +146,20 @@ pub fn Scene.edge_at(s: Scene, x: f32, y: f32) -> Option<u64> {
         .Some((_, id)) => .Some(id)
         .None => .None
     }
+}
+
+/// A key for rerendering a hovered card. A node takes priority over the line at its edge.
+pub fn Scene.hover_at_card(s: Scene, width: f32, x: f32, y: f32) -> Option<u64> {
+    if !width.is_finite() || !x.is_finite() || !y.is_finite() || s.scale <= 0.0 { return .None }
+    let top: f32 = match s.title { .Some(t) => t.size.h + TITLE_GAP, .None => 0.0 }
+    let p = pt((x - (width.max(1.0) - s.size.w) / 2.0) / s.scale, (y - CARD_PAD - top) / s.scale)
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].holds(p) {
+            if s.edges.any({ e => e.source == i || e.dest == i }) { return .Some(NODE_ID + i) }
+            return .None
+        }
+    }
+    s.edge_at_card(width, x, y)
 }
 
 /// The edge under the point (`x`, `y`) local to a card `width` points wide, as [[Scene.on_card]]
