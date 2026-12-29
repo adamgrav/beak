@@ -1,0 +1,103 @@
+/// Moving an entry changes the names of open files and of their live diff tabs.
+/// A historical tab is still of the path at that time.
+namespace beak
+
+fn moved_paths(move paths: Vec<str>, old: str, new: str) -> Vec<str> {
+    if old == new { return paths }
+    for i in 0..paths.len() {
+        if after_move(paths[i], old, new) is .Some(path) { paths[i] = path }
+    }
+    paths.sort_unstable()
+    paths.dedup()
+    paths
+}
+
+/// The destination can be absent on disk while its last copy is still in an
+/// editor. Treat other windows in the same family as owners of their text.
+fn Window.move_blocked(s: Window, old: str, new: str, tx: Tx) -> bool {
+    if old == new { return false }
+    for path in s.edits.unsaved() {
+        if after_move(path, new, old) is .Some(_) && after_move(path, old, new) is .None { return true }
+    }
+    for peer in tx.peers {
+        if peer.key == s.key || peer.kin.family() != s.kin.family() { continue }
+        for path in peer.open {
+            if after_move(path, new, old) is .Some(_) && after_move(path, old, new) is .None { return true }
+        }
+        for path in peer.unsaved {
+            if after_move(path, new, old) is .Some(_) && after_move(path, old, new) is .None { return true }
+        }
+    }
+    false
+}
+
+fn moved_key(key: str, old: str, new: str) -> Option<str> {
+    if !is_diff(key) { return after_move(key, old, new) }
+    let tab = DiffTab.from_key(key)?
+    let side = tab.file?
+    let path = after_move(side.path, old, new)?
+    .Some(DiffTab.of(.None, Side { path, staged: side.staged }).key())
+}
+
+/// Remove a stale destination of the same kind. A normal file, its staged diff
+/// and its working diff may legitimately be open at the same time.
+fn Window.make_way(mut s: Window, old: str, new: str) {
+    let coming: Vec<str> = []
+    for path in s.open_paths() {
+        if moved_key(path, old, new) is .Some(key) && moved_key(key, old, new) is .None { coming.push(key) }
+    }
+    if coming.is_empty() { return }
+    for path in coming {
+        if !is_diff(path) { s.edits.forget(path) }
+        s.recent.retain { p => p != path }
+    }
+    s.pane.make_way(coming)
+    for p in mut s.beside { p.make_way(coming) }
+    s.settle()
+}
+
+priv fn Pane.make_way(mut p: Pane, coming: Vec<str>) {
+    while p.open.find_index({ b => coming.contains(b.path) }) is .Some(i) { let _ = p.take(i) }
+}
+
+fn Pane.follow_move(mut p: Pane, old: str, new: str) {
+    for b in mut p.open {
+        if moved_key(b.path, old, new) is .Some(key) {
+            b.path = key
+            if is_diff(b.path) { b.diff = DiffTab.from_key(b.path) }
+        }
+    }
+}
+
+/// Both a drop and a typed rename use the same checked, non-replacing operation.
+fn Window.relocate(mut s: Window, old: str, new: str, mut tx: Tx) needs { Machine } fails { repo.Fault } {
+    if old == new { return }
+    if s.move_blocked(old, new, tx) {
+        fail repo.Fault.new("a deleted file with that name is still open with unsaved text")
+    }
+    repo.move_entry(s.edits.root, old, new, s.edits.git)?
+    s.follow_move(old, new)
+    s.tell_family(.Moved { old: old.clone(), new: new.clone() }, mut tx)
+    tx.wish(.Saved)
+}
+
+fn Window.finish_move(mut s: Window, old: str, new: str, mut tx: Tx) needs { Machine } {
+    let open = s.explorer.expanded()
+    let paths = std.mem.take(mut s.paths)
+    s.list_files(moved_paths(move paths, old, new))
+    for id in open {
+        if after_move(id, old, new) is .Some(path) { s.explorer.set_open(path, true) }
+    }
+    s.show_entry(new, false, mut tx)
+    if s.ignored.reveal is .None { s.look_ignored(mut tx) }
+    s.focus_editor(mut tx)
+}
+
+fn Window.move_into(mut s: Window, old: str, folder: str, mut tx: Tx) needs { Machine } {
+    let .Some(new) = repo.place_in(folder, old) else { return }
+    let target = match (try s.relocate(old, new, mut tx)) {
+        .Ok(_) => new
+        .Err(why) => { s.notice("Couldn’t move it", "$new: ${why.text}"); old.clone() }
+    }
+    s.finish_move(old, target, mut tx)
+}

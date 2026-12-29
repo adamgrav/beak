@@ -1,0 +1,87 @@
+/// A move is applied to the tree only after the operation on disk succeeds.
+namespace beak
+
+test "a rename onto a deleted dirty file never merges drafts or changes the disk" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("dirty-rename", ["new", "old"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("new", .None, true, mut tx)
+        s.pane.open[0].edit.insert("keep ")
+        s.typed(mut tx)
+        std.sys.Fs.remove("$root/new")?
+        s.open("old", .None, true, mut tx)
+        s.pane.open[1].edit.insert("source ")
+        s.typed(mut tx)
+        s.named("old", "new", mut tx)
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message.contains("unsaved text")
+        assert s.edits.draft("new") == .Some("keep new") && s.edits.draft("old") == .Some("source old")
+        assert s.pane.open.len() == 2 && s.pane.has("old") && s.pane.has("new")
+        assert std.sys.Fs.read_text("$root/old")? == "old" && !is_file("$root/new")
+    }
+}
+
+test "a move takes over clean stale tabs on both sides and carries the source text and tree with it" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("move-way", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("$root/old/sub")?
+        std.sys.Fs.make_dir_all("$root/dest")?
+        std.sys.Fs.write_atomic("$root/old/sub/y", "other")?
+        std.sys.Fs.write_atomic("$root/old/x", "one\r\ntwo\r\n")?
+        std.sys.Fs.write_atomic("$root/dest/x", "stale")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("dest/x", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        std.sys.Fs.remove_tree("$root/dest")?
+        s.open("old/x", .None, true, mut tx)
+        s.pane.open[1].edit.insert("typed ")
+        s.typed(mut tx)
+        s.explorer.set_open("old/sub", true)
+        s.named("old", "dest", mut tx)
+        assert s.edits.ask is .None
+        assert s.beside.is_empty() && s.pane.open.len() == 1
+        assert s.pane.open[0].path == "dest/x" && s.pane.open[0].text() == "typed one\r\ntwo\r\n"
+        assert s.edits.draft("dest/x") == .Some("typed one\r\ntwo\r\n") && s.edits.text("old/x") is .None
+        assert s.explorer.contains("dest/sub/y") && s.explorer.is_open("dest/sub") && s.explorer.is_open("dest")
+        assert s.paths == ["dest/sub/y", "dest/x"]
+        assert std.sys.Fs.read_text("$root/dest/x")? == "one\r\ntwo\r\n"
+        assert !is_file("$root/old/x")
+    }
+}
+
+test "a move does not displace text in a related window but unrelated windows do not block" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("move-peers", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        tx.peers.push(Peer { kin: Kin { id: 8, owner: .Some(s.kin.id) }, key: 8, open: ["b"] })
+        s.named("a", "b", mut tx)
+        assert s.edits.ask is .Some(.Notice { .. }) && is_file("$root/a")
+        s.edits.ask = .None
+        tx.peers[0].kin.owner = .None
+        s.named("a", "b", mut tx)
+        assert s.edits.ask is .None && !is_file("$root/a") && is_file("$root/b")
+        s.named("b", ".git/config", mut tx)
+        assert s.edits.ask is .Some(.Notice { .. }) && is_file("$root/b")
+    }
+}
+
+test "a move follows working diff keys and leaves the path of a commit as it was" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        for k in ["\0changes/a/x", "\0staged/a/x", "\0changes/b/x", "\0changes"] {
+            s.pane.open.push(Buffer.diff_tab(tx.number(), DiffTab.from_key(k) ?? DiffTab {}, false))
+        }
+        let old = DiffTab.of(.Some("abc"), Side { staged: false, path: "a/x" })
+        s.pane.open.push(Buffer.diff_tab(tx.number(), old, false))
+        s.follow_move("a", "b")
+        assert s.pane.open.len() == 4 && s.pane.has("\0changes/b/x") && s.pane.has("\0staged/b/x")
+        assert s.pane.has("\0abc/a/x") && s.pane.has("\0changes")
+        for b in s.pane.open { assert b.diff is .Some(t) && t.key() == b.path }
+    }
+}

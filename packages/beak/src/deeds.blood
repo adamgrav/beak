@@ -68,7 +68,7 @@ pub fn Window.on_deed(mut s: Window, deed: Deed, id: str, mut tx: Tx) needs { Ma
     match deed {
         .New | .NewFolder => { let folder = s.folder_of(id); s.name_file(folder, "", deed is .NewFolder); tx.wish(.Focus { on: .Name }) }
         .Rename => { s.start_rename(id); tx.wish(.Focus { on: .Name }) }
-        .Duplicate => match (try duplicate(s.edits.root, id)) {
+        .Duplicate => match (try repo.duplicate_entry(s.edits.root, id)) {
             .Ok(path) => {
                 s.list_file(path)
                 tx.wish(.Saved)
@@ -126,36 +126,6 @@ pub fn make(root: str, folder: str, name: str) -> str needs { std.sys.Fs } fails
     path
 }
 
-/// Moves `old` to `new` in `root`, unless something is there.
-pub fn rename(root: str, old: str, new: str) needs { std.sys.Fs } fails { repo.Fault } {
-    let (from, to) = (whole(root, old), whole(root, new))
-    if is_there(to) && !is_same(from, to) { fail repo.Fault.new("it exists already") }
-    make_folders(to)?
-    if (try std.sys.Fs.rename(from, to)) is .Err(why) { fail repo.Fault.io(why) }
-}
-
-/// Whether both are names of one file, as on a disk that doesn't tell `A` from `a`.
-priv fn is_same(a: str, b: str) -> bool needs { std.sys.Fs } {
-    match ((try std.sys.Fs.lstat(a)), (try std.sys.Fs.lstat(b))) { (.Ok(a), .Ok(b)) => a.file_id() is .Some(x) && b.file_id() is .Some(y) && x == y, _ => false }
-}
-
-/// Copies the file at `path` in `root` to a name beside it that is free, and returns that.
-pub fn duplicate(root: str, path: str) -> str needs { Machine } fails { repo.Fault } {
-    let start = path.len - name_of(path).len
-    // A name that starts with a dot is no extension.
-    let dot = std.text.rfind(path[start..], ".") ?? 0
-    let split = if dot > 0 { start + dot } else { path.len }
-    let n: u64 = 1
-    loop {
-        let name = if n == 1 { "${path[0..split]} copy${path[split..]}" } else { "${path[0..split]} copy $n${path[split..]}" }
-        if !is_there(whole(root, name)) {
-            repo.copy_as_is(whole(root, path), whole(root, name))?
-            return name
-        }
-        n += 1
-    }
-}
-
 fn make_directory(root: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { repo.Fault } {
     let path = path_of(folder, name)?
     repo.check_entry(root, path)?
@@ -200,27 +170,14 @@ pub fn Window.named(mut s: Window, id: str, name: str, mut tx: Tx, dir: bool = f
 
 /// Gives `old` the name that was typed, if any.
 priv fn Window.renamed(mut s: Window, old: str, name: str, mut tx: Tx) needs { Machine } {
-    let new = old.clone()
-    if !std.text.trim_view(name).is_empty() {
-        match (try move_to(s.edits.root, old, name)) { .Ok(path) => new = path, .Err(why) => s.notice("Couldn’t rename", "$name: ${why.text}") }
+    let new = if std.text.trim_view(name).is_empty() { old.clone() } else {
+        try {
+            let path = path_of(folder_part(old), name)?
+            s.relocate(old, path, mut tx)?
+            path
+        } catch { repo.Fault { text } => { s.notice("Couldn’t rename", "$name: $text"); old.clone() } }
     }
-    let paths = std.mem.take(mut s.paths)
-    if new != old {
-        for i in 0..paths.len() { if after_move(paths[i], old, new) is .Some(path) { paths[i] = path } }
-        paths.sort_unstable()
-        s.follow_move(old, new)
-        s.tell_family(.Moved { old: old.clone(), new: new.clone() }, mut tx)
-        tx.wish(.Saved)
-    }
-    s.list_files(move paths)
-    s.reveal(new)
-    s.focus_editor(mut tx)
-}
-
-priv fn move_to(root: str, old: str, name: str) -> str needs { std.sys.Fs } fails { repo.Fault } {
-    let new = path_of(folder_part(old), name)?
-    if new != old { rename(root, old, new)? }
-    new
+    s.finish_move(old, new, mut tx)
 }
 
 /// Closes the tabs of files that are at or in `paths`, and no longer there.
