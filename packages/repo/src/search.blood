@@ -45,6 +45,7 @@ pub fn search(
     limit: u64,
     stop: Stop,
 ) -> Found needs { Machine, std.tasks.Tasks } fails { Fault } {
+    if stop.is_set() { return Found { files: [], more: false } }
     let paths = files(root, git)?
     if paths.is_empty() { return Found { files: Vec.new(), more: false } }
     let next = std.sync.Atomic.new<u64>(0)
@@ -62,7 +63,8 @@ pub fn search(
                 hits(matcher, with, text, limit + 1, mut scratch)
             } else {
                 if !read_head_first("$root/$path", mut bytes) { continue }
-                let text = std.text.from_utf8_slice(bytes.view_of()) ?? continue
+                // Take the buffer as text without copying the whole file again.
+                let text = std.bytes.Bytes.into_str(std.mem.replace(mut bytes, std.bytes.Bytes.new())) ?? continue
                 hits(matcher, with, text, limit + 1, mut scratch)
             }
             if !hits.is_empty() {
@@ -111,33 +113,46 @@ priv fn hits(matcher: Matcher, with: Option<Replacement>, text: str, limit: u64,
     plain_hits(matcher, with, text, limit, mut scratch)
 }
 
+/// Where the last hit was, so several matches on one long line don't rescan its end each time.
+priv struct LineEnd {
+    line: u32,
+    end: u64,
+}
+
 priv fn plain_hits(matcher: Matcher, with: Option<Replacement>, text: str, limit: u64, mut scratch: Scratch) -> Vec<Hit> {
     let out: Vec<Hit> = Vec.new()
     let counter = Counter.new()
+    let end = LineEnd { line: 0, end: 0 }
     if with is .Some(with) {
         for swap in move matcher.replacements(text, with, limit, mut scratch) {
             let Swap { at, new } = move swap
-            out.push(hit(text, at, .Some(move new), mut counter))
+            out.push(hit(text, at, .Some(move new), mut counter, mut end))
         }
     } else {
         for found in matcher.find_with(text, limit, mut scratch) {
-            out.push(hit(text, found, .None, mut counter))
+            out.push(hit(text, found, .None, mut counter, mut end))
         }
     }
     out
 }
 
-priv fn hit(text: str, found: Span, move new: Option<str>, mut counter: Counter) -> Hit {
+priv fn hit(text: str, found: Span, move new: Option<str>, mut counter: Counter, mut line_end: LineEnd) -> Hit {
     let place = counter.of(text, found.start)
     let start = found.start - place.byte
-    let end = if std.bytes.find_byte_opt(text[found.start..], 10) is .Some(i) { found.start + i } else { text.len }
+    if place.line != line_end.line {
+        line_end.line = place.line
+        let rest: view str = text[found.start..]
+        line_end.end = if std.bytes.find_byte_opt(rest, 10) is .Some(i) { found.start + i } else { text.len }
+    }
+    let end = line_end.end
     let range = Span { start: place.byte, end: std.num.min(found.end, end) - start }
-    let (excerpt, mark) = excerpt(text[start..end], range)
+    let line: view str = text[start..end]
+    let (excerpt, mark) = excerpt(line, range)
     Hit { line: place.line, range, excerpt, mark, new }
 }
 
 /// The part of `line` to show for a match at `range`, and where the match is in it.
-priv fn excerpt(line: str, range: Span) -> (str, Span) {
+priv fn excerpt(line: view str, range: Span) -> (str, Span) {
     let (before, length) = (16u64, 250u64)
     let indent = line.len - std.text.trim_start_view(line).len
     let from = std.num.min(indent, range.start)
@@ -153,13 +168,19 @@ priv fn excerpt(line: str, range: Span) -> (str, Span) {
         end: std.num.min(range.end, to) - from + shift,
     }
     // Tabs would be drawn as wide as in the file.
-    let shown = line[from..to].clone()
-    out.push(shown.replace("\t", " "))
+    let at = from
+    while at < to {
+        let next = std.bytes.find_byte(line, at, to, '\t')
+        out.push(line[at..next])
+        if next == to { break }
+        out.push(" ")
+        at = next + 1
+    }
     (out, mark)
 }
 
 /// The start of the character that `at` is in.
-priv fn char_floor(text: str, at: u64) -> u64 {
+priv fn char_floor(text: view str, at: u64) -> u64 {
     let start = at
     while !text.is_char_boundary(start) { start -= 1 }
     start

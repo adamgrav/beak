@@ -82,6 +82,7 @@ test "reads what an earlier version kept" {
     assert kept.tabs[0].path == "b"
     assert !kept.is_empty()
     assert kept.stood() is .None
+    assert kept.aside.is_empty()
 }
 
 test "keeps every part of a window as documented" {
@@ -95,15 +96,83 @@ test "keeps every part of a window as documented" {
         "\"copied\":true,\"outdated\":true},\"text\":\"w\"},",
         "\"tabs\":[{\"path\":\"c\",\"source\":true,\"preview\":true,\"caret\":4,\"scroll\":[0.0,1.5],\"page_scroll\":2.5}],",
         "\"active\":0,\"beside\":{\"tabs\":[],\"active\":0,\"right\":true,\"share\":0.5},",
-        "\"drafts\":[{\"path\":\"c\",\"disk\":\"old\",\"text\":\"new\"}]}",
+        "\"drafts\":[{\"path\":\"c\",\"disk\":\"old\",\"text\":\"new\"}],\"aside\":[]}",
     ], "")
     let kept = std.json.decode<Kept>(text)?
     assert (kept.stood() ?? Frame {}).display == .Some(pair(pair(0, 0), pair(1600, 1000)))
     assert kept.sidebar == .Some(pair(260.5, true))
     assert (kept.note ?? Writing {}).note.commit == .Some(pair("01ab", "s"))
     assert kept.tabs[0].scroll == pair(0.0, 1.5)
+    assert kept.aside.is_empty()
     assert std.json.decode<Kept>(std.json.encode(kept))? == kept
     assert std.json.encode(kept).replace("\"scale\":2,", "\"scale\":2.0,").replace("[0,1.5]", "[0.0,1.5]") == text
+}
+
+test "keeps worktrees and diff tabs in JSON" {
+    let text = std.text.join([
+        "{\"root\":\"/a\",\"tabs\":[{\"path\":\"\\u0000changes/a\"},{\"path\":\"\\u0000staged/b\"}],",
+        "\"aside\":[{\"root\":\"/b\",\"message\":\"m\",\"tabs\":[{\"path\":\"c\",\"page_scroll\":2.5}],",
+        "\"aside\":[{\"root\":\"/c\"}]}]}",
+    ], "")
+    let kept = std.json.decode<Kept>(text)?
+    assert kept.tabs[0].path == "\0changes/a"
+    assert kept.tabs[1].path == "\0staged/b"
+    assert kept.aside.len() == 1 && kept.aside[0].root == "/b"
+    assert kept.aside[0].message == "m"
+    assert kept.aside[0].tabs[0].path == "c" && kept.aside[0].tabs[0].page_scroll == 2.5
+    assert kept.aside[0].aside.len() == 1 && kept.aside[0].aside[0].root == "/c"
+    assert std.json.decode<Kept>(std.json.encode(kept))? == kept
+    assert std.json.decode<Kept>("{\"root\":\"/a\"}")?.aside.is_empty()
+}
+
+test "switches worktrees with the tabs that fit" {
+    let frame = Frame { position: pair(10, 20), content_size: pair(800, 600), scale: 2.0 }
+    let note = Writing { note: Note { id: 7, path: "c" }, text: "w" }
+    let here = Kept {
+        root: "/here", id: 7, owner: .Some(9), used: 42, frame: .Some(frame.clone()), screen: "changes"
+        sidebar: .Some(pair(260.0, true)), unified: true, pages: true, blame: true, outline: true
+        message: "m", note: .Some(note.clone())
+        tabs: [
+            KeptTab { path: "a" }
+            KeptTab { path: "\0changes/a" }
+            KeptTab { path: "\0changes" }
+            KeptTab { path: "\0staged/a" }
+            KeptTab { path: "\0abc/a" }
+            KeptTab { path: "b" }
+        ]
+        active: 3
+        beside: .Some(KeptSide {
+            tabs: [KeptTab { path: "\0changes/x" }, KeptTab { path: "c" }, KeptTab { path: "\0staged/y" }]
+            active: 2, right: true, share: 0.4
+        })
+        drafts: [KeptDraft { path: "a", disk: "d", text: "t" }]
+        aside: [Kept { root: "/older", used: 1 }]
+    }
+    let fresh = here.for_worktree("/other", .None)
+    assert fresh.root == "/other"
+    assert fresh.id == 0 && fresh.owner is .None
+    assert fresh.used == 42 && fresh.frame == .Some(frame)
+    assert fresh.screen == "changes" && fresh.sidebar == .Some(pair(260.0, true))
+    assert fresh.unified && fresh.pages && fresh.blame && fresh.outline
+    assert fresh.message.is_empty() && fresh.note is .None
+    assert fresh.tabs.map { t => t.path.clone() } == ["a", "\0changes", "\0abc/a", "b"]
+    assert fresh.active == 2
+    assert (fresh.beside ?? KeptSide {}).tabs.map { t => t.path.clone() } == ["c"]
+    assert (fresh.beside ?? KeptSide {}).active == 1
+    assert fresh.drafts.is_empty() && fresh.aside.is_empty()
+    let there = Kept {
+        root: "/old", id: 99, owner: .Some(5), used: 3, screen: "search", message: "theirs", note: .Some(note.clone())
+        tabs: [KeptTab { path: "x" }], active: 0
+        beside: .Some(KeptSide { tabs: [KeptTab { path: "y" }], active: 0, right: true, share: 0.5 })
+        drafts: [KeptDraft { path: "x" }], aside: [Kept { root: "/gone" }]
+    }
+    let back = here.for_worktree("/other", .Some(there))
+    assert back.root == "/other" && back.id == 0 && back.owner is .None
+    assert back.used == 42 && back.screen == "changes"
+    assert back.message == "theirs" && back.note == .Some(note)
+    assert back.tabs.map { t => t.path.clone() } == ["x"] && back.active == 0
+    assert (back.beside ?? KeptSide {}).tabs.map { t => t.path.clone() } == ["y"]
+    assert back.drafts.is_empty() && back.aside.is_empty()
 }
 
 fn window(id: u64, owner: Option<u64>) -> Ended { Ended { kept: Kept { id, owner }, file: "" } }

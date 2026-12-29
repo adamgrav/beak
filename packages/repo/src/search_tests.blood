@@ -143,3 +143,117 @@ test "hits say what would replace them" {
     }
     assert got == ["1 0-2 a", "2 2-4 a"]
 }
+
+priv fn straight_floor(text: view str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && !text.is_char_boundary(start) { start -= 1 }
+    start
+}
+
+priv fn straight_excerpt(line: view str, range: Span) -> (str, Span) {
+    let (before, length) = (16u64, 250u64)
+    let indent = line.len - std.text.trim_start_view(line).len
+    let from = std.num.min(indent, range.start)
+    let out = ""
+    if range.start - from > before {
+        from = straight_floor(line, range.start - before)
+        out.push("\u{2026}")
+    }
+    let to = straight_floor(line, std.num.min(from + length, line.len))
+    let shift = out.len
+    let mark = Span {
+        start: std.num.min(range.start, to) - from + shift,
+        end: std.num.min(range.end, to) - from + shift,
+    }
+    out.push(line[from..to].clone().replace("\t", " "))
+    (out, mark)
+}
+
+priv fn straight_hits(matcher: Matcher, text: str, limit: u64) -> Vec<Hit> {
+    let plain = if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text.clone() }
+    let out: Vec<Hit> = Vec.new()
+    for found in matcher.find_with(plain, limit, mut matcher.scratch()) {
+        let head: view str = plain[0..found.start]
+        let tail: view str = plain[found.start..]
+        let line = 1u32 + std.bytes.count_byte(head, 10).to_u32()
+        let line_start = if std.bytes.rfind_byte(head, 10) is .Some(i) { i + 1 } else { 0 }
+        let line_end = if std.bytes.find_byte_opt(tail, 10) is .Some(i) { found.start + i } else { plain.len }
+        let range = Span {
+            start: found.start - line_start,
+            end: std.num.min(found.end, line_end) - line_start,
+        }
+        let content: view str = plain[line_start..line_end]
+        let (excerpt, mark) = straight_excerpt(content, range)
+        out.push(Hit { line, range, excerpt, mark, new: .None })
+    }
+    out
+}
+
+test "hits agree with a straightforward scan across line endings and limits" {
+    let cases = [
+        ("needle", "", "needle", 9u64),
+        ("needle", "", "needle\r\nneedle\r\n", 1u64),
+        ("needle", "", "\r\n\tneedle\r\nü\tneedle needle\nneedle", 9u64),
+        ("needle", "", "é${"x".repeat(300)}needle\tneedle\n${"é".repeat(20)}needle", 9u64),
+        ("a\\s+b", "r", "xa\r\n b\nneedle", 9u64),
+        (".", "r", "é\r\nü", 9u64),
+    ]
+    for (find, flags, text, limit) in cases {
+        let matcher = query(find, flags).matcher()?
+        assert hits(matcher, .None, text, limit, mut matcher.scratch()) == straight_hits(matcher, text, limit)
+    }
+    let needle = query("needle", "").matcher()?
+    let text = "\tneedle\r\n  needle needle\r\nneedle"
+    let got = hits(needle, .None, text, 2, mut needle.scratch())
+    assert got == straight_hits(needle, text, 2)
+    assert got.len() == 2
+    assert got[0].line == 1 && got[0].range == Span { start: 1, end: 7 }
+    assert got[1].line == 2 && got[1].range == Span { start: 2, end: 8 }
+    assert got[1].excerpt == "needle needle" && got[1].mark == Span { start: 0, end: 6 }
+}
+
+test "hits with replacements handle CRLF and tabs" {
+    let matcher = query("(n)(e)", "r").matcher()?
+    let with = matcher.replacement("$$2$$1")
+    let got: Vec<str> = Vec.new()
+    for h in hits(matcher, .Some(with), "\tne\r\nne", 9, mut matcher.scratch()) {
+        got.push("${h.line} ${h.range.start}-${h.range.end} ${h.excerpt} ${h.new ?? "none"}")
+    }
+    assert got == ["1 1-3 ne en", "2 0-2 ne en"]
+}
+
+test "search reads CRLF, long and invalid UTF-8 files exactly" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search-files")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/a", "one needle\r\n\tneedle\tneedle\r\nü needle\r\n")?
+        let long = "${"é".repeat(5000)}needle${"x".repeat(300)}needle"
+        put("$dir/b", long)?
+        put_bytes("$dir/bad", [0xff, 'n', 'e', 'e', 'd', 'l', 'e'])?
+        put_bytes("$dir/binary", [0, 'n', 'e', 'e', 'd', 'l', 'e'])?
+        put("$dir/draft", "needle\r\nneedle")?
+        let matcher = query("needle", "").matcher()?
+        let drafts: Map<str, str> = Map.new()
+        drafts.insert("draft", "draft needle\r\nneedle\r\nneedle")
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        let all = search(dir, true, matcher, .None, drafts, 9, stop)?
+        assert all.files.len() == 3
+        assert all.files[0].path == "a"
+        assert all.files[0].hits == straight_hits(matcher, "one needle\r\n\tneedle\tneedle\r\nü needle\r\n", 9)
+        assert all.files[1].path == "b"
+        assert all.files[1].hits == straight_hits(matcher, long.clone(), 9)
+        assert all.files[2].path == "draft"
+        assert all.files[2].hits == straight_hits(matcher, "draft needle\r\nneedle\r\nneedle", 9)
+        assert !all.more
+        let fewer = search(dir, true, matcher, .None, drafts, 8, stop)?
+        assert fewer.more && fewer.files.len() == 3
+        assert fewer.files[2].hits == straight_hits(matcher, "draft needle\r\nneedle\r\nneedle", 2)
+        let same = stop.share()
+        defer Stop.release(move same)
+        same.set()
+        assert search(dir, true, matcher, .None, drafts, 8, stop)?.files.is_empty()
+    }
+}
