@@ -11,8 +11,6 @@ priv const LANES: u64 = 8
 pub struct Shown {
     pub about: repo.Commit
     pub against: Option<repo.Branch> = .None
-    /// How many other files it changed.
-    pub more: u64
     pub changes: Vec<repo.Change>
     pub diffs: Vec<diffs.FileDiff>
 }
@@ -33,36 +31,76 @@ pub struct Blames {
 /// The commits that are listed: those of one file, or all.
 pub fn Window.commits(s: Window) -> view repo.Graph { match s.history { .Some(h) => h.graph, .None => s.source.graph } }
 
-/// Shows what a commit changed, or the working tree again if it is shown already.
+/// What to show once the commit has arrived.
+pub enum See {
+    List
+    All
+    File { path: str, line: Option<diffs.LineRef> = .None }
+}
+
+/// In a file history, open that file. Otherwise expand the commit in the graph.
 pub fn Window.show_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine } {
-    if s.commit is .Some(c) && c.about.id == id { s.close_commit(); return }
-    let path: Option<str> = match s.history { .Some(h) => h.path_at(id), .None => .None }
-    s.ask_for_commit(id, path, mut tx)
-}
-
-/// Has the diff show what a commit changed, or only what it did to the file at `path`.
-pub fn Window.ask_for_commit(mut s: Window, id: str, path: Option<str>, mut tx: Tx) {
-    s.commit_path = path.clone()
-    s.commit_asked = true
-    tx.wish(.Ask { question: .Commit { root: s.edits.root.clone(), id: id.clone() } })
-}
-
-pub fn Window.commit_read(mut s: Window, move about: repo.Commit, move changes: Vec<repo.Change>, move diffs: Vec<Diff>) needs { Machine } {
-    if !s.commit_asked { return }
-    s.commit_asked = false
-    let out = Shown { about, more: 0, changes: [], diffs: [] }
-    for i in 0..changes.len() {
-        if s.commit_path is .Some(path) && changes[i].path != path { out.more += 1; continue }
-        out.changes.push(changes[i].clone())
-        out.diffs.push(diffs[i].file.clone())
+    if s.history is .Some(h) && h.path_at(id) is .Some(path) {
+        s.ask_for_commit(id, .File { path }, mut tx)
+    } else if s.commit is .Some(c) && c.about.id == id {
+        s.close_commit()
+    } else {
+        s.ask_for_commit(id, .List, mut tx)
     }
-    s.commit = .Some(out)
-    s.fill_diff()
 }
 
-pub fn Window.close_commit(mut s: Window) needs { Machine } {
-    s.commit_asked = false
-    if std.mem.take(mut s.commit) is .Some(_) { s.fill_diff() }
+pub fn Window.ask_for_commit(mut s: Window, id: str, move see: See, mut tx: Tx) needs { Machine } {
+    s.commit_asked = .None
+    if s.commit is .Some(c) && c.about.id == id {
+        s.see_commit(id, move see, mut tx)
+    } else if s.archive.take(id) is .Some(c) {
+        s.take_commit(move c)
+        s.see_commit(id, move see, mut tx)
+    } else {
+        s.commit_asked = .Some((id.clone(), see))
+        tx.wish(.Ask { question: .Commit { root: s.edits.root.clone(), id: id.clone() } })
+    }
+}
+
+/// Keep each payload whole. Other diff tabs can refer to any file in it.
+pub fn Window.commit_read(mut s: Window, move about: repo.Commit, move changes: Vec<repo.Change>, move diffs: Vec<Diff>, mut tx: Tx) needs { Machine } {
+    if !(s.commit_asked is .Some(a) && a.0 == about.id) { return }
+    let .Some((id, see)) = std.mem.take(mut s.commit_asked) else { return }
+    let files: Vec<diffs.FileDiff> = Vec.with_capacity(diffs.len())
+    for d in move diffs { files.push(d.file) }
+    s.take_commit(Shown { about, changes, diffs: files })
+    s.see_commit(id, move see, mut tx)
+}
+
+priv fn Window.take_commit(mut s: Window, move c: Shown) {
+    let before = s.file_rows()
+    s.shelve()
+    s.commit = .Some(c)
+    if before is .Some((old, n)) && s.file_rows() is .Some((now, _)) && old < now {
+        s.source.commits.scroll.y = std.num.max(0.0, s.source.commits.scroll.y - n.to_f32() * s.source.commits.row_h)
+    }
+}
+
+/// A history tab may outlive both the history and its graph selection.
+fn Window.see_commit(mut s: Window, id: str, move see: See, mut tx: Tx) needs { Machine } {
+    if see is .List { return }
+    let .Some(shown) = s.shown_for(id) else { return }
+    let tab = DiffTab.all(.Some(id.clone()))
+    let line: Option<diffs.LineRef> = .None
+    if see is .File { path, line: at } && shown.changes.find_index({ c => c.path == path }) is .Some(i) {
+        tab.file = .Some(Side { staged: shown.changes[i].staged, path: path.clone() })
+        line = at
+    }
+    s.open_diff(move tab, false, mut tx)
+    if line is .Some(at) && s.one_file() && !s.changes.files.is_empty() {
+        let _ = s.changes.d.scroll_to_line(s.changes.files, 0, at)
+        s.remember_diff()
+    }
+}
+
+pub fn Window.close_commit(mut s: Window) {
+    s.commit_asked = .None
+    s.shelve()
 }
 
 /// Lists the commits that changed the file at `path`, and shows the last one.
@@ -96,7 +134,7 @@ pub fn Window.history_read(mut s: Window, move h: repo.History, mut tx: Tx) need
         return
     }
     let again = s.history is .Some(old) && old.path == h.path
-    if !again { s.ask_for_commit(h.graph.log[0].id.clone(), .Some(h.names[0].clone()), mut tx) }
+    if !again { s.ask_for_commit(h.graph.log[0].id.clone(), .File { path: h.names[0].clone() }, mut tx) }
     s.history = .Some(h)
 }
 
@@ -111,7 +149,7 @@ pub fn Window.go_to_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine }
     s.history_asked = false
     s.history = .None
     s.show(.Changes, mut tx)
-    s.ask_for_commit(id, .None, mut tx)
+    s.ask_for_commit(id, .All, mut tx)
 }
 
 /// Asks which commit the lines of the open file are from, if that is to show and isn't known.
@@ -170,29 +208,116 @@ pub fn Window.draw_blame(s: Window, mut v: ui.View<What>, side: u64, b: Buffer, 
     }
 }
 
+/// Which graph row is immediately above the files and how many there are.
+fn Window.file_rows(s: Window) -> Option<(u64, u64)> {
+    if s.history is .Some(_) { return .None }
+    let .Some(c) = s.commit else { return .None }
+    let at = s.source.graph.log.find_index { item => item.id == c.about.id }?
+    .Some((at, c.changes.len()))
+}
+
+fn Window.graph_count(s: Window) -> u64 {
+    let extra = match s.file_rows() { .Some(pair) => pair.1, .None => 0u64 }
+    s.commits().log.len() + extra
+}
+
+/// The commit row in the graph and, for a child row, the file under it.
+fn graph_item(i: u64, open: Option<(u64, u64)>) -> (u64, Option<u64>) {
+    if open is .Some((at, n)) && i > at {
+        if i <= at + n { return (at, .Some(i - at - 1)) }
+        return (i - n, .None)
+    }
+    (i, .None)
+}
+
+fn Window.graph_tip(s: Window, k: u64) -> str {
+    let (i, file) = graph_item(k, s.file_rows())
+    if file is .Some(at) && s.commit is .Some(c) {
+        let f = c.changes[at]
+        return if f.old_path is .Some(old) { "$old → ${f.path}" } else { f.path.clone() }
+    }
+    let c = s.commits().log[i]
+    "${c.subject}\n${c.author}\n${c.id[..std.num.min(c.id.len(), 10)]}"
+}
+
+fn Window.graph_all(s: Window, at: u64) -> f32 {
+    let age = repo.ago(s.clock - s.commits().log[at].time)
+    s.source.commits.scroll.w - 8.0 - age.len().to_f32() * 7.0 - 6.0 - 22.0
+}
+
 pub fn Window.on_commits(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
     let .Some(p) = s.source.commits.handle(e) else { return }
-    if p.right || !(p.row is .Some(_)) { return }
-    let id = s.commits().log[p.row ?? 0].id.clone()
-    s.show_commit(id, mut tx)
+    let .Some(k) = p.row else { return }
+    if p.right || k >= s.graph_count() { return }
+    let open = s.file_rows()
+    let (i, file) = graph_item(k, open)
+    let id = s.commits().log[i].id.clone()
+    if file is .Some(at) && s.commit is .Some(c) {
+        let side = Side { staged: c.changes[at].staged, path: c.changes[at].path.clone() }
+        s.show_diff(DiffTab.of(.Some(id), side), p.clicks >= 2, mut tx)
+    } else if open is .Some(pair) && i == pair.0 && p.x >= s.graph_all(i) && p.x < s.graph_all(i) + 22.0 {
+        s.open_diff(DiffTab.all(.Some(id)), true, mut tx)
+    } else {
+        s.show_commit(id, mut tx)
+    }
 }
 
 pub fn Window.draw_commits(s: Window, mut v: ui.View<What>) {
+    let open = s.file_rows()
     v.scope("graph", |move e: widgets.ListEvent| -> What { .List { on: .Commits, e } }, |mut v| {
-        s.source.commits.draw(mut v, "commits", "Commits") { mut v, i, y => s.draw_commit(mut v, i, y) }
+        s.source.commits.draw(mut v, "commits", "Commits") { mut v, k, y =>
+            let (i, file) = graph_item(k, open)
+            if file is .Some(at) && s.commit is .Some(c) {
+                let x: f32 = 4.0
+                for l in s.commits().rows[i].lines {
+                    if l.half is .Top { continue }
+                    let to = lane_x(4.0, l.to)
+                    kit.fill(mut v, to - 0.75, y, 1.5, 24.0, kit.rgb(lane_color(l.to)))
+                    x = std.num.max(x, to + 14.0)
+                }
+                s.past_file(mut v, c, at, s.source.commits, k, x, y)
+            } else {
+                s.draw_commit(mut v, i, k, y)
+            }
+        }
     })
+}
+
+/// The same file row in a commit and in a comparison.
+fn Window.past_file(s: Window, mut v: ui.View<widgets.ListEvent>, shown: Shown, at: u64, list: widgets.List, k: u64, x: f32, y: f32) {
+    let c = shown.changes[at]
+    let (w, h) = (list.scroll.w, list.row_h)
+    let on = s.front_diff() is .Some(b) && b.diff is .Some(t) && t.commit is .Some(id) && id == shown.about.id && t.file is .Some(f) && f.path == c.path
+    if on || list.over == .Some(k) {
+        kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, if on { 0.6 } else { 0.35 }, kit.PANEL), 6.0)
+    }
+    let right = w - 4.0
+    let icon = kit.icon_for(c.path)
+    kit.icon(mut v, icon.icon, x, y + 4.0, 16.0, kit.rgb(icon.color))
+    let small = kit.face(11.0)
+    let (badge, tint) = letter_of(c.status)
+    kit.put(mut v, badge, right - 13.0, y, 13.0, h, kit.rgb(tint), small)
+    right -= 19.0
+    let seen = s.reviewed.has(c)
+    if seen { kit.icon(mut v, .Done, right - 14.0, y + 5.0, 14.0, kit.rgb(kit.ADDED)); right -= 20.0 }
+    let font = kit.face(13.0)
+    let name = kit.cut(mut v, name_of(c.path).to_owned(), right - x - 22.0, font)
+    let wide = v.measure_text(name, font)
+    kit.put(mut v, name, x + 22.0, y, wide + 1.0, h, kit.rgb(if seen { kit.MUTED } else { kit.TEXT }), font)
+    let start = x + 28.0 + wide
+    if right > start { kit.put(mut v, kit.cut(mut v, folder_part(c.path).to_owned(), right - start, small), start, y, right - start, h, kit.rgb(kit.MUTED), small) }
 }
 
 priv fn lane_color(lane: u64) -> u32 { [kit.MODIFIED, kit.RENAMED, kit.ADDED, 0xd568ea, 0xff855e, 0x68cdf2][lane % 6] }
 
-priv fn Window.draw_commit(s: Window, mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+priv fn Window.draw_commit(s: Window, mut v: ui.View<widgets.ListEvent>, i: u64, place: u64, y: f32) {
     let graph = s.commits()
     let c = graph.log[i]
     let row = graph.rows[i]
     let w = s.source.commits.scroll.w
     let h = s.source.commits.row_h
     let on = s.commit is .Some(shown) && shown.about.id == c.id
-    if on { kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, 0.6, kit.PANEL), 6.0) } else if s.source.commits.over == .Some(i) { kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, 0.35, kit.PANEL), 6.0) }
+    if on { kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, 0.6, kit.PANEL), 6.0) } else if s.source.commits.over == .Some(place) { kit.fill(mut v, 0.0, y, w, h, kit.mix(0x19283c, 0.35, kit.PANEL), 6.0) }
     let head = c.refs.any { r => r.kind is .Head }
     draw_lanes(mut v, row, head, 4.0, y, h)
     let widest = row.lane
@@ -204,6 +329,13 @@ priv fn Window.draw_commit(s: Window, mut v: ui.View<widgets.ListEvent>, i: u64,
     let wide = v.measure_text(age, small)
     kit.put(mut v, age, right - wide, y, wide + 2.0, h, kit.rgb(kit.MUTED), small)
     right -= wide + 6.0
+    if on && s.history is .None {
+        let at = s.graph_all(i)
+        let over = s.source.commits.over == .Some(place) && s.source.commits.x >= at && s.source.commits.x < at + 22.0
+        if over { kit.fill(mut v, at, y, 22.0, h, kit.rgb(kit.SEPARATOR), 5.0) }
+        kit.icon(mut v, .All, at + 3.0, y + 4.0, 16.0, kit.rgb(if over { kit.TEXT } else { kit.MUTED }))
+        right = at - 6.0
+    }
     // The last one stands next to the age.
     let k = c.refs.len()
     while k > 0 {
@@ -267,19 +399,26 @@ priv fn curve(mut v: ui.View<widgets.ListEvent>, a: (f32, f32), b: (f32, f32), d
 pub const COMMIT_H: f32 = 36.0
 
 pub fn Window.draw_commit_bar(s: Window, mut v: ui.View<What>, w: f32) {
-    let .Some(shown) = s.commit else { return }
+    let .Some(shown) = s.viewed_commit() else { return }
     let font = kit.face(13.0)
     let count = shown.changes.len()
-    let id = shown.about.id[..std.num.min(shown.about.id.len(), 10)].clone()
+    let files = if count == 1 { "file" } else { "files" }
+    let show_all = s.one_file() && count > 1
+    let label = "All $count files"
     let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(16.0, 0.0) })
     v.row("commit", ui.Box { w: .Fixed(w), h: .Fixed(COMMIT_H), gap: 10.0, align: .Center, style }) { mut v =>
-        let about = "${shown.about.author}  ·  $id  ·  $count ${if count == 1 { "file" } else { "files" }}"
-        let more = if shown.more == 1 { "Show 1 more file" } else { "Show ${shown.more} more files" }
-        let room = w - 32.0 - 20.0 - 40.0 - v.measure_text(about, font) - if shown.more > 0 { v.measure_text(more, font) + 22.0 } else { 0.0 }
-        words(mut v, "subject", kit.cut(mut v, shown.about.subject, room, kit.strong(13.0)), kit.TEXT, kit.strong(13.0))
-        words(mut v, "about", about, kit.MUTED, font)
-        if shown.more > 0 { widgets.link(mut v, "more", more, 13.0, kit.TEXT, kit.SEPARATOR, .Press { what: .WholeCommit }) }
+        let id = shown.about.id[..std.num.min(shown.about.id.len(), 10)].clone()
+        let about = if shown.against is .Some(_) {
+            let since = if shown.about.parents.is_empty() { "" } else { shown.about.parents[0].clone() }
+            "$count $files, committed or not, since ${since[..std.num.min(since.len(), 10)]}"
+        } else if s.one_file() { "${shown.about.author}  ·  $id" } else { "${shown.about.author}  ·  $id  ·  $count $files" }
+        let seen = s.reviewed.count(shown.changes)
+        if seen > 0 { about.push("  ·  $seen of $count reviewed") }
+        let room = w - 42.0 - if show_all { v.measure_text(label, font) + 22.0 } else { 0.0 }
+        let info = if w >= 480.0 { std.num.min(v.measure_text(about, font), room * 0.65) } else { 0.0 }
+        words(mut v, "subject", kit.cut(mut v, shown.about.subject, room - info - 10.0, kit.strong(13.0)), kit.TEXT, kit.strong(13.0))
+        if info > 0.0 { words(mut v, "about", kit.cut(mut v, about, info + 0.5, font), kit.MUTED, font) }
         v.space()
-        widgets.icon_button(mut v, "back", .Close, "Back to changes", widgets.Face {}, .Press { what: .CloseCommit })
+        if show_all { widgets.link(mut v, "all", label, 13.0, kit.TEXT, kit.SEPARATOR, .Press { what: .WholeCommit }) }
     }
 }
