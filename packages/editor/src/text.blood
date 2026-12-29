@@ -17,6 +17,8 @@ pub struct Text {
     /// The byte and the line that each piece starts with, and at the end those of the whole text.
     at: Vec<u64>
     line: Vec<u64>
+    /// The most that any piece is wide.
+    wide: u32
 }
 
 /// Pieces are made this long, and cut in two when they grow to more than twice as much.
@@ -89,11 +91,19 @@ priv fn Piece.ends(p: Piece) -> u64 {
     p.starts.len() + if p.text.ends_with("\n") { 1 } else { 0 }
 }
 
+/// The most that any piece from `from` up to `to`, that one not included, is wide.
+priv fn most_of(pieces: Vec<Piece>, from: u64, to: u64) -> u32 {
+    let most: u32 = 0
+    for i in from..to { most = std.num.max(most, pieces[i].wide) }
+    most
+}
+
 pub fn Text.new(text: str = "") -> Text {
     let pieces: Vec<Piece> = Vec.with_capacity(text.len / PIECE + 1)
     cut(text, mut pieces)
     if text.ends_with("\n") { pieces.push(Piece.of("")) }
-    let t = Text { pieces: move pieces, at: [], line: [] }
+    let wide = most_of(pieces, 0, pieces.len())
+    let t = Text { pieces: move pieces, at: [], line: [], wide }
     t.count_from(0)
     t
 }
@@ -121,11 +131,7 @@ pub fn Text.is_empty(t: Text) -> bool { t.len() == 0 }
 pub fn Text.lines(t: Text) -> u64 { t.line[t.pieces.len()] }
 
 /// How many columns the longest line takes, or a little more.
-pub fn Text.widest(t: Text) -> u64 {
-    let most: u32 = 0
-    for p in t.pieces { most = std.num.max(most, p.wide) }
-    most.to_u64()
-}
+pub fn Text.widest(t: Text) -> u64 { t.wide.to_u64() }
 
 /// The last of `starts` that is not after `to`.
 priv fn before(starts: Vec<u64>, count: u64, to: u64) -> u64 {
@@ -259,22 +265,38 @@ pub fn Text.replace(mut t: Text, from: u64, to: u64, with: str) requires from <=
     if last > ends { whole.push(t.pieces[last].text) }
 
     let ends_text = last + 1 == t.pieces.len()
+    let old_peak = most_of(t.pieces, first, last + 1)
     if len <= PIECE * 2 {
-        let old = std.mem.replace(mut t.pieces[first], Piece.of(move whole))
+        let fresh = Piece.of(move whole)
+        let new_peak = fresh.wide
+        let old = std.mem.replace(mut t.pieces[first], move fresh)
         if first == last {
             let more = t.pieces[first].ends()
             t.moved(first, old.text.len, old.ends(), t.pieces[first].text.len, more)
+            t.rewide(old_peak, new_peak)
             return
         }
         t.drop_pieces(first + 1, last)
+        t.rewide(old_peak, new_peak)
     } else {
         let fresh: Vec<Piece> = []
         cut(whole, mut fresh)
+        let new_peak = most_of(fresh, 0, fresh.len())
         t.put_pieces(first, last, move fresh)
+        t.rewide(old_peak, new_peak)
     }
     let end = t.pieces.len() - 1
     if ends_text && t.pieces[end].text.ends_with("\n") { t.pieces.push(Piece.of("")) }
     t.count_from(first)
+}
+
+/// Keeps the widest of all right after pieces with `old` as their most became ones with `new`.
+priv fn Text.rewide(mut t: Text, old: u32, new: u32) {
+    if new > t.wide {
+        t.wide = new
+    } else if old == t.wide && new < old {
+        t.wide = most_of(t.pieces, 0, t.pieces.len())
+    }
 }
 
 /// Says to the pieces after `i` that it was `was` long with so many line breaks and is now `now`.

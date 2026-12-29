@@ -1,0 +1,167 @@
+/// The room around the text in a page, checked against walking back over the rooms before it.
+namespace editor.tests
+
+const ROOM_BASE: editor.Base = editor.Base { size: 10.0, line_h: 10.0 }
+
+priv fn room_check_piece(p: editor.Page, at: u64) -> u64 {
+    let (lo, hi) = (0u64, p.pieces.len().saturating_sub(1))
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if p.pieces[mid].from <= at { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+priv fn room_check_naive(p: editor.Page, i: u64) -> ui.Rect {
+    let r = p.sheet.rooms[i]
+    let n = room_check_piece(p, r.at)
+    let y = p.frame.top + p.tops[n] - p.scroll.y
+    if !r.above { y += p.pieces[n].above + p.pieces[n].h }
+    let j = i
+    while j > 0 && room_check_piece(p, p.sheet.rooms[j - 1].at) == n {
+        j -= 1
+        if p.sheet.rooms[j].above == r.above { y += p.sheet.rooms[j].h }
+    }
+    let (left, w) = p.column()
+    ui.Rect.new(left, y, w, r.h)
+}
+
+priv fn room_check_assert(p: editor.Page) {
+    for i in 0..p.sheet.rooms.len() {
+        let got = p.room(i)
+        let want = room_check_naive(p, i)
+        assert (got.x - want.x).abs() < 0.001
+        assert (got.y - want.y).abs() < 0.01
+        assert (got.w - want.w).abs() < 0.001
+        assert (got.h - want.h).abs() < 0.001
+    }
+}
+
+priv fn room_check_sheet(e: editor.Edit, seed: u64, fold: bool) -> editor.Sheet {
+    let base = editor.Base { size: 10.0 + (seed % 3).to_f32(), line_h: 10.0 + (seed % 4).to_f32() }
+    let s = editor.Sheet { base }
+    if fold {
+        let nl = e.text.find("\n", 0) ?? e.text.len()
+        if nl < e.text.len() { s.hidden.push(editor.Hidden { from: nl, to: nl + 1, shown: " " }) }
+    }
+    let len = e.text.len()
+    let at: u64 = 0
+    let many = 30 + seed % 50
+    for i in 0..many {
+        if i > 0 { at = std.num.min(len, at + (seed + i * 7) % 5) }
+        s.rooms.push(editor.Room { at, h: 2.0 + (i % 5).to_f32() * 0.5, above: (i + seed) % 3 != 0 })
+    }
+    s
+}
+
+test "rooms keep their order above and below across paragraphs" {
+    let e = editor.Edit.new("one\ntwo\nthree", .Page)
+    let sheet = editor.Sheet {
+        base: ROOM_BASE
+        rooms: [
+            editor.Room { at: 0, h: 10.0, above: true }
+            editor.Room { at: 0, h: 20.0 }
+            editor.Room { at: 0, h: 5.0, above: true }
+            editor.Room { at: 5, h: 4.0 }
+            editor.Room { at: 5, h: 6.0 }
+            editor.Room { at: 5, h: 7.0, above: true }
+            editor.Room { at: 9, h: 8.0, above: true }
+            editor.Room { at: 9, h: 9.0, above: true }
+        ]
+    }
+    let p = editor.Page {}
+    p.show(e, move sheet, 300.0, 200.0)
+    room_check_assert(p)
+    assert p.room(0).y == 0.0 && p.room(1).y == 25.0 && p.room(2).y == 10.0
+    assert p.room(3).y == 62.0 && p.room(4).y == 66.0 && p.room(5).y == 45.0
+    assert p.room(6).y == 72.0 && p.room(7).y == 80.0
+}
+
+test "many rooms on one paragraph have exact offsets" {
+    let e = editor.Edit.new("a single paragraph with room for many things\n", .Page)
+    let sheet = editor.Sheet { base: ROOM_BASE }
+    for i in 0..800u64 {
+        sheet.rooms.push(editor.Room {
+            at: i % 17
+            h: 1.0 + (i % 9).to_f32() * 0.25
+            above: i % 2 == 0
+        })
+    }
+    let p = editor.Page {}
+    p.show(e, move sheet, 306.0, 160.0)
+    room_check_assert(p)
+    let y = p.room(799).y
+    let last = p.room(797)
+    assert y == last.y + last.h
+}
+
+test "room offsets follow edits, sheets, height, scrolling and caret" {
+    let e = editor.Edit.new("one\ntwo\nthree four\nfive\nsix\n", .Page)
+    let p = editor.Page {}
+    let sheet = room_check_sheet(e, 1, true)
+    p.show(e, move sheet, 306.0, 220.0)
+    room_check_assert(p)
+    let rng = std.rand.seeded(20_261_229)
+    for round in 0..80u64 {
+        let len = e.text.len()
+        let from = std.num.min(len, rng.below(len + 1))
+        let to = std.num.min(len, from + rng.below(7))
+        let with: str = match rng.below(4) {
+            0 => "\n"
+            1 => ""
+            2 => "ab\ncd"
+            _ => "word "
+        }
+        e.select(from, to)
+        e.insert(with)
+        p.keep(e)
+        room_check_assert(p)
+        if round % 5 == 0 {
+            let at = rng.below(e.text.len() + 1)
+            e.set_caret(at)
+            p.reveal(e)
+            room_check_assert(p)
+        }
+        if round % 7 == 0 {
+            let _ = p.scroll.to(0.0, rng.below(200).to_f32())
+            room_check_assert(p)
+        }
+        if round % 3 == 0 {
+            p.stay(e, 100.0 + (round % 4).to_f32() * 40.0)
+            room_check_assert(p)
+        }
+        if round % 11 == 0 {
+            let sheet = room_check_sheet(e, round + 2, round % 22 == 0)
+            p.show(e, move sheet, 300.0 + (round % 3).to_f32() * 30.0, 200.0)
+            room_check_assert(p)
+        }
+    }
+}
+
+test "room offsets keep lazy layout, restoration and the caret in sight" {
+    let text = ""
+    for i in 0..240u64 { text.push("line $i of the page\n") }
+    let e = editor.Edit.new(text, .Page)
+    let sheet = editor.Sheet { base: ROOM_BASE }
+    let len = e.text.len()
+    for i in 0..150u64 {
+        sheet.rooms.push(editor.Room { at: i * len / 150, h: 1.0 + (i % 4).to_f32(), above: i % 2 == 0 })
+    }
+    let p = editor.Page {}
+    p.scroll.y = 240.0
+    p.show(e, move sheet, 360.0, 120.0)
+    room_check_assert(p)
+    assert (p.scroll.y - 240.0).abs() < 0.5
+    let laid: u64 = 0
+    for i in 0..p.pieces.len() { if p.pieces[i].flow is .Some(_) { laid += 1 } }
+    assert laid > 0 && laid < p.pieces.len()
+    for i in 0..p.sheet.rooms.len() { let _ = p.room(i) }
+    let again: u64 = 0
+    for i in 0..p.pieces.len() { if p.pieces[i].flow is .Some(_) { again += 1 } }
+    assert again == laid
+    e.set_caret(e.text.len())
+    p.reveal(e)
+    room_check_assert(p)
+    let (_, y, h) = p.place(e.caret())
+    assert y + h <= p.h + 0.01 && y >= -0.01
+}
