@@ -1,0 +1,111 @@
+namespace repo
+
+test "atomic state leaves a previous temporary name alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-put-whole")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        let path = "$root/state"
+        let other = "$path.new"
+        std.sys.Fs.write_atomic(other, "keep")?
+        put_whole(path, b"first", false)?
+        assert std.sys.Fs.read_text(path)? == "first"
+        put_whole(path, b"second and longer", true)?
+        assert std.sys.Fs.read_text(path)? == "second and longer"
+        put_whole(path, b"", false)?
+        assert std.sys.Fs.read_text(path)? == ""
+        assert std.sys.Fs.read_text(other)? == "keep"
+        assert std.sys.Fs.list(root)?.len() == 2
+    }
+}
+
+test "atomic state tries another name on collision" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-put-contend")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        let path = "$root/state"
+        let first = std.os.temp_name(root, "state", 7, 11)
+        std.sys.Fs.write_atomic(first, "theirs")?
+        provide { PutWholeFixedSeed } {
+            put_whole(path, b"ours", true)?
+        }
+        assert std.sys.Fs.read_text(path)? == "ours"
+        assert std.sys.Fs.read_text(first)? == "theirs"
+        assert std.sys.Fs.list(root)?.len() == 2
+    }
+}
+
+test "atomic state reports a journal flush failure" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-put-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        let path = "$root/state"
+        put_whole(path, b"quick", false)?
+        provide { PutWholeFailSync } {
+            assert (try put_whole(path, b"slow", true)) is .Err(_)
+        }
+        assert std.sys.Fs.read_text(path)? == "quick"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "atomic state keeps the old file on write, close or rename failure" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-put-fail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        let path = "$root/state"
+        put_whole(path, b"old", true)?
+        provide { PutWholeFailWrite } {
+            assert (try put_whole(path, b"new", true)) is .Err(_)
+        }
+        assert std.sys.Fs.read_text(path)? == "old"
+        assert std.sys.Fs.list(root)?.len() == 1
+        provide { PutWholeFailClose } {
+            assert (try put_whole(path, b"new", false)) is .Err(_)
+        }
+        assert std.sys.Fs.read_text(path)? == "old"
+        assert std.sys.Fs.list(root)?.len() == 1
+        provide { PutWholeFailRename } {
+            assert (try put_whole(path, b"new", false)) is .Err(_)
+        }
+        assert std.sys.Fs.read_text(path)? == "old"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+priv layer PutWholeFixedSeed: std.sys.Fs needs { std.sys.Fs } {
+    fn temp_seed(_leaf: str) -> (i32, u64) { (7, 11) }
+    ..
+}
+
+priv layer PutWholeFailWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
+
+priv layer PutWholeFailSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
+
+priv layer PutWholeFailClose: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
+
+priv layer PutWholeFailRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
