@@ -1,0 +1,354 @@
+/// What there is to say about updating Beak, in one line at the bottom right that is in nobody's way.
+namespace beak
+
+/// How long it stays when there is nothing to do.
+pub const PILL_STAYS: u64 = 4_000_000_000
+
+/// How far it is inset from the edges of the window.
+pub const PILL_INSET: f32 = 16.0
+
+priv const PILL_PAD_L: f32 = 13.0
+priv const PILL_PAD_R: f32 = 16.0
+priv const PILL_PAD_R_CLOSE: f32 = 6.0
+priv const PILL_GAP: f32 = 10.0
+priv const PILL_H: f32 = 40.0
+priv const PILL_RADIUS: f32 = 20.0
+priv const PILL_SIGN_W: f32 = 16.0
+priv const PILL_PERCENT_W: f32 = 40.0
+priv const PILL_CLOSE_W: f32 = 28.0
+priv const PILL_BUTTON_H: f32 = 28.0
+priv const PILL_BUTTON_PAD: f32 = 12.0
+priv const PILL_BUTTON_GAP: f32 = 8.0
+priv const PILL_TAU: f32 = 6.2831855
+priv const PILL_SPIN: f32 = 5.5
+
+/// Whether a window shows it, and until when.
+@derive(Eq, Show)
+pub struct Pill {
+    pub open: bool = false
+    until: Option<u64> = .None
+}
+
+/// What a button or the dismissal of the pill asks for.
+@derive(Copy, Eq, Show)
+pub enum PillAction {
+    Download
+    Restart
+    RestartAnyway
+    OpenReleases
+    Dismiss
+}
+
+@derive(Copy)
+priv struct PillLook { fill: u32, hover: u32, text: u32 }
+
+/// Whether this phase goes away by itself once it was there for long enough.
+pub fn pill_stays(phase: repo.Phase) -> bool {
+    match phase {
+        .Current | .Updated => true
+        _ => false
+    }
+}
+
+/// When the pill goes away unless something changes, setting its deadline the first time it is
+/// asked. Clears the deadline while it is closed or the phase has something to do.
+pub fn Pill.due(mut p: Pill, phase: repo.Phase, now: u64) -> Option<u64> {
+    if !p.open || !pill_stays(phase) {
+        p.until = .None
+        return .None
+    }
+    let at = match p.until {
+        .Some(at) => at
+        .None => {
+            let at = now + PILL_STAYS
+            p.until = .Some(at)
+            at
+        }
+    }
+    .Some(at)
+}
+
+/// The deadline that was set, if the pill is open and still has nothing to do.
+pub fn Pill.deadline(p: Pill, phase: repo.Phase) -> Option<u64> {
+    if !p.open || !pill_stays(phase) { return .None }
+    p.until
+}
+
+/// Takes it away once it was there for long enough. Says whether it is gone now.
+pub fn Window.poll_pill(mut s: Window) -> bool {
+    if !s.pill.open { return false }
+    let .Some(at) = s.pill.due(s.updates.phase, s.now) else { return false }
+    if s.now < at { return false }
+    s.pill = Pill {}
+    true
+}
+
+/// When the pill is due to be looked at again, for the scheduler.
+pub fn Window.pill_due(s: Window) -> Option<u64> {
+    s.pill.deadline(s.updates.phase)
+}
+
+/// Closes the pill without moving the keyboard.
+pub fn Window.close_pill(mut s: Window) {
+    s.pill = Pill {}
+}
+
+/// Closes the pill and leaves the keyboard with the editor.
+pub fn Window.dismiss_pill(mut s: Window, mut tx: Tx) {
+    s.close_pill()
+    tx.wish(.Update { what: .Settle })
+    s.focus_editor(mut tx)
+}
+
+/// Does what the pill asked for.
+pub fn Window.on_pill(mut s: Window, action: PillAction, mut tx: Tx) {
+    match action {
+        .Dismiss => s.dismiss_pill(mut tx)
+        .Download => tx.wish(.Update { what: .Load })
+        .Restart | .RestartAnyway => {
+            s.pill.open = true
+            tx.wish(.Update { what: if action is .Restart { .Restart } else { .RestartAnyway } })
+        }
+        .OpenReleases => {
+            s.close_pill()
+            tx.wish(.Update { what: .Settle })
+            tx.wish(.OpenUrl { url: repo.RELEASES })
+        }
+    }
+}
+
+/// What the pill says about this phase.
+pub fn pill_line(phase: repo.Phase) -> str {
+    match phase {
+        .Idle | .Checking => "Looking for updates…"
+        .Current | .Updated => "Beak is up to date"
+        .Available => "Update available"
+        .Loading(_) => "Downloading update"
+        .Ready => "Update ready"
+        .Busy(programs) => if programs.len() == 1 { "Restarting ends ${programs[0]}" } else { "Restarting ends ${programs.len()} programs" }
+        .Restarting => "Restarting…"
+        .ByHand(why) => why.clone()
+        .Failed(_) => "Couldn’t update. Nothing has changed."
+    }
+}
+
+/// What to say to whoever points at it.
+pub fn pill_more(phase: repo.Phase) -> Option<str> {
+    match phase {
+        .Failed(why) => .Some(why.clone())
+        .Busy(programs) if programs.len() > 1 => {
+            let out = ""
+            for i in 0..programs.len() {
+                if i > 0 { out.push(", ") }
+                out.push(programs[i])
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// The button for this phase, if there is one.
+pub fn pill_action(phase: repo.Phase) -> Option<PillAction> {
+    match phase {
+        .Available => .Some(.Download)
+        .Ready => .Some(.Restart)
+        .Busy(_) => .Some(.RestartAnyway)
+        .ByHand(_) | .Failed(_) => .Some(.OpenReleases)
+        _ => .None
+    }
+}
+
+/// What a button says, or what the close button is called.
+pub fn pill_action_label(action: PillAction) -> str {
+    match action {
+        .Download => "Download"
+        .Restart => "Restart"
+        .RestartAnyway => "Restart anyway"
+        .OpenReleases => "Open Releases"
+        .Dismiss => "Dismiss"
+    }
+}
+
+/// The shortcut shown beside a button, empty for those without one.
+pub fn pill_action_keys(action: PillAction) -> str {
+    if action is .Restart { symbols(RESTART_KEYS) } else { "" }
+}
+
+/// Whether this phase has the button that dismisses the pill.
+pub fn pill_shows_close(phase: repo.Phase) -> bool {
+    !(phase is .Restarting)
+}
+
+/// How much of the update is here, if it is being downloaded.
+pub fn pill_percent(phase: repo.Phase) -> Option<u64> {
+    match phase {
+        .Loading(percent) => .Some(percent)
+        _ => .None
+    }
+}
+
+/// A percentage as the progress ring's level in `0..=1`.
+pub fn pill_progress(percent: u64) -> f32 {
+    if percent >= 100 { 1.0 } else { percent.to_f32() / 100.0 }
+}
+
+/// How wide the pill may be in a window `width` wide.
+pub fn pill_max_width(width: f32) -> f32 {
+    std.num.max(width - 2.0 * PILL_INSET, 0.0)
+}
+
+/// How wide everything besides the line of text takes.
+pub fn pill_fixed_width(action_width: f32, percent: bool, close: bool) -> f32 {
+    let parts: u64 = 2 + if percent { 1 } else { 0 } + if action_width > 0.0 { 1 } else { 0 } + if close { 1 } else { 0 }
+    let right = if close { PILL_PAD_R_CLOSE } else { PILL_PAD_R }
+    PILL_PAD_L + right + PILL_SIGN_W + action_width
+        + if percent { PILL_PERCENT_W } else { 0.0 }
+        + if close { PILL_CLOSE_W } else { 0.0 }
+        + PILL_GAP * (parts - 1).to_f32()
+}
+
+/// How much room the line of text has in a window `width` wide.
+pub fn pill_room(width: f32, action_width: f32, percent: bool, close: bool) -> f32 {
+    std.num.max(pill_max_width(width) - pill_fixed_width(action_width, percent, close), 0.0)
+}
+
+priv fn pill_look(action: PillAction) -> PillLook {
+    match action {
+        .Restart => PillLook { fill: 0x0a2c43, hover: 0x0e3b59, text: 0x6cc6ff }
+        .RestartAnyway => PillLook { fill: 0x4a1d20, hover: 0x5d2529, text: 0xff9aa2 }
+        _ => PillLook { fill: kit.SEPARATOR, hover: 0x383838, text: kit.TEXT }
+    }
+}
+
+priv fn pill_button_width(mut v: ui.View<What>, action: PillAction) -> f32 {
+    let font = kit.face(13.0)
+    let keys = pill_action_keys(action)
+    let w = PILL_BUTTON_PAD * 2.0 + v.measure_text(pill_action_label(action), font)
+    if !keys.is_empty() { w += PILL_BUTTON_GAP + v.measure_text(keys, font) }
+    w
+}
+
+priv fn pill_draw_button(mut v: ui.View<What>, action: PillAction) {
+    let look = pill_look(action)
+    let label = pill_action_label(action)
+    let keys = pill_action_keys(action)
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(PILL_BUTTON_PAD, 0.0), radius: 14.0
+        bg: .Some(kit.rgb(look.fill)), hover_bg: .Some(kit.rgb(look.hover))
+    })
+    v.row("do", ui.Box { w: .Hug, h: .Fixed(PILL_BUTTON_H), gap: PILL_BUTTON_GAP, align: .Center, style }) { mut v =>
+        v.on_click(.Pill { action })
+        v.describe(0, label)
+        let words = v.style(ui.Style { font: kit.face(13.0), color: .Some(kit.rgb(look.text)) })
+        v.text("label", label, words)
+        if !keys.is_empty() {
+            let shortcuts = v.style(ui.Style { font: kit.face(13.0), color: .Some(kit.rgba(look.text, 0.8)) })
+            v.text("keys", keys, shortcuts)
+        }
+    }
+}
+
+priv fn pill_draw_close(mut v: ui.View<What>) {
+    let style = v.style(ui.Style { radius: 14.0, hover_bg: .Some(kit.rgb(kit.SEPARATOR)) })
+    v.stack("close", ui.Box { w: .Fixed(PILL_CLOSE_W), h: .Fixed(PILL_CLOSE_W), style }) { mut v =>
+        v.on_click(.Pill { action: .Dismiss })
+        v.describe(0, pill_action_label(.Dismiss))
+        kit.icon(mut v, .Close, 6.0, 6.0, 16.0, kit.rgb(kit.MUTED))
+    }
+}
+
+priv fn pill_draw_percent(mut v: ui.View<What>, percent: u64) {
+    let font = ui.Font { tabular_digits: true, ..kit.face(13.0) }
+    let style = v.style(ui.Style { font, color: .Some(kit.rgb(kit.MUTED)) })
+    v.row("percent", ui.Box { w: .Fixed(PILL_PERCENT_W), h: .Hug, align: .Center, justify: .End }) { mut v =>
+        v.text("value", "${percent}%", style)
+    }
+}
+
+priv fn pill_draw_spinner(mut v: ui.View<What>) {
+    v.canvas("spin", ui.Size { w: PILL_SIGN_W, h: PILL_SIGN_W }, |mut c, _| {
+        let stroke = std.num.max(1.5, PILL_SIGN_W * 0.125)
+        let radius = std.num.max(0.5, (PILL_SIGN_W - stroke) * 0.5)
+        let center = ui.canvas.Pt.new(PILL_SIGN_W * 0.5, PILL_SIGN_W * 0.5)
+        let st = ui.canvas.StrokeStyle {
+            width: stroke
+            ink: kit.rgb(kit.TEXT)
+            caps: ui.CAP_ROUND
+            drift: .Spin { rad_per_s: PILL_SPIN }
+        }
+        c.arc(center, radius, 0.0, PILL_TAU * 0.75, st)
+    })
+    v.decorative()
+}
+
+priv fn pill_draw_progress(mut v: ui.View<What>, percent: u64) {
+    let level = pill_progress(percent)
+    v.canvas("ring", ui.Size { w: PILL_SIGN_W, h: PILL_SIGN_W }, |mut c, _| {
+        let center = ui.canvas.Pt.new(PILL_SIGN_W * 0.5, PILL_SIGN_W * 0.5)
+        let radius = (PILL_SIGN_W - 2.0) * 0.5
+        let track = ui.canvas.StrokeStyle { width: 2.0, ink: kit.rgb(kit.SEPARATOR), caps: ui.CAP_ROUND }
+        c.arc(center, radius, 0.0, PILL_TAU, track)
+        if level > 0.0 {
+            let fill = ui.canvas.StrokeStyle { width: 2.0, ink: kit.rgb(kit.MODIFIED), caps: ui.CAP_ROUND }
+            c.ring(center, radius, 0.0, PILL_TAU, level, fill)
+        }
+    })
+    v.decorative()
+}
+
+priv fn pill_draw_sign(mut v: ui.View<What>, phase: repo.Phase) {
+    v.stack("sign", ui.Box { w: .Fixed(PILL_SIGN_W), h: .Fixed(PILL_SIGN_W), align: .Center, justify: .Center }) { mut v =>
+        match phase {
+            .Idle | .Checking | .Restarting => pill_draw_spinner(mut v)
+            .Loading(percent) => pill_draw_progress(mut v, percent)
+            .Available => kit.icon(mut v, .Download, 0.0, 0.0, PILL_SIGN_W, kit.rgb(kit.MODIFIED))
+            .Ready | .Current | .Updated => kit.icon(mut v, .Done, 0.0, 0.0, PILL_SIGN_W, kit.rgb(kit.ADDED))
+            .Busy(_) => kit.icon(mut v, .Terminal, 0.0, 0.0, PILL_SIGN_W, kit.rgb(kit.RENAMED))
+            .ByHand(_) => kit.icon(mut v, .Alert, 0.0, 0.0, PILL_SIGN_W, kit.rgb(kit.RENAMED))
+            .Failed(_) => kit.icon(mut v, .Alert, 0.0, 0.0, PILL_SIGN_W, kit.rgb(kit.DELETED))
+        }
+    }
+}
+
+/// The pill of this window, if it shows one. The window is `width` wide, and has something of the
+/// height `above` at the bottom that it stays clear of.
+pub fn Window.draw_pill(s: Window, mut v: ui.View<What>, width: f32, above: f32) {
+    if !s.pill.open { return }
+    let phase = s.updates.phase
+    let label = pill_line(phase)
+    let percent = pill_percent(phase)
+    let action = pill_action(phase)
+    let close = pill_shows_close(phase)
+    let font = kit.face(13.0)
+    let action_width = match action { .Some(a) => pill_button_width(mut v, a), .None => 0.0 }
+    let room = pill_room(width, action_width, percent is .Some(_), close)
+    let shown = if room <= 0.0 || v.measure_text("…", font) > room {
+        ""
+    } else {
+        kit.cut(mut v, label, room, font)
+    }
+    let cover = v.style(ui.Style {
+        overlay: true, blocks_input: false, enter_dy: PILL_H + PILL_INSET + above, fade_exit: true
+        transition: .Curve(motion.Spring { duration: 0.28, bounce: 0.0 }), snap_children: true
+        pad: ui.Insets { left: 0.0, right: PILL_INSET, top: 0.0, bottom: above + PILL_INSET }
+    })
+    let frame = v.style(ui.Style {
+        bg: .Some(kit.rgb(kit.PANEL)), radius: PILL_RADIUS, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR))
+        pad: ui.Insets { left: PILL_PAD_L, right: if close { PILL_PAD_R_CLOSE } else { PILL_PAD_R }, top: 0.0, bottom: 0.0 }
+        shadow_blur: 16.0, shadow_dy: 8.0, shadow_alpha: 0.4, clip_children: true
+    })
+    v.col("pill", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: cover }) { mut v =>
+        v.row("update-pill", ui.Box { w: .Hug, h: .Fixed(PILL_H), max_w: pill_max_width(width), gap: PILL_GAP, align: .Center, style: frame }) { mut v =>
+            v.describe_label(label)
+            v.describe_live_polite()
+            pill_draw_sign(mut v, phase)
+            let words = v.style(ui.Style { font, color: .Some(kit.rgb(kit.TEXT)) })
+            v.text("said", shown, words)
+            if pill_more(phase) is .Some(_) { v.describe_label(label) }
+            if percent is .Some(p) { pill_draw_percent(mut v, p) }
+            if action is .Some(a) { pill_draw_button(mut v, a) }
+            if close { pill_draw_close(mut v) }
+        }
+    }
+}

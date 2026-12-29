@@ -38,42 +38,29 @@ pub enum Updating {
     Show
     Load
     Restart
+    RestartAnyway
+    Settle
     /// Whether to look once a day.
     Daily { on: bool }
 }
 
 pub fn Window.show_updates(mut s: Window, mut tx: Tx) {
-    s.edits.ask = .Some(.Update)
+    s.pill.open = true
     tx.wish(.Update { what: .Show })
 }
 
-priv fn labelled(answer: Answer, label: str, weight: Weight) -> Button { Button { answer, label: label.clone(), weight } }
-
-/// The dialog about the update.
-fn Window.asking_update(s: Window) -> Asking {
-    let version = match s.updates.offer { .Some(o) => o.version.clone(), .None => "" }
-    let (close, later) = (labelled(.Cancel, "Close", .Neutral), labelled(.Cancel, "Later", .Neutral))
-    let releases = labelled(.Releases, "Open Releases", .Submit)
-    let (title, message, choices): (str, str, Vec<Button>) = match s.updates.phase {
-        .Idle | .Checking => ("Looking for updates…", "Asking GitHub for the last release.", [close])
-        .Current => ("Beak is up to date", "${repo.APP_VERSION} is the last version.", [close])
-        .Available => ("There is a new version", "Beak $version is available. This is ${repo.APP_VERSION}. You choose when to restart after it is downloaded.", [later, labelled(.Download, "Download", .Submit)])
-        .Loading(percent) => ("Downloading…", if percent >= 100 { "Checking Beak $version." } else { "$percent% of Beak $version is here. You can go on working." }, [close])
-        .Ready | .Restarting => ("Ready to update", "Beak restarts as $version. Your windows and unsaved text come back.", [later, labelled(.Restart, "Restart", .Submit)])
-        .Busy(programs) => ("Stop what is running?", "These run in a terminal, and end when Beak restarts:\n${some(programs)}", [later, labelled(.Restart, "Stop and Restart", .Danger)])
-        .ByHand(why) => ("Beak can’t update itself", why.clone(), [close, releases])
-        .Failed(why) => ("Couldn’t update", "Nothing has changed.\n$why", [close, releases])
-    }
-    Asking { title, message, choices }
+fn World.poll_pills(mut w: World) {
+    let expired = false
+    for s in mut w.app.windows { if s.poll_pill() { expired = true } }
+    if expired { w.settle_update() }
 }
 
-/// Whether the dialog offers to look every day: not in a copy that never can.
-fn Window.offers_daily(s: Window) -> bool {
-    if !(s.edits.ask is .Some(.Update)) { return false }
-    !(s.updates.phase is .ByHand(why) && why == repo.BUILT_HERE)
+/// A result that needs no action belongs to every open pill. Retire it everywhere at once.
+fn World.settle_update(mut w: World) {
+    w.updates.settle()
+    if w.updates.phase is .Idle { for s in mut w.app.windows { s.close_pill() } }
+    w.tell_updates()
 }
-
-// What the world does about it.
 
 /// Has every window show how far the update is.
 fn World.tell_updates(mut w: World) {
@@ -84,20 +71,27 @@ fn World.tell_updates(mut w: World) {
 }
 
 fn World.on_updating(mut w: World, win: u32, what: Updating, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
-    let .Some(home) = w.home.clone() else { return }
     match what {
-        .Show => if w.updates.wants_check() { w.check_update(false, mut benches) } else { w.updates.quiet = false }
-        .Load => if w.updates.offer is .Some(offer) {
+        .Settle => { w.settle_update(); return }
+        .Show => if w.updates.wants_check() { w.check_update(false, mut benches); return } else { w.updates.quiet = false }
+        .Load => if w.updates.phase is .Available && w.updates.offer is .Some(offer) {
             let asked = offer.clone()
+            w.updates.quiet = false
             w.updates.phase = .Loading(0)
             if w.site is .Some(site) { benches.ask(0, .LoadUpdate { site: site.clone(), offer: asked }) }
         }
-        .Restart => if w.updates.restart(benches.shells.running()) {
-            w.app.each(win) { mut s => s.edits.ask = .None }
+        .Restart | .RestartAnyway => {
+            if what is .Restart && !(w.updates.phase is .Ready) { return }
+            if what is .RestartAnyway && !(w.updates.phase is .Busy(_)) { return }
+            if !w.updates.restart(benches.shells.running()) { w.tell_updates(); return }
             w.updating = true
             w.quit(mut benches, mut cmds)
         }
         .Daily { on } => {
+            let .Some(home) = w.home.clone() else {
+                w.app.each(win) { mut s => s.notice("Couldn’t keep this setting", "No home folder.") }
+                return
+            }
             if (try repo.set_daily(home, on)) is .Err(why) { w.app.each(win) { mut s => s.notice("Couldn’t keep this setting", why.text) } }
             w.daily = repo.is_daily(home)
         }
@@ -106,7 +100,11 @@ fn World.on_updating(mut w: World, win: u32, what: Updating, mut benches: Benche
 }
 
 fn World.check_update(mut w: World, quiet: bool, mut benches: Benches) {
-    let .Some(site) = w.site.clone() else { return }
+    let .Some(site) = w.site.clone() else {
+        w.updates.phase = if quiet { .Idle } else { .Failed("There is no place to keep updates in.") }
+        w.tell_updates()
+        return
+    }
     w.updates.check(quiet)
     benches.ask(0, .CheckUpdate { site })
     w.tell_updates()
@@ -129,13 +127,16 @@ fn World.replace_app(mut w: World) -> bool needs { Around } {
     let failed = "It is gone."
     if w.site is .Some(site) && w.updates.offer is .Some(offer) {
         match (try repo.install_update(site, offer)) {
-            .Ok(_) => return true
+            .Ok(_) => {
+                if w.home is .Some(home) { repo.mark_updated(home, offer.version) }
+                return true
+            }
             .Err(why) => failed = why.text
         }
     }
     w.updates.phase = .Failed(failed)
     w.tell_updates()
-    w.app.each(w.front()) { mut s => s.edits.ask = .Some(.Update) }
+    w.app.each(w.front()) { mut s => s.pill.open = true }
     false
 }
 

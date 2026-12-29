@@ -18,6 +18,8 @@ pub enum Phase {
     /// The new version has to be installed by hand, for this reason.
     ByHand(str)
     Failed(str)
+    /// This is the new version, started by the one before.
+    Updated
 }
 
 /// The update of the app. There is one of these, for all windows.
@@ -33,7 +35,7 @@ pub struct Updates {
 /// Whether to look for a new version when the user asks what there is.
 pub fn Updates.wants_check(u: Updates) -> bool {
     match u.phase {
-        .Idle | .Current | .ByHand(_) | .Failed(_) => true
+        .Idle | .Current | .Updated | .ByHand(_) | .Failed(_) => true
         _ => false
     }
 }
@@ -68,9 +70,19 @@ pub fn Updates.take(mut u: Updates, step: UpdateStep) {
     }
 }
 
+/// Forgets what needs no answer once it was seen.
+pub fn Updates.settle(mut u: Updates) {
+    if u.phase is .Busy(_) {
+        u.phase = .Ready
+    } else if u.phase is .Current | .Updated | .ByHand(_) | .Failed(_) {
+        u.phase = .Idle
+    }
+}
+
 /// The user wants to restart while programs run in terminals. Whether to go on, which takes being
 /// told about them once.
 pub fn Updates.restart(mut u: Updates, running: Vec<str>) -> bool {
+    if !(u.phase is .Ready | .Busy(_)) { return false }
     if !running.is_empty() && !(u.phase is .Busy(_)) {
         u.phase = .Busy(running.clone())
         return false
@@ -81,10 +93,9 @@ pub fn Updates.restart(mut u: Updates, running: Vec<str>) -> bool {
 
 /// What the title bar says while there is something to do, for whoever has not asked.
 pub fn Updates.label(u: Updates) -> Option<str> {
-    let version = if u.offer is .Some(o) { o.version.clone() } else { "" }
     match u.phase {
-        .Available => .Some("Beak $version is available")
-        .Loading(percent) => .Some("Beak $version: $percent%")
+        .Available => .Some("Update available")
+        .Loading(percent) => .Some("Downloading $percent%")
         .Ready | .Busy(_) => .Some("Restart to update")
         _ => .None
     }
@@ -101,6 +112,28 @@ pub enum UpdateStep {
 }
 
 const DAY: u64 = 24 * 60 * 60 * 1000
+
+/// The file that names the version put in place of the one before, until that has started.
+priv fn updated_file(home: Home) -> str { "${home.state}/updated" }
+
+/// Notes that `version` was put in place, for it to say so when it starts.
+pub fn mark_updated(home: Home, version: str) needs { std.sys.Fs } {
+    let _ = try note_updated(home, version)
+}
+
+priv fn note_updated(home: Home, version: str) needs { std.sys.Fs } fails { Fault } {
+    make_private(home.state)?
+    put_whole(updated_file(home), std.bytes.of_str(version), false)?
+}
+
+/// Whether `version` was put in place and is starting for the first time now. Forgets the note
+/// either way, so an old one does no harm.
+pub fn take_updated(home: Home, version: str) -> bool needs { std.sys.Fs } {
+    let file = updated_file(home)
+    let told: Option<str> = try std.sys.Fs.read_text(file)
+    let _ = try std.sys.Fs.remove(file)
+    told is .Some(from) && from == version
+}
 
 /// The file that says when the app last looked by itself. It is there only if that is turned on.
 priv fn daily_file(home: Home) -> str { "${home.state}/daily-check" }
