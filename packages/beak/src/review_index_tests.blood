@@ -1,0 +1,201 @@
+/// How review note cards are found, reused, and laid out as notes, drafts, widths and files change.
+namespace beak
+
+priv fn index_text(first: str, fifth: str) -> str {
+    let out = ""
+    for i in 1..9u64 {
+        if i == 1 { out.push("$first\n") } else if i == 5 { out.push("$fifth\n") } else { out.push("line $i\n") }
+    }
+    out
+}
+
+priv fn index_change(path: str, staged: bool, old: str, new: str) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: old.clone(), new: new.clone(), staged }
+}
+
+priv fn index_window(move changes: Vec<repo.Change>, move tab: DiffTab) -> Window needs { Machine } {
+    let s = Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: "fixture", git: true }
+        changes: Changes { tab: .Some(tab) }
+        reviewed: repo.Reviewed {}
+    }
+    s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: changes.clone() }
+    let files: Vec<diffs.FileDiff> = []
+    for c in changes { files.push(diff_of(c, c.new)) }
+    s.changes.read(move files)
+    s.fill_diff()
+    s.changes.facing = .Some(1)
+    s.sidebar_open = false
+    s.w = 900.0
+    s.h = 360.0
+    s
+}
+
+priv fn index_note(id: u64, path: str, line: u32, text: str) -> repo.Note {
+    repo.Note { id, path: path.clone(), lines: repo.pair(line, line), text: text.clone() }
+}
+
+priv fn index_has_note(s: Window, file: u64, id: u64) -> bool {
+    if file >= s.changes.d.rows.files.len() { return false }
+    s.changes.d.rows.files[file].placed.any { p => p.id == id }
+}
+
+test "review placement reuses cards across reorder, moved notes and stale ids" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = index_text("old 1", "old 5")
+        let new = index_text("new 1", "new 5")
+        let a = index_change("a", false, old.clone(), new.clone())
+        let b = index_change("b", false, old.clone(), new.clone())
+        let s = index_window([a, b], DiffTab.all(.None))
+        let n1 = index_note(1, "a", 1, "first")
+        let n2 = index_note(2, "b", 1, "second")
+        let n3 = index_note(3, "a", 5, "third")
+        s.review.notes = [n1.clone(), n2.clone(), n3.clone()]
+        s.fit_diff()
+        assert s.review.cards.len() == 3
+        assert s.review.cards[0].id == 1 && s.review.cards[1].id == 2 && s.review.cards[2].id == 3
+        assert s.review.note_by_id.get_cloned(3) == .Some(2)
+        assert s.review.card_by_id.get_cloned(1) == .Some(0)
+        s.review.cards[0].field.page.focused = true
+
+        // Reordering moves the same field with its note.
+        s.review.notes = [n3.clone(), n1.clone(), n2.clone()]
+        s.fit_diff()
+        assert s.review.cards.len() == 3
+        assert s.review.cards[0].id == 3 && s.review.cards[1].id == 1 && s.review.cards[2].id == 2
+        assert s.review.cards[1].text == "first" && s.review.cards[1].field.page.focused
+        assert s.review.card_by_id.get_cloned(1) == .Some(1)
+
+        // A moved note and path keep the card, though it is placed on another file.
+        let moved = repo.Note { path: "b".clone(), lines: repo.pair(5, 5), ..n1.clone() }
+        s.review.notes = [moved, n2.clone(), n3.clone()]
+        s.fit_diff()
+        assert s.review.cards[0].id == 1 && s.review.cards[0].field.page.focused
+        assert index_has_note(s, 1, 1) && !index_has_note(s, 0, 1)
+
+        // Duplicate ids each keep their own card; the first is the one looked up.
+        s.review.notes = [n1.clone(), n1.clone(), n2.clone()]
+        s.fit_diff()
+        assert s.review.cards.len() == 3
+        assert s.review.cards[0].id == 1 && s.review.cards[1].id == 1 && s.review.cards[2].id == 2
+        assert s.review.cards[0].text == "first" && s.review.cards[1].text == "first"
+        assert s.review.cards[0].field.page.focused && !s.review.cards[1].field.page.focused
+        assert !s.review.card_ids_unique
+        assert s.review.note_by_id.get_cloned(1) == .Some(0) && s.review.card_by_id.get_cloned(1) == .Some(0)
+
+        // An old card with the same id but another text is not reused.
+        s.review.notes = [repo.Note { text: "changed".clone(), ..n1.clone() }]
+        s.fit_diff()
+        assert s.review.cards.len() == 1 && s.review.cards[0].id == 1 && s.review.cards[0].text == "changed"
+        assert !s.review.cards[0].field.page.focused
+        assert s.review.card_ids_unique
+        assert s.review.card_by_id.get_cloned(2) is .None
+
+        // A note whose file is gone leaves no stale card behind.
+        s.review.notes = [index_note(9, "gone", 1, "stale")]
+        s.fit_diff()
+        assert s.review.cards.is_empty() && s.review.card_by_id.is_empty()
+        assert !index_has_note(s, 0, 9) && !index_has_note(s, 1, 9)
+
+        s.review.notes = []
+        s.fit_diff()
+        assert s.review.cards.is_empty() && s.review.note_by_id.is_empty() && s.review.card_by_id.is_empty()
+    }
+}
+
+test "review placement matches staged keys, drafts and widths" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = index_text("old 1", "old 5")
+        let new = index_text("new 1", "new 5")
+        let s = index_window([
+            index_change("same", false, old.clone(), new.clone()),
+            index_change("same", true, old.clone(), new.clone()),
+            index_change("other", false, old.clone(), new.clone()),
+        ], DiffTab.all(.None))
+        assert s.changes.keys.len() == 3
+        let unstaged = index_note(10, "same", 1, "unstaged")
+        let staged = repo.Note { id: 11, staged: true, ..unstaged.clone() }
+        let other = index_note(12, "other", 5, "other")
+        let fallback = repo.Note { id: 13, staged: true, ..other.clone() }
+        s.review.notes = [unstaged.clone(), staged.clone(), other.clone(), fallback.clone()]
+        s.fit_diff()
+        assert index_has_note(s, 0, 10) && !index_has_note(s, 1, 10)
+        assert index_has_note(s, 1, 11) && !index_has_note(s, 0, 11)
+        assert index_has_note(s, 2, 12)
+        assert index_has_note(s, 2, 13) && !index_has_note(s, 1, 13)
+
+        // The draft takes over the note with its id; the other cards stay.
+        s.review.cards[0].field.page.focused = true
+        s.review.draft = .Some(Drafted.new(unstaged.clone(), "draft text"))
+        s.fit_diff()
+        assert s.review.cards.len() == 3
+        assert !s.review.cards.any { c => c.id == 10 }
+        assert !index_has_note(s, 0, 10) && index_has_note(s, 0, 0)
+        assert s.review.card_by_id.get_cloned(10) is .None && s.review.card_by_id.get_cloned(11) == .Some(0)
+        let draft_w = if s.review.draft is .Some(d) { d.w } else { 0.0 }
+        assert draft_w > 0.0 && draft_w == s.pane_w(s.in_diff()) / 2.0 - kit.BAR_W - 32.0 - 36.0
+        let card_w = s.review.cards[0].w
+        s.w = 700.0
+        s.fit_diff()
+        assert s.review.cards[0].w < card_w
+        let narrow_draft = if s.review.draft is .Some(d) { d.w } else { 0.0 }
+        assert narrow_draft > 0.0 && narrow_draft < draft_w && narrow_draft == s.pane_w(s.in_diff()) / 2.0 - kit.BAR_W - 32.0 - 36.0
+        let before_split = s.review.cards[0].w
+        s.split_diff = false
+        s.fit_diff()
+        assert s.review.cards[0].w > before_split
+
+        s.review.draft = .None
+        s.fit_diff()
+        assert s.review.cards.len() == 4 && s.review.cards[0].id == 10
+        assert s.review.cards[0].text == "unstaged" && !s.review.cards[0].field.page.focused
+    }
+}
+
+test "note and card lookups fall back when an index is stale" {
+    let r = Review {}
+    r.notes = [index_note(1, "a", 1, "one"), index_note(2, "b", 1, "two")]
+    r.note_by_id.insert(1, 9)
+    r.note_by_id.insert(2, 0)
+    assert note_index(r, 1) == .Some(0)
+    assert note_index(r, 2) == .Some(1)
+    r.card_by_id.insert(7, 0)
+    assert card_index(r, 7) is .None
+    r.cards = [
+        Card { id: 7, text: "seven".clone(), field: editor.Field.area("seven", "", 1, 100_000) }
+        Card { id: 8, text: "eight".clone(), field: editor.Field.area("eight", "", 1, 100_000) }
+    ]
+    r.card_by_id = Map.new()
+    r.card_by_id.insert(8, 0)
+    r.card_by_id.insert(7, 0)
+    assert card_index(r, 7) == .Some(0)
+    assert card_index(r, 8) == .Some(1)
+}
+
+test "a long review follows first staged and unstaged instances as paths move" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let changes: Vec<repo.Change> = []
+        let notes: Vec<repo.Note> = []
+        for i in 0..24u64 {
+            changes.push(index_change("p$i", false, "was\n", "now\n"))
+            notes.push(index_note(i + 1, "p$i", 1, "note $i"))
+        }
+        changes.push(index_change("p8", true, "was\n", "now\n"))
+        changes.push(index_change("p8", true, "was\n", "also\n"))
+        let s = index_window(move changes, DiffTab.all(.None))
+        notes.push(repo.Note { id: 100, staged: true, ..notes[8].clone() })
+        notes[20].staged = true
+        s.review.notes = move notes
+        s.fit_diff()
+        assert s.review.cards.len() == 25
+        for i in 0..24u64 { assert index_has_note(s, i, i + 1) }
+        assert index_has_note(s, 24, 100) && !index_has_note(s, 25, 100)
+        s.review.notes.reverse()
+        s.fit_diff()
+        assert s.review.cards[0].id == 100 && s.review.cards[24].id == 1
+        assert index_has_note(s, 24, 100)
+    }
+}

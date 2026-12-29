@@ -6,8 +6,13 @@ pub struct Review {
     pub notes: Vec<repo.Note> = []
     /// The note that is being written.
     pub draft: Option<Drafted> = .None
-    /// The words of those in the diff.
+    /// The words of those in the diff, in the order of their notes.
     cards: Vec<Card> = []
+    /// Where each note and card is, by id, when they were placed last.
+    note_by_id: Map<u64, u64> = Map.new()
+    card_by_id: Map<u64, u64> = Map.new()
+    /// Whether every placed card has its own id.
+    card_ids_unique: bool = true
     pub list: widgets.List = widgets.List { row_h: NOTE_ROW }
 }
 
@@ -42,6 +47,47 @@ priv fn note_at(keys: [Side], of: Option<str>, n: repo.Note) -> Option<u64> {
         .Some(i) => .Some(i),
         .None => keys.find_index { k => k.path == n.path },
     }
+}
+
+/// Keep the first occurrence of each side. A note follows staging if the other side disappears.
+priv struct NoteSides { slots: Map<str, (Option<u64>, Option<u64>)> = Map.new() }
+
+priv fn side_lookup(keys: [Side], count: u64) -> NoteSides {
+    let sides = NoteSides {}
+    if count < 8 || keys.len < 12 { return sides }
+    for i in 0..keys.len {
+        let path = keys[i].path
+        let (staged, unstaged) = sides.slots.lookup_str(path) ?? (.None, .None)
+        if keys[i].staged {
+            if staged is .None { sides.slots.insert_str_view(path, (.Some(i), unstaged)) }
+        } else if unstaged is .None { sides.slots.insert_str_view(path, (staged, .Some(i))) }
+    }
+    sides
+}
+
+priv fn Window.side_file(s: Window, sides: NoteSides, n: repo.Note) -> Option<u64> {
+    if sides.slots.is_empty() { return s.file_of(n) }
+    if !note_belongs(s.changes.of, n) { return .None }
+    let (staged, unstaged) = sides.slots.lookup_str(n.path)?
+    if n.staged && staged is .Some(_) { return staged }
+    if unstaged is .Some(_) { return unstaged }
+    staged
+}
+
+/// Where the note with `id` is, by the last placement, without a scan when it is unchanged.
+priv fn note_index(r: Review, id: u64) -> Option<u64> {
+    if r.note_by_id.get_cloned(id) is .Some(i) {
+        if i < r.notes.len() && r.notes[i].id == id { return .Some(i) }
+    }
+    r.notes.find_index { n => n.id == id }
+}
+
+/// Where the card with `id` is, by the last placement, without a scan when it is unchanged.
+priv fn card_index(r: Review, id: u64) -> Option<u64> {
+    if r.card_by_id.get_cloned(id) is .Some(k) {
+        if k < r.cards.len() && r.cards[k].id == id { return .Some(k) }
+    }
+    r.cards.find_index { c => c.id == id }
 }
 
 /// Whether a draft note has a place in what shows with `of` and these `keys`.
@@ -245,7 +291,7 @@ fn Window.open_note(mut s: Window, n: repo.Note, mut tx: Tx) needs { Machine } {
 
 /// Goes to the lines of a note.
 priv fn Window.go_to_note(mut s: Window, id: u64, mut tx: Tx) needs { Machine } {
-    let .Some(i) = s.review.notes.find_index({ n => n.id == id }) else { return }
+    let .Some(i) = note_index(s.review, id) else { return }
     let n = s.review.notes[i].clone()
     if s.front_diff() is .None || s.file_of(n) is .None { s.open_note(n, mut tx) }
     if s.file_of(n) is .Some(file) {
@@ -268,7 +314,7 @@ pub fn Window.note_press(mut s: Window, what: NotePress, mut tx: Tx) needs { Mac
         .Drop => s.review.draft = .None
         .Change { id } => {
             s.keep_note()
-            let .Some(i) = s.review.notes.find_index({ n => n.id == id }) else { return }
+            let .Some(i) = note_index(s.review, id) else { return }
             let n = s.review.notes[i].clone()
             s.review.draft = .Some(Drafted.new(n, n.text))
             tx.wish(.Focus { on: .Note })
@@ -291,6 +337,12 @@ pub fn Window.note_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods) -> bool need
 /// Something in the words of a note, which can be selected.
 pub fn Window.on_card(mut s: Window, id: u64, e: ui.InputEvent, mut tx: Tx) {
     if e.kind is .Focus { s.pane.blur() }
+    if s.review.card_ids_unique {
+        let .Some(k) = card_index(s.review, id) else { return }
+        let out = s.review.cards[k].field.handle(e)
+        if out.did.copy is .Some(text) { tx.wish(.Copy { text: "$text" }) }
+        return
+    }
     for c in mut s.review.cards {
         if c.id != id { continue }
         let out = c.field.handle(e)
@@ -304,40 +356,72 @@ priv fn Window.card_w(s: Window, file: u64, old: bool, w: f32) -> f32 {
     std.num.max(std.num.min(CARD_W, room - 32.0), 120.0)
 }
 
+/// Take a field exactly once, keeping the index valid as the last card moves into the gap.
+/// Notes from older state can share an id. In that case also check the text, in reading order.
+priv fn Review.take_card(mut r: Review, n: repo.Note) -> Option<Card> {
+    if !r.card_ids_unique {
+        let i = r.cards.find_index({ c => c.id == n.id && c.text == n.text })?
+        return try r.cards.remove(i)
+    }
+    let i = r.card_by_id.lookup(n.id)?
+    if i >= r.cards.len() || r.cards[i].id != n.id || r.cards[i].text != n.text { return .None }
+    let card: Option<Card> = try r.cards.swap_remove(i)
+    if i < r.cards.len() { r.card_by_id.insert(r.cards[i].id, i) }
+    card
+}
+
 /// Puts the notes under their lines in the diff, which has `w` across.
 pub fn Window.place_notes(mut s: Window, w: f32) {
-    let out: Vec<diffs.Note> = []
-    let cards: Vec<Card> = []
-    let had = std.mem.take(mut s.review.cards)
-    // Notes are usually in the same order. Move their fields back without copying the edits.
-    had.reverse()
-    for n in s.review.notes {
-        if s.review.draft is .Some(d) && d.note.id == n.id { continue }
-        let .Some(file) = s.file_of(n) else { continue }
-        let old: Option<Card> = if !had.is_empty() && had[had.len() - 1].id == n.id && had[had.len() - 1].text == n.text {
-            had.try_pop()
-        } else if had.find_index({ c => c.id == n.id && c.text == n.text }) is .Some(i) {
-            try had.swap_remove(i)
-        } else { .None }
+    if s.review.notes.is_empty() && s.review.draft is .None {
+        s.review.cards = []
+        s.review.note_by_id = Map.new()
+        s.review.card_by_id = Map.new()
+        s.review.card_ids_unique = true
+        s.changes.d.set_notes(s.changes.files, [])
+        return
+    }
+    let count = s.review.notes.len()
+    let out: Vec<diffs.Note> = Vec.with_capacity(count + if s.review.draft is .Some(_) { 1 } else { 0 })
+    let cards: Vec<Card> = Vec.with_capacity(count)
+    let note_by_id: Map<u64, u64> = Map.with_capacity(count)
+    let card_by_id: Map<u64, u64> = Map.with_capacity(count)
+    let ids_unique = true
+    let draft_id: Option<u64> = match s.review.draft { .Some(d) => .Some(d.note.id), .None => .None }
+    let sides = side_lookup(s.changes.keys, count)
+    let host = s.host
+    for i in 0..count {
+        let n = s.review.notes[i]
+        if !note_by_id.contains(n.id) { note_by_id.insert(n.id, i) }
+        if draft_id is .Some(id) && id == n.id { continue }
+        let .Some(file) = s.side_file(sides, n) else { continue }
+        let old = s.review.take_card(n)
         let c = match move old {
-            .Some(card) => card
+            .Some(card) => card,
             .None => {
                 let field = editor.Field.area(n.text, "", 1, 100_000)
                 field.edit.locked = true
                 Card { id: n.id, text: n.text.clone(), field }
             }
         }
-        c.w = s.card_w(file, n.old, w) - 20.0
-        if c.field.page.ruler.host() != s.host { c.field.page.ruler.follow(s.host) }
-        c.field.fit(c.w)
+        let width = s.card_w(file, n.old, w) - 20.0
+        let ruler_host = c.field.page.ruler.host()
+        let refit = c.w != width || ruler_host != host
+        if ruler_host != host { c.field.page.ruler.follow(host) }
+        c.w = width
+        if refit { c.field.fit(c.w) }
+        let k = cards.len()
+        if card_by_id.contains(n.id) { ids_unique = false } else { card_by_id.insert(n.id, k) }
         out.push(diffs.Note { file: file.to_u32(), at: diffs.LineRef { side: note_side(n.old), line: n.lines.b }, h: 16.0 + 20.0 + 28.0 + c.field.height(), id: n.id })
         cards.push(c)
     }
     s.review.cards = cards
+    s.review.note_by_id = note_by_id
+    s.review.card_by_id = card_by_id
+    s.review.card_ids_unique = ids_unique
     if std.mem.take(mut s.review.draft) is .Some(d) {
-        if s.file_of(d.note) is .Some(file) {
+        if s.side_file(sides, d.note) is .Some(file) {
             d.w = s.card_w(file, d.note.old, w) - 36.0
-            if d.field.page.ruler.host() != s.host { d.field.page.ruler.follow(s.host) }
+            if d.field.page.ruler.host() != host { d.field.page.ruler.follow(host) }
             d.field.fit(d.w)
             out.push(diffs.Note { file: file.to_u32(), at: diffs.LineRef { side: note_side(d.note.old), line: d.note.lines.b }, h: 16.0 + 20.0 + 16.0 + d.field.height() + 32.0, id: DRAFT })
         }
@@ -364,8 +448,8 @@ pub fn Window.draw_note(s: Window, mut v: ui.View<What>, id: u64, caret: bool) {
             v.col("card", ui.Box { w: .Fixed(w), h: .Fill, gap: 8.0, style: look }) { mut v => draw_draft(d, mut v, w - 20.0, caret) }
             return
         }
-        let .Some(i) = s.review.notes.find_index({ n => n.id == id }) else { return }
-        let .Some(k) = s.review.cards.find_index({ c => c.id == id }) else { return }
+        let .Some(i) = note_index(s.review, id) else { return }
+        let .Some(k) = card_index(s.review, id) else { return }
         let field: view editor.Field = s.review.cards[k].field
         v.col("card", ui.Box { w: .Fixed(s.review.cards[k].w + 20.0), h: .Fill, gap: 8.0, style: look }) { mut v =>
             draw_head(s.review.notes[i], mut v)
