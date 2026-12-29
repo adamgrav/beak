@@ -1,0 +1,99 @@
+/// Letting go of the cached disk text of clean files after their last tab is gone.
+namespace beak
+
+test "clean file cache drops the previous preview" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("release-preview", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, false, mut tx)
+        assert s.pane.open[0].preview && (s.edits.disk("a") ?? "") == "a"
+        s.open("b", .None, false, mut tx)
+        assert s.pane.open.len() == 1 && s.pane.open[0].path == "b" && !s.has("a")
+        assert s.edits.text("a") is .None && s.edits.disk("a") is .None
+        assert (s.edits.disk("b") ?? "") == "b"
+    }
+}
+
+test "clean file cache reloads the last tab from disk" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("release-close", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        assert (s.edits.disk("a") ?? "") == "a"
+        s.close_here(["a"], mut tx)
+        assert !s.has("a") && s.edits.text("a") is .None
+        s.reopen_tab(mut tx)
+        assert s.has("a") && s.pane.open[0].edit.text.same("a")
+        assert (s.edits.disk("a") ?? "") == "a"
+    }
+}
+
+test "clean file cache retains a split copy" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("release-split", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("a", first, .Side { right: true }, true, mut tx)
+        assert s.pane.open[0].path == "a" && s.beside[0].open[0].path == "a"
+        s.close_here(["a"], mut tx)
+        assert s.has("a") && s.beside.is_empty() && s.pane.open[0].path == "a"
+        assert (s.edits.disk("a") ?? "") == "a"
+    }
+}
+
+test "clean file cache keeps dirty and inline baselines" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("release-guards", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("draft a")
+        s.close_here(["a"], mut tx)
+        assert s.edits.draft("a") == .Some("draft a") && (s.edits.disk("a") ?? "") == "a"
+
+        s.open("b", .None, true, mut tx)
+        s.changes.keys = [Side { staged: false, path: "b" }]
+        s.changes.d.editing.file = .Some(0)
+        s.close_here(["b"], mut tx)
+        assert s.edits.disk("b") is .Some(_)
+    }
+}
+
+test "clean file cache respects a pending question" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("release-pending", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, false, mut tx)
+        s.edits.ask = .Some(.Notice { title: "Waiting", message: "answer first" })
+        assert s.load_tab("b", true, mut tx) == .Some(0)
+        assert s.pane.open[0].path == "b" && s.edits.disk("a") is .Some(_)
+    }
+}
+
+test "clean file cache evicts a preview replaced by a diff and files in removed directories" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("release-multiple", ["a", "m/b", "m/c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, false, mut tx)
+        s.open_diff(DiffTab.all(.None), false, mut tx)
+        assert s.edits.disk("a") is .None
+        s.open("m/b", .None, true, mut tx)
+        s.open("m/c", .None, true, mut tx)
+        s.drop_tabs(["m"])
+        assert s.edits.disk("m/b") is .None && s.edits.disk("m/c") is .None
+    }
+}
