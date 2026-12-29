@@ -23,6 +23,7 @@ pub struct Changes {
     fresh: Option<Vec<diffs.FileDiff>> = .None
     /// What the buttons were made for.
     marks: Vec<u16> = []
+    marks_tab: u64 = 0
     pub inks: Vec<Ink> = []
     /// For the lines that have no colours.
     plain: Vec<kit.Tint> = []
@@ -149,26 +150,30 @@ fn Window.keep_drafts(mut s: Window, mut tx: Tx) {
 pub fn Window.has_blocks(s: Window, file: u64) -> bool {
     if s.changes.of is .Some(_) || s.stale { return false }
     let .Some(c) = s.change(file) else { return false }
-    // Until the files are read again, the blocks may be of a newer text than the change.
-    c.status is .Modified | .Renamed && !c.binary && (c.staged || !s.edits.is_unsaved(c.path))
+    block_buttons(c, s.edits.is_unsaved(c.path))
 }
 
-priv fn Window.can_edit(s: Window, file: u64) -> bool { s.is_live(file) && !s.is_page(file) && diffview.can_edit(s.changes.files[file]) }
+// Until the files are read again the blocks can be newer than the change.
+priv fn block_buttons(c: repo.Change, unsaved: bool) -> bool {
+    c.status is .Modified | .Renamed && !c.binary && (c.staged || !unsaved)
+}
 
 priv fn Window.marks_of(s: Window, file: u64) -> u16 {
     let k = s.changes.keys[file]
-    let live = s.is_live(file)
     let out: u16 = 0
-    if live && s.edits.is_unsaved(k.path) { out = out | UNSAVED }
     if s.changes.files[file].status != .Deleted && s.lists(k.path) { out = out | LISTED }
-    if live && s.can_edit(file) { out = out | EDITABLE }
     if s.changes.d.editing.file == .Some(file.to_u32()) { out = out | EDITED }
-    if s.has_blocks(file) { out = out | IN_BLOCKS }
     if s.changes.of is .None && k.staged { out = out | STAGED }
-    if live && s.change(file) is .Some(c) && c.status is .Conflicted && (c.binary || c.sides != .Some((true, true))) { out = out | CONFLICT }
-    if s.can_review(file) {
+    let .Some(c) = s.change(file) else { return out }
+    let live = s.changes.of is .None && !c.staged
+    let dirty = live && s.edits.is_unsaved(c.path)
+    if dirty { out = out | UNSAVED }
+    if live && !s.is_page(file) && diffview.can_edit(s.changes.files[file]) { out = out | EDITABLE }
+    if s.changes.of is .None && !s.stale && block_buttons(c, dirty) { out = out | IN_BLOCKS }
+    if live && c.status is .Conflicted && (c.binary || c.sides != .Some((true, true))) { out = out | CONFLICT }
+    if !dirty && repo.can_mark(c) {
         out = out | CAN_REVIEW
-        if s.is_reviewed(file) { out = out | SEEN }
+        if s.reviewed.has(c) { out = out | SEEN }
     }
     out
 }
@@ -203,14 +208,15 @@ pub fn Window.fit_diff(mut s: Window) {
     if s.changes.facing is .None { return }
     let w = s.pane_w(s.in_diff())
     let h = std.num.max(s.main_size().1 - TABS_H - s.diff_top(), 0.0)
-    if s.changes.d.grid.ruler.host() != s.host || s.changes.d.grid.code != s.code {
+    let restyled = s.changes.d.grid.ruler.host() != s.host || s.changes.d.grid.code != s.code
+    if restyled {
         s.changes.d.grid.ruler.follow(s.host)
         s.changes.d.grid.code = s.code
     }
     s.changes.d.set_split(s.changes.files, s.split_diff)
     s.changes.d.notes = s.edits.git
     s.changes.d.single = s.one_file()
-    s.changes.d.fit(s.changes.files, w, h)
+    if restyled || !s.changes.d.fits(w, h) { s.changes.d.fit(s.changes.files, w, h) }
     s.fit_leaves(std.num.max(w - kit.BAR_W, 1.0))
     s.place_notes(w)
     if s.changes.d.single {
@@ -219,16 +225,33 @@ pub fn Window.fit_diff(mut s: Window) {
         s.changes.d.walk = walk
     } else if !s.changes.d.walk.rows.is_empty() { s.changes.d.walk = diffview.Walk {} }
     let steps = s.steps(w)
-    let marks: Vec<u16> = Vec.with_capacity(s.changes.files.len())
-    for i in 0..s.changes.files.len() { marks.push(s.marks_of(i)) }
-    if steps != s.changes.steps || marks != s.changes.marks || s.changes.d.looks.len() != marks.len() {
-        let looks: Vec<diffview.Look> = Vec.with_capacity(marks.len())
-        for i in 0..marks.len() { looks.push(look_of_file(s.changes.keys[i].path, marks[i], indent_of(s.changes.files[i].new.text, s.tab_width), steps)) }
-        s.changes.d.looks = looks
-        s.changes.marks = marks
-        s.changes.steps = steps
+    // A snapshot clears the marks. A changed step or review button can
+    // reuse the indentation of the file, avoiding a scan on each scroll.
+    let len = s.changes.files.len()
+    let fresh = s.changes.marks.len() != len || s.changes.d.looks.len() != len || s.changes.marks_tab != s.tab_width
+    let changed = fresh || s.changes.steps != steps
+    if fresh {
+        s.changes.marks.clear()
+        s.changes.d.looks.clear()
+        s.changes.marks_tab = s.tab_width
     }
-    s.changes.d.fit(s.changes.files, w, h)
+    for i in 0..len {
+        let mark = s.marks_of(i)
+        if fresh {
+            let indent = indent_of(s.changes.files[i].new.text, s.tab_width)
+            s.changes.d.looks.push(look_of_file(s.changes.keys[i].path, mark, indent, steps))
+            s.changes.marks.push(mark)
+        } else if mark != s.changes.marks[i] || steps != s.changes.steps {
+            let indent = s.changes.d.looks[i].indent
+            s.changes.d.looks[i] = look_of_file(s.changes.keys[i].path, mark, indent, steps)
+            s.changes.marks[i] = mark
+            changed = true
+        }
+    }
+    if changed {
+        s.changes.steps = steps
+        s.changes.d.fit(s.changes.files, w, h)
+    }
     if s.marks.matcher is .Some(m) { s.changes.d.look_again(s.changes.files) { t, n => hits_in(m, t.line(n)) } }
 }
 
