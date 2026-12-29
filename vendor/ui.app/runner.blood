@@ -214,6 +214,14 @@ priv fn apply_scene_viewport<Msg>(mut s: ui.Session<Msg>, w_pt: f32, h_pt: f32) 
     s.dirty = true
 }
 
+/// Keep the initial layout in sync with a native frame restored by the prepare
+/// callback. Resize events will not be routed until after the first submit.
+pub fn Runner.opening_viewport<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, w: f32, h: f32) {
+    if find_live(r, id) is .Some(i) && r.live[i].opened_this_turn {
+        apply_scene_viewport(mut r.live[i].session, w, h)
+    }
+}
+
 priv fn diff_window_props<WinId, Msg>(
     mut lw: ui.app.WindowSlot<WinId, Msg>,
     title: [u8],
@@ -2578,6 +2586,27 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
     draw: |WinId, S, mut ui.View<Msg>| -> (),
     update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
 ) -> bool from {} needs { ui.WindowHost } {
+    r.next_prepared(
+        mut state,
+        { s, mut sh => shell(s, mut sh) },
+        { mut _, mut _ => },
+        { win, s, mut v => draw(win, s, mut v) },
+        { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+    )
+}
+
+/// Calls prepare after opening native windows and before the first layout and
+/// reveal. This lets a client restore placement, UI scale and native font features
+/// without an initial submit at the wrong size or a second window-opening turn.
+@inline
+pub fn Runner.next_prepared<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Clone + std.Storable>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    mut state: S,
+    shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
+    prepare: |mut S, mut ui.app.Runner<WinId, Msg>| -> (),
+    draw: |WinId, S, mut ui.View<Msg>| -> (),
+    update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+) -> bool from {} needs { ui.WindowHost } {
     if r.should_exit() { return false }
     let clean = false
     defer { if !clean { r.abort_turn() } }
@@ -2594,7 +2623,9 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
             if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
             shell(state, mut r.sh)
             if mode == 1u8 {
+                let seq = r.next_win_seq
                 r.reconcile_windows()
+                if seq != r.next_win_seq { prepare(mut state, mut r) }
                 pump = r.begin_pre_shell()
             } else if mode == 3u8 {
                 pump = r.finish_shell_change(probe_slot, probe_info)

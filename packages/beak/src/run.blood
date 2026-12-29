@@ -127,10 +127,8 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
                 w.step(win, mut benches, mut cmds) { mut s, mut tx => s.look_outside(); s.read_notes(); s.read_reviewed(); s.fold_reviewed(); s.refresh_start(mut tx) }
             }
             w.app.each(win) { mut s => s.dense = info.scale; s.terminals.window_focused(info.focused) }
-            // The very first size is in screen points. The host applies
-            // the UI scale in dress and sends logical sizes from then on.
-            let scale = if w.host(win) == 0 { w.zoom.to_f32() / 1000.0 } else { 1.0 }
-            w.step(win, mut benches, mut cmds) { mut s, mut tx => s.dispatch(.Size { w: info.w / scale, h: info.h / scale }, mut tx) }
+            // The host has the saved scale before it reports its first size.
+            w.step(win, mut benches, mut cmds) { mut s, mut tx => s.dispatch(.Size { w: info.w, h: info.h }, mut tx) }
         }
         .Close => w.step(win, mut benches, mut cmds) { mut s, mut tx => s.close_window(mut tx) }
         .Quit => {
@@ -496,23 +494,30 @@ priv fn Window.spot_at(s: Window, x: f32, y: f32, host: u64) -> Option<Spot> nee
 
 /// Sets up windows that are new and brings all in line with the zoom. Says whether any has to be
 /// drawn again.
-pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>) -> bool needs { Around } {
+pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>, opening: bool = false) -> bool needs { Around } {
     let again = false
     w.ready.retain { one => w.app.at(one.0) is .Some(_) }
-    let first = w.ready.is_empty()
+    if !opening {
+        for win in w.opening {
+            let host = w.host(win)
+            if host == 0 { continue }
+            if win == w.front() { mac.offer_opened(host) }
+            if w.script.due() is .Some(_) { mac.step_back(host, w.script.lines[0] == "show") }
+        }
+        w.opening.clear()
+    }
     let restyled = w.restyle
     for win in w.app.windows.map({ s => s.key }) {
         if !r.is_open(win) { continue }
         let host = r.window_handle(win)
         let known = w.ready.any { one => one.0 == win }
+        if opening && known { continue }
         if !known {
             mac.dress(host)
-            if win == w.front() { mac.offer_opened(host) }
-            if w.script.due() is .Some(_) { mac.step_back(host, w.script.lines[0] == "show") }
-            if first { w.menu_state = .None; w.restyle = true }
+            w.opening.push(win)
+            if w.ready.is_empty() { w.menu_state = .None; w.restyle = true }
             w.tell_updates()
             w.ready.push((win, host))
-            if w.app.at(win) is .Some(at) && w.app.windows[at].keeping.frame is .Some(f) { mac.place(host, placement_of(f)) }
         }
         let menu = (w.daily, w.updates.phase is .Ready)
         if w.menu_state != .Some(menu) { put_menus(menu.0, menu.1); w.menu_state = .Some(menu) }
@@ -539,10 +544,26 @@ pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>) -> bool needs {
             let s = w.app.windows[at]
             if s.host != host || s.code != w.code { again = true }
         }
-        if !known { if mac.placement(host) is .Some(p) { w.app.each(win) { mut s => s.dense = p.scale.to_f32() } } }
+        if !known && w.app.at(win) is .Some(at) && w.app.windows[at].keeping.frame is .Some(f) { mac.place(host, placement_of(f)) }
         let zoom = w.zoom.to_f32() / 1000.0
+        if !known && mac.placement(host) is .Some(p) {
+            // Match the native resize event's sixteenths of a logical point.
+            let width = (p.frame.w.to_f32() / zoom * 16.0).round() / 16.0
+            let height = (p.frame.h.to_f32() / zoom * 16.0).round() / 16.0
+            r.opening_viewport(win, width, height)
+            w.app.each(win) { mut s => s.w = width; s.h = height; s.dense = p.scale.to_f32() }
+        }
         let code = w.code
         let face: view str = w.settings.font
+        if opening {
+            w.app.each(win) { mut s =>
+                s.host = host
+                s.pixels = s.dense * zoom
+                s.code_face = face.to_owned()
+                s.code = code
+            }
+            continue
+        }
         w.app.each(win) { mut s =>
             let pixels = s.dense * zoom
             let refit = !known || restyled || s.host != host || s.code != code || s.pixels != pixels || s.code_face != face
@@ -575,6 +596,6 @@ pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>) -> bool needs {
             }
         }
     }
-    w.zoomed = w.zoom
+    if !opening { w.zoomed = w.zoom }
     again
 }

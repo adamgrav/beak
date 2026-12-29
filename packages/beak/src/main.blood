@@ -11,9 +11,10 @@ fn interface(mut w: World, mut benches: Benches) needs { std.sys.Stdio, Around, 
     r.font(kit.FACE_BOLD_ITALIC, ".AppleSystemUIFontEmphasizedItalic", 0)
     benches.follow(w.app)
     let told = false
-    while r.next(
+    while r.next_prepared(
         mut w,
         { w, mut sh => w.shell(mut sh) },
+        { mut w, mut windows => let _ = w.dress(mut windows, true) },
         { win, w, mut v => w.draw(win, mut v) },
         { mut w, move msg, mut cmds => w.update(mut benches, move msg, mut cmds) },
     ) {
@@ -48,11 +49,14 @@ fn asked_for(exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Brings back the windows of the last run, and `folder` with them. The window in use is the last.
-fn World.open_first(mut w: World, mut benches: Benches, folder: Option<str>) needs { Around } {
+fn open_first(seed: u64, dirs: Dirs, folder: Option<str>) -> (App, Vec<repo.Keeper>) needs { Machine } {
+    let app = App.new(seed)
+    app.dirs = dirs.clone()
+    let keepers = Vec.new_linear<repo.Keeper>()
     let found: Vec<repo.Ended> = []
     // Without this, windows are not kept, and quitting asks about unsaved text.
-    if w.home is .Some(home) && move (try repo.Keeper.begin(home.state)) is .Ok((keeper, ended)) {
-        benches.keeper.push_linear(move keeper)
+    if dirs.state is .Some(state) && move (try repo.Keeper.begin(state)) is .Ok((keeper, ended)) {
+        keepers.push_linear(move keeper)
         found = ended
     }
     let useful: Vec<repo.Ended> = []
@@ -69,20 +73,21 @@ fn World.open_first(mut w: World, mut benches: Benches, folder: Option<str>) nee
     let last: Option<repo.Ended> = if first is .Some(i) { useful.try_remove(i) } else { .None }
     let small: Vec<repo.Ended> = []
     // Small ones are opened once those that they belong to are there.
-    useful.drain_with { move f => if f.kept.is_small() { small.push(f) } else { w.open_again(benches, f) } }
+    useful.drain_with { move f => if f.kept.is_small() { small.push(f) } else { app.open_again(keepers, f) } }
     let main = last is .Some(_)
     let later: Vec<repo.Ended> = []
     if move last is .Some(f) { later.push(f) }
-    if main { small.append_move(later); small.drain_with { move f => w.open_again(benches, f) } } else {
-        small.drain_with { move f => w.open_again(benches, f) }
-        let _ = w.app.open(folder, .None)
+    if main { small.append_move(later); small.drain_with { move f => app.open_again(keepers, f) } } else {
+        small.drain_with { move f => app.open_again(keepers, f) }
+        let _ = app.open(folder, .None)
     }
+    (move app, move keepers)
 }
 
-priv fn World.open_again(mut w: World, benches: Benches, move f: repo.Ended) needs { Around } {
+priv fn App.open_again(mut app: App, keepers: Vec<repo.Keeper>, move f: repo.Ended) needs { Machine } {
     // Its number is the one that the window is about to get.
-    let kept = benches.keeper[0].claim(f, "window-${w.app.keys + 1}")
-    let _ = w.app.open(kept.folder(), .None, .Some(kept))
+    let kept = keepers[0].claim(f, "window-${app.keys + 1}")
+    let _ = app.open(kept.folder(), .None, .Some(kept))
 }
 
 /// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.
@@ -105,7 +110,16 @@ pub fn start(move script: Script, feed: Option<str> = .None, shell: Option<str> 
         .Ok(benches) => {
             w.wake = benches.wake.fd
             w.shells = benches.shells.fd()
-            w.open_first(mut benches, asked_for(exe))
+            let seed = w.app.next
+            let dirs = w.app.dirs.clone()
+            let folder = asked_for(exe)
+            let (app, keepers) = scope {
+                let initial = fork { open_first(seed, dirs, folder) }
+                mac.start_app()
+                initial.join_ok()
+            }
+            w.app = move app
+            keepers.drain_with { move k => benches.keeper.push_linear(move k) }
             w.read_settings()
             if w.home is .Some(home) && repo.take_updated(home, repo.APP_VERSION) {
                 w.updates.phase = .Updated
