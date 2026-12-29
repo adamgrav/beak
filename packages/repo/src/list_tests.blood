@@ -1,0 +1,93 @@
+namespace repo
+
+test "lists an ordinary folder" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("list-folder")?
+        defer remove_folder(dir)
+        for name in ["z", "b/c/d", "b/a", ".DS_Store", ".git/HEAD"] { put("$dir/$name", "x")? }
+        std.sys.Fs.make_dir_all("$dir/empty/too")?
+        let got = list(dir, false)?
+        assert got.files == ["b/a", "b/c/d", "z"]
+        assert got.folders == ["b", "b/c", "empty", "empty/too"]
+        assert got.ignored.files.is_empty() && got.ignored.folders.is_empty()
+        assert files(dir, false)? == ["b/a", "b/c/d", "z"]
+    }
+}
+
+test "lists nested untracked and empty folders without ignored ones" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("list-empty")?
+        defer remove_folder(dir)
+        for folder in ["tracked/empty", "new/empty/deep", "new/out/deep", "out/deep", "other"] {
+            std.sys.Fs.make_dir_all("$dir/$folder")?
+        }
+        git_run(dir, ["init", "-q"])?
+        git_run("$dir/other", ["init", "-q"])?
+        put("$dir/.gitignore", "out/\n")?
+        put("$dir/tracked/file", "x")?
+        put("$dir/new/file", "x")?
+        git_run(dir, ["add", "tracked"])?
+        let got = list(dir, true)?
+        assert got.folders == ["new", "new/empty", "new/empty/deep", "tracked/empty"]
+        assert got.ignored.files.is_empty()
+        assert got.ignored.folders == ["new/out", "out"]
+    }
+}
+
+test "lists ignored files apart from ignored folders" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("list-ignored")?
+        defer remove_folder(dir)
+        for folder in ["out/deep", "only/here", "tracked"] {
+            std.sys.Fs.make_dir_all("$dir/$folder")?
+        }
+        for file in [
+            "out/a", "out/deep/b", "only/here/.env", "tracked/.env", "tracked/file", ".DS_Store",
+        ] {
+            put("$dir/$file", "x")?
+        }
+        put("$dir/.gitignore", "out/\n.env\n.DS_Store\n")?
+        git_run(dir, ["init", "-q"])?
+        git_run(dir, ["add", "."])?
+        let got = list(dir, true)?
+        assert got.files == [".gitignore", "tracked/file"]
+        // `only` is not ignored itself.
+        assert got.folders == ["only", "only/here"]
+        assert got.ignored.files == ["only/here/.env", "tracked/.env"]
+        assert got.ignored.folders == ["out"]
+        put("$dir/out/.DS_Store", "x")?
+        let inside = look_in(dir, "out")?
+        assert inside.folders == ["out/deep"] && inside.files == ["out/a"]
+    }
+}
+
+test "lists folders whose tracked files are gone" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("list-emptied")?
+        defer remove_folder(dir)
+        for folder in ["docs", "a/b", "removed", "linked", "elsewhere"] {
+            std.sys.Fs.make_dir_all("$dir/$folder")?
+            put("$dir/$folder/file", "x")?
+        }
+        git_run(dir, ["init", "-q"])?
+        git_run(dir, ["add", "."])?
+        for folder in ["docs", "a/b"] { std.sys.Fs.remove("$dir/$folder/file")? }
+        remove_folder("$dir/removed")
+        remove_folder("$dir/linked")
+        std.sys.Fs.make_dir_all("$dir/target")?
+        std.sys.Fs.symlink("target", "$dir/linked")?
+        let before = list(dir, true)?
+        assert before.files.contains("elsewhere/file")
+        assert !before.files.contains("docs/file")
+        assert !before.files.contains("a/b/file")
+        assert !before.files.contains("removed/file") && !before.files.contains("linked/file")
+        assert before.folders == ["a", "a/b", "docs", "target"]
+        git_run(dir, ["add", "-A"])?
+        let staged = list(dir, true)?
+        assert staged.folders == before.folders
+    }
+}
