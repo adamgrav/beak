@@ -1,0 +1,198 @@
+namespace repo
+
+/// Commits a file with its text in a repository.
+priv fn merge_commit(
+    dir: str, name: str, text: str, message: str,
+) needs { std.sys.Fs, std.sys.Process, Shell } fails { Fault } {
+    put("$dir/$name", text)?
+    git_run(dir, ["add", "-A"])?
+    git_run(dir, ["commit", "-qm", message.clone()])?
+}
+
+/// Runs a Git command that is expected to stop.
+priv fn merge_stop(dir: str, args: [str]) needs { std.sys.Process, Shell } fails { Fault } {
+    if (try git_run(dir, args)) is .Ok(_) { fail Fault.new("git went through") }
+}
+
+/// Two branches that wrote the same file.
+priv fn merge_parted(
+    name: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random, Shell } fails { Fault } {
+    let dir = temp_folder(name)?
+    git_run(dir, ["init", "-q", "-b", "trunk"])?
+    merge_commit(dir, "a", "start\n", "start")?
+    git_run(dir, ["checkout", "-qb", "side"])?
+    merge_commit(dir, "a", "theirs\n", "theirs")?
+    git_run(dir, ["checkout", "-q", "trunk"])?
+    merge_commit(dir, "a", "ours\n", "ours")?
+    dir
+}
+
+/// What it is in the middle of, and the files in conflict.
+priv fn merge_state(dir: str) -> (Option<Doing>, Vec<str>) needs { Machine } fails { Fault } {
+    let left: Vec<str> = []
+    let snap = snapshot(dir, .Stages)?
+    for c in snap.changes {
+        if c.status is .Conflicted { left.push(c.path.clone()) }
+    }
+    (snap.doing, left)
+}
+
+test "names what Git is doing" {
+    for (value, name) in [
+        (Doing.Merge, "Merge"),
+        (Doing.Rebase, "Rebase"),
+        (Doing.CherryPick, "Cherry-Pick"),
+        (Doing.Revert, "Revert"),
+    ] {
+        assert value.name() == name
+    }
+}
+
+test "goes on and back whatever it is" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = merge_parted("doing")?
+        defer remove_folder(dir)
+        git_run(dir, ["config", "core.editor", "false"])?
+        let initial = merge_state(dir)?
+        assert initial.0 is .None && initial.1.is_empty()
+        for doing in [Doing.Merge, Doing.Rebase, Doing.CherryPick, Doing.Revert] {
+            let args: Vec<str> = match doing {
+                .Merge => ["merge", "side"].to_vec()
+                .Rebase => ["rebase", "side"].to_vec()
+                .CherryPick => ["cherry-pick", "side"].to_vec()
+                .Revert => ["revert", "--no-edit", "side"].to_vec()
+            }
+            git_run(dir, ["tag", "-f", "before"])?
+            merge_stop(dir, args)?
+            let state = merge_state(dir)?
+            assert state.0 == .Some(doing)
+            assert state.1 == ["a"]
+            // Not while something is left.
+            go_on(dir, doing)?
+            let state = merge_state(dir)?
+            assert state.0 == .Some(doing)
+            assert state.1 == ["a"]
+            abort(dir, doing)?
+            let state = merge_state(dir)?
+            assert state.0 is .None && state.1.is_empty()
+            assert text_at("$dir/a")? == "ours\n"
+
+            merge_stop(dir, args)?
+            put("$dir/a", "both\n")?
+            stage(dir, ["a"])?
+            let state = merge_state(dir)?
+            assert state.0 == .Some(doing) && state.1.is_empty()
+            go_on(dir, doing)?
+            let state = merge_state(dir)?
+            assert state.0 is .None && state.1.is_empty()
+            assert text_at("$dir/a")? == "both\n"
+            git_run(dir, ["reset", "-q", "--hard", "before"])?
+        }
+    }
+}
+
+test "an am is not a rebase" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("am")?
+        defer remove_folder(base)
+        let dir = "$base/repo"
+        std.sys.Fs.make_dir_all(dir)?
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        merge_commit(dir, "a", "start\n", "start")?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        merge_commit(dir, "a", "theirs\n", "side")?
+        let patch = output(dir, ["format-patch", "-1", "--stdout"])?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        merge_commit(dir, "a", "ours\n", "ours")?
+        put_bytes("$base/fix.patch", patch.view_of())?
+        merge_stop(dir, ["am", "$base/fix.patch"])?
+        assert is_folder("$dir/.git/rebase-apply")
+        assert doing(dir) is .None
+    }
+}
+
+test "a rebase may stop again" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = merge_parted("rebase")?
+        defer remove_folder(dir)
+        merge_commit(dir, "a", "ours too\n", "ours too")?
+        merge_stop(dir, ["rebase", "side"])?
+        put("$dir/a", "one\n")?
+        git_run(dir, ["add", "a"])?
+        go_on(dir, Doing.Rebase)?
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.Rebase)
+        assert state.1 == ["a"]
+    }
+}
+
+test "takes one side of a whole file" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("take")?
+        defer remove_folder(base)
+        for ours in [true, false] {
+            let dir = if ours { "$base/ours" } else { "$base/theirs" }
+            std.sys.Fs.make_dir_all(dir)?
+            git_run(dir, ["init", "-q", "-b", "trunk"])?
+            merge_commit(dir, "bytes", "start\n", "bytes")?
+            merge_commit(dir, "ours", "start\n", "ours")?
+            merge_commit(dir, "theirs", "start\n", "theirs")?
+            git_run(dir, ["checkout", "-qb", "side"])?
+            put_bytes("$dir/bytes", [0xff, 1])?
+            git_run(dir, ["rm", "-q", "ours"])?
+            merge_commit(dir, "theirs", "theirs\n", "theirs")?
+            git_run(dir, ["checkout", "-q", "trunk"])?
+            put_bytes("$dir/bytes", [0xff, 2])?
+            git_run(dir, ["rm", "-q", "theirs"])?
+            merge_commit(dir, "ours", "ours\n", "ours")?
+            merge_stop(dir, ["merge", "side"])?
+            let state = merge_state(dir)?
+            assert state.0 == .Some(Doing.Merge)
+            assert state.1 == ["bytes", "ours", "theirs"]
+
+            take(dir, "bytes", ours)?
+            take(dir, "ours", ours)?
+            take(dir, "theirs", ours)?
+            let state = merge_state(dir)?
+            assert state.0 == .Some(Doing.Merge)
+            assert state.1.is_empty()
+            let bytes = std.sys.Fs.read("$dir/bytes")?
+            if ours {
+                assert std.bytes.eq(bytes.view_of(), [0xff, 2])
+            } else {
+                assert std.bytes.eq(bytes.view_of(), [0xff, 1])
+            }
+            assert is_there("$dir/ours") == ours
+            assert is_there("$dir/theirs") != ours
+            // It is settled by now.
+            assert (try take(dir, "bytes", ours)) is .Err(_)
+        }
+    }
+}
+
+test "knows it in a linked worktree" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("linked")?
+        defer remove_folder(base)
+        let dir = "$base/main"
+        std.sys.Fs.make_dir_all(dir)?
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        merge_commit(dir, "a", "start\n", "start")?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        merge_commit(dir, "a", "theirs\n", "theirs")?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        merge_commit(dir, "a", "ours\n", "ours")?
+        let other = "$base/other"
+        git_run(dir, ["worktree", "add", "-q", other.clone(), "side"])?
+        assert text_at("$other/.git")?.starts_with("gitdir: ")
+        merge_stop(other, ["merge", "trunk"])?
+        assert doing(other) == .Some(Doing.Merge)
+        assert doing(dir) is .None
+    }
+}

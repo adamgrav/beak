@@ -1,0 +1,110 @@
+/// What Git stopped in the middle of, usually because of conflicts.
+namespace repo
+
+/// What waits to be finished or called off.
+@derive(Copy, Eq, Show)
+pub enum Doing {
+    Merge
+    Rebase
+    CherryPick
+    Revert
+}
+
+/// What Git calls it.
+priv fn doing_command(d: Doing) -> str {
+    match d {
+        .Merge => "merge"
+        .Rebase => "rebase"
+        .CherryPick => "cherry-pick"
+        .Revert => "revert"
+    }
+}
+
+pub fn Doing.name(d: Doing) -> str {
+    match d {
+        .Merge => "Merge"
+        .Rebase => "Rebase"
+        .CherryPick => "Cherry-Pick"
+        .Revert => "Revert"
+    }
+}
+
+/// Git's own folder for the working tree at `root`.
+priv fn git_dir(root: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.join(root, ".git")
+    if is_folder(dir) { return .Some(dir) }
+    // A linked worktree or a submodule has a file that says where it is.
+    let said = std.sys.Fs.read_text(dir) ?? return .None
+    let .Some(rest) = after(said, "gitdir: ") else { return .None }
+    .Some(std.path.join(root, std.text.trim_end(rest)))
+}
+
+/// What Git is in the middle of in the repository at `root`.
+pub fn doing(root: str) -> Option<Doing> needs { std.sys.Fs } {
+    let .Some(dir) = git_dir(root) else { return .None }
+    // While it applies commits, a rebase has marks of the others too. Applying patches that came by
+    // mail looks like one, but is not.
+    if is_there(std.path.join(dir, "rebase-merge")) || is_there(std.path.join(dir, "rebase-apply/rebasing")) {
+        .Some(.Rebase)
+    } else if is_there(std.path.join(dir, "MERGE_HEAD")) {
+        .Some(.Merge)
+    } else if is_there(std.path.join(dir, "CHERRY_PICK_HEAD")) {
+        .Some(.CherryPick)
+    } else if is_there(std.path.join(dir, "REVERT_HEAD")) {
+        .Some(.Revert)
+    } else {
+        .None
+    }
+}
+
+/// The versions that Git has of the file at `path` while it is in conflict: 1 is what both came
+/// from, 2 is ours and 3 is theirs.
+priv fn versions(root: str, path: str) -> Vec<u8> needs { std.sys.Process, Shell } fails { Fault } {
+    let listed = lossy(answer(writing(root, ["ls-files", "-u", "-z", "--", path.clone()]), "")?)
+    let found: Vec<u8> = Vec.new()
+    for entry in listed.split_views("\0") {
+        let .Some(tab) = std.bytes.find_byte_opt(entry, '\t') else { continue }
+        if entry[tab + 1..] != path { continue }
+        let about = entry[0..tab]
+        if !about.is_empty() { found.push(about.byte(about.len - 1)) }
+    }
+    found
+}
+
+/// Settles the conflict in the file at `path` with one side's version of all of it, or without the
+/// file if that side has none.
+pub fn take(root: str, path: str, ours: bool) needs { std.sys.Process, Shell } fails { Fault } {
+    let found = versions(root, path)?
+    if found.is_empty() { fail Fault.changed_meanwhile() }
+    let stage: u8 = if ours { '2' } else { '3' }
+    let side = if ours { "--ours" } else { "--theirs" }
+    if found.contains(stage) {
+        tell(root, ["checkout", "-q", side.clone(), "--", path.clone()], "")?
+        tell(root, ["add", "-A", "--", path.clone()], "")?
+    } else {
+        tell(root, ["rm", "-q", "-f", "--", path.clone()], "")?
+    }
+}
+
+/// Finishes it, with the message that Git has for the commit. A rebase may stop at conflicts again.
+pub fn go_on(root: str, doing: Doing) needs { std.sys.Process, Shell } fails { Fault } {
+    let go = writing(root, [doing_command(doing), "--continue"])
+    // It would open one for the message.
+    let vars = with_var(Shell.full(), "GIT_TERMINAL_PROMPT", "0")
+    go.env = .Some(with_var(move vars, "GIT_EDITOR", "true"))
+    let failed: Option<Fault> = try {
+        let _ = answer(go, "")?
+        Option.None
+    } catch { e => .Some(e) }
+    let .Some(e) = failed else { return }
+    let left: Vec<u8> = try {
+        answer(writing(root, ["ls-files", "-u"]), "")?
+    } catch { Fault { .. } => Vec.new() }
+    if !left.is_empty() { return }
+    fail e
+}
+
+/// Goes back to how things were before.
+pub fn abort(root: str, doing: Doing) needs { std.sys.Process, Shell } fails { Fault } {
+    tell(root, [doing_command(doing), "--abort"], "")?
+}
