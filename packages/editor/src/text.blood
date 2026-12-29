@@ -25,8 +25,17 @@ pub struct Text {
 priv const PIECE: u64 = 4096
 priv const NEWLINE: u8 = 10
 
+/// A copy of `text` that keeps no more room than it needs. Long strings made by `clone` or
+/// `with_capacity` keep the next power of two; a Builder keeps the room asked for.
+priv fn copy(text: view str) -> str {
+    if text.len <= PIECE { return text.to_owned() }
+    let out = std.text.Builder.with_capacity(text.len)
+    out.push_str(text)
+    out.finish()
+}
+
 priv fn starts_in(text: str) -> Vec<u16> {
-    let out: Vec<u16> = []
+    let out: Vec<u16> = Vec.with_capacity(std.text.count(text, "\n"))
     let at: u64 = 0
     loop {
         at = std.text.find_byte_in(text, at, text.len, NEWLINE)
@@ -80,10 +89,10 @@ priv fn cut(text: str, mut out: Vec<Piece>) {
             if far >= text.len { break }
             end = far + 1 - at
         }
-        out.push(Piece.of(text[at..at + end].clone()))
+        out.push(Piece.of(copy(text[at..at + end])))
         at += end
     }
-    if at < text.len || at == 0 { out.push(Piece.of(text[at..].clone())) }
+    if at < text.len || at == 0 { out.push(Piece.of(copy(text[at..]))) }
 }
 
 /// How many lines end in `p`.
@@ -114,6 +123,8 @@ priv fn Text.count_from(mut t: Text, from: u64) {
     let line: u64 = if from == 0 { 0 } else { t.line[from] }
     t.at.truncate(from)
     t.line.truncate(from)
+    t.at.reserve(t.pieces.len() + 1 - from)
+    t.line.reserve(t.pieces.len() + 1 - from)
     for i in from..t.pieces.len() {
         t.at.push(at)
         t.line.push(line)
@@ -203,14 +214,15 @@ pub fn Text.floor(t: Text, at: u64) -> u64 {
 /// A copy of what is between two places.
 pub fn Text.slice(t: Text, from: u64, to: u64) -> str requires from <= to && to <= t.len() {
     let first = t.piece_of(from)
-    if to <= t.at[first + 1] { return t.pieces[first].text[from - t.at[first]..to - t.at[first]].clone() }
-    let out = std.text.with_capacity(to - from)
+    if to <= t.at[first + 1] { return copy(t.pieces[first].text[from - t.at[first]..to - t.at[first]]) }
+    let out = std.text.Builder.with_capacity(to - from)
     for i in first..t.pieces.len() {
         if t.at[i] >= to { break }
         let start = if i == first { from - t.at[i] } else { 0 }
-        out.push(t.pieces[i].text[start..std.num.min(t.pieces[i].text.len, to - t.at[i])])
+        let part: view str = t.pieces[i].text[start..std.num.min(t.pieces[i].text.len, to - t.at[i])]
+        out.push_str(part)
     }
-    out
+    out.finish()
 }
 
 /// A copy of all of it.
@@ -258,11 +270,16 @@ pub fn Text.replace(mut t: Text, from: u64, to: u64, with: str) requires from <=
         last += 1
         len += t.pieces[last].text.len
     }
-    let whole = std.text.with_capacity(len)
-    whole.push(t.pieces[first].text[..head])
-    whole.push(with)
-    whole.push(t.pieces[ends].text[tail..])
-    if last > ends { whole.push(t.pieces[last].text) }
+    let whole = {
+        let grown = std.text.Builder.with_capacity(len)
+        let before: view str = t.pieces[first].text[..head]
+        let after: view str = t.pieces[ends].text[tail..]
+        grown.push_str(before)
+        grown.push_str(with)
+        grown.push_str(after)
+        if last > ends { grown.push_str(t.pieces[last].text) }
+        grown.finish()
+    }
 
     let ends_text = last + 1 == t.pieces.len()
     let old_peak = most_of(t.pieces, first, last + 1)
