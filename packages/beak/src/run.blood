@@ -63,6 +63,14 @@ priv fn Benches.forget(mut b: Benches, win: u32, of: Matter) {
     if b.errands.find_index({ e => e.win == win && e.of == of }) is .Some(i) { if move b.errands.try_remove(i) is .Some(one) { one.end() } }
 }
 
+priv fn Benches.forget_window(mut b: Benches, win: u32) {
+    let i = b.errands.len()
+    while i > 0 {
+        i -= 1
+        if b.errands[i].win == win && move b.errands.try_remove(i) is .Some(one) { one.end() }
+    }
+}
+
 /// The next answer that has come, and ends what has no more to say.
 priv fn Benches.reply(mut b: Benches) -> Option<(u32, Matter, repo.Reply<Diff>)> {
     let i: u64 = 0
@@ -106,7 +114,12 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
         }
         .Hot { id } => w.hot(win, id, mut benches, mut cmds)
         .Resized { info } => {
-            if info.focused && w.front() != win {
+            let gained = false
+            w.app.each(win) { mut s =>
+                gained = info.focused && !s.key_window
+                s.key_window = info.focused
+            }
+            if gained {
                 w.app.used(win)
                 let used = repo.now_ms()
                 w.app.each(win) { mut s => s.keeping.used = used }
@@ -123,15 +136,25 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
             let i: u64 = 0
             while i < benches.all.len() {
                 let win = benches.all[i].win
-                let answers: Vec<repo.Answer<Diff>> = []
-                while benches.all[i].worker.answer() is .Some(a) { answers.push(a) }
+                let root = benches.all[i].root.clone()
+                // Finishing an operation can close a window or switch folders.
+                // Discard the rest of that worker with it, including queued failures.
+                while w.app.at(win) is .Some(at) && w.app.windows[at].edits.root == root {
+                    let answer = benches.all[i].worker.answer()
+                    if answer is .None { break }
+                    w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                        if std.mem.take(mut answer) is .Some(a) { s.answered(move a, mut tx) }
+                    }
+                }
                 i += 1
-                for a in answers { w.step(win, mut benches, mut cmds) { mut s, mut tx => s.answered(a.clone(), mut tx) } }
             }
             w.take_pictures(benches.easel)
             while move benches.reply() is .Some((win, of, r)) {
                 if r is .Update { step } { w.updated(step); continue }
-                w.step(win, mut benches, mut cmds) { mut s, mut tx => s.replied(of, r.clone(), mut tx) }
+                let reply: Option<repo.Reply<Diff>> = .Some(r)
+                w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                    if std.mem.take(mut reply) is .Some(a) { s.replied(of, move a, mut tx) }
+                }
             }
         }
         .Shells => {
@@ -311,7 +334,10 @@ priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Bench
                 }
             }
             .Stay => w.stays()
-            .Forget => if !benches.keeper.is_empty() { let gone = repo.Keeping.new("window-$win"); gone.no_more(benches.keeper[0]) }
+            .Forget => {
+                benches.forget_window(win)
+                if !benches.keeper.is_empty() { let gone = repo.Keeping.new("window-$win"); gone.no_more(benches.keeper[0]) }
+            }
             .Update { what } => w.on_updating(win, what, mut benches, mut cmds)
             .ReadSettings => w.read_settings()
             .Run { op } => if benches.of(win) is .Some(i) { benches.all[i].worker.run(op) }

@@ -77,3 +77,38 @@ test "terminal consent precedes unsaved edits and is scoped to the requested clo
         assert tx.wishes.any { w => w is .AgreeEnd { quitting: true } }
     }
 }
+
+test "the toolbar stop cancels a stale close question rather than closing after Git stops" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.give_up(.CloseWindow, mut tx)
+        s.now = 2_000_000_000
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .CloseWindow })
+        s.source_press(.StopGit, mut tx)
+        assert s.edits.ask is .None && s.leaving is .None
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .Some(repo.STOPPED) }, mut tx)
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "a queued snapshot from the previous folder cannot replace the new tree" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = folder("abandoned-listing", ["old"])
+        let new = folder("active-listing", ["new"])
+        defer { let _ = try std.sys.Fs.remove_tree(old); let _ = try std.sys.Fs.remove_tree(new) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(old.clone()), mut tx)
+        s.run(.Stage { paths: ["old"] }, mut tx)
+        s.give_up(.Folder { path: new.clone() }, mut tx)
+        assert s.edits.root == old && s.leaving is .Some(.Folder { .. })
+        s.answered(.Done { op: .Stage { paths: ["old"] }, failed: .None }, mut tx)
+        assert s.edits.root == new && s.paths == ["new"]
+        let fresh: repo.Fresh<Diff> = repo.Fresh { snapshot: repo.Snapshot { name: "old", root: old.clone(), git: true }, diffs: [], listing: repo.Listing { files: ["old"] }, log: [] }
+        s.answered(.Fresh { fresh }, mut tx)
+        assert s.edits.root == new && s.paths == ["new"] && s.loading
+        assert !s.explorer.contains("old")
+    }
+}

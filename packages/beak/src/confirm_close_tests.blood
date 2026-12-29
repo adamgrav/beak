@@ -1,0 +1,166 @@
+/// Closing and quitting with unsaved text, busy Git, and retried questions.
+namespace beak
+
+test "closing a dirty window can be cancelled and retried to discard the draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-confirm-close-discard", ["a"])
+        std.sys.Fs.write_atomic("$root/a", "base\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("draft base\n")
+
+        s.close_window(mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        assert s.edits.unsaved() == ["a"]
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+
+        s.answer(.Cancel, mut tx)
+        assert s.edits.ask is .None && s.edits.draft("a") == .Some("draft base\n")
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+
+        s.close_window(mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        s.answer(.Discard, mut tx)
+        assert s.edits.ask is .None && !s.edits.is_unsaved("a")
+        assert tx.wishes.any { w => w is .CloseWindow }
+        let saved = read(root, "a")?
+        assert saved.text == "base\n"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a failed save during close keeps the draft for a retried save" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-confirm-close-save-retry", ["a"])
+        std.sys.Fs.write_atomic("$root/a", "base\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+
+        // Saving cannot replace a directory with the file's name.
+        let _ = try std.sys.Fs.remove("$root/a")
+        let _ = try std.sys.Fs.make_dir_all("$root/a")
+        s.close_window(mut tx)
+        s.answer(.Save, mut tx)
+        assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Couldn’t save"
+        assert s.edits.draft("a") == .Some("draft base\n")
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+        s.answer(.Fine, mut tx)
+        assert s.edits.ask is .None && s.edits.draft("a") == .Some("draft base\n")
+
+        let _ = try std.sys.Fs.remove_tree("$root/a")
+        let _ = try std.sys.Fs.write_atomic("$root/a", "base\n")
+        tx.wishes.clear()
+        s.close_window(mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        s.answer(.Save, mut tx)
+        assert s.edits.ask is .None && !s.edits.is_unsaved("a")
+        assert tx.wishes.any { w => w is .CloseWindow }
+        let saved = read(root, "a")?
+        assert saved.text == "draft base\n"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "discarding for close asks again when another tab arrives with unsaved text" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-confirm-close-late-draft", ["a", "b"])
+        std.sys.Fs.write_atomic("$root/a", "base\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.close_window(mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+
+        // A small window gives back a tab with unsaved text while the question is open.
+        let taken = Taken {
+            tab: Buffer.new(tx.number(), "b", "new b", .None, false)
+            disk: "base b"
+            unsaved: .Some("new b")
+        }
+        s.on_note(.Take { tabs: [taken], current: .Some("b") }, mut tx)
+        assert s.edits.unsaved() == ["a", "b"]
+
+        s.answer(.Discard, mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        assert s.edits.unsaved() == ["a", "b"]
+        assert s.edits.draft("a") == .Some("draft base\n")
+        assert s.edits.draft("b") == .Some("new b")
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+
+        s.answer(.Discard, mut tx)
+        assert s.edits.ask is .None && !s.edits.is_unsaved("a") && !s.edits.is_unsaved("b")
+        assert tx.wishes.any { w => w is .CloseWindow }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "cancelling quit keeps dirty text and a retried save still quits" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-confirm-close-quit", ["a"])
+        std.sys.Fs.write_atomic("$root/a", "base\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+
+        let paths = s.edits.unsaved()
+        s.leave(paths, .Quit, mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .Quit, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.edits.ask is .None && s.edits.draft("a") == .Some("draft base\n")
+        assert tx.wishes.any({ w => w is .Stay }) && !tx.wishes.any({ w => w is .Quit })
+
+        tx.wishes.clear()
+        let retry = s.edits.unsaved()
+        s.leave(retry, .Quit, mut tx)
+        s.answer(.Save, mut tx)
+        assert s.edits.ask is .None && !s.edits.is_unsaved("a")
+        assert tx.wishes.any({ w => w is .Quit }) && !tx.wishes.any({ w => w is .Stay })
+        let saved = read(root, "a")?
+        assert saved.text == "draft base\n"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "closing with dirty text while Git is busy waits and can be cancelled" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-confirm-close-busy", ["a"])
+        std.sys.Fs.write_atomic("$root/a", "base\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.run(.Stage { paths: ["a"] }, mut tx)
+
+        s.close_window(mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        s.answer(.Discard, mut tx)
+        assert s.edits.draft("a") is .None && s.leaving is .Some(.CloseWindow)
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+
+        s.now = 2_000_000_000
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .CloseWindow })
+        s.answer(.Cancel, mut tx)
+        assert s.edits.ask is .None && s.leaving is .None
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+
+        s.close_window(mut tx)
+        assert s.edits.ask is .None && s.leaving is .Some(.CloseWindow)
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+        s.answered(.Done { op: .Stage { paths: ["a"] }, failed: .None }, mut tx)
+        assert !s.busy.any() && s.leaving is .None
+        assert tx.wishes.any { w => w is .CloseWindow }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
