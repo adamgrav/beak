@@ -48,13 +48,19 @@ priv fn same_line(a: Text, i: u32, b: Text, j: u32, a_open: bool, b_open: bool) 
 }
 
 priv fn FileDiff.compute(mut f: FileDiff, context: u32) {
-    let (old_n, new_n) = (f.old.len(), f.new.len())
-    let (old_open, new_open) = (f.old.ends_open(), f.new.ends_open())
+    let changes = changes_between(f.old, f.new)
+    if !changes.is_empty() { f.add_hunks(changes, context) }
+}
+
+/// The same line mapping is used when a refresh needs only a scroll target.
+priv fn changes_between(was: Text, now: Text) -> Vec<Change> {
+    let (old_n, new_n) = (was.len(), now.len())
+    let (old_open, new_open) = (was.ends_open(), now.ends_open())
     let from: u32 = 0
-    while from < old_n && from < new_n && same_line(f.old, from, f.new, from, old_open, new_open) { from += 1 }
-    if from == old_n && from == new_n { return }
+    while from < old_n && from < new_n && same_line(was, from, now, from, old_open, new_open) { from += 1 }
+    if from == old_n && from == new_n { return [] }
     let (old_to, new_to) = (old_n, new_n)
-    while old_to > from && new_to > from && same_line(f.old, old_to - 1, f.new, new_to - 1, old_open, new_open) {
+    while old_to > from && new_to > from && same_line(was, old_to - 1, now, new_to - 1, old_open, new_open) {
         old_to -= 1
         new_to -= 1
     }
@@ -62,7 +68,7 @@ priv fn FileDiff.compute(mut f: FileDiff, context: u32) {
     if from == old_to || from == new_to {
         changes.push(Change { old: from, old_to, new: from, new_to })
     } else {
-        let (a, b) = number_lines(f.old, f.new, from, old_to, new_to)
+        let (a, b) = number_lines(was, now, from, old_to, new_to)
         let gone: Vec<bool> = Vec.filled(a.len(), false)
         let come: Vec<bool> = Vec.filled(b.len(), false)
         mark_changes(a, b, mut gone, mut come)
@@ -79,7 +85,7 @@ priv fn FileDiff.compute(mut f: FileDiff, context: u32) {
             changes.push(Change { old, old_to: from + i.to_u32(), new, new_to: from + j.to_u32() })
         }
     }
-    f.add_hunks(changes, context)
+    changes
 }
 
 /// Gives equal lines the same number, over both sides.
@@ -170,17 +176,24 @@ priv fn FileDiff.add_changes(mut f: FileDiff, c: Change, mut s: WordScratch) {
     f.deletions += old_n
     f.additions += new_n
     let skip = best_offset(f.old, f.new, c, mut s)
+    c.each_part(skip, { part => f.add_chunk(part, mut s) })
+}
+
+/// Visit exactly the runs used for the side-by-side pairing. Unmatched lines
+/// may sit before or after a pair, including a pure insertion at the same line.
+priv fn Change.each_part(c: Change, skip: u32, emit: |Change|) {
+    let (old_n, new_n) = (c.old_to - c.old, c.new_to - c.new)
     let pairs = std.num.min(old_n, new_n)
     if skip == 0 {
-        f.add_chunk(c, mut s)
+        emit(c)
         return
     }
     // The lines before the pairs, the pairs, and those after them.
     let (a, b): (u32, u32) = if new_n > old_n { (0, skip) } else { (skip, 0) }
-    f.add_chunk(Change { old: c.old, old_to: c.old + a, new: c.new, new_to: c.new + b }, mut s)
-    f.add_chunk(Change { old: c.old + a, old_to: c.old + a + pairs, new: c.new + b, new_to: c.new + b + pairs }, mut s)
+    emit(Change { old: c.old, old_to: c.old + a, new: c.new, new_to: c.new + b })
+    emit(Change { old: c.old + a, old_to: c.old + a + pairs, new: c.new + b, new_to: c.new + b + pairs })
     let rest = Change { old: c.old + a + pairs, old_to: c.old_to, new: c.new + b + pairs, new_to: c.new_to }
-    if rest.old < rest.old_to || rest.new < rest.new_to { f.add_chunk(rest, mut s) }
+    if rest.old < rest.old_to || rest.new < rest.new_to { emit(rest) }
 }
 
 priv fn FileDiff.add_chunk(mut f: FileDiff, c: Change, mut s: WordScratch) {
@@ -188,4 +201,30 @@ priv fn FileDiff.add_chunk(mut f: FileDiff, c: Change, mut s: WordScratch) {
     let chunk = Chunk { old: c.old, old_n: c.old_to - c.old, new: c.new, new_n: c.new_to - c.new, changed: true, words }
     for k in 0..chunk.pairs() { f.words.push(diff_words(f.old.line(c.old + k), f.new.line(c.new + k), mut s)) }
     f.chunks.push(chunk)
+}
+
+/// Where line `n` of `was`, counted from 0, is in `now`. A line that was changed goes by its place
+/// among those that were.
+pub fn moved_line(was: Text, now: Text, n: u32) -> u32 {
+    if was.text == now.text || has_nul(was.text) || has_nul(now.text) { return n }
+    let changes = changes_between(was, now)
+    let to = n
+    for c in changes {
+        if c.old > n { break }
+        if n >= c.old_to {
+            to = c.new_to + (n - c.old_to)
+            continue
+        }
+        // Only this run can need word matching. The other lines need
+        // neither their widths nor a list of words that changed.
+        let scratch = word_scratch()
+        let skip = best_offset(was, now, c, mut scratch)
+        c.each_part(skip, { p =>
+            if p.old <= n && n < p.old_to {
+                to = p.new + std.num.min(n - p.old, std.num.max(p.new_to - p.new, 1) - 1)
+            }
+        })
+        break
+    }
+    to
 }
