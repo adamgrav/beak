@@ -1,0 +1,115 @@
+/// Actions over the visible part of a Markdown page. They share the parse and
+/// geometry of the painted controls, without capturing pointer input.
+namespace markdown
+
+@derive(Copy)
+pub enum PageControl { Task { i: u64 }, Link { i: u64 }, Copy { i: u64 } }
+
+@derive(Copy)
+pub struct PageAction { rev: u64, control: PageControl }
+
+/// Run an action only on the revision for which its range was computed.
+pub fn Live.activate(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, action: PageAction, now: u64) -> Outcome {
+    let out = Outcome {}
+    if action.rev != e.rev() || l.rev != .Some(action.rev) { return out }
+    let selected = l.selected(e)
+    match action.control {
+        .Task { i } => {
+            if i >= l.plan.tasks.len() || e.locked { return out }
+            let t = l.plan.tasks[i]
+            if shows_raw(selected, t.from, t.to) || l.is_covered(t.from, selected) { return out }
+            l.drop_cell()
+            if toggle(mut e, t.from) {
+                l.read(e, mut shelf)
+                l.lay(e, mut shelf)
+                out.changed = true
+            }
+        }
+        .Link { i } => {
+            if i >= l.plan.links.len() || l.is_covered(l.plan.links[i].from, selected) { return out }
+            l.drop_cell()
+            out.link = .Some(l.plan.links[i].dest.clone())
+        }
+        .Copy { i } => {
+            if i >= l.plan.code.len() || l.is_covered(l.plan.code[i].from, selected) { return out }
+            l.copy_fence(i, now, mut out)
+        }
+    }
+    out
+}
+
+fn Live.copy_fence(mut l: Live, i: u64, now: u64, mut out: Outcome) {
+    l.drop_cell()
+    let c = l.plan.code[i]
+    out.did.copy = .Some(without_ends(l.text[c.from..c.to]))
+    l.last = .Code { i }
+    l.last_at = now
+}
+
+/// A wrapped label covers the column over its rows.
+priv fn Live.label_box(l: Live, from: u64, to: u64) -> ui.Rect {
+    let (x, y, h) = l.page.place(editor.Caret.at(from))
+    let (x1, y1, h1) = l.page.place(editor.Caret.at(to))
+    if y1 > y + 0.5 {
+        let (left, w) = l.column()
+        return ui.Rect.new(left, y, w, y1 + h1 - y)
+    }
+    ui.Rect.new(x, y, std.num.max(x1 - x, 1.0), h)
+}
+
+priv fn target<Msg>(
+    mut v: ui.View<Msg>, key: str, bounds: ui.Rect, h: f32, label: str,
+    move action: Option<Msg>, checked: Option<bool> = .None, value: str = "",
+) {
+    let top = std.num.max(0.0, bounds.y)
+    let bottom = std.num.min(h, bounds.y + bounds.h)
+    if bottom <= top || bounds.w <= 0.0 { return }
+    let place = kit.Place.at(bounds.x, top, bounds.w, bottom - top)
+    v.row(key, place.row) { mut v =>
+        v.text_box("target", "", .Fixed(bounds.w), .Fixed(bottom - top), ui.StyleId.none())
+        v.describe_label(label)
+        if !value.is_empty() { v.describe(0, value) }
+        if checked is .Some(on) { v.describe_switch(on) }
+        match move action {
+            .Some(a) => v.on_accessible(move a)
+            .None => if checked is .Some(_) { v.describe(ui.DISABLED, "") } else { v.describe_heading() }
+        }
+    }
+}
+
+fn Live.access<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, send: |PageAction| -> Msg) {
+    let p = l.plan
+    if p.heads.is_empty() && p.tasks.is_empty() && p.links.is_empty() && p.code.is_empty() { return }
+    let (from, to) = l.in_sight()
+    let selected = l.selected(e)
+    let rev = e.rev()
+    for i in p.heads.view_of().partition_point({ t => t.to < from })..p.heads.len() {
+        let t = p.heads[i]
+        if t.from > to { break }
+        let at = l.label_box(t.from, t.to)
+        let label = plain(l.text[t.from..t.to])
+        target(mut v, "heading $i", at, l.h, if label.is_empty() { "Heading" } else { label }, .None)
+    }
+    let (a, b) = l.tasks_in_sight(from, to)
+    for i in a..b {
+        let t = p.tasks[i]
+        if shows_raw(selected, t.from, t.to) || l.is_covered(t.from, selected) { continue }
+        let label = plain(l.text[t.to..line_end(l.text, t.to)])
+        let action: Option<Msg> = if e.locked { .None } else { .Some(send(PageAction { rev, control: .Task { i } })) }
+        target(mut v, "task $i", l.box_of(t), l.h, if label.is_empty() { "Task" } else { label }, move action, .Some(t.done))
+    }
+    for i in p.links.view_of().partition_point({ k => k.to < from })..p.links.len() {
+        let k = p.links[i]
+        if k.from > to { break }
+        if l.is_covered(k.from, selected) { continue }
+        let label = plain(l.text[k.from..k.to])
+        target(mut v, "link $i", l.label_box(k.from, k.to), l.h, if label.is_empty() { "Link" } else { label },
+            .Some(send(PageAction { rev, control: .Link { i } })), .None, k.dest)
+    }
+    let (first, end) = l.visible_copies(e, selected, from, to)
+    for i in first..end {
+        let c = p.code[i]
+        if l.is_covered(c.from, selected) { continue }
+        target(mut v, "copy $i", l.copy_at(i), l.h, "Copy code", .Some(send(PageAction { rev, control: .Copy { i } })))
+    }
+}
