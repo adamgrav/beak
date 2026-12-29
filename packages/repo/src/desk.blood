@@ -335,32 +335,83 @@ fn Desk.watch(desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag, de
     }
 }
 
+/// The event stream can spell the directory differently than Git or the user.
+struct WatchedRoot {
+    path: str
+    canonical: str = ""
+    id: Option<u32> = .None
+}
+
+priv fn WatchedRoot.attach(mut root: WatchedRoot, mut w: watch.Watch) -> bool needs { std.sys.Fs } {
+    root.id = w.attach(root.path)
+    if root.id is .None { return false }
+    // Match watch.DarwinWatch, including normalization and on-disk case.
+    root.canonical = if std.os.target() is .MacOs {
+        std.sys.pal_watch_darwin_canonical(root.path) ?? root.path.clone()
+    } else { std.sys.Fs.resolve(root.path) ?? root.path.clone() }
+    true
+}
+
+priv fn watched_path(roots: Vec<WatchedRoot>, move path: str) -> str {
+    for root in roots {
+        if root.id is .None || root.path == root.canonical { continue }
+        if within(path, root.canonical) is .Some(rel) {
+            if rel.is_empty() { return root.path.clone() }
+            return std.path.join(root.path, rel)
+        }
+    }
+    path
+}
+
 priv fn Desk.watch_until(
     desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag, dedicated: bool,
 ) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let w = watch.Watch.open(watch.Config { ignore: [], coalesce_ms: 0, gitignore: false })?
     defer watch.Watch.close(move w)
-    let works = w.attach(desk.root) is .Some(_)
+    let roots: Vec<WatchedRoot> = [WatchedRoot { path: desk.root.clone() }]
     for dir in desk.git_dirs {
-        if within(dir, desk.root) is .None { let _ = w.attach(dir) }
+        if within(dir, desk.root) is .None { roots.push(WatchedRoot { path: dir.clone() }) }
     }
+    for root in mut roots { let _ = root.attach(mut w) }
+    let works = roots[0].id is .Some(_)
     if !(asks.send(.Watching { works }) is .Ok(_)) || !works { return }
     let (events, lost): (Vec<watch.Event>, Vec<watch.Overflow>) = ([], [])
+    let delay = 200_000_000u64
+    let retry_at = if roots.any({ r => r.id is .None }) { std.sys.Clock.now() + delay } else { 0u64 }
     while !ended.is_set() {
-        // The FSEvents pipe wakes a dedicated thread at once. In the
-        // fallback let another task have the pool thread while we wait.
-        if !dedicated && ended.wait_timeout(LOOK_MS * 1_000_000) { return }
-        let _ = w.next_batch(mut events, if dedicated { LOOK_MS } else { 0 })?
+        // With no stream left there is no descriptor that can wake us.
+        let park = !dedicated || w.count() == 0
+        if park && ended.wait_timeout(LOOK_MS * 1_000_000) { return }
+        if w.count() > 0 { let _ = w.next_batch(mut events, if park { 0 } else { LOOK_MS })? }
         if ended.is_set() { return }
-        // Something was missed.
-        if w.take_overflow(mut lost) > 0 {
+
+        // FSEvents retires the stream when the directory itself moves.
+        // On ordinary overflow attach is idempotent and keeps its root ID.
+        let rescan = w.take_overflow(mut lost) > 0
+        if rescan {
+            for root in mut roots {
+                if lost.any({ o => root.id == .Some(o.root_id) }) { root.id = .None }
+            }
             lost.clear()
+            delay = 200_000_000
+        }
+        // Reattach missing roots with backoff. Healthy roots need no polling.
+        if rescan || (retry_at > 0 && std.sys.Clock.now() >= retry_at) {
+            let missing = false
+            for root in mut roots {
+                if root.id is .Some(_) { continue }
+                if root.attach(mut w) { rescan = true } else { missing = true }
+            }
+            retry_at = if missing { std.sys.Clock.now() + delay } else { 0u64 }
+            delay = std.num.min(delay * 2, 5_000_000_000)
+        }
+        if rescan {
             events.clear()
             if !(asks.send(.Touched { paths: [] }) is .Ok(_)) { return }
         }
         if events.is_empty() { continue }
         let paths: Vec<str> = Vec.with_capacity(events.len())
-        for e in events { paths.push(e.path.clone()) }
+        for e in mut events { paths.push(watched_path(roots, std.mem.take(mut e.path))) }
         events.clear()
         if !(asks.send(.Touched { paths }) is .Ok(_)) { return }
     }

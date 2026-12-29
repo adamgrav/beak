@@ -1,0 +1,80 @@
+namespace repo
+
+priv fn wait_for_root_event(inbox: std.sync.Channel<Ask>, path: str) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        match move next_ask(inbox, deadline - now) {
+            .Some(.Touched { paths }) => {
+                if path.is_empty() && paths.is_empty() || paths.contains(path) { return true }
+            }
+            .None => return false
+            _ => {}
+        }
+    }
+}
+
+test "watcher keeps the caller's spelling across links, case and normalization" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.os.Libc, std.sys.Threads.Live } {
+        let dir = temp_folder("watch-spelling")?
+        defer remove_folder(dir)
+        let real = "$dir/Caf\u{e9}"
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.symlink("Caf\u{e9}", "$dir/alias")?
+        for root in ["$dir/alias", "$dir/caf\u{e9}", "$dir/Cafe\u{301}"] {
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))) is .Ok(_) {
+                assert root_activity(root, real, false)
+            }
+        }
+    }
+}
+
+test "watcher recovers after a root moves and comes back" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.os.Libc, std.sys.Threads.Live } {
+        let dir = temp_folder("watch-move")?
+        defer remove_folder(dir)
+        let root = "$dir/root"
+        std.sys.Fs.make_dir_all(root)?
+        assert root_activity(root, root, true)
+    }
+}
+
+/// Keep cleanup outside the assertions so every watcher stops even on a failed check.
+priv fn root_activity(root: str, real: str, replace: bool) -> bool needs { Machine, std.sys.Clock, std.os.Libc, std.sys.Threads } {
+    let desk = Desk.new(root, false)
+    let inbox: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    let ended = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let watching = match move start_watching(WatchJob { desk, asks: inbox.sink(), ended: ended.share() }) {
+        .Ok(thread) => thread
+        .Err(job) => {
+            job.release()
+            std.sync.Shared.release(move ended)
+            std.sync.Channel.release(move inbox)
+            return false
+        }
+    }
+    let ready = next_ask(inbox, 5_000_000_000) is .Some(.Watching { works: true })
+    let ok = ready
+    if ready {
+        let limit = std.sys.Clock.now() + 2_000_000_000
+        while std.sys.Clock.now() < limit && next_ask(inbox, 120_000_000) is .Some(_) {}
+        if replace {
+            ok = (try std.sys.Fs.rename(real, "$real-away")) is .Ok(_) &&
+                wait_for_root_event(inbox, "") && next_ask(inbox, 350_000_000) is .None &&
+                (try std.sys.Fs.make_dir_all(real)) is .Ok(_) && wait_for_root_event(inbox, "")
+        }
+        let _ = try std.sys.Fs.write_atomic("$real/after", "new\n")
+        ok = ok && wait_for_root_event(inbox, "$root/after")
+    }
+    let start = std.sys.Clock.now()
+    ended.with({ flag => flag.notify_all() })
+    std.sys.Thread.join(move watching)
+    let stopped = std.sys.Clock.now() - start < 250_000_000
+    std.sync.Channel.close(inbox)
+    std.sync.Shared.release(move ended)
+    std.sync.Channel.release(move inbox)
+    stopped && ok
+}
