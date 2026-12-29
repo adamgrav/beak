@@ -9,8 +9,6 @@ namespace mac
 pub const OPEN_FILES: u32 = 100001
 /// The window moved, or went in or out of full screen.
 pub const PLACED: u32 = 100002
-/// The app is to quit.
-pub const QUIT: u32 = 100003
 /// Choices in a menu are below this.
 pub const LAST_CHOICE: u32 = 100000
 
@@ -43,7 +41,6 @@ pub extern service Mac {
     priv fn send1(object: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
     priv fn send2(object: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
     priv fn send3(object: u64, sel: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend";
-    priv fn send4(object: u64, sel: u64, a: u64, b: u64, c: u64, d: u64) -> u64 = "objc_msgSend";
     priv fn next_event(object: u64, sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 = "objc_msgSend";
     priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
     priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
@@ -57,20 +54,13 @@ pub extern service Mac {
     priv fn first_rect(object: u64, sel: u64, from: u64, len: u64, actual: u64) -> Rect = "objc_msgSend";
     priv fn add_tip(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, owner: u64, data: u64) -> u64 = "objc_msgSend";
     priv fn set_point(object: u64, sel: u64, x: f64, y: f64) = "objc_msgSend";
-    priv fn convert(object: u64, sel: u64, x: f64, y: f64, view: u64) -> Point = "objc_msgSend";
     priv fn show_menu(menu: u64, sel: u64, item: u64, x: f64, y: f64, view: u64) -> u8 = "objc_msgSend";
     priv fn mouse(object: u64, sel: u64, kind: u64, x: f64, y: f64, flags: u64, time: f64, window: u64, context: u64, number: u64, clicks: u64, pressure: f32) -> u64 = "objc_msgSend";
     priv fn key_event(object: u64, sel: u64, kind: u64, x: f64, y: f64, flags: u64, time: f64, window: u64, context: u64, chars: u64, plain: u64, again: u8, code: u16) -> u64 = "objc_msgSend";
     priv fn text_of(object: u64, sel: u64) -> Option<str> = "objc_msgSend";
     priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
-    @c_symbol("beak_mouse_down")
-    priv fn mouse_down() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
-    @c_symbol("beak_mouse_up")
-    priv fn mouse_up() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_next_event")
     priv fn next_event_body() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u8) -> u64>;
-    @c_symbol("beak_insert_text")
-    priv fn insert_body() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_stays_put")
     priv fn stays_put() -> std.ffi.CFn<fn(u64, u64) -> u8>;
     @c_symbol("beak_picked")
@@ -79,10 +69,6 @@ pub extern service Mac {
     priv fn placed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
     @c_symbol("beak_open_urls")
     priv fn open_urls() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
-    @c_symbol("beak_quit")
-    priv fn quit() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
-    @c_symbol("beak_quit_event")
-    priv fn quit_event() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
 }
 
 priv const EV_HOTKEY: u64 = 11
@@ -146,46 +132,6 @@ priv fn tell(host: u64, id: u64) needs { Mac } {
     if host != 0 { let _ = Mac.post_event(host, EV_HOTKEY, 0, id.to_i64(), 0) }
 }
 
-/// Passes on a press of the right or the middle button, which Blood's view leaves out though its
-/// events have room for them: `kind` 4 is down and 5 is up, in sixteenths of a point.
-priv fn pass_on(view: u64, event: u64, kind: u64) needs { Mac } {
-    let what = Mac.send(event, Mac.selector(c"type"))
-    let right = what == 3 || what == 4
-    if !right && Mac.send(event, Mac.selector(c"buttonNumber")) != 2 { return }
-    let button: u64 = if right { 1 } else { 2 }
-    let flags = Mac.send(event, Mac.selector(c"modifierFlags"))
-    let mods: u64 = 0
-    if flags & 0x10_0000 != 0 { mods = mods | 1 }
-    if flags & 0x2_0000 != 0 { mods = mods | 2 }
-    if flags & 0x8_0000 != 0 { mods = mods | 4 }
-    if flags & 0x4_0000 != 0 { mods = mods | 8 }
-    let place = Mac.point_of(event, Mac.selector(c"locationInWindow"))
-    let at = Mac.convert(view, Mac.selector(c"convertPoint:fromView:"), place.x, place.y, 0)
-    // Blood has points of its own when it is zoomed.
-    let zoom = zoom_of(view)
-    let host = Mac.send(view, Mac.selector(c"shellHandle"))
-    let _ = Mac.post_event(host, kind, mods | (button << 16), (at.x / zoom * 16.0).round().to_i64(), (at.y / zoom * 16.0).round().to_i64())
-}
-
-priv fn zoom_of(view: u64) -> f64 needs { Mac } {
-    let kept = Mac.associated(view, Mac.selector(c"beakZoom"))
-    if kept == 0 { 1.0 } else { kept.to_f64() / 1000.0 }
-}
-
-/// Notes how much Blood enlarges what is in the window, in thousandths.
-pub fn zoomed(host: u64, thousandths: u64) needs { Mac } {
-    let window = window_of(host)
-    if window == 0 { return }
-    // Assign policy: the value is a plain number that is never retained.
-    Mac.associate(view_in(window), Mac.selector(c"beakZoom"), thousandths, 0)
-}
-
-@c_fn("beak_mouse_down")
-pub fn beak_mouse_down(view: u64, _sel: u64, event: u64) needs { Mac } { pass_on(view, event, 4) }
-
-@c_fn("beak_mouse_up")
-pub fn beak_mouse_up(view: u64, _sel: u64, event: u64) needs { Mac } { pass_on(view, event, 5) }
-
 /// Otherwise the title bar drags the window from under what is drawn there.
 @c_fn("beak_stays_put")
 pub fn beak_stays_put(_view: u64, _sel: u64) -> u8 { 0 }
@@ -210,24 +156,6 @@ pub fn beak_open_urls(_delegate: u64, _sel: u64, app: u64, urls: u64) needs { Ma
     tell(front(), OPEN_FILES.to_u64())
 }
 
-/// Stands in for the app delegate's `applicationShouldTerminate:` and `cmdQuit:`. Blood closes every
-/// window for these, as if each had been closed by hand, and then none would come back.
-/// The answer is that the app doesn't quit now, as it does so itself. Without a window it may.
-@c_fn("beak_quit")
-pub fn beak_quit(_delegate: u64, _sel: u64, _sender: u64) -> u64 needs { Mac } {
-    let host = front()
-    tell(host, QUIT.to_u64())
-    if host == 0 { 1 } else { 0 }
-}
-
-/// Takes the event with which the Dock, a script or the end of the session asks the app to quit.
-/// AppKit would answer it with "canceled" as the app doesn't quit at once, which stops a logout.
-@c_fn("beak_quit_event")
-pub fn beak_quit_event(_delegate: u64, _sel: u64, _event: u64, _reply: u64) needs { Mac } {
-    let host = front()
-    if host == 0 { let _ = Mac.send1(app(), Mac.selector(c"terminate:"), 0) } else { tell(host, QUIT.to_u64()) }
-}
-
 /// Takes the files that the app was asked to open since the last call.
 pub fn opened() -> Vec<str> needs { Mac } {
     let key = Mac.selector(c"beakOpened")
@@ -242,13 +170,13 @@ pub fn opened() -> Vec<str> needs { Mac } {
     out
 }
 
-/// Texts that Blood holds at a time for a window. It loses any more that come.
-priv const TEXTS: u64 = 16
+/// The text queue grows as needed, but each window still has a ring of 256 events.
+/// A keystroke can produce a marked string, a commit and key events. Leave room
+/// for pointer events and replies from the workers during a burst of input.
+priv const KEY_BATCH: u64 = 48
 
-/// Stands in for AppKit's `nextEventMatchingMask:untilDate:inMode:dequeue:`, to wait as long as `rest`
-/// and `within` say, and to keep keys from being lost. Blood takes all events
-/// that wait before it looks at any, so of many keys at once most would be lost. This one says that
-/// there are no more when Blood has as many keys as it can hold, and the rest wait their turn.
+/// Adjust the wait for idle windows and scripted input. Limit each poll during
+/// a key burst so the runner can drain the window before taking more events.
 @c_fn("beak_next_event")
 pub fn beak_next_event(app: u64, _sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 needs { Mac } {
     let key = Mac.selector(c"beakKeys")
@@ -265,7 +193,7 @@ pub fn beak_next_event(app: u64, _sel: u64, mask: u64, until: u64, mode: u64, ta
         // Blood asks once for each window before it looks at any key, and each time may bring keys for
         // the one in front. Those that came after its own turn are still there in the next round.
         let windows = Mac.send(Mac.send(app, Mac.selector(c"windows")), Mac.selector(c"count"))
-        if keys >= std.num.max(TEXTS / (std.num.max(windows, 1) * 2 - 1), 1) {
+        if keys >= std.num.max(KEY_BATCH / (std.num.max(windows, 1) * 2 - 1), 1) {
             Mac.associate(app, key, 0, 0)
             return 0
         }
@@ -287,35 +215,6 @@ pub fn rest(ns: u64) needs { Mac } { Mac.associate(app(), Mac.selector(c"beakRes
 /// Unlike a timer of Blood's it brings no message, after which the window would be drawn.
 pub fn within(ns: u64) needs { Mac } { Mac.associate(app(), Mac.selector(c"beakWithin"), ns, 0) }
 
-/// The most UTF-16 units of a text that surely fit where Blood keeps one, which is 1,023 bytes.
-priv const PIECE: u64 = 340
-
-/// Stands in for the `insertText:replacementRange:` of Blood's view, which cuts a long text short,
-/// such as one that was dictated. This one gives it in pieces.
-@c_fn("beak_insert_text")
-pub fn beak_insert_text(view: u64, _sel: u64, text: u64, from: u64, len: u64) needs { Mac } {
-    let insert = Mac.selector(c"beakInsertText:replacementRange:")
-    let length = Mac.selector(c"length")
-    let all = Mac.send(text, length)
-    if all <= PIECE {
-        let _ = Mac.send3(view, insert, text, from, len)
-        return
-    }
-    let styled = Mac.send1(text, Mac.selector(c"isKindOfClass:"), Mac.find_class(c"NSAttributedString")) & 0xff != 0
-    let plain = if styled { Mac.send(text, Mac.selector(c"string")) } else { text }
-    let at: u64 = 0
-    while at < all {
-        let end = std.num.min(at + PIECE, all)
-        if end < all {
-            let whole = Mac.send1(plain, Mac.selector(c"rangeOfComposedCharacterSequenceAtIndex:"), end)
-            if whole > at { end = whole }
-        }
-        let piece = Mac.send2(plain, Mac.selector(c"substringWithRange:"), at, end - at)
-        let _ = Mac.send3(view, insert, piece, from, len)
-        at = end
-    }
-}
-
 /// Has the class do `body` for `sel`, and what it did before for `old`.
 priv fn stand_in(cls: u64, sel: std.ffi.CStr, old: std.ffi.CStr, body: u64, types: std.ffi.CStr) needs { Mac } {
     let sel = Mac.selector(sel)
@@ -325,13 +224,7 @@ priv fn stand_in(cls: u64, sel: std.ffi.CStr, old: std.ffi.CStr, body: u64, type
 /// Teaches Blood's classes what they leave out. Has to come before the first window.
 pub fn prepare() needs { Mac } {
     let view = Mac.find_class(c"UiMetalView")
-    let (down, up) = (Mac.mouse_down().raw(), Mac.mouse_up().raw())
-    let _ = Mac.add_method(view, Mac.selector(c"rightMouseDown:"), down, c"v@:@")
-    let _ = Mac.add_method(view, Mac.selector(c"otherMouseDown:"), down, c"v@:@")
-    let _ = Mac.add_method(view, Mac.selector(c"rightMouseUp:"), up, c"v@:@")
-    let _ = Mac.add_method(view, Mac.selector(c"otherMouseUp:"), up, c"v@:@")
     let _ = Mac.add_method(view, Mac.selector(c"mouseDownCanMoveWindow"), Mac.stays_put().raw(), c"B@:")
-    stand_in(view, c"insertText:replacementRange:", c"beakInsertText:replacementRange:", Mac.insert_body().raw(), c"v@:@{_NSRange=QQ}")
     stand_in(Mac.find_class(c"NSApplication"), c"nextEventMatchingMask:untilDate:inMode:dequeue:", c"beakNextEvent:untilDate:inMode:dequeue:", Mac.next_event_body().raw(), c"@@:Q@@B")
     let window = Mac.find_class(c"UiWinDelegate")
     let placed = Mac.placed().raw()
@@ -339,18 +232,6 @@ pub fn prepare() needs { Mac } {
         let _ = Mac.add_method(window, Mac.selector(name), placed, c"v@:@")
     }
     let _ = Mac.add_method(Mac.find_class(c"UiAppDelegate"), Mac.selector(c"application:openURLs:"), Mac.open_urls().raw(), c"v@:@@")
-    let delegate = Mac.find_class(c"UiAppDelegate")
-    let _ = Mac.replace_method(delegate, Mac.selector(c"applicationShouldTerminate:"), Mac.quit().raw(), c"Q@:@")
-    let _ = Mac.replace_method(delegate, Mac.selector(c"cmdQuit:"), Mac.quit().raw(), c"Q@:@")
-    let _ = Mac.add_method(delegate, Mac.selector(c"beakQuit:reply:"), Mac.quit_event().raw(), c"v@:@@")
-}
-
-/// Has the event to quit come to [[beak_quit_event]]. AppKit sets its own as the app starts, so this
-/// has to come after the first window.
-priv fn take_quit() needs { Mac } {
-    let events = Mac.send(Mac.find_class(c"NSAppleEventManager"), Mac.selector(c"sharedAppleEventManager"))
-    // The class 'aevt' and in it 'quit'.
-    let _ = Mac.send4(events, Mac.selector(c"setEventHandler:andSelector:forEventClass:andEventID:"), Mac.send(app(), Mac.selector(c"delegate")), Mac.selector(c"beakQuit:reply:"), 0x6165_7674, 0x7175_6974)
 }
 
 // ---- The title bar ----
@@ -381,12 +262,8 @@ priv fn place_lights(window: u64) needs { Mac } {
     }
 }
 
-/// Puts the buttons of the window in their place. With the first window it also takes over how the app
-/// is asked to quit.
-pub fn dress(host: u64) needs { Mac } {
-    place_lights(window_of(host))
-    take_quit()
-}
+/// Adjust the position of the window buttons after AppKit has laid them out.
+pub fn dress(host: u64) needs { Mac } { place_lights(window_of(host)) }
 
 /// Has the pointer, whose button is down, move the window.
 pub fn drag_window(host: u64) needs { Mac } {

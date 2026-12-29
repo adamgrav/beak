@@ -59,7 +59,7 @@ fn World.open_first(mut w: World, mut benches: Benches, folder: Option<str>) nee
     found.drain_with { move f => if f.is_useful() { useful.push(f) } else { f.forget() } }
     repo.sort_ended(mut useful)
     let root: Option<str> = .None
-    if folder is .Some(path) && (try repo.open(path)) is .Ok((at, _)) { root = .Some(at) }
+    if !useful.is_empty() && folder is .Some(path) && (try repo.open(path)) is .Ok((at, _)) { root = .Some(at) }
     let first: Option<u64> = .None
     for i in 0..useful.len() {
         let k = useful[i].kept
@@ -86,7 +86,7 @@ priv fn World.open_again(mut w: World, benches: Benches, move f: repo.Ended) nee
 }
 
 /// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.
-pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env, std.sys.Stdio } {
+pub fn start(move script: Script, feed: Option<str> = .None, shell: Option<str> = .None) needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env, std.sys.Stdio } {
     mac.prepare()
     let w = World { app: App.new(repo.now_ms() * 1000), script }
     let vars = repo.own_vars()
@@ -100,7 +100,7 @@ pub fn start(move script: Script, feed: Option<str> = .None) needs { Around, kit
         w.zoom = (repo.read_zoom(home.state) * 1000.0).round().to_u64()
         w.daily = repo.is_daily(home)
     }
-    let made = try Benches.new()
+    let made = try Benches.new(shell)
     match move made {
         .Ok(benches) => {
             w.wake = benches.wake.fd
@@ -147,26 +147,16 @@ pub fn handed_over(feed: Option<str> = .None) -> Option<u8> needs { repo.Machine
     .Some(repo.replace_app(args, site_for(std.os.self_path() ?? "", home, feed)).to_u8())
 }
 
-/// The shell that the user's things are set up for.
-fn users_shell() -> str needs { std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("SHELL") is .Some(shell) && std.sys.Env.var("IN_NIX_SHELL") is .None { return shell }
-    let user = std.sys.Env.var("USER") ?? ""
-    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: [".", "-read", "/Users/$user", "UserShell"], ..std.sys.command("/usr/bin/dscl") })
-    if ran is .Some(out) {
-        let said = std.bytes.to_str(out.stdout) ?? ""
-        if said.trim().starts_with("UserShell:") { return said.trim()["UserShell:".len..].trim().clone() }
-    }
-    "/bin/zsh"
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host, vector.CoreText, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, kit.Fonts, repo.WakePipe, repo.Foundation, repo.FileCalls, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
         provide { ui.desktop.Host.Live, repo.Trash.Finder } {
             if repo.resources(std.os.self_path() ?? "") is .Some(_) {
                 // Started from the Finder, it has none of what the user's shell sets up.
-                provide { repo.Shell.Login(repo.own_vars(), users_shell()) } {
+                let vars = repo.own_vars()
+                let shell = terminal.users_shell(vars)
+                provide { repo.Shell.Login(vars, shell.clone()) } {
                     if handed_over() is .Some(code) { return code }
-                    start(Script {})
+                    start(Script {}, .None, .Some(shell))
                 }
             } else {
                 provide { repo.Shell.Fixed(repo.own_vars()) } { start(Script {}) }

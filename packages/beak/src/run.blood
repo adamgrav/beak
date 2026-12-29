@@ -12,12 +12,12 @@ linear struct Errand { win: u32, of: Matter, asked: repo.Asked<Diff> }
 
 pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper>, hall: terminal.Hall, shells: terminal.Shells, easel: Easel }
 
-pub fn Benches.new() -> Benches needs { repo.WakePipe, std.sys.Process, std.sys.Env } fails { repo.Fault } {
+pub fn Benches.new(shell: Option<str> = .None) -> Benches needs { repo.WakePipe, std.sys.Process, std.sys.Env } fails { repo.Fault } {
     let wake = repo.Wake.new()?
     errdefer wake.close()
     let hall = terminal.Hall.new()?
     let vars = repo.own_vars()
-    let shells = terminal.Shells.new(hall, terminal.users_shell(vars), vars, repo.APP_VERSION)
+    let shells = terminal.Shells.new(hall, shell ?? terminal.users_shell(vars), vars, repo.APP_VERSION)
     Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear(), hall, shells, easel: Easel.new() }
 }
 
@@ -210,8 +210,6 @@ priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmd
     if id == mac.OPEN_FILES {
         let paths = mac.opened()
         w.step(win, mut benches, mut cmds) { mut s, mut tx => s.open_from_outside(paths, mut tx) }
-    } else if id == mac.QUIT {
-        w.quit(mut benches, mut cmds)
     } else if id == mac.PLACED {
         // Where it stands is asked for when the window is kept.
         let now = w.now
@@ -411,14 +409,23 @@ pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>) -> bool needs {
             w.ready.push((win, host))
             if w.app.at(win) is .Some(at) && w.app.windows[at].keeping.frame is .Some(f) { mac.place(host, placement_of(f)) }
         }
-        if std.mem.take(mut w.restyle) {
+        let restyle = std.mem.take(mut w.restyle)
+        if restyle {
             w.load_fonts(mut r)
             let size = w.settings.size
             w.code = kit.Code.of(size, ui.WindowHost.measure_text(host, "0", size, kit.FACE_CODE.to_u64(), ""), 4)
         }
+        if !known || restyle {
+            // Column and caret positions count separate characters, even in a
+            // programming font that joins arrows and comparison operators.
+            let _ = r.with_window(win) { mut window =>
+                for face in [kit.FACE_CODE, kit.FACE_CODE_BOLD, kit.FACE_CODE_ITALIC, kit.FACE_CODE_BOLD_ITALIC] {
+                    let _ = window.font_features(face, "-liga,-calt,-dlig")
+                }
+            }
+        }
         if !known || w.zoom != w.zoomed {
             let _ = r.with_window(win) { mut window => let _ = window.set_ui_scale(w.zoom) }
-            mac.zoomed(host, w.zoom)
             again = true
         }
         if w.app.at(win) is .Some(at) {
