@@ -13,8 +13,12 @@ pub struct Colours {
     /// The first line that shows, and what each from there on has.
     first: u64 = 0
     lines: Vec<Vec<kit.Tint>> = []
-    /// What they are of: the state of the text and how far it was read then.
+    /// What they are of: the state of the text, where the showing ends and how much was read then.
     of: Option<(u64, u64, u64)> = .None
+    /// The path whose language the session is for.
+    path: str = ""
+    /// How many line tints were built, for tests.
+    built: u64 = 0
 }
 
 /// How a kind of code looks.
@@ -28,7 +32,9 @@ pub fn look_of_kind(k: highlights.Kind) -> kit.Syntax {
 }
 
 priv fn session_of(path: str, t: editor.Text) -> Option<highlights.Session> {
-    let lang = highlights.Lang.of_file(path, t.stretch(0).to_owned())?
+    // A shebang is the only contents-based hint. Don't copy a whole stretch for it.
+    let first = t.line(0)
+    let lang = highlights.Lang.of_file(path, if first.starts_with("#!") { first.to_owned() } else { "" })?
     if lang == highlights.PLAIN { return .None }
     .Some(highlights.Session.open(lang, t.len(), t.stretches()) { i => t.stretch(i) })
 }
@@ -38,6 +44,9 @@ pub fn Buffer.colour(mut b: Buffer) {
     if b.shown is .Page { return }
     let rev = b.edit.rev()
     let s = std.mem.take(mut b.colours.session)
+    let moved = b.colours.of is .Some(_) && b.colours.path != b.path
+    if moved { s = .None }
+    let same = s is .Some(_) && b.colours.rev == rev && b.colours.of is .Some(_)
     if s is .Some(_) && b.colours.rev != rev {
         let .Some(known) = move s else { return }
         let fits = false
@@ -47,25 +56,53 @@ pub fn Buffer.colour(mut b: Buffer) {
         }
         s = if fits { .Some(known) } else { .None }
     }
-    let fresh = s is .None && b.colours.of is .None || s is .None && b.colours.rev != rev
+    let fresh = moved || (s is .None && (b.colours.of is .None || b.colours.rev != rev))
     if fresh { s = session_of(b.path, b.edit.text) }
     b.colours.rev = rev
-    let .Some(known) = move s else { b.colours.lines.clear(); b.colours.of = .Some((rev, 0, 0)); return }
+    if b.colours.path != b.path { b.colours.path = b.path.clone() }
+    let .Some(known) = move s else {
+        b.colours.lines.clear()
+        b.colours.first = 0
+        b.colours.of = .Some((rev, 0, 0))
+        return
+    }
     let (first, end) = b.view.lines(b.edit)
     if known.is_pending() { let _ = known.step(end, std.u64.MAX, SLICE) }
-    let now = (rev, end, std.num.min(known.next() ?? end, end))
-    if b.colours.of != .Some(now) || b.colours.first != first {
+    if known.is_lost() {
+        b.colours.lines.clear()
         b.colours.first = first
-        b.colours.of = .Some(now)
-        let spans: Vec<highlights.Span> = []
-        let lines: Vec<Vec<kit.Tint>> = []
-        for i in first..end {
-            spans.clear()
-            if i < known.lines() { let _ = known.spans(i, mut spans) }
-            lines.push([kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans])
-        }
-        b.colours.lines = lines
+        b.colours.of = .Some((rev, 0, 0))
+        b.colours.session = .Some(known)
+        return
     }
+    let read = known.next() ?? known.lines()
+    let old_first = b.colours.first
+    let old_len = b.colours.lines.len()
+    let prev_read: u64 = match b.colours.of { .Some(seen) => seen.2, .None => 0 }
+    let keep = same && read >= prev_read
+    let same_lines = keep && old_first == first && old_len == end - first
+    // A line that was read before is settled until the text changes. One that is still unread
+    // keeps the tints it had; only those that became read need building again.
+    let bad_from = std.num.max(prev_read, first)
+    let bad_to = std.num.min(read, end)
+    if !(same_lines && bad_from >= bad_to) {
+        let out: Vec<Vec<kit.Tint>> = Vec.with_capacity(end - first)
+        let spans: Vec<highlights.Span> = []
+        for i in first..end {
+            let reuse = keep && i >= old_first && i - old_first < old_len && (i < prev_read || i >= read)
+            if reuse {
+                out.push(std.mem.take(mut b.colours.lines[i - old_first]))
+            } else {
+                spans.clear()
+                if i < known.lines() { let _ = known.spans(i, mut spans) }
+                out.push([kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans])
+                b.colours.built += 1
+            }
+        }
+        b.colours.lines = out
+    }
+    b.colours.first = first
+    b.colours.of = .Some((rev, end, read))
     b.colours.session = .Some(known)
 }
 

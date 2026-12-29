@@ -16,9 +16,12 @@ pub struct Ink {
     rev: u64 = 0
     /// The lines that show, counted from 1, and how far the text was read then.
     lines: Vec<(u32, Vec<kit.Tint>)> = []
-    read: Option<u64> = .None
+    /// The revision and how far it was read when the lines were coloured.
+    read: Option<(u64, u64)> = .None
     /// The last line that shows.
     last: u32 = 0
+    /// How many line tints were built, for tests.
+    built: u64 = 0
 }
 
 priv fn ink_session(f: diffs.FileDiff, side: diffs.Side) -> Option<highlights.Session> {
@@ -37,7 +40,13 @@ pub fn Changes.colour(mut c: Changes) {
         shown[i].2.push(at.line)
     }
     if c.inks.len() > MOST_INKS { c.inks.retain { k => shown.any({ s => s.0 == k.file && s.1 == k.side }) } }
-    for k in mut c.inks { if !shown.any({ s => s.0 == k.file && s.1 == k.side }) { k.last = 0; k.lines.clear() } }
+    for k in mut c.inks {
+        if !shown.any({ s => s.0 == k.file && s.1 == k.side }) {
+            k.last = 0
+            k.lines.clear()
+            k.read = .None
+        }
+    }
     for s in shown {
         let i = c.inks.find_index({ k => k.file == s.0 && k.side == s.1 }) ?? c.inks.len()
         if i == c.inks.len() {
@@ -49,22 +58,50 @@ pub fn Changes.colour(mut c: Changes) {
 }
 
 priv fn Ink.colour(mut k: Ink, lines: Vec<u32>) {
+    if lines.is_empty() { k.last = 0; k.lines.clear(); k.read = .None; return }
     k.last = lines[lines.len() - 1]
     let .Some(known) = std.mem.take(mut k.session) else { return }
     let end = k.last.to_u64()
     if known.next() is .Some(at) && at < end { let _ = known.step(end, std.u64.MAX, INK_SLICE) }
-    let read = std.num.min(known.next() ?? end, end)
-    if k.read != .Some(read) || !k.is_of(lines) {
-        k.read = .Some(read)
-        let spans: Vec<highlights.Span> = []
+    if known.is_lost() {
+        k.lines.clear()
+        k.read = .None
+        k.session = .Some(known)
+        return
+    }
+    let read = known.next() ?? known.lines()
+    let (seen_rev, prev_read): (u64, u64) = match k.read {
+        .Some(seen) => (seen.0, seen.1),
+        .None => (std.u64.MAX, 0),
+    }
+    let keep = k.read is .Some(_) && seen_rev == k.rev && read >= prev_read
+    let first = lines[0].to_u64()
+    let last = lines[lines.len() - 1].to_u64()
+    let same_lines = keep && k.is_of(lines) && (read == prev_read || last <= prev_read || first > read)
+    if !same_lines {
         let out: Vec<(u32, Vec<kit.Tint>)> = Vec.with_capacity(lines.len())
-        for n in lines {
-            spans.clear()
-            if (n - 1).to_u64() < known.lines() { let _ = known.spans((n - 1).to_u64(), mut spans) }
-            out.push((n, [kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans]))
+        let spans: Vec<highlights.Span> = []
+        let old_len = k.lines.len()
+        let old_i: u64 = 0
+        for li in 0..lines.len() {
+            let n = lines[li]
+            let idx = (n - 1).to_u64()
+            while old_i < old_len && k.lines[old_i].0 < n { old_i += 1 }
+            let found = old_i < old_len && k.lines[old_i].0 == n
+            let reuse = keep && found && (idx < prev_read || idx >= read)
+            if reuse {
+                out.push((n, std.mem.take(mut k.lines[old_i].1)))
+            } else {
+                spans.clear()
+                if idx < known.lines() { let _ = known.spans(idx, mut spans) }
+                out.push((n, [kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans]))
+                k.built += 1
+            }
+            if found { old_i += 1 }
         }
         k.lines = out
     }
+    k.read = .Some((k.rev, read))
     k.session = .Some(known)
 }
 
@@ -91,7 +128,13 @@ pub fn Changes.reads_on(c: Changes) -> bool { c.inks.any { k => k.last > 0 && k.
 /// Has the colours follow the text of a file from here on.
 fn Changes.start_ink(mut c: Changes, file: u32) {
     let rev = c.d.editing.edit.rev()
-    for k in mut c.inks { if k.file == file && k.side == .New { k.rev = rev } }
+    for k in mut c.inks {
+        if k.file == file && k.side == .New && k.rev != rev {
+            k.rev = rev
+            k.lines.clear()
+            k.read = .None
+        }
+    }
 }
 
 /// Takes in what was typed in it.
@@ -101,6 +144,7 @@ fn Changes.edit_ink(mut c: Changes, file: u32) {
     let .Some(known) = std.mem.take(mut c.inks[i].session) else { return }
     c.inks[i].rev = c.d.editing.edit.rev()
     c.inks[i].read = .None
+    c.inks[i].lines.clear()
     let fits = false
     // Its line breaks may be longer than those of what is edited.
     if !c.files[file.to_u64()].new.text.contains("\r\n") && c.d.editing.edit.since(was) is .Some(deltas) {
