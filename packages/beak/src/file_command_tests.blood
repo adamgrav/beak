@@ -1,0 +1,42 @@
+namespace beak
+
+test "file commands in a single diff act on its path and not the diff tab key" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("command-in-diff", ["a.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a.txt", "a\nb\nc\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let tab = DiffTab.of(.None, Side { path: "a.txt", staged: false })
+        s.pane.open.push(Buffer.diff_tab(tx.number(), tab, false))
+        s.on_open_file(.CopyRelative, mut tx)
+        assert tx.wishes.any { w => w is .Copy { text } && text == "a.txt" }
+        s.open_palette(":3", mut tx)
+        assert s.palette_key(.Enter, ui.Mods {}, mut tx)
+        assert s.palette is .None && s.pane.path() == .Some("a.txt")
+        assert s.pane.open[s.pane.active].edit.caret().focus == 4
+        s.pane.open.push(Buffer.diff_tab(tx.number(), DiffTab.all(.None), false))
+        s.activate(s.pane.open.len() - 1)
+        assert s.current_file() is .None
+        s.open_palette(":2", mut tx)
+        assert s.palette_key(.Enter, ui.Mods {}, mut tx)
+        assert s.palette is .Some(_) && s.current_file() is .None
+    }
+}
+
+test "comment shortcuts use the names returned by the highlighter" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("comment-names", ["Makefile", "Dockerfile", ".vimrc"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for (path, prefix) in [("Makefile", "#"), ("Dockerfile", "#"), (".vimrc", "\"")] {
+            s.open(path, .None, true, mut tx)
+            s.toggle_comment(mut tx)
+            let expected = "$prefix $path"
+            assert s.edits.draft(path) == .Some(expected)
+            s.toggle_comment(mut tx)
+            assert !s.edits.is_unsaved(path)
+        }
+    }
+}
