@@ -1,0 +1,93 @@
+/// Keeping the runs of unmodified blocks that were opened when Markdown pages are put away.
+namespace beak
+
+priv const PAGE_FOLD_OLD: str = "intro\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n"
+priv const PAGE_FOLD_NEW: str = "intro changed\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n"
+
+priv fn page_fold_change(path: str, old: str, new: str) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: old.clone(), new: new.clone(), print: 1 }
+}
+
+priv fn page_fold_window(path: str, old: str, new: str) -> Window {
+    let c = page_fold_change(path, old, new)
+    let s = Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: "fixture", git: true }
+        changes: Changes {
+            tab: .Some(DiffTab.all(.None))
+            keys: [Side { staged: false, path: path.clone() }]
+            places: [0]
+        }
+    }
+    s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: [c.clone()] }
+    let files: Vec<diffs.FileDiff> = [diff_of(c, new)]
+    s.changes.d.rows.show(files, [" false $path"])
+    s.changes.files = files
+    s
+}
+
+test "markdown page folds stay open across source and page" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .Some(_)
+    let folded = s.changes.leaves[0].h
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.show_pages(false)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .None
+    assert s.changes.leaves[0].folds == [2u64]
+    s.fit_leaves(915.0)
+    s.show_pages(true)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .Some(_)
+    assert s.changes.leaves[0].h > folded
+    if s.changes.leaves[0].page is .Some(p) { assert p.folds() == [2u64] }
+}
+
+test "markdown page folds drop when its text changes" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(900.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.show_pages(false)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].folds == [2u64]
+    let newer = "intro again\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n"
+    let c = page_fold_change("a.md", PAGE_FOLD_OLD, newer)
+    s.snapshot.changes = [c.clone()]
+    s.changes.files_rev += 1
+    s.changes.files = [diff_of(c, newer)]
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.is_empty()
+    s.fit_leaves(915.0)
+    s.show_pages(true)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .Some(_)
+    if s.changes.leaves[0].page is .Some(p) { assert p.folds().is_empty() }
+}
+
+test "markdown page folds drop when the file leaves the diff" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(900.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.show_pages(false)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1
+    let c = page_fold_change("b.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.changes.keys = [Side { staged: false, path: "b.md".clone() }]
+    s.snapshot.changes = [c.clone()]
+    s.changes.files_rev += 1
+    s.changes.files = [diff_of(c, PAGE_FOLD_NEW)]
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.is_empty()
+}
