@@ -3,6 +3,7 @@ namespace beak
 
 pub struct Source {
     pub message: editor.Field
+    pub conflicts: u64 = 0
     pub committing: bool = false
     /// The last commit, while its message is in the field to be changed.
     pub amending: Option<Amending> = .None
@@ -30,6 +31,7 @@ pub fn Source.typed(s: Source) -> str { match s.amending { .Some(a) => a.typed.c
 /// Lists `changes`, leaving closed folders closed. The same file may be staged and changed again, so
 /// a path alone does not name a row: before it stands which of the two.
 pub fn Source.list(mut s: Source, changes: Vec<repo.Change>) {
+    s.conflicts = conflict_count(changes)
     let tree = widgets.Tree.new([])
     for staged in [true, false] {
         let paths = [c.path.clone() for c in changes if c.staged == staged]
@@ -238,7 +240,7 @@ pub fn Window.message_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods, mut tx: T
 
 /// The buttons of this part of the sidebar.
 @derive(Copy, Eq, Show)
-pub enum SourcePress { Commit, Amend, KeepCommit, Commits, Fetch, Pull, Push, StopSync, StopGit, CloseHistory, EvenShare }
+pub enum SourcePress { Commit, Amend, KeepCommit, Commits, Fetch, Pull, Push, StopSync, StopGit, Continue, Abort, CloseHistory, EvenShare }
 
 pub fn Window.source_press(mut s: Window, what: SourcePress, mut tx: Tx) needs { Machine } {
     match what {
@@ -249,6 +251,8 @@ pub fn Window.source_press(mut s: Window, what: SourcePress, mut tx: Tx) needs {
         .Fetch => s.fetch(mut tx)
         .Pull => s.pull(mut tx)
         .Push => s.push(mut tx)
+        .Continue => s.conclude(false, mut tx)
+        .Abort => s.conclude(true, mut tx)
         .StopSync => tx.wish(.StopSync)
         .StopGit => s.stop_git(.None, mut tx)
         .CloseHistory => s.close_history(mut tx)
@@ -297,7 +301,7 @@ pub fn Window.changes_h(s: Window, h: f32) -> f32 {
 pub fn Window.fit_source(mut s: Window, h: f32) {
     let w = s.sidebar_w() - 20.0
     s.source.message.fit(w - 16.0)
-    let top = s.source.message.height() + 16.0 + 6.0 + 28.0 + 6.0 + if s.offers_amending() { 26.0 } else { 0.0 }
+    let top = s.banner_h() + s.source.message.height() + 16.0 + 6.0 + 28.0 + 6.0 + if s.offers_amending() { 26.0 } else { 0.0 }
     let changes = s.changes_h(h)
     s.fit_notes(w)
     s.source.tree.fit(w, std.num.max(changes - top - s.notes_h(), 0.0))
@@ -314,6 +318,7 @@ pub fn Window.draw_source(s: Window, mut v: ui.View<What>, caret: bool) {
     let h = s.changes_h(s.h - BAR_H - 2.0)
     v.col("source", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("changes", ui.Box { w: .Fill, h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            s.banner(mut v)
             v.col("message", ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 6.0 } }) }) { mut v =>
                 framed(mut v, "text", w, q.message.height() + 16.0, q.message.page.focused, false) { mut v => draw_field(q.message, mut v, .Message, caret) }
                 s.draw_commit_button(mut v, w)
