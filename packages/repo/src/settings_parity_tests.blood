@@ -1,0 +1,141 @@
+/// Settings and zoom files as Rust Beak 0.1.11 reads and writes them.
+namespace repo
+
+test "settings parity accepts defaults, partial and reordered fields" {
+    let base = Settings {}
+    assert base.font.is_empty() && base.size == 13.0 && base.tab_width == 4
+    assert Settings.parse(USUAL)? == base
+    assert Settings.parse("")? == base
+    assert Settings.parse(" \r\n\t\x0b\x0c")? == base
+    assert Settings.parse("\u{a0}\u{2003}\n")? == base
+    assert Settings.parse("{}")? == base
+    assert Settings.parse("{\"size\": 15.5}")? == Settings { size: 15.5 }
+    assert Settings.parse("{\"font\": \"Menlo\", \"tabWidth\": 8}")? == Settings { font: "Menlo", tab_width: 8 }
+    assert Settings.parse("{\"tabWidth\": 2, \"size\": 9, \"font\": \"Fira Code\"}")?
+        == Settings { font: "Fira Code", size: 9.0, tab_width: 2 }
+    assert Settings.parse("\n {\"size\": 6} \n")? == Settings { size: 6.0 }
+}
+
+test "settings parity rejects unknown, duplicate and wrong-typed fields" {
+    for wrong in [
+        "{\"unknown\": 1}",
+        "{\"sise\": 3}",
+        "{\"size\": 14, \"unknown\": true}",
+        "{\"tab_width\": 4}",
+        "{\"tabwidth\": 4}",
+        "{\"Size\": 13}",
+        "{\"font_name\": \"Menlo\"}",
+        "{\"font\": \"Menlo\", \"font\": \"Mono\"}",
+        "{\"size\": 13, \"size\": 14}",
+        "{\"tabWidth\": 4, \"tabWidth\": 5}",
+    ] {
+        assert why(try Settings.parse(wrong)) != ""
+    }
+    for wrong in [
+        "null", "[]", "\"settings\"", "13", "true",
+        "{\"font\": 1}", "{\"font\": null}",
+        "{\"size\": \"13\"}", "{\"size\": null}", "{\"size\": true}",
+        "{\"tabWidth\": \"4\"}", "{\"tabWidth\": 4.0}", "{\"tabWidth\": 4e0}", "{\"tabWidth\": -1}",
+        "{\"size\": 13} x", "{\"size\": 13} {}",
+    ] {
+        assert why(try Settings.parse(wrong)) != ""
+    }
+}
+
+test "settings parity keeps numeric bounds and checks size first" {
+    assert Settings.parse("{\"size\": 6}")?.size == 6.0
+    assert Settings.parse("{\"size\": 40}")?.size == 40.0
+    assert Settings.parse("{\"size\": 6.0}")?.size == 6.0
+    assert Settings.parse("{\"size\": 40.0}")?.size == 40.0
+    assert Settings.parse("{\"size\": 15.25}")?.size == 15.25
+    assert Settings.parse("{\"tabWidth\": 1}")?.tab_width == 1
+    assert Settings.parse("{\"tabWidth\": 16}")?.tab_width == 16
+    for wrong in ["{\"size\": 5.999}", "{\"size\": 40.001}", "{\"size\": -1}", "{\"size\": 0}", "{\"size\": 41}"] {
+        assert why(try Settings.parse(wrong)) == "size has to be from 6 to 40"
+    }
+    for wrong in ["{\"tabWidth\": 0}", "{\"tabWidth\": 17}", "{\"tabWidth\": 99}"] {
+        assert why(try Settings.parse(wrong)) == "tabWidth has to be from 1 to 16"
+    }
+    assert why(try Settings.parse("{\"size\": 1e39}")) != ""
+    assert why(try Settings.parse("{\"tabWidth\": 18446744073709551616}")) != ""
+    assert why(try Settings.parse("{\"size\": 900, \"tabWidth\": 0}")) == "size has to be from 6 to 40"
+    assert why(try Settings.parse("{\"tabWidth\": 0, \"size\": 900}")) == "size has to be from 6 to 40"
+    assert why(try Settings.parse("{\"size\": 900, \"unknown\": 1}")) != "size has to be from 6 to 40"
+}
+
+test "settings parity cleans fonts like Rust" {
+    assert font_name("") == ""
+    assert font_name(" \t\r\n") == ""
+    assert font_name("\u{a0}JetBrains Mono\u{2003}") == "JetBrains Mono"
+    assert font_name("  JetBrains Mono  ") == "JetBrains Mono"
+    assert font_name("\"Iosevka Term\"") == "Iosevka Term"
+    assert font_name("Fira, Code") == "Fira Code"
+    assert font_name("Foo\\Bar") == "FooBar"
+    assert font_name("  \"A, B\\C\"  ") == "A BC"
+    assert font_name("Menlo") == "Menlo"
+    let set = Settings.parse("{\"font\": \"  \\\"JetBrains, Mono\\\"  \"}")?
+    assert set.font == "  \"JetBrains, Mono\"  "
+    assert font_name(set.font) == "JetBrains Mono"
+}
+
+test "settings parity reloads changed settings and resets when removed" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("settings-parity-reload")?
+        defer remove_folder(dir)
+        let file = "$dir/config/settings.json"
+        let last: Option<str> = .None
+        assert read_settings(file, mut last)? == .Some(Settings {})
+        assert read_settings(file, mut last)? is .None
+        put(file, "")?
+        assert read_settings(file, mut last)? is .None
+        put(file, "{\"font\": \"Iosevka, \\\"Term\\\"\", \"tabWidth\": 2}")?
+        assert read_settings(file, mut last)? == .Some(Settings { font: "Iosevka, \"Term\"", tab_width: 2 })
+        assert read_settings(file, mut last)? is .None
+        put(file, "{\"size\": 41}")?
+        assert why(try read_settings(file, mut last)) == "$file: size has to be from 6 to 40"
+        assert read_settings(file, mut last)? is .None
+        put(file, "{\"size\": 40, \"tabWidth\": 16}")?
+        assert read_settings(file, mut last)? == .Some(Settings { size: 40.0, tab_width: 16 })
+        std.sys.Fs.remove(file)?
+        assert read_settings(file, mut last)? == .Some(Settings {})
+        assert read_settings(file, mut last)? is .None
+    }
+}
+
+test "settings parity reads and writes zoom like Rust" {
+    assert next_zoom(0.5, .Some(true)) == .Some(0.75)
+    assert next_zoom(0.5, .Some(false)) is .None
+    assert next_zoom(1.05, .Some(true)) == .Some(1.1)
+    assert next_zoom(1.05, .Some(false)) == .Some(1.0)
+    assert next_zoom(2.5, .Some(true)) is .None
+    assert next_zoom(2.5, .Some(false)) == .Some(2.0)
+    assert next_zoom(1.0, .None) == .Some(1.0)
+
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("settings-parity-zoom")?
+        defer remove_folder(dir)
+        put("$dir/zoom", " \u{a0}0.8\u{2003}\r\n")?
+        assert read_zoom(dir) == 0.8
+        put("$dir/zoom", "0.800000011920929")?
+        assert read_zoom(dir) == 0.8
+        put("$dir/zoom", "+1.25")?
+        assert read_zoom(dir) == 1.25
+        put("$dir/zoom", "2e0")?
+        assert read_zoom(dir) == 2.0
+        for wrong in ["", "  ", "3", "0.8x", "nan", "inf", "-1", "1e999"] {
+            put("$dir/zoom", wrong)?
+            assert read_zoom(dir) == 1.0
+        }
+        keep_zoom("$dir/deep/state", 1.0)
+        assert read_zoom("$dir/deep/state") == 1.0
+        assert text_at("$dir/deep/state/zoom")? == "1"
+        keep_zoom("$dir/deep/state", 0.8)
+        assert read_zoom("$dir/deep/state") == 0.8
+        assert text_at("$dir/deep/state/zoom")? == "0.8"
+        keep_zoom("$dir/deep/state", 2.0)
+        assert read_zoom("$dir/deep/state") == 2.0
+        assert text_at("$dir/deep/state/zoom")? == "2"
+    }
+}
