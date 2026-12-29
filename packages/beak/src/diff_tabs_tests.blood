@@ -99,3 +99,61 @@ test "only closing the last editable view risks a draft and a dirty preview surv
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "saving a one-file diff after leaving edit mode never saves another draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-one-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("keep ")
+        s.typed(mut tx)
+        s.show_diff(of_file("c"), true, mut tx)
+        assert s.in_diff() && s.one_file() && s.changes.d.editing.file is .None
+        s.edits.opened("c", "c")
+        s.edits.changed("c", "new c")
+        s.save_current(mut tx)
+        assert (std.sys.Fs.read_text("$root/c") ?? "") == "new c"
+        assert s.edits.draft("c") is .None
+        assert s.edits.draft("a") == .Some("keep a")
+        s.save_current(mut tx)
+        assert s.edits.draft("a") == .Some("keep a")
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "a"
+        s.show_diff(of_file("c", true), true, mut tx)
+        assert s.edited_in_diff() is .None
+        s.show_diff(DiffTab.all(.None), true, mut tx)
+        assert s.edited_in_diff() is .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "moving back a restored diff keeps a draft held only by its file" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("return-diff-draft", ["a", "c"])
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx =>
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("changed ")
+            s.typed(mut tx)
+            s.run_command(.MoveTabToANewWindow, mut tx)
+        })
+        assert app.windows.len() == 2
+        let small = app.windows[1].key
+        let _ = app.step(small, { mut s, mut tx =>
+            // A small window restored from an earlier version can contain a diff.
+            s.loading = false
+            s.edits.git = true
+            s.snapshot.changes = [repo.Change { path: "a", status: .Modified, old: "before", new: "a" }]
+            s.pane.open[0] = Buffer.diff_tab(tx.number(), of_file("a"), false)
+            assert s.is_held("a") && s.edits.draft("a") == .Some("changed a")
+            s.run_command(.MoveTabsBackToMainWindow, mut tx)
+        })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        assert app.windows[0].edits.draft("a") == .Some("changed a")
+        assert app.windows[0].pane.open.len() == 1 && app.windows[0].pane.open[0].diff is .None
+        assert app.windows[0].pane.open[0].edit.text.same("changed a")
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "a"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
