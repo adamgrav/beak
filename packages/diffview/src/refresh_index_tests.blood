@@ -1,0 +1,115 @@
+/// Reuse of selections and layout when files are refreshed by key.
+namespace diffview.tests
+
+priv fn refresh_at(side: diffs.Side, line: u32) -> diffs.LineRef {
+    diffs.LineRef { side, line }
+}
+
+priv fn refresh_file(name: str, old: str, new: str) -> diffs.FileDiff {
+    diffs.diff(.Some(name.clone()), .Some(name.clone()), old.clone(), new.clone(), diffs.Options { context: 0 })
+}
+
+priv fn refresh_point(file: u32, line: u32) -> diffs.Point {
+    diffs.Point { file, at: refresh_at(.New, line), byte: 0 }
+}
+
+test "refresh moves selection, cursor and pick to reordered files" {
+    let was = [
+        refresh_file("a", "a old\n", "a new\n"),
+        refresh_file("b", "b old\n", "b new\n"),
+        refresh_file("c", "c old\n", "c new\n"),
+    ]
+    let d = diffview.Diff {}
+    d.show(was, ["key a", "key b", "key c"])
+    d.selected = .Some(diffs.Lines { file: 1, from: refresh_at(.New, 1), to: refresh_at(.New, 1) })
+    d.cursor = .Some(diffview.Cursor { file: 2, at: refresh_at(.New, 1) })
+    d.pick = .Some(diffs.Pick { from: refresh_point(0, 1), to: refresh_point(1, 1), side: .New })
+    let now = [
+        refresh_file("c", "c old\n", "c new\n"),
+        refresh_file("a", "a old\n", "a new\n"),
+        refresh_file("b", "b old\n", "b new\n"),
+    ]
+    d.refresh(was, now, ["key c", "key a", "key b"])
+    assert d.selected == .Some(diffs.Lines { file: 2, from: refresh_at(.New, 1), to: refresh_at(.New, 1) })
+    assert d.cursor == .Some(diffview.Cursor { file: 0, at: refresh_at(.New, 1) })
+    assert d.pick == .Some(diffs.Pick { from: refresh_point(1, 1), to: refresh_point(2, 1), side: .New })
+}
+
+test "refresh matches duplicate keys and changed sides exactly" {
+    // New duplicates with the same key: the last one with the same text wins, even when a
+    // differently changed duplicate follows it in the list.
+    let a = refresh_file("a", "a old\n", "a new\n")
+    let d = diffview.Diff {}
+    d.show([a.clone()], ["shared"])
+    d.selected = .Some(diffs.Lines.one(0, refresh_at(.New, 1)))
+    let first = [a.clone(), refresh_file("a", "a old changed\n", "a new\n")]
+    d.refresh([a.clone()], first, ["shared", "shared"])
+    assert d.selected == .Some(diffs.Lines.one(0, refresh_at(.New, 1)))
+
+    let d = diffview.Diff {}
+    d.show([a.clone()], ["shared"])
+    d.selected = .Some(diffs.Lines.one(0, refresh_at(.New, 1)))
+    let same = [a.clone(), a.clone()]
+    d.refresh([a.clone()], same, ["shared", "shared"])
+    assert d.selected == .Some(diffs.Lines.one(1, refresh_at(.New, 1)))
+
+    // Previous duplicates keep their own text, and both map to their matching new files.
+    let a2 = refresh_file("a", "a old 2\n", "a new 2\n")
+    let was = [a.clone(), a2.clone()]
+    let d = diffview.Diff {}
+    d.show(was, ["shared", "shared"])
+    d.cursor = .Some(diffview.Cursor { file: 0, at: refresh_at(.New, 1) })
+    d.selected = .Some(diffs.Lines.one(1, refresh_at(.New, 1)))
+    d.pick = .Some(diffs.Pick { from: refresh_point(0, 1), to: refresh_point(1, 1), side: .New })
+    d.refresh(was, [a2.clone(), a.clone()], ["shared", "shared"])
+    assert d.cursor == .Some(diffview.Cursor { file: 1, at: refresh_at(.New, 1) })
+    assert d.selected == .Some(diffs.Lines.one(0, refresh_at(.New, 1)))
+    assert d.pick == .Some(diffs.Pick { from: refresh_point(1, 1), to: refresh_point(0, 1), side: .New })
+
+    // A changed side or a different key is no reuse at all.
+    let b = refresh_file("b", "b old\n", "b new\n")
+    let d = diffview.Diff {}
+    d.show([a.clone(), b.clone()], ["key a", "key b"])
+    d.cursor = .Some(diffview.Cursor { file: 0, at: refresh_at(.New, 1) })
+    d.selected = .Some(diffs.Lines.one(1, refresh_at(.New, 1)))
+    d.pick = .Some(diffs.Pick { from: refresh_point(0, 1), to: refresh_point(1, 1), side: .New })
+    let changed = [refresh_file("a", "a old changed\n", "a new\n"), refresh_file("b", "b old\n", "b new changed\n")]
+    d.refresh([a.clone(), b.clone()], changed, ["key a", "key b"])
+    assert d.cursor is .None && d.selected is .None && d.pick is .None
+
+    let d = diffview.Diff {}
+    d.show([a.clone()], ["key a"])
+    d.cursor = .Some(diffview.Cursor { file: 0, at: refresh_at(.New, 1) })
+    d.selected = .Some(diffs.Lines.one(0, refresh_at(.New, 1)))
+    d.pick = .Some(diffs.Pick { from: refresh_point(0, 1), to: refresh_point(0, 1), side: .New })
+    d.refresh([a.clone()], [refresh_file("other", "a old\n", "a new\n")], ["key other"])
+    assert d.cursor is .None && d.selected is .None && d.pick is .None
+}
+
+test "refresh keeps editing and the layout cache across reorder and side changes" {
+    let a = refresh_file("a", "1\n2\n3\n4\n5\n", "1\nX\n3\nY\n5\n")
+    let b = refresh_file("b", "b old\n", "b new\n")
+    let was = [a.clone(), b.clone()]
+    let d = diffview.Diff {}
+    d.show(was, ["key a", "key b"])
+    d.fit(was, 600.0, 300.0)
+    d.rows.set_collapsed(was, 1, true)
+    d.rows.set_body(was, 1, .Some(90.0))
+    assert was[0].gap(1).n > 0
+    d.rows.open(was, 0, 1, .All)
+    assert d.rows.files[0].folds[1].all
+    assert d.edit(was, 0, .Some(1))
+    let now = [b.clone(), a.clone()]
+    d.refresh(was, now, ["key b", "key a"])
+    assert d.editing.file == .Some(1) && d.rows.editing == .Some(1)
+    assert d.rows.files[1].folds[1].all && !d.rows.files[1].collapsed
+    assert d.rows.files[0].collapsed && d.rows.files[0].body == .Some(90.0)
+
+    // The old side changing does not end editing; the new side changing does.
+    let old_changed = [b.clone(), refresh_file("a", "1\n2\n3\n4\n6\n", "1\nX\n3\nY\n5\n")]
+    d.refresh(now, old_changed, ["key b", "key a"])
+    assert d.editing.file == .Some(1) && d.rows.editing == .Some(1)
+    let new_changed = [b.clone(), refresh_file("a", "1\n2\n3\n4\n6\n", "1\nX\n3\nZ\n5\n")]
+    d.refresh(old_changed, new_changed, ["key b", "key a"])
+    assert d.editing.file is .None && d.rows.editing is .None
+}

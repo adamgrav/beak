@@ -169,6 +169,33 @@ priv fn old_leaf(had: [Leaf], at: u64, key: str) -> Option<u64> {
     .None
 }
 
+/// Scrolling usually keeps the order. Build the index only on the first miss in a large
+/// collection. Consumed leaves have an empty key and fall off the front of the chain.
+struct LeafIndex {
+    heads: Map<str, u64> = Map.new()
+    next: Vec<Option<u64>> = []
+}
+
+fn LeafIndex.take(mut l: LeafIndex, had: [Leaf], at: u64, key: str) -> Option<u64> {
+    if at < had.len && had[at].key == key { return .Some(at) }
+    if had.len < 24 || key.is_empty() { return old_leaf(had, at, key) }
+    if l.next.is_empty() {
+        l.next = Vec.filled(had.len, .None)
+        let i = had.len
+        while i > 0 {
+            i -= 1
+            if had[i].key.is_empty() { continue }
+            l.next[i] = l.heads.lookup_str(had[i].key)
+            l.heads.insert_str_view(had[i].key, i)
+        }
+    }
+    let i = l.heads.lookup_str(key)?
+    while i < had.len && had[i].key.is_empty() { i = l.next[i] ?? had.len }
+    if i == had.len { l.heads.insert_str_view(key, i); return .None }
+    l.heads.insert_str_view(key, l.next[i] ?? had.len)
+    .Some(i)
+}
+
 /// Lays out what stands in place of the lines of files.
 pub fn Window.fit_leaves(mut s: Window, w: f32) {
     let unchanged = s.changes.leaves_rev == .Some(s.changes.files_rev)
@@ -182,6 +209,7 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
     s.changes.leaves_for = host
     s.changes.leaves_code = s.code
     let all: Vec<Leaf> = Vec.with_capacity(had.len())
+    let index = LeafIndex {}
     for i in 0..s.changes.files.len() {
         let page = s.is_page(i)
         let picture = match s.change(i) { .Some(c) => c.old_picture is .Some(_) || c.new_picture is .Some(_), .None => false }
@@ -190,7 +218,7 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
             let path = s.changes.keys[i].path
             if is_markdown(path) && !had.is_empty() {
                 let key = "$of ${s.changes.keys[i].staged} $path"
-                if old_leaf(had, all.len(), key) is .Some(at) {
+                if index.take(had, all.len(), key) is .Some(at) {
                     let leaf = std.mem.replace(mut had[at], Leaf { key: "" })
                     let (old, new): (view str, view str) = (s.changes.files[i].old.text, s.changes.files[i].new.text)
                     if std.mem.take(mut leaf.page) is .Some(p) {
@@ -218,7 +246,7 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
             continue
         }
         let key = "$of ${s.changes.keys[i].staged} ${s.changes.keys[i].path}"
-        let leaf = match old_leaf(had, all.len(), key) { .Some(at) => std.mem.replace(mut had[at], Leaf { key: "" }), .None => Leaf { key } }
+        let leaf = match index.take(had, all.len(), key) { .Some(at) => std.mem.replace(mut had[at], Leaf { key: "" }), .None => Leaf { key } }
         leaf.at = i
         if !unchanged { leaf.picture = .None }
         if page {
