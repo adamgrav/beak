@@ -1,0 +1,118 @@
+namespace editor.tests
+
+priv const WOPT: ui.Mods = ui.Mods { opt: true }
+priv const WSHIFTOPT: ui.Mods = ui.Mods { opt: true, shift: true }
+
+priv fn wkey(mut e: editor.Edit, key: ui.KeyIn, mods: ui.Mods) {
+    let _ = e.key(mut editor.Grid {}, key, mods)
+}
+
+test "word moves across an empty CRLF line match Rune" {
+    let t = editor.Text.new("a\r\n\r\nb")
+    assert t.word_before(5) == 0
+    assert t.word_before(4) == 0
+    assert t.word_before(3) == 0
+    assert t.word_before(6) == 5
+    assert t.word_after(0) == 1
+    assert t.word_after(1) == 6
+    assert t.word_after(2) == 6
+    assert t.word_after(4) == 6
+}
+
+test "option up and down paragraphs match Rune on CRLF" {
+    let e = editor.Edit.new("")
+    e.text = editor.Text.new("abc\r\n\r\ndef")
+    e.set_caret(0)
+    for to in [3u64, 5u64, 10u64] {
+        wkey(mut e, .Down, WOPT)
+        assert e.caret().focus == to
+    }
+    e.set_caret(10)
+    for to in [7u64, 5u64, 0u64] {
+        wkey(mut e, .Up, WOPT)
+        assert e.caret().focus == to
+    }
+}
+
+test "word motion clamps out-of-range and mid-character offsets" {
+    let t = editor.Text.new("aé日")
+    let mid = 2u64
+    assert t.word_before(mid) == t.word_before(1)
+    assert t.word_after(mid) == t.word_after(1)
+    assert t.unit(mid, .Word) == t.unit(1, .Word)
+    assert t.next(mid) == t.next(1)
+    assert t.before(999) == t.before(t.len())
+    assert t.word_before(999) == t.word_before(t.len())
+    assert t.word_after(999) == t.len()
+    assert t.unit(mid, .Line) == t.unit(1, .Line)
+    let empty = editor.Text.new("")
+    assert empty.word_before(5) == 0 && empty.word_after(5) == 0
+    assert empty.unit(5, .Word) == (0, 0)
+}
+
+test "camel case stays one word for moves and double click" {
+    let s = "fooBarBaz XMLParser v2Thing"
+    let t = editor.Text.new(s)
+    assert t.word_before(s.len) == 20
+    assert t.word_after(0) == 9
+    assert t.unit(3, .Word) == (0, 9)
+    assert t.unit(12, .Word) == (10, 19)
+}
+
+test "shift word and paragraph moves extend the anchor both ways" {
+    let e = editor.Edit.new("one two three")
+    e.set_caret(13)
+    wkey(mut e, .Left, WSHIFTOPT)
+    assert e.range() == (8, 13) && e.caret().anchor == 13 && e.caret().focus == 8
+    wkey(mut e, .Left, WSHIFTOPT)
+    assert e.range() == (4, 13) && e.caret().anchor == 13 && e.caret().focus == 4
+    wkey(mut e, .Right, WSHIFTOPT)
+    assert e.range() == (7, 13) && e.caret().anchor == 13 && e.caret().focus == 7
+
+    let p = editor.Edit.new("a\nbc\nde")
+    p.set_caret(6)
+    wkey(mut p, .Up, WSHIFTOPT)
+    assert p.range() == (5, 6) && p.caret().anchor == 6 && p.caret().focus == 5
+    wkey(mut p, .Up, WSHIFTOPT)
+    assert p.range() == (2, 6) && p.caret().anchor == 6 && p.caret().focus == 2
+    p.set_caret(2)
+    wkey(mut p, .Down, WSHIFTOPT)
+    assert p.range() == (2, 4) && p.caret().anchor == 2 && p.caret().focus == 4
+    wkey(mut p, .Down, WSHIFTOPT)
+    assert p.range() == (2, 7) && p.caret().anchor == 2 && p.caret().focus == 7
+}
+
+test "wrapped row end keeps its row on option click and release" {
+    let sheet = editor.Sheet { base: editor.Base { size: 10.0, line_h: 10.0 } }
+    let e = editor.Edit.new("one two three four", .Page)
+    let p = editor.Page {}
+    p.show(e, move sheet, 60.0, 100.0)
+    let opt = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1 }
+        x: 48.0
+        y: 5.0
+        rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        mods: ui.Mods { opt: true }
+        time_ns: 1
+    }
+    let _ = p.handle(mut e, opt)
+    assert e.carets().all.len() == 2 && e.caret().focus == 8 && e.caret().upper
+
+    let e2 = editor.Edit.new("one two three four", .Page)
+    let p2 = editor.Page {}
+    let sheet2 = editor.Sheet { base: editor.Base { size: 10.0, line_h: 10.0 } }
+    p2.show(e2, move sheet2, 60.0, 100.0)
+    e2.select(0, 18)
+    let down = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1 }
+        x: 48.0
+        y: 5.0
+        rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        mods: ui.Mods {}
+        time_ns: 1
+    }
+    let _ = p2.handle(mut e2, down)
+    let up = ui.InputEvent { kind: .Up { button: .Left }, ..down }
+    let _ = p2.handle(mut e2, up)
+    assert e2.caret().focus == 8 && e2.caret().upper
+}
