@@ -115,38 +115,40 @@ pub fn Window.open_history(mut s: Window, path: str, mut tx: Tx) needs { Machine
 }
 
 priv fn Window.ask_for_history(mut s: Window, path: str, mut tx: Tx) {
-    s.history_asked = true
+    s.history_asked = .Some(path.clone())
     tx.wish(.Ask { question: .History { root: s.edits.root.clone(), path: path.clone() } })
 }
 
 /// There are new commits, perhaps of the file whose history shows.
 pub fn Window.read_history_again(mut s: Window, mut tx: Tx) {
     s.source.graph = repo.Graph.new(s.log.clone())
-    if s.history is .Some(h) { let path = h.path.clone(); s.ask_for_history(path, mut tx) }
+    // A refresh should never bring a previous file back on top of a new request.
+    if s.history_asked is .Some(path) { let again = path.clone(); s.ask_for_history(again, mut tx) }
+    else if s.history is .Some(h) { let path = h.path.clone(); s.ask_for_history(path, mut tx) }
 }
 
 pub fn Window.history_read(mut s: Window, move h: repo.History, mut tx: Tx) needs { Machine } {
-    if !s.history_asked { return }
-    s.history_asked = false
+    if !(s.history_asked is .Some(path) && path == h.path) { return }
+    s.history_asked = .None
     if h.graph.log.is_empty() {
         s.close_history(mut tx)
         s.notice("No history", "No commit has ${h.path} yet.")
         return
     }
     let again = s.history is .Some(old) && old.path == h.path
-    if !again { s.ask_for_commit(h.graph.log[0].id.clone(), .File { path: h.names[0].clone() }, mut tx) }
+    if !again && !h.names.is_empty() { s.ask_for_commit(h.graph.log[0].id.clone(), .File { path: h.names[0].clone() }, mut tx) }
     s.history = .Some(h)
 }
 
-pub fn Window.close_history(mut s: Window, mut _tx: Tx) needs { Machine } {
-    s.history_asked = false
+pub fn Window.close_history(mut s: Window, mut tx: Tx) needs { Machine } {
+    if std.mem.take(mut s.history_asked) is .Some(_) { tx.wish(.StopHistory) }
     if std.mem.take(mut s.history) is .Some(_) { s.close_commit() }
 }
 
 /// Shows the commit that a line is from.
 pub fn Window.go_to_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine } {
     if s.ask_owner(.Commit { id: id.clone() }, mut tx) { return }
-    s.history_asked = false
+    if std.mem.take(mut s.history_asked) is .Some(_) { tx.wish(.StopHistory) }
     s.history = .None
     s.show(.Changes, mut tx)
     s.ask_for_commit(id, .All, mut tx)
