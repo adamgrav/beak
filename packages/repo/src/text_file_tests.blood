@@ -64,3 +64,110 @@ test "says what the system says" {
         assert (try read("/no/such/file")) == .Err(Fault.new("No such file or directory (os error 2)"))
     }
 }
+
+test "saves a file whose name is near the limit" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("long-name")?
+        defer remove_folder(dir)
+        let name = "a".repeat(250)
+        let file = "$dir/$name"
+        put(file, "old")?
+        save(file, .Some("old"), "new")?
+        assert text_at(file)? == "new"
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "never copies over a file that is already there" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("copy-new")?
+        defer remove_folder(dir)
+        let from = "$dir/from"
+        let to = "$dir/to"
+        put(from, "source")?
+        put(to, "kept")?
+        set_mode(from, "755")?
+        set_mode(to, "600")?
+        assert (try copy_as_is(from, to)) is .Err(_)
+        assert text_at(to)? == "kept"
+        assert mode_of(to)? == 0o600
+        copy_as_is(from, "$dir/new")?
+        assert text_at("$dir/new")? == "source"
+        assert mode_of("$dir/new")? == 0o755
+    }
+}
+
+test "leaves a temporary file it does not own alone" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("other-temp")?
+        defer remove_folder(dir)
+        let file = "$dir/run.sh"
+        put(file, "old")?
+        let other = "$dir/.run.sh.${std.sys.Process.pid()}.tmp"
+        put(other, "keep")?
+        save(file, .Some("old"), "new")?
+        assert text_at(file)? == "new"
+        assert text_at(other)? == "keep"
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "detects a file changed on disk" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("changed")?
+        defer remove_folder(dir)
+        let file = "$dir/note"
+        put(file, "one")?
+        save(file, .Some("one"), "two")?
+        put(file, "made elsewhere")?
+        assert (try save(file, .Some("two"), "three")) is .Err(.Changed)
+        assert text_at(file)? == "made elsewhere"
+        assert std.sys.Fs.list(dir)?.len() == 1
+        std.sys.Fs.remove(file)?
+        assert (try save(file, .Some("made elsewhere"), "three")) is .Err(.Changed)
+        assert (try std.sys.Fs.stat(file)) is .Err(_)
+    }
+}
+
+test "knows which flush errors may fall back" {
+    for code in [std.os.EINVAL, std.os.ENOTSUP, std.os.ENOTTY, DARWIN_EOPNOTSUPP] {
+        assert sync_error_unsupported(std.sys.io_of(code, "").kind)
+    }
+    for code in [std.os.EIO, std.os.EACCES, std.os.EPERM, std.os.ENOSPC, std.os.EROFS] {
+        assert !sync_error_unsupported(std.sys.io_of(code, "").kind)
+    }
+    assert sync_error_unsupported(.Invalid)
+    assert sync_error_unsupported(.Other { code: std.os.ENOTSUP })
+    assert sync_error_unsupported(.Other { code: std.os.ENOTTY })
+    assert !sync_error_unsupported(.Other { code: std.os.EIO })
+    assert sync_dir_unsupported(.Invalid)
+    assert sync_dir_unsupported(.Other { code: std.os.ENOTSUP })
+    assert !sync_dir_unsupported(.Other { code: std.os.ENOTTY })
+}
+
+test "an entry created or replaced while saving is left alone" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("save-race")?
+        defer remove_folder(dir)
+        let file = "$dir/a"
+        let temp = "$dir/mine"
+        put(temp, "")?
+        put(file, "original")?
+        let before = look(file)?
+        put(file, "another program")?
+        let refused = try { install_text(temp, file, before, "edit")?; false } catch {
+            SaveError.Changed => true
+            SaveError.Failed { .. } => false
+            Fault { .. } => false
+        }
+        assert refused
+        assert text_at(file)? == "another program"
+        assert (try place_new(temp, file)) is .Err(_)
+        assert text_at(file)? == "another program"
+    }
+}

@@ -44,38 +44,92 @@ pub fn save(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.
 }
 
 priv fn save_now(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError, Fault } {
-    let .Some(stat) = look(path)? else {
-        if expected is .Some(_) { fail SaveError.Changed }
-        let file = io(try std.sys.Fs.open(path, .CreateNew))?
-        let wrote = try std.sys.Fs.write_all(file, new)
-        std.sys.Fs.close_quiet(move file)
-        io(move wrote)?
+    let before = look(path)?
+    if before is .Some(stat) {
+        if !(stat.kind is .File) { fail Fault.new("not a regular file") }
+        if expected is .Some(text) {
+            if stat.len != text.len { fail SaveError.Changed }
+            let bytes = io(try std.sys.Fs.read_regular_bounded_nofollow(path, text.len))?
+            if !std.bytes.eq(bytes.view_of(), text) { fail SaveError.Changed }
+        }
+    } else if expected is .Some(_) { fail SaveError.Changed }
+
+    let folder = std.path.parent(path) ?? "."
+    let (pid, seed) = std.sys.Fs.temp_seed("beak")
+    for attempt: u64 in 0..64 {
+        // Keep this name short even when the file's own name is at the limit.
+        let temp = std.os.temp_name(folder, "beak", pid, std.u64.wrapping_add(seed, attempt))
+        if before is .Some(_) {
+            // Preserve permissions, access lists and extended attributes.
+            if !copy_new(path, temp)? { continue }
+        } else {
+            let file = try { std.sys.Fs.open(temp, .CreateNew)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => continue
+                e => fail Fault.io(e)
+            }
+            std.sys.Fs.close_quiet(move file)
+        }
+        let installed = false
+        defer { if !installed { let _ = try std.sys.Fs.remove(temp) } }
+        install_text(temp, path, before, new)?
+        installed = true
+        sync_folder(folder)?
         return
     }
-    // Renaming over a symlink would replace the link, and writing through it another file.
-    if !(stat.kind is .File) { fail Fault.new("not a regular file") }
-    if expected is .Some(text) && !std.bytes.eq(io(try std.sys.Fs.read(path))?.view_of(), text) { fail SaveError.Changed }
-    let folder = std.path.parent(path) ?? ""
-    let temp = std.path.join(folder, ".${folder_name(path)}.${std.sys.Process.pid()}.tmp")
-    let done = try put_in_place(path, temp, new)
-    if move done is .Err(why) {
-        let _ = try std.sys.Fs.remove(temp)
-        fail why
+    fail Fault.os(std.os.EEXIST)
+}
+
+/// Write only our own temporary file. Recheck the destination after the potentially slow flush.
+priv fn install_text(
+    temp: str, path: str, before: Option<std.sys.Stat>, new: str,
+) needs { std.sys.Fs, FileCalls } fails { Fault, SaveError } {
+    let file = io(try std.sys.Fs.open(temp, .WriteOnlyNoFollow))?
+    let wrote = try {
+        std.sys.Fs.truncate(file, 0)?
+        std.sys.Fs.write_all(file, new)?
+        sync_file(file)?
+    }
+    let closed = try std.sys.Fs.close(move file)
+    io(move wrote)?
+    io(move closed)?
+    if before is .None {
+        place_new(temp, path)?
+    } else {
+        if look(path)? != before { fail SaveError.Changed }
+        io(try std.sys.Fs.rename(temp, path))?
     }
 }
 
-/// Writes `new` to `temp`, a copy of the file at `path`, and moves it there.
-priv fn put_in_place(path: str, temp: str, new: str) needs { std.sys.Fs, FileCalls } fails { Fault } {
-    // One that was left behind would be in the way.
-    let _ = try std.sys.Fs.remove(temp)
-    // A copy first, to keep the file's permissions and other attributes.
-    copy_as_is(path, temp)?
-    let file = io(try std.sys.Fs.open(temp, .Truncate))?
-    let wrote = try {
-        std.sys.Fs.write_all(file, new)?
-        std.sys.Fs.sync(file, .Stable)?
+/// Blood already uses fsync when F_FULLFSYNC fails with EINVAL or ENOTSUP.
+/// Some network volumes report ENOTTY or Darwin's distinct EOPNOTSUPP instead.
+priv fn sync_file(file: std.os.Fd) needs { std.sys.Fs, FileCalls } fails { std.sys.IoError } {
+    try { std.sys.Fs.sync(file, .Stable)? } catch {
+        e => if !sync_error_unsupported(e.kind) { fail e } else {
+            loop {
+                try {
+                    let _ = FileCalls.fsync(file.borrow().raw_fd())?
+                    break
+                } catch {
+                    std.os.Errno { code } => if code != std.os.EINTR { fail std.sys.io_of(code, "") }
+                }
+            }
+        }
     }
-    std.sys.Fs.close_quiet(move file)
-    io(move wrote)?
-    io(try std.sys.Fs.rename(temp, path))?
+}
+
+/// Flush the parent after the rename where the volume supports it.
+priv fn sync_folder(folder: str) needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? } catch {
+        e => if !sync_dir_unsupported(e.kind) { fail Fault.io(e) }
+    }
+}
+
+priv fn sync_error_unsupported(kind: std.sys.IoKind) -> bool {
+    sync_dir_unsupported(kind) || (kind is .Other { code } && code == std.os.ENOTTY)
+}
+
+const DARWIN_EOPNOTSUPP: i32 = 102
+
+priv fn sync_dir_unsupported(kind: std.sys.IoKind) -> bool {
+    kind is .Invalid || (kind is .Other { code } && (std.os.full_sync_unsupported(code) || code == DARWIN_EOPNOTSUPP))
 }
