@@ -16,7 +16,7 @@ priv struct Draft {
     /// The text the file on disk is known to hold.
     disk: str
     /// The text that is not saved yet.
-    unsaved: Option<str> = .None
+    unsaved: Option<Writing> = .None
 }
 
 /// A dialog waiting for an answer.
@@ -92,10 +92,10 @@ pub fn Edits.moved(mut e: Edits, old: str, new: str) {
 }
 
 /// The unsaved text of the file at `path`.
-pub fn Edits.draft(e: Edits, path: str) -> Option<view str> from { e } {
+pub fn Edits.draft(e: Edits, path: str) -> Option<str> {
     let (at, there) = e.at(path)
     if !there { return .None }
-    match e.drafts[at].unsaved { .Some(text) => .Some(text[..]), .None => .None }
+    match e.drafts[at].unsaved { .Some(w) => .Some(w.text(e.drafts[at].disk)), .None => .None }
 }
 
 pub fn Edits.is_unsaved(e: Edits, path: str) -> bool {
@@ -125,7 +125,7 @@ pub struct Kept { pub path: str, pub disk: str, pub text: str }
 
 pub fn Edits.drafts(e: Edits) -> Vec<Kept> {
     let out: Vec<Kept> = []
-    for d in e.drafts { if d.unsaved is .Some(text) { out.push(Kept { path: d.path.clone(), disk: d.disk.clone(), text: text.clone() }) } }
+    for d in e.drafts { if d.unsaved is .Some(w) { out.push(Kept { path: d.path.clone(), disk: d.disk.clone(), text: w.text(d.disk) }) } }
     out
 }
 
@@ -136,10 +136,10 @@ pub fn Edits.disk(e: Edits, path: str) -> Option<view str> from { e } {
 }
 
 /// The text a file has here, saved or not.
-pub fn Edits.text(e: Edits, path: str) -> Option<view str> from { e } {
+pub fn Edits.text(e: Edits, path: str) -> Option<str> {
     let (at, there) = e.at(path)
     if !there { return .None }
-    match e.drafts[at].unsaved { .Some(text) => .Some(text[..]), .None => .Some(e.drafts[at].disk[..]) }
+    match e.drafts[at].unsaved { .Some(w) => .Some(w.text(e.drafts[at].disk)), .None => .Some(e.drafts[at].disk.clone()) }
 }
 
 /// Takes in the files as they are on disk now, keeping what is unsaved.
@@ -148,7 +148,7 @@ pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) {
         if c.staged { continue }
         // Something else wrote the same text.
         let (at, there) = e.at(c.path)
-        if there && e.drafts[at].unsaved is .Some(text) && text == c.new {
+        if there && e.drafts[at].unsaved is .Some(w) && w.text(e.drafts[at].disk) == c.new {
             e.drafts[at].disk = c.new.clone()
             e.drafts[at].unsaved = .None
         }
@@ -169,7 +169,15 @@ pub fn Edits.opened(mut e: Edits, path: str, text: str) {
 
 pub fn Edits.changed(mut e: Edits, path: str, move text: str) {
     let (at, there) = e.at(path)
-    if there { e.drafts[at].unsaved = if text == e.drafts[at].disk { .None } else { .Some(text) } }
+    if there { e.drafts[at].unsaved = if text == e.drafts[at].disk { .None } else { .Some(.Whole { text }) } }
+}
+
+/// Keeps the unsaved text in step with the open buffer.
+fn Edits.typed(mut e: Edits, b: Buffer) {
+    let (at, there) = e.at(b.path)
+    if !there { return }
+    let old = std.mem.take(mut e.drafts[at].unsaved)
+    e.drafts[at].unsaved = writing(move old, b, e.drafts[at].disk)
 }
 
 pub fn Edits.refuse(mut e: Edits, path: str, why: str) {
@@ -203,7 +211,8 @@ pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { r
     for path in paths {
         let (at, there) = e.at(path)
         if !there { continue }
-        let .Some(text) = std.mem.take(mut e.drafts[at].unsaved) else { continue }
+        let .Some(w) = e.drafts[at].unsaved else { continue }
+        let text = w.text(e.drafts[at].disk)
         let expected: Option<str> = if over { .None } else { .Some(e.drafts[at].disk.clone()) }
         let kept = try { repo.save(whole(e.root, path), expected, text)?; true } catch {
             repo.SaveError.Changed => { out.changed.push(path.clone()); false }
@@ -213,7 +222,7 @@ pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { r
                 false
             }
         }
-        if kept { e.drafts[at].disk = text; out.any = true } else { e.drafts[at].unsaved = .Some(text) }
+        if kept { e.drafts[at].disk = text; e.drafts[at].unsaved = .None; out.any = true }
     }
     out
 }

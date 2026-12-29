@@ -1,0 +1,87 @@
+namespace beak
+
+priv fn agree_with_buffer(mut kept: Edits, b: Buffer, disk: str) {
+    kept.typed(b)
+    let text = b.text()
+    assert kept.is_unsaved(b.path) == (text != disk)
+    assert kept.disk(b.path) == .Some(disk[..])
+    assert kept.text(b.path) == .Some(text.clone())
+    if text == disk {
+        assert kept.draft(b.path) is .None
+        assert kept.drafts().is_empty()
+    } else {
+        assert kept.drafts()[0].text == text
+        assert kept.draft(b.path) == .Some(text)
+    }
+}
+
+test "draft parts follow batches, undo and redo with Unicode and file line endings" {
+    let rng = std.rand.seeded(88_113)
+    let bodies: [str; 5] = ["", "短い🌱\n", "élèves\r\nもう一つ\r\n", "a\r\nb\nc\r\n", "a\rb\nc\n"]
+    let bits: [str; 8] = ["😀", " ", "e\u{301}", "漢字\nw", "", "ab\r\n", "ë", "😶‍🌫️"]
+    for disk in bodies {
+        let b = Buffer.new(1, "test", disk, .None, false)
+        let kept = Edits {}
+        kept.opened("test", disk)
+        for group in 0..400u64 {
+            for _ in 0..(1 + rng.below(5)) {
+                let mode = rng.below(10)
+                if mode == 0 { let _ = b.edit.undo() }
+                else if mode == 1 { let _ = b.edit.redo() }
+                else if mode == 2 && b.edit.text.len() > 0 {
+                    let end = b.edit.text.len()
+                    b.edit.change([editor.Change { from: 0, to: 0, with: "ß" }, editor.Change { from: end, to: end, with: "🇳🇱" }], .None)
+                } else {
+                    let a = b.edit.text.floor(rng.below(b.edit.text.len() + 1))
+                    let z = b.edit.text.floor(std.num.min(a + rng.below(15), b.edit.text.len()))
+                    b.edit.select(a, z)
+                    b.edit.insert(bits[rng.below(bits.len())])
+                }
+            }
+            agree_with_buffer(mut kept, b, disk)
+            if group % 31 == 0 {
+                b.set_text(disk)
+                agree_with_buffer(mut kept, b, disk)
+            }
+        }
+    }
+}
+
+test "draft parts keep two distant changes without copying the lines between them" {
+    let disk = std.text.repeat("A longer line of text in a large file.\n", 30000)
+    let b = Buffer.new(12, "file", disk, .None, false)
+    b.edit.set_caret(3)
+    b.edit.insert("😀")
+    let w = writing(.None, b, disk)
+    b.edit.set_caret(b.edit.text.len() - 3)
+    b.edit.insert("missing")
+    let w = writing(move w, b, disk)
+    assert w is .Some(.Parts { .. })
+    if w is .Some(.Parts { parts }) {
+        assert parts.changes.len() == 2 && parts.strings.len() == 2
+        assert parts.strings[0] == "😀" && parts.strings[1] == "missing"
+        assert parts.plain is .None
+        assert parts.text(disk) == b.text()
+    }
+    assert b.edit.undo() && b.edit.undo()
+    assert writing(move w, b, disk) is .None
+}
+
+test "draft parts rescan a different pane, a whole replacement and expired edit history" {
+    let disk = "one\ntwo\n"
+    let kept = Edits {}
+    kept.opened("test", disk)
+    let a = Buffer.new(51, "test", disk, .None, false)
+    let b = Buffer.new(52, "test", disk, .None, false)
+    a.edit.insert("a")
+    b.edit.insert("b")
+    agree_with_buffer(mut kept, a, disk)
+    agree_with_buffer(mut kept, b, disk)
+    kept.changed("test", "whole")
+    assert kept.text("test") == .Some("whole")
+    agree_with_buffer(mut kept, b, disk)
+    for _ in 0..1100u64 { b.edit.insert("x") }
+    agree_with_buffer(mut kept, b, disk)
+    b.set_text(disk)
+    agree_with_buffer(mut kept, b, disk)
+}

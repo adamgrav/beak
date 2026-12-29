@@ -1,0 +1,91 @@
+/// The portion of an editor's text that must outlive the editor itself.
+namespace beak
+
+/// Already complete for replacements made outside the editor. For typing,
+/// keep only the bytes that differ from disk and the ranges they replace.
+/// The buffer number is unique across panes and windows.
+enum Writing {
+    Whole { text: str }
+    Parts { parts: Parts }
+}
+
+struct Parts {
+    buffer: u64
+    rev: u64
+    size: u64
+    /// The editor uses LF throughout. Only a CRLF buffer needs another base.
+    plain: Option<str> = .None
+    /// Each change is relative to that base, sorted and disjoint.
+    changes: Vec<highlights.Change> = []
+    strings: Vec<str> = []
+}
+
+fn Writing.text(w: Writing, disk: str) -> str {
+    match w {
+        .Whole { text } => text.clone()
+        .Parts { parts } => parts.text(disk)
+    }
+}
+
+fn Parts.text(p: Parts, disk: str) -> str {
+    let base = p.plain ?? disk
+    let out = std.text.with_capacity(p.size)
+    let at: u64 = 0
+    for i in 0..p.changes.len() {
+        let c = p.changes[i]
+        out.push(base[at..c.at])
+        out.push(p.strings[i])
+        at = c.at + c.removed
+    }
+    out.push(base[at..])
+    if p.plain is .Some(_) { out.replace("\n", "\r\n") } else { out }
+}
+
+/// Follow a batch of edits in the order they happened. Inserted bytes are
+/// read from the final text only after their coordinates are composed.
+fn writing(move old: Option<Writing>, b: Buffer, disk: str) -> Option<Writing> {
+    let rev = b.edit.rev()
+    if old is .Some(.Parts { parts }) && parts.buffer == b.id && (parts.plain is .Some(_)) == b.crlf {
+        if parts.rev == rev { return old }
+        if b.edit.since(parts.rev) is .Some(deltas) {
+            let .Some(.Parts { parts: p }) = move old else { return .None }
+            for d in deltas {
+                highlights.follow(mut p.changes, highlights.Change { at: d.at, removed: d.removed, added: d.inserted })
+            }
+            p.rev = rev
+            p.size = b.edit.text.len()
+            return keep_parts(move p, b.edit.text, disk)
+        }
+    }
+
+    // First edit, a different pane, or older than the editor's history.
+    let p = Parts { buffer: b.id, rev, size: b.edit.text.len() }
+    if b.crlf { p.plain = .Some(disk.replace("\r\n", "\n")) }
+    let (a, z, from, to) = b.edit.text.difference(p.plain ?? disk)
+    if a != z || from != to { p.changes.push(highlights.Change { at: from, removed: to - from, added: z - a }) }
+    keep_parts(move p, b.edit.text, disk)
+}
+
+/// Remove edits that undo a previous change, including equal-length
+/// replacements. The other spans are the only ones the draft owns.
+priv fn keep_parts(move p: Parts, text: editor.Text, disk: str) -> Option<Writing> {
+    let base = p.plain ?? disk
+    let (was, now) = (0u64, 0u64)
+    let keep: u64 = 0
+    p.strings.clear()
+    for i in 0..p.changes.len() {
+        let c = p.changes[i]
+        now += c.at - was
+        was = c.at + c.removed
+        if c.removed != c.added || (c.removed != 0 && !text.has(now, base[c.at..was])) {
+            p.changes[keep] = c
+            p.strings.push(text.slice(now, now + c.added))
+            keep += 1
+        }
+        now += c.added
+    }
+    p.changes.truncate(keep)
+    // Mixed endings are normalized on edit, just as in Buffer.text.
+    if keep == 0 && (p.plain is .None || base.replace("\n", "\r\n") == disk) { return .None }
+    .Some(.Parts { parts: p })
+}
