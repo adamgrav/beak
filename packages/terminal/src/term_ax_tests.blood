@@ -1,0 +1,88 @@
+namespace terminal.tests
+
+const AX_W: f32 = 640.0
+const AX_H: f32 = 420.0
+
+priv fn ax_many_tabs() -> terminal.Panel {
+    let p = terminal.Panel {}
+    p.fit(AX_W, AX_H, kit.Code { char_w: 8.0 })
+    p.set_cwd("/repo/main")
+    p.toggle()
+    for i in 0..10u64 {
+        if i > 0 { p.add() }
+        p.started(i + 1, "terminal-number-$i")
+    }
+    let _ = p.take_asks()
+    p
+}
+
+priv fn ax_tabs_id() -> ui.Id { ui.key("root").child("terminal").child("bar").child("tabs") }
+priv fn ax_tab(i: u64) -> ui.Id { ax_tabs_id().index(i + 1).child("cell").child("tab") }
+priv fn ax_close(i: u64) -> ui.Id { ax_tabs_id().index(i + 1).child("cell").child("close-slot").child("close") }
+
+test "terminal tabs expose title, selection and close names over the drawn cells" {
+    let p = scoped_panel()
+    let aside: Vec<str> = ["/repo/other".clone()]
+    let w = tab_scene(move p, "/repo/main", move aside)
+    let tabs = ax_tabs_id()
+    assert w.a11y.speak(tabs) == "group, Terminals, vim ??? other"
+    let first = w.a11y.speak(ax_tab(0))
+    let second = w.a11y.speak(ax_tab(1))
+    assert first.contains("zsh") && !first.contains("selected")
+    assert second.contains("vim ??? other") && second.contains("selected")
+    assert w.a11y.speak(ax_close(0)).contains("Close zsh")
+    assert w.a11y.speak(ax_close(1)).contains("Close vim ??? other")
+
+    if ui.Scene.rect_of(w, ax_tab(0)) is .Some(a) && ui.Scene.rect_of(w, ax_tab(1)) is .Some(b) {
+        assert a.w > 0.0 && a.h == 24.0 && b.x > a.x && b.w > 0.0 && b.h == 24.0
+        if ui.Scene.rect_of(w, ax_close(0)) is .Some(c) {
+            assert c.x > a.x && c.x < a.x + a.w && c.y == a.y + 3.0 && c.w == 18.0 && c.h == 18.0
+        } else { assert false }
+    } else { assert false }
+}
+
+test "attention suffixes and selection follow the shown tab" {
+    let p = scoped_panel()
+    p.focused = true
+    p.feed(2, "\x07", 0)
+    p.feed(1, "\x07", 0)
+    let aside: Vec<str> = ["/repo/other".clone()]
+    let w = tab_scene(move p, "/repo/main", move aside)
+    let rang = w.a11y.speak(ax_tab(0))
+    assert rang.contains("zsh") && rang.contains("wants attention") && !rang.contains("selected")
+    let quiet = w.a11y.speak(ax_tab(1))
+    assert quiet.contains("vim ??? other") && quiet.contains("selected") && !quiet.contains("wants attention")
+
+    let q = scoped_panel()
+    q.handle(.Use { at: 0 })
+    let _ = q.take_asks()
+    let aside: Vec<str> = ["/repo/other".clone()]
+    let picked = tab_scene(move q, "/repo/main", move aside)
+    assert picked.a11y.speak(ax_tab(0)).contains("selected")
+    assert !picked.a11y.speak(ax_tab(1)).contains("selected")
+}
+
+test "scrolled tabs keep visible nodes and omit hidden ones" {
+    let p = ax_many_tabs()
+    p.handle(.ScrollTabs { to: 0.0 })
+    let w = tab_scene(move p, "/repo/main", [])
+    assert w.a11y.node(ax_tab(0)) is .Some(_)
+    assert w.a11y.node(ax_close(0)) is .Some(_)
+    assert w.a11y.node(ax_tab(9)) is .None
+
+    let q = ax_many_tabs()
+    q.handle(.ScrollTabs { to: 100000.0 })
+    let ws = tab_scene(move q, "/repo/main", [])
+    assert ws.a11y.node(ax_tab(0)) is .None
+    assert ws.a11y.node(ax_tab(9)) is .Some(_)
+    assert ws.a11y.node(ax_close(9)) is .Some(_)
+}
+
+test "tab actions select and close the terminal they name" {
+    let p = scoped_panel()
+    p.handle(.Use { at: 0 })
+    assert p.shown() == 0 && p.take_asks().contains(.Focus)
+    p.handle(.Close { at: 0 })
+    assert p.titles() == ["vim"] && p.shown() == 0
+    assert p.take_asks().contains(.Shell { id: 1, order: .End })
+}
