@@ -10,3 +10,18 @@ diff -ru -x README.md /tmp/beak-ui-baseline vendor
 ```
 
 The importer keeps the macOS sources, the generated ABI headers and shader library and the stubs required by the macOS link. It omits upstream test and example packages and adapts dependencies in the manifests. The rest of Blood is pinned through `package.lock`.
+
+## Changes since the baseline
+
+- `mac/metal_mac.m` draws text using the same smoothing weights as AppKit. Monochrome masks vary by luminance. Color emoji keep one shape across text colors. Labels aligned on their cap height use the original outlines. The renderer also shares a conversion table for eight-bit sRGB.
+- The input pass in `paint_text.blood` and `gpu/paint_rect.blood` omits marks that cannot affect hit testing.
+- `mac/shell_mac.m`, `ui_host_abi.h`, `window/core.blood`, `step.blood` and `view.blood` preserve the modifiers of a typed character and distinguish it from a commit made by an input method. This matters when a terminal program asks for the Kitty keyboard protocol.
+
+## Checking the changes
+
+Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.26 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
+
+- The mixed emoji test counts new shapes separately. A new weight must upload exactly the monochrome shapes. Another frame, a change in opacity or any recoloring of the emoji must upload none.
+- The polarity test allows light letters up to 16% heavier than black and expects near-white to be at least 10% heavier with font smoothing on. It retains the original 6% tolerance for the same grey on opposite backgrounds.
+
+Pass `--stock-tests` to run the original tests against the same implementation. The two tests with the original weight assumptions are expected to report those differences.

@@ -205,6 +205,7 @@ typedef struct MacShell {
     bool               ime_in_key;
     bool               ime_had_preedit;
     bool               ime_key_repeat;
+    uint32_t           ime_key_mods;
 
     // Headless telemetry: frames by kind, and Metal submit samples (microseconds).
     uint32_t           paint_n;
@@ -236,6 +237,7 @@ static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
 _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
 _Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "UI_BUTTON_* range");
+_Static_assert(((0xFu << UI_COMMIT_MOD_SHIFT) & (UI_COMMIT_COMPOSED | UI_MOD_REPEAT)) == 0u, "UI_COMMIT_MOD_SHIFT overlap");
 
 static void finish_close_shell(MacShell *s);
 
@@ -1762,8 +1764,10 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
                     })) {
                     pushed = true;
                 }
+                uint32_t key_mods = (!composed && s->ime_in_key) ? (s->ime_key_mods & 0xFu) : 0u;
                 uint32_t mods = (composed ? UI_COMMIT_COMPOSED : 0u)
-                              | (repeat ? UI_MOD_REPEAT : 0u);
+                              | (repeat ? UI_MOD_REPEAT : 0u)
+                              | (key_mods << UI_COMMIT_MOD_SHIFT);
                 if (inbox_push_locked(s, (HostEvent){
                     .kind = UI_EV_COMMIT,
                     .mods = mods,
@@ -1781,6 +1785,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
                     }
                     s->ime_had_preedit = false;
                     s->ime_key_repeat = false;
+                    s->ime_key_mods = 0u;
                 } else {
                     ui_ime_commit_queue_unpush(&s->ime_commits);
                 }
@@ -1789,6 +1794,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     } else {
         s->ime_had_preedit = false;
         s->ime_key_repeat = false;
+        s->ime_key_mods = 0u;
         if (had_preedit) {
             ui_ime_buf_clear(&s->ime_preedit);
             s->ime_preedit_sel_start = 0u;
@@ -1818,6 +1824,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     pthread_mutex_lock(&s->mu);
     s->ime_handled_key = false;
     s->ime_key_repeat = false;
+    s->ime_key_mods = 0u;
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -1860,6 +1867,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (sel_e > copy_len) sel_e = copy_len;
     if (s->ime_in_key && copy_len > 0u) s->ime_had_preedit = true;
     s->ime_key_repeat = false;
+    s->ime_key_mods = 0u;
     s->ime_preedit_sel_start = sel_s;
     s->ime_preedit_sel_end = sel_e;
     inbox_drop_stale_preedit_locked(s);
@@ -1889,6 +1897,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     bool had = s->ime_preedit.len > 0u;
     ui_ime_buf_clear(&s->ime_preedit);
     s->ime_key_repeat = false;
+    s->ime_key_mods = 0u;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
     inbox_drop_stale_preedit_locked(s);
@@ -3635,6 +3644,7 @@ static uint64_t blood_ui_poll_impl(
                                 dst->ime_in_key = true;
                                 dst->ime_had_preedit = dst->ime_preedit.len > 0u;
                                 dst->ime_key_repeat = (e.isARepeat == YES);
+                                dst->ime_key_mods = mods & 0xFu;
                             }
                             pthread_mutex_unlock(&dst->mu);
                             if (ime_on) {
@@ -3651,6 +3661,7 @@ static uint64_t blood_ui_poll_impl(
                                     dst->ime_in_key = false;
                                     dst->ime_had_preedit = false;
                                     dst->ime_key_repeat = false;
+                                    dst->ime_key_mods = 0u;
                                     pthread_mutex_unlock(&dst->mu);
                                 }
                             }
@@ -4880,6 +4891,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         s->ime_preedit_sel_end = 0u;
         s->ime_had_preedit = false;
         s->ime_key_repeat = false;
+        s->ime_key_mods = 0u;
     }
     pthread_mutex_unlock(&s->mu);
     if (deactivated && !s->headless && s->metal_view) {
@@ -5448,6 +5460,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->ime_in_key = false;
     s->ime_had_preedit = false;
     s->ime_key_repeat = false;
+    s->ime_key_mods = 0u;
     inbox_drop_non_quit_locked(s);
     if (s->headless) s->custom_headless = true;
     if (s->headless || s->is_panel || s->ev_w_16 <= 0 || s->ev_h_16 <= 0) {
@@ -6421,6 +6434,22 @@ static bool ime_repeat_post_key(NSWindow *win, NSString *chars, BOOL is_repeat) 
     return ime_repeat_post_key_code(win, chars, is_repeat, 38);
 }
 
+static bool ime_repeat_post_shift_key(NSWindow *win, NSString *chars, BOOL is_repeat) {
+    NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                  location:NSZeroPoint
+                            modifierFlags:NSEventModifierFlagShift
+                                timestamp:0.0
+                             windowNumber:win.windowNumber
+                                  context:nil
+                               characters:chars
+              charactersIgnoringModifiers:@"a"
+                                isARepeat:is_repeat
+                                  keyCode:kVK_ANSI_A];
+    if (!e) return false;
+    [NSApp postEvent:e atStart:NO];
+    return true;
+}
+
 static bool ime_repeat_find_commit(uint64_t h, HostEvent *commit_out, uint8_t *bytes_out, uint64_t cap, uint64_t *len_out) {
     HostEvent evs[8];
     for (int pass = 0; pass < 4; pass++) {
@@ -6472,7 +6501,7 @@ static bool ime_repeat_test_clear(uint64_t h) {
         BORROW_SHELL(ms, h);
         if (ms) {
             pthread_mutex_lock(&ms->mu);
-            clear = !ms->ime_key_repeat;
+            clear = !ms->ime_key_repeat && ms->ime_key_mods == 0u;
             pthread_mutex_unlock(&ms->mu);
         }
     }
@@ -6538,6 +6567,26 @@ bool ui_shell_test_ime_repeat(void) {
                         ev.mods, (unsigned long long)len, len > 0u ? (unsigned)bytes[0] : 0u);
                 ok = false;
             }
+        }
+
+        // (a1) Shift+printable keyDown carries its modifiers in EV_COMMIT high bits.
+        if (ok && !ime_repeat_post_shift_key(win, @"A", NO)) {
+            fprintf(stderr, "ime_repeat failed: post shift key\n");
+            ok = false;
+        }
+        if (ok) {
+            len = 0u;
+            ev = (HostEvent){ 0 };
+            if (!ime_repeat_find_commit(h, &ev, bytes, sizeof(bytes), &len) ||
+                ev.mods != (UI_MOD_SHIFT << UI_COMMIT_MOD_SHIFT) || len != 1u || bytes[0] != 'A') {
+                fprintf(stderr, "ime_repeat failed: shift mods=%u len=%llu byte=%u\n",
+                        ev.mods, (unsigned long long)len, len > 0u ? (unsigned)bytes[0] : 0u);
+                ok = false;
+            }
+        }
+        if (ok && !ime_repeat_test_clear(h)) {
+            fprintf(stderr, "ime_repeat failed: shift key left ime state set\n");
+            ok = false;
         }
 
         // (b) Repeat keyDown 'j' -> uncomposed repeat commit (mods == UI_MOD_REPEAT).
@@ -6632,6 +6681,7 @@ bool ui_shell_test_ime_repeat(void) {
                         ms->ime_in_key = true;
                         ms->ime_key_repeat = true;
                         ms->ime_had_preedit = true;
+                        ms->ime_key_mods = UI_MOD_SHIFT;
                         pthread_mutex_unlock(&ms->mu);
                     }
                 }

@@ -1,0 +1,104 @@
+"""Run upstream checks with Beak's vendored UI overlaid on Blood 0.0.26.
+
+All changes, including the test instrumentation, are confined to a temporary
+checkout. Use --stock-tests to see the two original weight assumptions.
+"""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+import_ui = runpy.run_path(str(ROOT / 'scripts/import-ui.py'))['copy_ui']
+
+
+def verify(checkout, raw):
+    with tempfile.TemporaryDirectory(prefix='beak-ui-') as tmp:
+        base = Path(tmp) / 'baseline'
+        import_ui(checkout, base)
+        work = Path(tmp) / 'blood'
+        work.mkdir()
+        with subprocess.Popen(['git', '-C', checkout, 'archive', 'HEAD'],
+                              stdout=subprocess.PIPE) as archive:
+            subprocess.run(['tar', '-x', '-C', work], stdin=archive.stdout, check=True)
+        if archive.returncode:
+            raise SystemExit('Could not export Blood')
+        subprocess.run(['git', 'init', '-q', work], check=True)
+
+        for file in base.rglob('*'):
+            if not file.is_file():
+                continue
+            path = file.relative_to(base)
+            new = (ROOT / 'vendor' / path).read_bytes()
+            if new == file.read_bytes():
+                continue
+            dest = work.joinpath('pkg', *path.parts[0].split('.'), *path.parts[1:])
+            if dest.read_bytes() != file.read_bytes():
+                raise SystemExit(f'Unexpected upstream file for {path}')
+            dest.write_bytes(new)
+
+        tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction']
+        if not raw:
+            check_weighted_letters(work)
+        env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))
+        failed = []
+        for name in tests:
+            result = subprocess.run(['blood', 'test', f'pkg/ui/{name}_tests.blood'], cwd=work, env=env)
+            if result.returncode:
+                failed.append(name)
+        if failed:
+            raise SystemExit(f'Failed UI tests {failed}')
+
+
+def check_weighted_letters(work):
+    # Keep the upstream emoji pixel, alpha and repeat-frame checks. Count
+    # uploads separately so a reused emoji cannot hide a new monochrome shape.
+    metal = work / 'pkg/ui/mac/metal_mac.m'
+    s = metal.read_text()
+    s = s.replace('uint64_t                   glyph_uploads;',
+                  'uint64_t                   glyph_uploads;\n    uint64_t test_color_uploads;')
+    s = s.replace('m->glyph_uploads++;',
+                  'm->glyph_uploads++;\n    if (is_color) m->test_color_uploads++;')
+    s = s.replace('uint64_t ui_metal_test_glyph_uploads(',
+                  'uint64_t beak_color_uploads(UiMetal *m) { return m->test_color_uploads; }\n'
+                  'uint64_t ui_metal_test_glyph_uploads(')
+    metal.write_text(s)
+
+    smoke = work / 'pkg/ui/mac/smoke_mac.m'
+    s = smoke.read_text()
+    start = s.index('    // 3. Recolor the run')
+    end = s.index('    if (ok) {', start)
+    parts = s[start:end].split('ui_metal_test_glyph_uploads(m) == up1;')
+    if len(parts) != 4:
+        raise SystemExit('Unexpected upstream emoji test')
+    modified = '''    extern uint64_t beak_color_uploads(UiMetal *);
+    const uint64_t colors = beak_color_uploads(m);
+    ok = ok && colors >= 4u && colors < up1;
+    // Each new weight uploads the monochrome glyphs just once.
+''' + parts[0][parts[0].index('    tr.rgba'):]
+    for n, part in zip((1, 2, 2), parts[1:]):
+        modified += ('beak_color_uploads(m) == colors && '
+                     f'ui_metal_test_glyph_uploads(m) == up1 + {n}u * (up1 - colors);' + part)
+    s = s[:start] + modified + s[end:]
+    smoke.write_text(s.replace('up_big == up1 + 1u', 'up_big == up1 + 2u * (up1 - colors) + 1u'))
+
+    # The same ink on two backgrounds should remain balanced. White should
+    # be heavier than black when macOS font smoothing is enabled.
+    checks = work / 'pkg/ui/quick_wins_tests.blood'
+    s = checks.read_text()
+    old = "            assert ratio >= 0.94 && ratio <= 1.06\n        }"
+    new = """            assert ratio >= 0.94 && ratio <= 1.16
+        }
+        assert lod_white / dol_black >= 1.10
+        assert dol_faint / lod_faint >= 0.94 && dol_faint / lod_faint <= 1.06"""
+    if s.count(old) != 1:
+        raise SystemExit('Unexpected upstream polarity test')
+    checks.write_text(s.replace(old, new))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) not in (2, 3) or len(sys.argv) == 3 and sys.argv[2] != '--stock-tests':
+        raise SystemExit('usage: python3 scripts/check-ui.py /path/to/blood [--stock-tests]')
+    verify(Path(sys.argv[1]).resolve(), '--stock-tests' in sys.argv)

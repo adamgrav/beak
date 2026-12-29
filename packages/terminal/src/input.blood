@@ -4,10 +4,6 @@ namespace terminal
 pub enum Event {
     /// On the screen of the terminal.
     Screen { e: ui.InputEvent }
-    /// Text from a host that knows more than `ui.InputEvent.Text`: the modifiers held with it, and
-    /// whether an input method composed it. A composed commit is sent as it is, as in the Rust
-    /// editor; otherwise it is encoded as typed text.
-    Text { text: str, mods: ui.Mods = ui.Mods {}, composed: bool = false }
     Use { at: u64 }
     Close { at: u64 }
     Add
@@ -24,7 +20,6 @@ pub enum Event {
 pub fn Panel.handle(mut p: Panel, move e: Event) {
     match move e {
         .Screen { e } => p.on_screen(e)
-        .Text { text, mods, composed } => p.input_text(text, mods, composed)
         .Use { at } => { p.use_tab(at); p.asks.push(.Focus) }
         .Close { at } => p.close(at)
         .Add => p.add()
@@ -59,6 +54,12 @@ fn Panel.wants(p: Panel, e: ui.InputEvent) -> bool {
         .Move | .Leave | .Mods => true
         .Key { key, repeat: _ } => {
             if !p.preedit.is_empty() { return true }
+            // The app takes Go to Line and tab switching even in a terminal.
+            // Other Control letters, including Ctrl+C, belong to the program.
+            if e.mods.ctrl && !e.mods.opt && !e.mods.cmd {
+                if key is .Tab { return false }
+                if key is .Char { ch } && (ch == 'g' || ch == 'G') { return false }
+            }
             if own(key, e.mods) { return true }
             let modes = p.list[p.active].screen.modes()
             encode(key, e.mods, modes, p.list[p.active].screen.kitty()) is .Some(_)
@@ -72,7 +73,7 @@ fn Panel.wants(p: Panel, e: ui.InputEvent) -> bool {
 priv fn own(key: ui.KeyIn, mods: ui.Mods) -> bool {
     match key {
         .Char { ch } => mods.cmd && !mods.shift && !mods.opt && !mods.ctrl && (ch == 'c' || ch == 'v' || ch == 'a' || ch == 'k')
-        .PageUp | .PageDown => mods.shift && !mods.cmd
+        .PageUp | .PageDown => mods.shift
         _ => false
     }
 }
@@ -91,7 +92,7 @@ priv fn Panel.on_screen(mut p: Panel, e: ui.InputEvent) {
         .Cancel => p.held = false
         .Wheel { dx: _, dy, precise: _ } => p.turn(e, dy)
         .Key { key, repeat: _ } => if p.preedit.is_empty() { p.key(key, e.mods) }
-        .Text { text } => p.input_text(text, e.mods, false)
+        .Text { text } => p.input_text(text, e.mods, e.composed)
         .Composing { text, caret: _ } => p.preedit = text.clone()
         _ => {}
     }

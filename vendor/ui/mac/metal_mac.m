@@ -667,9 +667,7 @@ struct UiMetal {
 
     // Reusable scratch buffers for glyph and icon rasterization
     uint8_t                    raster_buf[128 * 128];
-    // One persistent DeviceGray bitmap context for R8 glyph rasterization; regrown only when a
-    // glyph exceeds it, so steady-state misses allocate no color space, context or backing store.
-    CGColorSpaceRef            txb_gray_space;
+    // A reusable alpha mask preserves coverage independently of the smoothing gray.
     CGContextRef               txb_raster_ctx;
     uint8_t                   *txb_raster_buf;
     uint32_t                   txb_raster_w;
@@ -869,10 +867,17 @@ void ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint
     if (b->n >= m->trace.interval) trace_flush_bucket(m, bi, false);
 }
 
-static inline float srgb_to_lin(uint8_t c) {
-    float s = (float)c / 255.0f;
-    return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+// Filled once before the first renderer opens, shared by every window.
+static float srgb_lin[256];
+
+static void fill_srgb_lin(void) {
+    for (int c = 0; c < 256; c++) {
+        float s = (float)c / 255.0f;
+        srgb_lin[c] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+    }
 }
+
+static inline float srgb_to_lin(uint8_t c) { return srgb_lin[c]; }
 
 static inline uint8_t lin_to_srgb_u8(float c) {
     if (!(c > 0.0f)) return 0u;
@@ -3033,21 +3038,13 @@ static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t bpp
     return true;
 }
 
-// Ensures the persistent DeviceGray bitmap context can hold a gw x gh glyph. Allocates its
-// color space, context and backing store once; a larger glyph regrows them, smaller glyphs reuse.
+// Grow the mask only when a glyph exceeds it.
 static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (m->txb_raster_ctx && m->txb_raster_buf && m->txb_raster_w >= gw && m->txb_raster_h >= gh) return true;
     uint32_t nw = m->txb_raster_w > gw ? m->txb_raster_w : gw;
     uint32_t nh = m->txb_raster_h > gh ? m->txb_raster_h : gh;
     if (nw == 0 || nh == 0) return false;
     if (m->raster_scratch_fail_frame == m->glyph_frame_seq) return false;
-    if (!m->txb_gray_space) {
-        m->txb_gray_space = CGColorSpaceCreateDeviceGray();
-        if (!m->txb_gray_space) {
-            m->raster_scratch_fail_frame = m->glyph_frame_seq;
-            return false;
-        }
-    }
 #ifdef UI_METAL_TEST
     m->test_raster_scratch_attempts++;
     uint8_t *buf = m->test_fail_raster_scratch ? NULL : malloc((size_t)nw * (size_t)nh);
@@ -3058,7 +3055,7 @@ static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
         m->raster_scratch_fail_frame = m->glyph_frame_seq;
         return false;
     }
-    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
+    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
     if (!ctx) {
         free(buf);
         m->raster_scratch_fail_frame = m->glyph_frame_seq;
@@ -3152,13 +3149,26 @@ static inline bool glyph_col_has_ink(const uint8_t *scratch, size_t stride, int 
     return false;
 }
 
+// macOS draws text a little heavier than its outline, the more so the lighter its colour, in five steps.
+// These are greys that get each of them.
+static const uint8_t GLYPH_OUTLINE = 5u;
+static const CGFloat GLYPH_WEIGHT_GREY[5] = { 0.2, 0.5, 0.72, 0.86, 1.0 };
+
+// The step for a premultiplied linear colour. The bounds are greys of 0.41, 0.66, 0.78 and 0.97, made linear.
+static inline uint8_t glyph_weight(const _Float16 col[4]) {
+    float a = (float)col[3];
+    float l = 0.2126f * (float)col[0] + 0.7152f * (float)col[1] + 0.0722f * (float)col[2];
+    if (l < 0.392f * a) return l < 0.140f * a ? 0u : 1u;
+    return l < 0.571f * a ? 2u : (l < 0.933f * a ? 3u : 4u);
+}
+
 static const AtlasEntry *atlas_lookup_or_raster(
-    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, bool is_color
+    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, bool is_color, uint8_t weight
 ) {
     if (!is_color && !m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
-    // Exact collision-free 51-bit key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
-    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) |
+    // Exact collision-free 54-bit key: weight (3) | color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
+    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : (uint64_t)weight << 51) |
                    ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
@@ -3196,7 +3206,8 @@ miss:;
     float sub_off = (float)(subbin & 3u) * 0.25f;
     // Color bitmap strikes (sbix) can anti-alias 1 px beyond their typographic bounding box;
     // outer exact-zero rows/cols are trimmed after rasterization so extra pad wastes no atlas space.
-    int pad = is_color ? 2 : 1;
+    // The extra weight of monochrome glyphs reaches up to two pixels past the outline.
+    int pad = 2;
     int max_dim = GLYPH_MAX_PX - (2 * pad + 1);
     // Check before float-to-int conversion, including pathological font metrics.
     if (!isfinite(bb.origin.x) || !isfinite(bb.origin.y) ||
@@ -3291,8 +3302,11 @@ miss:;
         CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
-        CGContextSetAllowsFontSmoothing(ctx, false);
-        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        // As macOS draws text itself: a little heavier than the outline, unless the user turned that off.
+        bool smooth = weight != GLYPH_OUTLINE;
+        CGContextSetAllowsFontSmoothing(ctx, smooth);
+        CGContextSetShouldSmoothFonts(ctx, smooth);
+        CGContextSetGrayFillColor(ctx, smooth ? GLYPH_WEIGHT_GREY[weight] : 1.0, 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
     // gh rows so packed rows match the old per-glyph context bit-for-bit.
@@ -3436,6 +3450,7 @@ static bool emit_glyph_inst(
     const float shift_px[2],
     float loose,
     const _Float16 col[4],
+    uint8_t weight,
     uint32_t clip_ix,
     InstanceBuffer *out_glyphs,
     uint32_t *out_count
@@ -3458,7 +3473,8 @@ static bool emit_glyph_inst(
         subbin = (uint8_t)q;
     }
     uint32_t prev_size = is_color ? m->color_atlas_size : m->atlas_size;
-    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color);
+    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color,
+                                                 is_color ? 0u : weight);
     uint32_t cur_size = is_color ? m->color_atlas_size : m->atlas_size;
     // Rescale before checking e so earlier glyphs stay valid even if this glyph trims to empty.
     if (__builtin_expect(prev_size != 0u && cur_size != prev_size && *out_count > 0u, 0)) {
@@ -3758,6 +3774,7 @@ static bool try_emit_fast_single_line(
     const float shift_px[2],
     float loose,
     const _Float16 col[4],
+    uint8_t weight,
     InstanceBuffer *out_glyphs,
     uint32_t *out_glyph_count,
     bool *out_ok
@@ -3782,7 +3799,7 @@ static bool try_emit_fast_single_line(
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, tw, asc, desc, cap, &ox, &by);
         *out_ok = emit_glyph_inst(m, rf, entry.res_font_id, entry.single_bin != 0u, false, entry.glyph,
-                                  ox * sc, by * sc, shift_px, loose, col, 0u,
+                                  ox * sc, by * sc, shift_px, loose, col, weight, 0u,
                                   out_glyphs, out_glyph_count);
         return true;
     }
@@ -3813,7 +3830,7 @@ static bool try_emit_fast_single_line(
         float gy_px = by * sc;
         for (uint32_t i = 0; i < run_len; i++) {
             if (!emit_glyph_inst(m, font, font_id, single_bin, false, gs[i], (ox + xs[i]) * sc, gy_px,
-                                 shift_px, loose, col, 0u, out_glyphs, out_glyph_count)) {
+                                 shift_px, loose, col, weight, 0u, out_glyphs, out_glyph_count)) {
                 *out_ok = false;
                 return true;
             }
@@ -3834,6 +3851,7 @@ static bool emit_ct_line_glyphs(
     const float shift_px[2],
     float loose,
     const _Float16 col[4],
+    uint8_t weight,
     uint32_t clip_ix,
     InstanceBuffer *out_glyphs,
     uint32_t *out_count
@@ -3873,7 +3891,7 @@ static bool emit_ct_line_glyphs(
             float gx_px = (origin_x_pt + (float)pbuf[j].x) * sc;
             float gy_px = (baseline_y_pt - (float)pbuf[j].y) * sc;
             if (!emit_glyph_inst(m, rf, font_id, single_bin, run_is_color, gbuf[j], gx_px, gy_px,
-                                 shift_px, loose, col, clip_ix, out_glyphs, out_count)) {
+                                 shift_px, loose, col, weight, clip_ix, out_glyphs, out_count)) {
                 if (owned_rf) CFRelease(owned_rf);
                 return false;
             }
@@ -4228,6 +4246,9 @@ static bool shape_runs_to_glyphs(
             (_Float16)a,
         };
 
+        // Cap-trimmed labels are optically centred on the glyph path bounds.
+        // Leave those outlines alone. Choose the weight for other text once per run.
+        uint8_t weight = trim_cap ? GLYPH_OUTLINE : glyph_weight(col);
         if (!cur_font || tr->size_milli != cur_size || tr->face != cur_face) {
             if (cur_font) CFRelease(cur_font);
             cur_font = copy_font_with_meta(m, tr->size_milli, tr->face, &cur_system_mono, &cur_has_features);
@@ -4452,7 +4473,7 @@ static bool shape_runs_to_glyphs(
                         if (al == 1u || al == 2u) {
                             bx += (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
                         }
-                        ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                        ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, weight, clip_ix, out_glyphs, out_glyph_count);
                         if (!ok) break;
                     }
                 }
@@ -4468,7 +4489,7 @@ static bool shape_runs_to_glyphs(
             if (cur_has_features || !try_emit_fast_single_line(m, sl, text_bytes + sl->byte_off, sl->byte_len,
                                                   trim_cap, self_clipped_scroll, font, cur_font_id,
                                                   cur_system_mono, cur_is_mono, cur_has_color,
-                                                  cur_asc, cur_desc, cur_cap, shift_px, loose, col,
+                                                  cur_asc, cur_desc, cur_cap, shift_px, loose, col, weight,
                                                   out_glyphs, out_glyph_count, &ok)) {
                 double tw = 0;
                 Label *slot = NULL;
@@ -4489,7 +4510,7 @@ static bool shape_runs_to_glyphs(
                             ox = sl->rect[0] + (float)((sl->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
                         }
                     }
-                    ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                    ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, weight, clip_ix, out_glyphs, out_glyph_count);
                     if (draw_line != line) CFRelease(draw_line);
                     CFRelease(line);
                 }
@@ -6014,6 +6035,8 @@ static id<MTLDevice> ui_default_device(void) {
 }
 
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
+    static dispatch_once_t colors;
+    dispatch_once(&colors, ^{ fill_srgb_lin(); });
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
     if (mach_timebase_info(&m->tb) != KERN_SUCCESS || m->tb.numer == 0 || m->tb.denom == 0) {
@@ -7840,10 +7863,6 @@ void ui_metal_destroy(UiMetal *m) {
     }
     free(m->txb_raster_buf);
     m->txb_raster_buf = NULL;
-    if (m->txb_gray_space) {
-        CGColorSpaceRelease(m->txb_gray_space);
-        m->txb_gray_space = NULL;
-    }
     if (m->txb_color_raster_ctx) {
         CGContextRelease(m->txb_color_raster_ctx);
         m->txb_color_raster_ctx = NULL;
