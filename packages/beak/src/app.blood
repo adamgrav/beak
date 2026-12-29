@@ -115,15 +115,29 @@ priv fn App.turn(mut a: App, i: u64, mut out: Vec<Asked>, mut notes: Vec<(u32, N
                 if note is .LetGo { .. } | .Accepted { .. } { a.record_move(to, win) }
                 notes.push((to, note))
             }
-            .CloseWindow => { out.push(Asked { win, wish: .Forget }); a.close(win, mut notes) }
+            .CloseWindow => if a.at(win) is .Some(i) && a.windows[i].leave_note() {
+                out.push(Asked { win, wish: .Forget })
+                a.close(win, mut notes)
+            }
             .Open { folder, kept } => {
                 let new = a.open(folder, .None, kept)
                 out.push(Asked { win: new, wish: .FocusWindow })
             }
             .Detach { tabs, current, at } => {
-                let owner = match a.at(win) { .Some(i) => a.windows[i].kin.family(), .None => 0 }
-                let root = match a.at(win) { .Some(i) => a.windows[i].edits.root.clone(), .None => "" }
-                let new = a.open(if root.is_empty() { .None } else { .Some(root) }, .Some(owner))
+                let .Some(source) = a.at(win) else { return }
+                let owner = a.windows[source].kin.family()
+                let root = a.windows[source].edits.root.clone()
+                let new = a.open(if root.is_empty() { .None } else { .Some(root.clone()) }, .Some(owner))
+                let i = a.windows.len() - 1
+                // A failed reopen would turn a relative draft into a file
+                // beneath the process's working directory.
+                if a.windows[i].error is .Some(_) || a.windows[i].edits.root != root {
+                    let why = a.windows[i].error.clone() ?? "The folder changed while moving the tab."
+                    let _ = a.windows.try_remove(i)
+                    a.windows[source].notice("Can’t move the tab", why)
+                    return
+                }
+                for t in tabs { a.windows[source].let_go(t.tab.path) }
                 out.push(Asked { win: new, wish: .PlaceTab { source: win, at } })
                 a.record_move(win, new)
                 notes.push((new, .Take { tabs, current }))

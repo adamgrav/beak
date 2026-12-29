@@ -143,3 +143,46 @@ test "sending saves a draft immediately and marks it copied only after delivery"
         assert uncopied(s.review.notes) == 0
     }
 }
+
+test "closing a window keeps a draft review note before releasing the journal" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("close-draft", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        let a = App.new(1)
+        let s = delivery_window(root, state)
+        s.review.go_on(.Some(repo.Writing { note: delivery_note(2, "a.rs", ""), text: "Draft note" }))
+        a.windows.push(s)
+        let asks = a.step(1) { mut s, mut tx => s.give_up(.CloseWindow, mut tx) }
+        assert asks.any({ w => w.wish is .Forget }) && a.windows.is_empty()
+        let kept = repo.read_notes(file)?
+        assert kept.len() == 1 && kept[0].text == "Draft note" && !kept[0].copied
+    }
+}
+
+test "a bad notes file stops closing and keeps both texts" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("keep-draft", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        repo.write_notes(file, [delivery_note(1, "b.rs", "earlier")])?
+        std.sys.Fs.write_atomic(file, "[broken")?
+        let a = App.new(1)
+        let s = delivery_window(root, state)
+        s.review.go_on(.Some(repo.Writing { note: delivery_note(2, "a.rs", ""), text: "Draft note" }))
+        a.windows.push(s)
+        let asks = a.step(1) { mut s, mut tx => s.give_up(.CloseWindow, mut tx) }
+        assert !asks.any({ w => w.wish is .Forget }) && a.windows.len() == 1
+        assert a.windows[0].edits.ask is .Some(.Notice { .. })
+        assert a.windows[0].review.draft is .Some(d) && d.field.text() == "Draft note"
+        assert std.sys.Fs.read_text(file)? == "[broken"
+    }
+}

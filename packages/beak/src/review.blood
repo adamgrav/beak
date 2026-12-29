@@ -198,6 +198,7 @@ pub fn Window.find_notes(mut s: Window) needs { Machine } {
 pub fn Window.write_note(mut s: Window, lines: diffs.Lines, mut tx: Tx) needs { Machine } {
     // What was typed is not to be lost.
     s.keep_note()
+    if s.review.draft is .Some(_) { return }
     let file = lines.file.to_u64()
     if file >= s.changes.files.len() { return }
     // They may go from one side to the other: the side that they end on counts.
@@ -223,10 +224,34 @@ pub fn Window.write_note_here(mut s: Window, mut tx: Tx) -> bool needs { Machine
 
 /// Makes a note of what is being written, if there is anything.
 pub fn Window.keep_note(mut s: Window) needs { Machine } {
-    let .Some(d) = std.mem.take(mut s.review.draft) else { return }
-    let _ = s.reread_notes()
-    repo.keep_note(mut s.review.notes, d.note, d.field.text())
-    s.notes_changed()
+    let .Some(d) = s.review.draft else { return }
+    if s.notes_at() is .Some(file) {
+        match (try save_draft(file, d)) {
+            .Ok(notes) => s.review.notes = notes
+            .Err(why) => { s.notice("Couldn’t keep the notes", why.text); return }
+        }
+    } else { repo.keep_note(mut s.review.notes, d.note, d.field.text()) }
+    s.review.draft = .None
+}
+
+/// A failed read must not turn a partial in-memory copy into a replacement
+/// for another window's notes. Keep the editor open for a retry.
+priv fn save_draft(file: str, d: Drafted) -> Vec<repo.Note> needs { std.sys.Fs } fails { repo.Fault } {
+    let notes = repo.read_notes(file)?
+    repo.keep_note(mut notes, d.note, d.field.text())
+    repo.write_notes(file, notes)?
+    notes
+}
+
+fn Window.leave_note(mut s: Window) -> bool needs { Machine } {
+    let .Some(d) = s.review.draft else { return true }
+    if d.is_same() || d.field.text().trim().is_empty() { return true }
+    if s.notes_at() is .None {
+        s.notice("Couldn’t keep the notes", "No home folder.")
+        return false
+    }
+    s.keep_note()
+    s.review.draft is .None
 }
 
 /// Has the notes on what was `old` go by its new name.
@@ -239,6 +264,7 @@ pub fn Window.move_notes(mut s: Window, old: str, new: str) needs { Machine } {
 /// Copies the notes that were not copied yet as one message, or else all of them.
 pub fn Window.copy_notes(mut s: Window, mut tx: Tx) needs { Machine } {
     s.keep_note()
+    if s.review.draft is .Some(_) { return }
     let _ = s.reread_notes()
     let notes = repo.notes_to_copy(s.review.notes)
     if notes.is_empty() { return }
@@ -250,6 +276,7 @@ pub fn Window.copy_notes(mut s: Window, mut tx: Tx) needs { Machine } {
 /// a terminal, once the host finds one that takes it whole.
 pub fn Window.send_notes(mut s: Window, mut tx: Tx) needs { Machine } {
     s.keep_note()
+    if s.review.draft is .Some(_) { return }
     let _ = s.reread_notes()
     let notes = repo.notes_to_copy(s.review.notes)
     if notes.is_empty() { return }
@@ -314,6 +341,7 @@ pub fn Window.note_press(mut s: Window, what: NotePress, mut tx: Tx) needs { Mac
         .Drop => s.review.draft = .None
         .Change { id } => {
             s.keep_note()
+            if s.review.draft is .Some(_) { return }
             let .Some(i) = note_index(s.review, id) else { return }
             let n = s.review.notes[i].clone()
             s.review.draft = .Some(Drafted.new(n, n.text))
