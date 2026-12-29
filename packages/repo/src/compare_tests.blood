@@ -1,0 +1,216 @@
+namespace repo
+
+priv fn base_branch(name: str, move remote: Option<str>) -> Branch {
+    Branch { name: name.clone(), remote, current: false, time: 0 }
+}
+
+/// The id that `name` points at.
+priv fn rev(root: str, name: str) -> str needs { std.sys.Process, Shell } fails { Fault } {
+    std.text.trim(lossy(output(root, ["rev-parse", name.clone()])?))
+}
+
+/// Each change in one line: path, old path, status, stages, binary and lock.
+priv fn shown_rows(changes: Vec<Change>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c in changes {
+        let old_path = if c.old_path is .Some(p) { p.clone() } else { "" }
+        let lock = if c.locked is .Some(why) { why.clone() } else { "" }
+        out.push("${c.path}|$old_path|${c.status}|${c.old}|${c.new}|${c.binary}|$lock")
+    }
+    out
+}
+
+test "offers bases with usual names first and labels branches" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("bases")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        put("$dir/a", "one\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        git_run(dir, ["branch", "main"])?
+        git_run(dir, ["branch", "feature"])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/feature", "HEAD"])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/HEAD", "HEAD"])?
+
+        assert base_branch("main", .None).label() == "main"
+        assert base_branch("main", .Some("origin")).label() == "origin/main"
+        assert base_branch("far/away", .Some("origin")).label() == "origin/far/away"
+
+        let offered = bases(dir)?
+        let labels: Vec<str> = Vec.new()
+        for b in offered { labels.push(b.label()) }
+        assert labels.len() == 4
+        assert !labels.contains("trunk") && !labels.contains("origin/HEAD")
+        assert labels.contains("main") && labels.contains("origin/main")
+        assert labels.contains("feature") && labels.contains("origin/feature")
+        let main_at: u64 = 0
+        let feature_at: u64 = 0
+        for i in 0..labels.len() {
+            if labels[i] == "main" { main_at = i }
+            if labels[i] == "feature" { feature_at = i }
+        }
+        assert main_at < feature_at
+
+        let listed = branches(dir)?
+        let shown: Vec<str> = Vec.new()
+        for b in listed { shown.push(b.label()) }
+        assert shown.contains("trunk") && shown.contains("main") && shown.contains("feature")
+        assert !shown.contains("origin/main") && !shown.contains("origin/feature") && !shown.contains("origin/HEAD")
+    }
+}
+
+test "compares from the merge base with fully qualified branch refs" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("compare-base")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "main"])?
+        put("$dir/a", "one\n")?
+        put("$dir/b", "base\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        let start = rev(dir, "HEAD")?
+        git_run(dir, ["switch", "-qc", "work"])?
+        put("$dir/a", "work\n")?
+        git_run(dir, ["commit", "-qam", "work"])?
+        let work = rev(dir, "HEAD")?
+        git_run(dir, ["switch", "-q", "main"])?
+        put("$dir/b", "main\n")?
+        git_run(dir, ["commit", "-qam", "theirs"])?
+        let tip = rev(dir, "HEAD")?
+
+        // Tags with the same names must not decide what is compared.
+        git_run(dir, ["tag", "main", work.clone()])?
+        git_run(dir, ["tag", "work", start.clone()])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/main", tip])?
+        git_run(dir, ["tag", "origin/main", work])?
+        git_run(dir, ["switch", "-q", "work"])?
+
+        for b in [base_branch("main", .None), base_branch("main", .Some("origin"))] {
+            let got = compare(dir, b)?
+            assert got.since == start
+            assert shown_rows(got.changes) == ["a||Status.Modified|one\n|work\n|false|it is compared with another branch"]
+        }
+    }
+}
+
+test "shows committed staged dirty renamed deleted recreated and untracked changes" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("compare")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "main"])?
+        for (name, text) in [
+            ("same", "same\n"),
+            ("committed", "committed\n"),
+            ("staged", "staged\n"),
+            ("loose", "loose\n"),
+            ("gone", "gone\n"),
+            ("kept", "kept\n"),
+            ("back", "back\n"),
+            ("reborn", "reborn\n"),
+        ] { put("$dir/$name", text)? }
+        put("$dir/.gitignore", "out\n")?
+        put("$dir/old", "a long enough text to be known again\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        let start = rev(dir, "HEAD")?
+        git_run(dir, ["switch", "-qc", "work"])?
+        put("$dir/committed", "1\n")?
+        put("$dir/back", "1\n")?
+        git_run(dir, ["mv", "old", "moved"])?
+        git_run(dir, ["commit", "-qam", "work"])?
+        // What came to the other branch since is not our work.
+        git_run(dir, ["switch", "-q", "main"])?
+        put("$dir/same", "theirs\n")?
+        git_run(dir, ["commit", "-qam", "theirs"])?
+        git_run(dir, ["update-ref", "refs/remotes/origin/main", "HEAD~1"])?
+        git_run(dir, ["tag", "work"])?
+        git_run(dir, ["switch", "-q", "work"])?
+        put("$dir/staged", "2\n")?
+        git_run(dir, ["add", "staged"])?
+        put("$dir/loose", "3\n")?
+        put("$dir/back", "back\n")?
+        put("$dir/new", "4\n")?
+        put("$dir/out", "ignored\n")?
+        put_bytes("$dir/bytes", [0xff, 0])?
+        std.sys.Fs.remove("$dir/gone")?
+        git_run(dir, ["rm", "-q", "reborn"])?
+        put("$dir/reborn", "new\n")?
+        git_run(dir, ["rm", "-q", "--cached", "kept"])?
+        put("$dir/kept", "5\n")?
+
+        let got = compare(dir, base_branch("main", .None))?
+        assert got.since == start
+        let moved = "a long enough text to be known again\n"
+        assert shown_rows(got.changes) == [
+            "bytes||Status.Untracked|||true|it is not UTF-8 text",
+            "committed||Status.Modified|committed\n|1\n|false|it is compared with another branch",
+            "gone||Status.Deleted|gone\n||false|it is compared with another branch",
+            "kept||Status.Modified|kept\n|5\n|false|it is compared with another branch",
+            "loose||Status.Modified|loose\n|3\n|false|it is compared with another branch",
+            "moved|old|Status.Renamed|$moved|$moved|false|it is compared with another branch",
+            "new||Status.Untracked||4\n|false|it is compared with another branch",
+            "reborn||Status.Modified|reborn\n|new\n|false|it is compared with another branch",
+            "staged||Status.Modified|staged\n|2\n|false|it is compared with another branch",
+        ]
+    }
+}
+
+test "keeps binary files and locks for why they cannot be edited" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("compare-locks")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "main"])?
+        put("$dir/mixed", "a\r\nb\r\n")?
+        put("$dir/even", "a\r\nb\r\n")?
+        put_bytes("$dir/image.bin", [0, 1])?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        git_run(dir, ["switch", "-qc", "work"])?
+        put("$dir/mixed", "a\r\nb\n")?
+        put_bytes("$dir/image.bin", [0, 2])?
+        put_bytes("$dir/new.bin", [0xff, 0])?
+
+        let changes = compare(dir, base_branch("main", .None))?.changes
+        assert changes.len() == 3
+        assert changes[0].path == "image.bin"
+        assert changes[0].binary && changes[0].old.is_empty() && changes[0].new.is_empty()
+        assert changes[0].locked == .Some("it is not UTF-8 text")
+        assert changes[1].path == "mixed" && !changes[1].binary
+        assert changes[1].old == "a\r\nb\r\n" && changes[1].new == "a\r\nb\n"
+        assert changes[1].locked == .Some("it mixes different line endings")
+        assert changes[2].path == "new.bin" && changes[2].binary
+        assert changes[2].status is .Untracked
+        assert changes[2].locked == .Some("it is not UTF-8 text")
+    }
+}
+
+test "says why comparing cannot begin" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("compare-none")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "main"])?
+        let main = base_branch("main", .None)
+        assert why(try compare(dir, main)).starts_with("There is no branch")
+        put("$dir/a", "a\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "start"])?
+        assert why(try compare(dir, base_branch("gone", .None))) == "There is no branch gone any more."
+        assert why(try compare(dir, base_branch("gone", .Some("origin")))) == "There is no branch origin/gone any more."
+        git_run(dir, ["symbolic-ref", "HEAD", "refs/heads/alone"])?
+        assert why(try compare(dir, main)) == "Nothing is committed yet."
+        git_run(dir, ["commit", "-q", "--allow-empty", "-m", "alone"])?
+        assert why(try compare(dir, main)) == "This branch and main have no commit in common."
+    }
+}
+
+test "the new and old names may start with a line break" {
+    let names = changed_names(std.bytes.of_str("M\0\na\0R100\0\nb\0\nc\0"))
+    assert names == [("\na", Option.None, Status.Modified), ("\nc", .Some("\nb"), .Renamed)]
+}
