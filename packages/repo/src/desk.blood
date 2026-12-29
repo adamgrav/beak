@@ -54,7 +54,7 @@ enum Ask {
 
 /// What the work on a folder needs of the machine.
 pub bundle Office = {
-    Machine, Trash, WakePipe, std.sys.Clock, std.tasks.Tasks, std.os.Libc
+    Machine, Trash, WakePipe, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys
 }
 
 /// A folder to work on.
@@ -74,10 +74,13 @@ fn Desk.new(root: str, git: bool) -> Desk needs { Machine } {
 linear struct Outbox<D> {
     answers: std.sync.Sink<Answer<D>>
     wake: Wake
+    // A fetch can run alongside staging or reading. Stopping either leaves the other alone.
+    active: Stop
+    network: Stop
 }
 
 fn Outbox.share<D: Diffed + std.Portable + std.Storable>(o: Outbox<D>) -> Outbox<D> {
-    Outbox { answers: o.answers.share(), wake: o.wake }
+    Outbox { answers: o.answers.share(), wake: o.wake, active: o.active.share(), network: o.network.share() }
 }
 
 /// Whether anybody still listens.
@@ -88,7 +91,9 @@ fn Outbox.send<D: Diffed + std.Portable + std.Storable>(o: Outbox<D>, move answe
 }
 
 fn Outbox.release<D: Diffed + std.Portable + std.Storable>(move o: Outbox<D>) {
-    let Outbox { answers, wake: _ } = move o
+    let Outbox { answers, wake: _, active, network } = move o
+    active.release()
+    network.release()
     std.sync.Sink.release(move answers)
 }
 
@@ -106,6 +111,7 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
             .Some(ask) => ask
             .None => inbox.recv() ?? return
         }
+        if inbox.is_closed() { return }
         let reads = true
         match move ask {
             // The first reading waits for this, so that no change after it goes unseen.
@@ -113,7 +119,11 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
             .Read => {}
             .Saved => reads = !watched
             .Run { op } => {
+                out.active.reset()
+                if inbox.is_closed() { return }
                 let done = desk.run(move op)
+                out.active.reset()
+                if inbox.is_closed() { return }
                 // The new state first, so that no one sees the old one as the outcome.
                 let fresh = desk.read()
                 match ignored_of(fresh) {
@@ -160,6 +170,8 @@ fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.syn
             }
         }
         if !reads { continue }
+        out.active.reset()
+        if inbox.is_closed() { return }
         let start = std.sys.Clock.now()
         let fresh = desk.read()
         let end = std.sys.Clock.now()

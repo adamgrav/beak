@@ -63,26 +63,28 @@ fn Job.refuse<D: Diffed + std.Portable + std.Storable>(move job: Job<D>) {
 fn Job.work<D: Diffed + std.Portable + std.Storable>(move job: Job<D>) needs { Office } {
     match move job {
         .Open { root, git, inbox, asks, out } => {
-            let desk = Desk.new(root, git)
-            let ended = std.sync.WaitFlag.new()
-            scope {
-                let watching = fork { desk.watch(asks, ended) }
-                desk.work(inbox, out)
-                ended.notify_all()
-                watching.join_ok()
-                std.sync.Channel.close(inbox)
+            provide { Shell.Cancellable(out.active.flag) } {
+                let desk = Desk.new(root, git)
+                let ended = std.sync.WaitFlag.new()
+                scope {
+                    let watching = fork { desk.watch(asks, ended) }
+                    desk.work(inbox, out)
+                    ended.notify_all()
+                    watching.join_ok()
+                    std.sync.Channel.close(inbox)
+                }
+                std.sync.WaitFlag.close(move ended)
             }
-            std.sync.WaitFlag.close(move ended)
             std.sync.Sink.release(move asks)
             std.sync.Channel.release(move inbox)
             out.release()
         }
         .Sync { root, sync, out } => {
-            let _ = out.send(synced(root, sync))
+            provide { Shell.Cancellable(out.network.flag) } { let _ = out.send(synced(root, sync)) }
             out.release()
         }
         .Question { question, out } => {
-            question.work(out)
+            provide { Shell.Cancellable(out.stop.flag) } { question.work(out) }
             out.release()
         }
     }
@@ -105,7 +107,7 @@ linear struct Held { inbox: std.sync.Channel<Ask>, desk: Desk }
 pub fn Desks.open<D: Diffed + std.Portable + std.Storable>(d: Desks<D>, root: str, git: bool, wake: Wake) -> Worker<D> {
     let inbox: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
     let answers: std.sync.Channel<Answer<D>> = std.sync.Channel.unbounded()
-    let out = Outbox { answers: answers.sink(), wake }
+    let out = Outbox { answers: answers.sink(), wake, active: Stop.new(), network: Stop.new() }
     let worker = Worker { asks: inbox.sink(), answers, out: out.share(), held: .None, root: root.clone() }
     let asks = inbox.sink()
     give(d.jobs, .Open { root: root.clone(), git, inbox, asks, out })
@@ -124,7 +126,7 @@ fn give<D: Diffed + std.Portable + std.Storable>(jobs: std.sync.Channel<Job<D>>,
 pub fn Worker.hold<D: Diffed + std.Portable + std.Storable>(root: str, git: bool, wake: Wake) -> Worker<D> needs { Machine } {
     let inbox: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
     let answers: std.sync.Channel<Answer<D>> = std.sync.Channel.unbounded()
-    let out = Outbox { answers: answers.sink(), wake }
+    let out = Outbox { answers: answers.sink(), wake, active: Stop.new(), network: Stop.new() }
     let asks = inbox.sink()
     Worker { asks, answers, out, held: .Some(Held { inbox, desk: Desk.new(root, git) }), root: root.clone() }
 }
@@ -160,9 +162,16 @@ pub fn Worker.run<D: Diffed + std.Portable + std.Storable>(w: Worker<D>, move op
 
 /// Does `sync` next to everything else.
 pub fn Worker.sync<D: Diffed + std.Portable + std.Storable>(w: Worker<D>, d: Desks<D>, move sync: Sync) {
+    w.out.network.reset()
     if w.held is .Some(_) { return w.ask(.Sync { sync }) }
     give(d.jobs, .Sync { root: w.root.clone(), sync, out: w.out.share() })
 }
+
+/// Asks Git to stop what it is doing on disk. A later request starts afresh.
+pub fn Worker.stop<D>(w: Worker<D>) { w.out.active.set() }
+
+/// Stops a fetch or push, independently of local work.
+pub fn Worker.stop_sync<D>(w: Worker<D>) { w.out.network.set() }
 
 /// The next of what came of it, if there is any.
 pub fn Worker.answer<D: Diffed + std.Portable + std.Storable>(w: Worker<D>) -> Option<Answer<D>> {
@@ -176,6 +185,8 @@ pub fn Worker.answer<D: Diffed + std.Portable + std.Storable>(w: Worker<D>) -> O
 pub fn Worker.close<D: Diffed + std.Portable + std.Storable>(move w: Worker<D>) {
     let Worker { asks, answers, out, held, root: _ } = move w
     asks.close()
+    out.active.set()
+    out.network.set()
     std.sync.Sink.release(move asks)
     answers.close()
     std.sync.Channel.release(move answers)

@@ -4,7 +4,7 @@ namespace repo
 /// A command that only reads. It must never take the index lock from a Git command that the user
 /// is running.
 priv fn reading(root: str, args: [str]) -> std.sys.Command needs { Shell } {
-    git_command(Shell.own(), ["--no-optional-locks", "-C", root.clone()], args)
+    git_command(Shell.full(), ["--no-optional-locks", "-C", root.clone()], args)
 }
 
 /// A command that may run what the user has set up, such as a hook or the filter of LFS.
@@ -26,8 +26,8 @@ priv fn output(root: str, args: [str]) -> Vec<u8> needs { std.sys.Process, Shell
     output_of(reading(root, args))?
 }
 
-priv fn output_of(command: std.sys.Command) -> Vec<u8> needs { std.sys.Process } fails { Fault } {
-    let ran = run(command, .None)?
+priv fn output_of(command: std.sys.Command) -> Vec<u8> needs { std.sys.Process, Shell } fails { Fault } {
+    let ran = run_watched(command, .None)?
     if !ran.ok() { fail Fault { text: std.text.trim(lossy(ran.err)) } }
     ran.out
 }
@@ -38,8 +38,8 @@ priv fn tell(root: str, args: [str], input: [u8]) needs { std.sys.Process, Shell
 }
 
 /// Runs `command` with `input`, and returns what it writes.
-priv fn answer(command: std.sys.Command, input: [u8]) -> Vec<u8> needs { std.sys.Process } fails { Fault } {
-    let ran = run(command, .Some(input))?
+priv fn answer(command: std.sys.Command, input: [u8]) -> Vec<u8> needs { std.sys.Process, Shell } fails { Fault } {
+    let ran = run_watched(command, .Some(input))?
     if ran.ok() {
         if ran.unfed is .Some(why) { fail why.clone() }
         return ran.out
@@ -61,9 +61,10 @@ priv fn exit_text(exit: std.sys.Exit) -> str {
 
 /// The folder at the top of the repository containing `dir`, if it is in one.
 priv fn top(dir: str) -> Option<str> needs { std.sys.Process, Shell } fails { Fault } {
-    let command = reading(dir, ["rev-parse", "--show-toplevel"])
-    command.env = .Some(with_var(Shell.own(), "LC_ALL", "C"))
-    let ran = run(command, .None)?
+    // On the main thread this first probe must not wait for the login shell.
+    let vars = with_var(if Shell.watched() { Shell.full() } else { Shell.own() }, "LC_ALL", "C")
+    let command = git_command(move vars, ["--no-optional-locks", "-C", dir.clone()], ["rev-parse", "--show-toplevel"])
+    let ran = run_watched(command, .None)?
     if ran.ok() { return .Some(trim_breaks(lossy(ran.out)).to_owned()) }
     let said = lossy(ran.err)
     if said.contains("not a git repository") { return .None }

@@ -1,0 +1,195 @@
+namespace repo
+
+fn shell_command(script: str) -> std.sys.Command {
+    std.sys.Command { args: ["-c", script.clone()], ..std.sys.command("/bin/sh") }
+}
+
+test "runs a program with input and drains both pipes" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let stop = Stop.new()
+    defer stop.release()
+    provide { Rig, Shell.Fixed(move vars), std.sys.ProcSys, Shell.Cancellable(stop.flag) } {
+        let input = std.bytes.of_str("yes")
+        let ran = run_watched(shell_command("cat; echo no >&2; exit 3"), .Some(input.view_of()))?
+        assert std.bytes.eq(ran.out.view_of(), input.view_of())
+        assert std.text.from_utf8_lossy(ran.err.view_of()) == "no\n"
+        assert ran.exit is .Code { code: 3 }
+        assert ran.unfed is .None
+
+        // A lot in one direction would fill a pipe if the other were not read meanwhile.
+        let big = std.bytes.of_str("0123456789abcdef".repeat(65_536))
+        let ran = run_watched(shell_command("cat"), .Some(big.view_of()))?
+        assert ran.out.len() == big.len()
+        assert std.bytes.eq(ran.out.view_of(), big.view_of())
+        assert ran.unfed is .None
+
+        let ran = run_watched(shell_command("head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"), .None)?
+        assert ran.out.len() == 300_000
+        assert ran.err.len() == 300_000
+        assert ran.ok()
+    }
+}
+
+test "the shell carries the stop handle over its environment" {
+    let stop = Stop.new()
+    defer Stop.release(move stop)
+    provide { Shell.Fixed(["A=1"]), std.sys.ProcSys, Shell.Cancellable(stop.flag) } {
+        assert Shell.own() == ["A=1"]
+        assert Shell.full() == ["A=1"]
+        assert Shell.watched() && !Shell.stopped()
+        stop.set()
+        assert stop.is_set() && Shell.stopped()
+        Stop.reset(stop)
+        assert !stop.is_set() && !Shell.stopped()
+    }
+}
+
+test "stops a program and the process group it started" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let stop = Stop.new()
+    defer Stop.release(move stop)
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), std.sys.ProcSys, Shell.Cancellable(stop.flag) } {
+        let dir = temp_folder("stopping")?
+        defer remove_folder(dir)
+        let marker = "$dir/started"
+        let script = "trap '' TERM; /bin/sleep 60 & echo $$! > '$dir/child'; echo started > '$marker'; wait"
+        let command = shell_command(script)
+        scope {
+            let running = fork {
+                let done = try run_watched(command, .None)
+                match move done {
+                    .Ok(_) => "ran".clone()
+                    .Err(e) => e.text.clone()
+                }
+            }
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while std.sys.Clock.now() < end && !is_there(marker) {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let ready = is_there(marker)
+            let began = std.sys.Clock.now()
+            stop.set()
+            assert running.join_ok() == STOPPED
+            assert ready
+            assert std.sys.Clock.now() - began < 5_000_000_000
+        }
+
+        let child = std.num.parse_u64(std.text.trim(text_at("$dir/child")?)) ?? 0u64
+        assert child > 0u64
+        let until = std.sys.Clock.now() + 2_000_000_000
+        let alive = true
+        while alive && std.sys.Clock.now() < until {
+            alive = try {
+                std.sys.Process.kill(child, 0)?
+                true
+            } catch {
+                std.os.Errno { code } => code == std.os.EPERM
+            }
+            if alive { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        assert !alive
+    }
+}
+
+test "stops a long Git hook and can run again" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let stop = Stop.new()
+    defer Stop.release(move stop)
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), std.sys.ProcSys, Shell.Cancellable(stop.flag), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("stopping-git")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        put("$dir/a", "one\n")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "first"])?
+        let hook = "$dir/.git/hooks/pre-commit"
+        put(hook, "#!/bin/sh\necho started > '$dir/.git/waits'\nsleep 60\n")?
+        set_mode(hook, "755")?
+        put("$dir/a", "two\n")?
+        git_run(dir, ["add", "-A"])?
+        let root = dir.clone()
+        scope {
+            let running = fork { (try commit(root, "second")) is .Ok(_) }
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while std.sys.Clock.now() < end && !is_there("$dir/.git/waits") {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let ready = is_there("$dir/.git/waits")
+            let began = std.sys.Clock.now()
+            stop.set()
+            assert !running.join_ok()
+            assert ready
+            assert std.sys.Clock.now() - began < 5_000_000_000
+        }
+        assert !is_there("$dir/.git/index.lock")
+        std.sys.Fs.remove(hook)?
+        Stop.reset(stop)
+        commit(dir, "second")?
+    }
+}
+
+test "stops when the child has closed its output and cannot take all the input" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let stop = Stop.new()
+    defer stop.release()
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), std.sys.ProcSys, Shell.Cancellable(stop.flag) } {
+        let dir = temp_folder("blocked")?
+        defer remove_folder(dir)
+        let marker = "$dir/started"
+        let command = shell_command("exec 1>&- 2>&-; echo yes > '$marker'; exec /bin/sleep 60")
+        let bytes = "0123456789".repeat(200_000)
+        scope {
+            let running = fork { reason(try { let _ = run_watched(command, .Some(bytes))? }) }
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !is_there(marker) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(5)) }
+            let ready = is_there(marker)
+            let began = std.sys.Clock.now()
+            stop.set()
+            assert running.join_ok() == .Some(STOPPED)
+            assert ready
+            assert std.sys.Clock.now() - began < 4_000_000_000
+        }
+    }
+}
+
+test "a worker stops a waiting hook and takes another request" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, WakePipe, Trash.Folder("/nowhere") } {
+        let root = temp_folder("worker-stop")?
+        defer remove_folder(root)
+        new_repo(root)?
+        save_as(root, "a", "base\n", "base")?
+        put("$root/a", "changed\n")?
+        git_run(root, ["add", "-A"])?
+        let hook = "$root/.git/hooks/pre-commit"
+        let marker = "$root/.git/hook-started"
+        put(hook, "#!/bin/sh\necho yes > '$marker'\nexec /bin/sleep 60\n")?
+        set_mode(hook, "755")?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let seen: Vec<bool> = []
+        scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let worker = desks.open(root, true, wake)
+            seen.push(await(worker, wake) { a => has(a, "a", true) })
+            worker.run(.Commit { message: "one", paths: [] })
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !is_there(marker) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(5)) }
+            seen.push(is_there(marker))
+            worker.stop()
+            seen.push(await(worker, wake) { a => a is .Done { failed: .Some(why), .. } && why == STOPPED })
+            seen.push(!is_there("$root/.git/index.lock"))
+            seen.push((try std.sys.Fs.remove(hook)) is .Ok(_))
+            worker.run(.Commit { message: "two", paths: [] })
+            seen.push(await(worker, wake) { a => a is .Done { failed: .None, .. } })
+            worker.close()
+            desks.close()
+            serving.join_ok()
+        }
+        desks.release()
+        for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+        assert last_commit(root)?.message == "two"
+    }
+}

@@ -1,0 +1,90 @@
+/// Git and the hooks it launches always have their own process group. On Stop, give Git
+/// a chance to release its locks before killing and reaping the whole group.
+namespace repo
+
+pub const STOPPED: str = "It was stopped."
+const WATCH_NS: u64 = 20_000_000
+const GRACE_NS: u64 = 2_000_000_000
+
+/// Only called on a still-owned group leader made by run_watched below.
+priv fn interrupt(move child: std.sys.IoChild) needs { std.sys.Process, Shell } {
+    let pid = child.pid()
+    if pid > 1 && pid <= 2_147_483_647 {
+        Shell.terminate(pid.to_i32())
+        let _ = try child.wait_within(GRACE_NS)
+    }
+    child.abort()
+}
+
+/// Reads both pipes even while writing. Never blocks on any of the three: a hook can
+/// wait forever with any of them full or closed, or leave them open in its own child.
+priv fn run_watched(command: std.sys.Command, input: Option<[u8]>) -> Ran needs { std.sys.Process, Shell } fails { Fault } {
+    if !Shell.watched() { return run(command, input)? }
+    if Shell.stopped() { fail Fault.new(STOPPED) }
+    let bytes = input ?? []
+    let options = std.sys.SpawnOptions {
+        stdin: if bytes.is_empty() { .Null } else { .Pipe }
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = io(try std.sys.spawn_io(command, options))?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let captured = try { pump(mut child, bytes, mut out, mut err)? }
+    match move captured {
+        .Err(why) => {
+            if why.text == STOPPED { interrupt(move child) } else { child.abort() }
+            fail why
+        }
+        .Ok(unfed) => {
+            let exit = io(try child.close_exit())?
+            if Shell.stopped() && !(exit is .Code { code: 0 }) { fail Fault.new(STOPPED) }
+            Ran { exit, out: out.into_vec(), err: err.into_vec(), unfed }
+        }
+    }
+}
+
+priv fn pump(
+    mut child: std.sys.IoChild, bytes: [u8], mut out: std.bytes.Bytes, mut err: std.bytes.Bytes,
+) -> Option<Fault> needs { Shell, std.sys.Process } fails { Fault } {
+    let sent = 0u64
+    let unfed: Option<Fault> = .None
+    let stdout = true
+    let stderr = true
+    loop {
+        if Shell.stopped() { fail Fault.new(STOPPED) }
+        let pause = WATCH_NS
+        if sent < bytes.len && unfed is .None {
+            match try child.write_some(bytes[sent..]) {
+                .Ok(n) => {
+                    sent += n
+                    pause = 0
+                }
+                .Err(e) => {
+                    if e.kind is .WouldBlock { pause = 2_000_000 }
+                    else { unfed = .Some(Fault.io(e)) }
+                }
+            }
+            if sent == bytes.len || unfed is .Some(_) { child.close_stdin() }
+        }
+        // Each read drains its sibling into IoChild's buffer while waiting.
+        if stdout {
+            match try child.read_stdout_within(mut out, pause) {
+                .Ok(n) => stdout = n > 0
+                .Err(e) => if !(e.kind is .TimedOut) { fail Fault.io(e) }
+            }
+        } else if stderr {
+            match try child.read_stderr_within(mut err, pause) {
+                .Ok(n) => stderr = n > 0
+                .Err(e) => if !(e.kind is .TimedOut) { fail Fault.io(e) }
+            }
+        } else if io(try child.wait_within(pause))? is .Some(_) {
+            if sent < bytes.len && unfed is .None {
+                return .Some(Fault.io(std.sys.io(.BrokenPipe, "")))
+            }
+            return unfed
+        }
+    }
+}

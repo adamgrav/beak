@@ -12,10 +12,17 @@ pub shareable service Shell {
     fn own() -> Vec<str>;
     /// With what the user's shell sets on top.
     fn full() -> Vec<str>;
+    /// Whether a worker's Git process may be interrupted.
+    fn watched() -> bool;
+    fn stopped() -> bool;
+    fn terminate(leader: i32);
 }
 
 /// Has Git run with `vars` and nothing else.
 pub layer Shell.Fixed(move vars: Vec<str>): Shell {
+    fn watched() -> bool { false }
+    fn stopped() -> bool { false }
+    fn terminate(leader: i32) {}
     fn own() -> Vec<str> { vars.clone() }
     fn full() -> Vec<str> { vars.clone() }
 }
@@ -24,6 +31,9 @@ pub layer Shell.Fixed(move vars: Vec<str>): Shell {
 /// for that takes a moment, which whoever needs it first waits for.
 pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs { std.sys.Process } {
     let known: Shared<Mutex<Option<Vec<str>>>> = Shared.new_mutex<Option<Vec<str>>>(.None)
+    fn watched() -> bool { false }
+    fn stopped() -> bool { false }
+    fn terminate(leader: i32) {}
     fn own() -> Vec<str> { own_vars.clone() }
     fn full() -> Vec<str> {
         known.with_mutex { mut known =>
@@ -36,6 +46,16 @@ pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs {
             vars
         }
     }
+}
+
+/// Only let the owner of this job interrupt the processes it started.
+layer Shell.Cancellable(flag: Shared<std.sync.Atomic<bool>>): Shell needs { Shell, std.sys.ProcSys } {
+    fn watched() -> bool { true }
+    fn stopped() -> bool { flag.with({ f => f.load(.Relaxed) }) }
+    fn terminate(leader: i32) {
+        if leader > 1 { let _ = std.sys.ProcSys.kill(0 - leader, std.os.SIGTERM) }
+    }
+    ..
 }
 
 /// The value of `name` in `vars`.
