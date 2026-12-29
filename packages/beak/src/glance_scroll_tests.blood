@@ -1,0 +1,75 @@
+/// Worktree status replies keep the picker's scrolling, query and selection.
+namespace beak
+
+priv fn glance_window(root: str) -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: root.clone(), git: true } }
+    s.clock = 10_000
+    s.snapshot = repo.Snapshot { root: root.clone(), git: true, name: repo.folder_name(root) }
+    s
+}
+
+priv fn glance_worktree(path: str, branch: str) -> repo.Worktree {
+    repo.Worktree { path: path.clone(), branch: .Some(branch.clone()), current: false }
+}
+
+priv fn glance_type(mut s: Window, typed: str) {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    p.field.set(typed)
+    s.palette = .Some(p)
+    s.fill_palette()
+}
+
+priv fn glance_view(s: Window) -> (u64, str, f32) {
+    if s.palette is .Some(p) { return (p.at, p.field.text(), p.list.scroll.y) }
+    (0, "", 0.0)
+}
+
+priv fn glance_names(s: Window) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.palette is .Some(p) { for r in p.rows { out.push(r.name.clone()) } }
+    out
+}
+
+priv fn glance_row_path(s: Window, at: u64) -> Option<str> {
+    if s.palette is .Some(p) && at < p.rows.len() {
+        match p.rows[at].what {
+            .Worktree { path } => return .Some(path.clone()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+test "worktree glances keep scrolling, query and keyboard selection beyond twelve rows" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = glance_window("/repo")
+        let all: Vec<repo.Worktree> = []
+        for i in 0..20 { all.push(glance_worktree("/repo/work-${i}", "branch-${i}")) }
+        let tx = Tx {}
+        s.list_worktrees(move all, mut tx)
+        glance_type(mut s, "work")
+        assert s.palette is .Some(p0) && p0.rows.len() == 20
+
+        for i in 0..15 { assert s.palette_key(.Down, ui.Mods {}, mut tx) }
+        let (at_before, query_before, y_before) = glance_view(s)
+        assert at_before == 15 && query_before == "work" && y_before > 0.0
+        let names = glance_names(s)
+        let .Some(path) = glance_row_path(s, 15) else { assert false; return }
+
+        // A status reply updates the note in place without moving the list or selection.
+        s.saw_worktree(path.clone(), .Some(repo.Glance { branch: .Some("branch-15"), changes: 3, ahead: 0 }))
+        let (at_after, query_after, y_after) = glance_view(s)
+        assert at_after == 15 && query_after == "work" && y_after == y_before
+        assert glance_names(s) == names
+        if s.palette is .Some(p) { assert p.rows[15].note.contains("3 changes") } else { assert false }
+
+        // Keyboard moves continue from the kept selection and reveal the next row.
+        assert s.palette_key(.Down, ui.Mods {}, mut tx)
+        let (at_next, _, y_next) = glance_view(s)
+        assert at_next == 16 && y_next > y_after
+        s.saw_worktree(path.clone(), .Some(repo.Glance { branch: .Some("branch-15"), changes: 4, ahead: 0 }))
+        let (at_again, query_again, y_again) = glance_view(s)
+        assert at_again == 16 && query_again == "work" && y_again == y_next
+        if s.palette is .Some(p) { assert p.rows[15].note.contains("4 changes") } else { assert false }
+    }
+}
