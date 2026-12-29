@@ -98,3 +98,68 @@ test "transfer recovery protects pending destinations from later timers and clos
         assert found[1].kept == kept_at("/elsewhere", 80)
     }
 }
+
+test "transfer recovery reads the Rust main window and refuses untrusted window names" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-between")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.path().clone()
+        let old = "$state/windows/1000-1"
+        let main = with_draft("older", 1)
+        let small = with_draft("transferred", 3)
+        put("$old/main.json", std.json.encode(main))?
+        let receipt = std.json.Writer.new()
+        receipt.begin_object()
+        receipt.field("main", kept_at("/code", 2))
+        receipt.field("window-1", small)
+        receipt.end_object()
+        put_whole("$old/$TRANSFER", receipt.finish(), true)?
+        let (k, found) = Keeper.begin(state)?
+        defer k.release()
+        assert found.len() == 2 && found[0].kept.drafts.is_empty()
+        assert found[1].kept == small && !std.sys.Fs.exists("$old/$TRANSFER")?
+    }
+}
+
+test "transfer recovery validates the entire receipt before touching either window" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-bad-transfer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let text = std.json.encode(with_draft("old", 9))
+        put("$dir/main.json", text)?
+        for raw in ["{}", "{\"main\":{},\"window-1/extra\":{}}", "{\"main\":{},\"window-0\":{}}", "{\"main\":{},\"window-0002\":{}}", "{\"main\":{},\"main\":{}}", "{\"main\":{}}junk", "[{\"number\":2,\"kept\":{}},{\"number\":2,\"kept\":{}}]"] {
+            put_whole("$dir/$TRANSFER", raw, true)?
+            assert !finish_move(dir)
+            assert text_at("$dir/main.json")? == text && text_at("$dir/$TRANSFER")? == raw
+        }
+    }
+}
+
+test "transfer recovery writes dirty destinations first even when two failed moves overlap" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-again")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let journal = Journal {}
+        let from = "$dir/window-1.json"
+        let was = with_draft("old", 9)
+        assert Journal.put(mut journal, from.clone(), was.clone(), false)
+        std.sys.Fs.create_dir_mode("$dir/window-2.json", 0o700)?
+        assert !Journal.together(mut journal, dir.clone(), detached("newer"))
+        std.sys.Fs.remove_tree("$dir/window-2.json")?
+        std.sys.Fs.create_dir_mode("$dir/window-3.json", 0o700)?
+        let newest = with_draft("latest", 21)
+        assert !Journal.together(mut journal, dir.clone(), [
+            MovedWindow { number: 3, kept: newest.clone() }
+            MovedWindow { number: 2, kept: Kept {} }
+        ])
+        assert text_at(from)? == std.json.encode(was)
+        let receipt = std.json.decode<Map<str, Kept>>(text_at("$dir/$TRANSFER")?)?
+        assert receipt.get_view_str("window-3") is .Some(k) && k == newest
+        std.sys.Fs.remove_tree("$dir/window-3.json")?
+        assert finish_move(dir)
+        assert text_at("$dir/window-3.json")? == std.json.encode(newest)
+        assert !std.sys.Fs.exists("$dir/window-2.json")?
+    }
+}
