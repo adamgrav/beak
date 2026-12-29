@@ -1,0 +1,71 @@
+namespace kit
+
+priv fn boot_u16(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+}
+
+priv fn boot_u32(bytes: [u8], at: u64) -> u64 {
+    (boot_u16(bytes, at) << 16) | boot_u16(bytes, at + 2)
+}
+
+priv fn boot_table(bytes: [u8], tag: str) -> Option<(u64, u64)> {
+    for i in 0..boot_u16(bytes, 4) {
+        let at = 12 + i * 16
+        if std.bytes.eq(bytes[at..at + 4], tag) {
+            return .Some((boot_u32(bytes, at + 8), boot_u32(bytes, at + 12)))
+        }
+    }
+    .None
+}
+
+test "the icon font is byte for byte deterministic" {
+    let first = icon_font()
+    let second = icon_font()
+    assert !first.is_empty() && first.len() == second.len()
+    assert std.bytes.eq(first.view_of(), second.view_of())
+    assert checksum(first.view_of()) == 0xb1b0_afba
+}
+
+test "the icon font tables and glyph offsets are sound" {
+    let font = icon_font()
+    let bytes: [u8] = font.view_of()
+    assert boot_u32(bytes, 0) == 0x1_0000
+    let tables = boot_u16(bytes, 4)
+    assert tables == 10
+    for i in 0..tables {
+        let at = 12 + i * 16
+        let off = boot_u32(bytes, at + 8)
+        let len = boot_u32(bytes, at + 12)
+        assert off >= 12 + tables * 16 && off + len <= bytes.len
+        assert off % 4 == 0
+        let sum = checksum(bytes[off..off + len])
+        // The directory checksum was taken before checkSumAdjustment was written.
+        let recorded = boot_u32(bytes, at + 4)
+        if std.bytes.eq(bytes[at..at + 4], "head") {
+            let adjustment = boot_u32(bytes, off + 8)
+            assert sum == ((recorded + adjustment) & 0xffff_ffff)
+        } else {
+            assert sum == recorded
+        }
+    }
+    let .Some((head, _)) = boot_table(bytes, "head") else { assert false; return }
+    assert boot_u32(bytes, head + 12) == 0x5f0f_3cf5
+    assert boot_u16(bytes, head + 18) == 2048
+    assert boot_u16(bytes, head + 50) == 1
+
+    let .Some((glyf, glyf_len)) = boot_table(bytes, "glyf") else { assert false; return }
+    let .Some((loca, loca_len)) = boot_table(bytes, "loca") else { assert false; return }
+    let .Some((maxp, _)) = boot_table(bytes, "maxp") else { assert false; return }
+    let glyphs = ART.len() + 1
+    assert boot_u16(bytes, maxp + 4) == glyphs
+    assert loca_len == 4 * (glyphs + 1)
+    // Glyph 0 is empty, so both of its offsets are zero.
+    assert boot_u32(bytes, loca) == 0 && boot_u32(bytes, loca + 4) == 0
+    let previous: u64 = 0
+    for i in 2..glyphs + 1 {
+        let at = boot_u32(bytes, loca + i * 4)
+        assert at > previous && at <= glyf_len
+        previous = at
+    }
+    assert previous == glyf_len
+}
