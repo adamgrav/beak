@@ -66,43 +66,58 @@ pub fn Panel.caret(p: Panel) -> Option<ui.Rect> {
     .Some(ui.Rect.new(PAD + c.column.to_f32() * p.code.char_w, c.line.to_f32() * high, c.width.to_f32() * p.code.char_w, high))
 }
 
-/// Where each tab starts, and how wide it is.
-priv fn Panel.spans(p: Panel, mut v: ui.View<Event>, root: str, aside: [str]) -> Vec<(f32, f32)> {
-    let out: Vec<(f32, f32)> = []
+/// One tab's place in the row, with its title measured once for the frame.
+struct TabSpan {
+    from: f32
+    wide: f32
+    measured: f32
+    title: str
+}
+
+/// The width of a tab whose title measures `measured`, with the bell mark before the cap.
+priv fn tab_width(measured: f32, rang: bool) -> f32 {
+    let mark: f32 = if rang { 10.0 } else { 0.0 }
+    std.num.min((10.0f32 + mark + measured + 4.0 + CROSS + 4.0).ceil(), MOST_TAB_W)
+}
+
+/// Where each tab starts, how wide it is, and the title that was measured for it.
+priv fn tab_spans(p: Panel, mut v: ui.View<Event>, root: str, aside: [str]) -> Vec<TabSpan> {
+    let out: Vec<TabSpan> = Vec.with_capacity(p.list.len())
     let x: f32 = 0.0
+    let font = kit.face(13.0)
     for i in 0..p.list.len() {
-        let mark = if p.list[i].rang { 10.0 } else { 0.0 }
         let title = p.title(i, root, aside)
-        let w = std.num.min((10.0 + mark + v.measure_text(title, kit.face(13.0)) + 4.0 + CROSS + 4.0).ceil(), MOST_TAB_W)
-        out.push((x, w))
+        let measured = v.measure_text(title, font)
+        let w = tab_width(measured, p.list[i].rang)
+        out.push(TabSpan { from: x, wide: w, measured, title })
         x += w + TAB_GAP
     }
     out
 }
 
 /// How far the tabs are scrolled when they have `room`.
-priv fn Panel.offset(p: Panel, spans: [(f32, f32)], room: f32) -> f32 {
+priv fn tab_offset(p: Panel, spans: [TabSpan], room: f32) -> f32 {
     if spans.len == 0 { return 0.0 }
-    let (last, last_w) = spans[spans.len - 1]
-    let most = std.num.max(last + last_w - room, 0.0)
+    let last = spans.len - 1
+    let most = std.num.max(spans[last].from + spans[last].wide - room, 0.0)
     let x = std.num.clamp(p.tabs_x, 0.0, most)
     if !p.follows || p.active >= spans.len { return x }
-    let (from, wide) = spans[p.active]
+    let from = spans[p.active].from
+    let wide = spans[p.active].wide
     std.num.clamp(if from < x { from } else if from + wide > x + room { from + wide - room } else { x }, 0.0, most)
 }
 
 priv fn Panel.draw_header(p: Panel, mut v: ui.View<Event>, root: str, aside: [str]) {
-    let spans = p.spans(mut v, root, aside)
-    let all = if spans.is_empty() { 0.0 } else { let (from, wide) = spans[spans.len() - 1]; from + wide }
+    let spans = tab_spans(p, mut v, root, aside)
+    let all = if spans.is_empty() { 0.0 } else { let last = spans.len() - 1; spans[last].from + spans[last].wide }
     // Two buttons, and the gaps between all.
     let room = std.num.max(std.num.min(all, p.w - 16.0 - 2.0 * TAB_H - 12.0), 0.0)
-    let x = p.offset(spans, room)
+    let x = tab_offset(p, spans, room)
     let bar = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
     v.row("bar", ui.Box { w: .Fill, h: .Fixed(HEADER_H), gap: 4.0, align: .Center, style: bar }) { mut v =>
-        v.stack("tabs", ui.Box { w: .Fixed(room), h: .Fixed(TAB_H), style: v.style(ui.Style { clip_children: true }) }) { mut v => p.draw_tabs(mut v, spans, x, room, root, aside) }
+        v.stack("tabs", ui.Box { w: .Fixed(room), h: .Fixed(TAB_H), style: v.style(ui.Style { clip_children: true }) }) { mut v => p.draw_tabs(mut v, spans, x, room) }
         let about = if p.active < p.list.len() {
-            let title = p.title(p.active, root, aside)
-            if p.list[p.active].rang { "Terminals, ${title}, wants attention" } else { "Terminals, ${title}" }
+            if p.list[p.active].rang { "Terminals, ${spans[p.active].title}, wants attention" } else { "Terminals, ${spans[p.active].title}" }
         } else {
             "Terminals"
         }
@@ -115,32 +130,41 @@ priv fn Panel.draw_header(p: Panel, mut v: ui.View<Event>, root: str, aside: [st
     }
 }
 
-priv fn Panel.draw_tabs(p: Panel, mut v: ui.View<Event>, spans: [(f32, f32)], x: f32, room: f32, root: str, aside: [str]) {
+priv fn Panel.draw_tabs(p: Panel, mut v: ui.View<Event>, spans: [TabSpan], x: f32, room: f32) {
     let font = kit.face(13.0)
-    for i in 0..spans.len {
-        let (from, wide) = spans[i]
+    let first = spans.partition_point({ t => t.from - x + t.wide < 0.0 })
+    for i in first..spans.len {
+        let from = spans[i].from
+        let wide = spans[i].wide
         let left = from - x
-        if left + wide < 0.0 || left > room { continue }
+        if left > room { break }
         let on = i == p.active
         if on { kit.fill(mut v, left, 0.0, wide, TAB_H, kit.rgb(kit.SEPARATOR), 5.0) }
         let mark = if p.list[i].rang { 10.0 } else { 0.0 }
         let words = wide - 10.0 - mark - 4.0 - CROSS - 4.0
         if p.list[i].rang { kit.fill(mut v, left + 10.0, 9.0, 6.0, 6.0, kit.rgb(kit.MODIFIED), 3.0) }
-        let title = kit.cut(mut v, p.title(i, root, aside), words, font)
-        kit.put(mut v, title, left + 10.0 + mark, 0.0, words + 2.0, TAB_H, kit.rgb(if on { kit.TEXT } else { kit.MUTED }), font)
+        let color = kit.rgb(if on { kit.TEXT } else { kit.MUTED })
+        let room_for_title = words + 2.0
+        if spans[i].measured <= words {
+            kit.put(mut v, spans[i].title, left + 10.0 + mark, 0.0, room_for_title, TAB_H, color, font)
+        } else {
+            let title = kit.cut(mut v, spans[i].title, words, font)
+            kit.put(mut v, title, left + 10.0 + mark, 0.0, room_for_title, TAB_H, color, font)
+        }
         let cross = left + wide - 4.0 - CROSS
         if p.over == .Some(i) { kit.fill(mut v, cross, 3.0, CROSS, CROSS, kit.rgb(kit.SEPARATOR), 4.0) }
         kit.icon(mut v, .Close, cross + 2.0, 5.0, 14.0, kit.rgb(kit.MUTED))
     }
 }
 
-priv fn tab_input(move e: ui.InputEvent, spans: [(f32, f32)], x: f32) -> ui.Reply<Event> {
+priv fn tab_input(move e: ui.InputEvent, spans: [TabSpan], x: f32) -> ui.Reply<Event> {
     let at = e.x + x
     let tab: Option<u64> = .None
     let cross = false
-    for i in 0..spans.len {
-        let (from, wide) = spans[i]
-        if at < from || at >= from + wide { continue }
+    let i = spans.partition_point({ t => t.from + t.wide <= at })
+    if i < spans.len && at >= spans[i].from {
+        let from = spans[i].from
+        let wide = spans[i].wide
         tab = .Some(i)
         let end = from + wide - 4.0
         cross = at >= end - CROSS && at < end && e.y >= 3.0 && e.y < 3.0 + CROSS

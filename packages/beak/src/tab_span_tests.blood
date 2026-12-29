@@ -1,0 +1,127 @@
+/// Tab widths, hit tests, drops and bounded drawing kept exact for many open files.
+namespace beak
+
+priv fn naive_at(spans: [(f32, f32)], x: f32) -> Option<u64> {
+    for i in 0..spans.len() {
+        let (from, wide) = spans[i]
+        if x >= from && x < from + wide { return .Some(i) }
+    }
+    .None
+}
+
+priv fn naive_offset(t: Strip, spans: [(f32, f32)], active: u64, w: f32) -> f32 {
+    if spans.len == 0 { return 0.0 }
+    let (last, last_w) = spans[spans.len - 1]
+    let most = std.num.max(last + last_w - w, 0.0)
+    let x = std.num.clamp(t.x, 0.0, most)
+    if !t.follows || active >= spans.len { return x }
+    let (from, wide) = spans[active]
+    if wide >= w { return from }
+    std.num.clamp(if from < x { from } else if from + wide > x + w { from + wide - w } else { x }, 0.0, most)
+}
+
+priv fn naive_drop(p: Pane, spans: [(f32, f32)], x: f32, w: f32) -> u64 {
+    let at = x + naive_offset(p.strip, spans, p.active, w)
+    for i in 0..spans.len() {
+        if at < spans[i].0 + spans[i].1 / 2.0 { return i }
+    }
+    spans.len()
+}
+
+priv fn naive_range(spans: [(f32, f32)], x: f32, w: f32) -> (u64, u64) {
+    if spans.len() == 0 { return (0, 0) }
+    let first: u64 = spans.len()
+    for i in 0..spans.len() {
+        let (from, wide) = spans[i]
+        if from + wide >= x { first = i; break }
+    }
+    if first == spans.len() { return (first, first) }
+    let last: u64 = first
+    for i in first..spans.len() {
+        let (from, _) = spans[i]
+        if from - x > w { break }
+        last = i + 1
+    }
+    (first, last)
+}
+
+test "tab widths add the fixed furniture and keep the old ceiling" {
+    for raw in [0.0f32, 0.25, 10.0, 10.001, 10.2, 12.0, 89.5, 123.456] {
+        assert tab_size(raw) == (68.0 + raw).ceil()
+    }
+}
+
+test "binary tab hits, drops, offsets and visible ranges match linear scans at boundaries" {
+    let spans = [(0.0f32, 90.0f32), (90.0, 40.0), (130.0, 500.0), (630.0, 100.0)]
+    let xs = [-10.0f32, -0.001, 0.0, 0.001, 44.999, 45.0, 45.001, 89.999, 90.0, 90.001, 110.0, 129.999, 130.0, 130.001, 380.0, 629.999, 630.0, 630.001, 679.999, 680.0, 680.001, 729.999, 730.0, 730.001, 1000.0]
+    let ws = [0.0f32, 50.0, 160.0, 290.0, 600.0, 2000.0]
+    for x in xs {
+        assert tab_at(spans, x) == naive_at(spans, x)
+        for w in ws { assert visible_tabs(spans, x, w) == naive_range(spans, x, w) }
+    }
+    let p = Pane { active: 0 }
+    for active in 0..(spans.len() + 1) {
+        p.active = active
+        for follows in [true, false] {
+            p.strip.follows = follows
+            for scroll in [-50.0f32, 0.0, 15.0, 400.0, 10000.0] {
+                p.strip.x = scroll
+                for w in ws {
+                    assert p.strip.offset(spans, active, w) == naive_offset(p.strip, spans, active, w)
+                    for x in xs { assert p.drop_at(spans, x, w) == naive_drop(p, spans, x, w) }
+                }
+            }
+        }
+    }
+}
+
+test "visible tabs and drop points stay exact in a long scrolled row" {
+    let spans: Vec<(f32, f32)> = []
+    let x = 0.0f32
+    for i in 0..10_000u64 {
+        let w = 88.0f32 + (i % 5).to_f32() * 12.0
+        spans.push((x, w))
+        x += w
+    }
+    let p = Pane { active: 5000 }
+    for scroll in [0.0f32, 24.5, 8000.0, x / 2.0, x - 70.0, x] {
+        let (from, to) = visible_tabs(spans, scroll, 1440.0)
+        assert to - from < 24 && naive_range(spans, scroll, 1440.0) == (from, to)
+        for i in from..to {
+            let at = spans[i].0
+            assert tab_at(spans, at) == .Some(i)
+            assert tab_at(spans, at - 0.25) == naive_at(spans, at - 0.25)
+        }
+        p.strip.x = scroll
+        assert p.drop_at(spans, 10.0, 1440.0) == naive_drop(p, spans, 10.0, 1440.0)
+    }
+}
+
+test "tab measurements follow reorders and change with host, scale, rename, preview and diff" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r: kit.Rig<BarProbe, BarAct> = kit.Rig.open(BarProbe {}, 360.0, 90.0)
+        kit.load_icons(mut r.run)
+        r.turn()
+        let host: u64 = 0
+        let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+        let p = Pane {}
+        for i in 0..21u64 { p.open.push(Buffer.new(i + 1, "/dir/één $i", "", .None, i % 2 == 0)) }
+        assert p.settle_tabs(host, 2.0)
+        assert !p.settle_tabs(host, 2.0)
+        for b in p.open { assert b.tab_width(host, 2.0) == .Some(b.measure_tab(host)) }
+        p.open.swap(0, 20)
+        assert !p.settle_tabs(host, 2.0)
+        assert p.open[0].tab_width(host + 1, 2.0) is .None
+        assert p.settle_tabs(host, 2.5)
+        p.open[0].path = "/renamed"
+        assert p.open[0].tab_width(host, 2.5) is .None
+        assert p.settle_tabs(host, 2.5)
+        p.open[0].preview = false
+        assert p.settle_tabs(host, 2.5)
+        p.open[0].diff = .Some(DiffTab.all(.None))
+        assert p.settle_tabs(host, 2.5)
+        assert p.open[0].tab_width(host, 2.5) == .Some(p.open[0].measure_tab(host))
+        assert !p.settle_tabs(host, 2.5)
+        r.close()
+    }
+}
