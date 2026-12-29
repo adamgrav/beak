@@ -51,11 +51,12 @@ fn Panel.wants(p: Panel, e: ui.InputEvent) -> bool {
     if p.active >= p.list.len() { return e.kind is .Focus | .Blur }
     match e.kind {
         .Down { button, clicks: _ } => button == .Left
-        .Move => p.held
+        .Move | .Leave | .Mods => true
         .Key { key, repeat: _ } => {
             if !p.preedit.is_empty() { return true }
             if own(key, e.mods) { return true }
-            encode(key, e.mods, p.list[p.active].screen.modes()) is .Some(_)
+            let modes = p.list[p.active].screen.modes()
+            encode(key, e.mods, modes, p.list[p.active].screen.kitty()) is .Some(_)
         }
         .Up { button: _ } | .Cancel | .Wheel { dx: _, dy: _, precise: _ } | .Text { text: _ } | .Composing { text: _, caret: _ } | .Focus | .Blur => true
         _ => false
@@ -85,7 +86,11 @@ priv fn Panel.on_screen(mut p: Panel, e: ui.InputEvent) {
         .Cancel => p.held = false
         .Wheel { dx: _, dy, precise: _ } => p.turn(e, dy)
         .Key { key, repeat: _ } => if p.preedit.is_empty() { p.key(key, e.mods) }
-        .Text { text } => { p.preedit.clear(); p.typed(text) }
+        .Text { text } => {
+            p.preedit.clear()
+            let kitty = p.list[p.active].screen.kitty()
+            if encode_text(text, e.mods, kitty) is .Some(bytes) { p.typed(bytes) }
+        }
         .Composing { text, caret: _ } => p.preedit = text.clone()
         _ => {}
     }
@@ -116,7 +121,9 @@ priv fn Panel.key(mut p: Panel, key: ui.KeyIn, mods: ui.Mods) {
         }
         return
     }
-    if encode(key, mods, p.list[at].screen.modes()) is .Some(bytes) { p.typed(bytes) }
+    let modes = p.list[at].screen.modes()
+    let kitty = p.list[at].screen.kitty()
+    if encode(key, mods, modes, kitty) is .Some(bytes) { p.typed(bytes) }
 }
 
 /// Tells the program about the mouse, if it wants to know. Shift selects also then.
@@ -160,7 +167,9 @@ priv fn Panel.turn(mut p: Panel, e: ui.InputEvent, dy: f32) {
     let (column, line, _) = p.cell(e.x, e.y)
     let one = mouse(if up { .WheelUp } else { .WheelDown }, column, line, modes)
     // Pagers and the like have nothing to scroll back to, but move with the arrows.
-    if one is .None && modes.screen is .Alternate && modes.alt_scroll { one = encode(if up { .Up } else { .Down }, ui.Mods {}, modes) }
+    if one is .None && modes.screen is .Alternate && modes.alt_scroll {
+        one = encode(if up { .Up } else { .Down }, ui.Mods {}, modes, p.list[p.active].screen.kitty())
+    }
     match one {
         .Some(bytes) => p.send(bytes.repeat(lines.abs().to_u64()))
         .None => p.list[p.active].screen.scroll(lines.to_i64())

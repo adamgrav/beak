@@ -1,0 +1,415 @@
+/// Paths and addresses in what programs write, for a click to go there.
+namespace terminal
+
+/// How many rows one line may take up here.
+priv const LINK_ROWS: u64 = 50
+
+/// Where a link leads.
+@derive(Eq, Show)
+pub enum Link {
+    Web { url: str }
+    /// A path as it was written, and the line in it.
+    File { path: str, line: Option<u64> }
+}
+
+/// What may be a link at `at`, the more likely first. Only whoever knows the files can tell.
+pub fn Screen.links_at(s: Screen, at: Place) -> Vec<(Range, Link)> {
+    let screen = active(s.t)
+    let all = extent(screen)
+    if at.line < all.first || at.line >= all.end || at.column >= screen.cols { return [] }
+    let named = link_cell_id(screen, at)
+    if named != 0 {
+        let page = page_of(screen, at.line)
+        let loc = screen.pages.locate(at.line - screen.evicted_rows)
+        let off = (loc.cell_off + at.column).to_u32()
+        let found: Option<Link> = if page.links.get_for_cell(off) is .Some(link) { link_target(link.uri) } else { .None }
+        let left = at
+        while left.column > 0 && link_cell_id(screen, Place { line: left.line, column: left.column - 1 }) == named {
+            left = Place { line: left.line, column: left.column - 1 }
+        }
+        let right = at
+        while right.column + 1 < screen.cols && link_cell_id(screen, Place { line: right.line, column: right.column + 1 }) == named {
+            right = Place { line: right.line, column: right.column + 1 }
+        }
+        if found is .Some(link) { return [(Range { first: left, last: right }, link.clone())] }
+        return []
+    }
+    let first = at.line
+    let end = at.line
+    while first > all.first && at.line - first < LINK_ROWS && goes_on(screen, first - 1) { first -= 1 }
+    while end + 1 < all.end && end - at.line < LINK_ROWS && goes_on(screen, end) { end += 1 }
+    let text: Vec<u32> = []
+    let places: Vec<Place> = []
+    for line in first..=end {
+        let page = page_of(screen, line)
+        let cells = cells_of(screen, line)
+        for column in 0..screen.cols {
+            let raw = cells[column]
+            if is_spacer(raw) { continue }
+            text.push(char_of(page, raw))
+            places.push(Place { line, column })
+        }
+    }
+    let i = places.len()
+    let start: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        let p = places[i]
+        if p.line < at.line || p.line == at.line && p.column <= at.column {
+            start = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = start else { return [] }
+    let found = link_find(text.view_of(), i)
+    let out: Vec<(Range, Link)> = []
+    for (from, to, link) in move found {
+        if to > from { out.push((Range { first: places[from], last: places[to - 1] }, link)) }
+    }
+    out
+}
+
+/// The OSC 8 link at `p` on `s`.
+priv fn link_cell_id(s: vt.Screen, p: Place) -> u16 {
+    let all = extent(s)
+    if p.line < all.first || p.line >= all.end || p.column >= s.cols { return 0 }
+    let raw = cells_of(s, p.line)[p.column]
+    if !vt.Cell.from_raw(raw).has_hyperlink() { return 0 }
+    let loc = s.pages.locate(p.line - s.evicted_rows)
+    page_of(s, p.line).links.get_id_for_cell((loc.cell_off + p.column).to_u32())
+}
+
+/// What a program says that a link leads to.
+priv fn link_target(uri: str) -> Option<Link> {
+    if link_is_web(uri) { return .Some(Link.Web { url: uri.clone() }) }
+    let rest = std.text.strip_prefix(uri, "file://") ?? return .None
+    let slash = rest.find("/") ?? return .None
+    let decoded = link_percent(rest[slash..].clone())
+    let chars: Vec<u32> = []
+    for c: u32 in decoded.chars() { chars.push(c) }
+    let split = link_split(chars.view_of())
+    let line: Option<u64> = if split.1 is .Some((number, _)) { .Some(number) } else { .None }
+    .Some(Link.File { path: split.0, line })
+}
+
+/// `text` with its `%20` and the like read.
+priv fn link_percent(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len {
+        if b[i] == '%' && i + 2 < b.len && std.text.is_ascii_hexdigit(b[i + 1]) && std.text.is_ascii_hexdigit(b[i + 2]) {
+            out.push(link_hex(b[i + 1]) * 16 + link_hex(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+priv fn link_hex(c: u8) -> u8 { if std.text.is_ascii_digit(c) { c - '0' } else { (c | 32) - 87 } }
+
+priv fn link_is_web(text: str) -> bool { text.starts_with("https://") || text.starts_with("http://") }
+
+priv fn link_ends_word(c: u32) -> bool {
+    if std.text.is_whitespace(std.text.Char(c)) { return true }
+    if c <= 0x1f || c >= 0x7f && c <= 0x9f { return true }
+    if c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' || c == '|' { return true }
+    c >= 0x2018 && c <= 0x201f || c >= 0x2500 && c <= 0x259f
+}
+
+priv fn link_is_bracket(c: u32) -> bool {
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '=' || c == ','
+}
+
+/// The bounds of the word around `at`, or with brackets when `brackets` is set.
+priv fn link_bounds(text: [u32], at: u64, brackets: bool) -> (u64, u64) {
+    let start: u64 = 0
+    let i = at
+    while i > 0 {
+        i -= 1
+        let c = text[i]
+        if link_ends_word(c) || brackets && link_is_bracket(c) {
+            start = i + 1
+            break
+        }
+    }
+    let end: u64 = text.len
+    let j = at
+    while j < text.len {
+        let c = text[j]
+        if link_ends_word(c) || brackets && link_is_bracket(c) {
+            end = j
+            break
+        }
+        j += 1
+    }
+    (start, end)
+}
+
+priv fn link_chars_to_str(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { std.text.push_scalar(mut out, c) }
+    out
+}
+
+priv fn link_find_seq(text: [u32], from: u64, to: u64, needle: str) -> Option<u64> {
+    let n = needle.len
+    if to < from || to - from < n { return .None }
+    let i = from
+    while i + n <= to {
+        let k = 0u64
+        let same = true
+        while k < n {
+            if text[i + k] != needle.byte(k).to_u32() {
+                same = false
+                break
+            }
+            k += 1
+        }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// What may be a link in `text` around the character `at`, with where it is.
+priv fn link_find(text: [u32], at: u64) -> Vec<(u64, u64, Link)> {
+    if link_ends_word(text[at]) { return [] }
+    let word = link_bounds(text, at, false)
+    let https = link_find_seq(text, word.0, word.1, "https://")
+    let url: Option<u64> = if https is .Some(_) { https } else { link_find_seq(text, word.0, word.1, "http://") }
+    if url is .Some(start) {
+        let range = link_trim(text, start, word.1)
+        if at >= range.0 && at < range.1 {
+            let url = link_chars_to_str(text[range.0..range.1])
+            return [(range.0, range.1, Link.Web { url })]
+        }
+        return []
+    }
+    let out: Vec<(u64, u64, Link)> = []
+    link_add(mut out, text, at, word.0, word.1)
+    if !link_is_bracket(text[at]) {
+        let around = link_bounds(text, at, true)
+        link_add(mut out, text, at, around.0, around.1)
+    }
+    out
+}
+
+priv fn link_add(mut out: Vec<(u64, u64, Link)>, text: [u32], at: u64, from: u64, to: u64) {
+    let trimmed = link_trim(text, from, to)
+    let start = trimmed.0
+    let end = trimmed.1
+    while start < end {
+        let c = text[start]
+        if c == '(' || c == '[' || c == '{' || c == '@' { start += 1 } else { break }
+    }
+    let split = link_split(text[start..end])
+    let path = split.0
+    let line = split.1
+    let last: u64 = if line is .Some((_, stop)) { start + stop } else { end }
+    let number: Option<u64> = if line is .Some((value, _)) { .Some(value) } else { .None }
+    let link = Link.File { path, line: number }
+    if at >= start && at < last && !out.any({ item => item.2 == link }) {
+        out.push((start, last, link))
+    }
+}
+
+/// Leaves out what ends a sentence, and brackets that were opened before.
+priv fn link_trim(text: [u32], from: u64, to: u64) -> (u64, u64) {
+    let end = to
+    if end == from { return (from, end) }
+    // Count brackets once, even if a program fills a long line with them.
+    let round: i64 = 0
+    let square: i64 = 0
+    let brace: i64 = 0
+    for i in from..to {
+        match text[i] {
+            ')' => round += 1
+            '(' => round -= 1
+            ']' => square += 1
+            '[' => square -= 1
+            '}' => brace += 1
+            '{' => brace -= 1
+            _ => {}
+        }
+    }
+    while from < end {
+        match text[end - 1] {
+            '.' | ',' | ';' | ':' | '!' | '?' => {}
+            ')' if round > 0 => round -= 1
+            ']' if square > 0 => square -= 1
+            '}' if brace > 0 => brace -= 1
+            _ => break
+        }
+        end -= 1
+    }
+    (from, end)
+}
+
+/// The path that `text` starts with, and the line that comes after it, with where that ends:
+/// `a.rs:4`, `a.rs:4:2`, `a.rs#L4` or `a.ts(4,2)`.
+priv fn link_split(text: [u32]) -> (str, Option<(u64, u64)>) {
+    let len = text.len
+    let i = 1u64
+    while i < len {
+        let c = text[i]
+        if c != ':' && c != '(' && !(c == '#' && i + 1 < len && text[i + 1] == 'L') {
+            i += 1
+            continue
+        }
+        let from = if c == ':' || c == '(' { i + 1 } else { i + 2 }
+        let end = link_digits(text, from)
+        let number = link_chars_to_str(text[from..end])
+        let parsed = std.text.parse_u64(number) ?? 0
+        if parsed == 0 || parsed > 4_294_967_295 {
+            i += 1
+            continue
+        }
+        let last = end
+        if end < len && (text[end] == ':' || text[end] == '-' || text[end] == ',') {
+            let next = link_digits(text, end + 1)
+            if next > end + 1 { last = next }
+        }
+        if c == '(' {
+            if last >= len || text[last] != ')' {
+                i += 1
+                continue
+            }
+            last += 1
+        }
+        return (link_chars_to_str(text[0..i]), .Some((parsed, last)))
+    }
+    (link_chars_to_str(text[0..len]), .None)
+}
+
+priv fn link_digits(text: [u32], from: u64) -> u64 {
+    let end = from
+    while end < text.len && text[end] >= '0' && text[end] <= '9' { end += 1 }
+    end
+}
+
+/// The file in `root` that a program calls `path`, or its whole path if it is elsewhere. Programs
+/// may run in another folder, so the end of a path will do if only one of `paths` has it.
+pub fn file(root: str, paths: [str], path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let home: Option<str> = if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(dir) { .Some(std.path.join(dir, path[2..].clone())) } else { .None }
+    } else { .None }
+    let whole: Option<str> = if home is .Some(joined) {
+        .Some(joined.clone())
+    } else if path.starts_with("/") {
+        .Some(path.clone())
+    } else {
+        .None
+    }
+    if whole is .Some(joined) {
+        if link_is_file(joined) { return .Some(link_path_in(root, joined)) }
+        return .None
+    }
+    let clean = link_clean_path(path)
+    let bare: Option<str> = if clean.starts_with("a/") || clean.starts_with("b/") { .Some(clean[2..].clone()) } else { .None }
+    let candidates: Vec<str> = []
+    candidates.push(clean)
+    if bare is .Some(plain) { candidates.push(plain.clone()) }
+    for candidate in move candidates {
+        let joined = std.path.join(root, candidate)
+        let there = !root.is_empty() && link_is_file(joined)
+        if there && !candidate.contains("..") { return .Some(candidate) }
+        if there { return .Some(link_path_in(root, joined)) }
+        let rest = link_without_parents(candidate)
+        if rest.is_empty() { continue }
+        let found: Option<str> = .None
+        let seen = 0u64
+        for one in paths {
+            if one.ends_with(rest) {
+                let before = one.len - rest.len
+                if before == 0 || std.text.byte(one, before - 1) == '/' {
+                    seen += 1
+                    if seen == 1 { found = .Some(one.clone()) }
+                }
+            }
+        }
+        if seen == 1 {
+            if found is .Some(one) { return .Some(one.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn link_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(at) => at.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// `target` by its path in `root`, or its whole path when it is outside.
+priv fn link_path_in(root: str, target: str) -> str needs { std.sys.Fs } {
+    let real = target.clone()
+    let folder = std.path.parent(target) ?? ""
+    if (try std.sys.Fs.resolve(folder)) is .Ok(dir) {
+        let name = std.path.file_name(target) ?? ""
+        if name.len > 0 { real = std.path.join(dir, name) }
+    }
+    if root.is_empty() { return real }
+    if root == "/" { return real[1..].clone() }
+    if real.starts_with(root) && real.len > root.len && std.text.byte(real, root.len) == '/' { real[root.len + 1..].clone() } else { real }
+}
+
+priv fn link_clean_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        parts.push(part.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn link_without_parents(path: str) -> str {
+    let at = 0u64
+    while path[at..].starts_with("../") { at += 3 }
+    if at == 0 { path.clone() } else { path[at..].clone() }
+}
+
+/// The pointer and the underlined part of what is on screen.
+struct Pointing {
+    pointer: Option<(f32, f32)> = .None
+    link: Option<Range> = .None
+}
+
+pub fn Panel.is_over_link(p: Panel) -> bool { p.open && p.pointing.link is .Some(_) }
+
+/// On Command-click returns the destination to open. Does the same lookup on hover
+/// so a path that does not exist never gets an underline.
+pub fn Panel.follow(mut p: Panel, e: ui.InputEvent, root: str, paths: [str]) -> Option<Link> needs { std.sys.Fs, std.sys.Env } {
+    if !p.open || p.active >= p.list.len() { return .None }
+    let down = e.kind is .Down { button: .Left, .. }
+    match e.kind {
+        .Down { .. } | .Move => p.pointing.pointer = .Some((e.x, e.y))
+        .Mods => {}
+        .Cancel | .Blur | .Leave | .Wheel { .. } => { p.pointing = Pointing {}; return .None }
+        _ => return .None
+    }
+    p.pointing.link = .None
+    if !e.mods.cmd || p.held { return .None }
+    let .Some((x, y)) = p.pointing.pointer else { return .None }
+    let (column, row, _) = p.cell(x, y)
+    let screen = p.list[p.active].screen
+    let items = screen.links_at(screen.place(column, row))
+    for (range, link) in move items {
+        let target: Link = match move link {
+            .Web { url } => .Web { url }
+            .File { path, line } => {
+                let .Some(here) = file(root, paths, path) else { continue }
+                .File { path: here, line }
+            }
+        }
+        p.pointing.link = .Some(range)
+        if down { return .Some(target) }
+        break
+    }
+    .None
+}

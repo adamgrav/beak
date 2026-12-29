@@ -41,7 +41,7 @@ test "keys as xterm sends them" {
     app.app_cursor = true
     assert terminal.encode(.Up, mods(""), app) == .Some("\x1bOA")
     // The app's own.
-    let own: [(ui.KeyIn, str); 4] = [(.Char { ch: 115 }, "m"), (.Char { ch: 96 }, "c"), (.Char { ch: 103 }, "cs"), (.Tab, "c")]
+    let own: [(ui.KeyIn, str); 4] = [(ui.KeyIn.Char { ch: 115 }, "m"), (.Char { ch: 96 }, "c"), (.Char { ch: 103 }, "cs"), (.Tab, "c")]
     for (key, held) in own { assert terminal.encode(key, mods(held), none) == .None }
 }
 
@@ -64,4 +64,112 @@ test "the mouse only when asked for" {
     modes.mouse_tracking = .Button
     assert terminal.mouse(.Drag, 1, 4, modes) == .Some("\x1b[<32;2;5M")
     assert terminal.mouse(.WheelDown, 1, 4, modes) == .Some("\x1b[<65;2;5M")
+}
+
+test "keys as the Rust editor sends them" {
+    let none = vt.Modes.default()
+    let app = vt.Modes.default()
+    app.app_cursor = true
+    let whole = vt.Modes.default()
+    whole.screen = .Alternate
+    for (key, held, want) in [
+        (ui.KeyIn.Char { ch: 233 }, "", "é"),
+        (.Char { ch: 229 }, "a", "å"),
+        (.Char { ch: 99 }, "c", "\x03"),
+        (.Space, "c", "\0"),
+        (.Enter, "", "\r"),
+        (.Enter, "a", "\x1b\r"),
+        (.Backspace, "a", "\x1b\x7f"),
+        (.Tab, "s", "\x1b[Z"),
+        (.Up, "", "\x1b[A"),
+        (.Left, "a", "\x1bb"),
+        (.Right, "s", "\x1b[1;2C"),
+        (.Right, "c", "\x1b[1;5C"),
+        (.Left, "m", "\x01"),
+        (.Delete, "", "\x1b[3~"),
+        (.F { n: 1 }, "", "\x1bOP"),
+        (.F { n: 5 }, "s", "\x1b[15;2~"),
+    ] {
+        assert terminal.encode(key, mods(held), none) == .Some(want.clone())
+    }
+    assert terminal.encode(.Up, mods(""), app) == .Some("\x1bOA")
+    assert terminal.encode(.Enter, mods("s"), none) == .Some("\x1b\r")
+    assert terminal.encode(.Enter, mods("s"), whole) == .Some("\r")
+
+    // Programs that ask for it can tell keys apart.
+    let apart = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE)
+    let all = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_REPORT_ALL)
+    let full = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_REPORT_ALL | vt.KITTY_ALTERNATE_KEYS | vt.KITTY_REPORT_TEXT)
+    for (key, held, mode, kitty, want) in [
+        (ui.KeyIn.Enter, "", none, apart, "\r"),
+        (.Enter, "s", none, apart, "\x1b[13;2u"),
+        (.Enter, "s", whole, apart, "\x1b[13;2u"),
+        (.Escape, "", none, apart, "\x1b[27u"),
+        (.Tab, "s", none, apart, "\x1b[9;2u"),
+        (.Backspace, "a", none, apart, "\x1b[127;3u"),
+        (.Char { ch: 99 }, "c", none, apart, "\x1b[99;5u"),
+        (.Char { ch: 99 }, "", none, apart, "c"),
+        (.Char { ch: 229 }, "a", none, apart, "å"),
+        (.Left, "a", none, apart, "\x1b[1;3D"),
+        (.Up, "", app, apart, "\x1b[A"),
+        (.Delete, "", none, apart, "\x1b[3~"),
+        (.Enter, "", none, all, "\x1b[13u"),
+        (.Char { ch: 65 }, "s", none, all, "\x1b[97;2u"),
+        (.Char { ch: 65 }, "s", none, full, "\x1b[97:65;2;65u"),
+    ] {
+        assert terminal.encode(key, mods(held), mode, kitty) == .Some(want.clone())
+    }
+    assert terminal.encode(.Char { ch: 96 }, mods("c"), none, apart) == .None
+    assert terminal.encode(.Tab, mods("c"), none, apart) == .None
+    // The app's own.
+    for (key, held) in [(ui.KeyIn.Char { ch: 115 }, "m"), (.Char { ch: 96 }, "c"), (.Char { ch: 103 }, "cs")] {
+        assert terminal.encode(key, mods(held), none) == .None
+    }
+}
+
+test "typed text uses the keyboard protocol too" {
+    let none = vt.KittyFlags.empty()
+    let apart = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE)
+    let all = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_REPORT_ALL)
+    let full = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_REPORT_ALL | vt.KITTY_ALTERNATE_KEYS | vt.KITTY_REPORT_TEXT)
+    assert terminal.encode_text("é", mods(""), none) == .Some("é")
+    assert terminal.encode_text("å", mods("a"), none) == .Some("å")
+    assert terminal.encode_text("c", mods("c"), none) == .Some("\x03")
+    assert terminal.encode_text("`", mods("c"), none) == .None
+    assert terminal.encode_text("c", mods("c"), apart) == .Some("\x1b[99;5u")
+    assert terminal.encode_text("c", mods(""), apart) == .Some("c")
+    assert terminal.encode_text("å", mods("a"), apart) == .Some("å")
+    assert terminal.encode_text("A", mods("s"), all) == .Some("\x1b[97;2u")
+    assert terminal.encode_text("A", mods("s"), full) == .Some("\x1b[97:65;2;65u")
+    assert terminal.encode_text("two\n", mods(""), all) == .Some("two\n")
+    assert terminal.encode_text("日本語", mods("c"), all) == .Some("日本語")
+    assert terminal.encode_text("g", mods("cs"), all) == .None
+}
+
+test "a program can ask for keys that are told apart" {
+    let s = terminal.Screen.new(terminal.Size { columns: 20, lines: 5 })
+    let out = terminal.Outcome {}
+    s.feed("\x1b[?u", 0, mut out)
+    assert out.replies == "\x1b[?0u"
+    out.replies = ""
+    s.feed("\x1b[>1u\x1b[?u", 0, mut out)
+    assert out.replies == "\x1b[?1u"
+    let modes = s.modes()
+    let kitty = s.kitty()
+    assert terminal.encode(.Enter, mods("s"), modes, kitty) == .Some("\x1b[13;2u")
+    assert terminal.encode(.Char { ch: 99 }, mods("c"), modes, kitty) == .Some("\x1b[99;5u")
+    assert terminal.encode(.Up, mods(""), modes, kitty) == .Some("\x1b[A")
+    out.replies = ""
+    s.feed("\x1b[<1u\x1b[?u", 0, mut out)
+    assert out.replies == "\x1b[?0u"
+    out.replies = ""
+    s.feed("\x1b[>31u\x1b[?u", 0, mut out)
+    assert out.replies == "\x1b[?31u"
+    let full = s.kitty()
+    assert terminal.encode(.Char { ch: 65 }, mods("s"), s.modes(), full) == .Some("\x1b[97:65;2;65u")
+    // Shift-Return is a new line in shells, and a key of its own in programs that take the whole screen.
+    let alt = terminal.Screen.new(terminal.Size { columns: 20, lines: 5 })
+    alt.feed("\x1b[?1049h", 0, mut out)
+    assert terminal.encode(.Enter, mods("s"), alt.modes()) == .Some("\r")
+    assert terminal.encode(.Enter, mods("s"), alt.modes(), vt.KittyFlags.from_bits(1)) == .Some("\x1b[13;2u")
 }

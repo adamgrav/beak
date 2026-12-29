@@ -31,6 +31,8 @@ struct Tab {
     /// What the program calls itself.
     title: str
     screen: Screen
+    /// It rang the bell when nobody was looking.
+    rang: bool = false
 }
 
 /// Plain data, to be kept with the window.
@@ -38,6 +40,9 @@ pub struct Panel {
     pub open: bool = false
     /// Whether the terminal has the keyboard.
     pub focused: bool = false
+    /// Another app is in front.
+    away: bool = false
+    pointing: Pointing = Pointing {}
     height: f32 = 280.0
     list: Vec<Tab> = []
     active: u64 = 0
@@ -126,6 +131,7 @@ priv fn Panel.show(mut p: Panel) {
 
 pub fn Panel.hide(mut p: Panel) {
     p.open = false
+    p.pointing = Pointing {}
     p.focused = false
     p.held = false
     p.grip = .None
@@ -136,12 +142,57 @@ pub fn Panel.hide(mut p: Panel) {
 pub fn Panel.titles(p: Panel) -> Vec<str> { p.list.map { t => t.title.clone() } }
 pub fn Panel.shown(p: Panel) -> u64 { p.active }
 
+/// Whether the user looks at the terminal that is in front.
+priv fn Panel.is_watched(p: Panel) -> bool { p.open && p.focused && !p.away }
+
+/// Notes that whoever looks at a terminal has heard its bell.
+priv fn Panel.watched(mut p: Panel) {
+    if p.is_watched() && p.active < p.list.len() { p.list[p.active].rang = false }
+}
+
+/// Notes whether another app is in front.
+pub fn Panel.window_focused(mut p: Panel, on: bool) {
+    p.away = !on
+    p.watched()
+}
+
+/// Whether the terminal in this place rang its bell while nobody looked at it.
+pub fn Panel.rang(p: Panel, at: u64) -> bool { at < p.list.len() && p.list[at].rang }
+
+/// Says that a terminal rang its bell while the panel is hidden, for the window header.
+pub fn Panel.bell(p: Panel) -> Option<str> {
+    if p.open { return .None }
+    let .Some(at) = p.list.find_index { t => t.rang } else { return .None }
+    .Some("${p.list[at].title} wants attention")
+}
+
+/// Shows the terminal that rang its bell.
+pub fn Panel.answer_bell(mut p: Panel) {
+    let .Some(at) = p.list.find_index { t => t.rang } else { return }
+    p.use_tab(at)
+    p.show()
+}
+
+/// The terminals of the window `win` that have a program in front, by tab and name.
+pub fn Panel.running(p: Panel, win: u32, shells: Shells) -> Vec<(u64, str)> needs { std.sys.Process } {
+    let out: Vec<(u64, str)> = []
+    if p.list.is_empty() || shells.all.is_empty() { return out }
+    let .Some(listed) = printed("/bin/ps", ["-axo", "pid=,pgid=,tpgid=,comm="]) else { return out }
+    for h in shells.all {
+        if h.win != win || !p.list.any({ t => t.id == h.id }) { continue }
+        for name in move in_front(listed, [h.process]) { out.push((h.id, name)) }
+    }
+    out
+}
+
 fn Panel.use_tab(mut p: Panel, at: u64) {
     if at >= p.list.len() { return }
     p.active = at
+    p.pointing = Pointing {}
     p.preedit.clear()
     p.held = false
     p.follows = true
+    p.watched()
 }
 
 /// Ends the terminal in this place.
@@ -155,11 +206,15 @@ priv fn Panel.remove(mut p: Panel, at: u64) {
     let _ = p.list.try_remove(at)
     if at < p.active || p.active == p.list.len() { p.active = if p.active > 0 { p.active - 1 } else { 0 } }
     p.preedit.clear()
+    p.pointing = Pointing {}
     p.held = false
     p.over = .None
-    if !p.list.is_empty() { return }
-    p.open = false
-    if std.mem.replace(mut p.focused, false) { p.asks.push(.Leave) }
+    if p.list.is_empty() {
+        p.open = false
+        if std.mem.replace(mut p.focused, false) { p.asks.push(.Leave) }
+    } else {
+        p.watched()
+    }
 }
 
 priv fn Panel.find(p: Panel, id: u64) -> Option<u64> { p.list.find_index { t => t.id == id } }
@@ -176,11 +231,14 @@ fn Panel.ended(mut p: Panel, id: u64) { if p.find(id) is .Some(at) { p.remove(at
 /// Takes in what the shell wrote.
 fn Panel.feed(mut p: Panel, id: u64, bytes: [u8], now: u64) {
     let .Some(at) = p.find(id) else { return }
+    if at == p.active { p.pointing.link = .None }
+    let watched = p.is_watched() && at == p.active
     let out = Outcome {}
     p.list[at].screen.feed(bytes, now, mut out)
     if out.title is .Some(title) { if !title.trim().is_empty() { p.list[at].title = title.clone() } }
     if out.copied is .Some(text) { p.asks.push(.Copy { text: text.clone() }) }
     if !out.replies.is_empty() { p.asks.push(.Shell { id, order: .Send { bytes: out.replies.clone() } }) }
+    if out.rang && !watched { p.list[at].rang = true }
 }
 
 fn Panel.take_asks(mut p: Panel) -> Vec<Ask> { std.mem.take(mut p.asks) }
@@ -189,6 +247,7 @@ fn Panel.take_asks(mut p: Panel) -> Vec<Ask> { std.mem.take(mut p.asks) }
 /// drawn. To be called before drawing.
 pub fn Panel.refresh(mut p: Panel, now: u64) -> bool {
     if !p.open || p.active >= p.list.len() { return false }
+    p.watched()
     let solid = p.focused && p.preedit.is_empty()
     p.list[p.active].screen.set_solid(solid)
     p.list[p.active].screen.refresh(now)

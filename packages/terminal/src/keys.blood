@@ -2,8 +2,8 @@
 namespace terminal
 
 /// The bytes for `key`, or none when it is not for the program. What is typed as text is sent as
-/// it is and doesn't come by here.
-pub fn encode(key: ui.KeyIn, mods: ui.Mods, modes: vt.Modes) -> Option<str> {
+/// it is and doesn't come by here, except when a program asked to tell keys apart.
+pub fn encode(key: ui.KeyIn, mods: ui.Mods, modes: vt.Modes, kitty: vt.KittyFlags = vt.KittyFlags.empty()) -> Option<str> {
     if mods.cmd {
         // As in the other text fields of macOS, in terms that shells know.
         return match key {
@@ -15,11 +15,20 @@ pub fn encode(key: ui.KeyIn, mods: ui.Mods, modes: vt.Modes) -> Option<str> {
     }
     // Shift, Option and Control, as xterm counts them.
     let held = 1 + (if mods.shift { 1u8 } else { 0 }) + (if mods.opt { 2u8 } else { 0 }) + (if mods.ctrl { 4u8 } else { 0 })
+    if apart_on(kitty) {
+        match tell_apart(key, mods, held, kitty) {
+            .Sent { bytes } => return .Some(bytes)
+            .Silent => return .None
+            .Legacy => {}
+        }
+    }
     let only_opt = held == 3
     match key {
-        .Char { ch } => if mods.ctrl { control(ch, mods.shift) } else { .None }
+        .Char { ch } => if mods.ctrl { control(ch, mods.shift) } else { .Some(std.text.from_scalar(ch)) }
         .Space => .Some(if mods.ctrl { "\0" } else if mods.opt { "\u{a0}" } else { " " })
-        .Enter => .Some(meta("\r", mods))
+        // Most shells and coding agents take this for a new line in what is typed. Programs that
+        // have the whole screen would see Escape first.
+        .Enter => .Some(if mods.shift && !(modes.screen is .Alternate) { "\x1b\r" } else { meta("\r", mods) })
         .Backspace => .Some(meta(if mods.ctrl { "\x08" } else { "\x7f" }, mods))
         .Tab => if mods.shift { .Some("\x1b[Z") } else if mods.ctrl { .None } else { .Some(meta("\t", mods)) }
         .Escape => .Some(meta("\x1b", mods))
@@ -36,6 +45,139 @@ pub fn encode(key: ui.KeyIn, mods: ui.Mods, modes: vt.Modes) -> Option<str> {
         .PageDown => .Some(number(6, held))
         .F { n } => function(n, held)
         .Hotkey { id: _ } => .None
+    }
+}
+
+/// The bytes for `text` typed as one key, or none when it is not for the program. Text of more
+/// than one scalar, such as an input method commit, is sent as it is.
+pub fn encode_text(text: str, mods: ui.Mods, kitty: vt.KittyFlags = vt.KittyFlags.empty()) -> Option<str> {
+    if mods.cmd { return .None }
+    if text.len > 0 && std.text.decode_char(text, 0).len != text.len { return .Some(text.clone()) }
+    let held = 1 + (if mods.shift { 1u8 } else { 0 }) + (if mods.opt { 2u8 } else { 0 }) + (if mods.ctrl { 4u8 } else { 0 })
+    if apart_on(kitty) {
+        match tell_text(text, mods, held, kitty) {
+            .Sent { bytes } => return .Some(bytes)
+            .Silent => return .None
+            .Legacy => {}
+        }
+    }
+    if mods.ctrl { return control_text(text, mods.shift) }
+    .Some(text.clone())
+}
+
+/// Whether the program asked for keys that no longer look the same.
+priv fn apart_on(kitty: vt.KittyFlags) -> bool {
+    kitty.disambiguate() || kitty.report_all()
+}
+
+priv enum Told {
+    Legacy
+    Silent
+    Sent { bytes: str }
+}
+
+/// The bytes for `key` in the way that kitty came up with, where no two keys send the same.
+priv fn tell_apart(key: ui.KeyIn, mods: ui.Mods, held: u8, kitty: vt.KittyFlags) -> Told {
+    match key {
+        .Escape => .Sent { bytes: coded(ui.tokens.KEY_ESCAPE, held) }
+        .Enter => if kitty.report_all() || held > 1 { .Sent { bytes: coded(ui.tokens.KEY_ENTER, held) } } else { .Legacy }
+        .Tab => if mods.ctrl { .Silent } else if kitty.report_all() || held > 1 { .Sent { bytes: coded(ui.tokens.KEY_TAB, held) } } else { .Legacy }
+        .Backspace => if kitty.report_all() || held > 1 { .Sent { bytes: coded(ui.tokens.KEY_BACKSPACE, held) } } else { .Legacy }
+        .Char { ch } => apart_char(ch, mods, held, kitty)
+        .Space => apart_space(mods, held, kitty)
+        .Up => .Sent { bytes: kitty_letter("A", held) }
+        .Down => .Sent { bytes: kitty_letter("B", held) }
+        .Right => .Sent { bytes: kitty_letter("C", held) }
+        .Left => .Sent { bytes: kitty_letter("D", held) }
+        .Home => .Sent { bytes: kitty_letter("H", held) }
+        .End => .Sent { bytes: kitty_letter("F", held) }
+        .F { n } => match n {
+            1 => .Sent { bytes: kitty_letter("P", held) }
+            2 => .Sent { bytes: kitty_letter("Q", held) }
+            3 => .Sent { bytes: number(13, held) }
+            4 => .Sent { bytes: kitty_letter("S", held) }
+            _ => .Legacy
+        }
+        _ => .Legacy
+    }
+}
+
+priv fn apart_char(ch: u32, mods: ui.Mods, held: u8, kitty: vt.KittyFlags) -> Told {
+    if mods.ctrl {
+        // What is the app's own stays that.
+        if control(ch, mods.shift) is .None { return .Silent }
+        return .Sent { bytes: coded(lower_scalar(ch), held) }
+    }
+    if kitty.report_all() {
+        return .Sent { bytes: kitty_text_char(ch, mods.shift, kitty) }
+    }
+    .Legacy
+}
+
+priv fn apart_space(mods: ui.Mods, held: u8, kitty: vt.KittyFlags) -> Told {
+    if mods.ctrl {
+        if control(32, mods.shift) is .None { return .Silent }
+        return .Sent { bytes: coded(32, held) }
+    }
+    if kitty.report_all() {
+        let c: u32 = if mods.opt { 160 } else { 32 }
+        return .Sent { bytes: kitty_text_char(c, mods.shift, kitty) }
+    }
+    .Legacy
+}
+
+priv fn tell_text(text: str, mods: ui.Mods, held: u8, kitty: vt.KittyFlags) -> Told {
+    if mods.ctrl {
+        if control_text(text, mods.shift) is .None { return .Silent }
+        let d = std.text.decode_char(text, 0)
+        let c: u32 = d.c
+        return .Sent { bytes: coded(lower_scalar(c), held) }
+    }
+    if kitty.report_all() && text.len > 0 {
+        let d = std.text.decode_char(text, 0)
+        if d.len == text.len {
+            let c: u32 = d.c
+            return .Sent { bytes: kitty_text_char(c, mods.shift, kitty) }
+        }
+    }
+    .Legacy
+}
+
+/// One character as kitty sends it, with the alternate key and the text it makes when asked.
+priv fn kitty_text_char(c: u32, shift: bool, kitty: vt.KittyFlags) -> str {
+    let code = lower_scalar(c)
+    let out = "\x1b[${code}"
+    if shift && kitty.alternate_keys() && c != code {
+        out.push(":${c}")
+    }
+    let held: u8 = 1 + (if shift { 1u8 } else { 0 })
+    let says = kitty.report_text()
+    if held > 1 || says {
+        out.push(";${held}")
+    }
+    if says {
+        out.push(";${c}")
+    }
+    out.push("u")
+    out
+}
+
+priv fn coded(code: u32, held: u8) -> str {
+    if held > 1 { "\x1b[${code};${held}u" } else { "\x1b[${code}u" }
+}
+
+priv fn kitty_letter(c: str, held: u8) -> str {
+    if held > 1 { "\x1b[1;$held$c" } else { "\x1b[$c" }
+}
+
+priv fn lower_scalar(c: u32) -> u32 {
+    if c >= 65 && c <= 90 {
+        c + 32
+    } else if c < 128 {
+        c
+    } else {
+        let lower: u32 = std.text.lower_char(std.text.Char(c))
+        lower
     }
 }
 
@@ -61,6 +203,7 @@ priv fn function(n: u8, held: u8) -> Option<str> {
 priv fn control(ch: u32, shift: bool) -> Option<str> {
     let code: Option<u32> = match ch {
         // `@` and `^` are on these keys, with Shift.
+        32 => .Some(0)
         50 if shift => .Some(0)
         54 if shift => .Some(0x1e)
         64 => .Some(0)
@@ -76,6 +219,15 @@ priv fn control(ch: u32, shift: bool) -> Option<str> {
     let out = ""
     std.text.push_char(mut out, std.text.Char(code))
     .Some(out)
+}
+
+/// The control character of text that is one scalar.
+priv fn control_text(text: str, shift: bool) -> Option<str> {
+    if text.len == 0 { return .None }
+    let d = std.text.decode_char(text, 0)
+    if d.len != text.len { return .None }
+    let c: u32 = d.c
+    control(c, shift)
 }
 
 /// Pasted text. A program that asks for it is told where it starts and ends, so that it does not
