@@ -82,9 +82,16 @@ fn Edits.discard(mut e: Edits, path: str) {
     if there { e.drafts[at].unsaved = .None }
 }
 
+/// A notification can arrive after this window has edited the destination.
+fn Edits.would_displace(e: Edits, old: str, new: str) -> bool {
+    e.drafts.any { d =>
+        d.unsaved is .Some(_) && after_move(d.path, new, old) is .Some(_) && after_move(d.path, old, new) is .None
+    }
+}
+
 /// Follows a file or folder that is called `new` now.
 pub fn Edits.moved(mut e: Edits, old: str, new: str) {
-    if old == new { return }
+    if old == new || e.would_displace(old, new) { return }
     // A previous file at the destination can still have a clean snapshot,
     // even after its tab closed. The source must win regardless of sort order.
     e.drafts.retain { d =>
@@ -219,6 +226,13 @@ pub struct Saved {
     pub failed: str = ""
 }
 
+/// A watcher cannot report every file, especially outside Git. Only accept
+/// an exact match to the draft, without following a link or writing again.
+priv fn already_saved(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, text.len)) else { return false }
+    std.bytes.eq(bytes.view_of(), text)
+}
+
 /// Writes those of `paths` that are unsaved. With `over`, replaces files that changed on disk too.
 pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { repo.Machine } {
     let out = Saved {}
@@ -228,8 +242,9 @@ pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { r
         let .Some(w) = e.drafts[at].unsaved else { continue }
         let text = w.text(e.drafts[at].disk)
         let expected: Option<str> = if over { .None } else { .Some(e.drafts[at].disk.clone()) }
-        let kept = try { repo.save(whole(e.root, path), expected, text)?; true } catch {
-            repo.SaveError.Changed => { out.changed.push(path.clone()); false }
+        let file = whole(e.root, path)
+        let kept = try { repo.save(file, expected, text)?; true } catch {
+            repo.SaveError.Changed => if already_saved(file, text) { true } else { out.changed.push(path.clone()); false }
             repo.SaveError.Failed { why } => {
                 if !out.failed.is_empty() { out.failed.push("\n") }
                 out.failed.push("$path: ${why.text}")

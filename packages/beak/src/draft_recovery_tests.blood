@@ -40,3 +40,44 @@ test "draft recovery drops discarded text even when the file is gone" {
         assert s.pane.open[0].text() == "a"
     }
 }
+
+test "draft recovery never overwrites a newer edit when a move arrives late" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("late-move", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for file in ["a", "b"] {
+            s.open(file, .None, true, mut tx)
+            s.pane.open[s.pane.active].edit.insert("mine ")
+            s.typed(mut tx)
+        }
+        s.follow_move("a", "b")
+        assert s.edits.draft("a") == .Some("mine a")
+        assert s.edits.draft("b") == .Some("mine b")
+        assert s.has("a") && s.has("b")
+    }
+}
+
+test "draft recovery accepts identical disk text without replacing it" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("same-draft", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let e = Edits { root: root.clone() }
+        e.opened("a", "a")
+        for text in ["saved elsewhere", ""] {
+            e.changed("a", text.clone())
+            std.sys.Fs.write_atomic("$root/a", text)?
+            let before = std.sys.Fs.stat("$root/a")?
+            let out = e.write(["a"], false)
+            assert out.any && out.changed.is_empty() && out.failed.is_empty()
+            assert !e.is_unsaved("a")
+            assert std.sys.Fs.stat("$root/a")? == before
+        }
+        e.changed("a", "new")
+        std.sys.Fs.write_atomic("$root/a", "not")?
+        let out = e.write(["a"], false)
+        assert !out.any && out.changed == ["a"]
+        assert e.draft("a") == .Some("new")
+    }
+}
