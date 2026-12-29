@@ -2,6 +2,24 @@
 namespace beak
 
 priv const FIND_W: f32 = 480.0
+priv const FIND_NARROW: f32 = 320.0
+/// The find bar keeps clear of the pane edges, more on the right when there is room for the full
+/// controls.
+priv const FIND_LEFT: f32 = 8.0
+priv const FIND_RIGHT: f32 = 20.0
+priv const FIND_RIGHT_NARROW: f32 = 8.0
+priv const FIND_PAD: f32 = 4.0
+priv const FIND_BAR_PAD: f32 = 8.0
+priv const FIND_BAR_GAP: f32 = 4.0
+priv const FIND_EXPANDER_W: f32 = 18.0
+priv const FIND_MATCHES_W: f32 = 64.0
+priv const FIND_PART_W: f32 = 1.0
+priv const FIND_ARROW_W: f32 = 24.0
+priv const FIND_CLOSE_W: f32 = 24.0
+priv const FIND_STATUS_W: f32 = 93.0
+priv const FIND_FIELD_LEAST: f32 = 60.0
+priv const FIND_REPLACE_W: f32 = 64.0
+priv const FIND_ALL_W: f32 = 36.0
 /// The colour of what was found; the match that is selected is stronger and has a ring.
 priv const FOUND: u32 = 0xdfa017
 
@@ -17,6 +35,21 @@ pub struct Find {
 }
 
 pub fn Find.new() -> Find { Find { wanted: Wanted.new("Find"), with: editor.Field.line("", "Replace") } }
+
+/// Where the find bar goes in the pane in use, how wide its card is and what the fields have room
+/// for. The compact bar drops the expander, toggles and match count, and the Replace button.
+pub struct FindLayout {
+    pub left: f32
+    pub right: f32
+    pub top: f32
+    pub width: f32
+    pub narrow: bool
+    pub expander: bool
+    pub field: f32
+    pub status: f32
+    pub with: f32
+    pub bar_h: f32
+}
 
 /// What matches were found in: the tab, how often it was edited, and how often something else was
 /// looked for.
@@ -99,7 +132,7 @@ pub fn Window.open_find(mut s: Window, mut tx: Tx) {
         s.find.origin = b.edit.range().0
     } else { s.changes.d.start_find() }
     s.find.open = true
-    s.pane.blur()
+    s.only_field(.Find)
     s.find.wanted.ready(selected)
     s.look()
     tx.wish(.Focus { on: .Find })
@@ -112,6 +145,8 @@ pub fn Window.open_replace(mut s: Window, mut tx: Tx) {
 
 priv fn Window.close_find(mut s: Window, mut tx: Tx) {
     s.find.open = false
+    s.find.wanted.field.page.focused = false
+    s.find.with.page.focused = false
     s.look()
     s.focus_editor(mut tx)
 }
@@ -232,33 +267,76 @@ priv fn Window.found_count(s: Window) -> (Option<u64>, u64) {
     (s.marks.current(range), s.marks.hits.len())
 }
 
+/// Where the find bar fits in the pane in use, keeping clear of the other side and the outline.
+pub fn Window.find_layout(s: Window) -> FindLayout {
+    let in_diff = s.in_diff()
+    let (main_w, _) = s.main_size()
+    let main_w = std.num.max(main_w, 0.0)
+    let pane_w = s.pane_w(true)
+    let pane_left = if !s.beside.is_empty() && s.right { std.num.min(s.left_w() + 1.0, main_w) } else { 0.0 }
+    let outlined = !in_diff && s.outline && pane_w >= LEAST_BOTH && s.pane.current() is .Some(b) && is_markdown(b.path)
+    let content = std.num.max(pane_w - if outlined { OUTLINE_W } else { 0.0 }, 0.0)
+    let narrow = content < FIND_NARROW
+    let right_margin = if narrow { FIND_RIGHT_NARROW } else { FIND_RIGHT }
+    let width = std.num.min(FIND_W, std.num.max(content - FIND_LEFT - right_margin, 0.0))
+    let inner = std.num.max(width - FIND_PAD * 2.0, 0.0)
+    let expander = !in_diff && !narrow
+    let fields = std.num.max(inner - if expander { FIND_EXPANDER_W + 2.0 } else { 0.0 }, 0.0)
+    let bar = std.num.max(fields - FIND_BAR_PAD, 0.0)
+    let controls = FIND_PART_W + FIND_ARROW_W * 2.0 + FIND_CLOSE_W
+    let gaps = if narrow { FIND_BAR_GAP * 5.0 } else { FIND_BAR_GAP * 7.0 }
+    let status = if narrow { 0.0 } else {
+        std.num.min(FIND_STATUS_W, std.num.max(bar - controls - FIND_MATCHES_W - gaps - FIND_FIELD_LEAST, 0.0))
+    }
+    let field = if narrow {
+        std.num.max(bar - controls - gaps, 0.0)
+    } else {
+        std.num.max(bar - controls - FIND_MATCHES_W - gaps - status, 0.0)
+    }
+    let replace = std.num.max(fields - FIND_BAR_PAD, 0.0)
+    let with = if narrow {
+        std.num.max(replace - FIND_BAR_GAP * 2.0 - FIND_ALL_W, 0.0)
+    } else {
+        std.num.max(replace - FIND_BAR_GAP * 3.0 - FIND_REPLACE_W - FIND_ALL_W, 0.0)
+    }
+    let outside = std.num.max(main_w - pane_left - content, 0.0)
+    FindLayout {
+        left: std.num.min(pane_left + FIND_LEFT, main_w),
+        right: outside + right_margin,
+        // Clear of the buttons on the header of a file, or of the tabs.
+        top: TABS_H + if in_diff { 52.0 } else { 8.0 },
+        width, narrow, expander, field, status, with,
+        bar_h: if in_diff { 24.0 } else { 28.0 },
+    }
+}
+
 pub fn Window.fit_find(mut s: Window) {
     if !s.find.open { return }
-    // The toggles and arrows take 176 points, and what is said about the matches up to 90.
-    let in_diff = s.in_diff()
-    s.find.wanted.field.fit(if in_diff { 206.0 } else { 186.0 }, if in_diff { 24.0 } else { 28.0 })
-    s.find.with.fit(300.0, 28.0)
+    let layout = s.find_layout()
+    s.find.wanted.field.fit(layout.field, layout.bar_h)
+    s.find.with.fit(layout.with, 28.0)
 }
 
 /// The find bar, over the top right corner of the editor or the diff.
 pub fn Window.draw_find(s: Window, mut v: ui.View<What>, caret: bool) {
     if !s.find.open || !(s.in_diff()) && s.pane.open.is_empty() { return }
     let in_diff = s.in_diff()
-    // Clear of the buttons on the header of a file, or of the tabs.
-    let top: f32 = if in_diff { 52.0 } else { TABS_H + 8.0 }
-    let cover = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 0.0, right: 20.0, top, bottom: 0.0 } })
+    let layout = s.find_layout()
+    let cover = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: layout.left, right: layout.right, top: layout.top, bottom: 0.0 } })
     v.col("find", ui.Box { w: .Fill, h: .Fill, align: .End, style: cover }) { mut v =>
-        v.col("card", ui.Box { w: .Fixed(FIND_W), style: floating(mut v, 0x1c1d20, 0x28292b, 6.0) }) { mut v =>
-            v.row("all", ui.Box { w: .Fill, gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.all(4.0) }) }) { mut v =>
-                if !in_diff { widgets.expander(mut v, s.find.replacing, .Press { what: .Find { what: .Expand } }) }
-                v.col("fields", ui.Box { w: .Fill }) { mut v =>
-                    v.row("bar", ui.Box { w: .Fill, h: .Fixed(if in_diff { 24.0 } else { 28.0 }), gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(layout.width), style: floating(mut v, 0x1c1d20, 0x28292b, 6.0) }) { mut v =>
+            v.row("all", ui.Box { w: .Fill, gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.all(FIND_PAD) }) }) { mut v =>
+                if layout.expander { widgets.expander(mut v, s.find.replacing, .Press { what: .Find { what: .Expand } }) }
+                v.col("fields", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.row("bar", ui.Box { w: .Fill, h: .Fixed(layout.bar_h), gap: FIND_BAR_GAP, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: FIND_BAR_PAD, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
                         draw_field(s.find.wanted.field, mut v, .Find, caret)
                         v.space()
-                        let said = kit.cut(mut v, s.found_words(), 110.0, kit.face(11.0))
-                        words(mut v, "status", said, if s.find.error is .Some(_) { kit.DELETED } else { kit.MUTED }, kit.face(11.0))
-                        s.find.wanted.draw_matches(mut v, .Find)
-                        v.rect("part", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(kit.rgb(0x2b2c2e)) }) })
+                        if !layout.narrow {
+                            let said = kit.cut(mut v, s.found_words(), layout.status, kit.face(11.0))
+                            words(mut v, "status", said, if s.find.error is .Some(_) { kit.DELETED } else { kit.MUTED }, kit.face(11.0))
+                            s.find.wanted.draw_matches(mut v, .Find)
+                        }
+                        v.rect("part", ui.Box { w: .Fixed(FIND_PART_W), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(kit.rgb(0x2b2c2e)) }) })
                         let any = s.found_count().1 > 0
                         arrow(mut v, "previous", "Previous Match", true, any, .Press { what: .Find { what: .Previous } })
                         arrow(mut v, "next", "Next Match", false, any, .Press { what: .Find { what: .Next } })
@@ -266,10 +344,10 @@ pub fn Window.draw_find(s: Window, mut v: ui.View<What>, caret: bool) {
                     }
                     if s.find.replacing && !in_diff {
                         let any = !s.marks.hits.is_empty()
-                        v.row("replace", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                        v.row("replace", ui.Box { w: .Fill, h: .Fixed(28.0), gap: FIND_BAR_GAP, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: FIND_BAR_PAD, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
                             draw_field(s.find.with, mut v, .With, caret)
                             v.space()
-                            widgets.small_button(mut v, "Replace", "Replace this match (↩)", any, .Press { what: .Find { what: .One } })
+                            if !layout.narrow { widgets.small_button(mut v, "Replace", "Replace this match (↩)", any, .Press { what: .Find { what: .One } }) }
                             widgets.small_button(mut v, "All", "Replace every match in this file (⌘↩)", any, .Press { what: .Find { what: .All } })
                         }
                     }
