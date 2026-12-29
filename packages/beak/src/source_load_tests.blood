@@ -1,0 +1,47 @@
+namespace beak
+
+test "a failed read explains why in Changes and allows retry without displacing unsaved edits" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("read-again", ["x"])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.show(.Changes, mut tx)
+        assert s.source_why() is .Some(why) && why.starts_with("This folder is not in")
+        s.edits.git = true
+        assert s.source_why() == .Some("Reading the changes…")
+        s.open("x", .None, true, mut tx)
+        s.pane.open[0].edit.insert("keep ")
+        s.typed(mut tx)
+        s.answered(.Failed { why: "Git is busy" }, mut tx)
+        s.fit()
+        assert s.error is .None && !s.loading && s.source_why() == .Some("Git is busy")
+        assert s.summary == "Couldn’t read the changes"
+        s.source_press(.Retry, mut tx)
+        assert tx.wishes.any { w => w is .Read }
+        let fresh: repo.Fresh<Diff> = repo.Fresh { snapshot: repo.Snapshot { name: "test", root: root.clone(), git: true }, diffs: [], listing: repo.Listing { files: ["x"] }, log: [] }
+        s.answered(.Fresh { fresh }, mut tx)
+        assert s.source_why() == .Some("No changes in the working tree.") && s.summary.is_empty()
+        assert s.pane.open[0].edit.text.same("keep x") && s.edits.is_unsaved("x")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a diff with a picture extension stays a diff and explains a failed read" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("unread-picture", [])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.edits.git = true
+        s.loading = false
+        let c = repo.Change { path: "a.png", status: .Modified, old: "", new: "", locked: .Some("it is too large to show"), unread: .Some("it is too large to show"), binary: true }
+        s.snapshot.changes = [c.clone()]
+        s.changes.read([diff_of(c, "")])
+        s.show_diff(DiffTab.of(.None, Side { path: "a.png", staged: false }), true, mut tx)
+        s.fit()
+        assert s.in_diff() && !s.pane.open[0].is_picture()
+        assert s.unread_change(0) is .Some(why) && why == "it is too large to show"
+        s.snapshot.changes[0].staged = true
+        assert s.unread_change(0) is .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

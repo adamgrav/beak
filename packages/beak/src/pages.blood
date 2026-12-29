@@ -27,7 +27,7 @@ pub fn stamp_of(path: str) -> u64 needs { std.sys.Fs } {
 pub fn Buffer.is_page(b: Buffer) -> bool { b.shown is .Page }
 
 /// It shows as a picture, which has no text.
-pub fn Buffer.is_picture(b: Buffer) -> bool { repo.is_picture(b.path) && b.edit.text.len() == 0 }
+pub fn Buffer.is_picture(b: Buffer) -> bool { b.diff is .None && repo.is_picture(b.path) && b.edit.text.len() == 0 }
 
 /// Lays the page out. `finds` is whether what is selected was found by a search.
 pub fn Buffer.fit_page(mut b: Buffer, mut shelf: markdown.Shelf, w: f32, h: f32, finds: bool) {
@@ -147,6 +147,14 @@ pub fn Window.is_page(s: Window, file: u64) -> bool {
 
 pub fn Window.has_pages(s: Window) -> bool { s.changes.keys.any { k => is_markdown(k.path) } }
 
+/// Why there are no lines to show when the change may still be text.
+fn Window.unread_change(s: Window, file: u64) -> Option<view str> from { s } {
+    let c = s.change(file)?
+    if c.staged || !c.binary || s.viewed_commit() is .Some(shown) && shown.against is .None { return .None }
+    if c.unread is .Some(why) { return .Some(why) }
+    .None
+}
+
 /// Lays out what stands in place of the lines of files.
 pub fn Window.fit_leaves(mut s: Window, w: f32) {
     let had = std.mem.take(mut s.changes.leaves)
@@ -159,7 +167,11 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
     for i in 0..s.changes.files.len() {
         let page = s.is_page(i)
         let picture = match s.change(i) { .Some(c) => c.old_picture is .Some(_) || c.new_picture is .Some(_), .None => false }
-        if !page && !picture { s.changes.d.set_body(s.changes.files, i.to_u32(), .None); continue }
+        if !page && !picture {
+            let body: Option<f32> = if s.unread_change(i) is .Some(_) { .Some(diffview.HEADER_H) } else { .None }
+            s.changes.d.set_body(s.changes.files, i.to_u32(), body)
+            continue
+        }
         let key = "$of ${s.changes.keys[i].staged} ${s.changes.keys[i].path}"
         let leaf = match had.find_index({ l => l.key == key }) { .Some(at) => std.mem.replace(mut had[at], Leaf { key: "" }), .None => Leaf { key } }
         leaf.at = i
@@ -235,10 +247,17 @@ pub fn Window.on_leaf(mut s: Window, file: u64, e: ui.InputEvent, mut tx: Tx) ne
 }
 
 pub fn Window.draw_leaf(s: Window, mut v: ui.View<What>, file: u64) {
+    if s.unread_change(file) is .Some(why) {
+        let style = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        v.row("reason", ui.Box { w: .Fill, h: .Fixed(diffview.HEADER_H), style, align: .Center }) { mut v =>
+            words(mut v, "why", "Not shown, because $why.", kit.MUTED, kit.face(13.0))
+        }
+        return
+    }
     let .Some(i) = s.changes.leaf(file) else { return }
     let l = s.changes.leaves[i]
     if l.page is .Some(p) { p.draw(mut v, "page", s.shelf, s.changes.d.body_sight(file.to_u32()), s.now, { move e => .Leaf { file, e } }) }
-    if l.picture is .Some(p) { p.draw(mut v, "pictures", s.shelf, s.changes.keys[file].path, s.main_size().0 - kit.BAR_W, { at => .Enlarge { at } }) }
+    if l.picture is .Some(p) { p.draw(mut v, "pictures", s.shelf, s.changes.keys[file].path, s.pane_w(s.in_diff()) - kit.BAR_W, { at => .Enlarge { at } }) }
 }
 
 // As large as the window.

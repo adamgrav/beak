@@ -3,6 +3,8 @@ namespace beak
 
 pub struct Source {
     pub message: editor.Field
+    pub trouble: Option<str> = .None
+    why_h: f32 = 0.0
     pub conflicts: u64 = 0
     pub committing: bool = false
     /// The last commit, while its message is in the field to be changed.
@@ -249,10 +251,11 @@ pub fn Window.message_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods, mut tx: T
 
 /// The buttons of this part of the sidebar.
 @derive(Copy, Eq, Show)
-pub enum SourcePress { Commit, Amend, KeepCommit, Commits, Fetch, Pull, Push, StopSync, StopGit, Continue, Abort, CloseHistory, WholeComparison, StopComparison, EvenShare }
+pub enum SourcePress { Retry, Commit, Amend, KeepCommit, Commits, Fetch, Pull, Push, StopSync, StopGit, Continue, Abort, CloseHistory, WholeComparison, StopComparison, EvenShare }
 
 pub fn Window.source_press(mut s: Window, what: SourcePress, mut tx: Tx) needs { Machine } {
     match what {
+        .Retry => { s.refresh(); tx.wish(.Read) }
         .Commit => s.commit_now(mut tx)
         .Amend => s.start_amending(mut tx)
         .KeepCommit => s.stop_amending()
@@ -313,6 +316,45 @@ pub fn Window.changes_h(s: Window, h: f32) -> f32 {
     std.num.clamp((s.source.share * room).round(), std.num.min(LEAST_CHANGES, room), std.num.max(room - LEAST_COMMITS, std.num.min(LEAST_CHANGES, room)))
 }
 
+/// A failed read leaves the existing changes and the editor usable.
+fn Window.source_why(s: Window) -> Option<str> {
+    if !s.edits.has_folder() { return .Some("Open a folder to see its changes.") }
+    if !s.edits.git { return .Some("This folder is not in a Git repository, so there are no changes to show.") }
+    if s.source.trouble is .Some(why) { return .Some(why.clone()) }
+    if !s.snapshot.changes.is_empty() { return .None }
+    .Some(if s.loading { "Reading the changes…" } else { "No changes in the working tree." })
+}
+
+priv fn Window.explanation(mut s: Window, width: f32, room: f32) -> f32 {
+    let .Some(why) = s.source_why() else { return 0.0 }
+    let h: f32 = 12.0
+    for part in std.text.split_views(why, "\n") {
+        let row = ""
+        h += 20.0
+        let line = part.to_owned()
+        for word in std.text.split_views(line, " ") {
+            let longer = if row.is_empty() { word.to_owned() } else { "$row $word" }
+            if row.is_empty() || s.source.message.page.ruler.width(longer, kit.face(13.0)) <= width { row = longer } else {
+                h += 20.0
+                row = word.to_owned()
+            }
+            if h >= room { return room }
+        }
+    }
+    std.num.min(h, room)
+}
+
+priv fn Window.draw_why(s: Window, mut v: ui.View<What>, w: f32) {
+    let .Some(why) = s.source_why() else { return }
+    let style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), clip_children: true })
+    v.col("why", ui.Box { w: .Fill, h: .Fixed(s.source.why_h), style }) { mut v =>
+        widgets.lines(mut v, "text", why, std.num.max(1.0, w - 16.0), kit.MUTED)
+    }
+    if s.edits.git && s.source.trouble is .Some(_) {
+        widgets.link(mut v, "again", "Try Again", 13.0, kit.TEXT, 0x262626, .Press { what: .Source { what: .Retry } })
+    }
+}
+
 /// Takes in the size of the sidebar, inside of its edges.
 pub fn Window.fit_source(mut s: Window, h: f32) {
     let w = s.sidebar_w() - 20.0
@@ -320,7 +362,10 @@ pub fn Window.fit_source(mut s: Window, h: f32) {
     let top = s.banner_h() + s.source.message.height() + 16.0 + 6.0 + 28.0 + 6.0 + if s.offers_amending() { 26.0 } else { 0.0 }
     let changes = s.changes_h(h)
     s.fit_notes(w)
-    let rest = changes - top - s.notes_h()
+    let retry: f32 = if s.source.trouble is .Some(_) { 20.0 } else { 0.0 }
+    let room = changes - top - s.notes_h() - retry
+    s.source.why_h = if s.screen is .Changes { s.explanation(w - 16.0, if s.edits.git { std.num.max(room, 0.0) } else { h }) } else { 0.0 }
+    let rest = room - s.source.why_h
     let compared = s.fit_compared(w, rest - if s.snapshot.changes.is_empty() { 0.0 } else { 48.0 })
     s.source.tree.fit(w, std.num.max(rest - compared, 0.0))
     s.source.commits.len = s.graph_count()
@@ -330,9 +375,9 @@ pub fn Window.fit_source(mut s: Window, h: f32) {
 priv fn Window.offers_amending(s: Window) -> bool { s.source.amending is .Some(_) || s.can_amend() }
 
 pub fn Window.draw_source(s: Window, mut v: ui.View<What>, caret: bool) {
-    if !s.edits.git { return }
     let q = s.source
     let w = s.sidebar_w() - 20.0
+    if !s.edits.git { s.draw_why(mut v, w); return }
     let h = s.changes_h(s.h - BAR_H - 2.0)
     v.col("source", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("changes", ui.Box { w: .Fill, h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
@@ -345,6 +390,7 @@ pub fn Window.draw_source(s: Window, mut v: ui.View<What>, caret: bool) {
                     widgets.link(mut v, "amend", if amending { "Keep the last commit as it is" } else { "Amend the last commit" }, 11.0, kit.MUTED, 0x262626, .Press { what: .Source { what: if amending { .KeepCommit } else { .Amend } } })
                 }
             }
+            s.draw_why(mut v, w)
             v.scope("tree", |move e: widgets.TreeEvent| -> What { .Changes { e } }, |mut v| {
                 q.tree.draw(mut v, "Changes", .None, { row => s.look_of_change(row) })
             })
