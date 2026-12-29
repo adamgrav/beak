@@ -1,0 +1,192 @@
+/// The large view of a picture: its eased springs and the hand that takes over from them.
+namespace markdown.tests
+
+fn enlarged_test_picture(w: f32, h: f32) -> markdown.Enlarged {
+    let shelf = markdown.Shelf {}
+    let at = shelf.want_bytes("enlarged")
+    shelf.put(at, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: w, shown_h: h }))
+    let z = markdown.Enlarged.new(at, "A picture")
+    z.fit(shelf, 800.0, 600.0)
+    z
+}
+
+fn enlarged_test_event(move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods = ui.Mods {}) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x, y, rect: ui.Rect.new(0.0, 0.0, 800.0, 600.0), mods, time_ns: 0 }
+}
+
+fn enlarged_test_click(mut z: markdown.Enlarged, x: f32, y: f32) -> bool {
+    let _ = z.handle(enlarged_test_event(.Down { button: .Left, clicks: 1 }, x, y))
+    z.handle(enlarged_test_event(.Up { button: .Left }, x, y))
+}
+
+fn enlarged_test_settle(mut z: markdown.Enlarged) {
+    for _ in 0..240u64 { if !z.tick(1.0 / 60.0) { break } }
+}
+
+test "an enlarged picture glides, retargets from its destination and ignores bad ticks" {
+    let z = enlarged_test_picture(1500.0, 750.0)
+    assert z.level() == 49 && !z.is_gliding()
+    assert !z.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+    assert z.is_gliding() && z.level() == 49
+    assert z.tick(0.05) && z.level() > 49 && z.level() < 69
+    // A second step builds on where the glide is going, not where it shows.
+    assert !z.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+    enlarged_test_settle(mut z)
+    assert !z.is_gliding() && z.level() == 97
+
+    assert !z.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+    let before = z.level()
+    assert z.tick(10.0) && z.level() > before && z.level() < 137
+    let held = z.level()
+    let _ = z.tick(std.f32.NAN)
+    let _ = z.tick(std.f32.INFINITY)
+    assert z.is_gliding() && z.level() == held
+    enlarged_test_settle(mut z)
+    assert !z.is_gliding() && z.level() == 137 && z.scale > 2.8 && z.scale < 2.9
+}
+
+test "double click, fit and Escape glide and close only when fitted" {
+    let z = enlarged_test_picture(1500.0, 750.0)
+    let _ = z.handle(enlarged_test_event(.Down { button: .Left, clicks: 2 }, 400.0, 300.0))
+    assert z.is_gliding() && z.level() == 49
+    enlarged_test_settle(mut z)
+    assert !z.is_gliding() && z.level() == 100
+
+    let _ = z.handle(enlarged_test_event(.Down { button: .Left, clicks: 2 }, 400.0, 300.0))
+    assert z.is_gliding()
+    enlarged_test_settle(mut z)
+    assert !z.is_gliding() && z.level() == 49
+
+    let _ = z.handle(enlarged_test_event(.Down { button: .Left, clicks: 2 }, 400.0, 300.0))
+    enlarged_test_settle(mut z)
+    assert z.level() == 100
+    assert !z.key(.Escape, ui.Mods {})
+    assert z.is_gliding() && z.level() == 100
+    enlarged_test_settle(mut z)
+    assert z.level() == 49 && !z.is_gliding()
+    assert z.key(.Escape, ui.Mods {})
+    assert !z.is_gliding()
+
+    // On the way in, Escape fits first instead of closing.
+    assert !z.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+    let _ = z.tick(0.05)
+    assert z.is_gliding() && !z.key(.Escape, ui.Mods {})
+    enlarged_test_settle(mut z)
+    assert z.level() == 49 && !z.is_gliding()
+}
+
+test "wheel and magnify zoom directly in the right direction and clamp at the edges" {
+    let z = enlarged_test_picture(1500.0, 750.0)
+    let cmd = ui.Mods { cmd: true }
+    let _ = z.handle(enlarged_test_event(.Wheel { dx: 0.0, dy: -10.0, precise: true }, 400.0, 300.0, cmd))
+    assert !z.is_gliding() && z.level() == 54
+    let _ = z.handle(enlarged_test_event(.Wheel { dx: 0.0, dy: 10.0, precise: true }, 400.0, 300.0, cmd))
+    assert !z.is_gliding() && z.level() == 49
+
+    let z = enlarged_test_picture(1500.0, 750.0)
+    z.magnify(0.5, 400.0, 300.0)
+    assert !z.is_gliding() && z.level() == 66
+    z.magnify(0.5, 400.0, 300.0)
+    let zoomed = z.level()
+    assert !z.is_gliding() && zoomed == 88
+    // Ctrl or Cmd with Option pans without changing the level.
+    let both = ui.Mods { cmd: true, opt: true }
+    let _ = z.handle(enlarged_test_event(.Wheel { dx: 30.0, dy: -20.0, precise: true }, 400.0, 300.0, both))
+    assert z.level() == zoomed && (z.x + 30.0).abs() < 0.05 && (z.y - 20.0).abs() < 0.05
+    let k: f32 = 728.0 / 1500.0
+    let lim_x = std.num.max((1500.0 * k * z.scale - 752.0) / 2.0, 0.0)
+    let lim_y = std.num.max((750.0 * k * z.scale - 512.0) / 2.0, 0.0)
+    let _ = z.handle(enlarged_test_event(.Wheel { dx: 10000.0, dy: -10000.0, precise: true }, 400.0, 300.0))
+    assert lim_x > 1.0 && lim_y > 1.0
+    assert (z.x + lim_x).abs() < 0.05 && (z.y - lim_y).abs() < 0.05
+    let _ = z.handle(enlarged_test_event(.Wheel { dx: -10000.0, dy: 10000.0, precise: true }, 400.0, 300.0))
+    assert (z.x - lim_x).abs() < 0.05 && (z.y + lim_y).abs() < 0.05
+    assert std.f32.is_finite(z.x) && std.f32.is_finite(z.y) && std.f32.is_finite(z.scale)
+
+    // Wheel and hand motion interrupt a glide and leave no momentum after release.
+    let g = enlarged_test_picture(1500.0, 750.0)
+    assert !g.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+    let _ = g.tick(0.05)
+    let before = g.level()
+    g.magnify(0.2, 400.0, 300.0)
+    assert !g.is_gliding() && g.level() > before && !g.tick(0.1)
+
+    let h = enlarged_test_picture(1500.0, 750.0)
+    assert !h.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+    let _ = h.tick(0.05)
+    let _ = h.handle(enlarged_test_event(.Down { button: .Left, clicks: 1 }, 400.0, 300.0))
+    let _ = h.handle(enlarged_test_event(.Move, 430.0, 310.0))
+    assert !h.is_gliding() && h.x > 20.0
+    let _ = h.handle(enlarged_test_event(.Up { button: .Left }, 430.0, 310.0))
+    let (x, y) = (h.x, h.y)
+    let _ = h.handle(enlarged_test_event(.Move, 480.0, 360.0))
+    assert h.x == x && h.y == y
+}
+
+test "every narrow control target works and gaps keep the picture open" {
+    let z = enlarged_test_picture(1500.0, 750.0)
+    let left = ((800.0f32 - 169.0) / 2.0).floor()
+    let top: f32 = 600.0 - 12.0 - 32.0
+    let y = top + 16.0
+    let (out_x, fit_x, in_x, close_x) = (left + 16.0, left + 66.0, left + 116.0, left + 153.0)
+    let buttons: Vec<(f32, f32)> = [(2.0, 28.0), (32.0, 68.0), (102.0, 28.0), (139.0, 28.0)]
+    for (start, w) in buttons {
+        let _ = z.handle(enlarged_test_event(.Move, left + start + 0.1, top + 2.1))
+        assert z.is_over_button()
+        let _ = z.handle(enlarged_test_event(.Move, left + start + w - 0.1, top + 29.9))
+        assert z.is_over_button()
+    }
+    for x in [left + 1.0, left + 31.0, left + 101.0, left + 134.0, left + 138.0, left + 168.0] {
+        let _ = z.handle(enlarged_test_event(.Move, x, y))
+        assert !z.is_over_button()
+        assert !enlarged_test_click(mut z, x, y)
+        assert !z.is_gliding() && z.level() == 49
+    }
+    let _ = z.handle(enlarged_test_event(.Move, in_x, top + 1.0))
+    assert !z.is_over_button() && !enlarged_test_click(mut z, in_x, top + 1.0)
+
+    assert !enlarged_test_click(mut z, in_x, y)
+    assert z.is_gliding()
+    enlarged_test_settle(mut z)
+    assert z.level() == 69
+    assert !enlarged_test_click(mut z, out_x, y)
+    enlarged_test_settle(mut z)
+    assert z.level() == 49
+    assert !enlarged_test_click(mut z, in_x, y)
+    enlarged_test_settle(mut z)
+    assert !enlarged_test_click(mut z, fit_x, y)
+    enlarged_test_settle(mut z)
+    assert z.level() == 49
+    z.magnify(0.5, 400.0, 300.0)
+    assert !enlarged_test_click(mut z, fit_x, y)
+    enlarged_test_settle(mut z)
+    assert z.level() == 49
+    assert enlarged_test_click(mut z, close_x, y)
+}
+
+test "invalid inputs leave the view unchanged and finite" {
+    let z = enlarged_test_picture(1500.0, 750.0)
+    let cmd = ui.Mods { cmd: true }
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        z.magnify(bad, 400.0, 300.0)
+        z.magnify(0.2, bad, 300.0)
+        z.magnify(0.2, 400.0, bad)
+        let _ = z.handle(enlarged_test_event(.Wheel { dx: 0.0, dy: bad, precise: true }, 400.0, 300.0, cmd))
+        let _ = z.handle(enlarged_test_event(.Wheel { dx: 0.0, dy: 10.0, precise: true }, bad, 300.0, cmd))
+        let _ = z.handle(enlarged_test_event(.Wheel { dx: 0.0, dy: 10.0, precise: true }, 400.0, bad, cmd))
+        let _ = z.handle(enlarged_test_event(.Wheel { dx: bad, dy: 0.0, precise: true }, 400.0, 300.0))
+        let _ = z.handle(enlarged_test_event(.Wheel { dx: 0.0, dy: bad, precise: true }, 400.0, 300.0))
+        let _ = z.handle(enlarged_test_event(.Down { button: .Left, clicks: 1 }, bad, 300.0))
+        let _ = z.handle(enlarged_test_event(.Up { button: .Left }, bad, 300.0))
+    }
+    assert z.level() == 49 && !z.is_gliding()
+    assert z.scale == 1.0 && z.x == 0.0 && z.y == 0.0
+
+    let bad_shelf = markdown.Shelf {}
+    let at = bad_shelf.want_bytes("bad")
+    bad_shelf.put(at, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: std.f32.NAN, shown_h: 0.0 }))
+    let q = markdown.Enlarged.new(at, "")
+    q.fit(bad_shelf, std.f32.NAN, -20.0)
+    assert std.f32.is_finite(q.scale) && std.f32.is_finite(q.x) && std.f32.is_finite(q.y)
+    assert q.level() < 1000
+}

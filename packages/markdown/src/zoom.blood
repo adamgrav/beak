@@ -1,0 +1,129 @@
+/// Image motion follows Rune Kit's ImageZoom. See packages/markdown/LICENSE-Rune.
+namespace markdown
+
+/// An eased zoom is a critically damped spring of this length, in seconds.
+const DURATION: f64 = 0.3
+const POS_EPS: f64 = 0.005
+const VEL_EPS: f64 = 0.02
+const REL_POS_EPS: f64 = 1.0e-4
+const REL_VEL_EPS: f64 = 4.0e-4
+const STALL_REL_EPS: f64 = 1.0e-3
+
+@derive(Copy)
+struct Spring {
+    value: f64 = 0.0
+    target: f64 = 0.0
+    velocity: f64 = 0.0
+}
+
+fn zoom_finite(v: f64, fallback: f64) -> f64 { if std.f64.is_finite(v) { v } else { fallback } }
+
+fn zoom_tolerances(value: f64, target: f64) -> (f64, f64) {
+    let scale = std.f64.max(std.f64.max(std.f64.abs(value), std.f64.abs(target)), 1.0)
+    (std.f64.max(POS_EPS, scale * REL_POS_EPS), std.f64.max(VEL_EPS, scale * REL_VEL_EPS))
+}
+
+fn Spring.at(value: f64) -> Spring {
+    let v = zoom_finite(value, 0.0)
+    Spring { value: v, target: v, velocity: 0.0 }
+}
+
+fn Spring.resting(s: Spring) -> bool {
+    let (pos_tol, vel_tol) = zoom_tolerances(s.value, s.target)
+    std.f64.abs(s.value - s.target) < pos_tol && std.f64.abs(s.velocity) < vel_tol
+}
+
+/// Moves one spring by `dt` seconds, using the exact critically damped solution.
+fn Spring.step(mut s: Spring, dt: f64, fallback: f64) {
+    if !std.f64.is_finite(s.value) || !std.f64.is_finite(s.target) || !std.f64.is_finite(s.velocity) {
+        s = Spring.at(zoom_finite(s.target, fallback))
+        return
+    }
+    if s.resting() {
+        s = Spring.at(s.target)
+        return
+    }
+    if !std.f64.is_finite(dt) || dt <= 0.0 { return }
+    let prev = s.value
+    let x0 = s.value - s.target
+    let v0 = s.velocity
+    if !std.f64.is_finite(x0) {
+        s = Spring.at(s.target)
+        return
+    }
+    let t = if dt < 0.1 { dt } else { 0.1 }
+    let w = std.f64.TAU / DURATION
+    let e = std.f64.exp(0.0 - w * t)
+    let d = e * (1.0 + w * t) * x0 + e * t * v0
+    let velocity = 0.0 - e * w * w * t * x0 + e * (1.0 - w * t) * v0
+    let next = s.target + d
+    let (pos_tol, vel_tol) = zoom_tolerances(next, s.target)
+    let scale = std.f64.max(std.f64.max(std.f64.abs(prev), std.f64.abs(s.target)), 1.0)
+    let settled = std.f64.abs(next - s.target) < pos_tol && std.f64.abs(velocity) < vel_tol
+    let stalled = next == prev && std.f64.abs(s.target - prev) <= std.f64.max(POS_EPS, scale * STALL_REL_EPS) && std.f64.abs(velocity) <= vel_tol
+    if !std.f64.is_finite(next) || !std.f64.is_finite(velocity) || settled || stalled {
+        s = Spring.at(s.target)
+        return
+    }
+    s.value = next
+    s.velocity = velocity
+}
+
+/// Clamps one spring's shown value and goal to new bounds, dropping an out-of-bounds velocity.
+fn Spring.bound(s: Spring, vlo: f64, vhi: f64, glo: f64, ghi: f64, fallback: f64) -> Spring {
+    let out = s
+    if !std.f64.is_finite(out.value) || out.value < vlo || out.value > vhi {
+        out.value = zoom_clamp_offset(zoom_finite(out.value, fallback), vlo, vhi)
+        out.velocity = 0.0
+    } else if !std.f64.is_finite(out.velocity) {
+        out.velocity = 0.0
+    }
+    if !std.f64.is_finite(out.target) || out.target < glo || out.target > ghi {
+        out.target = zoom_clamp_offset(zoom_finite(out.target, fallback), glo, ghi)
+    }
+    out
+}
+
+fn zoom_clamp_offset(v: f64, lo: f64, hi: f64) -> f64 {
+    let v = if std.f64.is_nan(v) { 0.0 } else { v }
+    let r = if v < lo { lo } else if v > hi { hi } else { v }
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn zoom_nonneg(v: f64) -> f64 { if std.f64.is_finite(v) && v > 0.0 { v } else { 0.0 } }
+
+fn zoom_clamp_f32(v: f64) -> f32 {
+    let cap = std.f32.MAX.to_f64()
+    if std.f64.is_nan(v) { 0.0 } else if v > cap { std.f32.MAX } else if v < 0.0 - cap { std.f32.MIN } else { v.to_f32() }
+}
+
+fn zoom_axis_range64(size: f64, viewport: f64) -> (f64, f64) {
+    let size = zoom_nonneg(size)
+    let viewport = zoom_nonneg(viewport)
+    if size > viewport {
+        let cap = std.f32.MAX.to_f64()
+        let lim = (size - viewport) * 0.5
+        let lim = if lim > cap { cap } else { lim }
+        (0.0 - lim, lim)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn zoom_scale_in(scale: f64, cur: f64, max: f64) -> f64 {
+    if std.f64.is_nan(scale) {
+        if cur < 1.0 { 1.0 } else if cur > max { max } else { cur }
+    } else if scale < 1.0 { 1.0 } else if scale > max { max } else { scale }
+}
+
+fn zoom_wheel_factor(delta_y: f32) -> f32 {
+    if std.f32.is_nan(delta_y) { return 1.0 }
+    let d = std.num.clamp(delta_y, -30.0, 30.0)
+    std.f32.exp(0.0 - d / 100.0)
+}
+
+fn zoom_difference(a: f32, b: f32) -> f32 {
+    let d = a.to_f64() - b.to_f64()
+    let cap = std.f32.MAX.to_f64()
+    if d > cap { std.f32.MAX } else if d < 0.0 - cap { std.f32.MIN } else { d.to_f32() }
+}
