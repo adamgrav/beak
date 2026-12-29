@@ -1,0 +1,99 @@
+namespace beak
+
+priv fn storage_window(path: str, text: str, git: bool = false) -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, active: 0 }, edits: Edits { root: "fixture", git: git } }
+    s.pane.open.push(Buffer.new(1, path, text, .None, false))
+    s
+}
+
+priv fn check_storage_base(s: Window, want: Option<str>) {
+    assert s.pane.open[0].since.base == want
+}
+
+test "gutter refresh reuses a CRLF-normalized change base without copying" {
+    let old = "first line of the baseline file\r\nsecond line of the baseline file\r\nthird line\r\n"
+    let plain = "first line of the baseline file\nsecond line of the baseline file\nthird line\n"
+    let draft = "first line of the baseline file\nsecond line changed\nthird line\n"
+    let s = storage_window("a.txt", draft.clone(), false)
+    s.snapshot.changes = [repo.Change { path: "a.txt", status: .Modified, old: old.clone(), new: "" }]
+    s.compare_open()
+    check_storage_base(s, .Some(plain.clone()))
+    assert s.pane.open[0].since.stale
+    s.pane.open[0].compare()
+    assert s.pane.open[0].since.blocks == between(plain, s.pane.open[0].edit.text)
+    let rev = s.pane.open[0].since.rev
+    let before = std.perf.heap_bytes()
+    s.compare_open()
+    assert std.perf.heap_bytes() == before && !s.pane.open[0].since.stale && s.pane.open[0].since.rev == rev
+
+    let newer = "first line changed\r\nsecond line of the baseline file\r\nthird line\r\n"
+    s.snapshot.changes = [repo.Change { path: "a.txt", status: .Modified, old: newer.clone(), new: "" }]
+    s.compare_open()
+    check_storage_base(s, .Some("first line changed\nsecond line of the baseline file\nthird line\n"))
+    assert s.pane.open[0].since.stale
+    s.snapshot.changes = [repo.Change { path: "a.txt", status: .Modified, old: newer.clone(), new: "", binary: true }]
+    s.compare_open()
+    assert s.pane.open[0].since.base is .None && s.pane.open[0].since.stale
+}
+
+test "gutter refresh follows scratch disk, ignores staged and binary bases" {
+    let disk = "one line of disk text\r\ntwo line of disk text\r\n"
+    let plain = "one line of disk text\ntwo line of disk text\n"
+    let s = storage_window("notes.txt", "one line of disk text\ndraft\n", true)
+    s.paths = ["image.bin", "notes.txt"]
+    s.edits.opened("notes.txt", disk.clone())
+    s.pane.open.push(Buffer.new(2, "image.bin", "not shown", .None, false))
+    s.snapshot.changes = [repo.Change { path: "image.bin", status: .Modified, old: "wrong", new: "", binary: true }]
+    s.compare_open()
+    check_storage_base(s, .Some(plain.clone()))
+    assert s.pane.open[1].since.base is .None
+    s.pane.open[0].compare()
+    assert s.pane.open[0].since.blocks == between(plain, s.pane.open[0].edit.text)
+    let before = std.perf.heap_bytes()
+    s.compare_open()
+    assert std.perf.heap_bytes() == before
+
+    let newer = "one line changed on disk\ntwo line of disk text\n"
+    s.edits.opened("notes.txt", newer.clone())
+    s.compare_open()
+    check_storage_base(s, .Some(newer.clone()))
+    assert s.pane.open[0].since.stale && s.pane.open[1].since.base is .None
+
+    // A staged change is not what an open file is compared with.
+    s.snapshot.changes = [repo.Change { path: "notes.txt", status: .Modified, staged: true, old: "staged", new: newer.clone() }]
+    s.compare_open()
+    check_storage_base(s, .Some(newer.clone()))
+
+    // Once the disk text is let go there is nothing left to compare with.
+    s.edits.forget("notes.txt")
+    s.snapshot.changes.clear()
+    s.compare_open()
+    assert s.pane.open[0].since.base is .None && s.pane.open[0].since.stale
+}
+
+test "gutter plain matching agrees with CRLF replacement at the edges" {
+    for raw in ["", "one\ntwo\n", "one\r\ntwo\r\n", "a\r\r\nb", "a\rb\r\nc", "\r\n", "\r\n\r\n", "é\r\n漢\r\n"] {
+        let plain = raw.replace("\r\n", "\n")
+        assert plain_copy(raw[..]) == plain
+        assert plain_matches(plain[..], raw[..])
+        assert plain_matches(raw[..], raw[..]) == !raw.contains("\r\n")
+    }
+    assert !plain_matches("one\ntwo\n"[..], "one\ntwo"[..])
+    assert !plain_matches("one\ntwo"[..], "one\r\ntwo\r\n"[..])
+    assert !plain_matches("one\ntwo\n"[..], "one\r\ntwo"[..])
+}
+
+test "both sides reuse the same large gutter base without allocating on refresh" {
+    let source = "alpha β\r\nline two\n".repeat(90_000)
+    let s = storage_window("a", "typing")
+    let other = Pane { id: 2, active: 0 }
+    other.open.push(Buffer.new(2, "a", "typing", .None, false))
+    s.beside.push(move other)
+    s.snapshot.changes = [repo.Change { path: "a", status: .Modified, old: source.clone(), new: "" }]
+    s.compare_open()
+    let before = std.perf.heap_bytes()
+    s.compare_open()
+    let bytes = std.perf.heap_bytes() - before
+    assert bytes == 0
+    assert s.beside[0].open[0].since.base == .Some(source.replace("\r\n", "\n"))
+}

@@ -119,22 +119,87 @@ priv fn Buffer.block_at(b: Buffer, line: u64) -> Option<diffs.Block> {
     .None
 }
 
-/// What the file at `path` is compared with.
-priv fn Window.base_of(s: Window, path: str) -> Option<str> {
-    let base: Option<str> = if s.snapshot.changes.find_index({ c => !c.staged && c.path == path }) is .Some(i) {
-        let c = s.snapshot.changes[i]
-        if c.status is .Modified | .Renamed && !c.binary { .Some(c.old.clone()) } else { .None }
+/// What the base of an open file should be, if it is not already that.
+priv enum BaseChange {
+    Same
+    Clear
+    Text(str)
+}
+
+/// Whether `base`, with plain line feeds, equals `raw` with CRLF taken as LF.
+priv fn plain_matches(base: view str, raw: view str) -> bool {
+    if base.len == raw.len { return base == raw && !raw.contains("\r\n") }
+    if base.len > raw.len { return false }
+    let a: [u8] = base
+    let b: [u8] = raw
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < b.len {
+        if b[j] == '\r' && j + 1 < b.len && b[j + 1] == '\n' {
+            if i >= a.len || a[i] != '\n' { return false }
+            j += 2
+        } else {
+            if i >= a.len || a[i] != b[j] { return false }
+            j += 1
+        }
+        i += 1
+    }
+    i == a.len
+}
+
+/// `raw` with CRLF taken as LF, copied once.
+priv fn plain_copy(raw: view str) -> str {
+    let dst = std.text.Builder.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let j = std.text.find_byte_in(raw, i, raw.len, '\r')
+        dst.push_str(raw[i..j])
+        if j == raw.len { break }
+        i = j + 1
+        if i >= raw.len || std.text.byte(raw, i) != '\n' { dst.push_str("\r") }
+    }
+    dst.finish()
+}
+
+/// What the open file at `path` should be compared with if that is not `kept`.
+priv fn Window.base_of(s: Window, path: str, kept: Option<str>) -> BaseChange {
+    let raw: Option<view str> = if s.snapshot.changes.find_index({ c => !c.staged && c.path == path }) is .Some(i) {
+        if s.snapshot.changes[i].status is .Modified | .Renamed && !s.snapshot.changes[i].binary {
+            .Some(s.snapshot.changes[i].old[..])
+        } else { .None }
     } else if s.edits.git && s.lists(path) {
-        match s.edits.disk(path) { .Some(text) => .Some(text.to_owned()), .None => .None }
+        s.edits.disk(path)
     } else { .None }
-    match base { .Some(text) => .Some(if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text }), .None => .None }
+    let same = match kept {
+        .Some(text) => raw is .Some(source) && plain_matches(text, source),
+        .None => raw is .None,
+    }
+    if same { return BaseChange.Same }
+    match raw {
+        .Some(source) => BaseChange.Text(plain_copy(source)),
+        .None => BaseChange.Clear,
+    }
+}
+
+priv fn Since.apply(mut s: Since, move change: BaseChange) {
+    match move change {
+        .Same => {}
+        .Clear => s.set(.None)
+        .Text(base) => s.set(.Some(move base))
+    }
 }
 
 /// Notes what the open files are to be compared with.
 pub fn Window.compare_open(mut s: Window) {
-    for i in 0..s.pane.open.len() { let base = s.base_of(s.pane.open[i].path); s.pane.open[i].since.set(base) }
+    for i in 0..s.pane.open.len() {
+        let next = s.base_of(s.pane.open[i].path, s.pane.open[i].since.base)
+        s.pane.open[i].since.apply(move next)
+    }
     for p in 0..s.beside.len() {
-        for i in 0..s.beside[p].open.len() { let base = s.base_of(s.beside[p].open[i].path); s.beside[p].open[i].since.set(base) }
+        for i in 0..s.beside[p].open.len() {
+            let next = s.base_of(s.beside[p].open[i].path, s.beside[p].open[i].since.base)
+            s.beside[p].open[i].since.apply(move next)
+        }
     }
 }
 
