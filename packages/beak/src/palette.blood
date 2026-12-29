@@ -10,10 +10,20 @@ priv const ROWS_AT_MOST: f32 = 12.0
 pub struct Palette {
     pub field: editor.Field
     pub rows: Vec<Choosable> = []
-    /// The branches, when they are what there is to choose from.
-    pub branches: Option<Vec<repo.Branch>> = .None
+    /// What there is to choose from, when it is not the files and commands of the window.
+    pub choose: Option<Choose> = .None
     pub at: u64 = 0
     pub list: widgets.List = widgets.List { row_h: CHOICE_H, pad: 6.0 }
+}
+
+/// What the palette lists in place of files and commands.
+pub enum Choose {
+    /// Branches to switch to.
+    Branches(Vec<repo.Branch>)
+    /// Branches to compare with.
+    Bases(Vec<repo.Branch>)
+    /// Worktrees to go to.
+    Worktrees(Linked)
 }
 
 /// One of the things to choose from. The bytes of `name` at `marks` were typed. `note` stands at the
@@ -24,26 +34,36 @@ pub enum Chosen {
     File
     /// The place of the command among all.
     Command { at: u64 }
-    Branch { remote: Option<str>, current: bool }
+    Branch(repo.Branch)
     NewBranch
+    /// Where the worktree is.
+    Worktree { path: str }
     /// Where in the open file the heading is.
     Heading { at: u64 }
 }
 
 /// What was typed after the `>` that asks for commands, or the `@` that asks for headings.
-priv fn Palette.after(p: Palette, sign: str) -> Option<str> { if p.branches is .Some(_) { return .None }
+priv fn Palette.after(p: Palette, sign: str) -> Option<str> { if p.choose is .Some(_) { return .None }
     let text = p.field.text()
     if text.starts_with(sign) { .Some(text[sign.len..].clone()) } else { .None }
  }
 pub fn Palette.is_of_commands(p: Palette) -> bool { p.after(">") is .Some(_) }
-pub fn Palette.is_of_files(p: Palette) -> bool { p.branches is .None && !p.is_of_commands() && p.after("@") is .None }
+pub fn Palette.is_of_files(p: Palette) -> bool { p.choose is .None && !p.is_of_commands() && p.after("@") is .None }
+
+/// What the field says to type for what is being chosen.
+priv fn choose_hint(choose: Option<Choose>) -> str {
+    if choose is .Some(.Bases(_)) { return "Type part of the name of the branch to compare with" }
+    if choose is .Some(.Worktrees(_)) { return WORKTREE_HINT }
+    if choose is .Some(.Branches(_)) { return "Type part of a branch’s name, or a new one" }
+    "Type part of a file’s name, :12 for a line, @ for headings, or > for commands"
+}
 
 pub fn Window.open_palette(mut s: Window, typed: str, mut tx: Tx) { s.show_palette(typed, .None, mut tx) }
 
-priv fn Window.show_palette(mut s: Window, typed: str, move branches: Option<Vec<repo.Branch>>, mut tx: Tx) {
+priv fn Window.show_palette(mut s: Window, typed: str, move choose: Option<Choose>, mut tx: Tx) {
     s.pane.blur()
-    let hint = if branches is .Some(_) { "Type part of a branch’s name, or a new one" } else { "Type part of a file’s name, :12 for a line, @ for headings, or > for commands" }
-    s.palette = .Some(Palette { field: editor.Field.line(typed, hint), branches })
+    let hint = choose_hint(choose)
+    s.palette = .Some(Palette { field: editor.Field.line(typed, hint), choose })
     s.fill_palette()
     tx.wish(.Focus { on: .Palette })
 }
@@ -55,7 +75,37 @@ pub fn Window.close_palette(mut s: Window, mut tx: Tx) {
 
 /// Offers the branches, as soon as Git has listed them.
 pub fn Window.choose_branch(mut s: Window, mut tx: Tx) { if s.edits.git { tx.wish(.Ask { question: .Branches { root: s.edits.root.clone() } }) } }
-pub fn Window.list_branches(mut s: Window, move branches: Vec<repo.Branch>, mut tx: Tx) { s.show_palette("", .Some(branches), mut tx) }
+/// Offers the branches to compare with, as soon as Git has listed them.
+pub fn Window.choose_base(mut s: Window, mut tx: Tx) { if s.edits.git { tx.wish(.Ask { question: .Bases { root: s.edits.root.clone() } }) } }
+/// Offers the worktrees, as soon as Git has listed them.
+pub fn Window.choose_worktree(mut s: Window, mut tx: Tx) { if s.edits.git { tx.wish(.Ask { question: .Worktrees { root: s.edits.root.clone() } }) } }
+pub fn Window.list_branches(mut s: Window, move branches: Vec<repo.Branch>, mut tx: Tx) { s.show_palette("", .Some(.Branches(branches)), mut tx) }
+pub fn Window.list_bases(mut s: Window, move bases: Vec<repo.Branch>, mut tx: Tx) { s.show_palette("", .Some(.Bases(bases)), mut tx) }
+pub fn Window.list_worktrees(mut s: Window, move worktrees: Vec<repo.Worktree>, mut tx: Tx) {
+    let folders = [tree.path.clone() for tree in worktrees]
+    s.show_palette("", .Some(.Worktrees(Linked.new(worktrees))), mut tx)
+    tx.wish(.Ask { question: .Folders { folders, home: .None } })
+}
+
+/// Shows how the worktree at `folder` is, if worktrees are what there is to choose from.
+pub fn Window.saw_worktree(mut s: Window, move folder: str, move glance: Option<repo.Glance>) {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    let at = p.at
+    let .Some(choose) = std.mem.take(mut p.choose) else { s.palette = .Some(p); return }
+    match move choose {
+        .Worktrees(l) => {
+            l.saw(move folder, move glance)
+            p.choose = .Some(.Worktrees(l))
+            s.palette = .Some(p)
+            s.fill_palette()
+            let .Some(now) = std.mem.take(mut s.palette) else { return }
+            now.at = at
+            s.palette = .Some(now)
+        }
+        .Branches(branches) => { p.choose = .Some(.Branches(branches)); s.palette = .Some(p) }
+        .Bases(bases) => { p.choose = .Some(.Bases(bases)); s.palette = .Some(p) }
+    }
+}
 
 /// Finds what there is to choose from for what is typed.
 pub fn Window.fill_palette(mut s: Window) {
@@ -68,23 +118,47 @@ pub fn Window.fill_palette(mut s: Window) {
     s.fit_palette()
 }
 
+/// The branch choices for what is typed, comparing with them or switching to them.
+priv fn branch_choices(s: Window, branches: Vec<repo.Branch>, typed: str, compares: bool) -> Vec<Choosable> {
+    let trimmed = typed.trim()
+    let names: Vec<str> = Vec.with_capacity(branches.len())
+    for b in branches {
+        if compares { names.push(b.label()) } else { names.push(b.name.clone()) }
+    }
+    let out: Vec<Choosable> = Vec.new()
+    for m in widgets.among(names, trimmed) {
+        let b = branches[m.at]
+        let age = repo.ago(s.clock - b.time)
+        let note = if b.current { "current" } else if compares { age } else if b.worktree is .Some(folder) {
+            "in ${repo.folder_name(folder)}, $age"
+        } else if b.remote is .Some(remote) {
+            "$remote, $age"
+        } else {
+            age
+        }
+        out.push(Choosable { what: .Branch(b.clone()), name: m.name.clone(), marks: m.marks.clone(), note })
+    }
+    if !compares {
+        let new = widgets.branch_name(trimmed)
+        if !new.is_empty() && !branches.any({ b => b.name == new }) { out.push(Choosable { what: .NewBranch, name: new, note: "new branch" }) }
+    }
+    out
+}
+
 priv fn Window.choosable(mut s: Window, p: Palette) -> Vec<Choosable> {
     let text = p.field.text()
-    if p.branches is .Some(branches) {
-        let typed = text.trim()
-        let out: Vec<Choosable> = []
-        for m in widgets.among(branches.map({ b => b.name.clone() }), typed) {
-            let b = branches[m.at]
-            let ago = repo.ago(s.clock - b.time)
-            let note = if b.current { "current" } else if b.remote is .Some(r) { "$r, $ago" } else { ago }
-            out.push(Choosable { what: .Branch { remote: b.remote.clone(), current: b.current }, name: m.name.clone(), marks: m.marks.clone(), note })
+    if p.choose is .Some(.Worktrees(l)) {
+        let home = s.dirs.home.clone()
+        let out: Vec<Choosable> = Vec.new()
+        for c in l.rows(text.trim(), home) {
+            out.push(Choosable { what: .Worktree { path: c.path.clone() }, name: c.name.clone(), marks: c.marks.clone(), note: c.note.clone() })
         }
-        let new = widgets.branch_name(typed)
-        if !new.is_empty() && !branches.any({ b => b.name == new }) { out.push(Choosable { what: .NewBranch, name: new, note: "new branch" }) }
         return out
     }
+    if p.choose is .Some(.Branches(branches)) { return branch_choices(s, branches, text, false) }
+    if p.choose is .Some(.Bases(bases)) { return branch_choices(s, bases, text, true) }
     if p.after(">") is .Some(typed) {
-        let all = listed()
+        let all = listed(s.updates.phase is .Ready)
         return [Choosable { what: .Command { at: all[m.at].at }, name: m.name.clone(), marks: m.marks.clone(), note: all[m.at].keys.clone() } for m in widgets.among(all.map({ c => c.title.clone() }), typed)]
     }
     if p.after("@") is .Some(typed) {
@@ -131,7 +205,7 @@ pub fn Window.palette_key(mut s: Window, key: ui.KeyIn, mods: ui.Mods, mut tx: T
     }
     s.palette = .Some(p)
     match key {
-        .Enter => s.pick(at, mut tx)
+        .Enter => s.pick(at, mods.cmd, mut tx)
         .Escape => s.close_palette(mut tx)
         .Up | .Down => return plain
         _ => return false
@@ -143,11 +217,11 @@ pub fn Window.on_palette(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs 
     let .Some(p) = std.mem.take(mut s.palette) else { return }
     let pressed = p.list.handle(e)
     s.palette = .Some(p)
-    if pressed is .Some(q) && q.row is .Some(row) { s.pick(row, mut tx) }
+    if pressed is .Some(q) && q.row is .Some(row) { s.pick(row, false, mut tx) }
 }
 
-/// Goes to what was chosen.
-priv fn Window.pick(mut s: Window, at: u64, mut tx: Tx) needs { Machine } {
+/// Goes to what was chosen, in a window of its own if it is to be `apart` and can be.
+priv fn Window.pick(mut s: Window, at: u64, apart: bool, mut tx: Tx) needs { Machine } {
     let .Some(p) = std.mem.take(mut s.palette) else { return }
     let line: Option<u64> = if p.is_of_files() && widgets.split_line(p.field.text()).1 is .Some(line) { .Some(line.to_u64()) } else { .None }
     if at >= p.rows.len() {
@@ -155,12 +229,30 @@ priv fn Window.pick(mut s: Window, at: u64, mut tx: Tx) needs { Machine } {
         return
     }
     let name = p.rows[at].name.clone()
+    let compares = p.choose is .Some(.Bases(_))
     match p.rows[at].what {
         .File => { s.open(name, line, true, mut tx); return }
         .Command { at } => { s.focus_editor(mut tx); s.run_command(COMMANDS[at].what, mut tx) }
-        .Branch { remote, current } => {
-            s.focus_editor(mut tx)
-            if !current { s.leave(s.edits.unsaved(), .Run { op: .Switch { name, remote: remote.clone() } }, mut tx) }
+        .Branch(branch) => {
+            let b = branch.clone()
+            if compares {
+                s.close_palette(mut tx)
+                s.sidebar_open = true
+                s.show(.Changes, mut tx)
+                s.compare_with(b, mut tx)
+            } else if b.worktree is .Some(worktree) {
+                let path = worktree.clone()
+                s.close_palette(mut tx)
+                s.go_to_worktree(path, apart, mut tx)
+            } else {
+                s.focus_editor(mut tx)
+                if !b.current { s.leave(s.edits.unsaved(), .Run { op: .Switch { name, remote: b.remote.clone() } }, mut tx) }
+            }
+        }
+        .Worktree { path } => {
+            let path = path.clone()
+            s.close_palette(mut tx)
+            s.go_to_worktree(path, apart, mut tx)
         }
         .Heading { at } => { s.focus_editor(mut tx); s.go_to_place(at, mut tx) }
         .NewBranch => { s.focus_editor(mut tx); s.run(.Branch { name }, mut tx) }
@@ -169,7 +261,8 @@ priv fn Window.pick(mut s: Window, at: u64, mut tx: Tx) needs { Machine } {
 
 /// What the list says when there is nothing in it.
 priv fn Window.nothing_to_choose(s: Window, p: Palette) -> str {
-    if p.branches is .Some(_) { return "There are no branches yet." }
+    if p.choose is .Some(.Worktrees(_)) { return WORKTREE_NONE }
+    if p.choose is .Some(_) { return "There are no branches yet." }
     if p.is_of_commands() { return "No commands match." }
     if p.after("@") is .Some(_) { return "No headings match." }
     let (name, line) = widgets.split_line(p.field.text())
@@ -211,11 +304,12 @@ priv fn Palette.paint(p: Palette, mut v: ui.View<widgets.ListEvent>, i: u64, y: 
     let muted = kit.rgb(kit.MUTED)
     match r.what {
         .File => { let f = kit.icon_for(r.name); kit.icon(mut v, f.icon, x, y + 6.0, 16.0, kit.rgb(f.color)); x += 23.0 }
-        .Branch { .. } => { kit.icon(mut v, .Changes, x, y + 6.0, 16.0, muted); x += 23.0 }
+        .Branch(_) => { kit.icon(mut v, .Changes, x, y + 6.0, 16.0, muted); x += 23.0 }
+        .Worktree { .. } => { kit.icon(mut v, .Files, x, y + 6.0, 16.0, muted); x += 23.0 }
         .NewBranch => { kit.icon(mut v, .Plus, x, y + 6.0, 16.0, muted); x += 23.0 }
         _ => {}
     }
-    let split = if r.what is .File { folder_len(r.name) } else { 0 }
+    let split = if r.what is .File | .Worktree { .. } { folder_len(r.name) } else { 0 }
     let own = [m - split for m in r.marks if m >= split]
     x += widgets.marked(mut v, r.name[split..], own, x, y, CHOICE_H, kit.TEXT, 13.0) + 7.0
     let right = 6.0 + w - 10.0
@@ -257,4 +351,9 @@ pub fn shut(mut v: ui.View<What>) {
 }
 
 /// What the palette is called.
-fn Palette.label(p: Palette) -> str { if p.branches is .Some(_) { "Switch branch" } else { "Open file" } }
+fn Palette.label(p: Palette) -> str {
+    if p.choose is .Some(.Bases(_)) { return "Compare with branch" }
+    if p.choose is .Some(.Worktrees(_)) { return WORKTREE_TITLE }
+    if p.choose is .Some(.Branches(_)) { return "Switch branch" }
+    "Open file"
+}

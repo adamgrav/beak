@@ -92,17 +92,22 @@ pub fn Window.replied(mut s: Window, of: Matter, move r: repo.Reply<Diff>, mut t
     match move r {
         .Found { found } => s.search_found(found)
         .Branches { branches } => s.list_branches(branches, mut tx)
+        .Worktrees { worktrees } => s.list_worktrees(worktrees, mut tx)
+        .Bases { bases } => s.list_bases(bases, mut tx)
+        .Compare { base, since, changes, diffs } => s.take_comparison(base, repo.Compared { since, changes }, move diffs, mut tx)
         .Commit { commit, changes, diffs } => s.commit_read(commit, changes, diffs, mut tx)
         .History { history } => s.history_read(history, mut tx)
         .Blame { blame } => s.blame_read(.Some(blame))
-        .Seen { folder, glance } => s.folder_seen(folder, glance)
+        .Seen { folder, glance } => if s.palette is .Some(p) && p.choose is .Some(.Worktrees(_)) {
+            s.saw_worktree(folder, glance)
+        } else { s.folder_seen(folder, glance) }
         .Nearby { folders } => s.found_nearby(folders)
         .Failed { why } => match of {
             .Search => s.search_failed(why)
             .Branches => s.notice("Couldn’t list the branches", why)
             .Worktrees => s.notice("Couldn’t list the worktrees", why)
             .Bases => s.notice("Couldn’t list the branches", why)
-            .Compare => s.notice("Couldn’t compare", why)
+            .Compare => s.compare_failed(why, mut tx)
             .LookIn => s.notice("Couldn’t open the folder", why)
             .History => s.notice("Can’t read the history", why)
             .Commit => { s.commit_asked = .None; s.notice("Can’t show this commit", why) }
@@ -131,6 +136,7 @@ priv fn Window.done(mut s: Window, op: repo.Op, failed: Option<str>, mut tx: Tx)
             }
             s.refresh()
             s.compare_open()
+    s.compare_again(mut tx)
             s.refill()
         }
         .Restore { .. } => s.start_search(mut tx)
@@ -184,13 +190,15 @@ fn Window.take_in(mut s: Window, move fresh: repo.Fresh<Diff>, mut tx: Tx) needs
     s.error = .None
     let changed = snapshot.changes != s.snapshot.changes
     let marks = changed || !s.edits.git
-    let listed = files != s.paths
+    let listed = files != s.paths || listing.folders != s.folders
+    s.folders = listing.folders
     s.snapshot = snapshot
     s.source.message.hint = "Message for ${s.snapshot.branch}"
     s.edits.loaded(s.snapshot)
     if marks { s.read_reviewed() }
     s.refresh()
     s.compare_open()
+    s.compare_again(mut tx)
     if log != s.log {
         s.log = log
         s.read_history_again(mut tx)

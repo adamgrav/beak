@@ -116,6 +116,7 @@ priv fn make_folders(path: str) needs { std.sys.Fs } fails { repo.Fault } {
 /// `root`.
 pub fn make(root: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { repo.Fault } {
     let path = path_of(folder, name)?
+    repo.check_entry(root, path)?
     let target = whole(root, path)
     make_folders(target)?
     make_new(target)?
@@ -152,14 +153,38 @@ pub fn duplicate(root: str, path: str) -> str needs { Machine } fails { repo.Fau
     }
 }
 
+fn make_directory(root: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { repo.Fault } {
+    let path = path_of(folder, name)?
+    repo.check_entry(root, path)?
+    let target = whole(root, path)
+    if is_there(target) { fail repo.Fault.new("it exists already") }
+    if (try std.sys.Fs.make_dir_all(target)) is .Err(why) { fail repo.Fault.io(why) }
+    path
+}
+
 /// Makes the file that was given a name in the row at `id`, or with no name, does not.
-pub fn Window.named(mut s: Window, id: str, name: str, mut tx: Tx) needs { Machine } {
+pub fn Window.named(mut s: Window, id: str, name: str, mut tx: Tx, dir: bool = false) needs { Machine } {
     if !is_unnamed(id) { s.renamed(id, name, mut tx); return }
     let folder = folder_part(id).to_owned()
     // Takes the row for the name away.
     let paths = std.mem.take(mut s.paths)
     s.list_files(move paths)
     if std.text.trim_view(name).is_empty() { s.focus_editor(mut tx); return }
+    if dir {
+        match (try make_directory(s.edits.root, folder, name)) {
+            .Ok(path) => {
+                s.folders.push(path.clone())
+                s.folders.sort_unstable()
+                let files = std.mem.take(mut s.paths)
+                s.list_files(move files)
+                s.reveal(path)
+                tx.wish(.Saved)
+                tx.wish(.Focus { on: .Tree })
+            }
+            .Err(why) => s.notice("Couldn’t make the folder", "$name: ${why.text}")
+        }
+        return
+    }
     match (try make(s.edits.root, folder, name)) {
         .Ok(path) => {
             s.list_file(path)

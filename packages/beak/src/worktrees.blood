@@ -1,0 +1,42 @@
+/// Changing worktrees keeps the window and its terminals. Each working
+/// directory remembers its own files, commit message and unfinished note.
+namespace beak
+
+fn Window.go_to_worktree(mut s: Window, path: str, apart: bool, mut tx: Tx) needs { Machine } {
+    if path == s.edits.root { return }
+    if !is_folder(path) {
+        s.notice("Can’t open", "$path is no longer there.")
+        return
+    }
+    for p in tx.peers {
+        if p.kin.owner is .None && p.root == path {
+            tx.wish(.Tell { win: p.key, note: .Open { path: path.clone() } })
+            return
+        }
+    }
+    if apart {
+        tx.wish(.Open { folder: .Some(path.clone()), kept: .None })
+    } else if !s.ask_owner(.Open { path: path.clone() }, mut tx) {
+        s.leave(s.edits.unsaved(), .Worktree { path: path.clone() }, mut tx)
+    }
+}
+
+/// Called after any draft question and queued writes have finished.
+fn Window.change_worktree(mut s: Window, path: str, mut tx: Tx) needs { Machine } {
+    let here = s.as_kept()
+    let aside = std.mem.take(mut here.aside)
+    let compared = s.compared_with.clone()
+    s.change_folder(path, mut tx)
+    if s.edits.root == here.root { return }
+    let there: Option<repo.Kept> = match aside.find_index({ k => k.root == s.edits.root }) {
+        .Some(i) => aside.try_remove(i)
+        .None => .None
+    }
+    let kept = here.for_worktree(s.edits.root, there)
+    aside.push(here)
+    kept.aside = aside
+    s.bring_back(kept, mut tx)
+    s.terminals.go_to(s.edits.root)
+    if compared is .Some(branch) { s.compare_with(branch, mut tx, .List) }
+    s.focus_editor(mut tx)
+}
