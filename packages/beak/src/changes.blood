@@ -99,7 +99,7 @@ pub fn Window.fill_diff(mut s: Window) needs { Machine } {
                 else { now.push(diff_of(c, c.new)) }
             }
             if c.binary { continue }
-            if !c.staged && c.locked is .None && s.edits.draft(c.path) is .Some(text) {
+            if holds_text(c) && s.edits.draft(c.path) is .Some(text) {
                 if now[at].new.text != text { now[at] = diff_of(c, text) }
             } else if now[at].new.text != c.new { now[at] = diff_of(c, c.new) }
         }
@@ -118,14 +118,19 @@ pub fn Window.fill_diff(mut s: Window) needs { Machine } {
     if s.whole && s.one_file() { s.changes.set_whole(true) }
     s.fold_reviewed()
     s.find_notes()
-    if s.changes.d.editing.file is .Some(file) {
-        if s.is_live(file.to_u64()) {
-            let c = s.snapshot.changes[s.changes.places[file.to_u64()]]
-            s.edits.opened(c.path, c.new)
-        } else { s.changes.d.stop_editing(s.changes.files) }
-    }
+    s.keep_inline()
     if of is .None { s.stale = false; s.retyped = false }
     s.count()
+}
+
+/// A snapshot drops clean disk copies. A live diff, like a normal tab, must have a base
+/// for the next edit even when no file changed and the diff was not rebuilt.
+fn Window.keep_inline(mut s: Window) {
+    let .Some(file) = s.changes.d.editing.file else { return }
+    let i = file.to_u64()
+    if s.changes.of is .None && s.change(i) is .Some(c) && holds_text(c) {
+        s.edits.opened(s.changes.keys[i].path, s.changes.files[i].new.text)
+    } else { s.stop_diff_edit() }
 }
 
 fn Window.refill(mut s: Window) needs { Machine } {
@@ -303,8 +308,19 @@ priv fn Window.diff_did(mut s: Window, move out: diffview.Outcome, mut tx: Tx) n
         .Changed { file } => {
             let i = file.to_u64()
             let .Some(now) = std.mem.take(mut out.now) else { return }
-            s.edits.changed(s.changes.keys[i].path, now.new.text.clone())
-            s.edited_diff(s.changes.keys[i].path.clone(), now.new.text)
+            let path = s.changes.keys[i].path.clone()
+            let before = s.edits.is_unsaved(path)
+            if !before { s.edits.opened(path, s.changes.files[i].new.text) }
+            s.edits.changed(path, now.new.text.clone())
+            let clean = before && !s.edits.is_unsaved(path)
+            if clean && !s.stale && s.change(i) is .Some(c) && c.new != now.new.text {
+                // Undo reached the old base. While this draft was dirty a newer file arrived.
+                s.stop_diff_edit()
+                s.refresh()
+                s.fill_diff()
+                return
+            }
+            s.edited_diff(move path, now.new.text)
             s.changes.files[i] = now
             s.changes.files_rev += 1
             s.changes.d.changed(s.changes.files, file)

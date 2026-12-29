@@ -81,10 +81,9 @@ pub fn Edits.moved(mut e: Edits, old: str, new: str) {
     if old == new { return }
     // A previous file at the destination can still have a clean snapshot,
     // even after its tab closed. The source must win regardless of sort order.
-    let taken: Map<str, bool> = Map.new()
-    for d in e.drafts { if after_move(d.path, old, new) is .Some(path) { taken.insert(path, true) } }
-    if taken.is_empty() { return }
-    e.drafts.retain { d => !taken.contains_str(d.path) || after_move(d.path, old, new) is .Some(_) }
+    e.drafts.retain { d =>
+        d.unsaved is .Some(_) || after_move(d.path, new, old) is .None || after_move(d.path, old, new) is .Some(_)
+    }
     for d in mut e.drafts { if after_move(d.path, old, new) is .Some(path) { d.path = path } }
     e.drafts.sort_by { a, b => a.path.cmp(b.path) }
 }
@@ -140,10 +139,16 @@ pub fn Edits.text(e: Edits, path: str) -> Option<str> {
     match e.drafts[at].unsaved { .Some(w) => .Some(w.text(e.drafts[at].disk)), .None => .Some(e.drafts[at].disk.clone()) }
 }
 
+/// Only a writable working-copy change represents the contents of an editable file.
+/// In particular, a missing or unreadable file and a real empty file all have new == "".
+fn holds_text(c: repo.Change) -> bool {
+    !c.staged && !c.binary && c.unread is .None && c.locked is .None && !(c.status is .Deleted)
+}
+
 /// Takes in the files as they are on disk now, keeping what is unsaved.
 pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) {
     for c in snapshot.changes {
-        if c.staged { continue }
+        if !holds_text(c) { continue }
         // Something else wrote the same text.
         let (at, there) = e.at(c.path)
         if there && e.drafts[at].unsaved is .Some(w) && w.text(e.drafts[at].disk) == c.new {

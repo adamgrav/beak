@@ -1,0 +1,121 @@
+/// Keep explicit deletions of text and ensure edits in a diff survive a background refresh.
+namespace beak
+
+test "draft safety when unavailable content is represented by empty strings" {
+    let absent = repo.Change { path: "a", status: .Modified, old: "base", new: "" }
+    for i in 0..6u64 {
+        let c = absent.clone()
+        match i {
+            0 => c.binary = true
+            1 => c.unread = .Some("read failed")
+            2 => c.status = .Deleted
+            3 => c.staged = true
+            4 => c.locked = .Some("a symbolic link")
+            _ => {}
+        }
+        let e = Edits {}
+        e.opened("a", "base")
+        e.changed("a", "")
+        e.loaded(repo.Snapshot { root: "", git: true, name: "test", changes: [move c] })
+        if i == 5 { assert !e.is_unsaved("a") } else { assert e.draft("a") == .Some("") }
+    }
+}
+
+priv fn diff_after_write(s: Window) -> repo.Fresh<Diff> {
+    let snapshot = s.snapshot.clone()
+    snapshot.root = s.edits.root.clone()
+    snapshot.git = true
+    let diffs = [Diff { file: diff_of(c, c.new) } for c in snapshot.changes]
+    repo.Fresh { snapshot, diffs, listing: repo.Listing { files: ["a", "c"], folders: [], ignored: repo.Paths {} }, log: [] }
+}
+
+test "draft safety while an unchanged snapshot arrives between starting and typing in a diff" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-fresh", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        s.toggle_diff_edit(mut tx)
+        assert s.changes.d.editing.file == .Some(0)
+        let fresh = diff_after_write(s)
+        s.take_in(move fresh, mut tx)
+        assert s.changes.d.editing.file == .Some(0)
+        s.paste_in_diff("typed ", mut tx)
+        assert s.changes.files[0].new.text == "typed a"
+        assert s.edits.draft("a") == .Some("typed a")
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "typed a"
+    }
+}
+
+test "draft safety on undo in an inline diff after an external edit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-undo", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("a", .None, true, mut tx)
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        s.toggle_diff_edit(mut tx)
+        s.paste_in_diff("mine ", mut tx)
+        assert s.edits.draft("a") == .Some("mine a")
+        std.sys.Fs.write_atomic("$root/a", "external")?
+        let fresh = diff_after_write(s)
+        fresh.snapshot.changes[1].new = "external"
+        fresh.diffs[1].file = diff_of(fresh.snapshot.changes[1], "external")
+        s.take_in(move fresh, mut tx)
+        assert s.changes.files[0].new.text == "mine a"
+        let undo = conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 3)
+        s.on_diff(.Input { ev: undo }, mut tx)
+        assert !s.edits.is_unsaved("a")
+        assert s.changes.files[0].new.text == "external"
+        assert s.changes.d.editing.file is .None
+        assert s.pane.open[0].text() == "external" && s.edits.text("a") == .Some("external")
+    }
+}
+
+test "draft safety for a closed source taking the name of a deleted open file" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("rename-only-target", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("b", .None, true, mut tx)
+        std.sys.Fs.remove("$root/b")?
+        s.named("a", "b", mut tx)
+        assert s.edits.ask is .None
+        assert std.sys.Fs.read_text("$root/b")? == "a"
+        assert s.has("b") && s.pane.open[0].text() == "a"
+        assert s.edits.text("b") == .Some("a")
+    }
+}
+
+test "draft safety when a diff can no longer show an empty draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-gone", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        s.toggle_diff_edit(mut tx)
+        assert s.changes.d.editing.file == .Some(0)
+        s.changes.d.editing.edit.select(0, 1)
+        s.paste_in_diff("", mut tx)
+        assert s.edits.draft("a") == .Some("")
+        std.sys.Fs.remove("$root/a")?
+        let fresh = diff_after_write(s)
+        fresh.snapshot.changes[1].status = .Deleted
+        fresh.snapshot.changes[1].new = ""
+        fresh.diffs[1].file = diff_of(fresh.snapshot.changes[1], "")
+        fresh.listing.files = ["c"]
+        s.take_in(move fresh, mut tx)
+        s.adopt_lost(mut tx)
+        assert s.changes.d.editing.file is .None
+        assert s.has("a") && s.edits.draft("a") == .Some("")
+        assert s.move_blocked("closed", "a", tx)
+    }
+}
