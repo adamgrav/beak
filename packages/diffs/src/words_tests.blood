@@ -1,0 +1,82 @@
+namespace diffs.tests
+
+test "ordinary word highlights are unchanged" {
+    let none: (u16, u16) = (0, 0)
+    let cases: Vec<(str, str, (u16, u16), (u16, u16))> = [
+        ("same", "same", none, none),
+        ("", "hello", none, (0, 5)),
+        ("let count = 1;", "let total = 1;", (4, 9), (4, 9)),
+        ("let x = 1;", "let mut x = 1;", none, (4, 8)),
+        ("foo(a, b);", "foo(a);", (5, 8), none),
+        ("fn f(a: i32)", "fn f()", (5, 11), none),
+        ("café = 1", "café = 2", (8, 9), (8, 9)),
+    ]
+    for (old, new, a, b) in cases {
+        let (x, y) = diffs.word_diff(old, new)
+        assert (x.from, x.to) == a && (y.from, y.to) == b
+    }
+}
+
+test "pathological 1k-token pairs fall back to the whole middle" {
+    let old_rest = std.text.repeat("a,", 498)
+    let new_rest = std.text.repeat("b;", 498)
+    let old = "x,${old_rest}y"
+    let new = "y;${new_rest}x"
+    assert old.len == 999 && new.len == 999
+    let (a, b) = diffs.word_diff(old, new)
+    assert a == diffs.Words { from: 0, to: 999 }
+    assert b == diffs.Words { from: 0, to: 999 }
+}
+
+test "fallback keeps exact prefix and suffix boundaries" {
+    let prefix = "keep "
+    let suffix = " done"
+    let old_rest = std.text.repeat("a ", 150)
+    let new_rest = std.text.repeat("b ", 150)
+    let old_mid = "x ${old_rest}y"
+    let new_mid = "y ${new_rest}x"
+    let old = "${prefix}${old_mid}${suffix}"
+    let new = "${prefix}${new_mid}${suffix}"
+    let (a, b) = diffs.word_diff(old, new)
+    assert old[a.from.to_u64()..a.to.to_u64()] == old_mid
+    assert new[b.from.to_u64()..b.to.to_u64()] == new_mid
+    assert a.from == prefix.len.to_u16() && a.to == (prefix.len + old_mid.len).to_u16()
+}
+
+test "fallback keeps UTF-8 word boundaries" {
+    let prefix = "pré "
+    let suffix = " fin"
+    let old_rest = std.text.repeat("à ", 150)
+    let new_rest = std.text.repeat("ö ", 150)
+    let old_mid = "é ${old_rest}ü"
+    let new_mid = "ü ${new_rest}é"
+    let old = "${prefix}${old_mid}${suffix}"
+    let new = "${prefix}${new_mid}${suffix}"
+    let (a, b) = diffs.word_diff(old, new)
+    assert old[a.from.to_u64()..a.to.to_u64()] == old_mid
+    assert new[b.from.to_u64()..b.to.to_u64()] == new_mid
+    assert a.from == prefix.len.to_u16() && b.from == prefix.len.to_u16()
+    assert a.to == (prefix.len + old_mid.len).to_u16() && b.to == (prefix.len + new_mid.len).to_u16()
+}
+
+test "word fallback leaves line diffs and staging right" {
+    let prefix = "keep "
+    let suffix = " done"
+    let old_rest = std.text.repeat("a ", 150)
+    let new_rest = std.text.repeat("b ", 150)
+    let old_mid = "x ${old_rest}y"
+    let new_mid = "y ${new_rest}x"
+    let old_line = "${prefix}${old_mid}${suffix}"
+    let new_line = "${prefix}${new_mid}${suffix}"
+    let old = "same\n${old_line}\n"
+    let new = "same\n${new_line}\n"
+    let f = diffs.diff(.Some("a"), .Some("a"), old.clone(), new.clone(), diffs.Options {})
+    let blocks = f.blocks()
+    assert blocks.len() == 1
+    assert f.with_block(blocks[0]) == new
+    assert f.without_block(blocks[0]) == old
+    let c = f.chunks[1]
+    assert c.changed && c.old == 1 && c.old_n == 1 && c.new == 1 && c.new_n == 1
+    assert f.changed_words(c, .Old, 0) is .Some(w) && f.old.line(1)[w.from.to_u64()..w.to.to_u64()] == old_mid
+    assert f.changed_words(c, .New, 0) is .Some(w) && f.new.line(1)[w.from.to_u64()..w.to.to_u64()] == new_mid
+}

@@ -6,6 +6,9 @@ priv const LONGEST_LINE: u64 = 1000
 /// No word, or a word that the other line doesn't have.
 priv const NO_WORD: u16 = 0xffff
 priv const NO_WAY: i32 = -2
+/// After this many edits the word search stops and marks the whole middle changed. Most lines have
+/// fewer words than this on both sides together, so their diffs don't change.
+priv const MOST_WORD_EDITS: i32 = 256
 
 @derive(Copy)
 priv struct Token { from: u16, to: u16 }
@@ -135,6 +138,7 @@ priv fn diff_words(old: str, new: str, mut s: WordScratch) -> Pair {
         a_to -= 1
         b_to -= 1
     }
+    let (middle_a_to, middle_b_to) = (a_to, b_to)
     // The search prefers the first of equal words, so an equal end is only left out if its first
     // word isn't among those in the middle, too.
     if a_to < s.old.len() {
@@ -148,10 +152,14 @@ priv fn diff_words(old: str, new: str, mut s: WordScratch) -> Pair {
         return Pair { old: stretch(s.old, from, a_to), new: stretch(s.new, from, b_to) }
     }
     number_words(a, b, from, a_to, b_to, mut s)
-    let way = shortest_way(s.old_ids, s.new_ids, mut s.ways)
-    Pair {
-        old: if way.first_gone == NO_WORD { NO_WORDS } else { stretch(s.old, from + way.first_gone.to_u64(), from + way.last_gone.to_u64() + 1) }
-        new: if way.first_come == NO_WORD { NO_WORDS } else { stretch(s.new, from + way.first_come.to_u64(), from + way.last_come.to_u64() + 1) }
+    let found = shortest_way(s.old_ids, s.new_ids, mut s.ways)
+    if found is .Some(way) {
+        Pair {
+            old: if way.first_gone == NO_WORD { NO_WORDS } else { stretch(s.old, from + way.first_gone.to_u64(), from + way.last_gone.to_u64() + 1) }
+            new: if way.first_come == NO_WORD { NO_WORDS } else { stretch(s.new, from + way.first_come.to_u64(), from + way.last_come.to_u64() + 1) }
+        }
+    } else {
+        Pair { old: stretch(s.old, from, middle_a_to), new: stretch(s.new, from, middle_b_to) }
     }
 }
 
@@ -201,18 +209,19 @@ priv fn Way.follow(mut w: Way, old: [u16], new: [u16], d: i32) -> i32 {
 
 /// Myers' search, greedy from the start: it continues the way that is furthest along the old line,
 /// takes a word away if both are as far, and leaves diagonals that reached an edge.
-priv fn shortest_way(old: [u16], new: [u16], mut ways: Vec<Way>) -> Way {
+priv fn shortest_way(old: [u16], new: [u16], mut ways: Vec<Way>) -> Option<Way> {
     let (old_n, new_n) = (old.len.to_i32(), new.len.to_i32())
     let none = Way { old_at: NO_WAY, first_gone: NO_WORD, last_gone: NO_WORD, first_come: NO_WORD, last_come: NO_WORD }
     let first = Way { old_at: -1, ..none }
     let at = first.follow(old, new, 0)
-    if first.old_at + 1 >= old_n && at + 1 >= new_n { return first }
-    let zero = old_n + new_n + 1
+    if first.old_at + 1 >= old_n && at + 1 >= new_n { return .Some(first) }
+    let limit = std.num.min(old_n + new_n, MOST_WORD_EDITS)
+    let zero = limit + 1
     ways.clear()
     for _ in 0..(2 * zero + 1).to_u64() { ways.push(none) }
     ways[zero.to_u64()] = first
     let (least, most) = (-zero, zero)
-    for edits in 1..old_n + new_n + 1 {
+    for edits in 1..limit + 1 {
         let d = std.num.max(least, -edits)
         while d <= std.num.min(most, edits) {
             let i = (d + zero).to_u64()
@@ -239,12 +248,12 @@ priv fn shortest_way(old: [u16], new: [u16], mut ways: Vec<Way>) -> Way {
                 way.last_gone = word
             }
             let j = way.follow(old, new, d)
-            if way.old_at + 1 >= old_n && j + 1 >= new_n { return way }
+            if way.old_at + 1 >= old_n && j + 1 >= new_n { return .Some(way) }
             ways[i] = way
             if way.old_at + 1 >= old_n { most = std.num.min(most, d - 1) }
             if j + 1 >= new_n { least = std.num.max(least, d + 1) }
             d += 2
         }
     }
-    first
+    .None
 }
