@@ -1,0 +1,69 @@
+namespace terminal.tests
+
+const PANEL_W: f32 = 640.0
+const PANEL_H: f32 = 420.0
+
+struct TabView { p: terminal.Panel, root: str, aside: Vec<str> }
+
+priv fn tab_draw(s: TabView, mut v: ui.View<terminal.Event>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.p.draw(mut v, s.root, s.aside.view_of())
+    }
+}
+
+priv fn tab_scene(move p: terminal.Panel, root: str, move aside: Vec<str>) -> ui.Scene<terminal.Event> {
+    let scene = ui.Scene.open<terminal.Event>(128u64, PANEL_W, PANEL_H)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let app = TabView { p, root: root.clone(), aside }
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, tab_draw)
+    scene
+}
+
+/// A panel with one terminal in the shown worktree and one in another.
+priv fn scoped_panel() -> terminal.Panel {
+    let p = terminal.Panel {}
+    p.fit(PANEL_W, PANEL_H, kit.Code { char_w: 8.0 })
+    p.set_cwd("/repo/main")
+    p.toggle()
+    p.started(1, "zsh")
+    p.set_cwd("/repo/other")
+    p.add()
+    p.started(2, "vim")
+    let _ = p.take_asks()
+    p
+}
+
+/// How wide the painted run reading `want` is, or zero when it was not painted.
+priv fn painted_width(scene: ui.Scene<terminal.Event>, want: str) -> f32 {
+    let found: f32 = 0.0
+    let bytes: [u8] = scene.slab.v.decl.bytes.view_of()
+    for i in 0..scene.slab.v.decl.paint_texts.len() {
+        let t = scene.slab.v.decl.paint_texts[i]
+        let from = t.byte_off.to_u64()
+        let to = from + t.byte_len.to_u64()
+        if to > bytes.len { continue }
+        if std.text.from_utf8_lossy(bytes[from..to]) == want { found = t.w }
+    }
+    found
+}
+
+test "tabs show another worktree in text, width and AX" {
+    let p = scoped_panel()
+    let aside: Vec<str> = ["/repo/other".clone()]
+    let w = tab_scene(move p, "/repo/main", move aside)
+    let tabs = ui.key("root").child("terminal").child("bar").child("tabs")
+    // Access.speak substitutes '?' per non-ASCII byte. Check the original UTF-8 below.
+    assert w.a11y.speak(tabs) == "group, Terminals, vim ??? other"
+    let local = painted_width(w, "zsh")
+    let other = painted_width(w, "vim — other")
+    assert local > 0.0 && other > 0.0
+    // The aside suffix is measured into the tab width, not cut to the raw title.
+    assert other > local + 10.0
+
+    let q = scoped_panel()
+    q.handle(.Use { at: 0 })
+    let aside: Vec<str> = ["/repo/other".clone()]
+    let shown = tab_scene(move q, "/repo/main", move aside)
+    assert shown.a11y.speak(tabs) == "group, Terminals, zsh"
+}
