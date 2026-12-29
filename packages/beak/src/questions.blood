@@ -1,0 +1,121 @@
+/// The words and buttons of the questions that Beak asks.
+namespace beak
+
+priv fn ask_button(answer: Answer, label: str, weight: Weight, left: bool = false) -> Button {
+    Button { answer, label: label.clone(), weight, left }
+}
+
+priv fn ask_cancel() -> Button { ask_button(.Cancel, "Cancel", .Neutral) }
+
+/// A notice with a single OK button.
+pub fn Asking.notice(title: str, message: str) -> Asking {
+    Asking { title: title.clone(), message: message.clone(), choices: [ask_button(.Fine, "OK", .Submit)] }
+}
+
+/// Asks before quitting or closing a window ends programs in terminals.
+pub fn Asking.ends(programs: Vec<str>, quitting: bool) -> Asking {
+    let (prefix, answer, label): (str, Answer, str) = if quitting {
+        ("Quitting", .QuitAnyway, "Quit Anyway")
+    } else {
+        ("Closing the window", .CloseAnyway, "Close Anyway")
+    }
+    Asking {
+        title: "Programs are running"
+        message: "$prefix ends what runs in terminals:\n${some(programs)}"
+        choices: [
+            ask_cancel()
+            ask_button(answer, label, .Danger)
+        ]
+    }
+}
+
+/// Asks before calling off a merge, rebase, cherry-pick or revert.
+pub fn Asking.abort(doing: repo.Doing) -> Asking {
+    let name = std.text.lower(repo.Doing.name(doing))
+    let message = "Git goes back to how things were before the ${name}. What you resolved so far is lost."
+    Asking {
+        title: "Abort?"
+        message
+        choices: [
+            ask_cancel()
+            ask_button(.Abort, "Abort", .Danger)
+        ]
+    }
+}
+
+/// Asks before staging files that still have conflict markers in them.
+pub fn Asking.markers(marked: Vec<str>, all: Vec<str>) -> Asking {
+    let others = all.any { p => !marked.contains(p) }
+    let message = "Git takes a conflict for settled once its file is staged. These still have both versions in them, between markers:\n"
+    message.push(some(marked))
+    let choices: Vec<Button> = [
+        ask_button(.StageAnyway, "Stage Anyway", .Danger, true)
+        ask_cancel()
+    ]
+    if others { choices.push(ask_button(.StageOthers, "Stage the Others", .Submit)) }
+    Asking { title: "Not resolved yet", message, choices }
+}
+
+/// Asks which version of a whole conflicted file to take, or whether to remove it.
+pub fn Asking.version(path: str, sides: (bool, bool), doing: Option<repo.Doing>) -> Asking {
+    let (ours, theirs) = sides
+    let message = if ours && theirs {
+        "Both sides changed $path, and Git can’t put them together."
+    } else if ours {
+        "Our side has $path. Theirs deleted or moved it."
+    } else if theirs {
+        "Their side has $path. Ours deleted or moved it."
+    } else {
+        "Both sides deleted or moved $path."
+    }
+    if doing is .Some(current) && current is .Rebase {
+        message.push(" In a rebase, ours is the branch that your commits go on top of, and theirs is your commit.")
+    }
+    let choices: Vec<Button> = [ask_button(.Cancel, "Cancel", .Neutral, true)]
+    if ours && theirs {
+        choices.push(ask_button(.KeepOurs, "Keep Ours", .Submit))
+        choices.push(ask_button(.KeepTheirs, "Keep Theirs", .Submit))
+    } else if ours || theirs {
+        choices.push(ask_button(.DeleteFile, "Delete the File", .Danger))
+        choices.push(ask_button(.KeepFile, "Keep the File", .Submit))
+    } else {
+        choices.push(ask_button(.DeleteFile, "Delete the File", .Danger))
+    }
+    Asking { title: "Which version?", message, choices }
+}
+
+/// Says what takes long in Git, and offers to stop it when it can be stopped.
+pub fn Asking.busy(doing: str, stops: bool) -> Asking {
+    let message = "$doing\nBeak goes on as soon as that is done."
+    if stops { message.push(" A hook or a prompt for a key may keep Git from it.") }
+    let choices: Vec<Button> = []
+    if stops { choices.push(ask_button(.StopIt, "Stop It", .Danger, true)) }
+    choices.push(ask_cancel())
+    Asking { title: "Still working", message, choices }
+}
+
+/// The question before discarding changes or undoing an edit; other operations do not ask.
+pub fn Asking.discard(op: repo.Op) -> Option<Asking> {
+    let message = ""
+    match op {
+        .Discard { tracked, untracked, .. } => {
+            if !tracked.is_empty() {
+                message.push("The changes to these are lost for good:\n${some(tracked.map { c => c.path.clone() })}")
+            }
+            if !untracked.is_empty() {
+                if !message.is_empty() { message.push("\n\n") }
+                message.push("These go to the Trash:\n${some(untracked)}")
+            }
+        }
+        .Rewrite { path, .. } => message.push("This change to $path is lost for good.")
+        _ => return .None
+    }
+    .Some(Asking {
+        title: "Discard changes?"
+        message
+        choices: [
+            ask_cancel()
+            ask_button(.Lose, "Discard", .Danger)
+        ]
+    })
+}

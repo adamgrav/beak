@@ -74,8 +74,28 @@ pub fn Window.list_changes(mut s: Window) { s.source.list(s.snapshot.changes) }
 /// The changes at or under `path`, on one side.
 priv fn Window.changes_in(s: Window, staged: bool, path: str) -> Vec<repo.Change> { [c.clone() for c in s.snapshot.changes if c.staged == staged && within(c.path, path)] }
 
-/// Scrolls to the first change at or under `path`.
-priv fn Window.show_change(mut s: Window, staged: bool, path: str) needs { Machine } {
+/// Text conflicts open in the editor. Whole-file choices live on the diff header.
+fn Window.open_conflict(mut s: Window, path: str, keep: bool, mut tx: Tx) -> bool needs { Machine } {
+    let .Some(i) = s.snapshot.changes.find_index({ c => c.path == path && c.status is .Conflicted }) else { return false }
+    let c = s.snapshot.changes[i]
+    if c.binary || c.sides != .Some((true, true)) || !is_file(whole(s.edits.root, path)) { return false }
+    let all = conflicts(s.edits.draft(path) ?? c.new)
+    let line: Option<u64> = if all.is_empty() { .None } else { .Some(all[0].all.0 + 1) }
+    s.open(path, line, keep, mut tx)
+    true
+}
+
+fn Window.choose_version(mut s: Window, path: str) {
+    for c in s.snapshot.changes {
+        if c.path == path && !c.staged && c.sides is .Some(sides) {
+            s.edits.ask = .Some(.Version { path: path.clone(), sides })
+            return
+        }
+    }
+}
+
+priv fn Window.show_change(mut s: Window, staged: bool, path: str, keep: bool, mut tx: Tx) needs { Machine } {
+    if !staged && s.open_conflict(path, keep, mut tx) { return }
     s.close_commit()
     if s.snapshot.changes.find_index({ c => c.staged == staged && within(c.path, path) }) is .Some(file) { s.scroll_to_file(file) }
 }
@@ -97,16 +117,36 @@ priv fn all_paths(changes: Vec<repo.Change>) -> Vec<str> {
 }
 
 /// Stages all changes at or under `path`, or takes them back if they are `staged`.
-pub fn Window.stage(mut s: Window, staged: bool, path: str, mut tx: Tx) {
-    let paths = all_paths(s.changes_in(staged, path))
+pub fn Window.stage(mut s: Window, staged: bool, path: str, mut tx: Tx) needs { std.sys.Fs } {
+    let (paths, marked): (Vec<str>, Vec<str>) = ([], [])
+    for c in s.snapshot.changes {
+        if c.staged != staged || !within(c.path, path) { continue }
+        paths.push(c.path.clone())
+        if c.old_path is .Some(old) { paths.push(old.clone()) }
+        if staged || !(c.status is .Conflicted) { continue }
+        // Git stages the file on disk. Neither an unsaved fix nor the last
+        // snapshot says whether the markers are still there.
+        if (try repo.read(whole(s.edits.root, c.path))) is .Ok(read) && has_markers(read.text) {
+            marked.push(c.path.clone())
+        }
+    }
+    if paths.is_empty() { return }
+    if !marked.is_empty() { s.edits.ask = .Some(.Markers { marked, paths }); return }
     s.run(if staged { .Unstage { paths } } else { .Stage { paths } }, mut tx)
 }
 
 pub fn Window.ask_to_discard(mut s: Window, path: str) {
     let (tracked, untracked, unsaved): (Vec<repo.Change>, Vec<str>, Vec<(str, str)>) = ([], [], [])
-    for c in s.changes_in(false, path) {
+    let conflicts: Vec<str> = []
+    for c in s.snapshot.changes {
+        if c.staged || !within(c.path, path) { continue }
+        if c.status is .Conflicted { conflicts.push(c.path.clone()); continue }
         if s.edits.draft(c.path) is .Some(text) { unsaved.push((c.path.clone(), text.to_owned())) }
         if c.status is .Untracked { untracked.push(c.path.clone()) } else { tracked.push(c.clone()) }
+    }
+    if tracked.is_empty() && untracked.is_empty() {
+        s.notice("Can’t discard yet", "Resolve the conflicts in these files first:\n${some(conflicts)}")
+        return
     }
     s.edits.ask = .Some(.Discard { op: .Discard { tracked, untracked, unsaved } })
 }
@@ -218,9 +258,10 @@ pub fn Window.on_changes(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) n
     if e is .Down { .. } { s.pane.blur() }
     match s.source.tree.handle(move e) {
         .Nothing | .Menu { .. } | .Erase { .. } => {}
-        .Chosen { id, .. } => { s.source.part = .None; let (staged, path) = row_path(id); s.show_change(staged, path) }
+        .Chosen { id, .. } => { s.source.part = .None; let (staged, path) = row_path(id); s.show_change(staged, path, false, mut tx) }
         .Open { id } => {
             let (staged, path) = row_path(id)
+            if !staged && s.open_conflict(path, true, mut tx) { return }
             let gone = s.snapshot.changes.any { c => c.staged == staged && c.path == path && c.status is .Deleted }
             if !s.source.tree.is_folder(id) && !gone { s.open(path, .None, true, mut tx) }
         }
@@ -229,7 +270,7 @@ pub fn Window.on_changes(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) n
             let .Some(row) = s.source.tree.row_of(id) else { return }
             let target = part_path(path, s.source.tree.row(row).name, at)
             s.source.part = .Some(at)
-            s.show_change(staged, target)
+            s.show_change(staged, target, false, mut tx)
         }
         .Act { id, at } => {
             let (staged, path) = row_path(id)

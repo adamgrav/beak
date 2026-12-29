@@ -128,3 +128,59 @@ test "keeps line endings and deleted sides" {
     assert !locked.keep_side(Keep.Ours)
     assert locked.edit.text.all() == sides && !locked.edit.can_undo()
 }
+
+test "the working copy guards stage and discard through resolution, undo and save" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("settle", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> side\nend\n"
+        assert (try std.sys.Fs.write_atomic("$root/a", text)) is .Ok(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted)]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Conflicted, old: "", new: text.clone(), sides: .Some((true, true)) }
+            repo.Change { path: "b", status: .Modified, old: "", new: "b" }
+        ]
+        s.ask_to_discard("a")
+        assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Can’t discard yet"
+        s.ask_to_discard("")
+        assert s.edits.ask is .Some(.Discard { op: .Discard { tracked, .. } }) && tracked.len() == 1 && tracked[0].path == "b"
+        s.answer(.Cancel, mut tx)
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        assert s.pane.open[0].conflict.all.len() == 1
+        assert s.pane.open[0].edit.caret().focus == 4
+        s.resolve(.Choose { keep: .Both }, mut tx)
+        assert s.edits.draft("a") == .Some("top\nour\ntheir\nend\n")
+        assert s.pane.open[0].edit.undo()
+        s.typed(mut tx)
+        s.fit()
+        assert s.edits.draft("a") is .None && s.pane.open[0].conflict.markers
+        s.resolve(.Choose { keep: .Ours }, mut tx)
+        s.stage(false, "", mut tx)
+        assert s.edits.ask is .Some(.Markers { marked, paths }) && marked.len() == 1 && marked[0] == "a" && paths.len() == 2
+        s.answer(.StageOthers, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Stage { paths } } && paths.len() == 1 && paths[0] == "b" }
+        s.resolve(.Done, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Stage { paths } } && paths.len() == 1 && paths[0] == "a" }
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "top\nour\nend\n"
+        assert !s.edits.is_unsaved("a")
+    }
+}
+
+test "deleting or keeping the entire file chooses the missing or the present side" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for sides in [(true, false), (false, true)] {
+            for keep in [true, false] {
+                let tx = Tx {}
+                let s = Window.load(1, .None, mut tx)
+                s.snapshot.changes = [repo.Change { path: "f", status: .Conflicted, old: "", new: "", sides: .Some(sides) }]
+                s.choose_version("f")
+                assert s.edits.ask is .Some(.Version { .. })
+                s.answer(if keep { .KeepFile } else { .DeleteFile }, mut tx)
+                assert tx.wishes.any { w => w is .Run { op: .Take { path, ours } } && path == "f" && ours == (keep == sides.0) }
+            }
+        }
+    }
+}

@@ -2,7 +2,8 @@
 namespace beak
 
 @derive(Copy, Eq, Show)
-pub enum Answer { Save, Discard, LeaveOut, Cancel, DiscardMine, Overwrite, Lose, Replace, Fine, Download, Restart, Releases }
+pub enum Answer { Save, Discard, LeaveOut, Cancel, DiscardMine, Overwrite, Lose, Replace, Fine, Download, Restart, Releases,
+    Abort, QuitAnyway, CloseAnyway, StopIt, StageAnyway, StageOthers, KeepOurs, KeepTheirs, KeepFile, DeleteFile }
 
 @derive(Copy, Eq, Show)
 pub enum Weight { Neutral, Danger, Submit }
@@ -27,6 +28,7 @@ pub fn Window.asking(s: Window) -> Option<Asking> {
                 .Quit => "Quitting would lose your edits to:"
                 .Run { op: .Trash { .. } } => "In the Trash, your edits to these would be missing:"
                 .Run { op: .Switch { .. } } => "Save or discard these before switching branches:"
+                .Run { op: .Take { .. } | .GoOn { .. } | .Abort { .. } } => "Save or discard these first:"
                 .Run { .. } => "The commit would not have your unsaved edits to:"
             }
             let without = if then is .Run { op: .Commit { .. } } {
@@ -45,23 +47,12 @@ pub fn Window.asking(s: Window) -> Option<Asking> {
                 cancel
             ]
         })
-        .Discard { op } => {
-            let message = ""
-            match op {
-                .Discard { tracked, untracked, .. } => {
-                    if !tracked.is_empty() { message.push("The changes to these are lost for good:\n${some(tracked.map { c => c.path.clone() })}") }
-                    if !untracked.is_empty() {
-                        if !message.is_empty() { message.push("\n\n") }
-                        message.push("These go to the Trash:\n${some(untracked)}")
-                    }
-                }
-                .Rewrite { path, .. } => message.push("This change to $path is lost for good.")
-                _ => return .None
-            }
-            .Some(Asking { title: "Discard changes?", message, choices: [cancel, Button { answer: .Lose, label: "Discard", weight: .Danger }] })
-        }
+        .Discard { op } => Asking.discard(op)
+        .Markers { marked, paths } => .Some(Asking.markers(marked, paths))
+        .Version { path, sides } => .Some(Asking.version(path, sides, s.snapshot.doing))
+        .Abort { doing } => .Some(Asking.abort(doing))
         .Replace { what } => .Some(Asking { title: "Replace all?", message: s.replace_question(what), choices: [cancel, Button { answer: .Replace, label: "Replace", weight: .Submit }] })
-        .Notice { title, message } => .Some(Asking { title: title.clone(), message: message.clone(), choices: [Button { answer: .Fine, label: "OK", weight: .Submit }] })
+        .Notice { title, message } => .Some(Asking.notice(title, message))
     }
 }
 
@@ -75,11 +66,30 @@ pub fn Window.answer(mut s: Window, a: Answer, mut tx: Tx) needs { Machine } {
         .Unsaved { paths, then } => match a {
             .Save => s.save(paths, false, then, mut tx)
             .LeaveOut => s.go_on(then, mut tx)
-            _ => s.discard(paths, then, mut tx)
+            .Discard => s.discard(paths, then, mut tx)
+            _ => {}
         }
-        .Changed { paths, then } => if a is .Overwrite { s.save(paths, true, then, mut tx) } else { s.discard(paths, then, mut tx) }
-        .Discard { op } => s.go_on(.Run { op }, mut tx)
-        .Replace { what } => s.replace_all(what, mut tx)
+        .Changed { paths, then } => if a is .Overwrite { s.save(paths, true, then, mut tx) } else if a is .DiscardMine { s.discard(paths, then, mut tx) }
+        .Discard { op } => if a is .Lose { s.go_on(.Run { op }, mut tx) }
+        .Markers { marked, paths } => {
+            if a is .StageOthers { paths.retain { p => !marked.contains(p) } }
+            if a is .StageOthers | .StageAnyway && !paths.is_empty() { s.run(.Stage { paths }, mut tx) }
+        }
+        .Version { path, sides } => {
+            let ours = match a {
+                .KeepOurs => true
+                .KeepTheirs => false
+                .KeepFile => sides.0
+                .DeleteFile => !sides.0
+                _ => return
+            }
+            s.leave([path.clone()], .Run { op: .Take { path, ours } }, mut tx)
+        }
+        .Abort { doing } => if a is .Abort {
+            let unsaved = s.edits.unsaved()
+            s.leave(unsaved, .Run { op: .Abort { doing } }, mut tx)
+        }
+        .Replace { what } => if a is .Replace { s.replace_all(what, mut tx) }
         _ => {}
     }
 }
