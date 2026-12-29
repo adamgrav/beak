@@ -1,0 +1,173 @@
+namespace repo
+
+test "places entries and moves paths" {
+    assert after_move("a/b", "a", "c") == .Some("c/b")
+    assert after_move("ab", "a", "c") is .None
+    assert after_move("a", "a", "") == .Some("")
+    assert place_in("b", "a/x") == .Some("b/x")
+    assert place_in("", "a/x") == .Some("x")
+    assert place_in("ab", "a") == .Some("ab/a")
+    for (folder, old) in [("a", "a/x"), ("", "a"), ("a", "a"), ("a/b", "a")] {
+        assert place_in(folder, old) is .None
+    }
+}
+
+test "moves entries without overwriting or entering themselves" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate")?
+        defer remove_folder(dir)
+        put("$dir/a.txt", "a")?
+        put("$dir/b/.env", "b")?
+        put("$dir/old/sub/file.txt", "file")?
+        put("$dir/other", "other")?
+
+        std.sys.Fs.symlink("b", "$dir/alias")?
+        for bad in ["../other", "x/../other", "/absolute", "alias/x", ".GiT/x"] {
+            assert (try move_entry(dir, "a.txt", bad, false)) is .Err(_)
+        }
+        // Nothing is written over.
+        assert (try move_entry(dir, "a.txt", "b/.env", false)) is .Err(_)
+        assert text_at("$dir/a.txt")? == "a" && text_at("$dir/b/.env")? == "b"
+        assert (try move_entry(dir, "old", "other", false)) is .Err(_)
+
+        // A folder can't go into itself, and leaves no folders behind.
+        assert (try move_entry(dir, "old", "old/new/inside", false)) is .Err(_)
+        assert !is_there("$dir/old/new")
+
+        // Moving into folders that aren't there makes them on the way.
+        move_entry(dir, "a.txt", "new/deep/c.tar.gz", false)?
+        assert text_at("$dir/new/deep/c.tar.gz")? == "a"
+        assert !is_there("$dir/a.txt")
+
+        // A symlink is not the file it leads to.
+        std.sys.Fs.symlink("b/.env", "$dir/link")?
+        assert (try move_entry(dir, "b/.env", "link", false)) is .Err(_)
+
+        // Both names still work where the disk does not tell the capitals apart.
+        move_entry(dir, "b/.env", "b/.ENV", false)?
+        assert text_at("$dir/b/.ENV")? == "b"
+        let names: Vec<str> = Vec.new()
+        for entry in std.sys.Fs.list("$dir/b")? { names.push(entry.name.clone()) }
+        assert names == [".ENV"]
+
+        // A folder with a slash in its name goes with what is in it.
+        move_entry(dir, "old/sub", "moved/sub", false)?
+        assert text_at("$dir/moved/sub/file.txt")? == "file"
+        assert !is_there("$dir/old/sub")
+    }
+}
+
+test "duplicates beside a file without overwriting" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("duplicate")?
+        defer remove_folder(dir)
+        put("$dir/new/c.tar.gz", "c")?
+        put("$dir/b/.env", "b")?
+        assert duplicate_entry(dir, "new/c.tar.gz")? == "new/c.tar copy.gz"
+        assert duplicate_entry(dir, "new/c.tar.gz")? == "new/c.tar copy 2.gz"
+        assert duplicate_entry(dir, "b/.env")? == "b/.env copy"
+        assert text_at("$dir/b/.env copy")? == "b"
+        // A name already taken is skipped, not written over.
+        put("$dir/new/c.tar copy 3.gz", "keep")?
+        assert duplicate_entry(dir, "new/c.tar.gz")? == "new/c.tar copy 4.gz"
+        assert text_at("$dir/new/c.tar copy 3.gz")? == "keep"
+        assert text_at("$dir/new/c.tar copy.gz")? == "c"
+    }
+}
+
+test "follows a case-only rename in Git" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("recase")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put("$dir/a.txt", "one\n")?
+        put("$dir/sub/b.txt", "one\n")?
+        put("$dir/sub/c.txt", "one\n")?
+        put("$dir/subway", "one\n")?
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["commit", "-qm", "all"])?
+        put("$dir/a.txt", "two\n")?
+        put("$dir/sub/new.txt", "new\n")?
+        let folds = is_there("$dir/A.txt")
+        if folds {
+            // The disk takes both names for one file, so moving is what tells Git.
+            move_entry(dir, "a.txt", "A.txt", true)?
+            move_entry(dir, "sub", "Sub", true)?
+        } else {
+            std.sys.Fs.rename("$dir/a.txt", "$dir/A.txt")?
+            recase(dir, "a.txt", "A.txt")?
+            std.sys.Fs.rename("$dir/sub", "$dir/Sub")?
+            recase(dir, "sub", "Sub")?
+        }
+        recase(dir, "sub/none", "sub/None")?
+        assert files(dir, true)? == ["A.txt", "Sub/b.txt", "Sub/c.txt", "Sub/new.txt", "subway"]
+        let changes = snapshot(dir, .Stages)?.changes
+        // What was not staged still isn't.
+        assert changes.any { c => c.path == "A.txt" && !c.staged && c.status is .Modified && c.old == "one\n" && c.new == "two\n" }
+        assert changes.any { c => c.path == "Sub/new.txt" && !c.staged && c.status is .Untracked }
+        let staged = changes.fold(0u64) { n, c => if c.staged { n + 1 } else { n } }
+        assert staged == 3
+        assert changes.all { c => !c.staged || c.old == c.new }
+    }
+}
+
+test "copies folders with links without overwriting or entering themselves" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("copies")?
+        defer remove_folder(dir)
+        let outside = "$dir/outside"
+        let open = "$dir/open"
+        let nested = "$open/sub"
+        put("$outside/a.txt", "new")?
+        put("$outside/d/b.txt", "b")?
+        std.sys.Fs.make_dir_all("$outside/d/empty")?
+        std.sys.Fs.make_dir_all(nested)?
+        put("$open/a.txt", "old")?
+        std.sys.Fs.symlink("b.txt", "$outside/d/link")?
+        std.sys.Fs.symlink("a.txt", "$outside/only")?
+        set_mode("$outside/d", "750")?
+        let both: Vec<str> = ["$outside/a.txt", "$outside/d"]
+
+        // What can't be copied doesn't keep the rest from it.
+        assert why(try copy_entries(open.clone(), both.clone(), "")) == "a.txt: it exists already"
+        assert text_at("$open/a.txt")? == "old"
+        assert text_at("$open/d/b.txt")? == "b"
+        assert is_there("$open/d/empty")
+        assert mode_of("$open/d")? == 0o750
+        assert std.sys.Fs.stat("$open/d/link")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$open/d/link")? == "b.txt"
+
+        copy_entries(open.clone(), both.clone(), "sub")?
+        assert text_at("$nested/a.txt")? == "new"
+        assert text_at("$nested/d/b.txt")? == "b"
+        assert is_there("$nested/d/empty")
+        assert mode_of("$nested/d")? == 0o750
+        assert std.sys.Fs.read_link("$nested/d/link")? == "b.txt"
+        assert text_at("$outside/a.txt")? == "new" && text_at("$outside/d/b.txt")? == "b"
+        copy_entries(open.clone(), ["$outside/only"], "sub")?
+        assert std.sys.Fs.stat("$nested/only")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$nested/only")? == "a.txt"
+
+        // Each name that is taken is told.
+        assert why(try copy_entries(open.clone(), both.clone(), "")) == "a.txt: it exists already\nd: it exists already"
+
+        // Nothing is copied into itself.
+        for (source, folder) in [(dir.clone(), ""), (open.clone(), "sub"), (nested.clone(), "sub")] {
+            let said = why(try copy_entries(open.clone(), [source.clone()], folder))
+            assert said.ends_with("into itself")
+        }
+        assert !is_there("$open/${folder_name(dir)}") && !is_there("$nested/open") && !is_there("$nested/sub")
+
+        // A folder that can't be copied whole leaves nothing behind.
+        let pipe = "$outside/d/pipe"
+        let made = run(std.sys.Command { args: [pipe.clone()], ..std.sys.command("/usr/bin/mkfifo") }, .None)?
+        assert made.ok()
+        std.sys.Fs.make_dir_all("$open/other")?
+        assert why(try copy_entries(open.clone(), ["$outside/d"], "other")).ends_with("it is no file or folder")
+        assert !is_there("$open/other/d")
+    }
+}
