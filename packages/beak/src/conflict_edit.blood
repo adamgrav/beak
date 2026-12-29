@@ -1,0 +1,144 @@
+/// The marker ranges of an open file and the controls that act on them.
+namespace beak
+
+pub const CONFLICT_H: f32 = 36.0
+
+pub struct ConflictCache {
+    all: Vec<Conflict> = []
+    markers: bool = false
+    rev: Option<u64> = .None
+}
+
+/// Stay out of ordinary files altogether. A file with example markers in a
+/// manual must never get the resolution controls.
+pub fn Buffer.fit_conflicts(mut b: Buffer, active: bool) {
+    if !active {
+        if b.conflict.rev is .Some(_) {
+            b.conflict = ConflictCache {}
+            b.view.fills.clear()
+        }
+        return
+    }
+    if b.conflict.rev == .Some(b.edit.rev()) { return }
+    b.conflict.rev = .Some(b.edit.rev())
+    let text = b.edit.text.all()
+    b.conflict.all = conflicts(text)
+    b.conflict.markers = !b.conflict.all.is_empty() || has_markers(text)
+    b.view.fills.clear()
+    for c in b.conflict.all {
+        b.view.fills.push(editor.LineFill { from: c.all.0, end: c.ours.1, color: kit.MODIFIED })
+        b.view.fills.push(editor.LineFill { from: c.theirs.0, end: c.all.1, color: kit.ADDED })
+    }
+}
+
+fn Buffer.current_conflict(b: Buffer) -> Option<u64> {
+    nearest_conflict(b.conflict.all, b.edit.text.line_of(b.edit.caret().focus))
+}
+
+fn Buffer.go_to_conflict(mut b: Buffer, line: u64) {
+    b.shown = .Source
+    let (at, _) = b.line(line + 1)
+    b.edit.set_caret(at)
+    b.focused = true
+    b.reveal_range(at, at)
+}
+
+/// Go round the ends of the file, starting at the caret rather than the
+/// conflict that happens to be nearest.
+fn Buffer.step_conflict(mut b: Buffer, forward: bool) -> bool {
+    let at = b.edit.text.line_of(b.edit.caret().focus)
+    let all = b.conflict.all
+    if all.is_empty() { return false }
+    let line = if forward { all[0].all.0 } else { all[all.len() - 1].all.0 }
+    for c in all {
+        if forward && c.all.0 > at { line = c.all.0; break }
+        if !forward && c.all.0 < at { line = c.all.0 }
+    }
+    b.go_to_conflict(line)
+    true
+}
+
+/// Include the newline of the last line, if any.
+priv fn Buffer.start_of(b: Buffer, i: u64) -> u64 { b.line(i + 1).0 }
+
+/// Replace just the marked lines as one undoable edit.
+fn Buffer.keep_side(mut b: Buffer, keep: Keep) -> bool {
+    if b.locked is .Some(_) { return false }
+    let .Some(i) = b.current_conflict() else { return false }
+    let c = b.conflict.all[i]
+    let line = c.all.0
+    let (from, to) = (b.start_of(line), b.start_of(c.all.1))
+    let with = ""
+    if keep != .Theirs { with.push(b.edit.text.slice(b.start_of(c.ours.0), b.start_of(c.ours.1))) }
+    if keep != .Ours { with.push(b.edit.text.slice(b.start_of(c.theirs.0), b.start_of(c.theirs.1))) }
+    b.edit.select(from, to)
+    b.edit.insert(with)
+    b.edit.set_caret(from)
+    b.fit_conflicts(true)
+    if nearest_conflict(b.conflict.all, line) is .Some(next) {
+        let start = b.conflict.all[next].all.0
+        b.go_to_conflict(start)
+    }
+    true
+}
+
+pub enum Resolve { Step { forward: bool }, Choose { keep: Keep }, Done }
+
+fn Window.is_conflict(s: Window, p: Pane) -> bool {
+    p.current() is .Some(b) && s.status(b.path) is .Some(.Conflicted)
+}
+
+fn Window.step_conflict(mut s: Window, forward: bool) -> bool {
+    if !s.is_conflict(s.pane) { return false }
+    let i = s.pane.active
+    s.pane.open[i].fit_conflicts(true)
+    s.pane.open[i].step_conflict(forward)
+}
+
+fn Window.resolve(mut s: Window, how: Resolve, mut tx: Tx) needs { Machine } {
+    if !s.is_conflict(s.pane) { return }
+    let i = s.pane.active
+    if s.pane.open[i].locked is .Some(_) { return }
+    s.pane.open[i].fit_conflicts(true)
+    match how {
+        .Step { forward } => { let _ = s.pane.open[i].step_conflict(forward) }
+        .Choose { keep } => if s.pane.open[i].keep_side(keep) {
+            s.typed(mut tx)
+            s.focus_editor(mut tx)
+        }
+        .Done => if !s.pane.open[i].conflict.markers {
+            let path = s.pane.open[i].path.clone()
+            s.save([path.clone()], false, .Run { op: .Stage { paths: [path] } }, mut tx)
+        }
+    }
+}
+
+priv fn resolve(how: Resolve) -> What { .Press { what: .Resolve { how: how.clone() } } }
+
+priv fn label_of(label: str, name: str, w: f32) -> str {
+    if name.is_empty() || w < 760.0 { label.clone() } else { "$label ($name)" }
+}
+
+fn Buffer.draw_conflicts(b: Buffer, mut v: ui.View<What>, w: f32) {
+    let all = b.conflict.all
+    let style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), bg: .Some(kit.rgb(kit.PANEL)), clip_children: true })
+    v.row("conflicts", ui.Box { w: .Fill, h: .Fixed(CONFLICT_H), gap: 6.0, align: .Center, style }) { mut v =>
+        let .Some(i) = b.current_conflict() else {
+            if b.conflict.markers {
+                words(mut v, "marker", "A marker is left that belongs to no whole conflict", kit.MUTED, kit.face(13.0))
+            } else {
+                words(mut v, "clear", "No conflicts left", kit.MUTED, kit.face(13.0))
+                v.space()
+                widgets.button(mut v, "done", "Mark as Resolved", .Submit, resolve(.Done))
+            }
+            return
+        }
+        words(mut v, "count", "Conflict ${i + 1} of ${all.len()}", kit.MUTED, kit.face(13.0))
+        widgets.icon_button(mut v, "previous", .ExpandUp, "Previous conflict", widgets.Face {}, resolve(.Step { forward: false }))
+        widgets.icon_button(mut v, "next", .Expand, "Next conflict", widgets.Face {}, resolve(.Step { forward: true }))
+        v.space()
+        widgets.button(mut v, "ours", label_of("Keep Ours", all[i].ours_label, w), .Neutral, resolve(.Choose { keep: .Ours }))
+        widgets.button(mut v, "theirs", label_of("Keep Theirs", all[i].theirs_label, w), .Neutral, resolve(.Choose { keep: .Theirs }))
+        widgets.button(mut v, "both", "Keep Both", .Neutral, resolve(.Choose { keep: .Both }))
+    }
+}
