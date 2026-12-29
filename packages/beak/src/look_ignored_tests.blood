@@ -1,0 +1,112 @@
+/// Files sidebar state after ignored-folder changes arrive while expansion is pending.
+namespace beak
+
+priv fn look_window(root: str, paths: Vec<str>, mut tx: Tx) -> Window needs { Machine } {
+    let s = Window.load(1, .Some(root.clone()), mut tx)
+    s.edits.git = true
+    s.folders = []
+    let _ = s.ignored.hold(repo.Paths { folders: ["out"] })
+    s.list_files(paths.clone())
+    s.explorer.set_open("out", true)
+    s
+}
+
+priv fn look_fresh(root: str, files: Vec<str>, ignored: repo.Paths) -> repo.Fresh<Diff> {
+    repo.Fresh {
+        snapshot: repo.Snapshot { root: root.clone(), git: true, name: "fixture" }
+        diffs: []
+        listing: repo.Listing { files: files.clone(), folders: [], ignored: ignored.clone() }
+        log: []
+    }
+}
+
+test "deleting in a pending ignored folder keeps the selected parent and ignores stale expansion" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("pending-delete", ["out/gone", "out/keep", "src/visible"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = look_window(root.clone(), ["src/visible"], mut tx)
+        s.look_ignored(mut tx)
+        let first = s.ignored.serial
+        s.replied(.LookIn, .Expanded { serial: first, paths: repo.Paths { files: ["out/gone", "out/keep"] } }, mut tx)
+        s.open("out/gone", .None, true, mut tx)
+        s.reveal("out")
+        assert s.chosen_entry() == .Some("out")
+        s.look_ignored(mut tx)
+        let pending = s.ignored.serial
+        s.on_deed(.Trash, "out/gone", mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Trash { .. } } }
+        let _ = try std.sys.Fs.remove("$root/out/gone")
+        let fresh = look_fresh(root.clone(), ["src/visible"], repo.Paths { folders: ["out"] })
+        s.answered(.Fresh { fresh }, mut tx)
+        s.answered(.Done { op: .Trash { paths: ["out/gone"] }, failed: .None }, mut tx)
+        let current = s.ignored.serial
+        assert current > pending && !s.has("out/gone")
+        s.replied(.LookIn, .Expanded { serial: current, paths: repo.Paths { files: ["out/keep"] } }, mut tx)
+        s.replied(.LookIn, .Expanded { serial: pending, paths: repo.Paths { files: ["out/gone", "out/keep"] } }, mut tx)
+        assert s.ignored.inside.files == ["out/keep"] && !s.explorer.contains("out/gone")
+        assert s.explorer.contains("out/keep") && s.chosen_entry() == .Some("out")
+    }
+}
+
+test "moving a dirty file out of an ignored folder while pending keeps its draft and takes the fresh listing" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("pending-out", ["out/keep", "out/note", "src/visible"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = look_window(root.clone(), ["src/visible"], mut tx)
+        s.look_ignored(mut tx)
+        let first = s.ignored.serial
+        s.replied(.LookIn, .Expanded { serial: first, paths: repo.Paths { files: ["out/keep", "out/note"] } }, mut tx)
+        s.open("out/note", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.look_ignored(mut tx)
+        let old = s.ignored.serial
+        s.move_into("out/note", "", mut tx)
+        assert s.pane.open[0].path == "note" && s.edits.draft("note") == .Some("draft out/note")
+        let moved = s.ignored.serial
+        assert moved > old
+        let fresh = look_fresh(root.clone(), ["note", "src/visible"], repo.Paths { folders: ["out"] })
+        s.answered(.Fresh { fresh }, mut tx)
+        let current = s.ignored.serial
+        assert current > moved && !s.ignored.holds("note") && s.lists("note")
+        s.replied(.LookIn, .Expanded { serial: current, paths: repo.Paths { files: ["out/keep"] } }, mut tx)
+        s.replied(.LookIn, .Expanded { serial: moved, paths: repo.Paths { files: ["out/keep", "note"] } }, mut tx)
+        assert s.ignored.inside.files == ["out/keep"] && !s.explorer.contains("out/note")
+        assert s.explorer.contains("note") && s.chosen_entry() == .Some("note")
+        assert !s.has("out/note") && s.edits.draft("note") == .Some("draft out/note")
+    }
+}
+
+test "moving a dirty file into an ignored folder lets the newest reveal win after a fresh listing" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("pending-in", ["note", "out/keep", "src/visible"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = look_window(root.clone(), ["note", "src/visible"], mut tx)
+        s.open("note", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.look_ignored(mut tx)
+        let old = s.ignored.serial
+        s.move_into("note", "out", mut tx)
+        assert s.pane.open[0].path == "out/note" && s.edits.draft("out/note") == .Some("draft note")
+        let moved = s.ignored.serial
+        assert moved > old
+        s.show_entry("out/keep", false, mut tx)
+        let newest = s.ignored.serial
+        assert newest > moved && s.ignored.reveal == .Some("out/keep")
+        let fresh = look_fresh(root.clone(), ["src/visible"], repo.Paths { folders: ["out"] })
+        s.answered(.Fresh { fresh }, mut tx)
+        let current = s.ignored.serial
+        assert current > newest && s.ignored.reveal == .Some("out/keep")
+        s.replied(.LookIn, .Expanded { serial: old, paths: repo.Paths { files: ["out/stale"] } }, mut tx)
+        s.replied(.LookIn, .Expanded { serial: moved, paths: repo.Paths { files: ["out/note"] } }, mut tx)
+        s.replied(.LookIn, .Expanded { serial: newest, paths: repo.Paths { files: ["out/note"] } }, mut tx)
+        s.replied(.LookIn, .Expanded { serial: current, paths: repo.Paths { files: ["out/keep", "out/note"] } }, mut tx)
+        assert s.ignored.inside.files == ["out/keep", "out/note"] && s.ignored.reveal is .None
+        assert !s.explorer.contains("out/stale") && s.chosen_entry() == .Some("out/keep")
+        assert s.has("out/note") && s.edits.draft("out/note") == .Some("draft note")
+    }
+}

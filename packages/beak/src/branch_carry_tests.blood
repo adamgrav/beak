@@ -1,0 +1,130 @@
+/// Worktree changes keep each worktree's message, split tabs and drafts, and survive quitting.
+namespace beak
+
+test "repeated worktree switches restore split tabs and commit messages" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("carry-home", ["a", "b", "c"])
+        let away = folder("carry-away", ["a", "b", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(away) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.open("b", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("b", first, .Side { right: true }, false, mut tx)
+        s.pane.open[0].edit.set_caret(1)
+        s.beside[0].open[0].edit.set_caret(1)
+        s.source.message.set("home message")
+        let base = repo.Branch { name: "main", remote: .None, current: false, time: 0 }
+        s.compared_with = .Some(base.clone())
+        s.go_to_worktree(away.clone(), false, mut tx)
+        assert s.edits.root == away && s.source.typed().is_empty()
+        assert s.compared_with == .Some(base) && s.compare_wish is .Some(.List)
+        assert tx.wishes.any { w => w is .Ask { question: .Compare { root, .. } } && root == away }
+        assert s.pane.open.len() == 1 && s.pane.open[0].path == "b"
+        assert s.beside.len() == 1 && s.beside[0].open.len() == 1 && s.beside[0].open[0].path == "a"
+        s.open("c", .None, true, mut tx)
+        s.source.message.set("away message")
+        s.go_to_worktree(home.clone(), false, mut tx)
+        assert s.edits.root == home && s.source.typed() == "home message"
+        assert s.pane.open.len() == 1 && s.pane.open[0].path == "b" && s.pane.open[0].edit.caret().focus == 1
+        assert s.beside.len() == 1 && s.beside[0].open[0].path == "a" && s.beside[0].open[0].edit.caret().focus == 1
+        assert s.aside.len() == 1 && s.aside[0].root == away && s.aside[0].message == "away message"
+        assert tx.wishes.any { w => w is .Ask { question: .Compare { root, .. } } && root == home }
+        s.go_to_worktree(away, false, mut tx)
+        assert s.source.typed() == "away message" && s.pane.active == 1
+        assert s.pane.open.len() == 2 && s.pane.open[1].path == "c"
+        assert s.aside.len() == 1 && s.aside[0].root == home && s.aside[0].message == "home message"
+    }
+}
+
+test "quitting and reopening keeps the active worktree and aside messages" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("carry-quit-home", ["a", "b"])
+        let away = folder("carry-quit-away", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(away) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.open("b", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("b", first, .Side { right: true }, false, mut tx)
+        s.source.message.set("home message")
+        s.go_to_worktree(away.clone(), false, mut tx)
+        s.source.message.set("away message")
+
+        let json = std.json.encode(s.as_kept())
+        let saved = std.json.decode<repo.Kept>(json) ?? repo.Kept {}
+        let there = Window.load(2, .Some(away.clone()), mut tx)
+        there.bring_back(saved, mut tx)
+        assert there.edits.root == away && there.source.typed() == "away message"
+        assert there.pane.open.len() == 1 && there.pane.open[0].path == "b"
+        assert there.beside.len() == 1 && there.beside[0].open.len() == 1 && there.beside[0].open[0].path == "a"
+        assert there.aside.len() == 1 && there.aside[0].root == home && there.aside[0].message == "home message"
+
+        there.go_to_worktree(home, false, mut tx)
+        assert there.source.typed() == "home message"
+        assert there.pane.open.len() == 1 && there.pane.open[0].path == "b"
+        assert there.beside.len() == 1 && there.beside[0].open[0].path == "a"
+        assert there.aside.len() == 1 && there.aside[0].root == away && there.aside[0].message == "away message"
+    }
+}
+
+test "a worktree not seen before opens the split files with a fresh message" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("carry-new-home", ["a", "b"])
+        let fresh = folder("carry-new-fresh", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(fresh) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.open("b", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("b", first, .Side { right: true }, false, mut tx)
+        s.sidebar = 260.0
+        s.source.message.set("only in home")
+        assert s.aside.is_empty()
+
+        s.go_to_worktree(fresh.clone(), false, mut tx)
+        assert s.edits.root == fresh && s.source.typed().is_empty() && s.sidebar == 260.0
+        assert s.pane.open.len() == 1 && s.pane.open[0].path == "b"
+        assert s.beside.len() == 1 && s.beside[0].open.len() == 1 && s.beside[0].open[0].path == "a"
+        assert s.aside.len() == 1 && s.aside[0].root == home && s.aside[0].message == "only in home"
+        s.go_to_worktree(home.clone(), false, mut tx)
+        assert s.source.typed() == "only in home"
+        s.go_to_worktree(fresh, false, mut tx)
+        assert s.source.typed().is_empty() && s.aside.len() == 1 && s.aside[0].root == home
+    }
+}
+
+test "cancelling a worktree switch keeps drafts, split tabs and messages" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("carry-cancel-home", ["a", "b"])
+        let away = folder("carry-cancel-away", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(away) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.open("b", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("b", first, .Side { right: true }, false, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.source.message.set("home message")
+        let before = s.as_kept()
+
+        s.go_to_worktree(away.clone(), false, mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .Worktree { path }, .. }) && path == away
+        s.answer(.Cancel, mut tx)
+        assert s.edits.root == home && s.aside.is_empty() && s.as_kept() == before
+        s.go_to_worktree(away.clone(), false, mut tx)
+        s.answer(.Cancel, mut tx)
+        assert s.as_kept() == before
+        s.go_to_worktree(away.clone(), false, mut tx)
+        s.answer(.Discard, mut tx)
+        assert s.edits.root == away && s.edits.unsaved().is_empty() && s.source.typed().is_empty()
+        assert s.pane.open.len() == 1 && s.pane.open[0].path == "b" && s.pane.open[0].edit.text.all() == "b"
+        assert s.beside.len() == 1 && s.beside[0].open[0].path == "a"
+        assert s.aside.len() == 1 && s.aside[0].root == home && s.aside[0].message == "home message"
+    }
+}

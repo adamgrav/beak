@@ -1,0 +1,115 @@
+namespace terminal.tests
+
+fn state_picture(columns: u64, lines: u64, text: str) -> terminal.Picture {
+    let s = terminal.Screen.new(terminal.Size { columns, lines })
+    s.feed(text, 0, mut terminal.Outcome {})
+    let _ = s.refresh(0)
+    s.picture
+}
+
+fn state_shown(s: terminal.Screen) -> str {
+    let out = ""
+    for i in 0..s.size.lines {
+        if i > 0 { out.push("/") }
+        out.push(s.t.row_text(i))
+    }
+    out
+}
+
+test "nested attributes keep unrelated styles across selective resets" {
+    let p = state_picture(8, 1, "\x1b[?25l\x1b[1;3;4;9;31;48;2;1;2;3mA\x1b[22;24mB\x1b[23;29;39;49mC\x1b[0;7;32;44mD\x1b[0;7;8;31;44mE")
+    let runs = p.lines[0].runs
+    assert runs.len() == 5
+    assert runs[0].look == terminal.Look { color: 0xff2e3f, bold: true, italic: true, underline: true, strike: true }
+    assert runs[1].look == terminal.Look { color: 0xff2e3f, italic: true, strike: true }
+    assert runs[2].look == terminal.Look {}
+    assert runs[3].look == terminal.Look { color: 0x009fff }
+    assert runs[4].look == terminal.Look { color: 0xff2e3f }
+    assert p.lines[0].fills == [
+        terminal.Fill { column: 0, end: 2, color: 0x010203 },
+        terminal.Fill { column: 3, end: 4, color: 0x0dbe4e },
+        terminal.Fill { column: 4, end: 5, color: 0xff2e3f },
+    ]
+}
+
+test "paste modes stay with each tab across closing and reuse" {
+    let p = terminal.Panel {}
+    p.fit(640.0, 420.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    p.started(1, "zsh")
+    let _ = p.take_asks()
+    p.feed(1, "\x1b[?2004halpha", 0)
+    p.add()
+    p.started(2, "sh")
+    let _ = p.take_asks()
+    p.feed(2, "beta", 0)
+    assert p.titles() == ["zsh", "sh"] && p.shown() == 1
+    p.paste("a\r\nb\n\x03c\x1b")
+    assert p.take_asks() == [terminal.Ask.Shell { id: 2, order: .Send { bytes: "a\rb\r\x03c\x1b" } }]
+    p.handle(.Use { at: 0 })
+    let _ = p.take_asks()
+    p.paste("a\r\nb\n\x03c\x1b")
+    assert p.take_asks() == [terminal.Ask.Shell { id: 1, order: .Send { bytes: "\x1b[200~a\r\nb\nc\x1b[201~" } }]
+    p.close(0)
+    assert p.take_asks() == [terminal.Ask.Shell { id: 1, order: .End }]
+    assert p.open && p.shown() == 0 && p.titles() == ["sh"]
+    p.feed(1, "\x07", 0)
+    assert !p.rang(0)
+    p.close(0)
+    assert !p.open && p.titles().len() == 0
+    assert p.take_asks() == [terminal.Ask.Shell { id: 2, order: .End }]
+    p.feed(2, "\x07", 0)
+    p.add()
+    p.started(3, "fish")
+    let _ = p.take_asks()
+    assert p.open && p.titles() == ["fish"] && p.shown() == 0
+    assert p.text().replace("\n", "").is_empty()
+    p.paste("x\ny")
+    assert p.take_asks() == [terminal.Ask.Shell { id: 3, order: .Send { bytes: "x\ry" } }]
+}
+
+test "cursor width and visibility follow cells and scrolling" {
+    let s = terminal.Screen.new(terminal.Size { columns: 4, lines: 2 })
+    let out = terminal.Outcome {}
+    s.feed("\x1b[?25la漢\x1b[2D", 0, mut out)
+    s.set_solid(true)
+    let _ = s.refresh(0)
+    assert s.picture.caret == .Some(terminal.Caret { line: 0, column: 1, width: 2, shape: .Block, shown: false })
+    assert s.picture.lines[0].fills.is_empty()
+    assert s.picture.lines[0].runs[1].look.color == terminal.FOREGROUND
+    s.feed("\x1b[?25h", 0, mut out)
+    let _ = s.refresh(0)
+    assert s.picture.caret == .Some(terminal.Caret { line: 0, column: 1, width: 2, shape: .Block, shown: true })
+    assert s.picture.lines[0].fills == [terminal.Fill { column: 1, end: 3, color: terminal.FOREGROUND }]
+    assert s.picture.lines[0].runs[1].look.color == kit.PANEL
+
+    let t = terminal.Screen.new(terminal.Size { columns: 4, lines: 2 })
+    t.feed("aa\r\nbb\r\ncc", 0, mut out)
+    let _ = t.refresh(0)
+    assert t.picture.caret == .Some(terminal.Caret { line: 1, column: 2, width: 1, shape: .Hollow, shown: true })
+    t.scroll(1)
+    let _ = t.refresh(0)
+    assert t.picture.caret is .None
+    t.scroll_down()
+    let _ = t.refresh(0)
+    assert t.picture.caret == .Some(terminal.Caret { line: 1, column: 2, width: 1, shape: .Hollow, shown: true })
+}
+
+test "resize keeps scrollback and clamps a scrolled viewport" {
+    let s = terminal.Screen.new(terminal.Size { columns: 6, lines: 3 })
+    let out = terminal.Outcome {}
+    s.feed("11111\r\n22222\r\n33333\r\n44444\r\n55555", 0, mut out)
+    s.scroll(2)
+    let _ = s.refresh(0)
+    assert s.scrolled() == 2 && state_shown(s) == "11111/22222/33333"
+    s.resize(terminal.Size { columns: 6, lines: 5 })
+    let _ = s.refresh(0)
+    assert s.scrolled() == 0 && s.t.scrollback_len() == 0
+    assert state_shown(s) == "11111/22222/33333/44444/55555"
+    assert s.picture.caret == .Some(terminal.Caret { line: 4, column: 5, width: 1, shape: .Hollow, shown: true })
+    s.resize(terminal.Size { columns: 6, lines: 3 })
+    let _ = s.refresh(0)
+    assert s.t.scrollback_len() == 2 && s.scrolled() == 0
+    assert state_shown(s) == "33333/44444/55555"
+    assert s.picture.caret == .Some(terminal.Caret { line: 2, column: 5, width: 1, shape: .Hollow, shown: true })
+}
