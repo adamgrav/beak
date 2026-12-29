@@ -1,0 +1,100 @@
+/// Keeping and bringing back windows, Markdown page scroll and source scroll apart.
+namespace beak
+
+priv fn scroll_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = folder("keeping-$name", [])
+    let md = "# Notes\n\n"
+    for i in 0..40u64 { md.push("Paragraph $i of the page.\n\n") }
+    let _ = try std.sys.Fs.write_atomic("$root/notes.md", md)
+    let _ = try std.sys.Fs.write_atomic("$root/other.md", "other\n\n${md}")
+    let _ = try std.sys.Fs.write_atomic("$root/code.rs", "fn main() {}\n")
+    std.sys.Fs.resolve(root) ?? root
+}
+
+test "keeps Markdown page scroll and source scroll apart across a split" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("split")
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.open("other.md", .None, true, mut tx)
+
+        // notes.md has unsaved text, and both scrolls are kept apart.
+        s.activate(0)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.pane.open[0].page.page.scroll.y = 321.5
+        s.pane.open[0].view.scroll.x = 7.0
+        s.pane.open[0].view.scroll.y = 89.0
+        s.pane.open[2].page.page.scroll.y = 77.5
+
+        // code.rs moves to the right, leaving notes.md and other.md in order on the left.
+        let first = s.pane.id
+        s.send_tab("code.rs", first, .Side { right: true }, false, mut tx)
+        let code = s.pane.active
+        s.pane.open[code].view.scroll.x = 2.0
+        s.pane.open[code].view.scroll.y = 42.5
+        let kept = s.as_kept()
+
+        assert kept.tabs.len() == 1 && kept.tabs[0].path == "code.rs"
+        assert kept.tabs[0].scroll == repo.pair(2.0, 42.5)
+        assert kept.active == 0
+        let .Some(side) = kept.beside.clone() else { assert false; return }
+        assert side.tabs.len() == 2 && side.tabs[0].path == "notes.md" && side.tabs[1].path == "other.md"
+        assert side.tabs[0].page_scroll == 321.5
+        assert side.tabs[0].scroll == repo.pair(7.0, 89.0)
+        assert side.tabs[1].page_scroll == 77.5
+        assert side.active == 0 && !side.right
+        assert kept.drafts.any({ d => d.path == "notes.md" && d.text.starts_with("draft ") })
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.pane.open.len() == 1 && there.pane.open[0].path == "code.rs"
+        assert there.pane.open[0].view.scroll.x == 2.0 && there.pane.open[0].view.scroll.y == 42.5
+        assert there.pane.active == 0 && there.right
+        assert there.beside.len() == 1
+        let left = there.beside[0]
+        assert left.open.len() == 2 && left.open[0].path == "notes.md" && left.open[1].path == "other.md"
+        assert left.active == 0
+        assert left.open[0].page.page.scroll.y == 321.5
+        assert left.open[0].view.scroll.x == 7.0 && left.open[0].view.scroll.y == 89.0
+        assert left.open[1].page.page.scroll.y == 77.5
+        assert left.open[0].edit.text.all().starts_with("draft ")
+        assert (there.edits.draft("notes.md") ?? "").starts_with("draft ")
+        assert there.as_kept() == kept
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "keeps the active Markdown tab and its scroll when an earlier file is gone" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("active")
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("other.md", .None, true, mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.activate(1)
+        s.pane.open[1].page.page.scroll.y = 211.0
+        s.pane.open[1].view.scroll.y = 19.0
+        s.pane.open[2].view.scroll.y = 33.0
+        let kept = s.as_kept()
+        assert kept.active == 1
+
+        let _ = try std.sys.Fs.remove("$root/other.md")
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept, mut tx)
+        assert there.pane.open.len() == 2
+        assert there.pane.open[0].path == "notes.md" && there.pane.open[1].path == "code.rs"
+        assert there.pane.active == 0
+        assert there.pane.open[0].page.page.scroll.y == 211.0
+        assert there.pane.open[0].view.scroll.y == 19.0
+        assert there.pane.open[1].view.scroll.y == 33.0
+        there.w = 800.0
+        there.h = 400.0
+        there.fit()
+        assert there.pane.open[0].page.page.scroll.y == 211.0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
