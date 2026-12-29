@@ -23,10 +23,15 @@ fn is_rtl(c: u32) -> bool { c >= 0x590 && c <= 0x8ff || c >= 0xfb1d && c <= 0xfd
 priv fn is_joined(c: u32) -> bool { is_rtl(c) || c >= 0x900 && c <= 0xdff || c >= 0x1000 && c <= 0x109f || c >= 0x1780 && c <= 0x17ff }
 fn is_wide(c: u32) -> bool { c >= 0x3041 && c <= 0x3096 || c >= 0x30a0 && c <= 0x30ff || c >= 0x3400 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7a3 }
 
-/// Where the plain characters from `at` on end.
+/// Plain characters are taken in runs no longer than this, so that a long line is not gone over
+/// again when only part of it is asked for.
+priv const PLAIN: u64 = 512
+
+/// Where the plain characters from `at` on end, up to the length of a run.
 priv fn plain_end(b: [u8], at: u64) -> u64 {
+    let stop = std.num.min(b.len, at.saturating_add(PLAIN))
     let i = at
-    while i < b.len && b[i] < 128 && b[i] != 9 { i += 1 }
+    while i < stop && b[i] < 128 && b[i] != 9 { i += 1 }
     // The last may carry a mark that stands over it.
     if i < b.len && b[i] >= 128 && i > at { i - 1 } else { i }
 }
@@ -73,6 +78,7 @@ pub fn Grid.stretch(g: Grid, s: str, at: u64, col: f32) -> Stretch requires at <
 /// In which column byte `at` of a line is. Where the direction turns, that is the side on which the
 /// character after it starts.
 pub fn Grid.column(g: Grid, s: str, at: u64) -> f32 {
+    if at == 0 && !starts_rtl(s) { return 0.0 }
     let col: f32 = 0.0
     let i: u64 = 0
     while i < s.len && i <= at {
@@ -101,12 +107,13 @@ fn Grid.within(g: Grid, s: str, t: Stretch, at: u64) -> f32 {
 
 /// How wide the letters of a joined stretch are up to `at` and all together, each by itself.
 priv fn Grid.share(g: Grid, s: str, t: Stretch, at: u64) -> (f32, f32) {
+    let font = g.code.font()
     let before: f32 = 0.0
     let all: f32 = 0.0
     let i = t.from
     while i < t.to {
         let next = std.num.min(std.text.next_grapheme(s, i), t.to)
-        let w = g.ruler.known(s[i..next], g.code.font())
+        let w = g.ruler.known(s[i..next], font)
         if i < at { before += w }
         all += w
         i = next
@@ -145,15 +152,30 @@ priv fn Grid.nearest(g: Grid, s: str, t: Stretch, col: f32) -> u64 {
         let many = ((col - t.col) / (t.wide / ((t.to - t.from) / each).to_f32())).round().to_u64()
         return std.num.min(t.from + many * each, t.to)
     }
-    loop {
-        let d = (g.within_or_end(s, t, i) - col).abs()
-        if d < far {
-            far = d
-            best = i
+    // The letters of a joined stretch are measured once, not from its start for every one.
+    if t.cells is .Joined(rtl) {
+        let all = g.share(s, t, t.from).1
+        let font = g.code.font()
+        let before: f32 = 0.0
+        loop {
+            let here = if i >= t.to {
+                if rtl { t.col } else { t.col + t.wide }
+            } else {
+                let part = before / all * t.wide
+                if rtl { t.col + t.wide - part } else { t.col + part }
+            }
+            let d = (here - col).abs()
+            if d < far {
+                far = d
+                best = i
+            }
+            if i >= t.to { return best }
+            let next = std.num.min(std.text.next_grapheme(s, i), t.to)
+            before += g.ruler.known(s[i..next], font)
+            i = next
         }
-        if i >= t.to { return best }
-        i = std.num.min(std.text.next_grapheme(s, i), t.to)
     }
+    best
 }
 
 fn Grid.within_or_end(g: Grid, s: str, t: Stretch, at: u64) -> f32 {
