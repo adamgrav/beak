@@ -1,0 +1,54 @@
+/// The folders that one repository is checked out in.
+namespace repo
+
+/// A folder that a repository is checked out in.
+@derive(Eq, Show)
+pub struct Worktree {
+    pub path: str
+    /// The branch, or none on no branch.
+    pub branch: Option<str>
+    /// Whether it is the one that was asked about.
+    pub current: bool
+}
+
+/// The worktrees of the repository at `root` that are still there, the main one first.
+pub fn worktrees(root: str) -> Vec<Worktree> needs { std.sys.Fs, std.sys.Process, Shell } fails { Fault } {
+    // NUL ends every line, so a folder or branch with a line break stays one field.
+    let out = lossy(output(root, ["worktree", "list", "--porcelain", "-z"])?)
+    let here = io(try std.sys.Fs.resolve(root))?
+    parse_worktrees(out, here)
+}
+
+priv fn parse_worktrees(out: str, here: str) -> Vec<Worktree> needs { std.sys.Fs } {
+    let all: Vec<Worktree> = Vec.new()
+    let fields = std.text.split(out, "\0")
+    let i: u64 = 0
+    while i < fields.len() {
+        let first = fields[i]
+        i += 1
+        if first.is_empty() { continue }
+        let .Some(raw) = after(first, "worktree ") else { continue }
+        let branch: Option<str> = .None
+        let bare = false
+        let prunable = false
+        while i < fields.len() {
+            let line = fields[i]
+            i += 1
+            if line.is_empty() { break }
+            if line == "bare" {
+                bare = true
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                prunable = true
+            } else if after(line, "branch refs/heads/") is .Some(name) {
+                branch = .Some(name)
+            }
+        }
+        if bare || prunable { continue }
+        let .Ok(path) = (try std.sys.Fs.resolve(raw)) else { continue }
+        // Git goes on listing one whose folder was deleted.
+        if !is_folder(path) { continue }
+        let current = path == here
+        all.push(Worktree { path, branch, current })
+    }
+    all
+}

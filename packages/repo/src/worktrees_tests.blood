@@ -1,0 +1,67 @@
+namespace repo
+
+test "reads worktree porcelain records with unusual names and flags" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let root = temp_folder("worktrees-parse")?
+        defer remove_folder(root)
+        let base = io(try std.sys.Fs.resolve(root))?
+        let main = "$base/main"
+        let linked = "$base/linked\nname with space"
+        let loose = "$base/detached"
+        let bare = "$base/bare"
+        let broken = "$base/broken"
+        for path in [main.clone(), linked.clone(), loose.clone(), bare.clone(), broken.clone()] {
+            io(try std.sys.Fs.make_dir_all(path))?
+        }
+        let gone = "$base/gone"
+        let out = "worktree $main\0HEAD 1\0branch refs/heads/main\0\0worktree $linked\0HEAD 2\0branch refs/heads/ai/linked\0\0worktree $loose\0HEAD 3\0detached\0locked reason with spaces\0\0worktree $gone\0HEAD 4\0detached\0\0worktree $bare\0bare\0\0worktree $broken\0HEAD 5\0detached\0prunable gitdir file points to non-existent location\0\0"
+        let all = parse_worktrees(out, main.clone())
+        assert all == [
+            Worktree { path: main.clone(), branch: .Some("main"), current: true },
+            Worktree { path: linked.clone(), branch: .Some("ai/linked"), current: false },
+            Worktree { path: loose.clone(), branch: .None, current: false },
+        ]
+    }
+}
+
+test "lists the worktrees that are there and glances at them" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let root = temp_folder("worktrees")?
+        defer remove_folder(root)
+        let base = io(try std.sys.Fs.resolve(root))?
+        let main = "$base/main"
+        let linked = "$base/linked one"
+        let loose = "$base/loose"
+        let gone = "$base/gone"
+        io(try std.sys.Fs.make_dir_all(main))?
+        git_run(main, ["init", "-q", "-b", "main"])?
+        git_run(main, ["config", "commit.gpgsign", "false"])?
+        put("$main/a", "a\n")?
+        git_run(main, ["add", "a"])?
+        git_run(main, ["commit", "-qm", "start"])?
+        git_run(main, ["worktree", "add", "-q", "-b", "ai/linked", linked.clone()])?
+        git_run(main, ["worktree", "add", "-q", "--detach", loose.clone()])?
+        git_run(main, ["worktree", "add", "-q", "-b", "gone", gone.clone()])?
+        remove_folder(gone)
+        put("$linked/a", "b\n")?
+        put("$linked/new", "")?
+
+        let all = worktrees(linked)?
+        assert all.len() == 3
+        assert all[0] == Worktree { path: main.clone(), branch: .Some("main"), current: false }
+        let rest: Vec<(str, Option<str>, bool)> = Vec.new()
+        for i in 1..all.len() {
+            rest.push((all[i].path.clone(), all[i].branch.clone(), all[i].current))
+        }
+        rest.sort_by { a, b => a.0.cmp(b.0) }
+        assert rest == [
+            (linked.clone(), .Some("ai/linked"), true),
+            (loose.clone(), .None, false),
+        ]
+
+        assert glance(linked)?.changes == 2
+        assert glance(loose)?.branch is .None
+    }
+}
