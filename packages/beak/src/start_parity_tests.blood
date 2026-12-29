@@ -1,0 +1,324 @@
+/// The folders, recent choices and actions of a blank window.
+namespace beak
+
+priv fn start_parity_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { repo.Fault } {
+    let base = std.sys.Fs.resolve(std.sys.Env.var("TMPDIR") ?? "/tmp") ?? fail repo.Fault.new("No temporary folder")
+    let tag = ""
+    for b in std.sys.Random.bytes(12) ?? fail repo.Fault.new("No random bytes") { tag.push_hex_u64(b.to_u64(), 2) }
+    let path = "$base/beak-$name-$tag"
+    if (try std.sys.Fs.make_dir_all(path)) is .Err(_) { fail repo.Fault.new("Cannot create the test folder") }
+    path
+}
+
+priv fn start_parity_remove(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn start_parity_blank() -> Window {
+    Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {}, dirs: Dirs {} }
+}
+
+test "start lists pinned before recent without duplicates and only eight recent" {
+    provide { std.sys.Host } {
+        let s = Start.new()
+        let recent: Vec<str> = []
+        for i in 0..10u64 { recent.push("/x/r$i") }
+        s.folders = repo.Folders { pinned: ["/x/r1", "/x/pin"].to_vec(), recent: recent }
+        let lines = s.lines_for(.None)
+        assert lines.len() == 10
+        assert lines[0].group == "Pinned" && lines[0].path == "/x/r1" && lines[0].name == "/x/r1"
+        assert lines[1].group == "Pinned" && lines[1].path == "/x/pin"
+        // A pinned path is not repeated among the recent, and only eight recent show.
+        assert lines[2].group == "Recent" && lines[2].path == "/x/r0"
+        assert lines[9].path == "/x/r8"
+        assert !lines.any({ l => l.group == "Recent" && l.path == "/x/r1" })
+        assert !lines.any({ l => l.path == "/x/r9" })
+
+        // Opening one puts it first once.
+        s.folders.opened("/x/r5")
+        let again = s.lines_for(.None)
+        assert again[2].path == "/x/r5" && again[3].path == "/x/r0"
+        assert again.find_index({ l => l.path == "/x/r5" }) is .Some(2)
+    }
+}
+
+test "start filters short paths by name and normalizes typed folders" {
+    provide { std.sys.Host } {
+        let base = start_parity_folder("start-paths")?
+        defer { start_parity_remove(base) }
+        let _ = try std.sys.Fs.make_dir_all("$base/work/a")
+        let _ = try std.sys.Fs.make_dir_all("$base/work/b")
+        let _ = try std.sys.Fs.make_dir_all("$base/work/d")
+        let home: Option<str> = .Some(base.clone())
+        let s = Start.new()
+        s.folders = repo.Folders { pinned: ["$base/work/a"].to_vec(), recent: ["$base/work/b"].to_vec() }
+        s.nearby = ["$base/work/c"].to_vec()
+        let lines = s.lines_for(home)
+        assert lines.len() == 2
+        assert lines[0].group == "Pinned" && lines[0].name == "~/work/a" && lines[0].path == "$base/work/a"
+        assert lines[1].group == "Recent" && lines[1].name == "~/work/b"
+
+        // Whitespace counts as nothing typed.
+        s.field.set("   ")
+        assert s.lines_for(home).len() == 2
+
+        // Letters only in the folder part do not match without a slash.
+        s.field.set("wb")
+        assert s.lines_for(home).len() == 0
+
+        // With a slash the folder part may match, and the slash separates groups.
+        s.field.set("work/b")
+        let found = s.lines_for(home)
+        assert found.len() == 1 && found[0].group == "Opened before" && found[0].path == "$base/work/b"
+
+        // A typed folder that is already known is not added again.
+        s.field.set("~/work/b")
+        let known = s.lines_for(home)
+        assert known.len() == 1 && known[0].group == "Opened before" && known[0].path == "$base/work/b"
+
+        // A new typed folder is normalized and leads the list as its own group.
+        s.field.set("~/work//d/")
+        let fresh = s.lines_for(home)
+        assert fresh.len() == 1 && fresh[0].group == "Folder"
+        assert fresh[0].path == "$base/work/d" && fresh[0].name == "~/work/d"
+
+        // The root folder is a path of its own too.
+        let root = Start.new()
+        root.field.set("  /  ")
+        let only = root.lines_for(home)
+        assert only.len() == 1 && only[0].group == "Folder" && only[0].path == "/" && only[0].name == "/"
+    }
+}
+
+test "start keyboard wraps selection and Escape clears the filter and scroll" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = start_parity_blank()
+        s.start.folders = repo.Folders {
+            pinned: ["/x/a", "/x/b"].to_vec()
+            recent: ["/x/c"].to_vec()
+        }
+        s.list_folders(true)
+        assert s.start.lines.len() == 3 && s.start.at == 0
+        let tx = Tx {}
+        assert s.start_key(.Up, ui.Mods {}, mut tx)
+        assert s.start.at == 2
+        assert s.start_key(.Down, ui.Mods {}, mut tx)
+        assert s.start.at == 0
+        let shift = ui.Mods { shift: true }
+        assert !s.start_key(.Down, shift, mut tx)
+        assert s.start.at == 0
+
+        // Typing resets the selection and scroll; Escape clears it and shows the whole list again.
+        s.start.field.set("x/")
+        s.list_folders(true)
+        assert s.start.lines.len() == 3 && s.start.at == 0
+        s.start.at = 2
+        s.start.list.scroll.h = 44.0
+        s.start.list.scroll.full_h = 200.0
+        s.start.list.scroll.y = 12.0
+        assert s.start_key(.Escape, ui.Mods {}, mut tx)
+        assert s.start.field.text().is_empty() && s.start.field.page.focused
+        assert s.start.lines.len() == 3 && s.start.at == 0 && s.start.list.scroll.y == 0.0
+
+        // Escape with nothing typed is left to the rest of the window.
+        assert !s.start_key(.Escape, ui.Mods {}, mut tx)
+    }
+}
+
+test "start clamps the selection when a filter or pin change shortens the list" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = start_parity_blank()
+        s.start.folders = repo.Folders {
+            pinned: ["/x/a", "/x/b"].to_vec()
+            recent: ["/x/c", "/x/d"].to_vec()
+        }
+        s.list_folders(false)
+        assert s.start.lines.len() == 4 && s.start.list.gaps.len() == 2
+        assert s.start.list.gaps[0].0 == 0 && s.start.list.gaps[1].0 == 2
+        s.start.at = 3
+
+        s.start.field.set("c")
+        s.list_folders(true)
+        assert s.start.lines.len() == 1 && s.start.at == 0
+
+        s.start.field.set("")
+        s.list_folders(true)
+        s.start.at = 3
+        s.start.folders = repo.Folders { pinned: ["/x/a"].to_vec(), recent: [] }
+        s.list_folders(false)
+        assert s.start.lines.len() == 1 && s.start.at == 0
+        assert s.start.list.gaps.len() == 1
+    }
+}
+
+test "start Enter opens the selected folder in a new window or notices it is gone" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = start_parity_folder("start-enter")?
+        defer { start_parity_remove(base) }
+        let s = start_parity_blank()
+        s.start.folders = repo.Folders { pinned: ["/"].to_vec(), recent: [] }
+        s.list_folders(true)
+        let tx = Tx {}
+        assert s.start_key(.Enter, ui.Mods { cmd: true }, mut tx)
+        assert tx.wishes.any { w => w is .Open { folder: .Some(path), .. } && path == "/" }
+
+        let gone = start_parity_blank()
+        gone.start.folders = repo.Folders { pinned: ["$base/gone"].to_vec(), recent: [] }
+        gone.list_folders(true)
+        let tx2 = Tx {}
+        assert gone.start_key(.Enter, ui.Mods {}, mut tx2)
+        assert gone.edits.ask is .Some(.Notice { title, message }) && title == "Can’t open" && message == "$base/gone is no longer there."
+
+        // With no choices, Enter is still consumed and opens nothing.
+        let empty = start_parity_blank()
+        empty.list_folders(true)
+        let tx3 = Tx {}
+        assert empty.start_key(.Enter, ui.Mods {}, mut tx3)
+        assert empty.edits.ask is .None && tx3.wishes.is_empty()
+    }
+}
+
+test "start pin and forget buttons use their exact edges and keep the list focused" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = start_parity_folder("start-buttons")?
+        defer { start_parity_remove(base) }
+        let repo_path = "$base/repo"
+        let state = "$base/state"
+        let _ = try std.sys.Fs.make_dir_all(repo_path)
+        let _ = try std.sys.Fs.make_dir_all(state)
+        let _ = try std.sys.Fs.write_atomic("$state/folders", "recent\t$repo_path\n")
+
+        let s = start_parity_blank()
+        s.dirs.state = .Some(state.clone())
+        s.start.folders = repo.Folders { pinned: [], recent: [repo_path.clone()].to_vec() }
+        s.list_folders(false)
+        s.fit_start()
+        let w = s.start.list.scroll.w
+        let down = ui.Mods {}
+        let tx = Tx {}
+        // The left edge of the pin button still pins rather than falling into forget.
+        s.on_folders(widgets.ListEvent.Down { x: w - 32.0, y: 40.0, right: false, clicks: 1, mods: down }, mut tx)
+        assert s.start.folders.pinned == [repo_path.clone()]
+        assert s.start.folders.recent == [repo_path.clone()]
+        assert repo.read_folders(state).pinned == [repo_path.clone()]
+        assert s.start.lines.len() == 1 && s.start.lines[0].group == "Pinned"
+        assert tx.wishes.any { w => w is .Focus { on: .Start } }
+
+        // The left edge of the forget button forgets rather than opening the folder.
+        s.fit_start()
+        let tx2 = Tx {}
+        s.on_folders(widgets.ListEvent.Down { x: w - 56.0, y: 40.0, right: false, clicks: 1, mods: down }, mut tx2)
+        assert s.start.folders.pinned.is_empty() && s.start.folders.recent.is_empty()
+        assert s.start.lines.is_empty() && s.edits.ask is .None
+        let kept = repo.read_folders(state)
+        assert kept.pinned.is_empty() && kept.recent.is_empty()
+
+        // The right button does not open or change anything.
+        s.start.folders = repo.Folders { pinned: [], recent: [repo_path.clone()].to_vec() }
+        s.list_folders(false)
+        s.fit_start()
+        let tx3 = Tx {}
+        s.on_folders(widgets.ListEvent.Down { x: w - 20.0, y: 40.0, right: true, clicks: 1, mods: down }, mut tx3)
+        assert tx3.wishes.is_empty() && s.start.folders.recent == [repo_path]
+    }
+}
+
+test "start refresh reads folders, asks about them and focuses on show" {
+    provide { std.sys.Host } {
+        let base = start_parity_folder("start-refresh")?
+        defer { start_parity_remove(base) }
+        let a = "$base/a"
+        let b = "$base/b"
+        let state = "$base/state"
+        let _ = try std.sys.Fs.make_dir_all(a)
+        let _ = try std.sys.Fs.make_dir_all(b)
+        let _ = try std.sys.Fs.make_dir_all(state)
+        let _ = try std.sys.Fs.write_atomic("$state/folders", "pinned\t$a\nrecent\t$b\n")
+        let home_dir: Option<str> = .Some(base.clone())
+
+        let s = start_parity_blank()
+        s.dirs.home = home_dir.clone()
+        s.dirs.state = .Some(state.clone())
+        let tx = Tx {}
+        s.settle_start(mut tx)
+        assert s.start.shows && s.start.field.page.focused
+        assert s.start.folders.pinned == [a.clone()] && s.start.folders.recent == [b.clone()]
+        assert s.start.lines.len() == 2
+        assert s.start.lines[0].group == "Pinned" && s.start.lines[1].group == "Recent"
+        assert tx.wishes.any { w => w is .Focus { on: .Start } }
+        assert tx.wishes.any { w => w is .Ask { question: .Folders { folders, home } } && folders == [a.clone(), b.clone()] && home == home_dir }
+
+        let tx2 = Tx {}
+        s.settle_start(mut tx2)
+        assert s.start.shows && tx2.wishes.is_empty()
+
+        // Without a state folder stale entries are not kept.
+        let none = start_parity_blank()
+        none.start.folders = repo.Folders { pinned: [a.clone()].to_vec(), recent: [] }
+        let tx3 = Tx {}
+        none.refresh_start(mut tx3)
+        assert none.start.folders.pinned.is_empty() && none.start.lines.is_empty()
+
+        // A window that shows a folder does not ask about the start page.
+        let busy = start_parity_blank()
+        busy.edits.root = a.clone()
+        busy.dirs.state = .Some(state)
+        let tx4 = Tx {}
+        busy.settle_start(mut tx4)
+        assert !busy.start.shows && tx4.wishes.is_empty() && busy.start.folders.recent.is_empty()
+    }
+}
+
+test "start note_folder records opened roots in order and skips errors" {
+    provide { std.sys.Host } {
+        let base = start_parity_folder("start-note")?
+        defer { start_parity_remove(base) }
+        let a = "$base/a"
+        let b = "$base/b"
+        let c = "$base/c"
+        let state = "$base/state"
+        let _ = try std.sys.Fs.make_dir_all(a)
+        let _ = try std.sys.Fs.make_dir_all(b)
+        let _ = try std.sys.Fs.make_dir_all(c)
+        let s = start_parity_blank()
+        s.dirs.state = .Some(state.clone())
+
+        s.edits.root = a.clone()
+        s.note_folder()
+        assert repo.read_folders(state).recent == [a.clone()]
+        s.edits.root = b.clone()
+        s.note_folder()
+        assert repo.read_folders(state).recent == [b.clone(), a.clone()]
+        s.edits.root = a.clone()
+        s.note_folder()
+        assert repo.read_folders(state).recent == [a.clone(), b.clone()]
+
+        // Errors and an empty root are not remembered.
+        s.error = .Some("gone")
+        s.edits.root = c.clone()
+        s.note_folder()
+        assert repo.read_folders(state).recent == [a.clone(), b.clone()]
+        s.error = .None
+        s.edits.root = ""
+        s.note_folder()
+        assert repo.read_folders(state).recent == [a.clone(), b.clone()]
+
+        // Without a state folder it writes nothing.
+        let none = start_parity_blank()
+        none.edits.root = c
+        none.note_folder()
+        assert repo.read_folders("$base/never").recent.is_empty()
+    }
+}
+
+test "start has its hint and an empty choice keeps the designed height" {
+    provide { std.sys.Host } {
+        let s = Start.new()
+        assert s.field.hint == "Find a folder, or type a path"
+        let w = start_parity_blank()
+        w.list_folders(true)
+        assert w.start.lines.is_empty() && w.start.list.len == 0 && w.start.list.gaps.is_empty()
+        w.fit_start()
+        assert w.start.list.scroll.w == 640.0 && w.start.list.scroll.h == 56.0
+    }
+}
