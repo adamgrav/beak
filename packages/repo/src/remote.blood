@@ -40,24 +40,33 @@ pub struct Branch {
     pub remote: Option<str>
     /// Whether it is checked out.
     pub current: bool
+    /// The other folder in which it is checked out, when it still exists.
+    pub worktree: Option<str> = .None
     /// When its last commit was made, in Unix seconds.
     pub time: i64
 }
 
 /// All that Git has, the same one here and on remotes, the one with the latest commit first.
-priv fn every_branch(root: str) -> Vec<Branch> needs { std.sys.Process, Shell } fails { Fault } {
+priv fn every_branch(root: str) -> Vec<Branch> needs { std.sys.Fs, std.sys.Process, Shell } fails { Fault } {
     let out = lossy(output(root, [
-        "for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)",
+        "for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)%00%(worktreepath)%00",
         "refs/heads", "refs/remotes",
     ])?)
     let all: Vec<Branch> = Vec.new()
-    for line in std.text.lines(out) {
-        let fields = std.text.split(line, "\0")
-        if fields.len() < 3 { continue }
-        let (current, time) = (fields[1] == "*", std.text.parse_i64(fields[2]) ?? 0)
-        if after(fields[0], "refs/heads/") is .Some(name) {
-            all.push(Branch { name: name.clone(), remote: .None, current, time })
-        } else if after(fields[0], "refs/remotes/") is .Some(full) {
+    // Git terminates each record with a newline. A folder name can also contain one.
+    let fields = out.split_views("\0")
+    let at = 0u64
+    while at + 3 < fields.len() {
+        let raw = fields[at]
+        let reference: view str = if raw.starts_with("\n") { raw[1..] } else { raw[..] }
+        let current = fields[at + 1] == "*"
+        let time = std.text.parse_i64(fields[at + 2]) ?? 0
+        let folder = fields[at + 3]
+        let worktree: Option<str> = if !current && !folder.is_empty() && is_folder(folder) { .Some(folder.to_owned()) } else { .None }
+        at += 4
+        if after(reference, "refs/heads/") is .Some(name) {
+            all.push(Branch { name: name.clone(), remote: .None, current, time, worktree })
+        } else if after(reference, "refs/remotes/") is .Some(full) {
             let at = std.bytes.find_byte(full, 0, full.len, '/')
             if at == full.len { continue }
             all.push(Branch { name: full[at + 1..].clone(), remote: .Some(full[0..at].clone()), current, time })
@@ -67,7 +76,7 @@ priv fn every_branch(root: str) -> Vec<Branch> needs { std.sys.Process, Shell } 
 }
 
 /// The branches here and those only on a remote, the one with the latest commit first.
-pub fn branches(root: str) -> Vec<Branch> needs { std.sys.Process, Shell } fails { Fault } {
+pub fn branches(root: str) -> Vec<Branch> needs { std.sys.Fs, std.sys.Process, Shell } fails { Fault } {
     let all = every_branch(root)?
     let here: std.Set<str> = std.Set.new()
     for b in all {

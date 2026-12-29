@@ -1,0 +1,172 @@
+namespace beak
+
+priv fn side(staged: bool, path: str) -> Side { Side { staged, path: path.clone() } }
+
+priv fn places_of(tab: DiffTab, sides: [Side]) -> str {
+    let out = ""
+    let ats = tab.places(sides)
+    for at in ats {
+        if !out.is_empty() { out.push(",") }
+        out.push_u64(at)
+    }
+    out
+}
+
+test "keys roundtrip odd and slashed paths" {
+    let paths: Vec<str> = [
+        "a.rs",
+        "a/b/c.rs",
+        "space and\ttab/x y.rs",
+        "é/猫.rs",
+        "/leading/slash.rs",
+        "line\nbreak.rs",
+        "changes",
+        "staged",
+        "staged/a",
+        "changes/a/b",
+        "a//b",
+        "",
+    ]
+    for path in paths {
+        for staged in [false, true] {
+            let tab = DiffTab { commit: .None, file: .Some(side(staged, path)) }
+            let key = tab.key()
+            let prefix = if staged { "\0staged/" } else { "\0changes/" }
+            assert key == "${prefix}${path}"
+            assert is_diff(key)
+            let again = DiffTab.from_key(key)
+            assert again == Option.Some(tab)
+        }
+    }
+    let all = DiffTab { commit: .None, file: .None }
+    assert all.key() == "\0changes" && DiffTab.from_key(all.key()) == Option.Some(all)
+    assert !is_diff("a/b.rs") && DiffTab.from_key("a/b.rs") is .None
+}
+
+test "paths that are not changes cannot be opened again" {
+    for bad in [
+        "",
+        "changes",
+        "\0staged",
+        "\0a41f09c/b.rs",
+        "\0compared:origin/main",
+        "\0compared:origin/main/a/b.rs",
+        "\0unknown/a",
+        "\0/staged/a",
+        "\0",
+    ] {
+        assert DiffTab.from_key(bad) is .None
+    }
+}
+
+test "names say the file and what it is of" {
+    let all = DiffTab.all(.None)
+    assert all.label() == "All changes"
+    let staged = DiffTab { commit: .None, file: .Some(side(true, "dir/a.rs")) }
+    let changed = DiffTab { commit: .None, file: .Some(side(false, "dir/a.rs")) }
+    assert staged.label() == "a.rs (staged)"
+    assert changed.label() == "a.rs (changes)"
+    assert DiffTab.of(.None, side(false, "a.rs")).label() == "a.rs (changes)"
+    assert DiffTab.of(.Some("abc"), side(true, "dir/a.rs")).label() == "a.rs (abc)"
+    assert DiffTab { commit: .None, file: .Some(side(false, "")) }.label() == " (changes)"
+
+    let commit = "a41f09c1234567890"
+    assert DiffTab.all(.Some(commit.clone())).label() == "All changes (a41f09c)"
+    assert DiffTab { commit: .Some(commit.clone()), file: .Some(side(false, "dir/a.rs")) }.label() == "a.rs (a41f09c)"
+    // The same file staged is still that commit's change.
+    assert DiffTab { commit: .Some(commit.clone()), file: .Some(side(true, "dir/a.rs")) }.label() == "a.rs (a41f09c)"
+    assert DiffTab.all(.Some("abc")).label() == "All changes (abc)"
+    assert DiffTab { commit: .Some("abc"), file: .Some(side(false, "a.rs")) }.label() == "a.rs (abc)"
+
+    let base = "origin/feature/main"
+    let compared = "compared:$base"
+    assert DiffTab.all(.Some(compared.clone())).label() == "All changes (since $base)"
+    assert DiffTab { commit: .Some(compared.clone()), file: .Some(side(false, "src/a/b.rs")) }.label() == "b.rs (since $base)"
+    assert DiffTab { commit: .Some(compared.clone()), file: .Some(side(true, "src/a/b.rs")) }.label() == "b.rs (since $base)"
+}
+
+test "commit and compared keys keep their id and do not reload" {
+    let commit = "a41f09c1234567890"
+    let all_commit = DiffTab { commit: .Some(commit.clone()), file: .None }
+    assert all_commit.key() == "\0$commit"
+    assert is_diff(all_commit.key())
+    assert !all_commit.persistable()
+    assert DiffTab.from_key(all_commit.key()) is .None
+    let file_commit = DiffTab { commit: .Some(commit.clone()), file: .Some(side(false, "a/b.rs")) }
+    assert file_commit.key() == "\0$commit/a/b.rs"
+    assert !file_commit.persistable()
+    assert DiffTab.from_key(file_commit.key()) is .None
+
+    let base = "origin/feature/main"
+    let compared = "compared:$base"
+    let all_compared = DiffTab { commit: .Some(compared.clone()), file: .None }
+    assert all_compared.key() == "\0$compared"
+    assert !all_compared.persistable() && !all_compared.shared()
+    assert DiffTab.from_key(all_compared.key()) is .None
+    let file_compared = DiffTab { commit: .Some(compared.clone()), file: .Some(side(true, "a/b.rs")) }
+    assert file_compared.key() == "\0$compared/a/b.rs"
+    assert !file_compared.persistable()
+    assert DiffTab.from_key(file_compared.key()) is .None
+
+    let all = DiffTab.all(.None)
+    let staged = DiffTab { commit: .None, file: .Some(side(true, "a.rs")) }
+    let changed = DiffTab { commit: .None, file: .Some(side(false, "a.rs")) }
+    assert all.persistable() && all.shared()
+    assert staged.persistable() && !staged.shared()
+    assert changed.persistable() && !changed.shared()
+}
+
+test "sides tell staged from unstaged at the same path" {
+    let sides: Vec<Side> = [
+        side(true, "dir/a.rs"),
+        side(false, "dir/a.rs"),
+        side(false, "other.rs"),
+        side(true, "dir/a.rs"),
+    ]
+    let staged = DiffTab { commit: .None, file: .Some(side(true, "dir/a.rs")) }
+    let changed = DiffTab { commit: .None, file: .Some(side(false, "dir/a.rs")) }
+    let missing = DiffTab { commit: .None, file: .Some(side(true, "other.rs")) }
+    assert staged.key() != changed.key()
+    assert side_at(sides, side(true, "dir/a.rs")) == .Some(0)
+    assert side_at(sides, side(false, "dir/a.rs")) == .Some(1)
+    assert staged.place(sides) == .Some(0)
+    assert changed.place(sides) == .Some(1)
+    assert missing.place(sides) is .None
+    // Only the first place of a side is its own.
+    assert places_of(staged, sides) == "0"
+    assert places_of(changed, sides) == "1"
+    assert places_of(missing, sides) == ""
+    // A commit or compared tab uses the sides of the shown changes in the same way.
+    let in_commit = DiffTab { commit: .Some("abc"), file: .Some(side(false, "dir/a.rs")) }
+    assert in_commit.place(sides) == .Some(1)
+    assert places_of(in_commit, sides) == "1"
+}
+
+test "all changes include every side and map to every place" {
+    let sides: Vec<Side> = [
+        side(true, "dir/a.rs"),
+        side(false, "dir/a.rs"),
+        side(false, "other.rs"),
+    ]
+    let all = DiffTab.all(.None)
+    assert all.is_all() && !DiffTab.of(.None, side(false, "a")).is_all()
+    assert all.contains(side(true, "dir/a.rs"))
+    assert all.contains(side(false, "dir/a.rs"))
+    assert all.contains(side(false, "other.rs"))
+    assert places_of(all, sides) == "0,1,2"
+    assert all.place(sides) is .None
+    // The page of all changes in a commit or comparison maps the same way for its shown sides.
+    let in_commit = DiffTab.all(.Some("compared:origin/main"))
+    assert places_of(in_commit, sides) == "0,1,2"
+
+    let staged = DiffTab.of(.None, side(true, "dir/a.rs"))
+    let changed = DiffTab.of(.None, side(false, "dir/a.rs"))
+    assert staged.contains(side(true, "dir/a.rs"))
+    assert !staged.contains(side(false, "dir/a.rs"))
+    assert !changed.contains(side(true, "dir/a.rs"))
+    assert changed.contains(side(false, "dir/a.rs"))
+    assert !changed.contains(side(false, "other.rs"))
+    let none: Vec<Side> = []
+    assert places_of(staged, none) == "" && staged.place(none) is .None
+    assert places_of(all, none) == ""
+}
