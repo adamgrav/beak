@@ -539,11 +539,35 @@ pub fn ChangedPage.selected_text(p: ChangedPage) -> str {
     out
 }
 
-/// The block at a height, and how far below its top that is.
-priv fn ChangedPage.row_at(p: ChangedPage, y: f32) -> Option<(u64, f32)> {
-    for i in 0..p.rows.len() { if y >= p.rows[i].y && y < p.rows[i].y + p.rows[i].h { return .Some((i, y - p.rows[i].y)) } }
-    .None
+/// The first row, in order down the page, that reaches below `y`.
+priv fn rows_lower_bound(rows: [Shown], y: f32) -> u64 {
+    let (lo, hi) = (0u64, rows.len)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid].y + rows[mid].h <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
+
+/// The first and one past the last row within `sight`.
+priv fn rows_in_sight(rows: [Shown], sight: (f32, f32)) -> (u64, u64) {
+    let lo = rows_lower_bound(rows, sight.0)
+    let end = lo
+    while end < rows.len {
+        if rows[end].y >= sight.1 { break }
+        end += 1
+    }
+    (lo, end)
+}
+
+/// The block at a height, and how far below its top that is.
+priv fn row_at_y(rows: [Shown], y: f32) -> Option<(u64, f32)> {
+    let i = rows_lower_bound(rows, y)
+    if i < rows.len() && y >= rows[i].y && y < rows[i].y + rows[i].h { .Some((i, y - rows[i].y)) } else { .None }
+}
+
+/// The block at a height, and how far below its top that is.
+priv fn ChangedPage.row_at(p: ChangedPage, y: f32) -> Option<(u64, f32)> { row_at_y(p.rows, y) }
 
 priv fn ChangedPage.spot_at(p: ChangedPage, x: f32, y: f32) -> Spot {
     let .Some((i, dy)) = p.row_at(y) else { return .Nothing }
@@ -644,15 +668,36 @@ pub fn ChangedPage.handle(mut p: ChangedPage, ev: ui.InputEvent) -> PageDid {
     did
 }
 
+/// The first line, in order down its block at `top`, that reaches below `y`.
+priv fn lines_lower_bound(lines: [ChangedLine], top: f32, y: f32) -> u64 {
+    let (lo, hi) = (0u64, lines.len)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if top + lines[mid].y + lines[mid].text.h <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The first and one past the last line of a block at `top` within `sight`.
+priv fn lines_in_sight(lines: [ChangedLine], top: f32, sight: (f32, f32)) -> (u64, u64) {
+    let lo = lines_lower_bound(lines, top, sight.0)
+    let end = lo
+    while end < lines.len {
+        if top + lines[end].y >= sight.1 { break }
+        end += 1
+    }
+    (lo, end)
+}
+
 /// Draws the page into a container as high as `height`. Only what is within `sight` is drawn, which
 /// is from the top of the page. `now` is the time of the events.
 pub fn ChangedPage.draw<Msg>(p: ChangedPage, mut v: ui.View<Msg>, key: str, shelf: Shelf, sight: (f32, f32), now: u64, send: |move ui.InputEvent| -> Msg) {
     v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("text", ui.Box { w: .Fill, h: .Fill }) { mut v => p.paint(mut v, sight, now) }
         let left = p.left()
-        for i in 0..p.rows.len() {
+        let (first, end) = rows_in_sight(p.rows, sight)
+        for i in first..end {
             let r = p.rows[i]
-            if r.y >= sight.1 || r.y + r.h <= sight.0 { continue }
             match r.inside {
                 .Whole { sheaf } => sheaf.hang_pictures(mut v, shelf, left, r.y, sight, "block $i"),
                 .Both { old, new } => {
@@ -669,10 +714,9 @@ pub fn ChangedPage.draw<Msg>(p: ChangedPage, mut v: ui.View<Msg>, key: str, shel
 
 priv fn ChangedPage.paint<Msg>(p: ChangedPage, mut v: ui.View<Msg>, sight: (f32, f32), now: u64) {
     let (left, room) = (p.left(), p.room())
-    for i in 0..p.rows.len() {
+    let (first, end) = rows_in_sight(p.rows, sight)
+    for i in first..end {
         let r = p.rows[i]
-        if r.y >= sight.1 { break }
-        if r.y + r.h <= sight.0 { continue }
         let listed = if r.inside is .Lines { lines } { lines.len() > 1 } else { false }
         if r.fate != .Same {
             // Behind the text, and a little wider than it.
@@ -694,12 +738,16 @@ priv fn ChangedPage.paint<Msg>(p: ChangedPage, mut v: ui.View<Msg>, sight: (f32,
                 new.paint(mut v, left, r.y + old.h, sight, p.ruler)
             },
             .Cells { grid } => grid.paint(mut v, left, r.y, sight, p.ruler),
-            .Lines { lines } => { for l in lines { l.paint(mut v, left, r.y, room, sight, p.ruler, listed) } },
+            .Lines { lines } => {
+                let (a, b) = lines_in_sight(lines, r.y, sight)
+                for j in a..b { lines[j].paint(mut v, left, r.y, room, sight, p.ruler, listed) }
+            },
             .Code { lines } => {
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, r.y, room, r.h), fill: kit.rgb(kit.PANEL), radius: 6.0, border_w: 1.0, border_color: kit.rgb(kit.SEPARATOR) })
-                for l in lines {
+                let (a, b) = lines_in_sight(lines, r.y, sight)
+                for j in a..b {
+                    let l = lines[j]
                     let y = r.y + l.y
-                    if y >= sight.1 || y + l.text.h <= sight.0 { continue }
                     if l.fate != .Same { kit.fill(mut v, left + 1.0, y, room - 2.0, l.text.h, kit.mix(color_of(l.fate), 0.1, kit.PANEL)) }
                     l.text.paint(mut v, left + 13.0, y, left + room, sight, p.ruler)
                 }
