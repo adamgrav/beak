@@ -196,3 +196,184 @@ test "knows it in a linked worktree" {
         assert doing(dir) is .None
     }
 }
+
+
+test "settles empty and missing sides" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("sides-one")?
+        defer remove_folder(base)
+        for take_ours in [true, false] {
+            let dir = if take_ours { "$base/ours" } else { "$base/theirs" }
+            std.sys.Fs.make_dir_all(dir)?
+            git_run(dir, ["init", "-q", "-b", "trunk"])?
+            for name in ["empty_by_us", "empty_by_them", "gone_by_us", "gone_by_them"] {
+                merge_commit(dir, name, "start\n", "base")?
+            }
+            git_run(dir, ["checkout", "-qb", "side"])?
+            put("$dir/empty_by_us", "theirs\n")?
+            put("$dir/empty_by_them", "")?
+            put("$dir/gone_by_us", "theirs\n")?
+            std.sys.Fs.remove("$dir/gone_by_them")?
+            git_run(dir, ["add", "-A"])?
+            git_run(dir, ["commit", "-qm", "theirs"])?
+            git_run(dir, ["checkout", "-q", "trunk"])?
+            put("$dir/empty_by_us", "")?
+            put("$dir/empty_by_them", "ours\n")?
+            std.sys.Fs.remove("$dir/gone_by_us")?
+            put("$dir/gone_by_them", "ours\n")?
+            git_run(dir, ["add", "-A"])?
+            git_run(dir, ["commit", "-qm", "ours"])?
+            merge_stop(dir, ["merge", "side"])?
+
+            take(dir, "empty_by_us", take_ours)?
+            take(dir, "empty_by_them", take_ours)?
+            take(dir, "gone_by_us", take_ours)?
+            take(dir, "gone_by_them", take_ours)?
+            let state = merge_state(dir)?
+            assert state.0 == .Some(Doing.Merge) && state.1.is_empty()
+            if take_ours {
+                assert std.sys.Fs.read("$dir/empty_by_us")?.is_empty()
+                assert text_at("$dir/empty_by_them")? == "ours\n"
+                assert !is_there("$dir/gone_by_us")
+                assert text_at("$dir/gone_by_them")? == "ours\n"
+            } else {
+                assert text_at("$dir/empty_by_us")? == "theirs\n"
+                assert std.sys.Fs.read("$dir/empty_by_them")?.is_empty()
+                assert text_at("$dir/gone_by_us")? == "theirs\n"
+                assert !is_there("$dir/gone_by_them")
+            }
+        }
+    }
+}
+
+test "settles a rename deleted conflict by path" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("rename-delete")?
+        defer remove_folder(base)
+        for take_ours in [true, false] {
+            let dir = if take_ours { "$base/ours" } else { "$base/theirs" }
+            std.sys.Fs.make_dir_all(dir)?
+            git_run(dir, ["init", "-q", "-b", "trunk"])?
+            merge_commit(dir, "old", "time\nflies\nlike\nan\narrow\n", "base")?
+            git_run(dir, ["checkout", "-qb", "side"])?
+            git_run(dir, ["mv", "old", "new"])?
+            put("$dir/new", "time\nflies\nlike\nan\narrow!\n")?
+            git_run(dir, ["add", "-A"])?
+            git_run(dir, ["commit", "-qm", "rename"])?
+            git_run(dir, ["checkout", "-q", "trunk"])?
+            git_run(dir, ["rm", "-q", "old"])?
+            git_run(dir, ["commit", "-qm", "delete"])?
+            merge_stop(dir, ["merge", "side"])?
+
+            let state = merge_state(dir)?
+            assert state.0 == .Some(Doing.Merge)
+            assert !state.1.is_empty()
+            for path in state.1 { take(dir, path, take_ours)? }
+            let after = merge_state(dir)?
+            assert after.0 == .Some(Doing.Merge) && after.1.is_empty()
+            if take_ours {
+                assert !is_there("$dir/old") && !is_there("$dir/new")
+            } else {
+                assert text_at("$dir/new")? == "time\nflies\nlike\nan\narrow!\n"
+            }
+        }
+    }
+}
+
+test "continues through a conflict to another stop" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("cherry")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q", "-b", "trunk"])?
+        merge_commit(dir, "a", "start\n", "start")?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        merge_commit(dir, "a", "one\n", "one")?
+        merge_commit(dir, "a", "two\n", "two")?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        merge_commit(dir, "a", "ours\n", "ours")?
+        merge_stop(dir, ["cherry-pick", "side~1", "side"])?
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.CherryPick) && state.1 == ["a"]
+        put("$dir/a", "resolved\n")?
+        git_run(dir, ["add", "a"])?
+        go_on(dir, Doing.CherryPick)?
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.CherryPick) && state.1 == ["a"]
+        abort(dir, Doing.CherryPick)?
+        let state = merge_state(dir)?
+        assert state.0 is .None && state.1.is_empty()
+        assert text_at("$dir/a")? == "ours\n"
+    }
+}
+
+test "stale conflicts do not change files" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = merge_parted("stale")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+        take(dir, "a", true)?
+        assert text_at("$dir/a")? == "ours\n"
+        assert why(try take(dir, "a", true)) == Fault.changed_meanwhile().text
+        assert why(try take(dir, "missing", false)) == Fault.changed_meanwhile().text
+        assert text_at("$dir/a")? == "ours\n"
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.Merge) && state.1.is_empty()
+        abort(dir, Doing.Merge)?
+        let state = merge_state(dir)?
+        assert state.0 is .None && state.1.is_empty()
+        assert text_at("$dir/a")? == "ours\n"
+        let failed = why(try go_on(dir, Doing.Merge))
+        assert !failed.is_empty()
+        let failed = why(try abort(dir, Doing.Merge))
+        assert !failed.is_empty()
+        assert why(try take(dir, "a", false)) == Fault.changed_meanwhile().text
+    }
+}
+
+test "keeps an index lock and reports failures" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = merge_parted("lock-take")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+        let marked = text_at("$dir/a")?
+        put("$dir/.git/index.lock", "busy\n")?
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.Merge) && state.1 == ["a"]
+        assert is_there("$dir/.git/index.lock")
+        let failed = why(try take(dir, "a", true))
+        assert !failed.is_empty()
+        assert is_there("$dir/.git/index.lock")
+        assert text_at("$dir/a")? == marked
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.Merge) && state.1 == ["a"]
+        let failed = why(try abort(dir, Doing.Merge))
+        assert !failed.is_empty()
+        assert is_there("$dir/.git/index.lock")
+
+        let go = merge_parted("lock-go-on")?
+        defer remove_folder(go)
+        merge_stop(go, ["merge", "side"])?
+        put("$go/a", "both\n")?
+        git_run(go, ["add", "a"])?
+        put("$go/.git/index.lock", "busy\n")?
+        let failed = why(try go_on(go, Doing.Merge))
+        assert !failed.is_empty()
+        assert is_there("$go/.git/index.lock")
+        let state = merge_state(go)?
+        assert state.0 == .Some(Doing.Merge) && state.1.is_empty()
+        std.sys.Fs.remove("$go/.git/index.lock")?
+        go_on(go, Doing.Merge)?
+        let state = merge_state(go)?
+        assert state.0 is .None && state.1.is_empty()
+        assert text_at("$go/a")? == "both\n"
+        let failed = why(try go_on(go, Doing.Merge))
+        assert !failed.is_empty()
+        let failed = why(try abort(go, Doing.Merge))
+        assert !failed.is_empty()
+    }
+}
