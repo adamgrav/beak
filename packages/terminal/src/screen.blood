@@ -27,6 +27,8 @@ pub struct Screen {
     kept: str = ""
     /// The start of a sequence whose end has not arrived.
     held: Vec<u8> = []
+    /// A graphic can span many PTY reads. Consume the payload without buffering it.
+    skipping: bool = false
     /// Text for the clipboard that has not arrived whole.
     copying: Option<Vec<u8>> = .None
     /// What the program calls itself, if it said so.
@@ -86,6 +88,12 @@ priv fn Screen.follow(mut s: Screen, bytes: [u8], now: u64, mut out: Outcome) {
     let from: u64 = 0
     let at: u64 = 0
     while at < bytes.len {
+        if s.skipping {
+            at = skip_graphic(bytes, at)
+            from = at
+            if at == bytes.len { break }
+            s.skipping = false
+        }
         if s.copying is .Some(_) {
             at = s.gather(bytes, at, mut out)
             from = at
@@ -113,7 +121,19 @@ priv fn Screen.follow(mut s: Screen, bytes: [u8], now: u64, mut out: Outcome) {
                 return
             }
             .Dropped { len } => { at += len; from = at }
+            .Graphic { len } => { at += len; from = at; s.skipping = true }
+            .Modes { len } => {
+                let was = s.t.modes.screen
+                let before = s.t.modes.sync_output
+                let kept = without_2027(bytes[at..at + len])
+                s.write(kept, mut out)
+                if s.t.modes.screen != was { s.selection = .None }
+                if !before && s.t.modes.sync_output { s.since = .Some(now) }
+                at += len
+                from = at
+            }
             .Reset { len } => {
+                s.skipping = false
                 at += len
                 s.write(bytes[from..at], mut out)
                 from = at

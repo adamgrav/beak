@@ -23,6 +23,12 @@ enum Seen {
     BackTitle { len: u64 }
     /// What is written from here on is to be shown as one.
     Together { len: u64 }
+    /// An inline graphic starts here: drop `len` bytes, then skip its payload with [[skip_graphic]]
+    /// until the next round.
+    Graphic { len: u64 }
+    /// Private mode changes containing unsupported 2027: write [[without_2027]] of them instead,
+    /// then clear the selection if the screen changed as for `.Change { what: .Mode }`.
+    Modes { len: u64 }
 }
 
 @derive(Eq, Show, Copy)
@@ -45,12 +51,49 @@ fn seen(data: [u8]) -> Seen {
             if n < known.len { .Unfinished } else { .Clipboard { len: n } }
         }
         99 => .Reset { len: 2 }
+        // Inline Kitty graphics start here, and are not drawn.
+        95 => if data.len < 3 { .Unfinished } else if data[2] == 'G' { .Graphic { len: 3 } } else { .Plain { len: 2 } }
+        // A Sixel graphic is a DCS whose final byte is `q` and which has at most three parameters.
+        80 => dcs(data)
         // Lines of twice the size, which would be drawn like all others but take more room.
         35 => if data.len < 3 { .Unfinished } else if data[2] >= 51 && data[2] <= 54 { .Dropped { len: 3 } } else { .Plain { len: 3 } }
         // What comes next may be the escape character of another.
         27 => .Plain { len: 1 }
         _ => .Plain { len: 2 }
     }
+}
+
+/// A Sixel DCS starts with `ESC P`, has only decimal parameters and semicolons, and ends in `q`.
+priv fn dcs(data: [u8]) -> Seen {
+    let at: u64 = 2
+    let separators: u64 = 0
+    while at < data.len {
+        let b: u8 = data[at]
+        if b >= '0' && b <= '9' {
+            at += 1
+            continue
+        }
+        if b == ';' {
+            separators += 1
+            if separators > 2 { return .Plain { len: 2 } }
+            at += 1
+            continue
+        }
+        if b == 'q' { return .Graphic { len: at + 1 } }
+        // C0 controls and DEL are ignored in a DCS header; CAN, SUB and ESC break it off.
+        if (b < 0x20 && b != 0x18 && b != 0x1a && b != ESC) || b == 0x7f {
+            at += 1
+            continue
+        }
+        return .Plain { len: 2 }
+    }
+    if at == data.len && at < LONGEST { .Unfinished } else { .Plain { len: 2 } }
+}
+
+/// Where the ignored part of a graphic payload ends, from `from`: an escape, a cancel byte or the
+/// end of `data`. The caller resumes looking for sequences at the returned index.
+fn skip_graphic(data: [u8], from: u64) -> u64 {
+    std.bytes.find_byte3(data, from, data.len, ESC, 0x18, 0x1a)
 }
 
 /// A sequence that starts with `ESC [`.
@@ -70,14 +113,65 @@ priv fn numbers(data: [u8]) -> Seen {
         75 => .Change { len, what: .Lines }
         116 => if first_is(said, "22") { .KeepTitle { len } } else if first_is(said, "23") { .BackTitle { len } } else { .Plain { len } }
         104 | 108 => {
-            if said.len == 0 || said[0] != 63 { return .Plain { len } }
+            if said.len == 0 || said[0] != '?' { return .Plain { len } }
             // Characters are as wide as they are one by one, whatever a program wants.
-            if is(said, "?2027") { return .Dropped { len } }
+            let removed: bool = false
+            let kept: bool = false
+            let pos: u64 = 1
+            while pos <= said.len {
+                let end = std.bytes.find_byte(said, pos, said.len, ';')
+                if is_2027(said[pos..end]) { removed = true } else { kept = true }
+                if end == said.len { break }
+                pos = end + 1
+            }
+            if removed {
+                if !kept { return .Dropped { len } }
+                return .Modes { len }
+            }
             if data[at] == 104 && is(said, "?2026") { .Together { len } } else { .Change { len, what: .Mode } }
         }
         // Not the end of a sequence: a character that breaks it off, or that is obeyed inside it.
         c => if c < 0x20 || c == 0x7f { .Plain { len: at } } else { .Plain { len } }
     }
+}
+
+/// `data` is `ESC [ ? ... h/l`. Returns the same sequence without any `2027` parameter.
+fn without_2027(data: [u8]) -> str {
+    if data.len < 4 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x1b)
+    out.push_byte('[')
+    out.push_byte('?')
+    let last: u64 = data.len - 1
+    let pos: u64 = 3
+    let first: bool = true
+    while pos <= last {
+        let end = std.bytes.find_byte(data, pos, last, ';')
+        let token = data[pos..end]
+        if !is_2027(token) {
+            if !first { out.push_byte(';') }
+            out.push_bytes(token)
+            first = false
+        }
+        if end == last { break }
+        pos = end + 1
+    }
+    out.push_byte(data[last])
+    out.into_str() ?? ""
+}
+
+priv fn is_2027(token: [u8]) -> bool {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < token.len {
+        let b: u8 = token[i]
+        if b == ':' { break }
+        if b < '0' || b > '9' { return false }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 2027 { return false }
+        i += 1
+    }
+    i > 0 && value == 2027
 }
 
 priv fn is(said: [u8], what: [u8]) -> bool { said == what }
