@@ -1,0 +1,73 @@
+namespace repo
+
+test "two launchers take an abandoned window over only once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-keeper-claim")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.path().clone()
+        let kept = kept_at("/old", 7)
+        let old_file = {
+            let (old, none) = Keeper.begin(state)?
+            defer old.release()
+            assert none.is_empty()
+            write_now(old, "main", kept)?
+            old.file("main")
+        }
+        let (first, found) = Keeper.begin(state)?
+        defer first.release()
+        assert found.len() == 1 && found[0].kept == kept
+        assert !(std.sys.Fs.exists(old_file)?)
+        // A second launcher cannot take what the first one moved into its locked folder.
+        let (second, again) = Keeper.begin(state)?
+        defer second.release()
+        assert again.is_empty()
+        assert first.claim(found[0].clone(), "main") == kept
+        assert text_at(first.file("main"))? == std.json.encode(kept)
+    }
+}
+
+test "a taken window survives a launcher that ends before claiming it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-keeper-claim")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.path().clone()
+        let kept = kept_at("/kept", 9)
+        {
+            let (old, _) = Keeper.begin(state)?
+            defer old.release()
+            write_now(old, "main", kept)?
+        }
+        let (first, found) = Keeper.begin(state)?
+        assert found.len() == 1 && found[0].kept == kept
+        first.release()
+        let (second, again) = Keeper.begin(state)?
+        defer second.release()
+        assert again.len() == 1 && again[0].kept == kept
+        assert second.claim(again[0].clone(), "main") == kept
+        assert text_at(second.file("main"))? == std.json.encode(kept)
+    }
+}
+
+test "keeps unreadable journals and skips a folder whose lock cannot open" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("beak-keeper-claim")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.path().clone()
+        let kept = kept_at("/ok", 3)
+        let old = "$state/windows/1000-7"
+        put("$old/main.json", std.json.encode(kept.clone()))?
+        put("$old/future.json", "of a later version")?
+        put_bytes("$old/raw.json", [0xff])?
+        put("$old/note", "keep")?
+        let bad = "$state/windows/2000-8"
+        let hidden = kept_at("/hidden", 4)
+        std.sys.Fs.make_dir_all("$bad/lock")?
+        put("$bad/main.json", std.json.encode(hidden.clone()))?
+        let (k, found) = Keeper.begin(state)?
+        defer k.release()
+        assert found.len() == 1 && found[0].kept == kept
+        assert text_at("$old/future.json")? == "of a later version"
+        assert std.sys.Fs.list("$old")?.len() == 4
+        assert text_at("$bad/main.json")? == std.json.encode(hidden)
+    }
+}

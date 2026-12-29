@@ -38,18 +38,18 @@ pub fn Keeper.begin(state: str) -> (Keeper, Vec<Ended>) needs { std.sys.Fs, std.
     let turn = lock_file(all)?
     defer std.sys.Fs.close_quiet(move turn)
     io(try std.sys.Fs.lock(turn, .Exclusive))?
-    let found: Vec<Ended> = []
-    for entry in io(try std.sys.Fs.list(all))? {
-        if entry.kind is .Dir { take_over("$all/${entry.name}", mut found)? }
-    }
-    found.sort_by { a, b => a.kept.used.cmp(b.kept.used) }
-    let dir = "$all/${now_ms()}-${std.sys.Process.pid()}"
-    make_private(dir)?
+    let others = io(try std.sys.Fs.list(all))?
+    let dir = new_run_dir(all)?
     let lock = lock_file(dir)?
     if (try std.sys.Fs.lock(lock, .Exclusive)) is .Err(e) {
         std.sys.Fs.close_quiet(move lock)
         fail Fault.io(e)
     }
+    let found: Vec<Ended> = []
+    for entry in others {
+        if entry.kind is .Dir { take_over("$all/${entry.name}", dir, mut found) }
+    }
+    found.sort_by { a, b => a.kept.used.cmp(b.kept.used) }
     (Keeper { jobs: std.sync.Channel.unbounded(), dir, lock }, found)
 }
 
@@ -57,25 +57,48 @@ priv fn lock_file(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
     io(try std.sys.Fs.open("$dir/lock", .ReadWriteCreate))?
 }
 
-/// Adds the windows in `dir` to `found`, unless a run that goes on holds it.
-priv fn take_over(dir: str, mut found: Vec<Ended>) needs { std.sys.Fs } fails { Fault } {
-    let lock = lock_file(dir)?
+priv fn new_run_dir(all: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let base = "${now_ms()}-${std.sys.Process.pid()}"
+    for i in 0..64 {
+        let dir = if i == 0 { "$all/$base" } else { "$all/$base-$i" }
+        match (try std.sys.Fs.create_dir_mode(dir, 0o700)) {
+            .Ok(_) => return dir
+            .Err(e) => if !(e.kind is .Exists) { fail Fault.io(e) }
+        }
+    }
+    fail Fault.new("Cannot make a folder for the windows")
+}
+
+priv fn read_kept(file: str) -> Option<Kept> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    let kept = std.json.decode<Kept>(text) ?? return .None
+    .Some(kept)
+}
+
+/// Moves the windows in `dir` into `into` for `found`, unless a run that goes on holds it.
+priv fn take_over(dir: str, into: str, mut found: Vec<Ended>) needs { std.sys.Fs } {
+    let .Ok(lock) = (try lock_file(dir)) else { return }
     defer std.sys.Fs.close_quiet(move lock)
-    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return
-        e => fail Fault.io(e)
-    }
-    let any = false
-    for entry in io(try std.sys.Fs.list(dir))? {
-        if !entry.name.ends_with(".json") { continue }
-        any = true
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { return }
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
+    let leftover = false
+    for entry in entries {
+        if entry.name == "lock" { continue }
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { leftover = true; continue }
         let file = "$dir/${entry.name}"
-        // Perhaps of a later version: that one may still want it.
-        let text = std.sys.Fs.read_text(file) ?? continue
-        let kept = std.json.decode<Kept>(text) ?? continue
-        found.push(Ended { kept, file })
+        // Perhaps unreadable or of a later version: that one may still want it.
+        let .Some(kept) = read_kept(file) else {
+            leftover = true
+            continue
+        }
+        let moved = "$into/taken-${found.len()}.json"
+        if (try std.sys.Fs.rename(file, moved)) is .Err(_) {
+            leftover = true
+            continue
+        }
+        found.push(Ended { kept, file: moved })
     }
-    if !any { let _ = try std.sys.Fs.remove_tree(dir) }
+    if !leftover { let _ = try std.sys.Fs.remove_tree(dir) }
 }
 
 /// Makes `found` the window `key` of this run.
