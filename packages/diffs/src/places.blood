@@ -163,15 +163,32 @@ priv fn Rows.hunk_at(r: Rows, f: FileDiff, file: u32, hunk: u32) -> Option<Spot>
     r.find(file, first)
 }
 
+/// Every displayed hunk has a strictly increasing anchor. Search the
+/// current file, or take the nearest end when crossing a file boundary.
+priv fn Rows.seek_hunk(r: Rows, f: FileDiff, file: u32, from: Spot, down: bool) -> Option<Spot> {
+    let i = file.to_u64()
+    let many = f.hunks.len().to_u32()
+    if many == 0 || r.files[i].collapsed || r.files[i].body is .Some(_) { return .None }
+    if from.file != file { return r.hunk_at(f, file, if down { 0 } else { many - 1 }) }
+    let (lo, hi) = (0u32, many)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = r.hunk_at(f, file, mid)?
+        // Skip an exact match in either direction.
+        let right = if down { !from.is_before(at) } else { at.is_before(from) }
+        if right { lo = mid + 1 } else { hi = mid }
+    }
+    if down {
+        if lo == many { .None } else { r.hunk_at(f, file, lo) }
+    } else if lo == 0 { .None } else { r.hunk_at(f, file, lo - 1) }
+}
+
 /// Where the next hunk after a place begins, or the last one before it.
 pub fn Rows.next_hunk(r: Rows, files: [FileDiff], from: Spot, down: bool) -> Option<Spot> {
     let file = from.file
+    if file.to_u64() >= files.len { return .None }
     loop {
-        let many = files[file.to_u64()].hunks.len().to_u32()
-        for i in 0..many {
-            let at = r.hunk_at(files[file.to_u64()], file, if down { i } else { many - 1 - i })
-            if at is .Some(s) && (if down { from.is_before(s) } else { s.is_before(from) }) { return at }
-        }
+        if r.seek_hunk(files[file.to_u64()], file, from, down) is .Some(at) { return .Some(at) }
         if (if down { file.to_u64() + 1 >= files.len } else { file == 0 }) { return .None }
         file = if down { file + 1 } else { file - 1 }
     }

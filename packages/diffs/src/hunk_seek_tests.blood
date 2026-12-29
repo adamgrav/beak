@@ -1,0 +1,127 @@
+namespace diffs.tests
+
+/// One unchanged line between each pair of changes.
+priv fn hunk_many(many: u64) -> diffs.FileDiff {
+    let old = ""
+    let new = ""
+    for i in 0..many {
+        old.push("line $i\nstay $i\n")
+        new.push("changed $i\nstay $i\n")
+    }
+    diffs.diff(.Some("a"), .Some("a"), move old, move new, diffs.Options { context: 0 })
+}
+
+/// Where a hunk begins, as the linear walk always found it.
+priv fn hunk_anchor(r: diffs.Rows, f: diffs.FileDiff, file: u32, hunk: u32) -> Option<diffs.Spot> {
+    let h = f.hunks[hunk.to_u64()]
+    let gap = f.gap(hunk)
+    let fold = r.files[file.to_u64()].folds[hunk.to_u64()]
+    let c = f.chunks[h.from.to_u64()]
+    let first = if c.old_n > 0 { diffs.LineRef { side: .Old, line: c.old + 1 } } else { diffs.LineRef { side: .New, line: c.new + 1 } }
+    if r.editing != .Some(file) && !r.files[file.to_u64()].collapsed && fold.hidden(gap.n) > 0 {
+        let (_, bottom) = fold.shown(gap.n)
+        let line = r.find(file, if bottom > 0 { diffs.LineRef { side: .Old, line: gap.old + gap.n - bottom + 1 } } else { first })
+        if line is .Some(s) && s.band > 0 { return .Some(diffs.Spot { file, band: s.band - 1 }) }
+    }
+    r.find(file, first)
+}
+
+/// The linear hunk walk, kept as the reference for the binary search.
+priv fn hunk_next_linear(r: diffs.Rows, files: [diffs.FileDiff], from: diffs.Spot, down: bool) -> Option<diffs.Spot> {
+    let file = from.file
+    loop {
+        let many = files[file.to_u64()].hunks.len().to_u32()
+        for i in 0..many {
+            let at = hunk_anchor(r, files[file.to_u64()], file, if down { i } else { many - 1 - i })
+            if at is .Some(s) && (if down { from.is_before(s) } else { s.is_before(from) }) { return at }
+        }
+        if (if down { file.to_u64() + 1 >= files.len } else { file == 0 }) { return .None }
+        file = if down { file + 1 } else { file - 1 }
+    }
+}
+
+test "walking many hunks keeps their order from both ends" {
+    let files = [hunk_many(300)]
+    let r = diffs.Rows {}
+    r.show(files, ["a"])
+    let seen: Vec<diffs.Spot> = []
+    let at = diffs.Spot { file: 0, band: 0 }
+    while r.next_hunk(files, at, true) is .Some(next) {
+        if seen.len() > 0 { assert seen[seen.len() - 1].is_before(next) }
+        seen.push(next)
+        at = next
+    }
+    assert seen.len() == 300
+    let back: Vec<diffs.Spot> = []
+    let at = diffs.Spot { file: 0, band: 0xffff_ffff }
+    while r.next_hunk(files, at, false) is .Some(next) {
+        back.push(next)
+        at = next
+    }
+    assert back.len() == 300 && back[0] == seen[299] && back[299] == seen[0]
+}
+
+test "hunk seeking starts, ends and crosses folded files" {
+    let added = diffs.diff(.None, .Some("new"), "", "one\ntwo\nthree\n", diffs.Options { context: 0 })
+    let plain = diffs.diff(.Some("p"), .Some("p"), "a\n", "a\n", diffs.Options {})
+    let files = [added, plain, hunk_many(3)]
+    let r = diffs.Rows {}
+    r.show(files, ["new", "plain", "changed"])
+    let start = diffs.Spot { file: 0, band: 0 }
+    assert r.next_hunk([], start, true) is .None
+    assert r.next_hunk(files, diffs.Spot { file: 3, band: 0 }, false) is .None
+    let first = r.next_hunk(files, start, true) ?? start
+    assert r.number(first) == 1 && r.line(first, .New) is .Some(at) && at.line == 1
+    let next = r.next_hunk(files, first, true) ?? start
+    assert next.file == 2 && r.next_hunk(files, next, false) == .Some(first)
+    assert r.next_hunk(files, diffs.Spot { file: 2, band: 0xffff_ffff }, true) is .None
+    r.set_collapsed(files, 2, true)
+    assert r.next_hunk(files, first, true) is .None
+    assert r.next_hunk(files, diffs.Spot { file: 2, band: 0xffff_ffff }, false) == .Some(first)
+    r.set_collapsed(files, 2, false)
+    let zero = r.next_hunk(files, first, true) ?? start
+    let folded = r.next_hunk(files, zero, true) ?? start
+    r.open(files, 2, 1, .All)
+    let opened = r.next_hunk(files, zero, true) ?? start
+    assert opened != folded && opened.band > folded.band && r.next_hunk(files, opened, false) == .Some(zero)
+    assert r.next_hunk(files, diffs.Spot { file: 2, band: 0xffff_ffff }, false) == r.next_hunk(files, opened, true)
+}
+
+test "seeking hunks matches the linear walk" (seed: u64) {
+    let rng = std.rand.seeded(seed + 3)
+    let files = [hunk_many(40), diffs.without_lines(.Some("x"), .None), hunk_many(32)]
+    let rows = diffs.Rows {}
+    rows.show(files, ["a", "x", "b"])
+    for _ in 0..24u64 {
+        let i = rng.below(files.len())
+        let which = i.to_u32()
+        if !files[i].hunks.is_empty() {
+            match rng.below(7) {
+                0 => {
+                    let g = rng.below(files[i].gaps().to_u64()).to_u32()
+                    let how: diffs.Open = match rng.below(4) { 0 => .Up, 1 => .Down, 2 => .Around, _ => .All }
+                    rows.open(files, which, g, how)
+                }
+                1 => rows.set_collapsed(files, which, rng.below(2) == 0),
+                2 => rows.set_editing(files, if rng.below(2) == 0 { .Some(which) } else { .None }),
+                3 => rows.set_split(files, rng.below(2) == 0),
+                4 => rows.set_body(files, which, if rng.below(2) == 0 { .Some(40.0) } else { .None }),
+                5 => rows.set_notes(files, [diffs.Note { file: which, at: diffs.LineRef { side: .New, line: 1 + rng.below(60).to_u32() }, h: 34.0, id: 1 }]),
+                _ => {
+                    let g = rng.below(files[i].gaps().to_u64()).to_u32()
+                    rows.open(files, which, g, .All)
+                }
+            }
+        }
+        for _ in 0..48u64 {
+            let file = rng.below(files.len()).to_u32()
+            let band = if rng.below(3) == 0 && !files[file.to_u64()].hunks.is_empty() {
+                let at = rng.below(files[file.to_u64()].hunks.len()).to_u32()
+                if hunk_anchor(rows, files[file.to_u64()], file, at) is .Some(s) { s.band } else { 0 }
+            } else { rng.below(120).to_u32() }
+            let from = diffs.Spot { file, band, k: rng.below(3).to_u32() }
+            assert rows.next_hunk(files, from, true) == hunk_next_linear(rows, files, from, true)
+            assert rows.next_hunk(files, from, false) == hunk_next_linear(rows, files, from, false)
+        }
+    }
+}
