@@ -136,37 +136,95 @@ fn words(mut v: ui.View<What>, key: str, text: str, color: u32, font: ui.Font) {
     v.text(key, text, v.style(ui.Style { color: .Some(kit.rgb(color)), font }))
 }
 
+/// The title gives up space last. Other labels shrink in proportion to their measured width.
+@derive(Copy)
+struct BarSpace { title: f32, factor: f32 }
+
+fn bar_space(room: f32, title: f32, others: f32) -> BarSpace {
+    let width = std.num.max(room, 0.0)
+    let held = std.num.min(title, width)
+    let left = width - held
+    BarSpace { title: held, factor: if others <= left { 1.0 } else { left / others } }
+}
+
+fn bar_label(mut v: ui.View<What>, text: str, width: f32, font: ui.Font, head: bool = false) -> str {
+    if width <= 0.0 { return "" }
+    if v.measure_text(text, font) <= width { return text.clone() }
+    if width < v.measure_text("…", font) { return "" }
+    if head { kit.cut_head(mut v, text, width, font) } else { kit.cut(mut v, text, width, font) }
+}
+
 priv fn Window.draw_bar(s: Window, mut v: ui.View<What>) {
-    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets { left: 84.0, right: 10.0, top: 0.0, bottom: 0.0 } })
+    let left = 84.0 * std.num.max(1.0, s.dense / std.num.max(0.1, s.pixels))
+    let font = kit.face(13.0)
+    let strong = kit.strong(13.0)
+    let branch = if s.edits.git { s.snapshot.branch.clone() } else { "" }
+    let bell = s.terminals.bell()
+    let update: Option<str> = if s.is_small() || s.edits.ask is .Some(.Update) { .None } else { s.updates.label() }
+    let title_w = v.measure_text(s.title, strong)
+    let branch_w = v.measure_text(branch, font)
+    let summary_w = if s.is_small() { 0.0 } else { v.measure_text(s.summary, font) }
+    let bell_w = if bell is .Some(label) { v.measure_text(label, font) } else { 0.0 }
+    let busy_w = s.busy.label_width(mut v)
+    // Each child after the title, including the flexible space, adds a ten-point gap.
+    let fixed = left + 10.0 + 10.0
+    if !branch.is_empty() { fixed += 40.0 }
+    if s.is_small() { fixed += 30.0 } else { fixed += 10.0 }
+    if bell is .Some(_) { fixed += 34.0 }
+    if update is .Some(label) { fixed += 26.0 + v.measure_text(label, font) }
+    if s.busy.long && s.busy.any() {
+        fixed += 10.0
+        if s.busy.ops[0].1 && !s.busy.stopping { fixed += 12.0 + v.measure_text("Stop", font) }
+    }
+    let file_w = 0.0
+    let pages = false
+    if s.in_diff() {
+        pages = s.has_pages()
+        if !s.changes.files.is_empty() {
+            fixed += 62.0 + v.measure_text("Unified", font) + v.measure_text("Split", font)
+        }
+    } else if s.pane.current() is .Some(b) {
+        fixed += 10.0
+        file_w = v.measure_text(shown(b.path), font)
+        pages = is_markdown(b.path)
+        if pages { fixed += 30.0 }
+    }
+    if pages { fixed += 62.0 + v.measure_text("Source", font) + v.measure_text("Page", font) }
+    let space = bar_space(s.w - fixed, title_w, branch_w + summary_w + bell_w + busy_w + file_w)
+    let scale = space.factor
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets { left, right: 10.0, top: 0.0, bottom: 0.0 } })
     v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), gap: 10.0, align: .Center, style }) { mut v =>
-        words(mut v, "title", s.title, kit.TEXT, kit.strong(13.0))
-        let branch = s.snapshot.branch
-        if s.edits.git && !branch.is_empty() {
+        let title = bar_label(mut v, s.title, space.title, strong)
+        words(mut v, "title", title, kit.TEXT, strong)
+        if !branch.is_empty() {
             let look = v.style(ui.Style { radius: 5.0, hover_bg: .Some(kit.rgb(0x262626)), pad: ui.Insets.xy(6.0, 0.0) })
             v.row("branch", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 4.0, align: .Center, style: look }) { mut v =>
                 v.on_click(.Run { what: .SwitchBranch })
                 v.describe(0, "Branch $branch")
                 v.stack("icon", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, 14.0, kit.rgb(kit.MUTED)) }
-                words(mut v, "name", branch, kit.MUTED, kit.face(13.0))
+                let name = bar_label(mut v, branch, branch_w * scale, font)
+                words(mut v, "name", name, kit.MUTED, font)
             }
         }
         if s.is_small() {
             widgets.icon_button(mut v, "back", .Undo, "Move Back to Main Window", widgets.Face {}, .Run { what: .MoveTabsBackToMainWindow })
-        } else if !s.summary.is_empty() {
-            words(mut v, "summary", s.summary, kit.MUTED, kit.face(13.0))
+        } else {
+            let summary = bar_label(mut v, s.summary, summary_w * scale, font)
+            words(mut v, "summary", summary, kit.MUTED, font)
         }
-        v.space()
-        s.draw_busy(mut v)
-        if s.terminals.bell() is .Some(label) {
+        s.draw_busy(mut v, busy_w * scale)
+        if bell is .Some(label) {
             let style = v.style(ui.Style { radius: 5.0, hover_bg: .Some(kit.rgb(kit.SEPARATOR)), pad: ui.Insets.xy(6.0, 0.0) })
             v.row("bell", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 6.0, style }) { mut v =>
                 v.on_click(.Bell)
                 v.describe(0, label)
                 v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { radius: 3.0, bg: .Some(kit.rgb(kit.MODIFIED)) }) })
-                words(mut v, "name", label, kit.MUTED, kit.face(13.0))
+                let text = bar_label(mut v, label, bell_w * scale, font)
+                words(mut v, "name", text, kit.MUTED, font)
             }
         }
-        if s.updates.label() is .Some(label) {
+        v.space()
+        if update is .Some(label) {
             v.row("update", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(kit.rgb(kit.SEPARATOR)), pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
                 v.on_click(.Run { what: .CheckForUpdates })
                 v.describe(0, label)
@@ -189,9 +247,7 @@ priv fn Window.draw_bar(s: Window, mut v: ui.View<What>) {
             return
         }
         let .Some(b) = s.pane.current() else { return }
-        let font = kit.face(13.0)
-        let taken = 84.0 + v.measure_text(s.title, kit.strong(13.0)) + v.measure_text(branch, font) + v.measure_text(s.summary, font) + if is_markdown(b.path) { 240.0 } else { 80.0 }
-        let path = kit.cut_head(mut v, shown(b.path).to_owned(), std.num.max(s.w - taken, 60.0), font)
+        let path = bar_label(mut v, shown(b.path).to_owned(), file_w * scale, font, true)
         words(mut v, "path", path, kit.MUTED, font)
         if is_markdown(b.path) {
             widgets.icon_button(mut v, "outline", .Outline, if s.outline { "Hide Outline" } else { "Show Outline" }, widgets.Face {}, .Run { what: .ShowOrHideOutline })
