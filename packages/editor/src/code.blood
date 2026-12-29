@@ -73,13 +73,20 @@ pub fn Code.fit(mut c: Code, e: Edit, w: f32, h: f32) {
 priv fn Code.keep(mut c: Code, e: Edit) {
     let code = c.grid.code
     c.scroll.fit(std.num.max(c.w - c.gutter(e), 0.0), c.h, e.text.widest().to_f32() * code.char_w + PAD_X * 2.0, e.text.lines().to_f32() * code.line_h + PAD_Y * 2.0)
-    let caret = e.caret().focus
+    let caret = c.focus(e)
     if c.seen != .Some((e.rev(), caret)) {
         c.seen = .Some((e.rev(), caret))
         c.brackets = if e.has_selection() { .None } else { e.text.brackets(caret) }
     }
     let (first, end) = c.lines(e)
     for i in first..end { c.grid.measure(e.text.line(i)) }
+    if !c.composing.is_empty() {
+        let line = e.text.line_of(c.focus(e))
+        if line >= first && line < end {
+            let (whole, _, _, _) = composed_line(e, c.composing, line)
+            c.grid.measure(whole)
+        }
+    }
 }
 
 /// Finds out how wide the writing is that no grid fits. The app's loop calls this after events.
@@ -94,8 +101,22 @@ pub fn Code.lines(c: Code, e: Edit) -> (u64, u64) {
 
 /// Where a place is, from the top left corner of the view.
 pub fn Code.place(c: Code, e: Edit, at: u64) -> (f32, f32) {
+    let at = if c.is_composing() && at == e.caret().focus { e.caret().from() } else { at }
     let line = e.text.line_of(at)
-    let x = c.grid.column(e.text.line(line), at - e.text.line_start(line)) * c.grid.code.char_w
+    let start = e.text.line_start(line)
+    let s = e.text.line(line)
+    let col = if !c.composing.is_empty() {
+        let (whole, lo, hi, has) = composed_line(e, c.composing, line)
+        let local = at - start
+        let more = if has { c.composing.len } else { 0 }
+        let edge = if at == e.caret().from() && has {
+            lo + c.composing_at
+        } else if local <= lo { local } else if local >= hi { local - hi + lo + more } else { lo + more }
+        c.grid.column(whole, edge)
+    } else {
+        c.grid.column(s, at - start)
+    }
+    let x = col * c.grid.code.char_w
     (c.gutter(e) + PAD_X + x - c.scroll.x, PAD_Y + line.to_f32() * c.grid.code.line_h - c.scroll.y)
 }
 
@@ -125,7 +146,7 @@ pub fn Code.reveal(mut c: Code, e: Edit) {
     let (x, y) = c.place(e, e.caret().focus)
     let gutter = c.gutter(e)
     // The first and the last line show with the room beyond them.
-    let line = e.text.line_of(e.caret().focus)
+    let line = e.text.line_of(c.focus(e))
     let top = if line == 0 { y - PAD_Y } else { y }
     let bottom = y + code.line_h + if line + 1 == e.text.lines() { PAD_Y } else { 0.0 }
     let dy = if top < 0.0 { top } else if bottom > c.h { bottom - c.h } else { 0.0 }
@@ -219,15 +240,15 @@ pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
         }
         .Text { text } => {
             c.blink.touch(ev.time_ns)
+            let composed = !c.composing.is_empty()
             c.end_composing()
-            e.typed(text)
+            if composed { e.group() { mut e => e.typed(text) } } else { e.typed(text) }
             shows = true
         }
         .Composing { text, caret } => {
             c.blink.touch(ev.time_ns)
             if e.locked { return out }
-            if e.has_selection() && !text.is_empty() { e.insert("") }
-            c.composing_at = std.num.min(caret, text.len())
+            c.composing_at = composing_offset(text, caret)
             c.composing = text.clone()
             shows = true
         }
@@ -242,7 +263,15 @@ pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
         _ => {}
     }
     out.changed = e.rev() != was
-    if out.changed || shows { c.scroll.fit(c.scroll.w, c.h, std.num.max(e.text.widest().to_f32() * c.grid.code.char_w + PAD_X * 2.0, c.scroll.full_w), e.text.lines().to_f32() * c.grid.code.line_h + PAD_Y * 2.0) }
+    if out.changed || shows {
+        let widest = e.text.widest().to_f32()
+        let wide = if c.composing.is_empty() { widest } else {
+            let line = e.text.line_of(c.focus(e))
+            let (whole, _, _, _) = composed_line(e, c.composing, line)
+            std.num.max(widest, c.grid.column(whole, whole.len))
+        }
+        c.scroll.fit(c.scroll.w, c.h, std.num.max(wide * c.grid.code.char_w + PAD_X * 2.0, c.scroll.full_w), e.text.lines().to_f32() * c.grid.code.line_h + PAD_Y * 2.0)
+    }
     if shows { c.reveal(e) } else { c.keep(e) }
     out
 }
@@ -255,6 +284,36 @@ priv fn Code.end_composing(mut c: Code) {
     c.composing_at = 0
 }
 pub fn Code.is_composing(c: Code) -> bool { !c.composing.is_empty() }
+
+/// Where an input method's caret is in what it composes, on a grapheme boundary.
+priv fn composing_offset(text: str, caret: u64) -> u64 {
+    let at = std.num.min(caret, text.len)
+    let at = text.floor_char_boundary(at)
+    if at == 0 || at == text.len { return at }
+    let from = std.text.prev_grapheme(text, at)
+    if std.text.next_grapheme(text, from) == at { at } else { from }
+}
+
+/// Keep the document and both ends of a selection intact through IME updates.
+fn Code.focus(c: Code, e: Edit) -> u64 { if c.is_composing() { e.caret().from() } else { e.caret().focus } }
+
+/// The line as it shows while an input method composes: what is selected is left out, and the
+/// composed text stands at the selection or caret. Says where the left out range starts and
+/// ends in the shown line, and whether the composed text is on it.
+priv fn composed_line(e: Edit, composing: str, line: u64) -> (str, u64, u64, bool) {
+    let s = e.text.line(line)
+    let start = e.text.line_start(line)
+    let end = start + s.len
+    let c = e.caret()
+    let at = c.from()
+    let put = at >= start && at <= end
+    let removed = !c.is_empty() && c.from() < end && c.to() > start
+    if !put && !removed { return (s.to_owned(), 0, 0, false) }
+    let lo = if removed { std.num.max(c.from(), start) - start } else { at - start }
+    let hi = if removed { std.num.min(c.to(), end) - start } else { lo }
+    let whole = if put { "${s[..lo]}${composing}${s[hi..]}" } else { "${s[..lo]}${s[hi..]}" }
+    (move whole, lo, hi, put)
+}
 
 priv fn Code.is_beside(c: Code, line: u64) -> bool {
     for b in c.beside { if line >= b.first && line <= b.last { return true } }

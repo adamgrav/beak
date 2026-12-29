@@ -181,3 +181,46 @@ test "two clicks take a word, three a line, and the bar can be dragged" {
         r.close()
     }
 }
+
+test "an input method replaces selected code once and cancels cleanly" {
+    let original = "let é = 1;\nlet y = 2;"
+    let e = editor.Edit.new(original)
+    let c = editor.Code {}
+    c.fit(e, 400.0, 100.0)
+    let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+    let _ = c.handle(mut e, ev)
+    e.select(4, 6)
+    let first = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "にほ", caret: 3 }, ..ev })
+    assert !first.changed && e.rev() == 0 && e.range() == (4, 6) && c.is_composing()
+    let update = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "日本", caret: 6 }, ..ev })
+    assert !update.changed && e.text.same(original) && e.range() == (4, 6)
+    let cancel = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev })
+    assert e.caret().focus == 6 && e.caret().anchor == 4
+    assert !cancel.changed && !c.is_composing() && e.text.same(original) && e.range() == (4, 6)
+    let _ = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "にほ", caret: 3 }, ..ev })
+    let commit = c.handle(mut e, ui.InputEvent { kind: .Text { text: "日本" }, ..ev })
+    assert commit.changed && !c.is_composing() && e.text.same("let 日本 = 1;\nlet y = 2;") && e.range() == (10, 10)
+    assert e.undo()
+    assert e.text.same(original) && e.range() == (4, 6)
+}
+
+test "a composed commit is its own undo step and its caret snaps to graphemes" {
+    let e = editor.Edit.new("")
+    let c = editor.Code {}
+    c.fit(e, 400.0, 100.0)
+    let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+    let _ = c.handle(mut e, ev)
+    let _ = c.handle(mut e, ui.InputEvent { kind: .Text { text: "a" }, ..ev })
+    let _ = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "に", caret: 3 }, ..ev })
+    let out = c.handle(mut e, ui.InputEvent { kind: .Text { text: "に" }, ..ev })
+    assert out.changed && e.text.same("aに")
+    assert e.undo() && e.text.same("a")
+    assert e.caret().focus == 1 && e.since(e.rev() + 1) is .None
+    let x0 = c.caret_rect(e).x
+    let _ = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "e\u{301}漢", caret: 2 }, ..ev })
+    assert c.caret_rect(e).x == x0
+    let _ = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "漢", caret: 3 }, ..ev })
+    let x1 = c.caret_rect(e).x
+    assert (x1 - x0 - 2.0 * c.grid.code.char_w).abs() < 0.01
+    let _ = c.handle(mut e, ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev })
+}

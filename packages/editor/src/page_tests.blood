@@ -211,3 +211,36 @@ test "a page that was changed many times is as one made anew" {
         assert c.focus == d.focus
     }
 }
+
+test "an input method replaces selected lines once and cancels cleanly" {
+    let original = "aé\n漢字 z"
+    let e = editor.Edit.new(original, .Page)
+    let p = page(e, plain(), 40.0, 100.0)
+    let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+    let _ = p.handle(mut e, ev)
+    e.select(1, 10)
+    let first = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "にほ", caret: 3 }, ..ev })
+    assert !first.changed && e.rev() == 0 && e.range() == (1, 10) && p.is_composing()
+    let update = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "日本", caret: 6 }, ..ev })
+    assert !update.changed && e.text.same(original) && e.range() == (1, 10)
+    assert e.caret().focus == 10 && e.caret().anchor == 1
+    assert p.pieces.len() == 1
+    assert p.pieces[0].flow is .Some(preview) && preview.shown == "a日本 z"
+    let cancel = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev })
+    assert !cancel.changed && !p.is_composing() && e.text.same(original) && e.range() == (1, 10)
+    let _ = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "にほ", caret: 3 }, ..ev })
+    let commit = p.handle(mut e, ui.InputEvent { kind: .Text { text: "日本" }, ..ev })
+    assert commit.changed && !p.is_composing() && e.text.same("a日本 z") && e.range() == (7, 7)
+    assert e.undo()
+    assert e.text.same(original) && e.range() == (1, 10)
+}
+
+test "a composing caret snaps to graphemes" {
+    let e = editor.Edit.new("a", .Page)
+    let p = page(e, plain(), 40.0, 100.0)
+    let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+    let _ = p.handle(mut e, ev)
+    let _ = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "e\u{301}x", caret: 2 }, ..ev })
+    assert p.place(editor.Caret.at(0)).0 == 0.0
+    let _ = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev })
+}
