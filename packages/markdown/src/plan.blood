@@ -88,6 +88,16 @@ const BLANK_QUOTE_H: f32 = 12.0
 const ACROSS_H: f32 = 23.0
 /// How high a line of code is on the page.
 const CODE_H: f32 = 20.5
+/// The most that a page's drawn blocks or rooms may take, times its length.
+priv const DRAW_ROOM: u64 = 8 << 20
+/// The most that a page's code copy buttons may take, times its length.
+priv const COPY_ROOM: u64 = 1 << 20
+
+/// Whether `count` drawn blocks or rooms of text of `len` bytes are too many to lay out.
+fn over_room(count: u64, len: u64) -> bool { count > 0 && len > DRAW_ROOM / count }
+
+/// How many code blocks show a copy button in text of `len` bytes.
+fn copies_shown(len: u64) -> u64 { std.num.max(COPY_ROOM / std.num.max(len, 1), 1) }
 
 /// The start of the line that `at` is in, and its end, before its break.
 fn line_start(text: str, at: u64) -> u64 {
@@ -502,6 +512,7 @@ priv fn Planner.code(mut r: Planner, text: str, from: u64, to: u64, lang: str, m
 
 /// Sets the blocks apart, by the empty lines between them if there are any.
 priv fn Planner.space(mut r: Planner, text: str) {
+    let picture = 0u64
     for i in 0..r.blocks.len() {
         let a = r.blocks[i]
         if a.rule { r.p.rooms.push(Space { at: a.to, h: RULE_AT + 1.0, rule: true }) }
@@ -509,8 +520,9 @@ priv fn Planner.space(mut r: Planner, text: str) {
         let b = r.blocks[i + 1]
         let breaks = 0u64
         for k in a.to..std.num.max(b.from, a.to) { if text.byte(k) == 10 { breaks += 1 } }
-        let drawn = false
-        for d in r.p.drawn { if d.to == a.to { drawn = true } }
+        // Top-level blocks and their rendered counterparts are both in source order.
+        while picture < r.p.drawn.len() && r.p.drawn[picture].to < a.to { picture += 1 }
+        let drawn = picture < r.p.drawn.len() && r.p.drawn[picture].to == a.to
         if breaks < 2 && !drawn { r.p.rooms.push(Space { at: a.to, h: std.num.max(std.num.max(a.below, b.above) - if a.rule { RULE_AT + 1.0 } else { 0.0 }, 1.0), rule: false }) }
     }
     let raw = std.Vec.filled(r.starts.len(), false)
@@ -551,6 +563,42 @@ priv fn Planner.space(mut r: Planner, text: str) {
     }
 }
 
+/// Whether this part of the source is covered by a rendered block.
+fn Plan.covered(p: Plan, at: u64, selected: Option<(u64, u64)>) -> bool {
+    for d in p.drawn {
+        if d.from > at { break }
+        if at < d.to && !(selected is .Some((a, b)) && a <= d.to && d.from <= b) { return true }
+    }
+    false
+}
+
+priv fn distance_to_code(c: Stretch, at: u64) -> u64 {
+    let a = std.num.max(c.from, at) - std.num.min(c.from, at)
+    let b = std.num.max(c.to, at) - std.num.min(c.to, at)
+    std.num.min(a, b)
+}
+
+/// The range that can contain copy buttons. Code blocks are disjoint and ordered. Visit
+/// the closest fences on either side of the caret, preferring the earlier one in a tie.
+/// Both hit testing and paint skip covered blocks in the resulting range.
+fn Plan.copy_range(p: Plan, len: u64, at: u64, selected: Option<(u64, u64)>) -> (u64, u64) {
+    let count = p.code.len()
+    let left = copies_shown(len)
+    if count <= left { return (0, count) }
+    let (a, b) = (0u64, count)
+    while a < b {
+        let mid = a + (b - a) / 2
+        if p.code[mid].from < at { a = mid + 1 } else { b = mid }
+    }
+    while left > 0 && (a > 0 || b < count) {
+        let prior = a > 0 && (b == count || distance_to_code(p.code[a - 1], at) <= distance_to_code(p.code[b], at))
+        let i = if prior { a - 1 } else { b }
+        if prior { a -= 1 } else { b += 1 }
+        if !p.covered(p.code[i].from, selected) { left -= 1 }
+    }
+    (a, b)
+}
+
 priv fn Planner.finish(move r: Planner, text: str) -> Plan {
     for i in 0..r.p.soft.len() { r.p.marks.push(Veil { from: r.p.soft[i], to: r.p.soft[i] + 1, blank: true, bullet: false, near_from: NEVER, near_to: NEVER }) }
     for l in 0..r.starts.len() {
@@ -570,5 +618,9 @@ priv fn Planner.finish(move r: Planner, text: str) -> Plan {
     }
     r.p.grounds.sort_by_key() { g => g.from }
     r.p.marks.sort_by_key() { m => (m.from, std.u64.MAX - m.to) }
+    // Typing would lag with this much in a text field.
+    let len = text.len
+    if over_room(r.p.drawn.len(), len) { r.p.drawn.clear() }
+    if over_room(r.p.rooms.len(), len) { r.p.rooms.clear() }
     r.p
 }
