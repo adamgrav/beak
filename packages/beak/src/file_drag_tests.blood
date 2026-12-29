@@ -1,0 +1,100 @@
+/// Which part of the tree receives a drag, press or keyboard command.
+namespace beak
+
+test "a press on one folder of a row stays on that folder through refresh and rename" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.root = "fixture"
+        s.list_files(["a/b/c/file", "d"])
+        s.fit()
+        s.explorer.focused = true
+        s.on(.Tree { e: .Down { x: 50.0, y: 12.0, right: false, clicks: 1, spot: .Part { at: 1 } } }, mut tx)
+        assert s.holding_file is .Some(entry) && entry.id == "a/b"
+        s.on(.Tree { e: .Up { x: 50.0, y: 12.0, spot: .Part { at: 1 } } }, mut tx)
+        assert s.row_in_use() == .Some("a/b") && s.explorer.is_open("a/b/c")
+        s.list_files(["a/b/c/file", "a/b/file", "d"])
+        assert s.row_in_use() == .Some("a/b") && s.chosen_folder() == "a/b"
+        s.list_files(["a/b/c/file", "d"])
+        assert s.row_in_use() == .Some("a/b")
+        s.on(.Tree { e: .Down { x: 32.0, y: 12.0, right: true, clicks: 1, spot: .Part { at: 0 } } }, mut tx)
+        assert tx.wishes.any { w => w is .Popup { subject: .Row { id, .. }, .. } && id == "a" }
+        s.on(.Tree { e: .Key { step: .Enter } }, mut tx)
+        assert s.naming is .Some(n) && n.id == "a/b" && n.name.text() == "b"
+        assert s.tree_rect() is .None
+        s.list_files(["a/b/c/file", "d", "new"])
+        assert s.naming is .Some(n) && n.id == "a/b"
+        s.end_naming(false, mut tx)
+        s.on(.Tree { e: .Down { x: 50.0, y: 300.0, right: false, clicks: 1, spot: .None } }, mut tx)
+        assert s.chosen_entry() is .None && s.chosen_folder().is_empty()
+    }
+}
+
+test "dragging files never opens them and only an inside release can move one" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("drag-in-tree", ["file"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("$root/a/b")?
+        std.sys.Fs.write_atomic("$root/a/b/leaf", "other")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.list_files(["a/b/leaf", "file"])
+        s.fit()
+        for how in 0..3 {
+            s.on(.Tree { e: .Down { x: 36.0, y: 35.0, right: false, clicks: 1, spot: .None } }, mut tx)
+            s.on(.Tree { e: .Moved { x: 36.0, y: 12.0, spot: .Part { at: 0 } } }, mut tx)
+            assert s.explorer.landing == .Some("a")
+            assert s.pane.open.is_empty() && is_file("$root/file")
+            if how == 0 { s.on(.Tree { e: .Cancel }, mut tx) }
+            else { s.on(.Tree { e: .Up { x: if how == 1 { -4.0 } else { 36.0 }, y: 12.0, spot: .Part { at: 0 } } }, mut tx) }
+            assert s.explorer.landing is .None && s.holding_file is .None
+        }
+        assert s.edits.ask is .None && s.pane.open.is_empty() && !is_file("$root/file")
+        assert std.sys.Fs.read_text("$root/a/file")? == "file"
+        assert s.chosen_entry() == .Some("a/file")
+    }
+}
+
+test "a Finder drop only reaches the visible Files tree and leaves copying to the worker" {
+    provide { std.sys.Host, ui.WindowHost, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.root = "fixture"
+        s.list_files(["a/file", "b"])
+        s.fit()
+        let .Some(box) = s.tree_rect() else { assert false; return }
+        let (x, y) = (box.x + 40.0, box.y + 12.0)
+        s.on_drop(mac.Drop { kind: .Enter, x, y, paths: [] }, mut tx)
+        assert s.explorer.landing == .Some("a")
+        s.on_drop(mac.Drop { kind: .Update, x, y: y + 100.0, paths: [] }, mut tx)
+        assert s.explorer.landing == .Some("")
+        s.on_drop(mac.Drop { kind: .Leave, x, y, paths: [] }, mut tx)
+        assert s.explorer.landing is .None
+        s.on_drop(mac.Drop { kind: .Drop, x: x + box.w, y, paths: ["/outside"] }, mut tx)
+        s.sidebar_open = false
+        s.on_drop(mac.Drop { kind: .Drop, x, y, paths: ["/outside"] }, mut tx)
+        s.sidebar_open = true
+        s.screen = .Changes
+        s.on_drop(mac.Drop { kind: .Drop, x, y, paths: ["/outside"] }, mut tx)
+        assert !tx.wishes.any { w => w is .Run { op: .Copy { .. } } }
+        s.screen = .Files
+        s.on_drop(mac.Drop { kind: .Drop, x, y, paths: ["/outside", "/deep/é"] }, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Copy { from, folder } } && folder == "a" && from == ["/outside", "/deep/é"] }
+        assert s.explorer.landing is .None
+    }
+}
+
+test "a decomposed Finder filename reveals the corresponding Git spelling after the fresh listing" {
+    provide { mac.Mac, std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.root = "fixture"
+        s.edits.git = true
+        for path in ["a/Crème.txt", "a/Crème.txt"] {
+            s.list_files([path.clone(), "b"])
+            s.reveal("b")
+            s.show_copied(["/outside/Crème.txt"], "a", mut tx)
+            assert s.chosen_entry() == .Some(path.clone()) && s.explorer.is_open("a")
+        }
+    }
+}

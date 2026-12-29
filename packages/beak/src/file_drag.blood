@@ -1,0 +1,115 @@
+/// Dragging within Files moves the entry. Files brought in from Finder are copied.
+namespace beak
+
+pub struct HeldFile {
+    pub id: str
+    pub x: f32
+    pub y: f32
+    pub spot: widgets.Spot
+    pub dragging: bool = false
+}
+
+fn Window.cancel_file_drag(mut s: Window) {
+    s.holding_file = .None
+    s.explorer.landing = .None
+}
+
+fn Window.tree_rect(s: Window) -> Option<mac.Rect> {
+    if !s.edits.has_folder() || !s.has_side() || !s.sidebar_open || s.screen != .Files ||
+        s.edits.ask is .Some(_) || s.enlarged is .Some(_) || s.palette is .Some(_) || s.naming is .Some(_) { return .None }
+    let scroll = s.explorer.scroll
+    if scroll.w <= 0.0 || scroll.h <= 0.0 { return .None }
+    .Some(mac.Rect { x: (RAIL_W + 10.0).to_f64(), y: (BAR_H + 1.0 + FILES_BAR_H).to_f64(), w: scroll.w.to_f64(), h: scroll.h.to_f64() })
+}
+
+/// A captured mouse-up can be outside the tree. Empty space *in* the tree is
+/// the root of the folder, even when the last visible row is a file.
+fn Window.tree_landing(s: Window, x: f32, y: f32, spot: widgets.Spot) -> Option<str> {
+    let scroll = s.explorer.scroll
+    if x < 0.0 || y < 0.0 || x >= scroll.w || y >= scroll.h || s.tree_rect() is .None { return .None }
+    let .Some(row) = s.explorer.row_at(y) else { return .Some("") }
+    s.explorer.folder_at(row, spot)
+}
+
+/// Finder gestures are reported by AppKit and have no corresponding tree
+/// pointer event. Match the separate folders with the same metrics as Tree.draw.
+fn Window.folder_spot(s: Window, x: f32, y: f32) -> widgets.Spot needs { ui.WindowHost } {
+    let .Some(i) = s.explorer.row_at(y) else { return .None }
+    let row = s.explorer.row(i)
+    if !row.folder || !row.name.contains("/") || s.host == 0 { return .None }
+    let left = s.explorer.name_box(i).x
+    let gap = ui.WindowHost.measure_text(s.host, "/", 13.0, ui.FACE_REGULAR.to_u64(), "") + 4.0
+    let at = 0u64
+    let name = row.name.to_owned()
+    for part in name.split_views("/") {
+        let w = ui.WindowHost.measure_text(s.host, part.to_owned(), 13.0, ui.FACE_REGULAR.to_u64(), "")
+        if x >= left && x < left + w { return .Part { at } }
+        left += w + gap
+        at += 1
+    }
+    .None
+}
+
+fn Window.on_drop(mut s: Window, e: mac.Drop, mut tx: Tx) needs { ui.WindowHost } {
+    s.cancel_file_drag()
+    if e.kind is .Leave { return }
+    let .Some(area) = s.tree_rect() else { return }
+    let (x, y) = ((e.x - area.x).to_f32(), (e.y - area.y).to_f32())
+    let .Some(folder) = s.tree_landing(x, y, s.folder_spot(x, y)) else { return }
+    if e.kind is .Drop {
+        if !e.paths.is_empty() { s.run(.Copy { from: e.paths.clone(), folder }, mut tx) }
+    } else { s.explorer.landing = .Some(folder) }
+}
+
+/// Delay a single press until release so dragging an entry never opens it.
+/// Keep its identity, too, as the watcher may have rebuilt the rows in between.
+fn Window.file_gesture(mut s: Window, e: widgets.TreeEvent, mut tx: Tx) -> bool needs { Machine } {
+    match e {
+        .Down { x, y, right, clicks, spot } => {
+            s.cancel_file_drag()
+            if right { return false }
+            if s.explorer.scroll.grab(x, y) { return true }
+            let .Some(row) = s.explorer.row_at(y) else { s.reveal(""); return true }
+            if clicks != 1 || s.tree_rect() is .None { return false }
+            let .Some(id) = s.explorer.path_at(row, spot) else { return false }
+            s.holding_file = .Some(HeldFile { id, x, y, spot })
+            return true
+        }
+        .Moved { x, y, spot } => {
+            let .Some(held) = std.mem.take(mut s.holding_file) else { return false }
+            if held.dragging || (x - held.x).abs() > 5.0 || (y - held.y).abs() > 5.0 {
+                held.dragging = true
+                s.explorer.landing = s.tree_landing(x, y, spot)
+            }
+            s.holding_file = .Some(held)
+        }
+        .Up { x, y, spot } => {
+            s.explorer.landing = .None
+            let .Some(held) = std.mem.take(mut s.holding_file) else { return false }
+            let .Some(folder) = s.tree_landing(x, y, spot) else { return true }
+            if held.dragging || (x - held.x).abs() > 5.0 || (y - held.y).abs() > 5.0 {
+                s.move_into(held.id, folder, mut tx)
+            } else if s.explorer.row_at(held.y) is .Some(row) && s.explorer.path_at(row, held.spot) == .Some(held.id) {
+                s.tree_action(.Down { x: held.x, y: held.y, right: false, clicks: 1, spot: held.spot }, mut tx)
+            }
+            return true
+        }
+        .Left => s.explorer.landing = .None
+        .Cancel | .Focused { on: false } | .Key { .. } | .Letters { .. } | .Erase => s.cancel_file_drag()
+        _ => {}
+    }
+    false
+}
+
+/// The fresh listing arrives before the worker reports completion. Prefer its
+/// spelling of the first file even if Finder provided a decomposed name.
+fn Window.show_copied(mut s: Window, from: Vec<str>, folder: str, mut tx: Tx) needs { mac.Mac } {
+    if from.is_empty() || s.naming is .Some(_) { return }
+    let name = name_of(from[0])
+    let path = if folder.is_empty() { name.to_owned() } else { "$folder/$name" }
+    if s.edits.git && !s.explorer.contains(path) && !s.is_dir(path) {
+        let composed = mac.composed_name(path)
+        if composed != path && (s.explorer.contains(composed) || s.is_dir(composed)) { path = composed }
+    }
+    s.show_entry(path, false, mut tx)
+}
