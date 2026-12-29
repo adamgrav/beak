@@ -1,0 +1,104 @@
+namespace beak
+
+priv fn tab_side(path: str) -> Side { Side { staged: false, path: path.clone() } }
+
+priv fn payload(id: str, since: str, subject: str, old: str, new: str) -> Shown {
+    let changes: Vec<repo.Change> = []
+    changes.push(repo.Change { path: "a.txt", status: .Modified, old: old.clone(), new: new.clone() })
+    let files: Vec<diffs.FileDiff> = []
+    files.push(diffs.diff(.Some("a.txt"), .Some("a.txt"), old.clone(), new.clone()))
+    let against: Option<repo.Branch> = .None
+    if is_compared(id) {
+        against = .Some(repo.Branch { name: "main", remote: .Some("origin"), current: false, time: 0 })
+    }
+    Shown {
+        about: repo.Commit {
+            id: id.clone()
+            parents: [since.clone()].to_vec()
+            refs: []
+            author: ""
+            time: 0
+            subject: subject.clone()
+        }
+        against
+        more: 0
+        changes
+        diffs: files
+    }
+}
+
+/// The ids that open diff tabs and the current sidebar payload refer to.
+priv fn cache_refs(tabs: [DiffTab], sidebar: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..tabs.len() {
+        if tabs[i].commit is .Some(id) { out.push(id.clone()) }
+    }
+    if sidebar is .Some(id) { out.push(id.clone()) }
+    out
+}
+
+test "two tabs share one commit payload until every reference closes" {
+    let cache = BranchCache.new()
+    let id = "a41f09c"
+    let all_tab = DiffTab.all(.Some(id.clone()))
+    let file_tab = DiffTab.of(.Some(id.clone()), tab_side("a.txt"))
+    cache.insert(move payload(id.clone(), "base", "first", "one\n", "two\n"))
+    assert cache.len() == 1
+
+    // Reading does not move or empty the payload.
+    for _ in 0..2 {
+        let .Some(s) = cache.find(id.clone()) else { assert false; return }
+        assert s.about.subject == "first"
+        assert s.changes.len() == 1 && s.diffs.len() == 1
+    }
+
+    cache.prune(cache_refs([all_tab.clone(), file_tab.clone()], .None))
+    assert cache.len() == 1 && cache.find(id.clone()) is .Some(_)
+    cache.prune(cache_refs([all_tab], .None))
+    assert cache.len() == 1 && cache.find(id.clone()) is .Some(_)
+    // The sidebar still holds it with no tab open.
+    cache.prune(cache_refs([], .Some(id.clone())))
+    assert cache.len() == 1 && cache.find(id.clone()) is .Some(_)
+    cache.prune(cache_refs([], .None))
+    assert cache.len() == 0 && cache.find(id) is .None
+}
+
+test "replacements refresh one entry and comparisons do not stay stale" {
+    let cache = BranchCache.new()
+    let commit = "a41f09c"
+    cache.insert(move payload(commit.clone(), "base", "old commit", "one\n", "two\n"))
+    cache.insert(move payload(commit.clone(), "base", "new commit", "one\n", "three\n"))
+    assert cache.len() == 1
+    let .Some(c) = cache.find(commit.clone()) else { assert false; return }
+    assert c.about.subject == "new commit"
+    assert c.changes.len() == 1 && c.changes[0].new == "three\n"
+
+    let compared = "compared:origin/main"
+    cache.insert(move payload(compared.clone(), "base1", "Compared with origin/main", "a\n", "b\n"))
+    cache.insert(move payload(compared.clone(), "base2", "Compared with origin/main", "a\n", "c\n"))
+    assert cache.len() == 2
+    let .Some(s) = cache.find(compared.clone()) else { assert false; return }
+    assert s.about.parents == ["base2"]
+    assert s.changes.len() == 1 && s.changes[0].new == "c\n"
+    assert s.against is .Some(_)
+
+    // The borrowed payload drives the same-comparison check without a copy.
+    let compared_now = repo.Compared {
+        since: "base2"
+        changes: s.changes.clone()
+    }
+    let branch = repo.Branch { name: "main", remote: .Some("origin"), current: false, time: 0 }
+    assert same_comparison(s, compared_now, branch)
+}
+
+test "take moves a payload out and insert moves it back" {
+    let cache = BranchCache.new()
+    let id = "b52e10d"
+    cache.insert(move payload(id.clone(), "base", "moved", "a\n", "b\n"))
+    let .Some(taken) = cache.take(id.clone()) else { assert false; return }
+    assert taken.about.subject == "moved" && taken.diffs.len() == 1
+    assert cache.len() == 0 && cache.find(id.clone()) is .None
+    assert cache.take(id.clone()) is .None
+    cache.insert(move taken)
+    assert cache.len() == 1 && cache.find(id) is .Some(_)
+}

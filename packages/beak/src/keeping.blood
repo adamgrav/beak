@@ -10,6 +10,7 @@ pub fn Window.as_kept(s: Window) -> repo.Kept {
         sidebar: .Some(repo.pair(s.sidebar, s.sidebar_open))
         unified: !s.split_diff, pages: s.pages, blame: s.blame.on, outline: s.outline
         message: s.source.typed(), note: s.review.writing(), tabs, active
+        aside: s.aside.clone()
     }
     for p in s.beside {
         let (tabs, active) = kept_tabs(p)
@@ -22,16 +23,21 @@ pub fn Window.as_kept(s: Window) -> repo.Kept {
 /// The tabs of `p` that are worth keeping, and which one shows.
 priv fn kept_tabs(p: Pane) -> (Vec<repo.KeptTab>, u64) {
     let tabs: Vec<repo.KeptTab> = []
-    let active: u64 = 0
     for i in 0..p.open.len() {
         let b = p.open[i]
         if is_untitled(b.path) && b.edit.text.is_empty() { continue }
-        if i == p.active { active = tabs.len() }
+        if b.diff is .Some(tab) && !tab.persistable() { continue }
         tabs.push(repo.KeptTab {
             path: b.path.clone(), source: b.shown is .Source, preview: b.preview, caret: b.edit.caret().focus
             scroll: repo.pair(b.view.scroll.x, b.view.scroll.y)
             page_scroll: b.page.page.scroll.y
         })
+    }
+    let active: u64 = 0
+    if p.path() is .Some(now) {
+        for i in 0..tabs.len() {
+            if tabs[i].path == now { active = i; break }
+        }
     }
     (tabs, active)
 }
@@ -48,16 +54,21 @@ pub fn Window.bring_back(mut s: Window, was: repo.Kept, mut tx: Tx) needs { Mach
     if !kept.root.is_empty() && !s.edits.has_folder() {
         // The folder is gone: what was in it goes by its whole path.
         let root = kept.root.clone()
-        for i in 0..kept.tabs.len() { kept.tabs[i].path = whole(root, kept.tabs[i].path) }
+        for i in 0..kept.tabs.len() {
+            if !is_diff(kept.tabs[i].path) { kept.tabs[i].path = whole(root, kept.tabs[i].path) }
+        }
         for i in 0..kept.drafts.len() { kept.drafts[i].path = whole(root, kept.drafts[i].path) }
         if kept.beside is .Some(side) {
             let other = side.clone()
-            for i in 0..other.tabs.len() { other.tabs[i].path = whole(root, other.tabs[i].path) }
+            for i in 0..other.tabs.len() {
+                if !is_diff(other.tabs[i].path) { other.tabs[i].path = whole(root, other.tabs[i].path) }
+            }
             kept.beside = .Some(other)
         }
         s.error = .None
         s.loading = false
     }
+    s.aside = kept.aside.clone()
     s.kin.owner = kept.owner
     if kept.id != 0 { s.kin.id = kept.id }
     s.keeping.used = kept.used
@@ -100,11 +111,31 @@ pub fn Window.bring_back(mut s: Window, was: repo.Kept, mut tx: Tx) needs { Mach
     s.stale = true
 }
 
+/// A placeholder for a tab with a diff, until the diff is read again.
+pub fn Buffer.diff_tab(id: u64, move tab: DiffTab, preview: bool) -> Buffer {
+    let key = tab.key()
+    let b = Buffer.new(id, key, "", .Some("it is a diff"), preview)
+    b.shown = .Source
+    b.diff = .Some(tab)
+    b
+}
+
 /// The files as they were, of those still there, and which one shows.
 priv fn Window.open_again(mut s: Window, tabs: Vec<repo.KeptTab>, active: u64, mut tx: Tx) -> Pane needs { Machine } {
+    let now: Option<str> = if active < tabs.len() { .Some(tabs[active].path.clone()) } else { .None }
     let p = Pane { id: tx.number() }
     for i in 0..tabs.len() {
         let t = tabs[i]
+        if is_diff(t.path) {
+            if !s.edits.git { continue }
+            let .Some(tab) = DiffTab.from_key(t.path) else { continue }
+            let b = Buffer.diff_tab(tx.number(), move tab, t.preview)
+            b.page.page.scroll.y = t.page_scroll
+            b.view.scroll.x = t.scroll.a
+            b.view.scroll.y = t.scroll.b
+            p.open.push(b)
+            continue
+        }
         let locked: Option<str> = .None
         if !s.edits.is_unsaved(t.path) {
             let .Ok(read) = (try read(s.edits.root, t.path)) else { continue }
@@ -118,8 +149,12 @@ priv fn Window.open_again(mut s: Window, tabs: Vec<repo.KeptTab>, active: u64, m
         b.page.page.scroll.y = t.page_scroll
         b.view.scroll.x = t.scroll.a
         b.view.scroll.y = t.scroll.b
-        if i == active { p.active = p.open.len() }
         p.open.push(b)
+    }
+    if now is .Some(path) {
+        for j in 0..p.open.len() {
+            if p.open[j].path == path { p.active = j; break }
+        }
     }
     p
 }

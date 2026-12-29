@@ -98,3 +98,101 @@ test "keeps the active Markdown tab and its scroll when an earlier file is gone"
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "brings back diff tabs from escaped NUL keys and keeps other worktrees" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("old-diff")
+        let tx = Tx {}
+        let json = std.text.join([
+            "{\"root\":\"$root\",",
+            "\"tabs\":[{\"path\":\"\\u0000staged/dir/a b.rs\",\"preview\":true,\"scroll\":[1.5,22.5],\"page_scroll\":7.0},",
+            "{\"path\":\"\\u0000changes\",\"source\":true}],",
+            "\"active\":1,\"aside\":[{\"root\":\"/other\",\"message\":\"keep\"}]}"
+        ], "")
+        let kept = std.json.decode<repo.Kept>(json) ?? repo.Kept {}
+        assert kept.root == root && kept.tabs.len() == 2
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.edits.git = true
+        there.bring_back(kept.clone(), mut tx)
+        assert there.aside.len() == 1 && there.aside[0].root == "/other" && there.aside[0].message == "keep"
+        assert there.pane.open.len() == 2 && there.pane.active == 1
+        let first = there.pane.open[0]
+        assert first.path == "\0staged/dir/a b.rs" && is_diff(first.path)
+        assert first.diff == Option.Some(DiffTab { commit: .None, file: .Some(Side { staged: true, path: "dir/a b.rs" }) })
+        assert first.preview && first.edit.text.is_empty() && first.locked is .Some(_) && first.shown is .Source
+        assert first.view.scroll.x == 1.5 && first.view.scroll.y == 22.5 && first.page.page.scroll.y == 7.0
+        assert there.pane.open[1].path == "\0changes"
+        assert there.pane.open[1].diff == Option.Some(DiffTab.all(.None))
+        assert there.pane.open[1].locked is .Some(_)
+
+        // A diff is never opened as a real file outside a repository.
+        let gone = Window.load(3, .None, mut tx)
+        gone.bring_back(kept, mut tx)
+        assert gone.pane.open.is_empty()
+        assert gone.aside.len() == 1 && gone.aside[0].root == "/other"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "keeps diff tabs and active tabs across a split and skips commits" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("diff-split")
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.edits.git = true
+        s.open("code.rs", .None, true, mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("code.rs", first, .Side { right: true }, false, mut tx)
+
+        s.pane.open.push(Buffer.diff_tab(tx.number(), DiffTab.all(.Some("abc1234")), false))
+        let all = Buffer.diff_tab(tx.number(), DiffTab.all(.None), true)
+        all.page.page.scroll.y = 45.5
+        all.view.scroll.x = 3.0
+        all.view.scroll.y = 88.0
+        s.pane.open.push(all)
+        s.activate(2)
+
+        s.beside[0].open.push(Buffer.diff_tab(tx.number(), DiffTab.all(.Some("abc1234")), true))
+        let one = Buffer.diff_tab(tx.number(), DiffTab.of(.None, Side { staged: true, path: "notes.md" }), false)
+        one.page.page.scroll.y = 13.5
+        one.view.scroll.x = 1.5
+        one.view.scroll.y = 40.0
+        s.beside[0].open.push(one)
+        s.beside[0].active = 2
+
+        s.aside.push(repo.Kept { root: "/elsewhere", used: 12, message: "wip" })
+        let kept = s.as_kept()
+        assert kept.active == 1 && kept.tabs.len() == 2
+        assert kept.tabs[0].path == "code.rs" && kept.tabs[1].path == "\0changes"
+        let .Some(side) = kept.beside.clone() else { assert false; return }
+        assert side.tabs.len() == 2 && side.active == 1
+        assert side.tabs[0].path == "notes.md" && side.tabs[1].path == "\0staged/notes.md"
+        assert kept.aside.len() == 1 && kept.aside[0].root == "/elsewhere" && kept.aside[0].message == "wip"
+
+        let json = std.json.encode(kept)
+        let kept = std.json.decode<repo.Kept>(json) ?? repo.Kept {}
+        assert kept.tabs.len() == 2 && kept.tabs[1].path == "\0changes"
+        assert kept.aside.len() == 1 && kept.aside[0].message == "wip"
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.edits.git = true
+        there.bring_back(kept.clone(), mut tx)
+        assert there.aside == kept.aside
+        assert there.pane.open.len() == 2 && there.pane.active == 1
+        let all = there.pane.open[1]
+        assert all.path == "\0changes" && all.diff == Option.Some(DiffTab.all(.None))
+        assert all.preview && all.locked is .Some(_) && all.edit.text.is_empty() && all.shown is .Source
+        assert all.view.scroll.x == 3.0 && all.view.scroll.y == 88.0 && all.page.page.scroll.y == 45.5
+        assert there.beside.len() == 1
+        assert there.beside[0].open.len() == 2 && there.beside[0].active == 1
+        let one = there.beside[0].open[1]
+        assert one.path == "\0staged/notes.md"
+        assert one.diff == Option.Some(DiffTab.of(.None, Side { staged: true, path: "notes.md" }))
+        assert !one.preview && one.locked is .Some(_) && one.edit.text.is_empty() && one.shown is .Source
+        assert one.view.scroll.x == 1.5 && one.view.scroll.y == 40.0 && one.page.page.scroll.y == 13.5
+        assert there.as_kept() == kept
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
