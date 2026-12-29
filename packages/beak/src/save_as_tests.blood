@@ -1,0 +1,42 @@
+namespace beak
+
+test "Save As cannot overwrite an unsaved destination or forget its other tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-as-destination", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for path in ["a", "b"] {
+            s.open(path, .None, true, mut tx)
+            s.pane.open[s.pane.active].edit.insert("mine ")
+            s.typed(mut tx)
+        }
+        let tabs = s.pane.open.len()
+        s.save_chosen("a", [], .Stay, .Some("$root/b"), mut tx)
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message.contains("unsaved")
+        assert (try repo.read("$root/b")) is .Ok(read) && read.text == "b"
+        assert s.edits.draft("a") == .Some("mine a")
+        assert s.edits.draft("b") == .Some("mine b")
+        assert s.pane.open.len() == tabs
+        // A confirmed replacement may continue after the other edit has been saved.
+        s.edits.ask = .None
+        s.save(["b"], false, .Stay, mut tx)
+        assert !s.edits.is_unsaved("b")
+        s.save_chosen("a", [], .Stay, .Some("$root/b"), mut tx)
+        assert s.edits.ask is .None
+        assert (try repo.read("$root/b")) is .Ok(read) && read.text == "mine a"
+        assert !s.edits.is_unsaved("b") && s.pane.path() == .Some("b")
+    }
+}
+
+test "Save As requires the source to still have text when the sheet returns" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-as-source", ["real"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.save_chosen("gone", [], .Stay, .Some("$root/real"), mut tx)
+        assert s.edits.ask is .Some(.Notice { .. })
+        assert (try repo.read("$root/real")) is .Ok(read) && read.text == "real"
+    }
+}
