@@ -1,0 +1,92 @@
+namespace widgets.tests
+
+struct AxList { list: widgets.List, meta: bool }
+
+priv fn ax_list_row(i: u64) -> ui.Id { ui.key("rows").index(i) }
+
+priv fn ax_list_meta(i: u64) -> widgets.RowMeta {
+    widgets.RowMeta {
+        label: match i { 0 => "alpha", 1 => "beta", 2 => "gamma", 3 => "delta", _ => "epsilon" }
+        flags: match i { 1 => ui.SELECTED, 2 => ui.EXPANDED, _ => 0u8 }
+        value: if i == 3 { "note" } else { "" }
+    }
+}
+
+priv fn ax_list_paint(mut v: ui.View<widgets.ListEvent>, i: u64, y: f32) {
+    kit.fill(mut v, 0.0, y, 200.0, 24.0, kit.rgb(kit.PANEL))
+    kit.put(mut v, "row $i", 4.0, y, 100.0, 24.0, kit.rgb(kit.TEXT), kit.face(13.0))
+}
+
+priv fn ax_list_draw(s: AxList, mut v: ui.View<widgets.ListEvent>) {
+    if s.meta {
+        s.list.draw_roles(mut v, "rows", "Files", ax_list_meta) { mut v, i, y => ax_list_paint(mut v, i, y) }
+    } else {
+        s.list.draw(mut v, "rows", "Files") { mut v, i, y => ax_list_paint(mut v, i, y) }
+    }
+}
+
+priv fn ax_list_scene(move list: widgets.List, meta: bool, w: f32, h: f32) -> ui.Scene<widgets.ListEvent> {
+    let app = AxList { list, meta }
+    let scene = ui.Scene.open<widgets.ListEvent>(256u64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_list_draw)
+    scene
+}
+
+test "list rows expose native list roles and metadata" {
+    let l = widgets.List { len: 4 }
+    l.fit(200.0, 120.0)
+    let w = ax_list_scene(l, true, 200.0, 120.0)
+    assert w.a11y.speak(ui.key("rows")) == "list, Files"
+    assert w.a11y.speak(ax_list_row(0)) == "alpha, list item, 1 of 4"
+    assert w.a11y.speak(ax_list_row(1)) == "beta, list item, selected, 2 of 4"
+    assert w.a11y.speak(ax_list_row(2)) == "gamma, list item, expanded, 3 of 4"
+    assert w.a11y.speak(ax_list_row(3)) == "delta, list item, note, 4 of 4"
+    assert w.a11y_count() == 5
+    assert ui.Scene.rect_of(w, ax_list_row(0)) is .Some(a) && a.y == 0.0 && a.h == 24.0
+    assert ui.Scene.rect_of(w, ax_list_row(1)) is .Some(b) && b.y == 24.0 && b.h == 24.0
+}
+
+test "list rows keep row y positions across gaps and scrolling" {
+    let l = widgets.List { len: 5, row_h: 24.0, pad: 6.0, gaps: [(1, 10.0), (3, 4.0)] }
+    l.fit(200.0, 80.0)
+    let w = ax_list_scene(l, true, 200.0, 80.0)
+    assert w.a11y.speak(ax_list_row(0)) == "alpha, list item, 1 of 5"
+    assert w.a11y.speak(ax_list_row(1)) == "beta, list item, selected, 2 of 5"
+    assert w.a11y.speak(ax_list_row(2)) == "gamma, list item, expanded, 3 of 5"
+    assert w.a11y.node(ax_list_row(3)) is .None
+    assert w.a11y_count() == 4
+    assert ui.Scene.rect_of(w, ax_list_row(0)) is .Some(r0) && r0.y == 6.0
+    assert ui.Scene.rect_of(w, ax_list_row(1)) is .Some(r1) && r1.y == 40.0
+    assert ui.Scene.rect_of(w, ax_list_row(2)) is .Some(r2) && r2.y == 64.0
+
+    let scrolled = widgets.List { len: 5, row_h: 24.0, pad: 6.0, gaps: [(1, 10.0), (3, 4.0)] }
+    scrolled.fit(200.0, 80.0)
+    let _ = scrolled.scroll.to(0.0, 50.0)
+    let ws = ax_list_scene(scrolled, true, 200.0, 80.0)
+    assert ws.a11y.node(ax_list_row(0)) is .None
+    assert ws.a11y.speak(ax_list_row(1)) == "beta, list item, selected, 2 of 5"
+    assert ws.a11y_count() == 5
+    assert ui.Scene.rect_of(ws, ax_list_row(1)) is .Some(s1) && s1.y == -10.0
+    assert ui.Scene.rect_of(ws, ax_list_row(2)) is .Some(s2) && s2.y == 14.0
+    assert ui.Scene.rect_of(ws, ax_list_row(3)) is .Some(s3) && s3.y == 42.0
+    assert ui.Scene.rect_of(ws, ax_list_row(4)) is .Some(s4) && s4.y == 66.0
+
+    let plain = widgets.List { len: 5, row_h: 24.0, pad: 6.0, gaps: [(1, 10.0), (3, 4.0)] }
+    plain.fit(200.0, 80.0)
+    let _ = plain.scroll.to(0.0, 50.0)
+    let wp = ax_list_scene(plain, false, 200.0, 80.0)
+    assert wp.a11y.speak(ui.key("rows")) == "list, Files"
+    assert wp.a11y.speak(ax_list_row(1)) == "list item, 2 of 5"
+    assert ui.Scene.rect_of(wp, ax_list_row(1)) is .Some(p1) && p1.y == -10.0
+}
+
+test "an empty list is still one native list" {
+    let l = widgets.List { len: 0 }
+    l.fit(200.0, 80.0)
+    let w = ax_list_scene(l, true, 200.0, 80.0)
+    assert w.a11y.speak(ui.key("rows")) == "list, Files"
+    assert w.a11y_count() == 1
+    assert ui.Scene.rect_of(w, ui.key("rows")) is .Some(box) && box.w == 200.0 && box.h == 80.0
+}

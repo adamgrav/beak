@@ -27,6 +27,13 @@ pub enum ListEvent {
 @derive(Copy)
 pub struct Pressed { pub row: Option<u64>, pub x: f32, pub y: f32, pub right: bool, pub clicks: u32, pub mods: ui.Mods }
 
+/// What a screen reader says about one row, as `View.describe_label` and `View.describe` take it.
+pub struct RowMeta {
+    pub label: str = ""
+    pub flags: u8 = 0u8
+    pub value: str = ""
+}
+
 /// How high all rows are together.
 pub fn List.full_h(l: List) -> f32 {
     let gaps: f32 = 0.0
@@ -49,6 +56,48 @@ pub fn List.y_of(l: List, row: u64) -> f32 { l.top(row) - l.scroll.y }
 priv fn List.gap_above(l: List, row: u64) -> f32 {
     for g in l.gaps { if g.0 == row { return g.1 } }
     0.0
+}
+
+/// How far the rows before `row` move it down, when gaps may share a row.
+priv fn List.gap_before(l: List, row: u64) -> f32 {
+    let y: f32 = 0.0
+    for g in l.gaps { if g.0 == row { y += g.1 } }
+    y
+}
+
+/// The rows that show, in order, as `(first, end)`.
+priv fn List.visible(l: List) -> (u64, u64) {
+    let h = l.scroll.h
+    let first: u64 = 0
+    let above = ((l.scroll.y - l.pad) / l.row_h).to_u64()
+    // Gaps only push rows down, so none before this one is in sight without them.
+    if above > 0 { first = above }
+    while first > 0 && l.y_of(first) + l.row_h > 0.0 { first -= 1 }
+    let start = l.len
+    let end = l.len
+    let i = first
+    while i < l.len {
+        let y = l.y_of(i)
+        // What stands above a row shows before the row does.
+        if y - l.gap_above(i) >= h { end = i; break }
+        if y + l.row_h > 0.0 && start == l.len { start = i }
+        i += 1
+    }
+    if start == l.len {
+        let fallback = std.num.min(first, l.len)
+        return (fallback, fallback)
+    }
+    (start, end)
+}
+
+/// The scroll bar at `dy` in the open row's coordinates.
+priv fn List.paint_bar(l: List, mut v: ui.View<ListEvent>, dy: f32) {
+    if !l.scroll.near && !l.scroll.is_held() { return }
+    if l.scroll.thumb() is .Some((at, long)) {
+        let bold = l.scroll.over || l.scroll.is_held()
+        let w: f32 = if bold { 8.0 } else { 6.0 }
+        kit.fill(mut v, l.scroll.w - w - 2.0, dy + at + 2.0, w, long - 4.0, kit.bar_color(bold), w / 2.0)
+    }
 }
 
 pub fn List.row_at(l: List, y: f32) -> Option<u64> {
@@ -93,25 +142,44 @@ pub fn List.handle(mut l: List, e: ListEvent) -> Option<Pressed> {
     .None
 }
 
-/// Draws the rows in sight. `paint` puts one at the height it is given.
-pub fn List.draw(l: List, mut v: ui.View<ListEvent>, key: str, name: str, paint: |mut ui.View<ListEvent>, u64, f32| -> ()) {
+/// Draws the rows in sight as list items of a native list. `meta` supplies what each row says to
+/// a screen reader; rows with no metadata still appear as unlabelled list items.
+pub fn List.draw_roles(l: List, mut v: ui.View<ListEvent>, key: str, name: str,
+    meta: |u64| -> RowMeta, paint: |mut ui.View<ListEvent>, u64, f32| -> ()) {
     let (w, h) = (l.scroll.w, l.scroll.h)
-    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+    let (first, end) = l.visible()
+    let at = ui.ListAt {
+        first, end
+        anchor: first
+        top: if first < l.len { l.y_of(first) } else { 0.0 }
+        sticky: .None
+        count: l.len
+    }
+    v.list(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
         v.describe(0, name)
-        let first: u64 = 0
-        let above = ((l.scroll.y - l.pad) / l.row_h).to_u64()
-        // Gaps only push rows down, so none before this one is in sight without them.
-        if above > 0 { first = above }
-        while first > 0 && l.y_of(first) + l.row_h > 0.0 { first -= 1 }
-        let i = first
-        while i < l.len {
-            let y = l.y_of(i)
-            // What stands above a row shows before the row does.
-            if y - l.gap_above(i) >= h { break }
-            if y + l.row_h > 0.0 { paint(mut v, i, y) }
-            i += 1
+        if first == end {
+            List.paint_bar(l, mut v, 0.0)
+        } else {
+            let laid = l.y_of(first)
+            let i = first
+            while i < end {
+                let at_row = i
+                let top = laid
+                let row = meta(at_row)
+                let y = l.y_of(at_row)
+                // List layout places rows edge to edge, so carry the room before the next row in
+                // this row's height while keeping the row's own top at `y`.
+                let h_row = l.row_h + if at_row + 1 < end { l.gap_before(at_row + 1) } else { 0.0 }
+                v.stack_ix(at_row, ui.Box { w: .Fixed(w), h: .Fixed(h_row) }) { mut v =>
+                    v.describe_label(row.label)
+                    v.describe(row.flags, row.value)
+                    paint(mut v, at_row, y - top)
+                    if at_row + 1 == end { List.paint_bar(l, mut v, -top) }
+                }
+                laid += h_row
+                i += 1
+            }
         }
-        l.scroll.bar(mut v)
     }
     v.on_input() { move e =>
         match e.kind {
@@ -123,4 +191,9 @@ pub fn List.draw(l: List, mut v: ui.View<ListEvent>, key: str, name: str, paint:
             _ => .Pass
         }
     }
+}
+
+/// Draws the rows in sight. `paint` puts one at the height it is given.
+pub fn List.draw(l: List, mut v: ui.View<ListEvent>, key: str, name: str, paint: |mut ui.View<ListEvent>, u64, f32| -> ()) {
+    l.draw_roles(mut v, key, name, { _row => RowMeta {} }, paint)
 }
