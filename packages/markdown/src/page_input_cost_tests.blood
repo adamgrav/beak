@@ -1,0 +1,135 @@
+/// Hit points of a changed page stay the same as rows, text numbers and layout are reused.
+namespace markdown
+
+priv fn cost_raster() -> Raster {
+    let rgba: Vec<u8> = []
+    for i in 0..8u64 { rgba.push((i * 31).to_u8()) }
+    Raster { w: 2, h: 1, rgba: move rgba, shown_w: 120.0, shown_h: 60.0 }
+}
+
+/// A long page of prose, lists, tables, code and pictures.
+priv fn cost_doc(rev: u64) -> str {
+    let out = ""
+    for i in 0..10u64 {
+        out.push("## Part $i\n\n")
+        out.push("The long description of this section needs another line when the window is narrow. Words for part $i at revision $rev with **bold** and a [link](https://example.com/$i).\n\n")
+        out.push("- first item $rev\n- second item $i\n  - nested item $rev\n\n")
+        out.push("| Name | Value | Note |\n|:---|---:|---|\n| row $i | ${i + rev} | note $rev |\n\n")
+        out.push("```rust\nfn part_$i() -> u64 { ${i + rev} }\n```\n\n")
+        out.push("![Picture $rev $i](pic$i.png)\n\n")
+    }
+    out
+}
+
+priv fn linear_mote(p: ChangedPage, x: f32, y: f32) -> Option<Mote> {
+    let best: Option<Mote> = .None
+    let far: f32 = 1e30
+    p.texts() { n, t, left, top =>
+        let dy = std.num.max(std.num.max(top - y, y - top - t.h), 0.0)
+        let dx = std.num.max(std.num.max(left - x, x - left - t.wide), 0.0)
+        // What is on the same row is nearer than anything above or below.
+        let away = dy * 1000.0 + dx
+        if away < far {
+            far = away
+            best = .Some(Mote { text: n, at: t.hit(x - left, y - top, p.ruler).0 })
+        }
+    }
+    best
+}
+
+/// Checks every sampled hit point against the full traversal.
+priv fn cost_check_hits(mut p: ChangedPage, h: f32) {
+    let index = 0u64
+    for row in p.rows {
+        assert row.text0 == index
+        index = row_texts(row, index, p.left(), { _n, _t, _x, _y => () })
+    }
+    for i in 0..96u64 {
+        let y = -12.0 + i.to_f32() * (h + 24.0) / 96.0
+        for x in [-20.0f32, 0.0, 40.0, 55.0, 120.0, 300.0, 520.0, 700.0, 920.0] {
+            let want = linear_mote(p, x, y)
+            let got = p.mote_at(x, y)
+            assert got == want
+        }
+    }
+}
+
+test "long mixed changed page hit points survive relayout and pictures" {
+    let old = cost_doc(1)
+    let new = cost_doc(2)
+    let p = ChangedPage.new(old, new, "parts.md")
+    let shelf = Shelf {}
+    p.fit(900.0, mut shelf)
+    assert p.rows.len() > 40
+    let (lines, cells, code, both, whole) = (false, false, false, false, false)
+    for r in p.rows {
+        match r.inside {
+            .Lines { .. } => { lines = true },
+            .Cells { .. } => { cells = true },
+            .Code { .. } => { code = true },
+            .Both { .. } => { both = true },
+            .Whole { .. } => { whole = true },
+            _ => {},
+        }
+    }
+    assert lines
+    assert cells
+    assert code
+    // Pairing never joins different block kinds. A separate test exercises the fallback.
+    assert !both
+    assert whole
+    let h = p.height()
+    cost_check_hits(mut p, h)
+    // A wider window keeps the text room, so only the margins move.
+    let wide_h = p.height()
+    p.fit(1030.0, mut shelf)
+    assert p.w == 1030.0 && p.height() == wide_h
+    cost_check_hits(mut p, wide_h)
+    // A narrower window lays out every row again.
+    p.fit(560.0, mut shelf)
+    assert p.w == 560.0 && p.height() != wide_h
+    h = p.height()
+    cost_check_hits(mut p, h)
+    p.follow(0)
+    p.fit(560.0, mut shelf)
+    h = p.height()
+    cost_check_hits(mut p, h)
+    // Making the first picture ready changes its text and every later number.
+    let n = shelf.want(.File { path: "pic0.png" })
+    assert shelf.see(n) is .Waiting
+    let before = p.height()
+    shelf.put(n, .Ok(cost_raster()))
+    p.fit(560.0, mut shelf)
+    assert p.height() != before
+    h = p.height()
+    cost_check_hits(mut p, h)
+}
+
+test "opening a fold invalidates the page layout and hit points" {
+    let old = "Intro old.\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n\nSame six.\n\nOutro old.\n"
+    let new = "Intro new.\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n\nSame six.\n\nOutro new.\n"
+    let p = ChangedPage.new(old, new, "fold.md")
+    let shelf = Shelf {}
+    p.fit(900.0, mut shelf)
+    let folded = p.height()
+    let has_fold = false
+    for r in p.rows { if r.inside is .Fold { .. } { has_fold = true } }
+    assert has_fold
+    p.open_folds([2u64])
+    p.fit(900.0, mut shelf)
+    assert p.height() > folded
+    let still_folded = false
+    for r in p.rows { if r.inside is .Fold { .. } { still_folded = true } }
+    assert !still_folded
+    let h = p.height()
+    cost_check_hits(mut p, h)
+}
+
+test "hit points also work for unmatched content displayed one version above the other" {
+    let p = ChangedPage.new("Some text", "~~~\nhello\n~~~\n", "fallback.md")
+    p.pairs = [.Changed { old: 0, new: 0 }]
+    let shelf = Shelf {}
+    p.fit(900.0, mut shelf)
+    assert p.rows[0].inside is .Both { .. }
+    cost_check_hits(mut p, p.height())
+}
