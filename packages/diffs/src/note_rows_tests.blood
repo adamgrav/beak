@@ -1,0 +1,120 @@
+namespace diffs.tests
+
+priv fn note_file(old: str, new: str) -> diffs.FileDiff {
+    diffs.diff(.Some("a"), .Some("a"), old.clone(), new.clone(), diffs.Options {})
+}
+
+priv fn note_old(line: u32) -> diffs.LineRef { diffs.LineRef { side: .Old, line } }
+priv fn note_new(line: u32) -> diffs.LineRef { diffs.LineRef { side: .New, line } }
+
+priv fn note_rows(files: [diffs.FileDiff], split: bool) -> diffs.Rows {
+    let r = diffs.Rows { split }
+    r.show(files, ["key $i" for i in 0..files.len])
+    r
+}
+
+priv fn side_samples() -> Vec<diffs.Note> {
+    [
+        diffs.Note { file: 0, at: note_old(2), h: 10.0, id: 1 },
+        diffs.Note { file: 0, at: note_new(2), h: 20.0, id: 2 },
+        diffs.Note { file: 0, at: note_old(2), h: 30.0, id: 3 },
+        diffs.Note { file: 0, at: note_new(2), h: 40.0, id: 4 },
+        diffs.Note { file: 0, at: note_old(2), h: 50.0, id: 5 },
+    ]
+}
+
+test "notes on both sides keep their order and placement" {
+    let files = [note_file("a\nb\nc\n", "a\nB\nc\n")]
+    let plain = note_rows(files, false)
+    let r = note_rows(files, false)
+    r.set_notes(files, side_samples())
+    let p = [(p.id, p.y) for p in r.files[0].placed]
+    assert p == [(1, 0.0), (3, 10.0), (5, 40.0), (2, 0.0), (4, 20.0)]
+    assert r.height() == plain.height() + 90.0 + 60.0
+    let split_plain = note_rows(files, true)
+    r.set_split(files, true)
+    let split_placed = [(p.id, p.side, p.y) for p in r.files[0].placed]
+    assert split_placed == [
+        (1, diffs.Side.Old, 0.0), (2, diffs.Side.New, 0.0), (3, diffs.Side.Old, 10.0),
+        (4, diffs.Side.New, 20.0), (5, diffs.Side.Old, 40.0),
+    ]
+    assert r.height() == split_plain.height() + 90.0
+}
+
+test "notes follow line offsets on each side" {
+    let files = [
+        note_file("q\n", "r\n"),
+        note_file("a\nb\nc\n", "x\na\nb\nc\n"),
+    ]
+    let plain = note_rows(files, true)
+    let r = note_rows(files, true)
+    r.set_notes(files, [
+        diffs.Note { file: 1, at: note_old(2), h: 12.0, id: 11 },
+        diffs.Note { file: 1, at: note_new(2), h: 8.0, id: 22 },
+    ])
+    let p = [(p.id, p.side, p.y) for p in r.files[1].placed]
+    assert p == [(22, diffs.Side.New, 0.0), (11, diffs.Side.Old, 0.0)]
+    assert r.top(1) == 72.0 && r.height() == plain.height() + 20.0
+    let old = r.find(1, note_old(2)) ?? diffs.Spot { file: 0, band: 0 }
+    let new = r.find(1, note_new(2)) ?? diffs.Spot { file: 0, band: 0 }
+    assert r.y(new) == 72.0 + 64.0 && r.y(old) == 72.0 + 64.0 + 20.0 + 8.0
+}
+
+test "untouched files keep their rows when notes change" {
+    let files = [
+        note_file("a\n", "b\n"),
+        note_file("a\nb\nc\n", "a\nB\nc\n"),
+        note_file("x\ny\n", "x\nY\n"),
+    ]
+    let plain = note_rows(files, true)
+    let r = note_rows(files, true)
+    r.set_notes(files, [diffs.Note { file: 1, at: note_old(2), h: 10.0, id: 1 }])
+    assert r.files[1].h == plain.files[1].h + 10.0
+    let h0 = r.files[0].h
+    r.set_notes(files, [diffs.Note { file: 2, at: note_old(2), h: 12.0, id: 2 }])
+    assert r.files[0].h == h0 && r.files[0].placed.is_empty()
+    assert r.files[1].h == plain.files[1].h && r.files[1].placed.is_empty()
+    assert r.files[2].h == plain.files[2].h + 12.0
+    assert [p.id for p in r.files[2].placed] == [2]
+}
+
+test "a thousand notes across five hundred files keep order" {
+    let files: Vec<diffs.FileDiff> = []
+    for _ in 0..500u64 { files.push(note_file("a\nb\nc\n", "a\nB\nc\n")) }
+    let notes: Vec<diffs.Note> = []
+    for i in 0..500u64 {
+        notes.push(diffs.Note { file: i.to_u32(), at: note_old(2), h: 4.0, id: i * 2 })
+        notes.push(diffs.Note { file: i.to_u32(), at: note_new(2), h: 6.0, id: i * 2 + 1 })
+    }
+    let r = note_rows(files, true)
+    r.set_notes(files, move notes)
+    for i in 0..500u64 {
+        let id = i * 2
+        assert [(p.id, p.y) for p in r.files[i].placed] == [(id, 0.0), (id + 1, 0.0)]
+    }
+    assert r.files[499].rows > 0 && r.height() > 0.0
+}
+
+test "grouping interleaved reviews is stable through shared anchors, stale paths and removals" {
+    let files = [note_file("a\nb\nc\n", "a\nB\nc\n"), note_file("one\n", "two\n")]
+    let r = note_rows(files, true)
+    let h = r.height()
+    let a = diffs.Note { file: 0, at: note_new(2), h: 2.0, id: 21 }
+    let b = diffs.Note { file: 0, at: note_old(2), h: 4.0, id: 22 }
+    let c = diffs.Note { file: 1, at: note_new(1), h: 8.0, id: 23 }
+    let d = diffs.Note { file: 0, at: note_new(2), h: 6.0, id: 24 }
+    let e = diffs.Note { file: 10, at: note_new(1), h: 8.0, id: 25 }
+    r.set_notes(files, [e, d, b, c, a])
+    assert [p.id for p in r.files[0].placed] == [24, 22, 21]
+    assert [p.id for p in r.files[1].placed] == [23]
+    assert r.height() == h + 16.0
+    let rev = r.rev
+    r.set_notes(files, [c, d, b, a, e])
+    assert r.rev == rev
+    r.set_notes(files, [b, a, c, d])
+    assert [(p.id, p.y) for p in r.files[0].placed] == [(22, 0.0), (21, 0.0), (24, 2.0)]
+    r.set_notes(files, [c])
+    assert r.height() == h + 8.0 && r.files[0].placed.is_empty()
+    r.set_notes(files, [e])
+    assert r.height() == h && r.files[1].placed.is_empty()
+}

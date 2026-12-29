@@ -173,17 +173,25 @@ pub fn Rows.set_body(mut r: Rows, files: [FileDiff], file: u32, h: Option<f32>) 
 
 /// Puts these under their lines, and nothing else. Of several under one line, the first is on top.
 pub fn Rows.set_notes(mut r: Rows, files: [FileDiff], move notes: Vec<Note>) {
+    // Group once on arrival. Stable order within each file breaks ties on a shared row.
+    notes.sort_by_key() { n => n.file }
     if r.notes == notes { return }
     let had = std.mem.replace(mut r.notes, move notes)
-    for i in 0..files.len {
-        if has_file(had, i) || has_file(r.notes, i) { r.build(files[i], i) }
+    let (a, b, first) = (0u64, 0u64, files.len)
+    while a < had.len() || b < r.notes.len() {
+        let i = std.num.min(
+            if a < had.len() { had[a].file.to_u64() } else { files.len },
+            if b < r.notes.len() { r.notes[b].file.to_u64() } else { files.len },
+        )
+        if i >= files.len { break }
+        let (x, y) = (a, b)
+        while a < had.len() && had[a].file.to_u64() == i { a += 1 }
+        while b < r.notes.len() && r.notes[b].file.to_u64() == i { b += 1 }
+        if had[x..a] == r.notes[y..b] { continue }
+        first = std.num.min(first, i)
+        r.build(files[i], i)
     }
-    r.count(0)
-}
-
-priv fn has_file(notes: [Note], file: u64) -> bool {
-    for n in notes { if n.file.to_u64() == file { return true } }
-    false
+    if first < files.len { r.count(first) }
 }
 
 /// Opens some of what is folded in gap `gap` of a file.
@@ -236,10 +244,30 @@ pub fn Rows.widest(r: Rows) -> u32 {
 
 // Making the bands of a file.
 
+@derive(Copy, Eq)
+priv struct Mark { note: Note, ord: u32 }
+
+priv fn side_notes(notes: [Note], side: Side) -> Vec<Mark> {
+    let many: u64 = 0
+    for note in notes { if note.at.side == side { many += 1 } }
+    if many == 0 { return [] }
+    let out: Vec<Mark> = Vec.with_capacity(many)
+    for i in 0..notes.len() {
+        let note = notes[i]
+        if note.at.side == side { out.push(Mark { note, ord: i.to_u32() }) }
+    }
+    if many > 1 { out.sort_by { a, b => a.note.at.line.cmp(b.note.at.line) } }
+    out
+}
+
+priv fn lower_line(marks: [Mark], line: u32) -> u64 { marks.partition_point({ m => m.note.at.line < line }) }
+priv fn upper_line(marks: [Mark], line: u32) -> u64 { marks.partition_point({ m => m.note.at.line <= line }) }
+
 priv struct Maker {
     bands: Vec<Band> = []
     placed: Vec<Placed> = []
-    notes: Vec<Note> = []
+    old_notes: Vec<Mark> = []
+    new_notes: Vec<Mark> = []
     heights: Heights
     split: bool
     row: u32 = 0
@@ -258,10 +286,19 @@ priv fn Maker.lines(mut m: Maker, f: FileDiff, kind: Kind, old: u32, new: u32, n
     while left > 0 {
         // As far as the first line with a note.
         let many = left
-        for note in m.notes {
-            let line = note.at.line - 1
-            let first = if note.at.side == .Old { a } else { b }
-            if kind.has(note.at.side) && line >= first && line < first + many { many = line - first + 1 }
+        if kind.has(.Old) && m.old_notes.len() > 0 {
+            let i = lower_line(m.old_notes, a + 1)
+            if i < m.old_notes.len() {
+                let line = m.old_notes[i].note.at.line
+                if line <= a + left { many = std.num.min(many, line - a) }
+            }
+        }
+        if kind.has(.New) && m.new_notes.len() > 0 {
+            let i = lower_line(m.new_notes, b + 1)
+            if i < m.new_notes.len() {
+                let line = m.new_notes[i].note.at.line
+                if line <= b + left { many = std.num.min(many, line - b) }
+            }
         }
         m.put(kind, a, b, many, chunk, from, many.to_f32() * m.heights.line)
         if kind.has(.Old) { a += many }
@@ -277,11 +314,25 @@ priv fn Maker.lines(mut m: Maker, f: FileDiff, kind: Kind, old: u32, new: u32, n
 
 /// Places the notes of the lines just before `a` and `b`, those of the two sides beside each other.
 priv fn Maker.notes_under(mut m: Maker, kind: Kind, a: u32, b: u32) {
+    if m.old_notes.len() == 0 && m.new_notes.len() == 0 { return }
     let first = m.placed.len()
     let (left, right): (f32, f32) = (0.0, 0.0)
-    for i in 0..m.notes.len() {
-        let note = m.notes[i]
-        if !kind.has(note.at.side) || note.at.line != (if note.at.side == .Old { a } else { b }) { continue }
+    let old_lo = if kind.has(.Old) { lower_line(m.old_notes, a) } else { 0 }
+    let old_hi = if kind.has(.Old) { upper_line(m.old_notes, a) } else { 0 }
+    let new_lo = if kind.has(.New) { lower_line(m.new_notes, b) } else { 0 }
+    let new_hi = if kind.has(.New) { upper_line(m.new_notes, b) } else { 0 }
+    let (oi, ni) = (old_lo, new_lo)
+    while oi < old_hi || ni < new_hi {
+        let take_old = ni >= new_hi || (oi < old_hi && m.old_notes[oi].ord <= m.new_notes[ni].ord)
+        let note = if take_old {
+            let note = m.old_notes[oi].note
+            oi += 1
+            note
+        } else {
+            let note = m.new_notes[ni].note
+            ni += 1
+            note
+        }
         let on_left = m.split && note.at.side == .Old
         m.placed.push(Placed { id: note.id, side: note.at.side, y: if on_left { left } else { right }, h: note.h })
         if on_left { left += note.h } else { right += note.h }
@@ -294,8 +345,15 @@ priv fn Rows.build(mut r: Rows, f: FileDiff, i: u64) {
     let edited = r.editing == .Some(i.to_u32())
     let sole = f.sole_side()
     if edited && sole == .Some(.Old) { sole = .None }
-    let m = Maker { heights: r.heights, split: r.split && sole is .None }
-    for n in r.notes { if n.file.to_u64() == i { m.notes.push(n) } }
+    let lo = r.notes.view_of().partition_point({ n => n.file.to_u64() < i })
+    let hi = r.notes.view_of().partition_point({ n => n.file.to_u64() <= i })
+    let notes = r.notes[lo..hi]
+    let m = Maker {
+        heights: r.heights,
+        split: r.split && sole is .None,
+        old_notes: side_notes(notes, .Old),
+        new_notes: side_notes(notes, .New),
+    }
     m.put(.Header, 0, 0, 1, 0, 0, r.heights.header)
     let widest = f.widest
     if r.files[i].collapsed {} else if r.files[i].body is .Some(h) {
