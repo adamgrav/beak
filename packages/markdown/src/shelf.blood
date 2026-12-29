@@ -68,11 +68,30 @@ pub fn decode(bytes: [u8]) -> Result<Raster, str> {
     } catch { e => .Err("$e") }
 }
 
-/// Whether a file holds a drawing in SVG, which goes the way of `Want.Sketch`.
-pub fn is_svg(bytes: [u8]) -> bool {
+/// A drawing in gzip may not unpack to more than this, which is what the SVG reader takes.
+priv const MOST_SVG_BYTES: u64 = 32 << 20
+
+priv fn gzip_head(bytes: [u8]) -> bool { bytes.len >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b }
+
+priv fn looks_svg(bytes: [u8]) -> bool {
     let to = std.num.min(bytes.len, 4096)
     for i in 0..to { if bytes[i] == '<' && i + 4 <= bytes.len && bytes[i + 1] == 's' && bytes[i + 2] == 'v' && bytes[i + 3] == 'g' { return true } else if bytes[i] == 0 { return false } }
     false
+}
+
+/// A short check for SVG or a compressed file. Leave the actual decoding to a worker.
+pub fn is_svg(bytes: [u8]) -> bool { gzip_head(bytes) || looks_svg(bytes) }
+
+/// The text of an SVG file, unpacked when it is gzip. None if it is no SVG, or too large.
+pub fn svg_text(bytes: [u8]) -> Option<str> {
+    if bytes.len > MOST_BYTES { return .None }
+    if gzip_head(bytes) {
+        let plain = std.compress.gzip.decompress(bytes, MOST_SVG_BYTES) catch { _ => return .None }
+        if !looks_svg(plain.view_of()) { return .None }
+        return try std.text.from_utf8(plain)
+    }
+    if bytes.len > MOST_SVG_BYTES || !looks_svg(bytes) { return .None }
+    try std.text.from_utf8_slice(bytes)
 }
 
 priv fn name_of(w: Want) -> u64 {
@@ -165,7 +184,8 @@ pub fn Shelf.work(mut s: Shelf, file: |str| -> Option<Vec<u8>>, draw: |Sketch, s
     for i in all {
         let made: Result<Raster, str> = match s.items[i].want {
             .File { path } => if file(path) is .Some(bytes) {
-                if is_svg(bytes) { draw(.Svg, std.text.from_utf8_lossy(bytes), WIDTH) } else { decode(bytes) }
+                let source = svg_text(bytes)
+                if move source is .Some(text) { draw(.Svg, text, WIDTH) } else { decode(bytes) }
             } else { .Err("There is no such picture.") },
             .Sketch { sketch, source, w } => draw(sketch, source, w),
         }

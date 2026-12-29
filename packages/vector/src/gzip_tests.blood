@@ -1,0 +1,75 @@
+namespace vector.tests
+
+/// `s` in the format of gzip.
+fn gzip_packed(s: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+    std.compress.deflate.deflate_into(s, mut out)
+    for v in [std.hash.crc32(s), s.len.to_u32()] { for shift in [0u32, 8u32, 16u32, 24u32] { out.push(((v >> shift) & 255).to_u8()) } }
+    out
+}
+
+test "gzip unpacks within its limit and rejects broken input" {
+    let source = "hello gzip"
+    let packed = gzip_packed(source)
+    assert vector.is_gzip(packed) && !vector.is_gzip("plain")
+    let .Some(plain) = vector.unpack_gzip(packed, source.len()) else { assert false; return }
+    assert (std.text.from_utf8(plain) ?? "") == source
+    assert vector.unpack_gzip(packed, source.len() - 1) is .None
+    assert vector.unpack_gzip("plain", 100) is .None
+    let z = packed.view_of()
+    for n in 0..z.len { assert vector.unpack_gzip(z[0..n], 100) is .None }
+    let broken = packed.clone()
+    let last = broken.len() - 1
+    broken[last] = broken[last] ^ 1
+    assert vector.unpack_gzip(broken, 100) is .None
+}
+
+test "a packed SVG draws the same picture and reports the same size" {
+    provide { vector.CoreText } {
+        let svg = whole(16, "<rect x=\"4\" y=\"4\" width=\"8\" height=\"8\" fill=\"lime\"/>")
+        let packed = gzip_packed(svg)
+        assert vector.svg_size(packed) == vector.svg_size(svg)
+        assert vector.svg_size(svg) == .Some(vector.SvgSize { w: 16.0, h: 16.0 })
+        let .Some(a) = vector.render_svg(svg, 16, 16) else { assert false; return }
+        let .Some(b) = vector.render_svg(packed, 16, 16) else { assert false; return }
+        assert a.w == b.w && a.h == b.h && a.pixels == b.pixels
+        let .Ok(shown) = try vector.draw_svg_for(packed, 100.0, 2.0) else { assert false; return }
+        assert shown.size == vector.SvgSize { w: 16.0, h: 16.0 }
+        assert shown.picture.w == 32 && shown.picture.h == 32
+    }
+}
+
+test "cut or corrupt packed SVG is refused" {
+    provide { vector.CoreText } {
+        let svg = whole(8, "<rect width=\"8\" height=\"8\" fill=\"lime\"/>")
+        let packed = gzip_packed(svg)
+        let z = packed.view_of()
+        for n in 0..z.len {
+            assert vector.svg_size(z[0..n]) is .None
+            assert vector.render_svg(z[0..n], 8, 8) is .None
+        }
+        let broken = packed.clone()
+        let last = broken.len() - 1
+        broken[last] = broken[last] ^ 1
+        assert vector.svg_size(broken) is .None
+        assert vector.render_svg(broken, 8, 8) is .None
+        assert vector.unpack_gzip(packed, svg.len() - 1) is .None
+    }
+}
+
+test "a packed picture inside a picture is drawn and bounded" {
+    provide { vector.CoreText } {
+        let inner = whole(8, "<rect width=\"8\" height=\"8\" fill=\"lime\"/>")
+        let plain = std.bytes.of_str(inner)
+        let z = gzip_packed(inner)
+        let held = "<image width=\"8\" height=\"8\" href=\"data:image/svg+xml;base64,${base64(plain)}\"/>"
+        let compressed = "<image width=\"8\" height=\"8\" href=\"data:image/svg+xml;base64,${base64(z)}\"/>"
+        let .Some(a) = vector.render_svg(whole(8, held), 8, 8) else { assert false; return }
+        let .Some(b) = vector.render_svg(whole(8, compressed), 8, 8) else { assert false; return }
+        assert a.pixels == b.pixels
+        assert b.at(4, 4) == 0x00ff00ff
+        let bomb = gzip_packed("${inner}${many(" ", (256 << 10) + 1)}")
+        let huge = "<image width=\"8\" height=\"8\" href=\"data:image/svg+xml;base64,${base64(bomb)}\"/>"
+        assert vector.render_svg(whole(8, huge), 8, 8) is .None
+    }
+}
