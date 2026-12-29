@@ -40,6 +40,22 @@ pub fn open(dir: str) -> (str, bool) needs { Machine } fails { Fault } {
 /// What a folder is called.
 pub fn folder_name(root: str) -> str { std.path.file_name(root) ?? root.clone() }
 
+/// How large a file may be for its contents to be shown. All of them are in memory.
+priv const MOST_SHOWN: u64 = 50 << 20
+
+/// Why a file whose contents can't be shown is left unread.
+priv const CANT_READ: str = "it can’t be read"
+
+/// What reading a working-tree path found.
+priv enum Taken {
+    /// A regular file's contents.
+    Regular(Vec<u8>)
+    /// What a link points to, or nothing for a folder or other non-regular entry.
+    Other(Vec<u8>)
+    /// Why the contents can't be shown.
+    Unread(str)
+}
+
 /// One change before its texts are read.
 priv struct Side {
     path: str
@@ -97,7 +113,14 @@ pub fn snapshot(dir: str, compare: Compare) -> Snapshot needs { Machine } fails 
         } else if s.staged {
             (blobs.get(s.new).to_vec(), true)
         } else {
-            worktree(std.path.join(root, s.path))?
+            match move worktree_at(std.path.join(root, s.path)) {
+                .Regular(bytes) => (bytes, true)
+                .Other(bytes) => (bytes, false)
+                .Unread(why) => {
+                    changes.push(unread_change(s.path, s.old_path, s.status, why))
+                    continue
+                }
+            }
         }
         let c = change(s.path.clone(), s.old_path.clone(), s.status, blobs.get(s.old), move new)
         if s.staged {
@@ -114,15 +137,46 @@ pub fn snapshot(dir: str, compare: Compare) -> Snapshot needs { Machine } fails 
     Snapshot { name: folder_name(root), root, git, branch, link, changes }
 }
 
-/// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
-/// file.
-priv fn worktree(path: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Fault } {
+/// Keep a row for an inaccessible file so all the other changes remain available.
+fn unread_change(path: str, old_path: Option<str>, status: Status, why: str) -> Change {
+    Change { path: path.clone(), old_path: old_path.clone(), status, old: "", new: "", binary: true, locked: .Some(why.clone()), unread: .Some(why.clone()) }
+}
+
+/// What is at `path`, without following a link, without blocking on a non-regular file, and
+/// without reading a file above [[MOST_SHOWN]] bytes.
+priv fn worktree_at(path: str) -> Taken needs { std.sys.Fs } {
     // It may be deleted between `git status` and now.
-    let .Some(stat) = look(path)? else { return (Vec.new(), false) }
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .Other(Vec.new())
+        std.sys.IoError { .. } => return .Unread(CANT_READ)
+    }
     match stat.kind {
-        .Symlink => (std.bytes.of_str(io(try std.sys.Fs.read_link(path))?), false)
-        .Dir => (Vec.new(), false)
-        _ => (io(try std.sys.Fs.read(path))?, true)
+        .Symlink => try {
+            let target = std.sys.Fs.read_link(path)?
+            .Other(std.bytes.of_str(target))
+        } catch {
+            std.sys.IoError { .. } => .Unread(CANT_READ)
+        },
+        .File => {
+            if stat.len > MOST_SHOWN { return .Unread("it is too large to show") }
+            try {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MOST_SHOWN)?
+                .Regular(bytes.into_vec())
+            } catch {
+                std.sys.IoError { .. } => .Unread(CANT_READ)
+            }
+        },
+        _ => .Other(Vec.new())
+    }
+}
+
+/// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
+/// file. Fails with why it can't be read when it is too large or unreadable.
+priv fn worktree(path: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Fault } {
+    match move worktree_at(path) {
+        .Regular(bytes) => (bytes, true)
+        .Other(bytes) => (bytes, false)
+        .Unread(why) => fail Fault { text: why }
     }
 }
 
@@ -130,6 +184,8 @@ priv fn worktree(path: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Faul
 priv fn is_still(root: str, change: Change) -> bool needs { std.sys.Fs } fails { Fault } {
     let path = std.path.join(root, change.path)
     if change.status is .Deleted { return look(path)? is .None }
+    // A file left unread, or binary without a picture, has nothing to compare with.
+    if change.binary && change.new_picture is .None { return true }
     let (now, _) = worktree(path)?
     if !change.binary { return std.bytes.eq(now.view_of(), change.new) }
     match change.new_picture {
