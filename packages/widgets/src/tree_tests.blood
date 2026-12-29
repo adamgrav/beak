@@ -63,6 +63,53 @@ test "groups stand open above their files" {
     assert t.row(5).id == "changed/a/x" && t.row(5).name == "x"
 }
 
+test "empty folders mix with files and chains share rows" {
+    let t = widgets.Tree.from_entries(["a/x", "b.txt"], ["a/only", "empty", "empty/too", "z"])
+    assert drawn(t) == "a+ empty/too+ z+ b.txt"
+    t.set_open("a", true)
+    assert drawn(t) == "a/ .only+ .x empty/too+ z+ b.txt"
+    assert !t.contains("empty") && t.contains("empty/too") && t.contains("a/only")
+    assert t.is_folder("empty") && t.is_folder("empty/too") && t.is_folder("a/only")
+    assert !t.is_folder("a/x") && !t.is_folder("b.txt")
+    assert t.row_of("empty") == .Some(3) && t.row_of("a/only") == .Some(1)
+    assert t.reveal("empty") && t.used() == .Some("empty/too")
+    assert t.reveal("a/only")
+    t.set_open("a/only", true)
+    assert t.is_open("a/only")
+}
+
+test "a compressed row resolves parts and keeps state across lists" {
+    let old = widgets.Tree.from_entries([], ["a/b/c", "skip"])
+    assert drawn(old) == "a/b/c+ skip+"
+    old.set_open("a/b/c", true)
+    old.set_open("skip", true)
+    old.select("a/b")
+    let new = widgets.Tree.from_entries(["a/b/c/d/e", "skip/deep/x", "skip/y"], [])
+    new.keep(old)
+    assert new.is_open("a/b/c/d") && new.is_open("skip")
+    assert new.used() == .Some("a/b/c/d")
+    assert new.is_folder("a") && new.is_folder("a/b/c") && new.row_of("a/b") == .Some(0)
+    let r = new.row(0)
+    assert r.name == "a/b/c/d"
+    assert r.part(0) == .Some("a") && r.part(2) == .Some("a/b/c") && r.part(3) == .Some("a/b/c/d")
+    assert r.part(4) is .None
+    assert new.part_path(0, 1) == .Some("a/b")
+}
+
+test "collapse all closes folders and keeps the row in use" {
+    let t = widgets.Tree.new(FILES)
+    assert t.reveal("a/b/c/e.rs")
+    let used = if t.used() is .Some(id) { id.to_owned() } else { "" }
+    t.collapse_all()
+    assert t.used() == .Some(used)
+    assert !t.is_open("a/b/c") && !t.is_open("z")
+    assert drawn(t) == "a/b/c+ z+ a.txt B.md file2 file10"
+    t.select("a/b")
+    assert t.used() == .Some("a/b/c")
+    t.collapse_all()
+    assert !t.is_open("a/b/c")
+}
+
 test "a file without a name stands last in its folder" {
     let t = widgets.Tree.new(FILES)
     t.select("file2")
@@ -82,4 +129,24 @@ test "names are sorted as the Finder does" {
     names.reverse()
     names.sort_by { a, b => widgets.by_name(a, b) }
     assert std.text.join(names, " ") == sorted
+}
+
+test "naming within a compressed chain opens only the part that acquired a sibling" {
+    let t = widgets.Tree.from_entries(["a/b/c/x", "z/y"], ["a", "a/b", "a/b/c", "z"])
+    assert t.reveal("a/b/c/x")
+    t.insert("a/b", "a/b/temp")
+    assert t.is_open("a/b") && t.is_folder("a/b/c")
+    assert t.used() == .Some("a/b/c/x")
+    assert t.row(0).name == "a/b" && t.row(1).name == "c"
+    assert t.row(2).depth == 2 && t.row(3).id == "a/b/temp" && t.row(3).depth == 1
+    assert t.row(4).name == "z" && t.row(4).depth == 0
+    let refreshed = widgets.Tree.from_entries(["a/b/c/x", "a/b/temp", "z/y"], [])
+    refreshed.keep(t)
+    assert refreshed.used() == .Some("a/b/c/x") && refreshed.is_open("a/b/c")
+}
+
+test "empty folders and extended characters sort by component" {
+    let t = widgets.Tree.from_entries(["b/xx/a", "b/日本/文", "b./name"], ["b", "b.0", "b/xx", "b/日本", "b/日本/空"])
+    assert t.reveal("b/日本/空")
+    assert t.is_folder("b/日本") && t.contains("b.0") && t.contains("b./name")
 }

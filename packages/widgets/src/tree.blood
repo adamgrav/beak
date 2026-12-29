@@ -35,6 +35,8 @@ pub struct Tree {
     pub over: Option<u64> = .None
     /// What the mouse is over in that row.
     pub spot: Spot = .None
+    /// The folder a drag would drop into, if any. An empty one is the top level.
+    pub landing: Option<str> = .None
     /// Whether the keyboard is here.
     pub focused: bool = false
     /// What was typed to find a row, and when.
@@ -64,6 +66,25 @@ pub fn Tree.new(paths: [str]) -> Tree {
     t
 }
 
+/// A tree of the files at `paths` and the folders at `folders`, both sorted by their bytes. A
+/// folder in `folders` that holds none of `paths` still has a row.
+pub fn Tree.from_entries(paths: [str], folders: [str]) -> Tree {
+    if folders.is_empty() { return Tree.new(paths) }
+    // A trailing slash lets the existing grouping algorithm see an empty
+    // folder. Omit redundant parents so that chains still compress.
+    let all = paths.to_vec()
+    for folder in folders { if !folder.is_empty() { all.push("$folder/") } }
+    all.sort_unstable()
+    all.dedup()
+    let end: u64 = 0
+    for i in 0..all.len() {
+        if i + 1 < all.len() && all[i].ends_with("/") && all[i + 1].starts_with(all[i]) { continue }
+        if i != end { let entry = std.mem.take(mut all[i]); all[end] = entry }
+        end += 1
+    }
+    Tree.new(all.view_of()[..end])
+}
+
 /// A row that stands for itself, open, with the files at `paths` in it. Their ids start with
 /// `id` and a slash.
 pub fn Tree.add_group(mut t: Tree, id: str, paths: [str]) {
@@ -84,6 +105,7 @@ priv fn Tree.add(mut t: Tree, paths: [str], skip: u64, parent: u32, depth: u32) 
     let parts: Vec<Part> = []
     let i: u64 = 0
     while i < paths.len {
+        if paths[i].len() <= skip { i += 1; continue }
         let name_end = slash(paths[i], skip) ?? paths[i].len()
         if name_end == paths[i].len() {
             parts.push(Part { from: i, end: i + 1, name_end, folder: false })
@@ -111,7 +133,7 @@ priv fn Tree.add(mut t: Tree, paths: [str], skip: u64, parent: u32, depth: u32) 
         let last = paths[p.end - 1]
         while true {
             let next = slash(first, end + 1) ?? 0
-            if next == 0 || last.len() <= next || last[end..next + 1] != first[end..next + 1] { break }
+            if next == 0 || last.len() <= next || last.byte(next) != '/' || last[end..next + 1] != first[end..next + 1] { break }
             end = next
         }
         t.nodes.push(Node { at: t.ids.len().to_u32(), len: end.to_u32(), name: skip.to_u32(), parent, end: me + 1, depth, folder: true })
@@ -140,6 +162,18 @@ fn Tree.id_of(t: Tree, n: u64) -> view str { let at = t.nodes[n].at.to_u64(); t.
 /// One row as it shows.
 pub struct Row { pub id: view str, pub name: view str, pub depth: u32, pub folder: bool, pub open: bool, pub used: bool }
 
+/// The full path of part `at` of this row, as a compressed folder row shows them one by one.
+pub fn Row.part(r: Row, at: u64) -> Option<str> {
+    let k: u64 = 0
+    for end in (r.id.len - r.name.len)..=r.id.len {
+        if end == r.id.len || r.id.byte(end) == '/' {
+            if k == at { return .Some(r.id[..end].clone()) }
+            k += 1
+        }
+    }
+    .None
+}
+
 pub fn Tree.row(t: Tree, row: u64) -> Row from { t } {
     let i = t.rows[row].to_u64()
     let n = t.nodes[i]
@@ -147,13 +181,20 @@ pub fn Tree.row(t: Tree, row: u64) -> Row from { t } {
     Row { id, name: id[n.name.to_u64()..], depth: n.depth, folder: n.folder, open: n.open, used: t.at == t.rows[row] }
 }
 
+/// The path of part `at` of a row, as a compressed folder row shows them one by one.
+pub fn Tree.part_path(t: Tree, row: u64, at: u64) -> Option<str> {
+    if row >= t.rows.len() { return .None }
+    t.row(row).part(at)
+}
+
 /// The node with this id.
-priv fn Tree.find(t: Tree, id: str) -> Option<u64> {
+priv fn Tree.find(t: Tree, id: str, parts: bool = false) -> Option<u64> {
     let (i, end) = (0u64, t.nodes.len())
     while i < end {
         let own = t.id_of(i)
         if own == id { return .Some(i) }
         let n = t.nodes[i]
+        if parts && n.folder && own.len > id.len() && own.byte(id.len()) == '/' && own[..id.len()] == id { return .Some(i) }
         // What it holds starts with its id.
         if n.folder && id.len() > own.len && id.byte(own.len) == '/' && id[0..own.len] == own {
             end = n.end.to_u64()
@@ -165,12 +206,15 @@ priv fn Tree.find(t: Tree, id: str) -> Option<u64> {
     .None
 }
 
+/// The node with this id, or the compressed folder that shows this part of it.
+fn Tree.resolve(t: Tree, id: str) -> Option<u64> { t.find(id, true) }
+
 pub fn Tree.contains(t: Tree, id: str) -> bool { t.find(id) is .Some(_) }
-pub fn Tree.is_folder(t: Tree, id: str) -> bool { t.find(id) is .Some(i) && t.nodes[i].folder }
-pub fn Tree.is_open(t: Tree, id: str) -> bool { t.find(id) is .Some(i) && t.nodes[i].open }
+pub fn Tree.is_folder(t: Tree, id: str) -> bool { t.resolve(id) is .Some(i) && t.nodes[i].folder }
+pub fn Tree.is_open(t: Tree, id: str) -> bool { t.resolve(id) is .Some(i) && t.nodes[i].open }
 
 /// The row at which this is, if it shows.
-pub fn Tree.row_of(t: Tree, id: str) -> Option<u64> { t.place(t.find(id)?.to_u32()) }
+pub fn Tree.row_of(t: Tree, id: str) -> Option<u64> { t.place(t.resolve(id)?.to_u32()) }
 
 priv fn Tree.place(t: Tree, node: u32) -> Option<u64> {
     let (low, high): (u64, u64) = (0, t.rows.len())
@@ -185,7 +229,7 @@ priv fn Tree.place(t: Tree, node: u32) -> Option<u64> {
 pub fn Tree.used(t: Tree) -> Option<view str> from { t } { if t.at == NONE { .None } else { .Some(t.id_of(t.at.to_u64())) } }
 pub fn Tree.used_row(t: Tree) -> Option<u64> { if t.at == NONE { .None } else { t.place(t.at) } }
 
-pub fn Tree.select(mut t: Tree, id: str) { if t.find(id) is .Some(i) { t.at = i.to_u32() } }
+pub fn Tree.select(mut t: Tree, id: str) { if t.resolve(id) is .Some(i) { t.at = i.to_u32() } }
 pub fn Tree.select_none(mut t: Tree) { t.at = NONE }
 
 pub fn Tree.open_all(mut t: Tree) {
@@ -193,7 +237,13 @@ pub fn Tree.open_all(mut t: Tree) {
     t.show()
 }
 
-pub fn Tree.set_open(mut t: Tree, id: str, open: bool) { if t.find(id) is .Some(i) { t.set(i, open) } }
+/// Closes every folder, leaving the row in use as it was.
+pub fn Tree.collapse_all(mut t: Tree) {
+    for n in mut t.nodes { n.open = false }
+    t.show()
+}
+
+pub fn Tree.set_open(mut t: Tree, id: str, open: bool) { if t.resolve(id) is .Some(i) { t.set(i, open) } }
 
 priv fn Tree.set(mut t: Tree, i: u64, open: bool) {
     if !t.nodes[i].folder || t.nodes[i].open == open { return }
@@ -203,7 +253,7 @@ priv fn Tree.set(mut t: Tree, i: u64, open: bool) {
 
 /// Opens the folders that this is in.
 pub fn Tree.expand_to(mut t: Tree, id: str) {
-    let .Some(i) = t.find(id) else { return }
+    let .Some(i) = t.resolve(id) else { return }
     let p = t.nodes[i].parent
     let any = false
     while p != NONE {
@@ -215,7 +265,7 @@ pub fn Tree.expand_to(mut t: Tree, id: str) {
 
 /// Selects this and brings it into view. Says whether it is there.
 pub fn Tree.reveal(mut t: Tree, id: str) -> bool {
-    let .Some(i) = t.find(id) else { return false }
+    let .Some(i) = t.resolve(id) else { return false }
     t.expand_to(id)
     t.at = i.to_u32()
     t.bring()
@@ -232,19 +282,86 @@ priv fn Tree.bring(mut t: Tree) {
 
 /// Takes over which folders are open, what is in use and what shows from the tree before.
 pub fn Tree.keep(mut t: Tree, old: Tree) {
+    // A fresh lookup from the root for every folder would be quadratic. Record
+    // each part of a compressed chain, as it can split when a sibling appears.
+    let known: Map<str, bool> = Map.new()
     for i in 0..old.nodes.len() {
         let n = old.nodes[i]
-        if n.folder { if t.find(old.id_of(i)) is .Some(j) { t.nodes[j].open = n.open } }
+        if !n.folder { continue }
+        let id = old.id_of(i)
+        known.insert(id.to_owned(), n.open)
+        for k in n.name.to_u64()..id.len {
+            if id.byte(k) == '/' { known.insert(id[..k].clone(), n.open) }
+        }
+    }
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.folder { continue }
+        let id = t.id_of(i)
+        let open = known.lookup_str(id)
+        if open is .None {
+            let k = id.len
+            while k > n.name.to_u64() {
+                k -= 1
+                if id.byte(k) != '/' { continue }
+                open = known.lookup_str(id[..k])
+                if open is .Some(_) { break }
+            }
+        }
+        if open is .Some(on) { t.nodes[i].open = on }
     }
     t.show()
     t.scroll = old.scroll.clone()
     t.focused = old.focused
+    t.landing = old.landing.clone()
     if old.used() is .Some(id) { t.select(id) }
+}
+
+/// Whether `path` is `folder` or is in it.
+priv fn within_folder(path: str, folder: str) -> bool {
+    if folder.is_empty() { return false }
+    path == folder || (path.len > folder.len && path.byte(folder.len) == '/' && path[0..folder.len] == folder)
+}
+
+/// Whether the row at `row` shows the folder a drag would drop into.
+pub fn Tree.drop_on(t: Tree, row: u64) -> bool {
+    if row >= t.rows.len() { return false }
+    let .Some(folder) = t.landing else { return false }
+    within_folder(t.row(row).id, folder)
+}
+
+/// Whether the top level below the rows is where a drag would drop.
+pub fn Tree.drop_root(t: Tree) -> bool {
+    match t.landing { .Some(folder) => folder.is_empty(), .None => false }
+}
+
+/// A compressed row now has another child in the middle. Both rows
+/// reference the same id bytes. Keep the selection with the previous node.
+priv fn Tree.split_chain(mut t: Tree, i: u64, length: u64) {
+    let n = t.nodes[i]
+    let k = i.to_u32()
+    for j in 0..t.nodes.len() {
+        let entry = t.nodes[j]
+        if entry.parent != NONE && entry.parent >= k { t.nodes[j].parent += 1 }
+        if entry.end > k { t.nodes[j].end += 1 }
+        if j >= i && j < n.end.to_u64() { t.nodes[j].depth += 1 }
+    }
+    t.nodes[i].name = length.to_u32() + 1
+    t.nodes[i].parent = k
+    if t.at != NONE && t.at >= k { t.at += 1 }
+    let _ = try t.nodes.insert(i, Node { len: length.to_u32(), end: n.end + 1, open: true, ..n })
+    t.show()
 }
 
 /// Puts a row for a file that is still to get a name last into `folder`, or at the end.
 pub fn Tree.insert(mut t: Tree, folder: str, id: str) {
-    let parent = if folder.is_empty() { NONE } else { match t.find(folder) { .Some(i) => i.to_u32(), .None => return } }
+    let parent = if folder.is_empty() { NONE } else {
+        let .Some(i) = t.resolve(folder) else { return }
+        if !t.nodes[i].folder { return }
+        if folder.len() < t.id_of(i).len { t.split_chain(i, folder.len()) }
+        t.nodes[i].open = true
+        i.to_u32()
+    }
     let at = if parent == NONE { t.nodes.len().to_u32() } else { t.nodes[parent.to_u64()].end }
     for n in mut t.nodes {
         if n.parent != NONE && n.parent >= at { n.parent += 1 }
