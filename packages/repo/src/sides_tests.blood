@@ -1,0 +1,187 @@
+namespace repo
+
+test "conflict sides come from the status letters" {
+    let out = std.text.join([
+        "u DD N... 1 1 1 1 1 1 1 dd",
+        "u AU N... 1 1 1 1 1 1 1 au",
+        "u UD N... 1 1 1 1 1 1 1 ud",
+        "u UA N... 1 1 1 1 1 1 1 ua",
+        "u DU N... 1 1 1 1 1 1 1 du",
+        "u AA N... 1 1 1 1 1 1 1 aa",
+        "u UU N... 1 1 1 1 1 1 1 uu",
+        "",
+    ].to_vec(), "\0")
+    let head = parse_status(out)
+    let got: Vec<str> = []
+    for e in head.entries {
+        let pair = match e.sides {
+            .Some((a, b)) => if a { if b { "11" } else { "10" } } else if b { "01" } else { "00" }
+            .None => "--"
+        }
+        got.push("${e.path}:$pair")
+    }
+    assert std.text.join(got, " ") == "dd:00 au:10 ud:10 ua:01 du:01 aa:11 uu:11"
+}
+
+test "status parser maps staged and unstaged renames" {
+    let out = std.text.join([
+        "2 R. N... 100644 100644 100644 h1 h2 R100 new",
+        "old",
+        "2 .R N... 100644 100644 100644 h1 h2 R100 moved",
+        "from",
+        "",
+    ].to_vec(), "\0")
+    let head = parse_status(out)
+    assert head.entries.len() == 2
+    let first = head.entries[0]
+    assert first.path == "new" && first.old_path == .Some("old")
+    assert first.status is .Some(.Renamed)
+    assert first.staged is .Some(.Renamed) && first.unstaged is .None
+    assert first.sides is .None
+    let second = head.entries[1]
+    assert second.path == "moved" && second.old_path == .Some("from")
+    assert second.status is .Some(.Renamed)
+    assert second.staged is .None && second.unstaged is .Some(.Renamed)
+    assert second.sides is .None
+}
+
+priv fn sides_test_check(
+    dir: str, path: str, want: (bool, bool),
+) needs { Machine } fails { Fault } {
+    let changes = snapshot(dir, .Stages)?.changes
+    assert changes.len() == 1
+    let c = changes[0]
+    assert c.path == path && c.status is .Conflicted
+    assert c.sides == .Some(want)
+    assert !c.staged && c.old_path is .None
+}
+
+test "snapshot records conflict sides" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let base = temp_folder("sides")?
+        defer remove_folder(base)
+
+        // Ours edits it, theirs deletes it.
+        let ud = "$base/ud"
+        std.sys.Fs.make_dir_all(ud)?
+        new_repo(ud)?
+        save_as(ud, "a", "base\n", "base")?
+        git_run(ud, ["checkout", "-qb", "side"])?
+        std.sys.Fs.remove("$ud/a")?
+        git_run(ud, ["add", "-A"])?
+        git_run(ud, ["commit", "-qm", "delete"])?
+        git_run(ud, ["checkout", "-q", "trunk"])?
+        put("$ud/a", "ours\n")?
+        git_run(ud, ["add", "a"])?
+        git_run(ud, ["commit", "-qm", "edit"])?
+        assert (try git_run(ud, ["merge", "-q", "side"])) is .Err(_)
+        sides_test_check(ud, "a", (true, false))?
+
+        // Ours deletes it, theirs edits it.
+        let du = "$base/du"
+        std.sys.Fs.make_dir_all(du)?
+        new_repo(du)?
+        save_as(du, "a", "base\n", "base")?
+        git_run(du, ["checkout", "-qb", "side"])?
+        put("$du/a", "theirs\n")?
+        git_run(du, ["add", "a"])?
+        git_run(du, ["commit", "-qm", "edit"])?
+        git_run(du, ["checkout", "-q", "trunk"])?
+        std.sys.Fs.remove("$du/a")?
+        git_run(du, ["add", "-A"])?
+        git_run(du, ["commit", "-qm", "delete"])?
+        assert (try git_run(du, ["merge", "-q", "side"])) is .Err(_)
+        sides_test_check(du, "a", (false, true))?
+
+        // Both add it.
+        let aa = "$base/aa"
+        std.sys.Fs.make_dir_all(aa)?
+        new_repo(aa)?
+        save_as(aa, "base", "base\n", "base")?
+        git_run(aa, ["checkout", "-qb", "side"])?
+        put("$aa/a", "theirs\n")?
+        git_run(aa, ["add", "a"])?
+        git_run(aa, ["commit", "-qm", "theirs"])?
+        git_run(aa, ["checkout", "-q", "trunk"])?
+        put("$aa/a", "ours\n")?
+        git_run(aa, ["add", "a"])?
+        git_run(aa, ["commit", "-qm", "ours"])?
+        assert (try git_run(aa, ["merge", "-q", "side"])) is .Err(_)
+        sides_test_check(aa, "a", (true, true))?
+
+        // Both edit it.
+        let uu = "$base/uu"
+        std.sys.Fs.make_dir_all(uu)?
+        new_repo(uu)?
+        save_as(uu, "a", "base\n", "base")?
+        git_run(uu, ["checkout", "-qb", "side"])?
+        save_as(uu, "a", "theirs\n", "theirs")?
+        git_run(uu, ["checkout", "-q", "trunk"])?
+        save_as(uu, "a", "ours\n", "ours")?
+        assert (try git_run(uu, ["merge", "-q", "side"])) is .Err(_)
+        sides_test_check(uu, "a", (true, true))?
+    }
+}
+
+test "unread conflict keeps its sides" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("unread-sides")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        save_as(dir, "a", "base\n", "base")?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        save_as(dir, "a", "theirs\n", "theirs")?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        save_as(dir, "a", "ours\n", "ours")?
+        assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+        set_mode("$dir/a", "000")?
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 1
+        let c = changes[0]
+        assert c.path == "a" && c.status is .Conflicted
+        assert c.sides == .Some((true, true))
+        assert c.binary && c.old.is_empty() && c.new.is_empty() && c.print == 0
+        assert c.unread == .Some("it can’t be read")
+        set_mode("$dir/a", "600")?
+    }
+}
+
+test "staged and unstaged renames keep their old path" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("rename-sides")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        save_as(dir, "old", "one\n", "first")?
+        git_run(dir, ["mv", "old", "new"])?
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 1
+        let c = changes[0]
+        assert c.path == "new" && c.old_path == .Some("old")
+        assert c.status is .Renamed && c.staged && c.sides is .None
+        assert c.old == "one\n" && c.new == "one\n"
+
+        put("$dir/new", "two\n")?
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 2
+        assert changes[0].staged && changes[0].path == "new"
+        assert changes[0].status is .Renamed && changes[0].old_path == .Some("old")
+        assert changes[0].old == "one\n" && changes[0].new == "one\n"
+        assert !changes[1].staged && changes[1].path == "new"
+        assert changes[1].status is .Modified && changes[1].old_path is .None
+        assert changes[1].old == "one\n" && changes[1].new == "two\n"
+        assert changes[1].sides is .None
+
+        set_mode("$dir/new", "000")?
+        let changes = snapshot(dir, .Head)?.changes
+        assert changes.len() == 1
+        let c = changes[0]
+        assert c.path == "new" && c.old_path == .Some("old")
+        assert c.status is .Renamed && c.sides is .None
+        assert c.old.is_empty() && c.new.is_empty() && c.print == 0
+        assert c.unread == .Some("it can’t be read")
+        set_mode("$dir/new", "600")?
+    }
+}

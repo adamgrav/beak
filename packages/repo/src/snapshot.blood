@@ -63,6 +63,8 @@ priv struct Side {
     status: Status
     staged: bool
     old_path: Option<str>
+    /// Whether we and they still have the file, if it is in conflict.
+    sides: Option<(bool, bool)> = .None
     /// Where Git has the text before, and after if that is staged.
     old: Option<str>
     new: Option<str>
@@ -74,7 +76,7 @@ priv fn side(e: Entry, status: Status, staged: bool, from: str) -> Side {
     let old_path: Option<str> = if status is .Renamed { .Some((e.old_path ?? e.path).clone()) } else { .None }
     let before = old_path ?? e.path
     Side {
-        path: e.path.clone(), status, staged
+        path: e.path.clone(), status, staged, sides: e.sides
         old: if status is .Added | .Untracked { .None } else { .Some("$from:$before") }
         new: if staged && !(status is .Deleted) { .Some(":${e.path}") } else { .None }
         old_path
@@ -100,30 +102,46 @@ pub fn snapshot(dir: str, compare: Compare) -> Snapshot needs { Machine } fails 
             }
         }
     }
-    let wanted: Vec<str> = Vec.new()
+    // Read what is on the disk first: a file that can't be read has no old text to load.
+    let disk: Vec<Taken> = Vec.with_capacity(sides.len())
     for s in sides {
+        if s.staged || s.status is .Deleted {
+            disk.push(.Other(Vec.new()))
+        } else {
+            disk.push(worktree_at(std.path.join(root, s.path)))
+        }
+    }
+    let wanted: Vec<str> = Vec.new()
+    for i in 0..sides.len() {
+        if disk[i] is .Unread(_) { continue }
+        let s = sides[i]
         if s.old is .Some(name) { wanted.push(name.clone()) }
         if s.new is .Some(name) { wanted.push(name.clone()) }
     }
     let blobs = Blobs.read(root, wanted)?
 
     let changes: Vec<Change> = Vec.with_capacity(sides.len())
-    for s in sides {
+    for i in 0..sides.len() {
+        let s = sides[i]
+        let from_disk = std.mem.replace(mut disk[i], .Other(Vec.new()))
         let (new, regular) = if s.status is .Deleted {
             (Vec.new<u8>(), false)
         } else if s.staged {
             (blobs.get(s.new).to_vec(), true)
         } else {
-            match move worktree_at(std.path.join(root, s.path)) {
+            match move from_disk {
                 .Regular(bytes) => (bytes, true)
                 .Other(bytes) => (bytes, false)
                 .Unread(why) => {
-                    changes.push(unread_change(s.path, s.old_path, s.status, why))
+                    let c = unread_change(s.path, s.old_path, s.status, why)
+                    c.sides = s.sides
+                    changes.push(c)
                     continue
                 }
             }
         }
         let c = change(s.path.clone(), s.old_path.clone(), s.status, blobs.get(s.old), move new)
+        c.sides = s.sides
         if s.staged {
             c.staged = true
             c.locked = .Some("it is staged")
