@@ -144,8 +144,6 @@ extern uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path_ptr, uint
 extern uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst_ptr, uint64_t dst_len);
 extern uint64_t blood_ui_display_at_pointer(uint64_t host, DisplayMetrics *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_window_display(uint64_t host, DisplayMetrics *out_ptr, uint64_t out_len);
-extern float blood_ui_window_scale(uint64_t host);
-extern uint64_t blood_ui_frame_held(uint64_t host);
 extern uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli);
 extern float blood_ui_ui_scale(uint64_t host);
 extern uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods);
