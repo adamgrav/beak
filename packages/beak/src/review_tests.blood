@@ -94,3 +94,38 @@ test "old and new sides map to diff sides" {
     assert note_side(true) == diffs.Side.Old
     assert note_side(false) == diffs.Side.New
 }
+
+test "a single-file diff retains other files' notes on both sides, through staging and drafts" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.root = "fixture"
+        s.edits.git = true
+        s.changes.keys = [Side { path: "a", staged: false }]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Modified, old: "before", new: "now" }
+            repo.Change { path: "b", status: .Modified, old: "prior", new: "indexed", staged: true }
+            repo.Change { path: "b", status: .Modified, old: "indexed", new: "work" }
+        ]
+        s.edits.opened("b", "work")
+        s.edits.changed("b", "first\ndraft\n")
+        s.review.notes = [
+            repo.Note { id: 1, path: "b", old: true, code: ["indexed"] }
+            repo.Note { id: 2, path: "b", code: ["draft"] }
+            repo.Note { id: 3, path: "b", staged: true, code: ["indexed"] }
+            repo.Note { id: 4, path: "b", old: true, code: ["prior"], staged: true }
+            repo.Note { id: 5, path: "b", code: ["ancient"], commit: .Some(repo.pair("abc", "older")) }
+        ]
+        s.find_notes()
+        assert !s.review.notes.any { note => note.outdated }
+        assert s.review.notes[1].lines.a == 2 && !s.review.notes[1].staged
+        assert s.review.notes[2].staged && s.review.notes[3].staged
+        s.snapshot.changes[2].locked = .Some("mixed endings")
+        s.find_notes()
+        assert s.review.notes[1].outdated && !s.review.notes[2].outdated
+        let _ = s.snapshot.changes.try_pop()
+        s.find_notes()
+        assert s.review.notes[0].staged && s.review.notes[0].outdated
+        assert s.review.notes[1].staged && !s.review.notes[4].outdated
+    }
+}
