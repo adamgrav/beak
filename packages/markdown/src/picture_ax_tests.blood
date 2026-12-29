@@ -1,0 +1,150 @@
+/// Image role and name for pictures, diagrams and their fallbacks.
+namespace markdown.tests
+
+/// A picture with a ramp over it.
+priv fn ax_ramp(w: u32, h: u32) -> markdown.Raster {
+    let rgba: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        rgba.push((x * 255 / w).to_u8())
+        rgba.push((y * 255 / h).to_u8())
+        rgba.push(128)
+        rgba.push(255)
+    } }
+    markdown.Raster { w, h, rgba: move rgba, shown_w: w.to_f32(), shown_h: h.to_f32() }
+}
+
+/// A page desk after fonts and a window are ready, before any picture is hung.
+priv fn ax_desk(text: str, w: f32, h: f32) -> kit.Rig<Desk, Msg> needs { ui.WindowHost, kit.Fonts, std.sys.Fs } {
+    let r = desk("", w, h)
+    r.s.e = editor.Edit.new(text, .Page)
+    r.s.l = markdown.Live {}
+    r.s.shelf = markdown.Shelf {}
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    r.s.l.follow(host)
+    r.s.l.fit(r.s.e, mut r.s.shelf, r.s.path, w, h)
+    r
+}
+
+struct AxWall {
+    shelf: markdown.Shelf = markdown.Shelf {}
+    change: markdown.PictureChange = markdown.PictureChange { before: .None, after: .None }
+    alone: Option<u64> = .None
+    pressed: Option<u64> = .None
+}
+
+enum AxMsg { Picture { i: u64 } }
+
+impl ui.App<AxMsg> for AxWall {
+    fn draw(s: AxWall, mut v: ui.View<AxMsg>) {
+        v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.alone is .Some(i) {
+                markdown.draw_picture(mut v, "alone", s.shelf, i, "a.png", 800.0, 600.0, { i => AxMsg.Picture { i } })
+            } else if s.change.after is .Some(_) {
+                s.change.draw(mut v, "change", s.shelf, "a.png", 800.0, { i => AxMsg.Picture { i } })
+            }
+        }
+    }
+    fn on(mut s: AxWall, msg: AxMsg, mut _cmds: ui.Cmds<AxMsg>) {
+        match msg { .Picture { i } => s.pressed = .Some(i) }
+    }
+}
+
+priv fn ax_wall() -> kit.Rig<AxWall, AxMsg> needs { ui.WindowHost, kit.Fonts } {
+    let r: kit.Rig<AxWall, AxMsg> = kit.Rig.open(AxWall {}, 800.0, 600.0)
+    kit.load_icons(mut r.run)
+    r.turn()
+    r
+}
+
+priv fn ax_seen(mut r: kit.Rig<AxWall, AxMsg>) needs { ui.WindowHost } {
+    let _ = r.run.with_window(1) { mut window => let _ = r.s.shelf.hang(mut window) }
+    r.run.invalidate_all()
+    r.turn()
+    r.turn()
+}
+
+test "compared and alone pictures are named by side and path" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = ax_wall()
+        let a = r.s.shelf.of_bytes("one")
+        r.s.shelf.put(a, .Ok(ax_ramp(120, 60)))
+        r.s.change = markdown.PictureChange { before: .Some(markdown.PictureFile { at: a, bytes: 4200 }), after: .Some(markdown.PictureFile { at: a, bytes: 12 }) }
+        ax_seen(mut r)
+        assert r.speak("root/change/Before/across") == "a.png, before, image"
+        assert r.speak("root/change/After/across") == "a.png, after, image"
+        r.activate("root/change/Before/across")
+        assert r.s.pressed == .Some(a)
+        r.s.alone = .Some(a)
+        ax_seen(mut r)
+        assert r.speak("root/alone/picture/across") == "a.png, image"
+        r.activate("root/alone/picture/across")
+        assert r.s.pressed == .Some(a)
+        // A picture that can't be read keeps its fallback caption without an image node.
+        r.s.shelf.put(a, .Err("no"))
+        r.s.alone = .Some(a)
+        ax_seen(mut r)
+        assert r.speak("root/alone/picture/across") == ""
+        r.close()
+    }
+}
+
+test "markdown picture uses its alt as the accessible name" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = ax_desk("![Chart](pic.png)\n", 700.0, 400.0)
+        let wanted = r.s.shelf.wanted()
+        assert wanted.len() == 1
+        let n = wanted[0]
+        r.s.shelf.put(n, .Ok(ax_ramp(120, 60)))
+        rest(mut r)
+        assert r.speak("root/page/drawn 0 0/across") == "Chart, image"
+        r.close()
+    }
+}
+
+test "markdown diagram uses its supplied description" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = ax_desk("```mermaid\ngraph TD\nA-->B\n```\n", 700.0, 400.0)
+        let wanted = r.s.shelf.wanted()
+        assert wanted.len() == 1
+        let n = wanted[0]
+        let pic = ax_ramp(120, 60)
+        pic.description = "Flow: A to B"
+        r.s.shelf.put(n, .Ok(move pic))
+        rest(mut r)
+        assert r.speak("root/page/drawn 0 0/across") == "Flow: A to B, image"
+        r.close()
+    }
+}
+
+test "an absent picture shows its alt words instead of an image" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = ax_desk("![Chart](gone.png)\n", 700.0, 400.0)
+        rest(mut r)
+        assert r.speak("root/page/drawn 0 0/across") == ""
+        if r.s.l.blocks[0].sheaf is .Some(s) {
+            assert s.laid.len() == 1 && s.laid[0].picture is .None && s.laid[0].text is .Some(_)
+        } else { assert false }
+        r.close()
+    }
+}
+
+test "pictures and diagrams without words use the fallback name" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = ax_desk("![](blank.png)\n", 700.0, 400.0)
+        let wanted = r.s.shelf.wanted()
+        assert wanted.len() == 1
+        r.s.shelf.put(wanted[0], .Ok(ax_ramp(120, 60)))
+        rest(mut r)
+        assert r.speak("root/page/drawn 0 0/across") == "Image preview, image"
+        r.close()
+
+        let d = ax_desk("```mermaid\npie\n```\n", 700.0, 400.0)
+        let dw = d.s.shelf.wanted()
+        assert dw.len() == 1
+        d.s.shelf.put(dw[0], .Ok(ax_ramp(120, 60)))
+        rest(mut d)
+        assert d.speak("root/page/drawn 0 0/across") == "Image preview, image"
+        d.close()
+    }
+}
