@@ -1,0 +1,96 @@
+/// Choosing an edge and lighting it, and the text that a drawing has.
+namespace diagrams.tests
+
+fn scene_of(source: str) -> diagrams.Scene fails { diagrams.Error } {
+    provide { diagrams.Type.Plain } { diagrams.scene(source, diagrams.Look.beak())? }
+}
+
+/// The point in the middle of the first edge line that was drawn, in the scene's own space.
+fn scene_edge_point(s: diagrams.Scene) -> diagrams.Pt {
+    for shape in s.shapes {
+        if shape.pen is .Some(pen) {
+            if !pen.closed && shape.points.len() >= 2 {
+                return shape.points[shape.points.len() / 2]
+            }
+        }
+    }
+    diagrams.pt(0.0, 0.0)
+}
+
+/// Where `p` is shown, with the title above and the drawing shrunk to fit.
+fn scene_shown_point(s: diagrams.Scene, p: diagrams.Pt) -> diagrams.Pt {
+    let shown = s.shown()
+    let top: f32 = match s.title {
+        .Some(t) => t.size.h + diagrams.TITLE_GAP
+        .None => 0.0
+    }
+    let left = (shown.w - s.size.w) / 2.0
+    diagrams.pt(left + p.x * s.scale, top + p.y * s.scale)
+}
+
+test "edges can be chosen by local points and named" {
+    let s = scene_of("flowchart LR\nA[Start] -->|go| B[End]")?
+    let p = scene_edge_point(s)
+    let at = scene_shown_point(s, p)
+    assert s.edge_at(at.x, at.y) == .Some(0)
+    assert s.edge_at(at.x + 100.0, at.y) == .None
+    assert s.edge_at(std.f32.NAN, at.y) == .None
+    assert s.edge_text(0) == .Some("go")
+    assert s.edge_text(1) == .None
+    let words = s.text()
+    assert words.contains("Start") && words.contains("go") && words.contains("End")
+}
+
+test "an edge without a label has no text" {
+    let s = scene_of("flowchart LR\nA --> B")?
+    let p = scene_edge_point(s)
+    let at = scene_shown_point(s, p)
+    assert s.edge_at(at.x, at.y) == .Some(0)
+    assert s.edge_text(0) == .None
+}
+
+test "state edges can be chosen and named" {
+    let s = scene_of("stateDiagram-v2\nIdle --> Busy : start")?
+    let p = scene_edge_point(s)
+    let at = scene_shown_point(s, p)
+    assert s.edge_at(at.x, at.y) == .Some(0)
+    assert s.edge_text(0) == .Some("start")
+}
+
+test "a hit follows the title, scale and card offset" {
+    provide { diagrams.Type.Plain } {
+        let source = "---\ntitle: Checkout flow overview\n---\nflowchart LR\nA[Start] -->|go| B[End]"
+        let narrow = diagrams.Look { max_width: 70.0, min_scale: 0.0, ..diagrams.Look.beak() }
+        let s = diagrams.scene(source, narrow)?
+        let words = s.text()
+        assert s.scale < 0.99 && words.contains("Checkout")
+        let p = scene_edge_point(s)
+        let at = scene_shown_point(s, p)
+        assert s.edge_at(at.x, at.y) == .Some(0)
+        let card_w: f32 = 320.0
+        let card_x = (card_w - s.shown().w) / 2.0 + at.x
+        let card_y = diagrams.CARD_PAD + at.y
+        assert s.edge_at_card(card_w, card_x, card_y) == .Some(0)
+        assert s.edge_at_card(card_w, card_x + 100.0, card_y + 100.0) == .None
+        // The same point in the card's padding is outside the drawing.
+        assert s.edge_at_card(card_w, 0.0, 0.0) == .None
+    }
+}
+
+test "a hovered drawing lights its edge, and no hover changes nothing" {
+    provide { vector.CoreText } {
+        let source = "flowchart LR\nA[Start] -->|go| B[End]"
+        let plain = diagrams.render(source, 360.0, 2.0)?
+        let same = diagrams.render_hovered(source, 360.0, 2.0, .None)?
+        assert plain.w == same.w && plain.h == same.h && plain.pixels == same.pixels
+        let hovered = diagrams.render_hovered(source, 360.0, 2.0, .Some(0))?
+        assert hovered.w == plain.w && hovered.h == plain.h
+        let changed: u64 = 0
+        for i in 0..plain.pixels.len() {
+            if plain.pixels[i] != hovered.pixels[i] { changed += 1 }
+        }
+        assert changed > 20
+        let missing = diagrams.render_hovered(source, 360.0, 2.0, .Some(9))?
+        assert missing.pixels == plain.pixels
+    }
+}
