@@ -3885,6 +3885,34 @@ fn focus_button(mut eph: ui.engine.Ephemera, id: ui.Id) -> bool {
     editing || moved
 }
 
+/// Returns the confirmed accessibility press message for `id`, when `id` is a live, enabled,
+/// visible, unoccluded node with a `View.on_accessible` binding in the displayed frame.
+priv fn take_accessible_msg<Msg: std.Clone>(w: Scene<Msg>, id: ui.Id) -> Option<Msg> {
+    if id.is_none() { return .None }
+    let .Some(b) = w.routing.displayed.block else { return .None }
+    if w.routing.current != w.routing.displayed.block || b >= w.bindings.len() { return .None }
+    let d = w.slab.v.decl
+    let .Some(node) = d.find(id) else { return .None }
+    let i = node.to_u64()
+    if i >= d.len() || d.id[i] != id { return .None }
+    let .Some(sem) = w.a11y.node(id) else { return .None }
+    if (sem.flags & (ui.PRESSABLE | ui.DISABLED)) != ui.PRESSABLE { return .None }
+    let shown = w.slab.shown
+    if i >= shown.id.len() || i >= shown.alpha.len() || shown.id[i] != id { return .None }
+    if !std.f32.is_finite(shown.alpha[i]) || !(shown.alpha[i] > 0.0) { return .None }
+    if ui.engine.focus_occluded(d, shown, id) { return .None }
+    let area = ui.engine.a11y_node_rect(d, shown, i)
+    if !(area.w > 0.0 && area.h > 0.0) { return .None }
+    for action in w.bindings[b].accessible {
+        if action.target.owner.key != id.bits { continue }
+        if action.target.window != w.routing.window || !target_live_admitted(w.authority, action.target) { return .None }
+        let ix = action.msg.to_u64()
+        if ix >= w.bindings[b].msgs.len() { return .None }
+        return .Some(w.bindings[b].msgs[ix].clone())
+    }
+    .None
+}
+
 pub fn take_pick_msg<Msg: std.Clone>(
     mut w: Scene<Msg>,
     p: ui.authority.Pick,
@@ -4827,7 +4855,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             return .Ready { need: paint_if(released || flushed), action: .Done }
         }
         ui.Input.Activate { id } => {
-            let act: InputAction<Msg> = if w.control(id) is .Some(p) {
+            let act: InputAction<Msg> = if take_accessible_msg(w, id) is .Some(msg) {
+                let _ = w.eph.press_to(ui.Id.none())
+                .Send { msg: move msg }
+            } else if w.control(id) is .Some(p) {
                 match take_pick_msg(mut w, p, .Primary) {
                     .Some(msg) => {
                         let _ = w.eph.press_to(ui.Id.none())

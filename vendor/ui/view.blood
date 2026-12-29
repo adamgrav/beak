@@ -1064,6 +1064,9 @@ priv fn shift_scope_msgs(mut d: ui.engine.Decl, start_nodes: u64, start_keys: u6
         if d.marks[i].right_click is .Some(mi) {
             d.marks[i].right_click = .Some(mi + base)
         }
+        if d.marks[i].extra == ui.engine.MARK_ACCESSIBLE {
+            d.marks[i].aux0 = d.marks[i].aux0 + base
+        }
     }
 }
 
@@ -1572,6 +1575,36 @@ fn last_scoped_node<Msg>(v: ui.View<Msg>) -> Option<u32> {
         }
     }
     .None
+}
+
+/// Attaches `msg` as the accessibility press action of the current target node in `View.scope`
+/// without adding hardware click, focus, or hit-test behavior. Calling `on_accessible` again on
+/// the same node replaces its message in place without touching `View.on_click`. No-op on empty
+/// scopes, `Scroll` containers, unnamed nodes, and text-field `Button`s.
+pub fn View.on_accessible<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let ix = node.to_u64()
+    if v.decl.kind[ix] is ui.engine.Kind.Scroll || v.decl.id[ix].is_none() { return }
+    if v.decl.kind[ix] is ui.engine.Kind.Button && v.decl.msg[ix] is .None && ui.engine.field_flags(v.decl, ix).1 {
+        return
+    }
+    match ui.engine.find_accessible_slot(v.decl, node) {
+        .Some(prev) => { v.msgs[prev.to_u64()] = move msg }
+        .None => {
+            let at = v.msgs.len().to_u32()
+            v.msgs.push(move msg)
+            ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+                node
+                extra: ui.engine.MARK_ACCESSIBLE
+                flags: ui.PRESSABLE
+                value_at: 0u32
+                value_len: 0u32
+                aux0: at
+            })
+        }
+    }
+    v.decl.has_routes = true
+    v.memo_edit(ix)
 }
 
 /// Attaches a click message to the current target node in `View.scope` — either immediately inside
@@ -2138,6 +2171,32 @@ pub fn find_right_click_slot(d: ui.engine.Decl, node: u32) -> Option<u32> {
 /// Returns `true` if `d.marks` marks `node` with a `View.on_right_click` message.
 priv fn is_right_click_node(d: ui.engine.Decl, node: u64) -> bool {
     node <= std.u32.MAX.to_u64() && find_right_click_slot(d, node.to_u32()) is .Some(_)
+}
+
+/// Returns the `View.msgs` slot attached to `node` by `View.on_accessible`, if any.
+@budget(max_heap_allocs: 0)
+pub fn find_accessible_slot(d: ui.engine.Decl, node: u32) -> Option<u32> {
+    let n = d.marks.len()
+    if n == 0u64 { return .None }
+    let i = mark_lower_bound(d, node)
+    loop {
+        if i >= n || d.marks[i].node != node { return .None }
+        if d.marks[i].extra == MARK_ACCESSIBLE { return .Some(d.marks[i].aux0) }
+        i = i + 1u64
+    }
+}
+
+/// Internal to `pkg/ui`: true when `node` is covered by its own or an ancestor `DISABLED` mark.
+@budget(max_heap_allocs: 0)
+pub fn node_marked_disabled(d: ui.engine.Decl, node: u64) -> bool {
+    for mk in d.marks {
+        let start = mk.node.to_u64()
+        if start > node { break }
+        if (mk.flags & ui.DISABLED) != 0u8 && start < d.len() && node < d.end[start].to_u64() {
+            return true
+        }
+    }
+    false
 }
 
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
@@ -3286,6 +3345,8 @@ pub const MARK_FOCUS_REQ: u8 = 9u8
 pub const MARK_PANE_TITLE: u8 = 10u8
 pub const MARK_LOCALE: u8 = 11u8
 pub const MARK_LABEL: u8 = 12u8
+pub const MARK_ACCESSIBLE: u8 = 13u8
+pub const MARK_TEXTBOX: u8 = 14u8
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
@@ -3354,6 +3415,16 @@ pub fn View.describe_radio<Msg>(mut v: ui.View<Msg>, checked: bool) {
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node, extra: ui.engine.MARK_RADIO, flags: if checked { ui.CHECKED } else { 0u8 },
         value_at: 0u32, value_len: 0u32
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// Expose a custom text editor without creating a native field binding. The app supplies
+/// its name with describe_label and the spoken text with describe or describe_bytes.
+pub fn View.describe_textbox<Msg>(mut v: ui.View<Msg>) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, extra: ui.engine.MARK_TEXTBOX, flags: 0u8, value_at: 0u32, value_len: 0u32
     })
     v.memo_edit(node.to_u64())
 }

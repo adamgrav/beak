@@ -4,6 +4,14 @@
 /// flags, set position, parent-relative presented bounds) into an AccessKit-shaped
 /// `TreeUpdate`. Hover and press alone need no tree work. Value, focus, scroll
 /// and motion settlement can update the tree without running layout.
+namespace ui
+
+/// `Sem.flags` bit exposed for a node with an explicit accessibility press action.
+pub const PRESSABLE: u8 = 64u8
+
+/// A virtual editor supplies a bounded spoken value and tracks its own pointer and IME.
+pub const CUSTOM_TEXT: u8 = 128u8
+
 namespace ui.engine
 
 /// What a node is to a screen reader. A list's rows are `ListItem`s and its pinned group
@@ -990,6 +998,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_draggable = false
         let is_input_handler = false
         let is_right_click = false
+        let is_accessible = false
+        let textbox = false
         let explicit_label = Option<(u32, u32)>.None
         let field_label = Option<(u32, u32)>.None
         let alt_label = Option<(u32, u32)>.None
@@ -1008,6 +1018,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_mask != 0u16
                 is_right_click = is_right_click || mk.right_click is .Some(_)
+                is_accessible = is_accessible || mk.extra == MARK_ACCESSIBLE
+                textbox = textbox || mk.extra == MARK_TEXTBOX
                 if mk.extra == MARK_RANGE || mk.extra == MARK_RANGE_ADJ || mk.extra == MARK_SLIDER {
                     has_range = true
                     is_adj_range = mk.extra != MARK_RANGE
@@ -1038,11 +1050,12 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         // into `walk.hash` above and skip only `disabled_until` propagation and `Sem` emission.
         if step is .Hidden || i < deco_until { continue }
         let non_scroll_routes = !(k is .Scroll) && decl.has_routes
-        let clickable = non_scroll_routes && (decl.msg[i] is .Some || is_draggable)
+        let accessible = non_scroll_routes && is_accessible
+        let clickable = accessible || (non_scroll_routes && (decl.msg[i] is .Some || is_draggable))
         let secondary_only = k is .Button && non_scroll_routes && is_right_click && is_secondary_only_node(decl, i)
         let is_interactive = clickable
             || (k is .Button && !secondary_only)
-            || field_label is .Some
+            || textbox || field_label is .Some
             || is_switch
             || is_radio
             || is_adj_range
@@ -1059,7 +1072,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if i < disabled_until { flags |= ui.DISABLED }
         else if (flags & ui.DISABLED) != 0 { disabled_until = decl.end[i].to_u64() }
         let seat: Seat = if is_heading { .Header } else if a.seat.len() == 0 { .Plain } else { a.seat[i] }
-        let action_click = non_scroll_routes && decl.msg[i] is .Some
+        let action_click = non_scroll_routes && (decl.msg[i] is .Some || is_accessible)
+        if textbox { flags |= ui.CUSTOM_TEXT }
+        if action_click && (is_image || seat is .Row { .. }) { flags |= ui.PRESSABLE }
         let raw_llen = if k is .Text || k is .Button { decl.text_len[i] } else { 0u32 }
         let (label_at, label_len) = explicit_label
             ?? (field_label ?? (alt_label ?? (decl.text_at[i], raw_llen)))
@@ -1094,7 +1109,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             }
         }
         if origins.sp > 0u64 { origins.pop_to(i) }
-        let role: Option<ui.engine.Role> = if field_label is .Some(_) {
+        let role: Option<ui.engine.Role> = if textbox || field_label is .Some(_) {
             .Some(.TextField)
         } else if is_switch {
             .Some(.Switch)

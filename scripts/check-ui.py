@@ -40,7 +40,8 @@ def verify(checkout, raw):
             dest.write_bytes(new)
 
         tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction',
-                 'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi']
+                 'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi',
+                 'a11y', 'scope', 'slab/memo', 'routing/on_click']
         if not raw:
             check_weighted_letters(work)
         env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))

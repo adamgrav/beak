@@ -19,6 +19,9 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `gpu/encode.blood` skips overlap checks that cannot raise a glyph's layer. It groups nearby bounds on the same row when they share a layer and rank and fit inside its height.
 - `mac/metal_mac.m` also keeps the glyphs and positions of repeated Core Text lines, including truncated labels. Each renderer can use up to 2 MiB for these arrays. A line with over 4096 glyphs or 256 runs goes through Core Text as before. Changes to scale, face or binding clear the retained data.
 
+- `View.on_accessible` binds a screen reader press independently of pointer and keyboard focus. Scoped views and memoized rows rebase their message offsets. The displayed binding stores the original target so revocation, unmounting and disabling take effect before the next draw. Hidden and occluded elements cannot send a press.
+- `View.describe_textbox` exposes a custom editor with a bounded spoken value. The editor keeps ownership of input, selection ranges and its cursor. The macOS adapter also recognizes radio buttons and images, distinguishes control names from values and clears retired accessibility elements.
+
 ## Checking the changes
 
 Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.26 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.

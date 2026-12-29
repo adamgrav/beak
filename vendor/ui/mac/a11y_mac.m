@@ -27,20 +27,49 @@ _Static_assert(sizeof(UiCursorRect) == 16, "UiCursorRect must have no padding");
 
 static NSAccessibilityRole ns_role_for(uint8_t role) {
     switch (role) {
-        case UI_A11Y_ROLE_GROUP:       return NSAccessibilityGroupRole;
-        case UI_A11Y_ROLE_GRID:        return NSAccessibilityGridRole;
-        case UI_A11Y_ROLE_SCROLL_VIEW: return NSAccessibilityScrollAreaRole;
-        case UI_A11Y_ROLE_LIST:        return NSAccessibilityListRole;
-        case UI_A11Y_ROLE_LIST_ITEM:   return NSAccessibilityRowRole;
-        case UI_A11Y_ROLE_HEADING:     return NSAccessibilityStaticTextRole;
-        case UI_A11Y_ROLE_LABEL:       return NSAccessibilityStaticTextRole;
-        case UI_A11Y_ROLE_BUTTON:      return NSAccessibilityButtonRole;
-        case UI_A11Y_ROLE_TEXT_FIELD:  return NSAccessibilityTextFieldRole;
-        case UI_A11Y_ROLE_SWITCH:      return NSAccessibilityCheckBoxRole;
-        case UI_A11Y_ROLE_DIALOG:      return NSAccessibilityGroupRole;
-        case UI_A11Y_ROLE_EMBED:       return NSAccessibilityGroupRole;
-        default:                       return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_GROUP:        return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_GRID:         return NSAccessibilityGridRole;
+        case UI_A11Y_ROLE_SCROLL_VIEW:  return NSAccessibilityScrollAreaRole;
+        case UI_A11Y_ROLE_LIST:         return NSAccessibilityListRole;
+        case UI_A11Y_ROLE_LIST_ITEM:    return NSAccessibilityRowRole;
+        case UI_A11Y_ROLE_HEADING:      return NSAccessibilityStaticTextRole;
+        case UI_A11Y_ROLE_LABEL:        return NSAccessibilityStaticTextRole;
+        case UI_A11Y_ROLE_BUTTON:       return NSAccessibilityButtonRole;
+        case UI_A11Y_ROLE_TEXT_FIELD:   return NSAccessibilityTextFieldRole;
+        case UI_A11Y_ROLE_SWITCH:       return NSAccessibilityCheckBoxRole;
+        case UI_A11Y_ROLE_DIALOG:       return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_EMBED:        return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_RADIO_BUTTON: return NSAccessibilityRadioButtonRole;
+        case UI_A11Y_ROLE_IMAGE:        return NSAccessibilityImageRole;
+        default:                        return NSAccessibilityGroupRole;
     }
+}
+
+// Controls expose their name through accessibilityTitle and their state through
+// accessibilityValue. Keeping label nil for these roles avoids speaking the name twice.
+static BOOL ns_role_has_title(uint8_t role) {
+    return role == UI_A11Y_ROLE_BUTTON ||
+           role == UI_A11Y_ROLE_SWITCH ||
+           role == UI_A11Y_ROLE_RADIO_BUTTON;
+}
+
+static BOOL ns_role_is_static_text(uint8_t role) {
+    return role == UI_A11Y_ROLE_LABEL || role == UI_A11Y_ROLE_HEADING;
+}
+
+// Blood clickable containers carry their accessible name in the value slot when no text
+// label was declared; use it as the title too so the control still has a name.
+static NSString *ns_control_title(uint8_t role, NSString *label, NSString *value) {
+    if (!ns_role_has_title(role)) return nil;
+    if (label.length > 0) return label;
+    if (role == UI_A11Y_ROLE_SWITCH && [value isEqualToString:@"mixed"]) return nil;
+    return value.length > 0 ? value : nil;
+}
+
+static BOOL ns_text_equal(NSString *a, NSString *b) {
+    if (a.length == 0 && b.length == 0) return YES;
+    if (a.length == 0 || b.length == 0) return NO;
+    return [a isEqualToString:b];
 }
 
 static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, uint32_t len) {
@@ -140,45 +169,56 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return NSAccessibilityRoleDescription(self.accessibilityRole, self.accessibilitySubrole);
 }
 
-// Avoid duplicate VoiceOver speech: buttons speak via accessibilityTitle, static text
+// Avoid duplicate VoiceOver speech: controls speak via accessibilityTitle, static text
 // (label/heading) speaks via accessibilityValue when valueText is empty, and matching
 // labelText/valueText pairs are exposed only once.
 - (NSString *)accessibilityLabel {
     if (self.labelText.length == 0) return nil;
-    if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;
-    // A switch speaks its label through accessibilityTitle and its state through the @0/@1 value.
-    if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return nil;
-    if ((self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) &&
-        self.valueText.length == 0) {
-        return nil;
+    if (ns_role_has_title(self.roleRaw)) return nil;
+    if (ns_role_is_static_text(self.roleRaw)) {
+        // Static text speaks its text through accessibilityValue when no separate value exists.
+        if (self.valueText.length == 0) return nil;
+        if ([self.labelText isEqualToString:self.valueText]) return nil;
+    } else if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) {
+        // A field's text is its value even when its label happens to match.
+        if (self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText]) return nil;
     }
-    if (self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText]) return nil;
     return self.labelText;
 }
 
 - (NSString *)accessibilityTitle {
-    if ((self.roleRaw == UI_A11Y_ROLE_BUTTON || self.roleRaw == UI_A11Y_ROLE_SWITCH) &&
-        self.labelText.length > 0) {
-        return self.labelText;
-    }
-    return nil;
+    return ns_control_title(self.roleRaw, self.labelText, self.valueText);
 }
 
 - (id)accessibilityValue {
-    // A check box value is always an explicit NSNumber: 0 = off, 1 = on, 2 = mixed.
+    // Check box and radio values are always explicit NSNumbers: 0 = off, 1 = on, 2 = mixed.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) {
         if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
         if ([self.valueText isEqualToString:@"mixed"]) return @2;
         return @0;
     }
-    if (self.valueText.length > 0) {
-        if (self.roleRaw == UI_A11Y_ROLE_BUTTON && [self.valueText isEqualToString:self.labelText]) {
-            return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : nil;
-        }
-        return self.valueText;
+    if (self.roleRaw == UI_A11Y_ROLE_RADIO_BUTTON) {
+        return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : @0;
     }
-    if (self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) {
+    if (self.roleRaw == UI_A11Y_ROLE_BUTTON) {
+        NSString *title = ns_control_title(self.roleRaw, self.labelText, self.valueText);
+        if (self.valueText.length > 0 && ![self.valueText isEqualToString:title]) {
+            return self.valueText;
+        }
+        return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : nil;
+    }
+    if (ns_role_is_static_text(self.roleRaw)) {
+        if (self.valueText.length > 0) return self.valueText;
         return self.labelText.length > 0 ? self.labelText : nil;
+    }
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) {
+        if (self.valueText.length > 0) return self.valueText;
+        if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
+        return nil;
+    }
+    if (self.valueText.length > 0) {
+        if ([self.valueText isEqualToString:self.labelText]) return nil;
+        return self.valueText;
     }
     if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
     return nil;
@@ -187,7 +227,22 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 // The OS may retain a removed object across a later reuse of the same id.
 - (void)invalidateElement {
     self.store = nil;
+    self.nodeId = 0uLL;
+    self.parentId = 0uLL;
+    self.roleRaw = UI_A11Y_ROLE_GROUP;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
+    self.relX = 0.0f;
+    self.relY = 0.0f;
+    self.relW = 0.0f;
+    self.relH = 0.0f;
+    self.posInSet = 0u;
+    self.setSize = 0u;
+    self.labelText = @"";
+    self.valueText = @"";
+    self.orderIndex = 0u;
+    self.seenSeq = 0uLL;
+    self.addedSeq = 0uLL;
+    self.visitState = 0u;
     [self.childList removeAllObjects];
 }
 
@@ -215,6 +270,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSRange)accessibilitySelectedTextRange {
     NSView *view = self.store.hostView;
     if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !self.isAccessibilityFocused ||
+        (self.flagsRaw & UI_A11Y_FLAG_CUSTOM_TEXT) ||
         ![view conformsToProtocol:@protocol(NSTextInputClient)]) return NSMakeRange(NSNotFound, 0);
     NSRange r = [(id<NSTextInputClient>)view selectedRange];
     // The host value excludes a marked, provisional replacement.
@@ -266,7 +322,19 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return st ? [st screenFrameForElement:self] : NSZeroRect;
 }
 
+- (BOOL)canPress {
+    return self.store != nil && self.nodeId != 0 &&
+           (self.roleRaw == UI_A11Y_ROLE_BUTTON || self.roleRaw == UI_A11Y_ROLE_SWITCH ||
+            self.roleRaw == UI_A11Y_ROLE_RADIO_BUTTON || (self.flagsRaw & UI_A11Y_FLAG_PRESSABLE));
+}
+
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)action {
+    if (action == @selector(accessibilityPerformPress)) return [self canPress];
+    return [super isAccessibilitySelectorAllowed:action];
+}
+
 - (BOOL)accessibilityPerformPress {
+    if (![self canPress]) return NO;
     if ((self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
     UiA11yStore *st = self.store;
     if (!st) return NO;
@@ -645,20 +713,26 @@ bool ui_mac_a11y_update(
                     bool label_diff = ![el.labelText isEqualToString:next_label];
                     bool value_diff = ![el.valueText isEqualToString:next_value];
                     bool checked_diff = ((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_CHECKED) != 0u;
-                    if ((n->role == UI_A11Y_ROLE_BUTTON || n->role == UI_A11Y_ROLE_SWITCH) && label_diff) {
+                    bool selected_diff = ((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_SELECTED) != 0u;
+                    NSString *old_title = ns_control_title(el.roleRaw, el.labelText, el.valueText);
+                    NSString *new_title = ns_control_title(n->role, next_label, next_value);
+                    bool title_diff = !ns_text_equal(old_title, new_title);
+                    bool static_text_diff = ns_role_is_static_text(n->role) &&
+                                            label_diff && next_value.length == 0;
+                    bool name_diff = label_diff && !static_text_diff;
+                    if (title_diff || name_diff) {
                         if (!title_changed_els) title_changed_els = [NSMutableArray array];
                         [title_changed_els addObject:el];
                     }
-                    bool static_text_diff = (n->role == UI_A11Y_ROLE_LABEL || n->role == UI_A11Y_ROLE_HEADING) &&
-                                            label_diff && next_value.length == 0;
-                    if (value_diff || checked_diff || static_text_diff) {
+                    if (value_diff || checked_diff || selected_diff || static_text_diff) {
                         if (!value_changed_els) value_changed_els = [NSMutableArray array];
                         [value_changed_els addObject:el];
                     }
                 }
             }
-            bool was_field = !is_new && (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD);
-            bool is_field = (n->role == UI_A11Y_ROLE_TEXT_FIELD);
+            bool was_field = !is_new && (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) &&
+                             !(el.flagsRaw & UI_A11Y_FLAG_CUSTOM_TEXT);
+            bool is_field = (n->role == UI_A11Y_ROLE_TEXT_FIELD) && !(n->flags & UI_A11Y_FLAG_CUSTOM_TEXT);
             if (was_field || is_field) {
                 bool disabled_diff = !is_new && (((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_DISABLED) != 0u);
                 bool geom_diff = is_new || el.parentId != n->parent ||
