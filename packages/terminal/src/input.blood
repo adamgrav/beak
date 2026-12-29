@@ -4,6 +4,10 @@ namespace terminal
 pub enum Event {
     /// On the screen of the terminal.
     Screen { e: ui.InputEvent }
+    /// Text from a host that knows more than `ui.InputEvent.Text`: the modifiers held with it, and
+    /// whether an input method composed it. A composed commit is sent as it is, as in the Rust
+    /// editor; otherwise it is encoded as typed text.
+    Text { text: str, mods: ui.Mods = ui.Mods {}, composed: bool = false }
     Use { at: u64 }
     Close { at: u64 }
     Add
@@ -20,6 +24,7 @@ pub enum Event {
 pub fn Panel.handle(mut p: Panel, move e: Event) {
     match move e {
         .Screen { e } => p.on_screen(e)
+        .Text { text, mods, composed } => p.input_text(text, mods, composed)
         .Use { at } => { p.use_tab(at); p.asks.push(.Focus) }
         .Close { at } => p.close(at)
         .Add => p.add()
@@ -86,14 +91,23 @@ priv fn Panel.on_screen(mut p: Panel, e: ui.InputEvent) {
         .Cancel => p.held = false
         .Wheel { dx: _, dy, precise: _ } => p.turn(e, dy)
         .Key { key, repeat: _ } => if p.preedit.is_empty() { p.key(key, e.mods) }
-        .Text { text } => {
-            p.preedit.clear()
-            let kitty = p.list[p.active].screen.kitty()
-            if encode_text(text, e.mods, kitty) is .Some(bytes) { p.typed(bytes) }
-        }
+        .Text { text } => p.input_text(text, e.mods, false)
         .Composing { text, caret: _ } => p.preedit = text.clone()
         _ => {}
     }
+}
+
+/// Takes typed or committed text. A commit that finishes an input method takes no key form.
+priv fn Panel.input_text(mut p: Panel, text: str, mods: ui.Mods, composed: bool) {
+    if p.active >= p.list.len() { return }
+    let composed = composed || !p.preedit.is_empty()
+    p.preedit.clear()
+    if composed {
+        p.typed(text.clone())
+        return
+    }
+    let kitty = p.list[p.active].screen.kitty()
+    if encode_text(text, mods, kitty) is .Some(bytes) { p.typed(bytes) }
 }
 
 priv fn Panel.key(mut p: Panel, key: ui.KeyIn, mods: ui.Mods) {
