@@ -1,0 +1,189 @@
+/// Setting or refreshing an open file with text it already has keeps its editing state.
+namespace beak
+
+test "setting equal plain, CRLF and mixed text keeps state" {
+    let plain = Buffer.new(5, "plain", "one\ntwo\n", .None, false)
+    plain.edit.insert("x")
+    assert plain.edit.undo()
+    plain.edit.select(1, 3)
+    let plain_rev = plain.edit.rev()
+    plain.set_text("one\ntwo\n")
+    assert plain.edit.rev() == plain_rev && plain.edit.range() == (1, 3) && plain.edit.can_redo()
+
+    let b = Buffer.new(1, "a.rs", "fn one() {}\r\nfn two() {}\r\n", .None, false)
+    b.edit.set_caret(0)
+    b.edit.insert("x")
+    assert b.edit.undo() && b.edit.can_redo()
+    b.edit.select(3, 5)
+    b.view.fit(b.edit, 400.0, 100.0)
+    b.colour()
+    while b.reads_on() { b.colour() }
+    assert b.colours.built > 0
+    b.page.page.scroll.y = 42.5
+    let rev = b.edit.rev()
+    let built = b.colours.built
+    let colour_rev = b.colours.rev
+    let range = b.edit.range()
+    b.set_text("fn one() {}\r\nfn two() {}\r\n")
+    assert b.edit.rev() == rev && b.edit.range() == range && b.edit.can_redo()
+    assert b.colours.built == built && b.colours.rev == colour_rev
+    assert b.crlf && b.page.page.scroll.y == 42.5
+    assert b.edit.text.same("fn one() {}\nfn two() {}\n")
+    b.set_text("fn one() {}\nfn two() {}\n")
+    assert b.edit.rev() == rev && b.edit.range() == range && b.edit.can_redo()
+    b.set_text("fn one() {}\r\nfn two() {}\n")
+    assert b.edit.rev() == rev && b.edit.range() == range && b.edit.can_redo()
+
+    let notes = Buffer.new(2, "notes.md", "one\r\ntwo\r\n", .None, false)
+    notes.page.page.scroll.y = 17.5
+    notes.set_text("one\r\ntwo\r\n")
+    assert notes.shown is .Page && notes.page.page.scroll.y == 17.5
+    assert notes.crlf && notes.edit.text.same("one\ntwo\n")
+
+    // A lone CR is text, not a line ending to ignore.
+    let mixed = Buffer.new(3, "mixed", "a\r\nb\n", .None, false)
+    assert mixed.crlf && mixed.edit.text.same("a\nb\n")
+    let mixed_rev = mixed.edit.rev()
+    mixed.set_text("a\r\nb\n")
+    assert mixed.edit.rev() == mixed_rev
+    let cr = Buffer.new(4, "cr", "a\rb\r\nc", .None, false)
+    assert cr.crlf && cr.edit.text.same("a\rb\nc")
+    let cr_rev = cr.edit.rev()
+    cr.set_text("a\rb\r\nc")
+    assert cr.edit.rev() == cr_rev && cr.text() == "a\rb\r\nc"
+    cr.set_text("a\rB\r\nc")
+    assert cr.edit.rev() > cr_rev && cr.edit.text.same("a\rB\nc")
+
+    // Replacing CRLF in text that already ends a line in CRLF still normalizes it.
+    let kept = Buffer.new(5, "kept", "a\r\r\nb", .None, false)
+    assert kept.crlf && kept.edit.text.same("a\r\nb")
+    let kept_rev = kept.edit.rev()
+    kept.set_text("a\r\r\nb")
+    assert kept.edit.rev() == kept_rev && kept.edit.text.same("a\r\nb")
+    kept.set_text("a\r\nb")
+    assert kept.edit.rev() > kept_rev && kept.edit.text.same("a\nb")
+}
+
+test "setting changed text updates the text and can be undone" {
+    let b = Buffer.new(1, "a.txt", "one two\nthree\n", .None, false)
+    b.edit.select(0, 3)
+    let rev = b.edit.rev()
+    b.set_text("one two\r\nthree!\r\n")
+    assert b.edit.rev() > rev && b.edit.text.same("one two\nthree!\n")
+    assert b.edit.range() == (0, 3) && b.edit.can_undo()
+    assert b.edit.undo() && b.edit.text.same("one two\nthree\n")
+    assert b.edit.redo() && b.edit.text.same("one two\nthree!\n")
+}
+
+test "refreshing unchanged disk keeps state and CRLF changes keep the revision" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("refresh-equal-disk", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a.rs", "fn one() {}\r\nfn two() {}\r\n")?
+        let b = Buffer.new(1, "a.rs", "fn one() {}\r\nfn two() {}\r\n", .None, false)
+        b.view.fit(b.edit, 400.0, 100.0)
+        b.colour()
+        while b.reads_on() { b.colour() }
+        assert b.colours.built > 0
+        b.edit.insert("x")
+        assert b.edit.undo()
+        b.edit.select(3, 5)
+        b.page.page.scroll.y = 33.0
+        let p = Pane { id: 1, active: 0 }
+        p.open.push(b)
+        let edits = Edits { root: root.clone() }
+        edits.opened("a.rs", "fn one() {}\r\nfn two() {}\r\n")
+        let rev = p.open[0].edit.rev()
+        let built = p.open[0].colours.built
+        let range = p.open[0].edit.range()
+        p.refresh(mut edits)
+        assert p.open[0].crlf && p.open[0].text() == "fn one() {}\r\nfn two() {}\r\n"
+        assert p.open[0].edit.rev() == rev && p.open[0].edit.range() == range && p.open[0].edit.can_redo()
+        assert p.open[0].colours.built == built && p.open[0].page.page.scroll.y == 33.0
+
+        // A content change on disk with LF line endings updates the buffer and CRLF state.
+        std.sys.Fs.write_atomic("$root/a.rs", "fn one() {}\nfn three() {}\n")?
+        p.refresh(mut edits)
+        assert !p.open[0].crlf && p.open[0].edit.text.same("fn one() {}\nfn three() {}\n")
+        assert p.open[0].text() == "fn one() {}\nfn three() {}\n"
+        assert (edits.disk("a.rs") ?? "") == "fn one() {}\nfn three() {}\n"
+        assert !edits.is_unsaved("a.rs")
+
+        // Changing only the line endings updates CRLF without editing the text.
+        let rev = p.open[0].edit.rev()
+        std.sys.Fs.write_atomic("$root/a.rs", "fn one() {}\r\nfn three() {}\r\n")?
+        p.refresh(mut edits)
+        assert p.open[0].crlf && p.open[0].edit.rev() == rev
+        assert p.open[0].text() == "fn one() {}\r\nfn three() {}\r\n"
+        assert (edits.disk("a.rs") ?? "") == "fn one() {}\r\nfn three() {}\r\n"
+        std.sys.Fs.write_atomic("$root/a.rs", "fn one() {}\nfn three() {}\n")?
+        p.refresh(mut edits)
+        assert !p.open[0].crlf && p.open[0].edit.rev() == rev
+    }
+}
+
+test "refreshing a mixed file keeps its exact bytes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("refresh-equal-mixed", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/m", "a\r\nb\n")?
+        let b = Buffer.new(1, "m", "a\r\nb\n", .None, false)
+        let p = Pane { id: 1, active: 0 }
+        p.open.push(b)
+        let edits = Edits { root: root.clone() }
+        edits.opened("m", "a\r\nb\n")
+        let rev = p.open[0].edit.rev()
+        p.refresh(mut edits)
+        assert p.open[0].locked == .Some("it mixes different line endings")
+        assert p.open[0].crlf && p.open[0].edit.rev() == rev && p.open[0].edit.text.same("a\nb\n")
+        assert p.open[0].text() == "a\r\nb\r\n"
+
+        std.sys.Fs.write_atomic("$root/cr", "a\rb\r\nc")?
+        let cr = Buffer.new(2, "cr", "a\rb\r\nc", .None, false)
+        let q = Pane { id: 2, active: 0 }
+        q.open.push(cr)
+        edits.opened("cr", "a\rb\r\nc")
+        let cr_rev = q.open[0].edit.rev()
+        q.refresh(mut edits)
+        assert q.open[0].crlf && q.open[0].edit.rev() == cr_rev && q.open[0].edit.text.same("a\rb\nc")
+        assert q.open[0].text() == "a\rb\r\nc"
+    }
+}
+
+test "refreshing a split updates both sides and keeps an unsaved draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("refresh-equal-split", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "one\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        assert s.pane.open.len() == 1 && s.beside.len() == 1
+        s.pane.open[0].edit.select(0, 3)
+        s.beside[0].open[0].edit.set_caret(2)
+
+        std.sys.Fs.write_atomic("$root/a", "two\r\n")?
+        s.refresh()
+        assert s.pane.open[0].crlf && s.pane.open[0].text() == "two\r\n"
+        assert s.beside[0].open[0].crlf && s.beside[0].open[0].text() == "two\r\n"
+        assert s.pane.open[0].edit.text.same("two\n") && s.beside[0].open[0].edit.text.same("two\n")
+        assert (s.edits.disk("a") ?? "") == "two\r\n" && !s.edits.is_unsaved("a")
+
+        std.sys.Fs.write_atomic("$root/a", "three\n")?
+        s.refresh()
+        assert !s.pane.open[0].crlf && s.pane.open[0].text() == "three\n"
+        assert !s.beside[0].open[0].crlf && s.beside[0].open[0].text() == "three\n"
+        assert (s.edits.disk("a") ?? "") == "three\n"
+
+        s.pane.open[0].edit.set_caret(0)
+        s.pane.open[0].edit.insert("mine ")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("mine three\n")
+        std.sys.Fs.write_atomic("$root/a", "outside\r\n")?
+        s.refresh()
+        assert s.pane.open[0].text() == "mine three\n" && !s.pane.open[0].crlf
+        assert s.beside[0].open[0].text() == "mine three\n" && !s.beside[0].open[0].crlf
+        assert s.edits.draft("a") == .Some("mine three\n") && (s.edits.disk("a") ?? "") == "three\n"
+    }
+}
