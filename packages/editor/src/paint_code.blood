@@ -47,18 +47,35 @@ pub fn Code.draw<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, key: str, caret: bo
         }
         v.col("bar", ui.Box { w: .Fill, h: .Fill }) { mut v => c.paint_bars(mut v) }
     }
-    v.describe(if e.locked { ui.READ_ONLY } else { 0 }, spoken(e))
+    describe_spoken(mut v, e, if e.locked { ui.READ_ONLY } else { 0 })
     v.on_input() { move ev => if c.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
 }
 
-/// What is read out: what is selected or else the line with the caret, and never much of it.
-fn spoken(e: Edit) -> str {
+/// The bytes of what is read out: what is selected or else the line with the caret, and never
+/// much of it.
+fn spoken_range(e: Edit) -> (u64, u64) {
     let c = e.caret()
     let (from, to) = if c.is_empty() {
         let line = e.text.line_of(c.focus)
         (e.text.line_start(line), e.text.line_end(line))
     } else { (c.from(), c.to()) }
-    e.text.slice(from, std.num.min(to, e.text.floor(from + 1000)))
+    (from, std.num.min(to, e.text.floor(from + 1000)))
+}
+
+/// Tells what is read out without copying it when it lies in one piece of the text.
+fn describe_spoken<Msg>(mut v: ui.View<Msg>, e: Edit, flags: u8) {
+    let (from, to) = spoken_range(e)
+    if from == to { v.describe(flags, ""); return }
+    let piece = e.text.stretch_of(from)
+    let start = e.text.stretch_start(piece)
+    let text: view str = e.text.stretch(piece)
+    if to <= start + text.len {
+        let bytes: [u8] = text
+        let part: [u8] = bytes[from - start..to - start]
+        v.describe_bytes(flags, part)
+    } else {
+        v.describe(flags, e.text.slice(from, to))
+    }
 }
 
 priv fn Code.top(c: Code, line: u64) -> f32 { PAD_Y + line.to_f32() * c.grid.code.line_h - c.scroll.y }
@@ -74,8 +91,10 @@ priv fn Code.paint_numbers<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u6
             .Dot { color } => kit.fill(mut v, 0.0, c.top(b.last) + line_h - 2.5, 5.0, 5.0, kit.rgb(color), 2.5)
         }
     }
+    let current_color = kit.rgb(kit.TEXT)
+    let other_color = kit.rgb(kit.FAINTER)
     for i in first..end {
-        kit.put(mut v, "${i + 1}", PAD_X, c.top(i), gutter, line_h, kit.rgb(if i == current { kit.TEXT } else { kit.FAINTER }), font)
+        kit.put(mut v, "${i + 1}", PAD_X, c.top(i), gutter, line_h, if i == current { current_color } else { other_color }, font)
     }
 }
 
@@ -113,14 +132,17 @@ priv fn Code.paint_under<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64,
         i += 1
     }
     if c.brackets is .Some((a, b)) && c.focused {
+        let bracket = kit.rgb(BRACKET)
+        let ring = kit.rgb(BRACKET_RING)
         for at in [a, b] {
-            if at >= from && at < to { c.paint_range(e, mut v, at, at + 1, kit.rgb(BRACKET), .Some(kit.rgb(BRACKET_RING)), first, end, false) }
+            if at >= from && at < to { c.paint_range(e, mut v, at, at + 1, bracket, .Some(ring), first, end, false) }
         }
     }
     if !c.is_composing() {
+        let selected = kit.rgb(SELECTED)
         for s in e.carets.all {
             if s.to() < from || s.from() > to || s.is_empty() { continue }
-            c.paint_range(e, mut v, s.from(), s.to(), kit.rgb(SELECTED), .None, first, end, true)
+            c.paint_range(e, mut v, s.from(), s.to(), selected, .None, first, end, true)
         }
     }
 }
@@ -142,6 +164,9 @@ priv fn Code.paint_range<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, from: u64, 
     let a = std.num.max(e.text.line_of(from), first)
     let b = std.num.min(e.text.line_of(to) + 1, end)
     let typed_in = if c.is_composing() { e.text.line_of(e.caret().from()) } else { std.u64.MAX }
+    let radius: f32 = if breaks { 0.0 } else { 2.0 }
+    let border_w: f32 = if ring is .Some(_) { 1.0 } else { 0.0 }
+    let border_color = ring ?? ui.Color.clear()
     for line in a..b {
         // An input method moves what follows it, until the text is really there.
         if line == typed_in { continue }
@@ -152,7 +177,7 @@ priv fn Code.paint_range<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, from: u64, 
         let hi = std.num.min(to - start, s.len)
         c.grid.spans(s, lo, hi, left, right) { x, wide =>
             let at = ui.Rect.new(PAD_X + x * code.char_w - c.scroll.x, y, wide * code.char_w, code.line_h)
-            let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius: if breaks { 0.0 } else { 2.0 }, border_w: if ring is .Some(_) { 1.0 } else { 0.0 }, border_color: ring ?? ui.Color.clear() })
+            let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius, border_w, border_color })
         }
         // The line's break is selected as well.
         if breaks && to > start + s.len {
@@ -174,7 +199,7 @@ priv fn Code.paint_line<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, line: u64, t
             let (whole, lo, hi, has) = composed_line(e, c.composing, line)
             let more = if has { c.composing.len } else { 0 }
             if hi > lo {
-                let mapped: Vec<kit.Tint> = []
+                let mapped: Vec<kit.Tint> = Vec.with_capacity(tints.len)
                 for t in tints {
                     let from = moved_at(t.at.to_u64(), lo, hi, more)
                     let to = moved_at(t.at.to_u64() + t.len.to_u64(), lo, hi, more)
@@ -283,17 +308,18 @@ priv fn is_blank(s: str, from: u64, to: u64) -> bool {
 priv fn Code.paint_carets<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64) {
     if first >= end { return }
     let gutter = c.gutter(e)
+    let ink = kit.rgb(kit.TEXT)
     let (from, to) = (e.text.line_start(first), e.text.line_end(end - 1))
     if c.held is .Moving { drop } {
         let (x, y) = c.place(e, drop)
-        kit.fill(mut v, x - gutter, y, 1.5, c.grid.code.line_h, kit.rgb(kit.TEXT))
+        kit.fill(mut v, x - gutter, y, 1.5, c.grid.code.line_h, ink)
         return
     }
     for s in e.carets.all {
         let at = if c.is_composing() && s.focus == e.caret().focus { s.from() } else { s.focus }
         if at < from || at > to { continue }
         let (x, y) = c.place(e, at)
-        kit.fill(mut v, x - gutter, y, 1.5, c.grid.code.line_h, kit.rgb(kit.TEXT))
+        kit.fill(mut v, x - gutter, y, 1.5, c.grid.code.line_h, ink)
     }
 }
 
