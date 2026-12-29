@@ -53,6 +53,19 @@ priv fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Whether `path` is on `folder` itself or in a folder under it, by what the disk says as well as
+/// its name, so that `A` and `a` are one folder where the disk takes them so.
+priv fn within_entry(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let at = path.clone()
+    loop {
+        if same_entry(at, folder) { return true }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { return false }
+        at = up
+    }
+}
+
 /// Has the index call the file or folder at `old` what the disk does now, `new`, with all that is
 /// staged and not staged kept. Where case makes no difference, Git doesn't see that by itself.
 pub fn recase(root: str, old: str, new: str) needs { std.sys.Process, Shell } fails { Fault } {
@@ -101,17 +114,22 @@ pub fn recase(root: str, old: str, new: str) needs { std.sys.Process, Shell } fa
 pub fn move_entry(root: str, old: str, new: str, git: bool) needs { std.sys.Fs, std.sys.Process, Shell, FileCalls } fails { Fault } {
     check_entry(root, old)?
     check_entry(root, new)?
-    if old == new { return }
     let (from, to) = (std.path.join(root, old), std.path.join(root, new))
+    if old == new {
+        let _ = io(try std.sys.Fs.stat(from))?
+        return
+    }
     let taken = look(to)? is .Some(_)
     if taken && (!same_entry(from, to) || std.text.lower(old) != std.text.lower(new)) {
         fail Fault.new("it exists already")
     }
+    let parent = std.path.parent(to) ?? ""
     // Found out later, it would have made folders on the way.
-    if new != old && entry_within(new, old) && is_folder(from) {
+    if is_folder(from) && (entry_within(new, old) || (!parent.is_empty() && within_entry(parent, from))) {
         fail Fault.new("a folder can’t go into itself")
     }
-    let parent = std.path.parent(to) ?? ""
+    // A missing source fails before the folders on the way are made.
+    let _ = io(try std.sys.Fs.stat(from))?
     if !parent.is_empty() { io(try std.sys.Fs.make_dir_all(parent))? }
     if taken { io(try std.sys.Fs.rename(from, to))? } else { place_new(from, to)? }
     // Two names of one file may also be links to it.
@@ -180,7 +198,7 @@ priv fn copy_in(from: str, into: str) needs { std.sys.Fs, FileCalls } fails { Fa
     if meta.kind is .Dir {
         let into_real = io(try std.sys.Fs.resolve(into))?
         let from_real = io(try std.sys.Fs.resolve(from))?
-        if entry_within(into_real, from_real) {
+        if entry_within(into_real, from_real) || within_entry(into_real, from_real) {
             fail Fault.new("a folder can’t go into itself")
         }
     }
@@ -206,6 +224,8 @@ priv fn copy_one(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, Fil
         // Reading a pipe could wait forever.
         fail Fault.new("it is no file or folder")
     }
+    // COPYFILE_EXCL also protects a destination that appeared since is_there.
+    // On a collision it belongs to somebody else.
     copy_as_is(from, to)?
 }
 
@@ -232,5 +252,5 @@ priv fn copy_folder(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, 
 priv fn set_folder_mode(path: str, mode: u16) needs { std.sys.Fs } fails { Fault } {
     let fd = io(try std.sys.Fs.open(path, .Read))?
     defer std.sys.Fs.close_quiet(move fd)
-    io(try std.sys.set_file_mode(fd, (mode & 0o777).to_u32()))?
+    io(try std.sys.set_file_mode(fd, (mode & 0o7777).to_u32()))?
 }

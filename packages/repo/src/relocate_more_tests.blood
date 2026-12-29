@@ -1,0 +1,110 @@
+namespace repo
+
+test "moves check the source before making folders" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate-more-move")?
+        defer remove_folder(dir)
+        put("$dir/a.txt", "a")?
+
+        // A missing source fails before the folders on the way are made.
+        assert (try move_entry(dir, "missing", "missing", false)) is .Err(_)
+        assert (try move_entry(dir, "missing", "new/deep/x", false)) is .Err(_)
+        assert !is_there("$dir/new")
+
+        // Naming the entry it already has changes nothing.
+        move_entry(dir, "a.txt", "a.txt", false)?
+        assert text_at("$dir/a.txt")? == "a"
+        move_entry(dir, "a.txt", "new/deep/a.txt", false)?
+        assert text_at("$dir/new/deep/a.txt")? == "a"
+        assert !is_there("$dir/a.txt")
+    }
+}
+
+test "a folder cannot go into itself by another case" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate-more-fold")?
+        defer remove_folder(dir)
+        put("$dir/open/box/a.txt", "a")?
+
+        assert why(try move_entry("$dir/open", "box", "box/inner", false)).ends_with("into itself")
+        assert why(try copy_entries("$dir/open", ["$dir/open/box"], "box")).ends_with("into itself")
+        assert text_at("$dir/open/box/a.txt")? == "a"
+
+        if is_there("$dir/open/BOX") {
+            assert why(try move_entry("$dir/open", "box", "BOX/inner", false)).ends_with("into itself")
+            assert why(try copy_entries("$dir/open", ["$dir/open/box"], "BOX")).ends_with("into itself")
+            assert !is_there("$dir/open/box/box")
+            assert text_at("$dir/open/box/a.txt")? == "a"
+        }
+    }
+}
+
+test "copies keep metadata and links" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate-more-copy")?
+        defer remove_folder(dir)
+        let open = "$dir/open"
+        let source = "$dir/outside/d"
+        std.sys.Fs.make_dir_all(open)?
+        std.sys.Fs.make_dir_all(source)?
+        put("$source/a.txt", "a")?
+        set_mode("$source/a.txt", "640")?
+        std.sys.Fs.symlink("a.txt", "$source/link")?
+        std.sys.Fs.symlink("nowhere", "$source/dangling")?
+        set_mode(source, "1750")?
+
+        copy_entries(open, ["$source"], "")?
+        let into = "$open/d"
+        assert text_at("$into/a.txt")? == "a"
+        assert mode_of("$into/a.txt")? == 0o640
+        assert mode_of("$into")? == 0o750
+        assert (std.sys.Fs.stat(into)?.mode & 0o1000) != 0
+        assert std.sys.Fs.stat("$into/link")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$into/link")? == "a.txt"
+        assert std.sys.Fs.stat("$into/dangling")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$into/dangling")? == "nowhere"
+    }
+}
+
+test "copies report what failed and clean up partial folders" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate-more-partial")?
+        defer remove_folder(dir)
+        let open = "$dir/open"
+        let outside = "$dir/outside"
+        std.sys.Fs.make_dir_all(open)?
+        std.sys.Fs.make_dir_all("$outside/bad")?
+        put("$outside/good.txt", "good")?
+        put("$outside/bad/a.txt", "a")?
+        let pipe = "$outside/bad/pipe"
+        let made = run(std.sys.Command { args: [pipe.clone()], ..std.sys.command("/usr/bin/mkfifo") }, .None)?
+        assert made.ok()
+
+        let from: Vec<str> = ["$outside/good.txt", "$outside/bad"]
+        assert why(try copy_entries(open.clone(), from.clone(), "")) == "bad: it is no file or folder"
+        assert text_at("$open/good.txt")? == "good"
+        assert !is_there("$open/bad")
+
+        // Duplicating a folder that fails part way leaves no copy behind.
+        assert why(try duplicate_entry(outside.clone(), "bad")) == "it is no file or folder"
+        assert !is_there("$outside/bad copy")
+    }
+}
+
+test "duplicating a link keeps it a link" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate-more-link")?
+        defer remove_folder(dir)
+        put("$dir/a.txt", "a")?
+        std.sys.Fs.symlink("a.txt", "$dir/only")?
+        assert duplicate_entry(dir, "only")? == "only copy"
+        assert std.sys.Fs.stat("$dir/only copy")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$dir/only copy")? == "a.txt"
+        assert text_at("$dir/a.txt")? == "a"
+    }
+}
