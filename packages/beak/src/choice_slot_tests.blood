@@ -1,0 +1,38 @@
+namespace beak
+
+test "worktree branch and comparison palettes take turns in one request slot" {
+    let win = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "fixture", git: true } }
+    let tx = Tx {}
+    win.choose_worktree(mut tx)
+    win.choose_branch(mut tx)
+    win.choose_base(mut tx)
+    let choices = matter_of(.Branches { root: "fixture" })
+    assert matter_of(.Worktrees { root: "fixture" }) == choices
+    assert matter_of(.Bases { root: "fixture" }) == choices
+    assert choices != .Compare && choices != .Folders
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        win.replied(choices, .Failed { why: "no list" }, mut tx)
+        assert win.edits.ask is .Some(.Notice { title, message }) && title == "Git can’t list them" && message == "no list"
+    }
+}
+
+test "a missing or equivalent worktree leaves the current tabs and the saved trees alone" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("switch-gone", ["one", "two"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("two", .None, true, mut tx)
+        let message = "Work in the other tree"
+        s.aside = [repo.Kept { root: "$root/other", message: message.clone() }]
+        s.change_worktree("$root/gone", mut tx)
+        assert s.edits.root == root && s.pane.path() == .Some("two")
+        assert s.aside.len() == 1 && s.aside[0].message == message
+        assert s.edits.ask is .Some(.Notice { .. })
+        s.edits.ask = .None
+        s.change_worktree("$root/.", mut tx)
+        assert s.edits.root == root && s.pane.path() == .Some("two")
+        assert s.aside.len() == 1 && s.aside[0].message == message
+        assert s.edits.ask is .None
+    }
+}
