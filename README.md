@@ -46,6 +46,11 @@ folder with `just install ~/bin`. The app is signed for your own computer only, 
 
 ## Developing
 
+Use the Apple developer tools with Swift. We tested with Swift 6.4.4.
+The recipes below build a small adapter for Apple CryptoKit. Before calling
+`blood` directly on a fresh checkout, run `just platform`. Only the release
+tool links the signing functions. No key is required to build or test Beak.
+
 ```sh
 just run ~/some/repo
 just check
@@ -59,7 +64,7 @@ just check
 - `packages/terminal`: the terminal and the shells in it.
 - `packages/kit`, `packages/widgets`, `packages/mac`: fonts and icons, lists and trees, and what only macOS has.
 - `packages/update-sign`: signs releases for the updater.
-- `vendor`: The [earlier renderer](vendor/README.md) used for comparison. The workspace uses Blood 0.0.26 directly.
+- `vendor` contains [the UI renderer and terminal support](vendor/README.md) from Blood 0.0.26 with the Beak changes.
 - `scripts/icons`: `just icons` copies the icons from Pierre's packages again.
 - `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
 - `just release` makes the files of a release, and `docs/releases` has the notes for them.

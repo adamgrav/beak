@@ -3,14 +3,18 @@ app := "target/Beak Blood.app"
 default:
     @just --list
 
+# Build the small Apple CryptoKit adapters for release verification and signing
+platform:
+    @scripts/platform.sh
+
 # Open a repository in Beak
-run repo=".":
+run repo=".": platform
     @mkdir -p target/release
     blood build beak.main --release -o target/release/beak
     target/release/beak "{{ absolute_path(repo) }}"
 
 # Everything that has to pass before a commit
-check:
+check: platform
     #!/bin/sh
     set -eu
     ls -d packages/* | xargs -n1 -P3 blood check
@@ -21,7 +25,7 @@ check:
     nixfmt --check flake.nix nix/*.nix
 
 # Use Beak at random, looking for text that gets lost: `just simulate 500` starts at another trial
-simulate start="100" runs="200":
+simulate start="100" runs="200": platform
     scripts/simulate.sh {{ start }} {{ runs }}
 
 # Quit the built app as macOS does, and look whether its windows come back
@@ -29,7 +33,7 @@ quit: app
     scripts/quit.sh "{{ app }}"
 
 # Measure startup and memory
-bench repo=".":
+bench repo=".": platform
     @mkdir -p target/release
     blood build beak.main --release -o target/release/beak
     python3 scripts/bench.py "{{ absolute_path(repo) }}"
@@ -53,7 +57,7 @@ app-icon:
     cp "$out/Assets.car" "$out/Beak.icns" "$bundle/"
 
 # Build the app, signed for this computer only unless CODESIGN_IDENTITY names a certificate
-app:
+app: platform
     #!/bin/sh
     set -eu
     app="{{ app }}"

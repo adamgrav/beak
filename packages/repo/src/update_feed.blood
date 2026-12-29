@@ -174,13 +174,13 @@ pub fn parse_key(hex: str) -> Option<[u8; 32]> {
 }
 
 /// Whether `signature` is that of `message` by the owner of `key`.
-priv fn is_signed(message: [u8], signature: str, key: [u8; 32]) -> bool {
+priv fn is_signed(message: [u8], signature: str, key: [u8; 32]) -> bool needs { Trust } {
     let .Ok(bytes) = (try std.enc.base64_decode_vec(std.bytes.of_str(signature.trim()), .Standard)) else { return false }
-    bytes.len() == 64 && std.crypto.ed25519_verify_bytes(key, message, bytes) is .Valid
+    verify_signed(key, bytes, message)
 }
 
 /// The release that `raw`, a `latest.json`, offers to a copy of version `current`, if its key is `key`.
-pub fn accepts(raw: [u8], current: str, key: [u8; 32]) -> Option<Offer> fails { Fault } {
+pub fn accepts(raw: [u8], current: str, key: [u8; 32]) -> Option<Offer> needs { Trust } fails { Fault } {
     let memory = FeedMemory {}
     judge(raw, current, key, "", mut memory)?
 }
@@ -188,7 +188,7 @@ pub fn accepts(raw: [u8], current: str, key: [u8; 32]) -> Option<Offer> fails { 
 /// What the manifest `raw` has for a copy of version `current` that came from the archive with the
 /// checksum `installed`, if that is known. Nothing if it is not newer. `memory` only changes with a
 /// release that is signed.
-fn judge(raw: [u8], current: str, key: [u8; 32], installed: str, mut memory: FeedMemory) -> Option<Offer> fails { Fault } {
+fn judge(raw: [u8], current: str, key: [u8; 32], installed: str, mut memory: FeedMemory) -> Option<Offer> needs { Trust } fails { Fault } {
     let m = try { parse_manifest(raw)? } catch {
         Fault { text } => fail Fault { text }
         std.json.Bad { .. } => fail Fault.new(NOT_A_RELEASE)
@@ -204,7 +204,7 @@ fn judge(raw: [u8], current: str, key: [u8; 32], installed: str, mut memory: Fee
     if !m.required && (memory.bucket ?? 0) >= m.percent { return .None }
     let message = signed_message(o)?
     if !is_signed(message, m.signature, key) { fail Fault.new(NOT_SIGNED) }
-    let digest = std.enc.hex_32(std.crypto.sha256(message))
+    let digest = std.enc.hex_32(feed_hash(message))
     if o.sequence < memory.sequence { fail Fault.new("This release is older than one that was there before.") }
     if o.sequence == memory.sequence && !memory.digest.is_empty() && memory.digest != digest {
         fail Fault.new("This release was replaced by another of the same version.")
@@ -236,7 +236,7 @@ priv fn read_memory(file: str) -> FeedMemory needs { std.sys.Fs } fails { Fault 
 
 /// Asks for a release that is newer than the version `current`. `dir` is where updates are kept.
 fn poll_feed(fetch: Fetch, dir: str, current: str, key: [u8; 32], installed: str, stop: Stop) -> Option<Offer>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Trust } fails { Fault } {
     let file = "$dir/state.json"
     let memory = read_memory(file)?
     if memory.bucket is .None {

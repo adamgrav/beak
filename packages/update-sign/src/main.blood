@@ -21,21 +21,22 @@ fn may_make_key(known: str) fails { repo.Fault } {
     if !known.is_empty() { fail repo.Fault.new("Beak has a key already: $known") }
 }
 
-fn make_key() -> str needs { std.sys.Random, Keychain } fails { repo.Fault } {
+fn make_key() -> str needs { Signing, Keychain } fails { repo.Fault } {
     may_make_key(repo.UPDATE_KEY)?
-    let seed = try { std.crypto.Secret.ed25519_keygen()? } catch { std.os.Errno { code } => fail repo.Fault.os(code) }
+    let seed = generate()
     defer seed.wipe()
-    let public = std.enc.hex_32(seed.ed25519_public())
+    let public = std.enc.hex_32(public_of(seed)?)
     keep_seed(public, seed)?
     "The key $public is in the Keychain, as \u{201c}$SERVICE\u{201d}. Make it the app's UPDATE_KEY."
 }
 
 /// The size and checksum of the file at `path`.
-fn measure(path: str) -> (u64, str) needs { std.sys.Fs } fails { repo.Fault } {
+fn measure(path: str) -> (u64, str) needs { std.sys.Fs, repo.Trust } fails { repo.Fault } {
     try {
         let file = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move file)
-        let (hash, size, piece) = (std.crypto.Sha256.new(), 0u64, std.bytes.Bytes.new())
+        let (hash, size, piece) = (repo.ArchiveHash.new(), 0u64, std.bytes.Bytes.new())
+        defer hash.close()
         while std.sys.Fs.read_at(file, size, 1 << 20, mut piece)? > 0 {
             hash.update(piece)
             size += piece.len()
@@ -46,8 +47,8 @@ fn measure(path: str) -> (u64, str) needs { std.sys.Fs } fails { repo.Fault } {
 }
 
 /// What `latest.json` says of a release.
-fn manifest(o: repo.Offer, seed: std.crypto.Secret<[u8; 32]>) -> str fails { repo.Fault } {
-    let signature = std.enc.base64_str(seed.ed25519_sign_bytes(repo.signed_message(o)?), .Standard)
+fn manifest(o: repo.Offer, seed: std.crypto.Secret<[u8; 32]>) -> str needs { Signing } fails { repo.Fault } {
+    let signature = std.enc.base64_str(signature_of(seed, repo.signed_message(o)?)?, .Standard)
     "{
   \"schema\": 1,
   \"app\": \"${repo.RELEASE_APP}\",
@@ -71,7 +72,7 @@ fn manifest(o: repo.Offer, seed: std.crypto.Secret<[u8; 32]>) -> str fails { rep
 }
 
 /// What there is to say of the archive in `folder`.
-fn offer_of(folder: str, version: str) -> repo.Offer needs { std.sys.Fs } fails { repo.Fault } {
+fn offer_of(folder: str, version: str) -> repo.Offer needs { std.sys.Fs, repo.Trust } fails { repo.Fault } {
     let name = repo.release_archive(version)
     let (size, sha256) = measure("$folder/$name")?
     let .Some(sequence) = sequence(version) else { fail repo.Fault.new("This is not a version to release") }
@@ -79,18 +80,18 @@ fn offer_of(folder: str, version: str) -> repo.Offer needs { std.sys.Fs } fails 
 }
 
 /// Signs the archive in `folder` and writes `latest.json` beside it.
-fn sign(folder: str) needs { std.sys.Fs, Keychain } fails { repo.Fault } {
+fn sign(folder: str) needs { std.sys.Fs, repo.Trust, Signing, Keychain } fails { repo.Fault } {
     let offer = offer_of(folder, VERSION)?
     let seed = kept_seed(repo.UPDATE_KEY)?
     defer seed.wipe()
-    if std.enc.hex_32(seed.ed25519_public()) != repo.UPDATE_KEY { fail repo.Fault.new("The key in the Keychain is not the app's") }
+    if std.enc.hex_32(public_of(seed)?) != repo.UPDATE_KEY { fail repo.Fault.new("The key in the Keychain is not the app's") }
     let text = manifest(offer, seed)?
-    if repo.accepts(std.bytes.of_str(text), "0.0.0", seed.ed25519_public())? != .Some(offer) { fail repo.Fault.new("The app would not take this") }
+    if repo.accepts(std.bytes.of_str(text), "0.0.0", public_of(seed)?)? != .Some(offer) { fail repo.Fault.new("The app would not take this") }
     try { std.sys.Fs.write("$folder/latest.json", std.bytes.of_str(text))? } catch { e => fail repo.Fault.io(e) }
 }
 
 /// Does what `args` say. Returns what there is to tell.
-fn run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random, Keychain } fails { repo.Fault } {
+fn run(args: Vec<str>) -> str needs { std.sys.Fs, repo.Trust, Signing, Keychain } fails { repo.Fault } {
     if args.len() == 1 && args[0] == "init" { return make_key()? }
     if args.len() != 2 || args[0] != "sign" { fail repo.Fault.new("Usage: update_sign init | sign FOLDER") }
     sign(args[1])?
@@ -98,7 +99,7 @@ fn run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random, Keychain } fai
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Keychain } {
+    provide { std.sys.Host, repo.Trust, Signing, Keychain } {
         match move (try run(std.os.args())) {
             .Ok(said) => {
                 let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$said\n"))
