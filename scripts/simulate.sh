@@ -14,4 +14,7 @@ trap 'rm -rf "$scratch"' EXIT
 export BEAK_STATE="$scratch"
 blood test packages/beak -k "keep all text" --seeds "$start:$runs"
 # Git makes this one slow.
-blood test packages/beak -k "staged and discarded" --seeds "$start:$((runs / 5))"
+git_runs=$((runs / 5))
+if [ "$git_runs" -lt 1 ]; then git_runs=1; fi
+blood test packages/beak -k "staged and discarded" --seeds "$start:$git_runs"
+blood test packages/beak -k "worktrees keep each" --seeds "$start:$git_runs"
