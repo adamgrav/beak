@@ -183,15 +183,43 @@ fn copy_button<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, done: bool, over: bool)
 @derive(Copy, Eq)
 struct Touch { over: Option<u64> = .None, copied: Option<u64> = .None }
 
+/// The first laid item, in order down a sheaf whose top is at `top`, that reaches below `y`.
+priv fn laid_lower_bound(laid: [Laid], top: f32, y: f32) -> u64 {
+    laid.partition_point({ l => top + l.y + l.h <= y })
+}
+
+/// The first and one past the last laid item within `sight`, from the top of the sheaf at `top`.
+priv fn laid_in_sight(laid: [Laid], top: f32, sight: (f32, f32)) -> (u64, u64) {
+    let lo = laid_lower_bound(laid, top, sight.0)
+    let end = lo
+    while end < laid.len() {
+        if top + laid[end].y >= sight.1 { break }
+        end += 1
+    }
+    (lo, end)
+}
+
+/// The first and one past the last laid item that `paint` draws within `sight`, with the top of
+/// the sheaf at `top`. A quote bar can reach above its item, into the gap that came before it.
+priv fn paint_in_sight(s: Sheaf, top: f32, sight: (f32, f32)) -> (u64, u64) {
+    let first = laid_lower_bound(s.laid, top, sight.0)
+    let end = first
+    while end < s.laid.len() {
+        let at = top + s.laid[end].y
+        if at - s.read.pieces[end].above >= sight.1 { break }
+        end += 1
+    }
+    (first, end)
+}
+
 /// Draws what is within `sight`, with the top left corner at `x` and `y`. Pictures are drawn by
 /// `hang_pictures`, above this.
 fn Sheaf.paint<Msg>(s: Sheaf, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f32), ruler: editor.Ruler, touch: Touch = Touch {}) {
-    for i in 0..s.laid.len() {
+    let (first, end) = paint_in_sight(s, y, sight)
+    for i in first..end {
         let l = s.laid[i]
         let p = s.read.pieces[i]
         let top = y + l.y
-        if top - p.above >= sight.1 { break }
-        if top + l.h <= sight.0 { continue }
         for b in p.bars {
             let joined = false
             if i > 0 { for c in s.read.pieces[i - 1].bars { if c == b { joined = true } } }
@@ -239,10 +267,10 @@ priv fn paint_lead<Msg>(mut v: ui.View<Msg>, lead: Lead, left: f32, top: f32) {
 /// Puts the pictures in their places, as children of a stack whose top left corner `x` and `y` are
 /// from.
 fn Sheaf.hang_pictures<Msg>(s: Sheaf, mut v: ui.View<Msg>, shelf: Shelf, x: f32, y: f32, sight: (f32, f32), key: str) {
-    for i in 0..s.laid.len() {
+    let (first, end) = laid_in_sight(s.laid, y, sight)
+    for i in first..end {
         let l = s.laid[i]
         let .Some(n) = l.picture else { continue }
-        if y + l.y >= sight.1 || y + l.y + l.h <= sight.0 { continue }
         let .Some(id) = shelf.image(n) else { continue }
         let alt = match s.read.pieces[i].what { .Picture { alt, .. } => copied(alt), .Diagram { .. } => shelf.description(n), _ => "" }
         picture_at(mut v, "$key $i", id, x + s.read.pieces[i].x, y + l.y, l.pic_w, l.pic_h, 4.0, alt)
@@ -263,39 +291,36 @@ fn picture_at<Msg>(mut v: ui.View<Msg>, key: str, id: ui.ImageId, x: f32, y: f32
 
 /// What is at a point from the top left corner.
 fn Sheaf.at(s: Sheaf, x: f32, y: f32, ruler: editor.Ruler) -> Spot {
-    for i in 0..s.laid.len() {
-        let l = s.laid[i]
-        let p = s.read.pieces[i]
-        let last = i + 1 == s.laid.len()
-        if y >= l.y + l.h && !last { continue }
-        let (dx, dy) = (x - p.x, y - l.y)
-        if p.lead is .Task { done, at } && dx < -4.0 && dx >= -12.0 - BOX && dy >= 0.0 && dy < LINE_H { return .Task { at: s.read.source(at), done } }
-        if s.is_code(i) {
-            let left = s.w - p.x - COPY_SIZE - 6.0
-            if dx >= left && dx < left + COPY_SIZE && dy >= 6.0 && dy < 6.0 + COPY_SIZE { return .Copy { part: i } }
-            let .Some(t) = l.text else { return .Nothing }
-            let (at, _) = t.hit(dx - CODE_PAD, dy - CODE_PAD, ruler)
-            let from = if p.what is .Code { at, .. } { at } else { p.from }
-            return .Text { at: s.read.source(from + at), link: .None }
+    if s.laid.is_empty() { return .Nothing }
+    let i = std.num.min(laid_lower_bound(s.laid, 0.0, y), s.laid.len() - 1)
+    let l = s.laid[i]
+    let p = s.read.pieces[i]
+    let (dx, dy) = (x - p.x, y - l.y)
+    if p.lead is .Task { done, at } && dx < -4.0 && dx >= -12.0 - BOX && dy >= 0.0 && dy < LINE_H { return .Task { at: s.read.source(at), done } }
+    if s.is_code(i) {
+        let left = s.w - p.x - COPY_SIZE - 6.0
+        if dx >= left && dx < left + COPY_SIZE && dy >= 6.0 && dy < 6.0 + COPY_SIZE { return .Copy { part: i } }
+        let .Some(t) = l.text else { return .Nothing }
+        let (at, _) = t.hit(dx - CODE_PAD, dy - CODE_PAD, ruler)
+        let from = if p.what is .Code { at, .. } { at } else { p.from }
+        return .Text { at: s.read.source(from + at), link: .None }
+    }
+    if l.picture is .Some(n) {
+        if dx >= 0.0 && dx < l.pic_w && dy >= 0.0 && dy < l.pic_h {
+            let diagram: Option<DiagramTarget> = if p.what is .Diagram { .. } {
+                .Some(DiagramTarget { id: n, w: l.pic_w, x: dx, y: dy })
+            } else { .None }
+            return .Picture { i: n, alt: if p.what is .Picture { alt, .. } { copied(alt) } else { "" }, diagram }
         }
-        if l.picture is .Some(n) {
-            if dx >= 0.0 && dx < l.pic_w && dy >= 0.0 && dy < l.pic_h {
-                let diagram: Option<DiagramTarget> = if p.what is .Diagram { .. } {
-                    .Some(DiagramTarget { id: n, w: l.pic_w, x: dx, y: dy })
-                } else { .None }
-                return .Picture { i: n, alt: if p.what is .Picture { alt, .. } { copied(alt) } else { "" }, diagram }
-            }
-            return .Text { at: s.read.source(p.from), link: .None }
-        }
-        if p.what is .Text { rich, .. } { if l.text is .Some(t) { return s.spot_in(rich, t, dx, dy, ruler, p.from) } }
-        if p.what is .Table { rows, .. } { if l.grid is .Some(g) {
-            let .Some((r, c)) = g.cell_at(dx, dy) else { return .Text { at: s.read.source(p.from), link: .None } }
-            let at = g.inside(r, c)
-            if c < rows[r].len() { return s.spot_in(rows[r][c], g.cells[r][c], dx - at.x, dy - at.y, ruler, p.from) }
-        } }
         return .Text { at: s.read.source(p.from), link: .None }
     }
-    .Nothing
+    if p.what is .Text { rich, .. } { if l.text is .Some(t) { return s.spot_in(rich, t, dx, dy, ruler, p.from) } }
+    if p.what is .Table { rows, .. } { if l.grid is .Some(g) {
+        let .Some((r, c)) = g.cell_at(dx, dy) else { return .Text { at: s.read.source(p.from), link: .None } }
+        let at = g.inside(r, c)
+        if c < rows[r].len() { return s.spot_in(rows[r][c], g.cells[r][c], dx - at.x, dy - at.y, ruler, p.from) }
+    } }
+    return .Text { at: s.read.source(p.from), link: .None }
 }
 
 priv fn Sheaf.spot_in(s: Sheaf, rich: Rich, t: editor.Passage, x: f32, y: f32, ruler: editor.Ruler, from: u64) -> Spot {

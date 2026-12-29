@@ -13,7 +13,7 @@ struct Grid {
     leans: Vec<f32>
     /// Grounds of cells, by row and column.
     grounds: Vec<(u64, u64, ui.Color)> = []
-    /// Pictures in cells.
+    /// Pictures in cells, by row and column.
     pictures: Vec<InCell> = []
     /// Text of cells after the first piece, by their place in `parts`.
     extras: Vec<editor.Passage> = []
@@ -195,13 +195,36 @@ fn Grid.inside(g: Grid, r: u64, c: u64) -> ui.Rect {
     ui.Rect.new(g.xs[c] + PAD_X, g.ys[r] + PAD_Y, std.num.max(g.xs[c + 1] - g.xs[c] - PAD_X * 2.0, 1.0), g.ys[r + 1] - g.ys[r] - PAD_Y * 2.0)
 }
 
-/// The cell at a point.
+/// Interior edges partition the grid. The outer border belongs to the nearest cell.
+priv fn grid_index(edges: [f32], at: f32) -> u64 {
+    if edges.len <= 2 { return 0 }
+    edges[1..edges.len - 1].partition_point({ x => x <= at })
+}
+
+/// Half-open row range. Keep the additions in view coordinates, including at fractional scales.
+priv fn grid_rows_in_sight(g: Grid, top: f32, sight: (f32, f32)) -> (u64, u64) {
+    let rows = g.cells.len()
+    if rows == 0 || g.ys.len() <= rows { return (0, 0) }
+    let first = g.ys[1..rows + 1].partition_point({ y => top + y <= sight.0 })
+    let end = g.ys[0..rows].partition_point({ y => !(top + y >= sight.1) })
+    (first, std.num.max(first, end))
+}
+
+/// Pictures and grounds are both appended in reading order at layout.
+priv fn grid_pictures_in_rows(g: Grid, first: u64, end: u64) -> (u64, u64) {
+    let all = g.pictures.view_of()
+    (all.partition_point({ p => p.r < first }), all.partition_point({ p => p.r < end }))
+}
+
+priv fn grid_grounds_in_rows(g: Grid, first: u64, end: u64) -> (u64, u64) {
+    let all = g.grounds.view_of()
+    (all.partition_point({ p => p.0 < first }), all.partition_point({ p => p.0 < end }))
+}
+
+/// The cell at a point within the table.
 fn Grid.cell_at(g: Grid, x: f32, y: f32) -> Option<(u64, u64)> {
     if g.xs.is_empty() || x < 0.0 || y < 0.0 || x >= g.w() || y >= g.h() { return .None }
-    let (r, c) = (0u64, 0u64)
-    while r + 2 < g.ys.len() && g.ys[r + 1] <= y { r += 1 }
-    while c + 2 < g.xs.len() && g.xs[c + 1] <= x { c += 1 }
-    .Some((r, c))
+    .Some((grid_index(g.ys, y), grid_index(g.xs, x)))
 }
 
 /// The picture of a cell under a point of the table, as its number on the shelf.
@@ -247,17 +270,16 @@ fn Grid.text_under(g: Grid, r: u64, c: u64, x: f32, y: f32, ruler: editor.Ruler)
 fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f32), ruler: editor.Ruler, but: Option<(u64, u64)> = .None) {
     if g.xs.is_empty() { return }
     let (w, h) = (g.w(), g.h())
-    for (r, c, color) in g.grounds {
+    let (first_row, end_row) = grid_rows_in_sight(g, y, sight)
+    let (first_ground, end_ground) = grid_grounds_in_rows(g, first_row, end_row)
+    for k in first_ground..end_ground {
+        let (r, c, color) = g.grounds[k]
         let top = y + g.ys[r]
-        if top >= sight.1 || y + g.ys[r + 1] <= sight.0 { continue }
         kit.fill(mut v, x + g.xs[c], top, g.xs[c + 1] - g.xs[c], g.ys[r + 1] - g.ys[r], color)
     }
     for c in 1..g.xs.len() - 1 { kit.fill(mut v, x + g.xs[c] - 1.0, y + 1.0, 1.0, h - 2.0, kit.rgb(TABLE_RULES)) }
-    for r in 0..g.cells.len() {
-        let top = y + g.ys[r]
+    for r in first_row..end_row {
         let end = y + g.ys[r + 1]
-        if top >= sight.1 { break }
-        if end <= sight.0 { continue }
         if r + 1 < g.cells.len() { kit.fill(mut v, x + 1.0, end - 1.0, w - 2.0, 1.0, kit.rgb(TABLE_RULES)) }
         for c in 0..g.leans.len() {
             if but == .Some((r, c)) { continue }
@@ -282,7 +304,10 @@ fn Grid.paint<Msg>(g: Grid, mut v: ui.View<Msg>, x: f32, y: f32, sight: (f32, f3
 
 /// Puts the pictures of cells in their places, as children of a stack.
 fn Grid.hang_pictures<Msg>(g: Grid, mut v: ui.View<Msg>, shelf: Shelf, x: f32, y: f32, sight: (f32, f32), key: str, but: Option<(u64, u64)>) {
-    for i in 0..g.pictures.len() {
+    if g.pictures.is_empty() { return }
+    let (first_row, end_row) = grid_rows_in_sight(g, y, sight)
+    let (first, end) = grid_pictures_in_rows(g, first_row, end_row)
+    for i in first..end {
         let p = g.pictures[i]
         if but == .Some((p.r, p.c)) { continue }
         let at = g.inside(p.r, p.c)

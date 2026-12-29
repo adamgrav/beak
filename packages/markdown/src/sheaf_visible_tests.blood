@@ -1,0 +1,168 @@
+/// Laid items and hit testing of a sheaf, found by indexed range.
+namespace markdown
+
+priv fn sheaf_test_laid(y: f32, h: f32) -> Laid { Laid { y, h } }
+
+priv fn sheaf_test_laids() -> Vec<Laid> {
+    let laid: Vec<Laid> = []
+    laid.push(sheaf_test_laid(8.0, 20.0))
+    laid.push(sheaf_test_laid(32.25, 16.5))
+    laid.push(sheaf_test_laid(60.0, 0.0))
+    laid.push(sheaf_test_laid(70.75, 12.25))
+    laid.push(sheaf_test_laid(120.5, 24.0))
+    laid
+}
+
+priv fn sheaf_test_overlap() -> Vec<Laid> {
+    let laid: Vec<Laid> = []
+    laid.push(sheaf_test_laid(0.0, 20.0))
+    laid.push(sheaf_test_laid(10.0, 25.0))
+    laid
+}
+
+priv fn sheaf_test_range(laid: [Laid], top: f32, sight: (f32, f32)) -> (u64, u64) {
+    let start = laid.len()
+    let stop = laid.len()
+    for i in 0..laid.len() {
+        let l = laid[i]
+        let y = top + l.y
+        if y >= sight.1 || y + l.h <= sight.0 { continue }
+        if start == laid.len() { start = i }
+        stop = i + 1
+    }
+    (start, stop)
+}
+
+priv fn sheaf_test_first(laid: [Laid], top: f32, y: f32) -> u64 {
+    for i in 0..laid.len() {
+        let l = laid[i]
+        if top + l.y + l.h > y { return i }
+    }
+    laid.len()
+}
+
+priv fn sheaf_test_index(laid: [Laid], y: f32) -> Option<u64> {
+    let first = laid.len()
+    for i in 0..laid.len() {
+        let l = laid[i]
+        if y >= l.y + l.h && i + 1 < laid.len() { continue }
+        if first == laid.len() { first = i }
+    }
+    if first < laid.len() { .Some(first) } else { .None }
+}
+
+priv fn sheaf_test_part(from: u64, above: f32) -> Part {
+    Part { from, to: from, x: 0.0, above, bars: [], lead: .None, what: .Text { rich: Rich {}, level: 0 } }
+}
+
+priv fn sheaf_test_parts(count: u64) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    for i in 0..count { parts.push(sheaf_test_part(10 + i * 100, 0.0)) }
+    parts
+}
+
+test "laid in sight keeps gaps, fractional edges, overlaps and empty" {
+    let laid = sheaf_test_laids()
+    let overlap = sheaf_test_overlap()
+    let empty: Vec<Laid> = []
+    for top in [13.375f32, -2.5, 0.0, 7.125, 50.25] {
+        let (a, b) = laid_in_sight(empty, top, (0.0, 100.0))
+        assert a == 0 && b == 0
+        for i in 0..600u64 {
+            let y = -4.0 + i.to_f32() * 0.25
+            for wide in [0.0f32, 0.25, 7.5, 30.25, 100.0, -5.0] {
+                let sight = (y, y + wide)
+                let (a, b) = laid_in_sight(laid, top, sight)
+                let (want_a, want_b) = sheaf_test_range(laid, top, sight)
+                assert (a == b && want_a == want_b) || (a == want_a && b == want_b)
+                let (c, d) = laid_in_sight(overlap, top, sight)
+                let (want_c, want_d) = sheaf_test_range(overlap, top, sight)
+                assert (c == d && want_c == want_d) || (c == want_c && d == want_d)
+            }
+        }
+    }
+}
+
+test "laid lower bound keeps fractional edges and empty" {
+    let laid = sheaf_test_laids()
+    let overlap = sheaf_test_overlap()
+    let empty: Vec<Laid> = []
+    assert laid_lower_bound(empty, 12.0, 0.0) == 0
+    for top in [13.375f32, -2.5, 0.0, 50.25] {
+        for i in 0..600u64 {
+            let y = -4.0 + i.to_f32() * 0.25
+            assert laid_lower_bound(laid, top, y) == sheaf_test_first(laid, top, y)
+            assert laid_lower_bound(overlap, top, y) == sheaf_test_first(overlap, top, y)
+        }
+    }
+}
+
+test "paint range keeps bars that reach above a block" {
+    let laid: Vec<Laid> = []
+    laid.push(sheaf_test_laid(0.0, 50.0))
+    laid.push(sheaf_test_laid(100.0, 10.0))
+    laid.push(sheaf_test_laid(200.0, 20.0))
+    let pieces: Vec<Part> = []
+    pieces.push(sheaf_test_part(0, 0.0))
+    pieces.push(sheaf_test_part(10, 30.0))
+    pieces.push(sheaf_test_part(20, 30.0))
+    let s = Sheaf { read: Read { pieces: pieces, changes: [], front: 0 }, laid: laid }
+    let (a, b) = paint_in_sight(s, 0.0, (0.0, 80.0))
+    assert a == 0 && b == 2
+    let (a, b) = paint_in_sight(s, 0.0, (51.0, 80.0))
+    assert a == 1 && b == 2
+    let (a, b) = paint_in_sight(s, 0.0, (0.0, 60.0))
+    assert a == 0 && b == 1
+    let (a, b) = paint_in_sight(s, 0.0, (300.0, 400.0))
+    assert a == 3 && b == 3
+    let (a, b) = paint_in_sight(s, 0.0, (0.0, -5.0))
+    assert a == b
+    let (a, b) = paint_in_sight(s, -20.0, (-20.0, -15.0))
+    assert a == 0 && b == 1
+}
+
+test "sheaf at keeps gaps, overlaps, empty and copy buttons" {
+    let ruler = editor.Ruler {}
+    let empty = Sheaf { read: Read { pieces: [], changes: [], front: 0 }, laid: [] }
+    match empty.at(0.0, 0.0, ruler) {
+        .Nothing => {},
+        _ => assert false,
+    }
+    let laid = sheaf_test_laids()
+    let pieces = sheaf_test_parts(laid.len())
+    let s = Sheaf { read: Read { pieces: pieces, changes: [], front: 0 }, laid: laid }
+    for i in 0..500u64 {
+        let y = -4.0 + i.to_f32() * 0.25
+        let want = sheaf_test_index(s.laid, y)
+        match (s.at(0.0, y, ruler), want) {
+            (.Nothing, .None) => {},
+            (.Text { at, .. }, .Some(j)) => assert at == 10 + j * 100,
+            _ => assert false,
+        }
+    }
+    let overlap = sheaf_test_overlap()
+    let overlap_pieces = sheaf_test_parts(overlap.len())
+    let o = Sheaf { read: Read { pieces: overlap_pieces, changes: [], front: 0 }, laid: overlap }
+    for i in 0..300u64 {
+        let y = -4.0 + i.to_f32() * 0.25
+        let want = sheaf_test_index(o.laid, y)
+        match (o.at(0.0, y, ruler), want) {
+            (.Nothing, .None) => {},
+            (.Text { at, .. }, .Some(j)) => assert at == 10 + j * 100,
+            _ => assert false,
+        }
+    }
+    let code: Vec<Part> = []
+    code.push(Part { from: 0, to: 1, x: 0.0, above: 0.0, bars: [], lead: .None, what: .Code { info: "", code: "x", at: 0 } })
+    let code_laid: Vec<Laid> = []
+    code_laid.push(sheaf_test_laid(0.0, 50.0))
+    let c = Sheaf { read: Read { pieces: code, changes: [], front: 0 }, laid: code_laid, w: 200.0 }
+    match c.at(182.0, 10.0, ruler) {
+        .Copy { part } => assert part == 0,
+        _ => assert false,
+    }
+    match c.at(20.0, 10.0, ruler) {
+        .Nothing => {},
+        _ => assert false,
+    }
+}
