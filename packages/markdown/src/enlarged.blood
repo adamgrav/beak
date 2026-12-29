@@ -14,6 +14,28 @@ priv const LEVEL_W: f32 = 68.0
 priv const BAR_WIDE: f32 = KEY_W * 3.0 + LEVEL_W + 5.0 + 12.0
 priv const BAR_HIGH: f32 = KEY_W + 4.0
 
+/// Stable control IDs used by the app and accessibility tests.
+pub const CONTROLS_KEY: str = "image-preview-controls"
+pub const ZOOM_OUT_KEY: str = "image-preview-zoom-out"
+pub const ZOOM_LEVEL_KEY: str = "image-preview-zoom-level"
+pub const ZOOM_IN_KEY: str = "image-preview-zoom-in"
+pub const DIVIDER_KEY: str = "image-preview-divider"
+pub const CLOSE_KEY: str = "image-preview-close"
+
+/// Buttons have explicit actions separate from text and input method events.
+pub enum PreviewEvent { Input { ev: ui.InputEvent }, Out, Fit, In, Close }
+
+pub fn Enlarged.respond(mut z: Enlarged, event: PreviewEvent) -> bool {
+    match event {
+        .Input { ev } => return z.handle(ev)
+        .Out => z.step(1.0 / STEP)
+        .Fit => z.all()
+        .In => z.step(STEP)
+        .Close => return true
+    }
+    false
+}
+
 @derive(Copy, Eq, Show)
 priv enum Knob { None, Out, Fit, In, Close, Bar }
 
@@ -45,6 +67,16 @@ pub struct Enlarged {
 }
 
 pub fn Enlarged.new(picture: u64, alt: str) -> Enlarged { Enlarged { picture, alt: copied(alt) } }
+
+/// The identity of a control inside the preview rooted at `root`.
+pub fn Enlarged.control_id(root: ui.Id, control: str) -> ui.Id {
+    root.child("controls").child(CONTROLS_KEY).child(control)
+}
+
+/// The identity of the close button, which takes focus when the preview opens.
+pub fn Enlarged.close_id(root: ui.Id) -> ui.Id {
+    Enlarged.control_id(root, CLOSE_KEY)
+}
 
 /// Takes the size of the window. The app calls this before it draws.
 pub fn Enlarged.fit(mut z: Enlarged, shelf: Shelf, w: f32, h: f32) {
@@ -349,10 +381,7 @@ pub fn Enlarged.handle(mut z: Enlarged, ev: ui.InputEvent) -> bool {
         },
         .Key { key, .. } => return z.key(key, ev.mods),
         .Text { text } => {
-            match text {
-                "0" => z.all(),
-                _ => {},
-            }
+            if text == "0" { z.all() }
         },
         _ => {},
     }
@@ -385,9 +414,16 @@ pub fn Enlarged.key(mut z: Enlarged, key: ui.KeyIn, mods: ui.Mods) -> bool {
 }
 
 /// Draws it into a container that fills the window, above everything else in it.
-pub fn Enlarged.draw<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, shelf: Shelf, send: |move ui.InputEvent| -> Msg) {
+pub fn Enlarged.draw<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, shelf: Shelf, send: |move PreviewEvent| -> Msg) {
     // Blood mixes light, so this is what 0.92 of the values comes out as.
-    let ground = v.style(ui.Style { bg: .Some(kit.rgba(kit.BG, 0.99)), clip_children: true })
+    let ground = v.style(ui.Style {
+        bg: .Some(kit.rgba(kit.BG, 0.99))
+        clip_children: true
+        overlay: true
+        blocks_input: true
+    })
+    let (left, _) = z.bar()
+    let place = ui.Insets { left, top: 0.0, right: 0.0, bottom: EDGE }
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
         let (bx, by, bw, bh) = z.body()
         let (x, y, w, h) = z.place()
@@ -400,26 +436,81 @@ pub fn Enlarged.draw<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, shelf: She
                 }
             }
         }
-        v.col("controls", ui.Box { w: .Fill, h: .Fill }) { mut v => z.paint_bar(mut v) }
+        v.col("controls", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: place
+            justify: .End
+            align: .Start
+        }) { mut v => z.paint_bar(mut v, send) }
+        z.draw_keys(mut v, send)
     }
-    v.describe(0, if z.alt.len() == 0 { "Picture" } else { z.alt.clone() })
-    v.on_input() { move ev => if ev.kind == .Move && z.held is .None && z.knob_at(ev.x, ev.y) == z.over { .Take } else { .Send(send(move ev)) } }
+    v.describe_dialog()
+    v.describe_label(if std.text.trim_view(z.alt).len == 0 { "Preview" } else { z.alt.clone() })
+    v.on_input() { move ev =>
+        if ev.kind is .Key { key: .Tab, .. } { .Pass }
+        else if ev.kind == .Move && z.held is .None && z.knob_at(ev.x, ev.y) == z.over { .Take }
+        else { .Send(send(.Input { ev: move ev })) }
+    }
 }
 
-priv fn Enlarged.paint_bar<Msg>(z: Enlarged, mut v: ui.View<Msg>) {
-    let (left, top) = z.bar()
-    kit.fill(mut v, left, top, BAR_WIDE, BAR_HIGH, kit.rgb(kit.PANEL), 8.0)
-    let at = left + 2.0
-    for (k, w) in [(Knob.Out, KEY_W), (Knob.Fit, LEVEL_W), (Knob.In, KEY_W), (Knob.Bar, 5.0), (Knob.Close, KEY_W)] {
-        if k != .Bar && z.over == k { kit.fill(mut v, at, top + 2.0, w, KEY_W, kit.rgb(kit.SEPARATOR), 6.0) }
-        let color = kit.rgb(kit.MUTED)
-        match k {
-            .Out => kit.icon(mut v, .Minus, at + 6.0, top + 8.0, 16.0, color),
-            .In => kit.icon(mut v, .Plus, at + 6.0, top + 8.0, 16.0, color),
-            .Close => kit.icon(mut v, .Close, at + 6.0, top + 8.0, 16.0, color),
-            .Bar => kit.fill(mut v, at + 2.0, top + 8.0, 1.0, 16.0, kit.rgb(kit.SEPARATOR)),
-            _ => centred(mut v, "${z.level()}%", at, top + 2.0, w, KEY_W),
+/// Keeps the preview's keys working when one of its controls holds focus.
+priv fn Enlarged.draw_keys<Msg>(z: Enlarged, mut v: ui.View<Msg>, send: |move PreviewEvent| -> Msg) {
+    let rect = ui.Rect.new(0.0, 0.0, z.w, z.h)
+    z.bind_key(mut v, .Escape, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Left, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Right, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Up, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Down, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Char { ch: '0' }, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Char { ch: '0' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '=' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '+' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '-' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '_' }, ui.Mods { cmd: true }, rect, send)
+}
+
+priv fn Enlarged.bind_key<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, rect: ui.Rect, send: |move PreviewEvent| -> Msg) {
+    let _ = z
+    v.key(key, mods, send(.Input { ev: ui.InputEvent {
+        kind: .Key { key, repeat: false }
+        x: 0.0
+        y: 0.0
+        rect
+        mods
+        time_ns: 0
+    } }))
+}
+
+priv fn Enlarged.paint_bar<Msg>(z: Enlarged, mut v: ui.View<Msg>, send: |move PreviewEvent| -> Msg) {
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 8.0 })
+    v.row(CONTROLS_KEY, ui.Box {
+        w: .Fixed(BAR_WIDE), h: .Fixed(BAR_HIGH), gap: 2.0, pad: ui.Insets.all(2.0), style
+    }) { mut v =>
+        z.control_button(mut v, ZOOM_OUT_KEY, "Zoom out", KEY_W, .Out, send)
+        z.control_button(mut v, ZOOM_LEVEL_KEY, "Zoom to fit", LEVEL_W, .Fit, send)
+        z.control_button(mut v, ZOOM_IN_KEY, "Zoom in", KEY_W, .In, send)
+        v.stack(DIVIDER_KEY, ui.Box { w: .Fixed(5.0), h: .Fixed(KEY_W) }) { mut v =>
+            v.decorative()
+            kit.fill(mut v, 2.0, 6.0, 1.0, 16.0, kit.rgb(kit.SEPARATOR))
         }
-        at += w + 2.0
+        z.control_button(mut v, CLOSE_KEY, "Close", KEY_W, .Close, send)
+    }
+}
+
+priv fn Enlarged.control_button<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, label: str, w: f32, action: PreviewEvent, send: |move PreviewEvent| -> Msg) {
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style { radius: 6.0, focus_for: id, hover_bg: .Some(kit.rgb(kit.SEPARATOR)) })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(KEY_W), style }) { mut v =>
+        v.on_click(send(action.clone()))
+        v.describe_label(label)
+        let color = kit.rgb(kit.MUTED)
+        match action {
+            .Out => kit.icon(mut v, .Minus, 6.0, 6.0, 16.0, color)
+            .In => kit.icon(mut v, .Plus, 6.0, 6.0, 16.0, color)
+            .Close => kit.icon(mut v, .Close, 6.0, 6.0, 16.0, color)
+            .Fit => centred(mut v, "${z.level()}%", 0.0, 0.0, w, KEY_W)
+            .Input { .. } => {}
+        }
     }
 }

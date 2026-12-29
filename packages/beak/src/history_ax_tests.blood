@@ -1,0 +1,160 @@
+/// Semantic row data for the commit, comparison and peek lists.
+namespace beak
+
+priv fn history_ax_window() -> Window {
+    Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {}, dirs: Dirs {} }
+}
+
+priv fn history_ax_commit(id: str, subject: str, author: str) -> repo.Commit {
+    repo.Commit { id: id.clone(), subject: subject.clone(), author: author.clone(), time: 0 }
+}
+
+priv fn history_ax_change(path: str) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: "old", new: "new" }
+}
+
+priv struct HistoryAxCommits { s: Window }
+
+priv fn history_ax_commits_draw(a: HistoryAxCommits, mut v: ui.View<What>) {
+    a.s.draw_commits(mut v)
+}
+
+priv fn history_ax_commits_scene(move s: Window, w: f32, h: f32) -> ui.Scene<What> {
+    let app = HistoryAxCommits { s }
+    let scene = ui.Scene.open<What>(256u64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, history_ax_commits_draw)
+    scene
+}
+
+priv fn history_ax_list() -> ui.Id { ui.key("graph").child("commits") }
+priv fn history_ax_row(k: u64) -> ui.Id { history_ax_list().index(k) }
+
+test "row labels are bounded at a character boundary" {
+    assert spoken_row("".clone()) == ""
+    assert spoken_row("short".clone()) == "short"
+    let exact = ""
+    for _ in 0..1000u64 { exact.push("b") }
+    assert spoken_row(exact.clone()) == exact
+    let longer = ""
+    for _ in 0..1001u64 { longer.push("b") }
+    assert spoken_row(longer).len == 1000
+    let split = ""
+    for _ in 0..999u64 { split.push("a") }
+    split.push("é")
+    for _ in 0..10u64 { split.push("b") }
+    let clipped = spoken_row(split.clone())
+    assert clipped.len == 999 && clipped.is_char_boundary(clipped.len)
+    assert split.starts_with(clipped) && clipped == split[..999].clone()
+}
+
+test "commit rows name expanded commits and their files with selection" {
+    let s = history_ax_window()
+    let log: Vec<repo.Commit> = [
+        history_ax_commit("one", "First", "Ada")
+        history_ax_commit("two", "Second", "Bob")
+        history_ax_commit("three", "Third", "Cy")
+    ]
+    s.source.graph = repo.Graph.new(log)
+    let changes: Vec<repo.Change> = [
+        history_ax_change("src/猫 file.rs")
+        history_ax_change("docs/read me.md")
+    ]
+    s.commit = .Some(Shown { about: history_ax_commit("two", "Second", "Bob"), changes, diffs: [] })
+    let open: Option<(u64, u64)> = .Some((1, 2))
+
+    let first = history_commit_meta(s, 0, open)
+    assert first.label == "First by Ada" && first.flags == 0
+    let expanded = history_commit_meta(s, 1, open)
+    assert expanded.label == "Second by Bob"
+    assert expanded.flags & ui.SELECTED != 0 && expanded.flags & ui.EXPANDED != 0
+    let file = history_commit_meta(s, 2, open)
+    assert file.label == "src/猫 file.rs" && file.flags == 0
+    let other = history_commit_meta(s, 3, open)
+    assert other.label == "docs/read me.md" && other.flags == 0
+    let later = history_commit_meta(s, 4, open)
+    assert later.label == "Third by Cy" && later.flags == 0
+
+    // Selection follows the file in front and respects its revision.
+    s.pane.open.push(Buffer.diff_tab(1, DiffTab.of(.Some("two"), Side { staged: false, path: "src/猫 file.rs" }), false))
+    s.pane.active = 0
+    assert history_commit_meta(s, 2, open).flags & ui.SELECTED != 0
+    assert history_commit_meta(s, 3, open).flags == 0
+    s.pane.open[0] = Buffer.diff_tab(2, DiffTab.of(.Some("one"), Side { staged: false, path: "src/猫 file.rs" }), false)
+    assert history_commit_meta(s, 2, open).flags == 0
+
+    // Opening another commit moves selection and expansion with it.
+    s.commit = .Some(Shown { about: history_ax_commit("three", "Third", "Cy"), changes: [], diffs: [] })
+    let moved: Option<(u64, u64)> = .Some((2, 0))
+    assert history_commit_meta(s, 1, moved).flags == 0
+    let now = history_commit_meta(s, 2, moved)
+    assert now.flags & ui.SELECTED != 0 && now.flags & ui.EXPANDED != 0
+}
+
+test "file rows keep unusual paths and follow the comparison selection" {
+    let s = history_ax_window()
+    let empty: Vec<repo.Change> = []
+    let shown = Shown { about: repo.Commit { id: "compared:main", subject: "Compared with main" }, changes: empty, diffs: [] }
+    for path in ["dir/é name.rs", "/leading/slash.rs", "line\nbreak.rs", ""] {
+        let meta = history_file_meta(s, shown, history_ax_change(path))
+        assert meta.label == path && meta.flags == 0
+    }
+    let c = history_ax_change("src/猫 file.rs")
+    let changes: Vec<repo.Change> = [c.clone()]
+    let shown = Shown { about: repo.Commit { id: "compared:main", subject: "Compared with main" }, changes, diffs: [] }
+    s.pane.open.push(Buffer.diff_tab(1, DiffTab.of(.Some("compared:main"), Side { staged: false, path: c.path.clone() }), false))
+    s.pane.active = 0
+    assert history_file_meta(s, shown, c).flags & ui.SELECTED != 0
+    s.pane.open[0] = Buffer.diff_tab(2, DiffTab.of(.Some("other"), Side { staged: false, path: c.path.clone() }), false)
+    assert history_file_meta(s, shown, c).flags == 0
+}
+
+test "long commit subjects are bounded without splitting characters" {
+    let s = history_ax_window()
+    let subject = ""
+    for _ in 0..999u64 { subject.push("a") }
+    subject.push("é")
+    for _ in 0..10u64 { subject.push("b") }
+    s.source.graph = repo.Graph.new([history_ax_commit("long", subject.clone(), "Ada")])
+    let meta = history_commit_meta(s, 0, .None)
+    assert meta.label.len == 999 && meta.label.is_char_boundary(meta.label.len)
+    assert meta.label == subject[..999].clone()
+    assert meta.flags == 0
+}
+
+test "commit list exposes native rows across gaps" {
+    let s = history_ax_window()
+    let log: Vec<repo.Commit> = [
+        history_ax_commit("one", "First", "Ada")
+        history_ax_commit("two", "Second", "Bob")
+        history_ax_commit("three", "Third", "Cy")
+    ]
+    s.source.graph = repo.Graph.new(log)
+    let changes: Vec<repo.Change> = [
+        history_ax_change("src/α.rs")
+        history_ax_change("docs/read me.md")
+    ]
+    s.commit = .Some(Shown { about: history_ax_commit("two", "Second", "Bob"), changes, diffs: [] })
+    s.pane.open.push(Buffer.diff_tab(1, DiffTab.of(.Some("two"), Side { staged: false, path: "src/α.rs" }), false))
+    s.pane.active = 0
+    s.source.commits.gaps = [(1, 10.0), (3, 4.0)]
+    s.source.commits.len = s.graph_count()
+    s.source.commits.fit(280.0, 200.0)
+    let w = history_ax_commits_scene(s, 280.0, 200.0)
+
+    assert w.a11y.speak(history_ax_list()) == "list, Commits"
+    assert w.a11y.speak(history_ax_row(0)) == "First by Ada, list item, 1 of 5"
+    let open = w.a11y.speak(history_ax_row(1))
+    assert open.starts_with("Second by Bob, list item, ")
+    assert open.contains("selected") && open.contains("expanded") && open.ends_with("2 of 5")
+    assert w.a11y.speak(history_ax_row(2)) == "src/??.rs, list item, selected, 3 of 5"
+    assert w.a11y.speak(history_ax_row(3)) == "docs/read me.md, list item, 4 of 5"
+    assert w.a11y.speak(history_ax_row(4)) == "Third by Cy, list item, 5 of 5"
+
+    assert ui.Scene.rect_of(w, history_ax_row(0)) is .Some(r0) && r0.y == 0.0 && r0.h == 34.0
+    assert ui.Scene.rect_of(w, history_ax_row(1)) is .Some(r1) && r1.y == 34.0 && r1.h == 24.0
+    assert ui.Scene.rect_of(w, history_ax_row(2)) is .Some(r2) && r2.y == 58.0 && r2.h == 28.0
+    assert ui.Scene.rect_of(w, history_ax_row(3)) is .Some(r3) && r3.y == 86.0 && r3.h == 24.0
+    assert ui.Scene.rect_of(w, history_ax_row(4)) is .Some(r4) && r4.y == 110.0 && r4.h == 24.0
+}

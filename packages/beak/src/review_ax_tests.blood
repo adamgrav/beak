@@ -1,0 +1,142 @@
+/// What search results and review notes say to a screen reader.
+namespace beak
+
+priv const AX_ROW: f32 = 24.0
+
+priv struct AxReview { s: Window, w: f32 }
+
+priv fn ax_review_draw(a: AxReview, mut v: ui.View<What>) { a.s.draw_notes(mut v, a.w) }
+
+priv fn ax_review_scene(move s: Window, w: f32, h: f32) -> ui.Scene<What> {
+    let app = AxReview { s: move s, w }
+    let scene = ui.Scene.open<What>(1024u64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_review_draw)
+    scene
+}
+
+priv struct AxSearch { s: Window }
+
+priv fn ax_search_draw(a: AxSearch, mut v: ui.View<What>) { a.s.draw_search(mut v, false) }
+
+priv fn ax_search_scene(move s: Window, w: f32, h: f32) -> ui.Scene<What> {
+    let app = AxSearch { s: move s }
+    let scene = ui.Scene.open<What>(1024u64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_search_draw)
+    scene
+}
+
+priv fn ax_note(id: u64, path: str, a: u32, b: u32, text: str) -> repo.Note {
+    repo.Note { id, path: path.clone(), lines: repo.pair(a, b), text: text.clone() }
+}
+
+priv fn ax_review_window(move notes: Vec<repo.Note>) -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "fixture", git: true } }
+    s.review.notes = move notes
+    s.fit_notes(280.0)
+    s
+}
+
+priv fn ax_hit(line: u32, excerpt: str, move new: Option<str>) -> repo.Hit {
+    repo.Hit {
+        line
+        excerpt: excerpt.clone()
+        mark: repo.Span { start: 0, end: 0 }
+        range: repo.Span { start: 0, end: 0 }
+        new
+    }
+}
+
+priv fn ax_search_found() -> repo.Found {
+    let a: Vec<repo.Hit> = [
+        ax_hit(12, "let value = one;", .None)
+        ax_hit(20, "two();", .Some("three()"))
+    ]
+    let b: Vec<repo.Hit> = [ax_hit(7, "left();", .None)]
+    repo.Found {
+        files: [
+            repo.FileHits { path: "src/a.rs", hits: a }
+            repo.FileHits { path: "src/b.rs", hits: b }
+        ]
+        more: false
+    }
+}
+
+priv fn ax_search_rows() -> Vec<SearchRow> {
+    let rows: Vec<SearchRow> = [.File { f: 0 }, .Hit { f: 0, h: 0 }, .Hit { f: 0, h: 1 }, .File { f: 1 }, .Hit { f: 1, h: 0 }]
+    rows
+}
+
+priv fn ax_search_window(move found: repo.Found, move rows: Vec<SearchRow>, at: Option<u64>, room: f32) -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "fixture", git: true } }
+    s.search = Search.new()
+    s.search.found = move found
+    s.search.rows = move rows
+    s.search.at = at
+    s.search.settled = true
+    s.search.list.len = s.search.rows.len()
+    s.fit_search(room)
+    s
+}
+
+priv fn ax_note_row(i: u64) -> ui.Id { ui.key("notes").child("list").child("rows").index(i) }
+
+priv fn ax_search_rows_id() -> ui.Id { ui.key("search").child("list").child("results") }
+
+test "review rows expose their place, note, stale entry and passed state" {
+    let notes: Vec<repo.Note> = [
+        ax_note(1, "src/a.rs", 2, 2, "Rename it")
+        repo.Note { outdated: true, ..ax_note(2, "src/b.rs", 4, 6, "Old note") }
+        repo.Note { copied: true, ..ax_note(3, "src/c.rs", 9, 9, "Passed on") }
+    ]
+    let w = ax_review_scene(ax_review_window(notes), 300.0, 240.0)
+    assert w.a11y.speak(ui.key("notes").child("list").child("rows")) == "list, Notes"
+    assert w.a11y.speak(ax_note_row(0)) == "src/a.rs:2: Rename it, list item, 1 of 3"
+    assert w.a11y.speak(ax_note_row(1)) == "src/b.rs:4-6, outdated: Old note, list item, 2 of 3"
+    assert w.a11y.speak(ax_note_row(2)) == "src/c.rs:9, passed on: Passed on, list item, 3 of 3"
+    let .Some(row0) = ui.Scene.rect_of(w, ax_note_row(0)) else { assert false; return }
+    let .Some(row1) = ui.Scene.rect_of(w, ax_note_row(1)) else { assert false; return }
+    let .Some(row2) = ui.Scene.rect_of(w, ax_note_row(2)) else { assert false; return }
+    let .Some(box) = ui.Scene.rect_of(w, ui.key("notes").child("list").child("rows")) else { assert false; return }
+    assert row0.h == AX_ROW && row1.y == row0.y + AX_ROW && row2.y == row1.y + AX_ROW
+    assert row0.y == box.y
+}
+
+test "search rows expose their path, line, excerpt and selection" {
+    let rows = ax_search_rows()
+    let w = ax_search_scene(ax_search_window(ax_search_found(), rows.clone(), .Some(1), 240.0), 300.0, 300.0)
+    let list = ax_search_rows_id()
+    assert w.a11y.speak(list) == "list, Results"
+    assert w.a11y.speak(list.index(0)) == "src/a.rs, list item, expanded, 1 of 5"
+    assert w.a11y.speak(list.index(1)) == "Line 12: let value = one;, list item, selected, 2 of 5"
+    assert w.a11y.speak(list.index(2)) == "Line 20: two();, list item, 3 of 5"
+    assert w.a11y.speak(list.index(3)) == "src/b.rs, list item, expanded, 4 of 5"
+    assert w.a11y.speak(list.index(4)) == "Line 7: left();, list item, 5 of 5"
+    let .Some(row0) = ui.Scene.rect_of(w, list.index(0)) else { assert false; return }
+    let .Some(row1) = ui.Scene.rect_of(w, list.index(1)) else { assert false; return }
+    let .Some(row2) = ui.Scene.rect_of(w, list.index(2)) else { assert false; return }
+    let .Some(box) = ui.Scene.rect_of(w, list) else { assert false; return }
+    assert row0.h == AX_ROW && row1.y == row0.y + AX_ROW && row2.y == row1.y + AX_ROW
+    assert row0.y == box.y
+
+    let moved = ax_search_scene(ax_search_window(ax_search_found(), rows, .Some(2), 240.0), 300.0, 300.0)
+    assert moved.a11y.speak(list.index(1)) == "Line 12: let value = one;, list item, 2 of 5"
+    assert moved.a11y.speak(list.index(2)) == "Line 20: two();, list item, selected, 3 of 5"
+}
+
+test "collapsing a search file hides its hits and clears selection" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = ax_search_window(ax_search_found(), ax_search_rows(), .Some(1), 240.0)
+        let tx = Tx {}
+        s.on_results(widgets.ListEvent.Down { x: 10.0, y: 10.0, right: false, clicks: 1, mods: ui.Mods {} }, mut tx)
+        assert s.search.rows.len() == 3 && s.search.at is .None
+        let w = ax_search_scene(s, 300.0, 300.0)
+        let list = ax_search_rows_id()
+        assert w.a11y.speak(list.index(0)) == "src/a.rs, list item, 1 of 3"
+        assert w.a11y.speak(list.index(1)) == "src/b.rs, list item, expanded, 2 of 3"
+        assert w.a11y.speak(list.index(2)) == "Line 7: left();, list item, 3 of 3"
+    }
+}
