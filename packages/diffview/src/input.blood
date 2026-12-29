@@ -48,6 +48,8 @@ pub struct Outcome {
 enum Held {
     Nothing
     Bar
+    /// Holds the sideways bar.
+    BarH
     /// Does something if it is let go in the same place.
     Pressed { zone: Zone }
     /// Selects lines by their numbers. What was there before comes back if this is called off.
@@ -110,11 +112,13 @@ pub fn Diff.handle(mut d: Diff, files: [diffs.FileDiff], e: Event) -> Outcome {
                 d.cursor = at
             }
             d.scroll.release()
+            d.release_hbar()
             d.held = .Nothing
         }
         .Leave => {
             d.scroll.near = false
             d.scroll.over = false
+            d.hbar_over = false
             d.over = Over {}
         }
         .Wheel { dx, dy, precise: _ } => {
@@ -161,7 +165,8 @@ priv fn Diff.move_to(mut d: Diff, ev: ui.InputEvent) {
     d.x = ev.x
     d.y = ev.y
     d.scroll.near = true
-    d.scroll.over = ev.x >= d.w - kit.BAR_W && ev.x <= d.w && d.scroll.most_y() > 0.0
+    d.scroll.over = ev.y >= HEADER_H && ev.x >= d.w - kit.BAR_W && ev.x <= d.w && d.scroll.most_y() > 0.0
+    d.hbar_over = d.hbar_at(ev.x, ev.y)
 }
 
 priv fn Diff.press(mut d: Diff, files: [diffs.FileDiff], ev: ui.InputEvent, clicks: u32) -> Outcome {
@@ -171,7 +176,8 @@ priv fn Diff.press(mut d: Diff, files: [diffs.FileDiff], ev: ui.InputEvent, clic
     let over = d.at(files, ev.x, ev.y)
     match over.zone {
         .Nothing => {}
-        .Bar => { if d.scroll.grab(ev.x - (d.w - d.scroll.w), ev.y) { d.held = .Bar } }
+        .Bar => { if d.scroll.grab(ev.x - (d.w - d.scroll.w), ev.y, HEADER_H) { d.held = .Bar } }
+        .HBar => { if d.grab_hbar(ev.x, ev.y) { d.held = .BarH } }
         .Number { file, at } => { if !d.edits(file) { out = d.press_number(file, at, ev.mods.shift) } }
         .Code { file } => { if over.spot is .Some(s) { out = d.press_code(files, file, s, over.side, ev, clicks) } }
         _ => d.held = .Pressed { zone: over.zone }
@@ -285,7 +291,12 @@ priv fn Diff.follow(mut d: Diff, files: [diffs.FileDiff]) -> bool {
     match d.held {
         .Nothing | .Pressed { zone: _ } => return false
         .Bar => {
-            d.scroll.drag(d.y)
+            d.scroll.drag(d.y, HEADER_H)
+            d.keep(files)
+            return false
+        }
+        .BarH => {
+            d.drag_hbar(d.x)
             d.keep(files)
             return false
         }
@@ -326,7 +337,7 @@ priv fn Diff.beyond(d: Diff, files: [diffs.FileDiff]) -> (f32, f32) {
 /// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
 /// whether to call it again.
 pub fn Diff.tick(mut d: Diff, files: [diffs.FileDiff], seconds: f32) -> bool {
-    let drags = match d.held { .Nothing | .Bar | .Pressed { zone: _ } => false, _ => true }
+    let drags = match d.held { .Nothing | .Bar | .BarH | .Pressed { zone: _ } => false, _ => true }
     if !drags { return false }
     let (across, down) = d.beyond(files)
     let _ = d.scroll.by(editor.drift(across, seconds), editor.drift(down, seconds))
@@ -374,6 +385,7 @@ priv fn Diff.drag_text(mut d: Diff, files: [diffs.FileDiff], unit: editor.Unit, 
 
 priv fn Diff.release(mut d: Diff, files: [diffs.FileDiff], ev: ui.InputEvent) -> Outcome {
     d.scroll.release()
+    d.release_hbar()
     match std.mem.replace(mut d.held, .Nothing) {
         .Pressed { zone } => { if d.at(files, ev.x, ev.y).zone == zone { return d.act(files, zone, ev.mods.shift) } }
         .Numbers { file: _, from: _, clears, selected, cursor: _ } => {

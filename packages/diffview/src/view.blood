@@ -83,6 +83,9 @@ pub struct Diff {
     /// Where the pointer is, for scrolling at the edges and under it.
     x: f32 = 0.0
     y: f32 = 0.0
+    /// Where the pointer is on the sideways bar, and where it took hold of it while dragged.
+    hbar_over: bool = false
+    hbar_held: Option<f32> = .None
     /// The blocks of the file that the pointer is on.
     blocks: Option<Known> = .None
     /// How much room there is.
@@ -150,6 +153,8 @@ pub fn Diff.refresh(mut d: Diff, was: [diffs.FileDiff], now: [diffs.FileDiff], m
     }
     d.held = .Nothing
     d.nav = .None
+    d.release_hbar()
+    d.hbar_over = false
     d.keep(now)
     let _ = d.scroll.to(d.scroll.x, y)
     d.look_under(now)
@@ -167,6 +172,8 @@ fn Diff.forget(mut d: Diff) {
     d.nav = .None
     d.held = .Nothing
     d.over = Over {}
+    d.hbar_over = false
+    d.release_hbar()
 }
 
 /// Takes in how much room there is. To be called whenever that, the letters in `grid.code` or the
@@ -259,6 +266,7 @@ fn Diff.keep(mut d: Diff, files: [diffs.FileDiff]) {
     }
     let room = std.num.max((if d.rows.split { d.w / 2.0 - LINE / 2.0 } else { d.w }) - d.gutter, 1.0)
     d.scroll.fit(room, d.h, d.widest, d.rows.height().to_f32())
+    if d.scroll.most_x() <= 0.0 { d.release_hbar(); d.hbar_over = false }
     let font = kit.face(13.0)
     let ruler = move d.grid.ruler
     d.grid.ruler = editor.Ruler {}
@@ -340,6 +348,52 @@ pub fn Diff.gutter_w(d: Diff, files: [diffs.FileDiff], file: u32) -> f32 { d.par
 
 /// Where the first column of the code is.
 fn Diff.origin(d: Diff, p: Part) -> f32 { p.x + p.gutter + PAD_LEFT - d.scroll.x }
+
+/// Where the sideways bar starts and how long its track is. It ends clear of the upright bar.
+fn Diff.hbar_track(d: Diff) -> (f32, f32) {
+    // Split panes move together. The track describes the whole viewport.
+    (0.0, std.num.max(d.w - kit.BAR_W, 0.0))
+}
+
+/// Where the thumb of the sideways bar starts on its track and how long it is, if there is more
+/// than shows.
+fn Diff.hbar_thumb(d: Diff) -> Option<(f32, f32)> {
+    let (_, track) = d.hbar_track()
+    kit.thumb_on(track, d.w, d.scroll.most_x(), d.scroll.x)
+}
+
+/// Whether a point is on the sideways bar.
+fn Diff.hbar_at(d: Diff, x: f32, y: f32) -> bool {
+    if d.scroll.most_x() <= 0.0 || d.h <= 0.0 || y < d.h - kit.BAR_W || y > d.h { return false }
+    let (from, track) = d.hbar_track()
+    track > 0.0 && x >= from && x < from + track
+}
+
+/// Takes hold of the sideways bar at `x`, `y`. A press beside the thumb puts it there.
+fn Diff.grab_hbar(mut d: Diff, x: f32, y: f32) -> bool {
+    if !d.hbar_at(x, y) { return false }
+    let .Some((at, long)) = d.hbar_thumb() else { return false }
+    let (from, track) = d.hbar_track()
+    let at_x = x - from
+    if at_x < at || at_x > at + long {
+        if track > long { let _ = d.scroll.to((at_x - long / 2.0) / (track - long) * d.scroll.most_x(), d.scroll.y) }
+    }
+    let .Some((now, _)) = d.hbar_thumb() else { return false }
+    d.hbar_held = .Some(at_x - now)
+    true
+}
+
+fn Diff.is_hbar_held(d: Diff) -> bool { d.hbar_held is .Some(_) }
+
+/// Follows the pointer while the sideways bar is dragged.
+fn Diff.drag_hbar(mut d: Diff, x: f32) {
+    let .Some(from_thumb) = d.hbar_held else { return }
+    let .Some((_, long)) = d.hbar_thumb() else { return }
+    let (from, track) = d.hbar_track()
+    if track > long { let _ = d.scroll.to((x - from - from_thumb) / (track - long) * d.scroll.most_x(), d.scroll.y) }
+}
+
+fn Diff.release_hbar(mut d: Diff) { d.hbar_held = .None }
 
 fn Diff.look(d: Diff, file: u32) -> Option<view Look> from { d } {
     if file.to_u64() < d.looks.len() { .Some(d.looks[file.to_u64()]) } else { .None }
