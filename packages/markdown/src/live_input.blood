@@ -82,13 +82,33 @@ fn Live.copy_at(l: Live, i: u64) -> ui.Rect {
     ui.Rect.new(left + w - 30.0, y - 20.0, 24.0, 24.0)
 }
 
+/// Links in the table are ordered by cell, piece and text offset.
+priv fn Grid.link_index(g: Grid, r: u64, c: u64, piece: u64, at: u64) -> Option<u64> {
+    let i = g.links.view_of().partition_point({ k =>
+        k.r < r || k.r == r && (k.c < c || k.c == c && (k.piece < piece || k.piece == piece && k.link.to <= at))
+    })
+    if i == g.links.len() { return .None }
+    let k = g.links[i]
+    if k.r == r && k.c == c && k.piece == piece && k.link.from <= at { .Some(i) } else { .None }
+}
+
+priv fn Grid.over_link(g: Grid, x: f32, y: f32, ruler: editor.Ruler) -> bool {
+    if g.links.is_empty() { return false }
+    let .Some((r, c)) = g.cell_at(x, y) else { return false }
+    if g.editing == .Some((r, c)) { return false }
+    let at = g.inside(r, c)
+    let (_, under, piece) = g.text_under(r, c, x - at.x, y - at.y, ruler)
+    if under is .Some(u) { return g.link_index(r, c, piece, u) is .Some(_) }
+    false
+}
+
 /// What the pointer is over at a point.
 priv fn Live.over_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Over {
     if x >= l.w - kit.BAR_W || x < 0.0 || y < 0.0 || y >= l.h { return .Nothing }
     if l.block_at(x, y) is .Some((i, dx, dy)) {
         if l.blocks[i].grid is .Some(g) {
             let rail = rail_at(g, dx, dy)
-            if rail == .None && g.picture_under(dx, dy) is .Some(_) { return .Link }
+            if rail == .None && (g.picture_under(dx, dy) is .Some(_) || g.over_link(dx, dy, l.page.ruler)) { return .Link }
             if dy < g.h() || rail != .None { return .Table { i, rail } }
         }
         if l.blocks[i].sheaf is .Some(s) {
@@ -184,12 +204,16 @@ pub fn Live.handle(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
     let was = e.rev()
     if l.rev != .Some(was) { l.read(e, mut shelf); l.lay(e, mut shelf) }
     match ev.kind {
-        .Down { button, clicks } => l.press(mut e, mut shelf, ev, button, clicks, mut out)
+        .Down { button, clicks } => {
+            l.held_page = false
+            l.press(mut e, mut shelf, ev, button, clicks, mut out)
+        }
         .Move | .Up { .. } | .Cancel => {
             if l.held_cell { l.to_cell(mut e, mut shelf, ev, mut out) } else {
                 l.pass(mut e, ev, mut out)
-                if ev.kind is .Up { .. } { l.after(mut e, mut shelf, .None, ev) }
+                if l.held_page && ev.kind is .Up { .. } { l.after(mut e, mut shelf, .None, ev) }
             }
+            if ev.kind is .Up { .. } || ev.kind is .Cancel { l.held_page = false }
             l.over = if ev.kind is .Cancel { .Nothing } else { l.over_at(e, ev.x, ev.y) }
         }
         .Leave => {
@@ -270,6 +294,7 @@ priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
     }
     let over = l.over_at(e, ev.x, ev.y)
     if over is .Copy { i } {
+        l.drop_cell()
         let c = l.plan.code[i]
         out.did.copy = .Some(without_ends(l.text[c.from..c.to]))
         l.last = .Code { i }
@@ -281,6 +306,7 @@ priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
         l.press_drawn(mut e, mut shelf, ev, i, dx, dy, mut out)
         return
     }
+    l.drop_cell()
     if !ev.mods.shift && !ev.mods.opt {
         if l.task_at(e, ev.x, ev.y) is .Some(t) {
             if toggle(mut e, t.from) { l.read(e, mut shelf) }
@@ -296,10 +322,10 @@ priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
             }
         } }
     }
-    l.drop_cell()
     l.focused = true
     l.quiet = false
     l.page.focused = true
+    l.held_page = true
     l.pass(mut e, ev, mut out)
     if clicks == 1 { l.after(mut e, mut shelf, .None, ev) }
 }
@@ -321,10 +347,12 @@ priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: 
                 let at = g.inside(r, c)
                 let (near, under, piece) = g.text_under(r, c, dx - at.x, dy - at.y, l.page.ruler)
                 let link: Option<str> = .None
-                if under is .Some(u) { if l.table(d.from) is .Some((t, _, _)) { link = link_in_cell(t.cell(r, c), l.plan.names, piece, u) } }
+                if under is .Some(u) { if g.link_index(r, c, piece, u) is .Some(k) { link = .Some(g.links[k].link.dest.clone()) } }
                 hit = .Some((r, c, near, piece, move link))
             }
         }
+        // Keep the layout that was clicked until we have the exact cell and source offset.
+        l.drop_cell()
         if picture is .Some(n) {
             out.picture = .Some(n)
             l.be_quiet(ev)
@@ -343,6 +371,7 @@ priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: 
         if l.table(d.from) is .Some((t, _, _)) { l.edit_cell(mut e, mut shelf, d.from, r, c, .At { at: cell_source(t.cell(r, c), l.plan.names, piece, near) }) }
         return
     }
+    l.drop_cell()
     let into = d.into
     if l.blocks[i].sheaf is .Some(s) {
         match s.at(dx, dy, l.page.ruler) {
@@ -374,19 +403,11 @@ priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: 
             .Nothing => {},
         }
     }
-    l.drop_cell()
     l.focused = true
     l.quiet = false
     l.page.focused = true
     e.set_caret(into)
     l.lay(e, mut shelf)
-}
-
-/// Where a link in a cell leads, by a place in what shows of it.
-fn link_in_cell(cell: str, names: str, piece: u64, at: u64) -> Option<str> {
-    let read = read_cell(cell, names)
-    if piece < read.pieces.len() && read.pieces[piece].what is .Text { rich, .. } { return rich.link_at(at) }
-    .None
 }
 
 priv fn Live.key(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, key: ui.KeyIn, mut out: Outcome) {
