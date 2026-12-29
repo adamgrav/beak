@@ -60,20 +60,60 @@ fn Job.refuse<D: Diffed + std.Portable + std.Storable>(move job: Job<D>) {
     }
 }
 
+/// A blocking file watch must not occupy a worker in the shared task pool.
+linear struct WatchJob {
+    desk: Desk
+    asks: std.sync.Sink<Ask>
+    ended: std.sync.Shared<std.sync.WaitFlag>
+}
+
+fn WatchJob.run(j: WatchJob, dedicated: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    j.ended.with({ flag => j.desk.watch(j.asks, flag, dedicated) })
+}
+
+fn WatchJob.release(move job: WatchJob) {
+    let WatchJob { asks, ended, .. } = move job
+    std.sync.Sink.release(move asks)
+    std.sync.Shared.release(move ended)
+}
+
+fn start_watching(move job: WatchJob) -> Result<std.sys.Thread<()>, WatchJob> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("Beak files") }, { move j =>
+        j.run(true)
+        j.release()
+    }) {
+        .Ok(thread) => .Ok(thread)
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; .Err(arg) }
+    }
+}
+
 fn Job.work<D: Diffed + std.Portable + std.Storable>(move job: Job<D>) needs { Office } {
     match move job {
         .Open { root, git, inbox, asks, out } => {
             provide { Shell.Cancellable(out.active.flag) } {
                 let desk = Desk.new(root, git)
-                let ended = std.sync.WaitFlag.new()
-                scope {
-                    let watching = fork { desk.watch(asks, ended) }
-                    desk.work(inbox, out)
-                    ended.notify_all()
-                    watching.join_ok()
-                    std.sync.Channel.close(inbox)
+                let ended = std.sync.Shared.new(std.sync.WaitFlag.new())
+                let other = Desk { root: root.clone(), git, git_dirs: desk.git_dirs.clone() }
+                let job = WatchJob { desk: other, asks: asks.share(), ended: ended.share() }
+                match move start_watching(move job) {
+                    .Ok(thread) => {
+                        desk.work(inbox, out)
+                        ended.with({ flag => flag.notify_all() })
+                        std.sys.Thread.join(move thread)
+                    }
+                    .Err(job) => {
+                        // A dedicated thread may not be available, for example in the VM.
+                        scope {
+                            let watching = fork { ended.with({ flag => desk.watch(asks, flag, false) }) }
+                            desk.work(inbox, out)
+                            ended.with({ flag => flag.notify_all() })
+                            watching.join_ok()
+                        }
+                        job.release()
+                    }
                 }
-                std.sync.WaitFlag.close(move ended)
+                std.sync.Shared.release(move ended)
+                std.sync.Channel.close(inbox)
             }
             std.sync.Sink.release(move asks)
             std.sync.Channel.release(move inbox)

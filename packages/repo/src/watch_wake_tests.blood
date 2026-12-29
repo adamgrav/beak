@@ -1,0 +1,79 @@
+namespace repo
+
+/// The next ask the watcher sent, if one came within `wait_ns`.
+priv fn next_ask(inbox: std.sync.Channel<Ask>, wait_ns: u64) -> Option<Ask> {
+    match move inbox.recv_timeout(wait_ns) {
+        .Ok(ask) => .Some(ask)
+        .Err(_) => .None
+    }
+}
+
+test "watcher wait is bounded milliseconds" {
+    assert LOOK_MS > 0
+    assert LOOK_MS <= 100
+}
+
+test "watcher wakes for changes, stays quiet and stops promptly" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.os.Libc, std.sys.Threads.Live } {
+        let dir = temp_folder("watch-wake")?
+        defer remove_folder(dir)
+        let desk = Desk.new(dir, false)
+        let inbox: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        let ended = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let seen: Vec<bool> = []
+        let watching = match move start_watching(WatchJob { desk, asks: inbox.sink(), ended: ended.share() }) {
+            .Ok(thread) => thread
+            .Err(job) => {
+                job.release()
+                std.sync.Shared.release(move ended)
+                std.sync.Channel.release(move inbox)
+                assert false
+                return
+            }
+        }
+        let ready = match move next_ask(inbox, 5_000_000_000) {
+            .Some(.Watching { works }) => works,
+            _ => false,
+        }
+        seen.push(ready)
+        if !ready { ended.with({ f => f.notify_all() }) }
+
+        // The folder's own creation can arrive just after the watch
+        // starts. Drain those events until it has stayed quiet.
+        let limit = std.sys.Clock.now() + 2_000_000_000
+        let idle = false
+        while std.sys.Clock.now() < limit {
+            if next_ask(inbox, 120_000_000) is .None { idle = true; break }
+        }
+        seen.push(idle)
+
+        // Let the loop park before writing, so an unconditional wait would delay this.
+        std.sys.Clock.sleep(std.time.millis(5))
+        let queued = std.sys.Clock.now()
+        put("$dir/a", "one\n") ?? ()
+        let arrived = false
+        let deadline = queued + 2_000_000_000
+        while !arrived {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            match move next_ask(inbox, deadline - now) {
+                .Some(.Touched { paths }) => {
+                    if paths.contains(std.path.join(dir, "a")) { arrived = true }
+                }
+                _ => {}
+            }
+        }
+        let waited = std.sys.Clock.now() - queued
+        seen.push(arrived && waited < 60_000_000)
+
+        let before = std.sys.Clock.now()
+        ended.with({ f => f.notify_all() })
+        std.sys.Thread.join(move watching)
+        seen.push(std.sys.Clock.now() - before < 250_000_000)
+        std.sync.Channel.close(inbox)
+        std.sync.Shared.release(move ended)
+        std.sync.Channel.release(move inbox)
+        for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+    }
+}

@@ -10,9 +10,10 @@ const QUIET_NS: u64 = 80_000_000
 const TOUCHED_FOR_NS: u64 = 500_000_000
 /// How long to leave the disk alone at most after reading.
 const REST_NS: u64 = 5_000_000_000
-/// How often it is looked whether something changed. Waiting for that itself would keep a thread
-/// that others are counted by, one for each folder; this lends it to them.
-const LOOK_NS: u64 = 100_000_000
+/// How long the watcher waits for a change before checking whether it should stop, in whole
+/// milliseconds as `watch.Watch.next_batch` takes. A change wakes it at once; the bound keeps
+/// shutdown prompt.
+const LOOK_MS: u64 = 100
 
 /// What the window shows of a change, made on other threads.
 pub trait Diffed {
@@ -57,7 +58,7 @@ enum Ask {
 
 /// What the work on a folder needs of the machine.
 pub bundle Office = {
-    Machine, Trash, WakePipe, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys
+    Machine, Trash, WakePipe, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, std.sys.Threads
 }
 
 /// A folder to work on.
@@ -327,15 +328,15 @@ fn Desk.fresh<D: Diffed + std.Portable + std.Storable>(desk: Desk) -> Fresh<D> n
 }
 
 /// Tells `asks` what changes in the folder until `ended`.
-fn Desk.watch(desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
-    try { desk.watch_until(asks, ended)? } catch {
+fn Desk.watch(desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag, dedicated: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    try { desk.watch_until(asks, ended, dedicated)? } catch {
         // Without it, the files are still read again on request.
         std.sys.IoError { .. } => { let _ = asks.send(.Watching { works: false }) }
     }
 }
 
 priv fn Desk.watch_until(
-    desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag,
+    desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag, dedicated: bool,
 ) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let w = watch.Watch.open(watch.Config { ignore: [], coalesce_ms: 0, gitignore: false })?
     defer watch.Watch.close(move w)
@@ -345,8 +346,12 @@ priv fn Desk.watch_until(
     }
     if !(asks.send(.Watching { works }) is .Ok(_)) || !works { return }
     let (events, lost): (Vec<watch.Event>, Vec<watch.Overflow>) = ([], [])
-    while !ended.wait_timeout(LOOK_NS) {
-        let _ = w.next_batch(mut events, 0)?
+    while !ended.is_set() {
+        // The FSEvents pipe wakes a dedicated thread at once. In the
+        // fallback let another task have the pool thread while we wait.
+        if !dedicated && ended.wait_timeout(LOOK_MS * 1_000_000) { return }
+        let _ = w.next_batch(mut events, if dedicated { LOOK_MS } else { 0 })?
+        if ended.is_set() { return }
         // Something was missed.
         if w.take_overflow(mut lost) > 0 {
             lost.clear()
