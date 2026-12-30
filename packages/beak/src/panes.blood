@@ -81,8 +81,8 @@ fn Buffer.refresh(mut b: Buffer, mut edits: Edits) needs { repo.Machine } {
     if !is_untitled(b.path) && !is_part(file) {
         if (try repo.read(file)) is .Ok(read) {
             edits.opened(b.path, read.text)
-            b.crlf = std.text.contains(read.text, "\r\n")
-            b.set_locked(read.locked)
+            b.read_disk(read.text, read.locked)
+            return
         }
     }
     // Not on disk, or no more: what is typed from here on is unsaved.
@@ -109,9 +109,25 @@ pub fn Window.open_paths(s: Window) -> Vec<str> {
 /// Brings the open files up to date with the unsaved text and the disk.
 pub fn Window.refresh(mut s: Window) needs { repo.Machine } {
     s.pane.refresh(mut s.edits)
-    for p in mut s.beside { p.refresh(mut s.edits) }
+    for p in mut s.beside {
+        for b in mut p.open {
+            // An external writer could replace the file between two reads.
+            if s.pane.find(b.path) is .Some(i) { b.follow(s.pane.open[i]) }
+            else { b.refresh(mut s.edits) }
+        }
+    }
     s.check_pictures()
     s.mark()
+}
+
+/// Follow the active view's decoded text. It already owns the undo step.
+priv fn Buffer.follow(mut b: Buffer, source: Buffer) {
+    b.crlf = source.crlf
+    if b.locked != source.locked { b.set_locked(source.locked.clone()) }
+    let before = b.edit.rev()
+    b.edit.mirror_from(source.edit, source.id)
+    if b.edit.rev() != before { b.stop_editing() }
+    b.edit.forget_steps()
 }
 
 /// Has the same file on the other side show what was typed in the open one.
@@ -121,11 +137,7 @@ pub fn Window.show_beside(mut s: Window) {
     for p in mut s.beside {
         for o in mut p.open {
             if o.path != b.path { continue }
-            let before = o.edit.rev()
-            o.edit.mirror_from(b.edit, b.id)
-            if o.edit.rev() != before { o.stop_editing() }
-            // The change is already in the active editor's history.
-            o.edit.forget_steps()
+            o.follow(b)
             o.preview = false
         }
     }

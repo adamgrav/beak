@@ -55,6 +55,88 @@ test "undo after mirrored typing can switch sides and redo without undoing the m
     }
 }
 
+test "reopening the other side after a one-line save shares line endings and undo" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-reopen", ["b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "base\r\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.pane.open[0].edit.select(0, 5)
+        s.pane.open[0].edit.insert("one")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "one"
+
+        s.open("b", .None, true, mut tx)
+        s.send_tab("b", left, .Side { right: true }, false, mut tx)
+        let right = s.pane.id
+        assert right != left
+        s.open_in_window("a", .None, true, mut tx)
+        s.use_pane(left)
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("one\r\n")
+        s.refresh()
+        s.use_pane(right)
+        let i = s.pane.active
+        assert s.pane.open[i].edit.text.same("one\n")
+        assert s.pane.open[i].text() == "one\r\n"
+        assert s.pane.open[i].edit.undo()
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .None
+        assert s.pane.open[i].edit.text.same("one")
+        assert s.beside[0].open[0].edit.text.same("one")
+    }
+}
+
+test "reopening the other side after an external edit advances both panes before saving" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-new-disk", ["b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "old\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.open("b", .None, true, mut tx)
+        s.send_tab("b", left, .Side { right: true }, false, mut tx)
+        std.sys.Fs.write_atomic("$root/a", "new\r\n")?
+        s.open_in_window("a", .None, true, mut tx)
+        s.use_pane(left)
+        s.pane.open[0].edit.set_caret(0)
+        s.pane.open[0].edit.insert("!")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "!new\r\n"
+    }
+}
+
+test "reopening the other side of a draft preserves a literal CR before LF" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-literal", ["b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.pane.open[0].edit.set_caret(1)
+        s.pane.open[0].edit.insert("\r")
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        s.open("b", .None, true, mut tx)
+        s.send_tab("b", left, .Side { right: true }, false, mut tx)
+        s.open_in_window("a", .None, true, mut tx)
+        s.refresh()
+        assert s.pane.open[s.pane.active].edit.text.same("a\r\nb\nc")
+        assert s.pane.open[s.pane.active].text() == "a\r\nb\nc"
+        assert s.beside[0].open[0].edit.text.same("a\r\nb\nc")
+    }
+}
+
 test "splitting after an edit and opening a second copy keep the earlier steps" {
     provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
         let root = folder("mirror-before", ["a", "b"])
