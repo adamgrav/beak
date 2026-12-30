@@ -33,6 +33,8 @@ priv struct Item {
     size: Option<(f32, f32)> = .None
     /// When it was last on a page that was laid out.
     used: u64 = 0
+    /// The last layout in which a page requested this item, including a pending picture.
+    layout: u64 = 0
     /// Tells one version of a file from the next.
     stamp: Option<u64> = .None
     revision: u64 = 0
@@ -54,6 +56,7 @@ pub struct Shelf {
     items: Vec<Item> = []
     names: Map<u64, u64> = Map.new()
     clock: u64 = 0
+    layout: u64 = 0
     drawings: u64 = 0
     /// The current preview borrows one uploaded image. Coalesce any
     /// replacements until it closes, without copying the texture.
@@ -129,12 +132,15 @@ fn Shelf.drawing(mut s: Shelf) -> u64 {
     s.drawings
 }
 
+/// Start a pass over every pane of a window. Uploads and layout passes need
+/// not alternate, so only another layout may supersede a pending picture.
+pub fn Shelf.begin_layout(mut s: Shelf) { s.layout += 1 }
+
 /// Says that a page shows this now, and gives its number.
 pub fn Shelf.want(mut s: Shelf, move want: Want, drawing: u64 = 0) -> u64 {
     let name = if drawing == 0 { name_of(want) } else { mix_in(name_of(want), drawing) }
     if s.names.lookup(name) is .Some(i) {
-        s.items[i].used = s.clock
-        if s.items[i].state is .Gone { s.items[i].state = .Wanted }
+        s.keep(i)
         let w = if want is .Sketch { w, .. } { w } else { 0.0 }
         let had = if s.items[i].want is .Sketch { w, .. } { w } else { 0.0 }
         if w != had {
@@ -143,7 +149,7 @@ pub fn Shelf.want(mut s: Shelf, move want: Want, drawing: u64 = 0) -> u64 {
         }
         return i
     }
-    s.items.push(Item { want: move want, state: .Wanted, used: s.clock })
+    s.items.push(Item { want: move want, state: .Wanted, used: s.clock, layout: s.layout })
     let i = s.items.len() - 1
     s.names.insert(name, i)
     i
@@ -226,8 +232,15 @@ pub fn Shelf.want_bytes(mut s: Shelf, bytes: [u8]) -> u64 {
 /// What the pages want and don't have yet, by number.
 pub fn Shelf.wanted(s: Shelf) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..s.items.len() { if s.items[i].state is .Wanted { out.push(i) } }
+    for i in 0..s.items.len() {
+        if s.items[i].layout == s.layout && s.items[i].state is .Wanted { out.push(i) }
+    }
     out
+}
+
+/// Reject replies for superseded layouts before the host reads the file again.
+pub fn Shelf.expects(s: Shelf, i: u64, revision: u64) -> bool {
+    i < s.items.len() && s.items[i].layout == s.layout && s.items[i].revision == revision && s.items[i].state is .Wanted
 }
 
 /// Identifies the file or sketch version that a worker was asked to draw.
@@ -399,6 +412,7 @@ pub fn Shelf.stay(mut s: Shelf, i: u64) -> bool {
 
 /// Says that a picture is on a page that shows, so that it stays.
 fn Shelf.keep(mut s: Shelf, i: u64) {
+    s.items[i].layout = s.layout
     s.items[i].used = s.clock
     if s.items[i].state is .Gone { s.items[i].state = .Wanted }
 }

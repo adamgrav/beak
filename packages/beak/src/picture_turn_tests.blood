@@ -149,3 +149,35 @@ test "a diagram request with unchanged width follows display density and code fa
         assert new.what is .Sketch { w: width, .. } && width == 490.0
     }
 }
+
+test "typing past a diagram does not queue abandoned versions or accept a stale result" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        s.fit()
+        let first = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 360.0 })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        assert old.at == first
+        let last = first
+        for i in 0..240u64 {
+            s.fit()
+            last = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B$i", w: 360.0 })
+        }
+        let _ = s.order(e)
+        let .Ok(latest) = e.orders.try_recv() else { assert false; return }
+        assert latest.at == last && s.ordered.len() == 2
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: old.at, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("old"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(first) is .Waiting
+        assert w.app.windows[0].ordered.len() == 1
+        let _ = e.made.send(Painted.Picture { win: latest.win, epoch: latest.epoch, at: latest.at, revision: latest.revision, pixels: latest.pixels, face: latest.face.clone(), picture: .Err("new"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(last) is .Bad { why } && why == "new"
+        assert w.app.windows[0].ordered.is_empty()
+    }
+}
