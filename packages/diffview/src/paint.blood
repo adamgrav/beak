@@ -20,9 +20,16 @@ pub fn Diff.draw<Msg: std.Storable>(d: Diff, files: [diffs.FileDiff], mut v: ui.
         v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => d.paint_ground(files, mut v, rows, cells) }
         d.draw_code(files, mut v, cells, caret, tints)
         v.col("over", ui.Box { w: .Fill, h: .Fill }) { mut v => d.paint_over(files, mut v, rows, cells) }
-        d.draw_controls(files, mut v, rows, send)
+        d.draw_controls(files, mut v, rows, cells, send)
         v.col("input", ui.Box { w: .Fill, h: .Fill }) { _v => () }
-        v.describe(if d.editing.file is .None { ui.READ_ONLY } else { 0 }, d.spoken(files))
+        if d.editing.file is .Some(file) {
+            v.describe_label(files[file.to_u64()].path())
+            v.describe_textbox()
+            v.describe(0, d.spoken(files))
+        } else {
+            v.describe_label("Diff")
+            v.describe(ui.READ_ONLY, d.spoken(files))
+        }
         v.on_input_masked(editor.text_inputs()) { move ev => if !d.wants(ev) { .Pass } else if d.is_idle(files, ev) { .Take } else { .Send(send(.Input { ev })) } }
         d.draw_views(mut v, rows, stuck is .Some(_), note, body)
         if stuck is .Some(file) {
@@ -151,16 +158,15 @@ priv fn Diff.paint_over<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Ms
         if c.cursor {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.part.x + 1.0, c.y + 1.0, c.part.w - 2.0, line_h - 2.0), fill: ui.Color.clear(), border_w: 1.0, border_color: kit.rgb(ACCENT) })
         }
-        if d.notes && (c.over || c.cursor) && c.at is .Some(_) && c.band.kind != .Tail && !d.edits(c.spot.file) && (d.held is .Nothing || d.held is .Pressed { zone: _ }) {
+        if d.has_plus(c) {
             let (x, y) = (c.part.x + c.part.gutter - 10.0, c.y + (line_h - PLUS) / 2.0)
             kit.fill(mut v, x, y, PLUS, PLUS, kit.rgb(INFO), 4.0)
             kit.icon(mut v, .Plus, x + 2.0, y + 2.0, 12.0, kit.rgb(0xffffff))
         }
     }
     let .Some(over) = d.over.spot else { return }
-    let .Some(block) = d.block_over(over) else { return }
     let .Some(look) = d.look(over.file) else { return }
-    if d.block_spot(over.file, block) is .Some(first) {
+    if d.block_over(files, over) is .Some((chunk, first)) {
         let y = (d.rows.y(first) - d.scroll.y.to_f64()).to_f32()
         if y <= -BLOCK_H || y >= d.h { return }
         let deeds = block_deeds(look.blocks)
@@ -169,7 +175,7 @@ priv fn Diff.paint_over<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Ms
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, BLOCK_H), fill: kit.rgb(kit.BG), radius: 5.0, border_w: 1.0, border_color: kit.rgb(kit.SEPARATOR) })
         for i in 0..deeds.len() {
             let left = x + LINE + i.to_f32() * (BLOCK_W + LINE)
-            let on = d.over.zone == .Block { file: over.file, block, deed: deeds[i] }
+            let on = d.over.zone == .Block { file: over.file, chunk, rev: d.rows.rev, deed: deeds[i] }
             if on { kit.fill(mut v, left, y + 1.0, BLOCK_W, BLOCK_H - 2.0, kit.rgb(kit.SEPARATOR), 4.0) }
             let icon: kit.Icon = match deeds[i] { .Stage => .Plus, .Unstage => .Minus, .Discard => .Undo }
             kit.icon(mut v, icon, left + 4.0, y + 3.0, 14.0, kit.rgb(if on { kit.TEXT } else { kit.FAINT }))
@@ -183,8 +189,14 @@ priv fn open_at<Msg>(mut v: ui.View<Msg>, ix: u64, x: f32, y: f32, h: f32) -> ui
     v.open_row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(std.num.max(y + h, 0.0)), align: .End, pad: ui.Insets { left: x } })
 }
 
+/// The keys of the controls that the rows of a file add, away from headers and change markers.
+priv const BLOCK_CONTROL: u64 = 1u64 << 48
+priv const NOTE_CONTROL: u64 = 2u64 << 48
+priv const WORDS_CONTROL: u64 = 3u64 << 48
+priv const FOLD_CONTROL: u64 = 4u64 << 48
+
 /// What reads the screen finds the controls here. The mouse does not, as `input` lies over them.
-priv fn Diff.draw_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, rows: Vec<Row>, send: |move Event| -> Msg) {
+priv fn Diff.draw_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, rows: Vec<Row>, cells: Vec<Cell>, send: |move Event| -> Msg) {
     v.stack("controls", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if d.single {
             for m in d.walk.marks {
@@ -199,7 +211,66 @@ priv fn Diff.draw_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View
         for r in rows {
             if r.band.kind == .Header { d.header_controls(files, mut v, r.spot.file, r.y, send) }
             if r.band.kind is .Fold { gap } { d.fold_controls(files, mut v, r.spot, gap, r.y, send) }
+            if r.spot.k == 0 && r.band.skip == 0 && r.band.kind is .Pairs | .Gone | .Come {
+                d.block_controls(files, mut v, r, send)
+            }
         }
+        if d.notes { d.note_controls(mut v, cells, send) }
+    }
+}
+
+/// Fully covered rows must not leave live controls behind a sticky header.
+priv fn Diff.covered(d: Diff) -> f32 { if d.sticky() is .Some(_) { HEADER_H } else { 0.0 } }
+
+/// A block can span several chunks and several rows. Its buttons belong to
+/// just the first row and remain available to a reader without a hover.
+priv fn Diff.block_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, r: Row, send: |move Event| -> Msg) {
+    let file = r.spot.file
+    let .Some((chunk, first)) = d.block_over(files, r.spot) else { return }
+    if r.spot != first || r.y + BLOCK_H - 1.0 <= d.covered() || r.y + 1.0 >= d.h { return }
+    let .Some(look) = d.look(file) else { return }
+    let deeds = block_deeds(look.blocks)
+    let x = d.w - HEAD_PAD - block_w(deeds.len())
+    let ix = BLOCK_CONTROL + d.rows.number(first).to_u64() * 4
+    for i in 0..deeds.len() {
+        let left = x + LINE + i.to_f32() * (BLOCK_W + LINE)
+        let key = if deeds[i] == .Unstage { ix + 2 } else { ix + i }
+        let g = open_at(mut v, key, left, r.y + 1.0, BLOCK_H - 2.0)
+        v.row("press", ui.Box { w: ui.Sizing.fixed(BLOCK_W), h: ui.Sizing.fixed(BLOCK_H - 2.0) }) { _v => () }
+        v.on_accessible(send(.Press { on: .Block { file, chunk, rev: d.rows.rev, deed: deeds[i] } }))
+        v.describe_label(block_label(deeds[i]))
+        v.end(move g)
+    }
+}
+
+priv fn block_label(deed: Deed) -> str {
+    match deed {
+        .Stage => "Stage this block"
+        .Unstage => "Unstage this block"
+        .Discard => "Discard this block"
+    }
+}
+
+priv fn Diff.has_plus(d: Diff, c: Cell) -> bool {
+    d.notes && (c.over || c.cursor) && c.at is .Some(_) && c.band.kind != .Tail && !d.edits(c.spot.file) && (d.held is .Nothing || d.held is .Pressed { zone: _ })
+}
+
+/// The buttons for notes that show beside the lines, the same ones the pointer finds.
+priv fn Diff.note_controls<Msg>(d: Diff, mut v: ui.View<Msg>, cells: Vec<Cell>, send: |move Event| -> Msg) {
+    let line_h = d.grid.code.line_h
+    for c in cells {
+        if !d.has_plus(c) { continue }
+        let .Some(at) = c.at else { continue }
+        let x = c.part.x + c.part.gutter - 10.0
+        let y = c.y + (line_h - PLUS) / 2.0
+        if y + PLUS <= d.covered() || y >= d.h { continue }
+        let side: u64 = if at.side == .Old { 0 } else { 1 }
+        let ix = NOTE_CONTROL + d.rows.number(c.spot).to_u64() * 2 + side
+        let g = open_at(mut v, ix, x, y, PLUS)
+        v.row("press", ui.Box { w: ui.Sizing.fixed(PLUS), h: ui.Sizing.fixed(PLUS) }) { _v => () }
+        v.on_accessible(send(.Press { on: .Plus { file: c.spot.file, at, rev: d.rows.rev } }))
+        v.describe_label("Comment on this line")
+        v.end(move g)
     }
 }
 
@@ -207,12 +278,22 @@ priv fn Diff.fold_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View
     let file = s.file
     let hidden = d.hidden(files, file, gap)
     let top = y + if gap == 0 { 0.0 } else { INSET }
-    let ix = 1_000_000 + d.rows.number(s).to_u64() * 2
+    let ix = FOLD_CONTROL + d.rows.number(s).to_u64() * 2
     for (how, from, high) in fold_buttons(gap, files[file.to_u64()].gaps(), hidden) {
+        if top + from + high <= d.covered() || top + from >= d.h { continue }
         let at = open_at(mut v, ix + if from > 0.0 { 1 } else { 0 }, INSET, top + from, high)
         v.row("press", ui.Box { w: ui.Sizing.fixed(FOLD_H), h: ui.Sizing.fixed(high) }) { _v => () }
         v.on_click(send(.Press { on: .Fold { file, gap, how } }))
-        v.describe(0, fold_label(how, hidden))
+        v.describe_label(fold_label(how, hidden))
+        v.end(move at)
+    }
+    let words = hidden_words(hidden)
+    let w = v.measure_text(words, kit.face(13.0))
+    if w > 0.0 && top + FOLD_H > d.covered() && top < d.h {
+        let at = open_at(mut v, WORDS_CONTROL + d.rows.number(s).to_u64(), INSET + FOLD_H + LINE + 8.0, top, FOLD_H)
+        v.row("press", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(FOLD_H) }) { _v => () }
+        v.on_accessible(send(.Press { on: .Words { file, gap } }))
+        v.describe_label(words)
         v.end(move at)
     }
 }
@@ -226,7 +307,8 @@ priv fn Diff.header_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.Vi
         let at = open_at(mut v, file.to_u64() * 100, 0.0, y, HEADER_H)
         v.row("press", ui.Box { w: .Fill, h: ui.Sizing.fixed(HEADER_H) }) { _v => () }
         v.on_click(send(.Press { on: .Header { file } }))
-        v.describe(if folded { 0 } else { ui.EXPANDED }, name)
+        v.describe_label(name)
+        v.describe(if folded { 0 } else { ui.EXPANDED }, "")
         v.end(move at)
     }
     let many = if d.look(file) is .Some(look) { look.buttons.len() } else { 0 }
@@ -236,7 +318,8 @@ priv fn Diff.header_controls<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.Vi
         v.row("press", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(24.0) }) { _v => () }
         v.on_click(send(.Press { on: .Button { file, at: i.to_u32() } }))
         let b = d.looks[file.to_u64()].buttons[i]
-        v.describe(if b.disabled { ui.DISABLED } else if b.on { ui.SELECTED } else { 0 }, b.label)
+        v.describe_label(b.label)
+        v.describe(if b.disabled { ui.DISABLED } else if b.on { ui.SELECTED } else { 0 }, "")
         v.end(move at)
     }
 }
