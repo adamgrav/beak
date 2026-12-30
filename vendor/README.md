@@ -29,6 +29,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `window/core.blood` converts pixel-precise trackpad movement to logical points at the current UI scale. A wheel notch keeps the same logical step.
 - `View.paint_image` paints a rectangle from an uploaded texture inside an open group. It has no separate layout or input target. The encoder and layout checks apply the same placement and clipping. The split diff uses this to tile the diagonal pattern over gaps. If a picture needs the last image slot, the pattern falls back to triangle strips.
 
+- `step.blood` reserves space for both shortcuts and controls in the owner table. A window with more shortcuts than visible rows can still accept input as new controls appear.
 - `View.hotkey_in` lets the app declare a native action on a specific displayed group, such as a modal picture preview. An absent, disabled or occluded group cannot handle the action.
 
 - The splitter role exposes its width, range and increment, decrement and set actions to macOS accessibility clients. The range uses the reserved word in the native node. Adjustments travel through the window input queue and the app checks that the divider is still available before resizing.
