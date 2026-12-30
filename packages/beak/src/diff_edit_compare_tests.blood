@@ -112,3 +112,34 @@ test "inline edit delete undo keeps horizontal scroll and staged and split views
         assert edit_compare_normal(s) == original && edit_compare_beside(s) == original
     }
 }
+
+test "moving focus from an inline editor finishes marked text once and honours a cancellation" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("edit-compare-focus", ["c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let original = "start\nshort\n"
+        std.sys.Fs.write_atomic("$root/c", original)?
+        for cancel in [true, false] {
+            let tx = Tx {}
+            let s = edit_compare_window(root, "start", mut tx)
+            s.show_diff(edit_compare_tab(false), true, mut tx)
+            s.fit()
+            s.toggle_diff_edit(mut tx)
+            s.fit()
+            let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 800.0, 500.0), mods: ui.Mods {}, time_ns: 7 }
+            s.on(.Diff { e: .Input { ev: ev.clone() } }, mut tx)
+            s.changes.d.editing.edit.select(1, 4)
+            s.on(.Diff { e: .Input { ev: ui.InputEvent { kind: .Composing { text: "にほ", caret: 6 }, ..ev } } }, mut tx)
+            assert s.edits.draft("c") is .None
+            if cancel { s.on(.Diff { e: .Input { ev: ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev } } }, mut tx) }
+            s.on(.Diff { e: .Input { ev: ui.InputEvent { kind: .Blur, ..ev } } }, mut tx)
+            s.run_command(.Find, mut tx)
+            if cancel {
+                assert s.changes.files[0].new.text == original && s.edits.draft("c") is .None
+            } else {
+                assert s.edits.draft("c") == .Some("sにほt\nshort\n")
+                assert s.changes.files[0].new.text == "sにほt\nshort\n"
+            }
+        }
+    }
+}

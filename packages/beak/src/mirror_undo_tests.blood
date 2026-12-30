@@ -169,3 +169,58 @@ test "a tab change resets marked text even when the editor element stays put" {
     next.active = true
     assert s.typing.ends(next) && !next.marked
 }
+
+test "input owner is no longer the old editor after a split switch" {
+    let a = Buffer.new(1, "a.rs", "start", .None, false)
+    let b = a.again(2)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+    let focus = s.element(.Editor)
+    s.typing = s.input_owner(focus)
+    s.typing.active = true
+    s.use_pane(2)
+    let now = s.input_owner(focus)
+    assert now.place is .Nowhere && s.typing.ends(now)
+}
+
+test "focus commands finish a preedit in the source or page before opening a field" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for name in ["a.rs", "a.md"] {
+            for op in [Do.Find, .GoToFile, .CommandPalette, .GoToLine, .Replace] {
+                let b = Buffer.new(1, name, "start", .None, false)
+                let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move b] }, edits: Edits { root: "/repo", git: true } }
+                let tx = Tx {}
+                s.edits.opened(name, "start")
+                start_mark(mut s.pane.open[0])
+                s.run_command(op, mut tx)
+                assert s.edits.draft(name) == .Some("sにほt")
+                assert !s.pane.open[0].is_composing()
+                assert s.pane.open[0].edit.undo() && s.pane.open[0].edit.text.same("start")
+            }
+        }
+    }
+}
+
+test "saving leaves marked text out of the file and Undo acts on committed typing" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("marked-save", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let side = s.pane.id
+        s.pane.open[0].edit.set_caret(0)
+        s.pane.open[0].focused = true
+        s.on(.Text { side, e: mirror_undo_text("x", 1) }, mut tx)
+        let mark = ui.InputEvent { kind: .Composing { text: "にほ", caret: 6 }, x: 0.0, y: 0.0,
+            rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 2 }
+        s.on(.Text { side, e: move mark }, mut tx)
+        s.run_command(.Save, mut tx)
+        assert s.pane.open[0].is_composing() && s.edits.draft("a") is .None
+        assert std.sys.Fs.read_text("$root/a")? == "xa"
+        let key: ui.KeyIn = .Char { ch: 'z' }
+        s.on(.Text { side, e: mirror_undo_key(key, ui.Mods { cmd: true }, 3) }, mut tx)
+        assert !s.pane.open[0].is_composing() && s.edits.draft("a") == .Some("a")
+        s.on(.Text { side, e: mirror_undo_key(key, ui.Mods { cmd: true, shift: true }, 4) }, mut tx)
+        assert s.edits.draft("a") is .None && s.pane.open[0].edit.text.same("xa")
+    }
+}

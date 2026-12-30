@@ -95,7 +95,7 @@ priv fn Window.move_edge(mut s: Window, x: f32) {
 }
 
 priv fn Window.on_tree(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) needs { Machine } {
-    if e is .Down { .. } { s.pane.blur() }
+    if e is .Down { .. } { s.finish_preedit(mut tx); s.pane.blur() }
     if s.file_gesture(e, mut tx) { return }
     s.tree_action(move e, mut tx)
 }
@@ -211,14 +211,23 @@ priv fn Window.strip_of(mut s: Window, side: u64, f: |mut Strip|) {
 /// As in the Rust editor, a press or loss of focus finishes the marked text
 /// in its original buffer. A cleared preedit has already been cancelled.
 fn Window.finish_preedit(mut s: Window, mut tx: Tx) needs { Machine } {
+    if !s.changes.d.preedit().is_empty() {
+        let ev = preedit_commit(s.changes.d.preedit().to_owned(), s.now)
+        let out = s.changes.d.handle(s.changes.files, .Input { ev })
+        s.diff_did(move out, mut tx)
+    }
     let i = s.pane.active
     if i >= s.pane.open.len() || !s.pane.open[i].focused || s.pane.open[i].edit.locked { return }
     if !s.pane.open[i].is_composing() { return }
     let text = if s.pane.open[i].is_page() { s.pane.open[i].page.preedit() } else { s.pane.open[i].view.preedit().to_owned() }
-    let e = ui.InputEvent { kind: .Text { text: move text }, composed: true, x: 0.0, y: 0.0,
-        rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: s.now }
+    let e = preedit_commit(move text, s.now)
     if s.pane.open[i].is_page() { s.on_page(e, mut tx) }
     else if s.pane.open[i].handle(e).changed { s.typed(mut tx) }
+}
+
+priv fn preedit_commit(move text: str, now: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Text { text: move text }, composed: true, x: 0.0, y: 0.0,
+        rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: now }
 }
 
 priv fn Window.on_text(mut s: Window, side: u64, move e: ui.InputEvent, mut tx: Tx) needs { Machine } {
@@ -298,7 +307,7 @@ priv fn Buffer.paste_in_page(mut b: Buffer, mut shelf: markdown.Shelf, text: str
 
 priv fn Window.on_terminal(mut s: Window, move event: terminal.Event, mut tx: Tx) needs { Machine, std.sys.Env } {
     if event is .Screen { e } {
-        if e.kind is .Focus { s.pane.blur() }
+        if e.kind is .Focus { s.finish_preedit(mut tx); s.pane.blur() }
         let aside: Vec<str> = if e.mods.cmd { [k.root.clone() for k in s.aside] } else { [] }
         if move s.terminals.follow(e, s.edits.root, s.paths.view_of(), aside) is .Some(link) {
             match move link {
