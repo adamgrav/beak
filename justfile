@@ -11,6 +11,10 @@ review dir="target/review": platform
 platform:
     @scripts/platform.sh
 
+# Compare the menu order, shortcuts and owner routing with a Rust checkout
+compare-commands rust:
+    python3 scripts/compare-commands.py "{{ absolute_path(rust) }}"
+
 # Open a repository in Beak
 run repo=".": platform
     @mkdir -p target/release
