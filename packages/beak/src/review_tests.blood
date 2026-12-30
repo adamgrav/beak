@@ -95,6 +95,75 @@ test "old and new sides map to diff sides" {
     assert note_side(false) == diffs.Side.New
 }
 
+priv fn split_note_event(move kind: ui.InputKind, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+test "review note focus, add and change follow the diff pane across a split" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let change = repo.Change { path: "a", status: .Modified, old: "one\n", new: "two\n" }
+        let tab = DiffTab.of(.None, Side { staged: false, path: "a" })
+        let s = Window {
+            key: 1
+            kin: Kin {}
+            pane: Pane { id: 10 }
+            edits: Edits { root: "fixture", git: true }
+            changes: Changes { tab: .Some(tab.clone()) }
+            reviewed: repo.Reviewed {}
+        }
+        s.pane.open.push(Buffer.diff_tab(1, tab, true))
+        s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: [change.clone()] }
+        s.changes.read([diff_of(change.clone(), change.new)])
+        s.fill_diff()
+        s.changes.facing = .Some(1)
+        s.w = 1000.0
+        s.h = 400.0
+        s.sidebar_open = false
+        s.beside.push(Pane { id: 20 })
+        s.beside[0].open.push(Buffer.new(2, "other.txt", "other\n", .None, true))
+        s.review.notes = [
+            repo.Note { id: 1, path: "a", lines: repo.pair(1, 1), text: "first" }
+            repo.Note { id: 2, path: "a", lines: repo.pair(1, 1), text: "second" }
+        ]
+        s.fit_diff()
+        let tx = Tx {}
+        s.note_press(.Change { id: 1 }, mut tx)
+        s.on(.Field { on: .Note, e: split_note_event(.Focus, 1) }, mut tx)
+        s.on(.Field { on: .Note, e: split_note_event(.Text { text: " typed" }, 2) }, mut tx)
+        let owned = kit.id_of("app/window/all/body/right/main/panes/pane-10/below/changes/diff/views/clip/#1000000/note/note/card/text/field")
+        let other = kit.id_of("app/window/all/body/right/main/panes/pane-20/below/changes/diff/views/clip/#1000000/note/note/card/text/field")
+        assert s.element(.Note) == owned
+        // Switching to the other pane leaves the composer open, owned by the diff pane.
+        s.use_pane(20)
+        assert !s.in_diff() && s.front_diff() is .Some(_)
+        assert s.element(.Note) == owned && s.element(.Note) != other
+        let diff_id = kit.id_of("app/window/all/body/right/main/panes/pane-10/below/changes/diff/input")
+        assert s.element(.Diff) == diff_id && diff_id != kit.id_of("app/window/all/body/right/main/panes/pane-20/below/changes/diff/input")
+        assert s.review.draft is .Some(d) && d.field.text() == "first typed"
+
+        // Adding a note from the menu while the other pane is active keeps that draft.
+        let add = Tx {}
+        s.write_note(diffs.Lines.one(0, diffs.LineRef { side: .New, line: 1 }), mut add)
+        assert add.wishes.any { w => w is .Focus { on: .Note } }
+        assert s.review.notes[0].text == "first typed"
+        assert s.review.draft is .Some(d) && d.note.id != 1 && d.note.id != 2
+        s.on(.Field { on: .Note, e: split_note_event(.Focus, 3) }, mut add)
+        s.on(.Field { on: .Note, e: split_note_event(.Text { text: "fresh" }, 4) }, mut add)
+        assert s.review.draft is .Some(d) && d.field.text() == "fresh"
+
+        // Editing another note saves the open composed note and focuses the new draft.
+        let edit = Tx {}
+        s.note_press(.Change { id: 2 }, mut edit)
+        assert edit.wishes.any { w => w is .Focus { on: .Note } }
+        let new_at = s.review.notes.find_index { n => n.text == "fresh" }
+        assert new_at is .Some(_) && s.review.notes.len() == 3
+        assert s.review.draft is .Some(d) && d.note.id == 2 && d.field.text() == "second"
+        s.on(.Field { on: .Note, e: split_note_event(.Focus, 5) }, mut edit)
+        s.on(.Field { on: .Note, e: split_note_event(.Text { text: " edited" }, 6) }, mut edit)
+        assert s.review.draft is .Some(d) && d.field.page.focused && d.field.text() == "second edited"
+    }
+}
+
 test "a single-file diff retains other files' notes on both sides, through staging and drafts" {
     provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
         let tx = Tx {}
