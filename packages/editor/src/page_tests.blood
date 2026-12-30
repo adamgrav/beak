@@ -244,3 +244,38 @@ test "a composing caret snaps to graphemes" {
     assert p.place(editor.Caret.at(0)).0 == 0.0
     let _ = p.handle(mut e, ui.InputEvent { kind: .Composing { text: "", caret: 0 }, ..ev })
 }
+
+test "a page that missed the change history forgets the old formatting positions" {
+    let e = editor.Edit.new("first\nbody", .Page)
+    let p = page(e, editor.Sheet {
+        base: SMALL, hidden: [editor.Hidden { from: 6, to: 10 }], rooms: [editor.Room { at: 6, h: 40.0 }]
+    }, 40.0, 100.0)
+    for _ in 0u64..2100u64 { e.insert("a") }
+    assert e.since(0) is .None
+    p.keep(e)
+    assert p.sheet.base == SMALL
+    assert p.sheet.hidden.is_empty() && p.sheet.rooms.is_empty()
+    let fresh = page(e, plain(), 40.0, 100.0)
+    assert p.full_h() == fresh.full_h()
+}
+
+test "a native IME commit continues a run of typing even after a preedit clear" {
+    let ev = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 1 }
+    let before = ui.InputEvent { kind: .Text { text: "a" }, ..ev }
+    let mark = ui.InputEvent { kind: .Composing { text: "に", caret: 3 }, ..ev }
+    let clear = ui.InputEvent { kind: .Composing { text: "", caret: 0 }, time_ns: 3, ..ev }
+    let commit = ui.InputEvent { kind: .Text { text: "日" }, composed: true, time_ns: 3, ..ev }
+    let e = editor.Edit.new()
+    let c = editor.Code {}
+    c.fit(e, 400.0, 100.0)
+    for event in [ev.clone(), before.clone(), mark.clone(), clear.clone(), commit.clone()] { let _ = c.handle(mut e, event) }
+    assert e.text.same("a日")
+    assert e.undo() && e.text.same("") && !e.can_undo()
+    assert e.redo() && e.text.same("a日")
+    let text = editor.Edit.new("", .Page)
+    let p = page(text, plain(), 40.0, 100.0)
+    for event in [ev, before, mark, clear, commit] { let _ = p.handle(mut text, event) }
+    assert text.text.same("a日")
+    assert text.undo() && text.text.same("") && !text.can_undo()
+    assert text.redo() && text.text.same("a日")
+}

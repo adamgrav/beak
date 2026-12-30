@@ -92,7 +92,10 @@ fn Diff.paint_code<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, c
     let edited = at.side == .New && d.edits(c.spot.file)
     let line = if edited { (at.line - 1).to_u64() } else { 0 }
     // An input method moves what follows it, until the text is really there.
-    let typed_in = edited && !d.editing.composing.is_empty() && d.editing.edit.text.line_of(d.editing.edit.caret().focus) == line
+    let typed_in = if edited && !d.editing.composing.is_empty() {
+        let e: view editor.Edit = d.editing.edit
+        line >= e.text.line_of(e.caret().from()) && line <= e.text.line_of(e.caret().to())
+    } else { false }
     if word is .Some(w) && !typed_in {
         d.grid.spans(text, w.from.to_u64(), w.to.to_u64(), left, right) { x, wide => kit.fill(mut v, origin + x * code.char_w, c.y + code.line_h * MARK_Y, wide * code.char_w, code.line_h * MARK_H, kit.rgb(on.color()), WORD_RADIUS) }
     }
@@ -112,10 +115,15 @@ fn Diff.paint_code<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, c
     if edited && !typed_in { d.paint_chosen(mut v, c, text, line, origin, left, right) }
     if typed_in {
         let e: view Editing = d.editing
-        let byte = std.num.min(e.edit.caret().focus - e.edit.text.line_start(line), text.len)
-        let whole = "${text[..byte]}${e.composing}${text[byte..]}"
-        d.grid.paint(mut v, whole, origin, c.y, left, right, tints, editor.Shift { at: byte, more: e.composing.len() }) { kind, _at => (ink(kind, c.ground), std.u64.MAX) }
-        kit.fill(mut v, origin + d.grid.column(whole, byte + e.composing_at) * code.char_w, c.y, 1.5, code.line_h, kit.rgb(kit.TEXT))
+        let (whole, lo, hi, has) = editor.composed_line(e.edit, e.composing, line)
+        let more = if has { e.composing.len } else { 0 }
+        if hi > lo {
+            let mapped = editor.shifted_tints(tints, lo, hi, more)
+            d.grid.paint(mut v, whole, origin, c.y, left, right, mapped.view_of(), editor.Shift.none()) { kind, _at => (ink(kind, c.ground), std.u64.MAX) }
+        } else {
+            d.grid.paint(mut v, whole, origin, c.y, left, right, tints, editor.Shift { at: lo, more }) { kind, _at => (ink(kind, c.ground), std.u64.MAX) }
+        }
+        if has { kit.fill(mut v, origin + d.grid.column(whole, lo + e.composing_at) * code.char_w, c.y, 1.5, code.line_h, kit.rgb(kit.TEXT)) }
         return
     }
     let (from, to) = if word is .Some(w) { (w.from.to_u64(), w.to.to_u64()) } else { (std.u64.MAX, std.u64.MAX) }

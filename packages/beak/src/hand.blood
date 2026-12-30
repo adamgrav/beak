@@ -142,6 +142,7 @@ priv fn Window.select_in_strip(mut s: Window, tab: u64, mut tx: Tx) needs { Mach
 }
 
 priv fn Window.on_tabs(mut s: Window, side: u64, move e: TabEvent, mut tx: Tx) needs { Machine } {
+    if e is .Down { .. } | .Activate { .. } | .Close { .. } | .Menu { .. } { s.finish_preedit(mut tx) }
     match move e {
         .Down { tab, x, y, clicks } => {
             s.clear_tab_drag()
@@ -207,9 +208,28 @@ priv fn Window.strip_of(mut s: Window, side: u64, f: |mut Strip|) {
     for p in mut s.beside { if p.id == side { f(mut p.strip) } }
 }
 
+/// As in the Rust editor, a press or loss of focus finishes the marked text
+/// in its original buffer. A cleared preedit has already been cancelled.
+fn Window.finish_preedit(mut s: Window, mut tx: Tx) needs { Machine } {
+    let i = s.pane.active
+    if i >= s.pane.open.len() || !s.pane.open[i].focused || s.pane.open[i].edit.locked { return }
+    if !s.pane.open[i].is_composing() { return }
+    let text = if s.pane.open[i].is_page() { s.pane.open[i].page.preedit() } else { s.pane.open[i].view.preedit().to_owned() }
+    let e = ui.InputEvent { kind: .Text { text: move text }, composed: true, x: 0.0, y: 0.0,
+        rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: s.now }
+    if s.pane.open[i].is_page() { s.on_page(e, mut tx) }
+    else if s.pane.open[i].handle(e).changed { s.typed(mut tx) }
+}
+
 priv fn Window.on_text(mut s: Window, side: u64, move e: ui.InputEvent, mut tx: Tx) needs { Machine } {
+    if e.kind is .Down { .. } || (e.kind is .Blur && s.pane.id == side) || (e.kind is .Focus && s.pane.id != side) {
+        s.finish_preedit(mut tx)
+    }
     if e.kind is .Down { .. } | .Focus { s.use_pane(side) }
     if s.pane.id != side {
+        // Keyboard events queued for an editor that lost focus must not
+        // change its private text behind the active pane's undo history.
+        if e.kind is .Key { .. } | .KeyUp { .. } | .Text { .. } | .Composing { .. } { return }
         // Turning the wheel over the other side leaves this one in use.
         let target: Option<markdown.DiagramTarget> = .None
         for p in mut s.beside {

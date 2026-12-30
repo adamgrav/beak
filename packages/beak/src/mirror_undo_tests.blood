@@ -76,3 +76,96 @@ test "splitting after an edit and opening a second copy keep the earlier steps" 
         assert s.pane.open[s.pane.active].text() == s.beside[0].open[0].text()
     }
 }
+
+priv fn start_mark(mut b: Buffer) {
+    b.focused = true
+    b.edit.select(1, 4)
+    let e = ui.InputEvent { kind: .Composing { text: "にほ", caret: 6 }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 7 }
+    if b.is_page() {
+        let shelf = markdown.Shelf {}
+        b.fit_page(mut shelf, 400.0, 100.0, false)
+        let _ = b.page_event(mut shelf, e)
+        assert b.page.page.is_composing()
+    } else {
+        b.view.fit(b.edit, 400.0, 100.0)
+        let _ = b.view.handle(mut b.edit, e)
+        assert b.view.is_composing()
+    }
+    assert b.edit.text.same("start") && b.edit.range() == (1, 4)
+}
+
+test "a pane change drops the marked text without altering either selection" {
+    let a = Buffer.new(1, "a.rs", "start", .None, false)
+    let b = Buffer.new(2, "b.md", "start", .None, false)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+    start_mark(mut s.pane.open[0])
+    s.use_pane(2)
+    assert !s.beside[0].open[0].view.is_composing()
+    start_mark(mut s.pane.open[0])
+    s.use_pane(1)
+    assert !s.beside[0].open[0].page.page.is_composing()
+    assert s.pane.open[0].edit.range() == (1, 4) && s.pane.open[0].edit.text.same("start")
+    assert s.beside[0].open[0].edit.range() == (1, 4) && s.beside[0].open[0].edit.text.same("start")
+}
+
+test "a refresh keeps marked text only while its underlying selection is valid" {
+    for name in ["a.rs", "a.md"] {
+        let b = Buffer.new(1, name, "start", .None, false)
+        start_mark(mut b)
+        b.set_text("start")
+        assert b.view.is_composing() || b.page.page.is_composing()
+        b.set_text("new")
+        assert !b.view.is_composing() && !b.page.page.is_composing()
+        assert b.edit.text.same("new") && b.edit.undo() && b.edit.text.same("start")
+    }
+}
+
+test "a delayed key for the old pane cannot edit an untracked copy" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let a = Buffer.new(1, "a.rs", "start", .None, false)
+        let b = a.again(2)
+        let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+        let tx = Tx {}
+        s.on(.Text { side: 2, e: mirror_undo_text("a", 9) }, mut tx)
+        assert s.pane.open[0].edit.text.same("start") && s.beside[0].open[0].edit.text.same("start")
+        assert s.edits.draft("a.rs") is .None
+    }
+}
+
+test "a press finishes marked text in its original tab before switching panes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for name in ["a.rs", "b.md"] {
+            let tx = Tx {}
+            let a = Buffer.new(1, name, "start", .None, false)
+            let b = a.again(2)
+            let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+            s.edits.opened(name, "start")
+            start_mark(mut s.pane.open[0])
+            let owner = s.input_owner(s.element(.Editor))
+            assert owner.marked && owner.buffer is .Some((1, _))
+            let e = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 8 }
+            s.on(.Text { side: 2, e }, mut tx)
+            assert s.pane.id == 2 && s.edits.draft(name) == .Some("sにほt")
+            assert s.pane.open[0].edit.text.same("sにほt") && s.beside[0].open[0].edit.text.same("sにほt")
+            assert !s.beside[0].open[0].is_composing()
+            assert s.pane.open[0].edit.undo() && s.pane.open[0].edit.text.same("start")
+        }
+    }
+}
+
+test "a tab change resets marked text even when the editor element stays put" {
+    let a = Buffer.new(1, "a.rs", "start", .None, false)
+    let b = Buffer.new(2, "b.rs", "more", .None, false)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a, move b] }, edits: Edits { root: "/repo", git: true } }
+    start_mark(mut s.pane.open[0])
+    let focus = s.element(.Editor)
+    s.typing = s.input_owner(focus)
+    s.typing.active = true
+    let same = s.input_owner(focus)
+    same.active = true
+    assert !s.typing.ends(same)
+    s.activate(1)
+    let next = s.input_owner(focus)
+    next.active = true
+    assert s.typing.ends(next) && !next.marked
+}
