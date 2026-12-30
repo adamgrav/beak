@@ -1,20 +1,20 @@
 # Beak
 
-A small, native code editor for macOS, built around reading diffs. This branch is Beak written
-again from the ground up in [Blood](https://blood-lang.org), with the looks of the first one and the
-colours and icons of [Pierre](https://pierre.computer)'s Diffs and Trees. It takes no libraries but Blood's
-own and one for syntax colours: the lexers that Rune and Pierre's highlighter use as well, translated
-from WebAssembly to Blood. How it compares with the one in Rust is [measured](docs/measurements.md), and
-what differs is [listed](docs/differences.md).
+A native code editor for macOS, built around reading diffs. This branch is a rewrite of
+Beak in [Blood](https://blood-lang.org), with the colours and icons of
+[Pierre](https://pierre.computer)'s Diffs and Trees. It follows the Rust app through 0.1.11.
+The [manual](docs/manual.md) covers the controls and the [comparison](docs/differences.md)
+lists the remaining differences.
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 
-- **Read changes.** All of them on one page, side by side or unified, while files change on disk. Stage,
-  unstage or discard a file or a few lines, commit, and look through the history.
-- **Leave notes for an agent.** Write notes on lines of the diff, then copy them all as one message with
-  the files, lines and code.
-- **Edit.** Tabs, a split editor, several carets, find and replace in all files, a terminal, and marks for
-  what changed. Unsaved text is still there after you quit, or after a crash up to its last second.
+- **Read changes.** Compare one file or all changes, side by side or unified. Stage, unstage or
+  discard individual lines. Mark a file reviewed and jump to the next one.
+- **Work with Git.** Switch worktrees, compare branches, resolve conflicts, commit and read history.
+- **Leave notes for an agent.** Write notes on diff lines. Copy them as one message with the files,
+  lines and code, or send them to a supported agent in the terminal.
+- **Edit.** Use tabs, split panes, multiple carets, project search and replace, change marks and a
+  terminal. Beak keeps drafts when you quit and writes recovery snapshots while you work.
 - **Write Markdown as it reads.** Tables, checkboxes, pictures and diagrams on one page that you can type
   in, and changes to it shown the same way.
 
@@ -22,9 +22,11 @@ what differs is [listed](docs/differences.md).
 
 ![A Markdown file shown as a page, with a table and a list to tick off](docs/images/markdown.png)
 
-The [manual](docs/manual.md) has all keys and the details, limits included.
+Beak has a dark theme. There are no language servers or extensions.
 
-There are no language servers, extensions or tools for merge conflicts, and only a dark theme.
+The editor, diffs, Markdown, diagrams, SVG and Git integration are written in Blood. Syntax
+colours use lexers translated from WebAssembly to Blood. The app uses the system Git, Apple
+frameworks and the [Blood UI and terminal packages](vendor/README.md).
 
 ## Installing
 

@@ -1,24 +1,49 @@
-# Differences from Beak in Rust
+# Comparing Beak Blood with Rust 0.1.11
 
-It is meant to do and look the same as Beak 0.1.2. These are the places where it doesn't yet.
+The reference is the Rust app at `e6afd7f`. The two builds can run side by side.
+This is a development branch. The version in the Blood release configuration belongs
+to its own channel. It does not identify a Rust release.
 
-- It needs macOS 15, as Blood does. The one in Rust runs on macOS 14.
-- Scrolling a file or a page, startup and memory at rest are worse. [Measurements](measurements.md) has the numbers.
-- The diff has no bar to scroll sideways with. It does scroll sideways.
-- VoiceOver gets less: each part of the window has one description, the small buttons in the diff ("+", stage,
-  discard, unfold) can't be reached one by one, and diagrams have no text of their own.
-- A diagram doesn't light up the line under the pointer. One wider than the page is made smaller first, down
-  to three quarters.
-- A picture shown large can't be pinched on the trackpad, and doesn't glide on after a swipe.
-- SVG files show without the filters for noise, lighting, displacement, tiles and convolution, and without
-  animations, text along a curve and HTML inside. Compressed ones (`.svgz`) don't show.
-- Marks around single words in the diff have square corners.
+## What to try
 
-`packages/mac` changes a few things that Blood 0.0.23 does with a window on macOS, as the app runs. Its
-`ui` is a [changed copy](../vendor), which only draws with less work. The rest of Blood is used as it was released.
+See the [manual](manual.md) for keys and limits.
 
-- Many keys at once, and long texts that are inserted, arrive whole. Blood holds 16 texts and cuts long ones.
-- Quitting leaves the windows to come back. Blood closes each of them.
-- With several windows the app sleeps until something happens. Blood looks sixty times a second.
-- The right and middle buttons of the mouse work, the buttons of the window sit in the bar, and files can be
-  opened from Finder.
+- Open one changed file in a tab and then all changes on one page. Switch between
+  unified and split views, scroll sideways, open folded context and select lines to
+  stage. Look for rounded highlights on changed words.
+- Mark a file reviewed. Leave a note on a line and follow it through a refresh.
+  The terminal only accepts notes for an eligible program in the same worktree.
+- Switch worktrees, return to a draft and resolve a merge. Check the prompts before
+  staging a file with unresolved markers, discarding changes or aborting.
+- Open a Markdown table, edit a cell, move the pointer over a diagram and inspect a
+  picture. The viewer supports pinch zoom, panning and momentum.
+- Use the accessibility inspector on a diff. The file controls, context expanders
+  and line actions have individual names and targets. Diagrams expose a description.
+
+## Differences to keep in mind
+
+- Blood 0.0.26 requires macOS 15 on Apple silicon. The reference app supports
+  macOS 14. Building the Blood branch uses the Apple Swift toolchain for CryptoKit.
+- The app is called **Beak Blood**. Its command is `beak-blood`, its settings live
+  in `~/.config/beak-blood` and its saved windows, drafts and review state live
+  under `~/Library/Application Support/Beak Blood`. It does not import Rust's
+  unsaved state or use Rust's update channel. Both apps can edit the same files on
+  disk. Use a disposable checkout for comparisons.
+- Beak Blood uses the [Blood UI and terminal packages](../vendor/README.md).
+  Core Text shapes the letters. Differences in rasterization, selection geometry
+  and fallback fonts can show up under magnification. Accessibility actions can be
+  inspected programmatically. Spoken order and pronunciation still need a user
+  pass with VoiceOver.
+- The Blood SVG reader displays static SVG and compressed SVG. It can show styled
+  text inside `textPath` and plain text inside `foreignObject`. It does not bend
+  text around a curve, run scripts or lay out arbitrary HTML. Some filter primitives
+  and animation are unsupported. It limits work on cyclic or deeply nested pictures.
+- A dirty buffer, an edited note or a changed file waiting on a Git operation can
+  cause a retry or refusal where the release app would continue. Keep the saved
+  draft and recheck the file before trying again.
+
+## Earlier measurements
+
+The [December 25 measurements](measurements.md) compare earlier builds based on
+Rust 0.1.2 and Blood 0.0.23. They describe a different editor, compiler, UI toolkit
+and display setup. Use them only to interpret that earlier experiment.
