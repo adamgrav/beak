@@ -1,0 +1,344 @@
+/// Make, move and rename files and folders while their tabs have unsaved
+/// edits. Compare the entire directory, not just what the file tree lists.
+namespace beak
+
+priv const TREE_FILES: [str; 10] = [
+    "a.txt", "d/b.txt", "d/e/c.txt", "f/g/h/x.txt", "f/g/h/y.txt",
+    "文档/笔记.md", "d/e/more.txt", "run.log", "skip/deep/z.txt", "skip/deep/er/w.txt"
+]
+priv const TREE_NAMES: [str; 12] = [
+    "a.txt", "c.txt", "b.txt", "d", "e", "new", "new/deep/one", "../out", "", "A.txt", "D", "新/层"
+]
+
+@derive(Copy, Eq, Show)
+priv enum TreeStep {
+    Open(u64, bool), Type, Save, Close, Rename(u64, u64), Move(u64, u64), Duplicate(u64),
+    New(u64, u64, bool), Toggle(u64), Collapse, Written(u64), Removed(u64), Read, Press(Answer)
+}
+
+priv struct TreeModel {
+    s: Window
+    next: u64
+    count: u64 = 0
+    drafts: Vec<(str, str)> = []
+    /// A removal will only be reported on the next read.
+    behind: bool = false
+}
+
+priv fn tree_disk(root: str) -> Vec<(str, Option<str>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Option<str>)> = []
+    let dirs: Vec<str> = [""]
+    while dirs.try_pop() is .Some(dir) {
+        let .Ok(entries) = (try std.sys.Fs.list("$root/$dir")) else { assert false; return [] }
+        for e in entries {
+            if e.name == ".git" { continue }
+            let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind is .Dir {
+                out.push((path.clone(), .None))
+                dirs.push(path)
+            } else {
+                let text = std.sys.Fs.read_text("$root/$path") ?? { assert false; return [] }
+                out.push((path, .Some(text)))
+            }
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn tree_set(mut files: Vec<(str, Option<str>)>, path: str, move text: Option<str>) {
+    if files.find_index({ f => f.0 == path }) is .Some(i) {
+        files[i].1 = text
+        return
+    }
+    files.push((path.clone(), text))
+    let dir = folder_part(path).to_owned()
+    while !dir.is_empty() && !files.any({ f => f.0 == dir }) {
+        files.push((dir.clone(), .None))
+        dir = folder_part(dir).to_owned()
+    }
+}
+
+priv fn tree_tabs(s: Window) -> Vec<str> {
+    let tabs = [b.path.clone() for b in s.pane.open]
+    tabs.sort()
+    tabs
+}
+
+priv fn TreeModel.steps(m: TreeModel, files: Vec<(str, Option<str>)>) -> Vec<TreeStep> {
+    if m.s.asking() is .Some(q) { return [.Press(c.answer) for c in q.choices] }
+    let out: Vec<TreeStep> = [.Collapse]
+    for _ in 0..15 { out.push(.Read) }
+    for i in 0..files.len() {
+        let path = files[i].0
+        if !m.s.explorer.contains(path) && !m.s.is_dir(path) { continue }
+        if files[i].1 is .None {
+            for _ in 0..4 { out.push(.Toggle(i)) }
+        } else {
+            for _ in 0..5 { out.push(.Open(i, true)); out.push(.Open(i, false)) }
+            out.push(.Duplicate(i)); out.push(.Written(i)); out.push(.Removed(i))
+        }
+        let last = name_of(path)
+        for n in 0..TREE_NAMES.len() {
+            let name = TREE_NAMES[n]
+            if n == 9 || n == 10 {
+                if std.text.lower(last) != std.text.lower(name) { continue }
+            }
+            // Avoid turning a tracked file into a folder Git still lists as a file.
+            if files[i].1 is .None && name.ends_with(".txt") { continue }
+            out.push(.Rename(i, n))
+        }
+        for j in 0..files.len() {
+            if files[j].1 is .None && m.s.is_dir(files[j].0) { out.push(.Move(i, j)) }
+        }
+        out.push(.Move(i, files.len()))
+        for n in [0u64, 3, 5, 6, 11] { out.push(.New(i, n, n % 2 == 1)) }
+    }
+    if m.s.pane.current() is .Some(_) {
+        for _ in 0..40 { out.push(.Type) }
+        for _ in 0..12 { out.push(.Save) }
+        for _ in 0..6 { out.push(.Close) }
+    }
+    out
+}
+
+/// Map the expected paths independently of the editor's move code.
+priv fn tree_after(path: str, old: str, new: str) -> str {
+    if path == old { return new.clone() }
+    if path.starts_with("$old/") { return "$new${path[old.len..]}" }
+    path.clone()
+}
+
+priv fn TreeModel.moved(mut m: TreeModel, mut expected: Vec<(str, Option<str>)>, move tabs: Vec<str>, old: str, new: str) -> Option<str> {
+    if m.s.edits.ask is .None && old != new {
+        if new.is_empty() || new.contains("../") { return .Some("invalid name accepted for $old") }
+        for entry in mut expected { entry.0 = tree_after(entry.0, old, new) }
+        let dir = folder_part(new).to_owned()
+        if !dir.is_empty() { tree_set(mut expected, dir, .None) }
+        for d in mut m.drafts { d.0 = tree_after(d.0, old, new) }
+        for p in mut tabs { p = tree_after(p, old, new) }
+        tabs.sort()
+        tabs.dedup()
+    }
+    let now = tree_tabs(m.s)
+    if tabs != now { return .Some("tabs $now after moving $old to $new, expected $tabs") }
+    .None
+}
+
+priv fn tree_expand(mut s: Window, tx: Tx) needs { std.sys.Fs } {
+    for w in tx.wishes {
+        if w is .Ask { question: .Expand { root, folders, open, serial } } {
+            let stop = repo.Stop.new()
+            let paths = repo.browse(root, folders, open, stop)
+            stop.release()
+            let replies = Tx {}
+            s.saw_ignored(serial, move paths, mut replies)
+        }
+    }
+}
+
+priv fn TreeModel.read(mut m: TreeModel, worker: repo.Worker<Diff>, mut tx: Tx) needs { Ground } {
+    let _ = worker.deliver()
+    while worker.answer() is .Some(a) { m.s.answered(a.clone(), mut tx) }
+    m.behind = false
+}
+
+priv fn TreeModel.check(mut m: TreeModel, move expected: Vec<(str, Option<str>)>, fresh: bool) -> Option<str> needs { std.sys.Fs } {
+    expected.sort_by { a, b => a.0.cmp(b.0) }
+    let actual = tree_disk(m.s.edits.root)
+    if actual != expected { return .Some("disk $actual, expected $expected") }
+    let s = m.s
+    let dirty = [(p.path.clone(), p.text.clone()) for p in s.edits.drafts()]
+    dirty.sort_by { a, b => a.0.cmp(b.0) }
+    m.drafts.sort_by { a, b => a.0.cmp(b.0) }
+    if dirty != m.drafts { return .Some("drafts $dirty, expected ${m.drafts}") }
+    for (path, text) in m.drafts {
+        let .Some(i) = s.pane.find(path) else { return .Some("lost the tab of $path") }
+        if s.pane.open[i].text() != text { return .Some("the draft in $path changed") }
+    }
+    let tabs = tree_tabs(s)
+    if tabs.len() > 0 && s.pane.active >= tabs.len() { return .Some("no active tab") }
+    if tabs.len() > 1 { for i in 1..tabs.len() { if tabs[i] == tabs[i - 1] { return .Some("duplicate tab ${tabs[i]}") } } }
+    if m.behind { return .None }
+    for (path, text) in actual {
+        let inside = s.ignored.is_inside(path)
+        if text is .Some(_) && !inside && !s.explorer.contains(path) { return .Some("file $path missing from tree") }
+        if !fresh { continue }
+        if text is .None && !inside && !s.is_dir(path) { return .Some("folder $path missing from tree") }
+        let ignored = path.ends_with(".log") || path.split("/").contains("skip")
+        if s.ignored.holds(path) != ignored { return .Some("wrong ignored state for $path") }
+        if inside && s.explorer.is_open(folder_part(path)) && !s.explorer.contains(path) && !s.is_dir(path) {
+            return .Some("cannot see $path in expanded folder")
+        }
+    }
+    for paths in [s.paths.clone(), s.ignored.outer.files.clone(), s.ignored.inside.files.clone()] {
+        for p in paths { if !actual.any({ e => e.0 == p }) { return .Some("old file $p in tree") } }
+    }
+    if fresh {
+        for p in s.folders { if !actual.any({ e => e.0 == p }) { return .Some("old folder $p in tree") } }
+    }
+    layout_check(s)
+}
+
+priv fn TreeModel.act(mut m: TreeModel, worker: repo.Worker<Diff>, step: TreeStep, move expected: Vec<(str, Option<str>)>) -> Option<str> needs { Ground } {
+    let tx = Tx { next: m.next }
+    let root = m.s.edits.root.clone()
+    let fresh = false
+    match step {
+        .Read => { m.read(worker, mut tx); fresh = true }
+        .Toggle(i) => {
+            let path = expected[i].0.clone()
+            let open = !m.s.explorer.is_open(path)
+            m.s.explorer.set_open(path, open)
+            m.s.look_ignored(mut tx)
+        }
+        .Collapse => m.s.collapse_folders(mut tx)
+        .Open(i, keep) => {
+            let path = expected[i].0.clone()
+            m.s.open(path, .None, keep, mut tx)
+            if !m.s.has(path) { return .Some("$path did not open") }
+        }
+        .Type => {
+            let at = m.s.pane.active
+            let path = m.s.pane.open[at].path.clone()
+            let text = m.s.pane.open[at].text()
+            m.count += 1
+            let more = "<${m.count}>"
+            m.s.pane.open[at].edit.set_caret(text.len)
+            m.s.pane.open[at].edit.insert(more)
+            m.s.typed(mut tx)
+            m.drafts.retain { d => d.0 != path }
+            m.drafts.push((path, "$text$more"))
+        }
+        .Written(i) => {
+            m.count += 1
+            let path = expected[i].0.clone()
+            let text = "written ${m.count}\n"
+            assert (try std.sys.Fs.write_atomic("$root/$path", text)) is .Ok(_)
+            expected[i].1 = .Some(text)
+            m.s.refresh()
+        }
+        .Removed(i) => {
+            let path = expected[i].0.clone()
+            assert (try std.sys.Fs.remove("$root/$path")) is .Ok(_)
+            let _ = expected.try_remove(i)
+            m.behind = true
+        }
+        .Close => {
+            let path = m.s.pane.path() ?? return .Some("no tab to close")
+            let dirty = m.drafts.any { d => d.0 == path }
+            m.s.close_tab(path, mut tx)
+            if dirty {
+                if !(m.s.edits.ask is .Some(.Unsaved { paths, then: .Close { .. } }) && paths == [path.clone()]) {
+                    return .Some("no question about closing $path")
+                }
+            } else if m.s.has(path) { return .Some("did not close $path") }
+        }
+        .Save | .Press(_) => {
+            let answer: Answer = match step { .Press(a) => a, _ => .Save }
+            let paths: Vec<str> = match m.s.edits.ask {
+                .Some(.Unsaved { paths, .. }) => paths.clone()
+                .Some(.Changed { paths, .. }) => paths.clone()
+                _ => if step is .Save { [m.s.pane.path() ?? ""] } else { [] }
+            }
+            let ask: Vec<str> = []
+            for p in paths {
+                let .Some(i) = m.drafts.find_index({ d => d.0 == p }) else { continue }
+                if answer is .Save | .Overwrite {
+                    let same = expected.any { e => e.0 == p && e.1 == .Some((m.s.edits.disk(p) ?? "").to_owned()) }
+                    if answer is .Save && !same { ask.push(p.clone()); continue }
+                    tree_set(mut expected, p, .Some(m.drafts[i].1.clone()))
+                } else if !(answer is .Discard | .DiscardMine) { continue }
+                let _ = m.drafts.try_remove(i)
+            }
+            if step is .Save { m.s.save_current(mut tx) } else { m.s.answer(answer, mut tx) }
+            if !ask.is_empty() && !(m.s.edits.ask is .Some(.Changed { paths, .. }) && ask == paths) {
+                return .Some("did not ask before overwriting $ask")
+            }
+        }
+        .Rename(i, n) => {
+            let old = expected[i].0.clone()
+            let name = TREE_NAMES[n]
+            let new = if name.is_empty() { old.clone() } else { whole(folder_part(old), name) }
+            let tabs = tree_tabs(m.s)
+            m.s.named(old, name, mut tx)
+            if m.moved(mut expected, tabs, old, new) is .Some(why) { return .Some(why) }
+        }
+        .Move(i, to) => {
+            let old = expected[i].0.clone()
+            let dir = if to == expected.len() { "" } else { expected[to].0.clone() }
+            let new = if dir == old || dir.starts_with("$old/") { old.clone() } else { whole(dir, name_of(old).to_owned()) }
+            let tabs = tree_tabs(m.s)
+            m.s.move_into(old, dir, mut tx)
+            if m.moved(mut expected, tabs, old, new) is .Some(why) { return .Some(why) }
+        }
+        .New(i, n, folder) => {
+            let dir = m.s.folder_of(expected[i].0)
+            m.s.name_file(dir, "", folder)
+            let .Some(naming) = std.mem.take(mut m.s.naming) else { return .Some("could not start naming in $dir") }
+            let name = TREE_NAMES[n]
+            let path = whole(dir, name)
+            m.s.named(naming.id, name, mut tx, folder)
+            if m.s.edits.ask is .None {
+                tree_set(mut expected, path, if folder { .None } else { .Some("") })
+                if !folder && !m.s.has(path) { return .Some("new file $path did not open") }
+            }
+        }
+        .Duplicate(i) => {
+            let path = expected[i].0.clone()
+            let bytes = expected[i].1.clone()
+            m.s.on_deed(.Duplicate, path, mut tx)
+            if m.s.edits.ask is .None {
+                let new = m.s.pane.path() ?? return .Some("duplicate did not open")
+                if expected.any({ e => e.0 == new }) || folder_part(path) != folder_part(new) { return .Some("duplicate of $path opened $new") }
+                tree_set(mut expected, new, bytes)
+            }
+        }
+    }
+    tree_expand(mut m.s, tx)
+    m.next = tx.next
+    m.s.fit()
+    m.check(move expected, fresh)
+}
+
+priv fn tree_walk(base: str, seed: u64) needs { Ground, std.sys.Stdio } {
+    let root = "$base/repo"
+    assert (try std.sys.Fs.make_dir_all(root)) is .Ok(_)
+    for path in TREE_FILES {
+        let file = "$root/$path"
+        assert (try std.sys.Fs.make_dir_all(folder_part(file))) is .Ok(_)
+        assert (try std.sys.Fs.write_atomic(file, "$path\n")) is .Ok(_)
+    }
+    assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+    assert (try std.sys.Fs.write_atomic("$root/.git/info/exclude", "*.log\nskip/\n")) is .Ok(_)
+    assert git_says(root, ["add", "-A"]) is .Some(_)
+    assert git_says(root, ["commit", "-qm", "start"]) is .Some(_)
+    let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+    defer wake.close()
+    let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+    defer worker.close()
+    let tx = Tx {}
+    let s = Window.load(1, .Some(root.clone()), mut tx)
+    assert s.edits.root == root
+    s.w = 900.0
+    s.h = 600.0
+    let m = TreeModel { s, next: tx.next }
+    let tape = std.tape.fresh(seed)
+    let steps: Vec<TreeStep> = []
+    for i in 0..31 {
+        let disk = tree_disk(root)
+        let choices = m.steps(disk)
+        let step = if i == 0 { TreeStep.Read } else { choices[tape.pick(choices.len())] }
+        steps.push(step)
+        if m.act(worker, step, move disk) is .Some(why) {
+            std.sys.Stdio.eprintln("tree seed $seed after $steps: $why")
+            assert false
+        }
+    }
+}
+
+test "file tree changes preserve tabs, drafts and unrelated entries" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        in_scratch("tree-$seed") { base => tree_walk(base, seed) }
+    }
+}
