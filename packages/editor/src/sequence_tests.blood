@@ -372,3 +372,77 @@ test "mirrored editor stays identical to a whole replacement across unequal piec
         assert mirrored.caret().is_same(whole.caret())
     }
 }
+
+test "revision based mirrors agree with full comparisons through edits, undo, refresh and peer changes" {
+    let rng = std.rand.seeded(320419)
+    let seed = "a".repeat(9000)
+    seed.push("\n")
+    seed.push("éê😀🍐漢字a\n".repeat(2400))
+    let a = editor.Edit.new(seed)
+    let b = editor.Edit.new(seed)
+    let fast = a.another(15)
+    let full = editor.Edit.new(seed)
+    let bits: [str; 11] = ["", "aa", "a", "😀", "😀\n", "e\u{301}", "✏", "\r", "\n", "漢字", "êé"]
+    for i in 0u64..768 {
+        let switched = i % 23 < 4
+        if i % 17 == 0 {
+            // A local edit (e.g. disk refresh) breaks the equality proof.
+            let at = fast.text.floor(rng.below(fast.text.len() + 1))
+            fast.set_caret(at)
+            full.set_caret(at)
+            fast.insert("alien")
+            full.insert("alien")
+        }
+        let start = fast.text.floor(rng.below(fast.text.len() + 1))
+        let stop = fast.text.floor(rng.below(fast.text.len() + 1))
+        fast.select(start, stop)
+        full.select(start, stop)
+        for _ in 0..(1 + rng.below(4)) {
+            let mode = rng.below(11)
+            if mode == 0 { let _ = a.undo() }
+            else if mode == 1 { let _ = a.redo() }
+            else {
+                let x = a.text.floor(rng.below(a.text.len() + 1))
+                let y = a.text.floor(std.num.min(a.text.len(), x + rng.below(11)))
+                a.select(x, y)
+                a.insert(bits[rng.below(bits.len())])
+            }
+            if switched { b.set_caret(3); b.insert("a") }
+        }
+        if switched {
+            fast.mirror_from(b, 23)
+            full.mirror(b.text)
+            assert fast.text.same(b.text.all())
+        } else {
+            fast.mirror_from(a, 15)
+            full.mirror(a.text)
+            assert fast.text.same(a.text.all())
+        }
+        assert fast.caret().is_same(full.caret()) && fast.rev() == full.rev()
+        assert fast.text.same(full.text.all())
+    }
+    // A long gap without a mirror overflows the delta log.
+    fast.mirror_from(a, 15)
+    full.mirror(a.text)
+    for _ in 0..2200 { a.insert("a") }
+    fast.mirror_from(a, 15)
+    full.mirror(a.text)
+    assert fast.text.same(a.text.all()) && fast.caret().is_same(full.caret())
+}
+
+test "revision based mirrors prefer a common prefix when an edit may slide to the end" {
+    for repeat in ["a", "é", "漢", "😀", "\n"] {
+        let a = editor.Edit.new(repeat.repeat(4100))
+        let b = a.another(4)
+        b.select(repeat.len, 100 * repeat.len)
+        a.set_caret(0)
+        a.insert(repeat)
+        b.mirror_from(a, 4)
+        assert b.text.same(a.text.all())
+        assert b.range() == (repeat.len, 100 * repeat.len)
+        assert a.undo()
+        b.mirror_from(a, 4)
+        assert b.text.same(a.text.all())
+        assert b.range() == (repeat.len, 100 * repeat.len)
+    }
+}
