@@ -5,6 +5,8 @@ namespace beak
 /// A picture to be made for a window.
 struct Order {
     win: u32
+    epoch: u64
+    revision: u64
     /// Its number on the window's shelf.
     at: u64
     what: Motif
@@ -33,8 +35,9 @@ priv struct MadePicture {
 enum Painted {
     Picture {
         win: u32
+        epoch: u64
         at: u64
-        w: f32
+        revision: u64
         pixels: f32
         face: str
         picture: Result<markdown.Raster, str>
@@ -42,6 +45,7 @@ enum Painted {
     }
     Hover {
         win: u32
+        epoch: u64
         at: u64
         generation: u64
         edge: u64
@@ -71,20 +75,19 @@ pub fn Easel.release(move e: Easel) {
 /// Makes pictures until the easel is closed.
 fn paint_pictures(orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) needs { std.sys.Fs, repo.WakePipe, vector.CoreText } {
     while (try orders.recv()) is .Ok(o) {
-        let Order { win, at, what, pixels, face } = move o
+        let Order { win, epoch, at, revision, what, pixels, face } = move o
         let painted: Painted = match move what {
             .Hover { scene, width, generation, edge, serial } => {
                 let drawing = diagrams.rerender_prepared(scene, diagrams.Look.beak(), face, width, pixels, .Some(edge))
                 let raster = markdown.Raster { w: drawing.w, h: drawing.h, rgba: std.mem.take(mut drawing.pixels), shown_w: drawing.size.w, shown_h: drawing.size.h }
-                Painted.Hover { win, at, generation, edge, serial, raster, scene }
+                Painted.Hover { win, epoch, at, generation, edge, serial, raster, scene }
             },
             other => {
-                let w = if other is .Sketch { w, .. } { w } else { 0.0 }
                 let (picture, scene): (Result<markdown.Raster, str>, Option<diagrams.Scene>) = match paint(other, pixels, face.clone()) {
                     .Ok(m) => { let MadePicture { raster, scene } = move m; (.Ok(raster), scene) },
                     .Err(e) => (.Err(e), .None),
                 }
-                Painted.Picture { win, at, w, pixels, face, picture, scene }
+                Painted.Picture { win, epoch, at, revision, pixels, face, picture, scene }
             },
         }
         let _ = made.send(move painted)
@@ -142,13 +145,13 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
     let any = false
     let begun = std.sys.Clock.now()
     for at in s.shelf.wanted() {
+        let revision = s.shelf.revision(at)
+        if s.ordered.any({ o => o == (at, revision) }) { continue }
         let what: Motif = match s.shelf.what(at) {
             .Sketch { sketch, source, w } => .Sketch { sketch, source: source.clone(), w }
             .File { path } => .File { path: "${whole(s.edits.root, path.clone())}" }
         }
         if s.shelf.is_bytes(at) { what = match s.bytes_of(at) { .Some(bytes) => .Bytes { bytes }, .None => continue } }
-        let w = if what is .Sketch { w, .. } { w } else { 0.0 }
-        if s.ordered.any({ o => o.0 == at && o.1 == w }) { continue }
         // How long a drawing takes doesn't follow from its size.
         let small = match what {
             .File { path } => !path.ends_with(".svg") && !path.ends_with(".svgz") && match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(f) => f.len <= SMALL, .Err(_) => true }
@@ -163,13 +166,13 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
             any = true
             continue
         }
-        s.ordered.push((at, w))
-        let _ = e.orders.send(Order { win: s.key, at, what, pixels: s.pixels, face: s.code_face.clone() })
+        s.ordered.push((at, revision))
+        let _ = e.orders.send(Order { win: s.key, epoch: s.picture_epoch, at, revision, what, pixels: s.pixels, face: s.code_face.clone() })
     }
     // Hover work is coalesced here: one edge is on the easel, and only the latest edge is next.
     if move s.diagram_hover.next_order() is .Some(h) {
         let HoverOrder { item, generation, edge, serial, scene, width, pixels, face } = move h
-        let _ = e.orders.send(Order { win: s.key, at: item, pixels, face, what: .Hover { scene, width, generation, edge, serial } })
+        let _ = e.orders.send(Order { win: s.key, epoch: s.picture_epoch, at: item, revision: 0, pixels, face, what: .Hover { scene, width, generation, edge, serial } })
     }
     if any || !s.ordered.is_empty() { s.check_pictures() }
     any
@@ -184,26 +187,26 @@ pub fn Window.check_pictures(mut s: Window) needs { std.sys.Fs } {
 /// Takes in the pictures that are done.
 fn World.take_pictures(mut w: World, e: Easel) {
     while e.made.try_recv() is .Ok(m) {
-        let win = match m { .Picture { win, .. } | .Hover { win, .. } => win }
+        let (win, epoch) = match m { .Picture { win, epoch, .. } | .Hover { win, epoch, .. } => (win, epoch) }
         let .Some(i) = w.app.at(win) else { continue }
+        // Reject old completions before looking up their slots. The new
+        // folder can have no shelf at all, or the same numbers for different pictures.
+        if w.app.windows[i].picture_epoch != epoch { continue }
         w.app.windows[i].take_picture(move m)
     }
 }
 
 priv fn Window.take_picture(mut s: Window, move m: Painted) {
     match move m {
-        .Picture { at, w, pixels, face, picture, scene, .. } => {
-            s.ordered.retain { o => !(o.0 == at && o.1 == w) }
-            // It may be wanted in another size by now.
-            let wanted_w = if s.shelf.what(at) is .Sketch { w: sketch_w, .. } { sketch_w } else { 0.0 }
-            if wanted_w == w {
-                let mermaid = s.shelf.what(at) is .Sketch { sketch: .Mermaid, .. }
-                if mermaid {
-                    let card = if picture is .Ok(raster) { raster.shown_w } else { w }
-                    let _ = s.diagram_hover.set_base(mut s.shelf, at, card, pixels, face, scene)
-                }
-                s.shelf.put(at, move picture)
+        .Picture { at, revision, pixels, face, picture, scene, .. } => {
+            let .Some(i) = s.ordered.find_index({ o => o == (at, revision) }) else { return }
+            let _ = s.ordered.try_remove(i)
+            if s.shelf.revision(at) != revision { return }
+            if s.shelf.what(at) is .Sketch { sketch: .Mermaid, w, .. } {
+                let card = if picture is .Ok(raster) { raster.shown_w } else { w }
+                let _ = s.diagram_hover.set_base(mut s.shelf, at, card, pixels, face, scene)
             }
+            s.shelf.put(at, move picture)
         },
         .Hover { at, generation, edge, serial, raster, scene, .. } => {
             let _ = s.diagram_hover.take_hover(mut s.shelf, at, generation, edge, serial, move raster, move scene)

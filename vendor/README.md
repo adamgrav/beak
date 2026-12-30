@@ -25,6 +25,9 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `View.on_accessible` binds a screen reader press independently of pointer and keyboard focus. Scoped views and memoized rows rebase their message offsets. The displayed binding stores the original target so revocation, unmounting and disabling take effect before the next draw. Hidden and occluded elements cannot send a press.
 - `View.describe_textbox` exposes a custom editor with a bounded spoken value. The editor keeps ownership of input, selection ranges and its cursor. The macOS adapter also recognizes radio buttons and images, distinguishes control names from values and clears retired accessibility elements.
 
+- `window/core.blood` converts pixel-precise trackpad movement to logical points at the current UI scale. A wheel notch keeps the same logical step.
+- `View.paint_image` paints a rectangle from an uploaded texture inside an open group. It has no separate layout or input target. The encoder and layout checks apply the same placement and clipping. The split diff uses this to tile the diagonal pattern over gaps. If a picture needs the last image slot, the pattern falls back to triangle strips.
+
 ## Checking the changes
 
 Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.26 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.

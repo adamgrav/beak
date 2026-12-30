@@ -32,7 +32,8 @@ priv struct Item {
     /// When it was last on a page that was laid out.
     used: u64 = 0
     /// Tells one version of a file from the next.
-    stamp: u64 = 0
+    stamp: Option<u64> = .None
+    revision: u64 = 0
     /// The picture that shows until the new one is there.
     old: Option<(ui.ImageId, u64)> = .None
     /// What a screen reader says about the picture, from the host that made it.
@@ -135,6 +136,7 @@ pub fn Shelf.want(mut s: Shelf, move want: Want) -> u64 {
 
 /// Has a picture made once more. The old one shows until then.
 priv fn Shelf.again(mut s: Shelf, i: u64) {
+    s.items[i].revision += 1
     if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
     s.items[i].over = .None
     s.items[i].state = .Wanted
@@ -175,10 +177,14 @@ pub fn Shelf.wanted(s: Shelf) -> Vec<u64> {
     out
 }
 
+/// Identifies the file or sketch version that a worker was asked to draw.
+pub fn Shelf.revision(s: Shelf, i: u64) -> u64 { s.items[i].revision }
+
 pub fn Shelf.what(s: Shelf, i: u64) -> view Want { s.items[i].want }
 
 /// Puts a picture there, or says why there is none.
 pub fn Shelf.put(mut s: Shelf, i: u64, move made: Result<Raster, str>) {
+    if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
     s.items[i].over = .None
     match move made {
         .Ok(r) => {
@@ -219,25 +225,65 @@ pub fn Shelf.work(mut s: Shelf, file: |str| -> Option<Vec<u8>>, draw: |Sketch, s
 pub fn Shelf.check(mut s: Shelf, stamp: |str| -> u64) {
     for i in 0..s.items.len() {
         let now = if s.items[i].want is .File { path } { if path.starts_with("bytes:") { 0 } else { stamp(path) } } else { 0 }
-        if now == s.items[i].stamp { continue }
-        let first = s.items[i].stamp == 0
-        s.items[i].stamp = now
-        if !first || s.items[i].state is .Bad { .. } { s.again(i) }
+        if s.items[i].stamp == .Some(now) { continue }
+        let first = s.items[i].stamp is .None
+        s.items[i].stamp = .Some(now)
+        if s.items[i].state is .Gone { continue }
+        if !first || (now != 0 && s.items[i].state is .Bad { .. }) { s.again(i) }
     }
 }
 
-/// Hands new pictures to the window that shows them, and takes back those that haven't been used
-/// for longest if there are too many. To be called after `work`, with the window that draws the
-/// pages. Says whether anything has to be drawn again.
+priv fn Shelf.oldest(s: Shelf) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for i in 0..s.items.len() {
+        if s.items[i].used + 1 >= s.clock || !(s.items[i].state is .Hung { .. }) { continue }
+        if oldest is .Some(j) && s.items[j].used <= s.items[i].used { continue }
+        oldest = .Some(i)
+    }
+    oldest
+}
+
+priv fn Shelf.evict(mut s: Shelf, mut window: ui.Window) -> u64 needs { ui.WindowHost } {
+    let .Some(i) = s.oldest() else { return 0 }
+    let .Hung { id, bytes } = s.items[i].state else { return 0 }
+    window.release_image(id)
+    s.items[i].over = .None
+    s.items[i].state = .Gone
+    bytes
+}
+
+/// Hands new pictures to the window and takes back the least recently seen
+/// pictures when either its image slots or our byte budget run out.
 pub fn Shelf.hang(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let spare = ui.ImageId.none()
+    s.hang_with_spare(mut window, mut spare)
+}
+
+/// An optional decoration may lend its slot to a picture when all are in use.
+/// Clear the caller's handle as soon as the decoration leaves the window.
+pub fn Shelf.hang_with_spare(mut s: Shelf, mut window: ui.Window, mut spare: ui.ImageId) -> bool needs { ui.WindowHost } {
     let any = false
-    let full: u64 = 0
     s.clock += 1
     for i in 0..s.items.len() {
         if s.items[i].state is .Made { .. } {
             let was = std.mem.replace(mut s.items[i].state, .Gone)
             if move was is .Made { raster } {
-                let id = window.upload_image(raster.rgba, raster.w.to_u64(), raster.h.to_u64())
+                let w = raster.w.to_u64()
+                let h = raster.h.to_u64()
+                let old = if s.items[i].old is .Some((id, _)) { id } else { ui.ImageId.none() }
+                let id = window.replace_image(old, raster.rgba, w, h)
+                if !id.is_none() {
+                    s.items[i].old = .None
+                } else if old.is_none() {
+                    // One retry per picture. An invalid or oversized upload
+                    // must not flush the rest of the cache.
+                    if s.evict(mut window) > 0 {
+                        id = window.upload_image(raster.rgba, w, h)
+                    } else if !spare.is_none() {
+                        id = window.replace_image(spare, raster.rgba, w, h)
+                        if !id.is_none() { spare = ui.ImageId.none() }
+                    }
+                }
                 s.items[i].state = if id.is_none() { .Bad { why: "The window has no room for this picture." } } else { .Hung { id, bytes: raster.rgba.len() } }
             }
             any = true
@@ -246,25 +292,30 @@ pub fn Shelf.hang(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.Window
             window.release_image(id)
             s.items[i].old = .None
         }
-        if s.items[i].state is .Hung { bytes, .. } { full += bytes }
+    }
+    let full: u64 = 0
+    for item in s.items {
+        if item.state is .Hung { bytes, .. } { full += bytes }
+        if item.old is .Some((_, bytes)) { full += bytes }
     }
     while full > ROOM {
-        let oldest: Option<u64> = .None
-        for i in 0..s.items.len() {
-            if !(s.items[i].state is .Hung { .. }) || s.items[i].used + 1 >= s.clock { continue }
-            if oldest is .Some(j) && s.items[j].used <= s.items[i].used { continue }
-            oldest = .Some(i)
-        }
-        let .Some(i) = oldest else { break }
-        if s.items[i].state is .Hung { id, bytes } {
-            window.release_image(id)
-            full -= bytes
-        }
-        s.items[i].over = .None
-        s.items[i].state = .Gone
+        let dropped = s.evict(mut window)
+        if dropped == 0 { break }
+        full -= dropped
+        any = true
     }
     if any { s.rev += 1 }
     any
+}
+
+/// Transfer all owned images to the window's release queue. Hover images
+/// belong to the host and must only be released there.
+pub fn Shelf.retire(mut s: Shelf, mut ids: Vec<ui.ImageId>) {
+    for item in s.items {
+        if item.state is .Hung { id, .. } { ids.push(id) }
+        if item.old is .Some((id, _)) { ids.push(id) }
+    }
+    s.fall()
 }
 
 /// Forgets what the window had, which is closed.

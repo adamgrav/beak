@@ -1,0 +1,66 @@
+/// Picture workers outlive a folder change in the same native window.
+namespace beak
+
+test "a late picture cannot occupy a slot reused by another folder" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let root = folder("picture-turn", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/two")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(std.sys.Fs.resolve("$root/one")?), mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        let first = s.shelf.want(.Sketch { sketch: .Svg, source: "<svg/>", w: 360.0 })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        assert old.at == first
+        s.change_folder(std.sys.Fs.resolve("$root/two")?, mut tx)
+        let other = s.shelf.want(.Sketch { sketch: .Svg, source: "<svg><g/></svg>", w: 360.0 })
+        assert other == first
+        let _ = s.order(e)
+        let .Ok(now) = e.orders.try_recv() else { assert false; return }
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: old.at, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("old"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(other) is .Waiting
+        assert w.app.windows[0].ordered.len() == 1
+        let _ = e.made.send(Painted.Picture { win: now.win, epoch: now.epoch, at: now.at, revision: now.revision, pixels: now.pixels, face: now.face.clone(), picture: .Err("new"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(other) is .Bad { why } && why == "new"
+        assert w.app.windows[0].ordered.is_empty()
+    }
+}
+
+test "a late picture cannot replace a newer file at the same width" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let root = folder("picture-newer", ["a.svg"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        let item = s.shelf.want(.File { path: "a.svg" })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        // A removal always changes the stamp, even on coarse filesystems.
+        std.sys.Fs.remove("$root/a.svg")?
+        s.check_pictures()
+        let _ = s.order(e)
+        let .Ok(now) = e.orders.try_recv() else { assert false; return }
+        assert old.at == item && now.at == item && old.revision != now.revision
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: item, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("old"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(item) is .Waiting
+        assert w.app.windows[0].ordered.len() == 1
+        for reason in ["new", "duplicate"] {
+            let _ = e.made.send(Painted.Picture { win: now.win, epoch: now.epoch, at: item, revision: now.revision, pixels: now.pixels, face: now.face.clone(), picture: .Err(reason.clone()), scene: .None })
+            w.take_pictures(e)
+            assert w.app.windows[0].shelf.see(item) is .Bad { why } && why == "new"
+            assert w.app.windows[0].ordered.is_empty()
+        }
+    }
+}

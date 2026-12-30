@@ -197,3 +197,85 @@ test "hover textures stay bounded and leaving restores the base picture" {
         r.close()
     }
 }
+
+test "image pressure lets the next picture replace an unseen one and protects the active one" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r: kit.Rig<HoverProbe, u64> = kit.Rig.open(HoverProbe {}, 32.0, 32.0)
+        r.turn()
+        let shelf = markdown.Shelf {}
+        for i in 0..270u64 {
+            let item = shelf.want(.File { path: "$i.svg" })
+            assert i == item && shelf.stay(0)
+            shelf.put(item, .Ok(hover_tile(i)))
+            let _ = r.run.with_window(1) { mut window => let _ = shelf.hang(mut window) }
+            assert shelf.image(item) is .Some(_)
+            assert shelf.image(0) is .Some(_)
+        }
+        assert shelf.image(1) is .None
+        r.close()
+    }
+}
+
+test "image pressure reuses a replaced picture and gives up a decoration before a visible image" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r: kit.Rig<HoverProbe, u64> = kit.Rig.open(HoverProbe {}, 32.0, 32.0)
+        r.turn()
+        let shelf = markdown.Shelf {}
+        let spare = ui.ImageId.none()
+        let _ = r.run.with_window(1) { mut window =>
+            spare = window.upload_image(hover_tile(0).rgba, 1, 1)
+        }
+        assert !spare.is_none()
+        for i in 0..256u64 {
+            let item = shelf.want(.File { path: "$i.svg" })
+            shelf.put(item, .Ok(hover_tile(i)))
+        }
+        let _ = r.run.with_window(1) { mut window => let _ = shelf.hang_with_spare(mut window, mut spare) }
+        assert spare.is_none()
+        let first = shelf.image(0)
+        for i in 0..256u64 { assert shelf.stay(i) && shelf.image(i) is .Some(_) }
+        shelf.put(0, .Ok(hover_tile(1)))
+        assert shelf.image(0) == first
+        let _ = r.run.with_window(1) { mut window => let _ = shelf.hang(mut window) }
+        assert shelf.image(0) == first
+        let ids: Vec<ui.ImageId> = []
+        shelf.retire(mut ids)
+        assert ids.len() == 256
+        r.close()
+    }
+}
+
+test "two folder changes between frames retire both shelves and retain the window decoration" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("picture-retire", ["one/a", "two/b", "three/c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some("$root/one"), mut tx)
+        let r: kit.Rig<HoverProbe, u64> = kit.Rig.open(HoverProbe {}, 32.0, 32.0)
+        r.turn()
+        let _ = r.run.with_window(1) { mut window =>
+            s.changes.d.stripes = window.upload_image(hover_tile(0).rgba, 1, 1)
+        }
+        let pattern = s.changes.d.stripes
+        assert !pattern.is_none()
+        s.stripe_host = 7
+        for path in ["two", "three"] {
+            let item = s.shelf.want(.File { path: "x.png" })
+            s.shelf.put(item, .Ok(hover_tile(1)))
+            let _ = r.run.with_window(1) { mut window => let _ = s.shelf.hang(mut window) }
+            s.shelf.check { _path => 1u64 }
+            s.shelf.check { _path => 2u64 }
+            assert s.shelf.image(item) is .Some(_)
+            s.change_folder("$root/$path", mut tx)
+            assert s.stripe_host == 7 && s.changes.d.stripes == pattern
+        }
+        assert s.retired_images.len() == 2 && s.retired_images[0] != s.retired_images[1]
+        let first = s.retired_images[0]
+        let item = s.shelf.want(.File { path: "z.png" })
+        s.shelf.put(item, .Ok(hover_tile(2)))
+        let _ = r.run.with_window(1) { mut window => let _ = s.hang_pictures(mut window) }
+        assert s.retired_images.is_empty() && s.shelf.image(item) == .Some(first)
+        assert s.changes.d.stripes == pattern
+        r.close()
+    }
+}

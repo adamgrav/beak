@@ -1,0 +1,66 @@
+/// Stripes on the empty side of a split diff.
+namespace diffview
+
+/// Two pixels per point. Pack several repeats in a texture so even a wide
+/// side can be covered in a few draws. Leave a margin for linear filtering.
+pub const STRIPE_W: u64 = 512
+pub const STRIPE_H: u64 = 128
+priv const PITCH: u64 = 16
+
+/// The area of a unit square to the left of the diagonal x + y = t.
+priv fn before_diagonal(t: f32) -> f32 {
+    if t <= 0.0 { 0.0 } else if t < 1.0 { t * t * 0.5 }
+    else if t < 2.0 { 1.0 - (2.0 - t) * (2.0 - t) * 0.5 } else { 1.0 }
+}
+
+/// The same area samples as the Rust app, one point wide and eight points apart.
+pub fn stripe_pixels() -> Vec<u8> {
+    let alpha = Vec.filled<u8>(PITCH, 0)
+    for i in 0..PITCH {
+        let cover: f32 = 0.0
+        for start in [0u64, PITCH] {
+            let at = start.to_f32() - i.to_f32()
+            cover += before_diagonal(at + 2.8284271) - before_diagonal(at)
+        }
+        alpha[i] = (cover * 255.0).round().to_u8()
+    }
+    let pixels = Vec.filled<u8>(STRIPE_W * STRIPE_H * 4, 0)
+    for y in 0..STRIPE_H {
+        for x in 0..STRIPE_W {
+            let at = 4 * (y * STRIPE_W + x)
+            pixels[at] = (kit.STRIPE >> 16).to_u8()
+            pixels[at + 1] = ((kit.STRIPE >> 8) & 255).to_u8()
+            pixels[at + 2] = (kit.STRIPE & 255).to_u8()
+            pixels[at + 3] = alpha[(x + y) % PITCH]
+        }
+    }
+    pixels
+}
+
+/// Reuse the image while scrolling. Both steps are multiples of the pattern's pitch.
+fn Diff.paint_tiles<Msg>(d: Diff, mut v: ui.View<Msg>, first: u32, rows: u32, y: f32, w: f32) -> bool {
+    if d.stripes.is_none() { return false }
+    let h = d.grid.code.line_h
+    let phase = ((first.to_f64() * h.to_f64()) % 8.0).to_f32()
+    let bottom = std.num.min(d.h, y + rows.to_f32() * h)
+    let top = std.num.max(y, 0.0)
+    if top >= bottom || w <= 0.0 { return true }
+    let sx = 2.0 / STRIPE_W.to_f32()
+    let sy = 2.0 / STRIPE_H.to_f32()
+    let u = (2.0 + phase) * sx
+    let t = (6.0 + (top - y) % 8.0) * sy
+    let dy: f32 = 0.0
+    while top + dy < bottom {
+        let height = std.num.min(48.0, bottom - (top + dy))
+        let dx: f32 = 0.0
+        while dx < w {
+            let width = std.num.min(240.0, w - dx)
+            let at = ui.Rect.new(dx, top + dy, width, height)
+            let uv = ui.Rect.new(u, t, width * sx, height * sy)
+            if !v.paint_image(d.stripes, at, uv) { return false }
+            dx += 240.0
+        }
+        dy += 48.0
+    }
+    true
+}

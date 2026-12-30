@@ -1,0 +1,55 @@
+namespace diffview
+
+test "one point stripes repeat exactly over the two pixel grid" {
+    let texels = stripe_pixels()
+    assert texels.len() == STRIPE_W * STRIPE_H * 4
+    let alpha: Vec<u8> = [255, 251, 88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128]
+    for y in 0..STRIPE_H {
+        for x in 0..STRIPE_W {
+            let at = 4 * (y * STRIPE_W + x)
+            assert texels[at] == 29 && texels[at + 1] == 29 && texels[at + 2] == 29
+            assert texels[at + 3] == alpha[(x + y) % 16]
+        }
+    }
+}
+
+priv fn stripe_scene(id: ui.ImageId, split: bool) -> ui.Scene<WordMsg> {
+    let f = diffs.diff(.Some("a.txt"), .Some("a.txt"), "a\nb\nc\nd\n", "a\nb\nx\ny\nz\nw\nv\nu\nc\nd\n")
+    let s = WordView { files: [move f], d: diffview.Diff { stripes: id } }
+    s.d.rows.split = split
+    s.d.show(s.files, ["a.txt"])
+    s.d.fit(s.files, 1340.0, 520.0)
+    let scene = ui.Scene.open<WordMsg>(512u64, 1340.0, 520.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, word_view_draw)
+    scene
+}
+
+test "split diff tiles have a continuous phase and stay inside their half" {
+    let scene = stripe_scene(ui.ImageId { raw: 7 }, true)
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    assert fb.images.len() >= 6
+    let phase: Option<f32> = .None
+    let area: f32 = 0.0
+    for im in fb.images {
+        assert im.image == 7
+        let r = std.simd.f32x4.to_array(im.rect)
+        let uv = std.simd.f32x4.to_array(im.uv)
+        assert r[0] >= 0.0 && r[0] + r[2] <= 670.0
+        assert uv[0] > 0.0 && uv[1] > 0.0 && uv[2] < 1.0 && uv[3] < 1.0
+        assert ((uv[2] - uv[0]) * STRIPE_W.to_f32() - r[2] * 2.0).abs() < 0.001
+        assert ((uv[3] - uv[1]) * STRIPE_H.to_f32() - r[3] * 2.0).abs() < 0.001
+        let here = uv[0] * STRIPE_W.to_f32() + uv[1] * STRIPE_H.to_f32() - 2.0 * (r[0] + r[1])
+        if phase is .Some(was) { assert ((here - was) % 16.0).abs() < 0.001 }
+        phase = .Some(here)
+        area += r[2] * r[3]
+    }
+    assert area > 55000.0
+    let fallback = stripe_scene(ui.ImageId.none(), true)
+    assert fallback.slab.v.decl.images.is_empty()
+    assert fallback.slab.v.decl.tris.len() > scene.slab.v.decl.tris.len()
+    let unified = stripe_scene(ui.ImageId { raw: 7 }, false)
+    assert unified.slab.v.decl.images.is_empty()
+}
