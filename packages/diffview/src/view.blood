@@ -101,12 +101,13 @@ pub struct Diff {
     /// How much room there is.
     w: f32 = 0.0
     h: f32 = 0.0
-    /// Which revision supplied the per-file horizontal limits.
-    measured: Option<u64> = .None
+    /// The rows and font metrics that supplied the horizontal limits.
+    measured: Option<(u64, f32, kit.Code, u64)> = .None
     /// The last top offset for which the visible headers and lines were measured.
     measured_y: f32 = 0.0
     room: f32 = 1.0
     extra: f32 = 0.0
+    shaped_extra: f32 = 0.0
 }
 
 @derive(Copy, Eq, Show)
@@ -187,10 +188,14 @@ fn Diff.forget(mut d: Diff) {
     d.scroll.release()
 }
 
+priv fn Diff.measure_key(d: Diff) -> (u64, f32, kit.Code, u64) {
+    (d.rows.rev, d.w, d.grid.code, d.grid.ruler.generation())
+}
+
 /// Scroll, navigation, folds and in-place edits already update the visible lines.
 /// Call fit unconditionally when replacing the fonts or header buttons.
 pub fn Diff.fits(d: Diff, w: f32, h: f32) -> bool {
-    d.w == w && d.h == h && d.measured == .Some(d.rows.rev) && d.scroll.y == d.measured_y
+    d.w == w && d.h == h && d.measured == .Some(d.measure_key()) && d.scroll.y == d.measured_y
         && d.scroll.x >= 0.0 && d.scroll.x <= d.scroll.most_x()
 }
 
@@ -205,7 +210,8 @@ pub fn Diff.fit(mut d: Diff, files: [diffs.FileDiff], w: f32, h: f32) {
         d.rows.set_heights(files, diffs.Heights { line: d.grid.code.line_h })
         if at is .Some(s) { d.scroll.y = d.rows.y(s).to_f32() }
     }
-    d.measured = .None
+    // An explicit fit can also change the files' line-number gutters.
+    d.measure_files(files)
     if !d.editing.composing.is_empty() { d.reveal_caret(files) } else { d.keep(files) }
 }
 
@@ -292,7 +298,11 @@ fn Diff.line_on(d: Diff, s: diffs.Spot, side: diffs.Side) -> Option<diffs.LineRe
 
 /// Finds out how wide the writing is that no grid fits. The app's loop calls this after events. Says
 /// whether to draw again.
-pub fn Diff.settle(mut d: Diff) -> bool needs { ui.WindowHost } { d.grid.ruler.settle() }
+pub fn Diff.settle(mut d: Diff) -> bool needs { ui.WindowHost } {
+    if !d.grid.ruler.settle() { return false }
+    d.measured_y = -1.0
+    true
+}
 
 /// The side that remains in a new or deleted file uses the full
 /// viewport even among files with two columns.
@@ -302,20 +312,23 @@ fn Diff.code_room(d: Diff, files: [diffs.FileDiff], file: u32) -> f32 {
     std.num.max(part.w - part.gutter - divider, 1.0)
 }
 
-fn Diff.fit_scroll(mut d: Diff, files: [diffs.FileDiff]) {
-    if d.measured != .Some(d.rows.rev) {
-        d.measured = .Some(d.rows.rev)
-        d.room = std.num.max(d.w, 1.0)
-        d.extra = 0.0
-        for i in 0..files.len {
-            let f = d.rows.files[i]
-            if f.collapsed || f.body is .Some(_) { continue }
-            let room = d.code_room(files, i.to_u32())
-            let wide = f.widest.to_f32() * d.grid.code.char_w + PAD_LEFT + PAD_RIGHT
-            d.room = std.num.min(d.room, room)
-            d.extra = std.num.max(d.extra, wide - room)
-        }
+priv fn Diff.measure_files(mut d: Diff, files: [diffs.FileDiff]) {
+    if d.measured != .Some(d.measure_key()) { d.shaped_extra = 0.0 }
+    d.measured = .Some(d.measure_key())
+    d.room = std.num.max(d.w, 1.0)
+    d.extra = d.shaped_extra
+    for i in 0..files.len {
+        let f = d.rows.files[i]
+        if f.collapsed || f.body is .Some(_) { continue }
+        let room = d.code_room(files, i.to_u32())
+        let wide = f.widest.to_f32() * d.grid.code.char_w + PAD_LEFT + PAD_RIGHT
+        d.room = std.num.min(d.room, room)
+        d.extra = std.num.max(d.extra, wide - room)
     }
+}
+
+fn Diff.fit_scroll(mut d: Diff, files: [diffs.FileDiff]) {
+    if d.measured != .Some(d.measure_key()) { d.measure_files(files) }
     let extra = d.extra
     if !d.editing.composing.is_empty() && d.editing.file is .Some(file) {
         let line = d.editing.edit.text.line_of(d.editing.edit.caret().from())
@@ -332,20 +345,43 @@ fn Diff.keep(mut d: Diff, files: [diffs.FileDiff]) {
     d.measured_y = d.scroll.y
     if d.scroll.most_x() <= 0.0 { if d.scroll.is_held(true) { d.scroll.release() }; d.hbar_over = false }
     let font = kit.face(13.0)
-    let ruler = move d.grid.ruler
-    d.grid.ruler = editor.Ruler {}
+    let code = d.grid.code
+    let grid = std.mem.replace(mut d.grid, editor.Grid { code })
+    let sticky = d.sticky()
+    if sticky is .Some(file) { d.measure_buttons(file, mut grid.ruler) }
+    let extra = d.extra
     d.each_shown() { s, b, _y =>
-        if b.kind is .Header {
-            if s.file.to_u64() < d.looks.len() { for button in d.looks[s.file.to_u64()].buttons { if button.icon is .None { let _ = ruler.width(button.text, font) }; if !button.caption.is_empty() { let _ = ruler.width(button.caption, font) } } }
+        if b.kind is .Header && sticky != .Some(s.file) { d.measure_buttons(s.file, mut grid.ruler) }
+        if b.kind is .Fold { gap } { let _ = grid.ruler.width(hidden_words(d.hidden(files, s.file, gap)), font) }
+        if b.kind.is_line() {
+            let i = s.file.to_u64()
+            for side in [diffs.Side.Old, diffs.Side.New] {
+                if b.line(s.k, side) is .Some(at) && files[i].line(at) is .Some(text) {
+                    let columns = grid.measured(text)
+                    if columns > d.rows.files[i].widest.to_f32() {
+                        let wide = columns * code.char_w + PAD_LEFT + PAD_RIGHT
+                        extra = std.num.max(extra, wide - d.code_room(files, s.file))
+                    }
+                }
+            }
         }
-        if b.kind is .Fold { gap } { let _ = ruler.width(hidden_words(d.hidden(files, s.file, gap)), font) }
     }
-    d.grid.ruler = move ruler
-    let lines: Vec<(u32, diffs.LineRef)> = []
-    d.each_shown() { s, b, _y =>
-        for side in [diffs.Side.Old, diffs.Side.New] { if b.line(s.k, side) is .Some(at) { lines.push((s.file, at)) } }
+    d.grid = move grid
+    if extra > d.extra {
+        d.shaped_extra = extra
+        d.extra = extra
+        d.fit_scroll(files)
     }
-    for (file, at) in lines { if files[file.to_u64()].line(at) is .Some(text) { d.grid.measure(text) } }
+}
+
+/// A pinned header can be the only copy on screen.
+priv fn Diff.measure_buttons(d: Diff, file: u32, mut ruler: editor.Ruler) {
+    let .Some(look) = d.look(file) else { return }
+    let font = kit.face(13.0)
+    for button in look.buttons {
+        if button.icon is .None { let _ = ruler.width(button.text, font) }
+        if !button.caption.is_empty() { let _ = ruler.width(button.caption, font) }
+    }
 }
 
 /// Drops what is no longer there to be pointed at.

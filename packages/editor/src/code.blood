@@ -44,6 +44,9 @@ pub struct Code {
     brackets: Option<(u64, u64)> = .None
     /// The text and the caret that the brackets are of.
     seen: Option<(u64, u64)> = .None
+    /// Retain the widest shaped line as it scrolls out of view.
+    measured_for: Option<(u64, kit.Code, u64)> = .None
+    measured_columns: f32 = 0.0
 }
 
 /// What an event did.
@@ -84,7 +87,12 @@ pub fn Code.fit(mut c: Code, e: Edit, w: f32, h: f32) {
 /// and its revision have not changed. Keep it through every relayout.
 priv fn Code.fit_scroll(mut c: Code, e: Edit) {
     let code = c.grid.code
-    let columns = e.text.widest().to_f32()
+    let key = (e.rev(), code, c.grid.ruler.generation())
+    if c.measured_for != .Some(key) {
+        c.measured_for = .Some(key)
+        c.measured_columns = 0.0
+    }
+    let columns = std.num.max(e.text.widest().to_f32(), c.measured_columns)
     if !c.composing.is_empty() {
         let line = e.text.line_of(c.focus(e))
         let (whole, _, _, _) = composed_line(e, c.composing, line)
@@ -102,11 +110,21 @@ priv fn Code.keep(mut c: Code, e: Edit, reveal: bool = false) {
         c.brackets = if e.has_selection() { .None } else { e.text.brackets(caret) }
     }
     let (first, end) = c.lines(e)
-    for i in first..end { c.grid.measure(e.text.line(i)) }
+    let wide = c.measured_columns
+    for i in first..end { wide = std.num.max(wide, c.grid.measured(e.text.line(i))) }
+    if wide > c.measured_columns {
+        c.measured_columns = wide
+        if wide > e.text.widest().to_f32() {
+            c.fit_scroll(e)
+            if reveal { c.show_caret(e) }
+        }
+    }
 }
 
 /// Finds out how wide the writing is that no grid fits. The app's loop calls this after events.
-pub fn Code.settle(mut c: Code) needs { ui.WindowHost } { let _ = c.grid.ruler.settle() }
+pub fn Code.settle(mut c: Code, e: Edit) needs { ui.WindowHost } {
+    if c.grid.ruler.settle() { c.keep(e, c.is_composing()) }
+}
 
 /// The first and one past the last of the lines that show.
 pub fn Code.lines(c: Code, e: Edit) -> (u64, u64) {
