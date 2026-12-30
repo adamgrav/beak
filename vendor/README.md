@@ -28,6 +28,8 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `window/core.blood` converts pixel-precise trackpad movement to logical points at the current UI scale. A wheel notch keeps the same logical step.
 - `View.paint_image` paints a rectangle from an uploaded texture inside an open group. It has no separate layout or input target. The encoder and layout checks apply the same placement and clipping. The split diff uses this to tile the diagonal pattern over gaps. If a picture needs the last image slot, the pattern falls back to triangle strips.
 
+- `View.hotkey_in` lets the app declare a native action on a specific displayed group, such as a modal picture preview. An absent, disabled or occluded group cannot handle the action.
+
 ## Checking the changes
 
 Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.26 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.

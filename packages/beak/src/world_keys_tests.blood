@@ -17,3 +17,42 @@ test "world key bindings stay on full draws and leave scratch input probes alone
     // The four additional hotkeys are for native Mac events.
     assert v.decl.keys.len() == probe.decl.keys.len() + COMMANDS.len() + 4 + plain
 }
+
+priv struct PreviewRoute {
+    w: World
+    ids: Vec<u32> = []
+}
+
+priv fn draw_preview(a: PreviewRoute, mut v: ui.View<Msg>) { a.w.draw(1, mut v) }
+
+priv fn record_preview(mut a: PreviewRoute, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let .Hot { id } = m.act else { assert false; return cmds }
+    assert m.win == 1
+    a.ids.push(id)
+    cmds
+}
+
+test "full window picture routes macOS events through the displayed modal" {
+    let a = PreviewRoute { w: World { app: App.new(1) } }
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane {} }
+    let at = s.shelf.want(.File { path: "one.jpg" })
+    s.shelf.put(at, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 80.0, shown_h: 100.0 }))
+    let tx = Tx {}
+    s.enlarge(at, mut tx)
+    s.fit()
+    a.w.app.windows.push(move s)
+    let scene = ui.Scene.open<Msg>(512u64, 1440.0, 900.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw_preview)
+    let ids: [u32; 4] = [mac.MAGNIFY, mac.PLACED, mac.OPEN_FILES, place_of(.ZoomIn).to_u32() + 1]
+    for id in ids {
+        scene.input_with(mut a, .Key { key: .Hotkey { id } }, draw_preview, record_preview)
+    }
+    assert a.ids.len() == ids.len
+    for i in 0..ids.len { assert a.ids[i] == ids[i] }
+    a.w.app.windows[0].leave_enlarged(mut tx)
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw_preview)
+    scene.input_with(mut a, .Key { key: .Hotkey { id: mac.PLACED } }, draw_preview, record_preview)
+    assert a.ids.len() == ids.len + 1 && a.ids[ids.len] == mac.PLACED
+}
