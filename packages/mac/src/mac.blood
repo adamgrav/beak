@@ -84,6 +84,10 @@ pub extern service Mac {
     priv fn quit_event() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_should_terminate")
     priv fn should_terminate() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("beak_will_launch")
+    priv fn will_launch() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("beak_open_documents")
+    priv fn open_documents() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_open_urls")
     priv fn open_urls() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
     @c_symbol("beak_drop_periodic")
@@ -242,6 +246,43 @@ pub fn beak_should_terminate(delegate: u64, _sel: u64, sender: u64) -> u64 needs
     Mac.send1(delegate, Mac.selector(c"beakShouldTerminate:"), sender)
 }
 
+// AppKit installs default handlers when launching. Register here, before
+// queued documents arrive, so the sender receives an Apple Event reply
+// as soon as the paths are queued, even before a window is ready.
+@c_fn("beak_will_launch")
+pub fn beak_will_launch(delegate: u64, _sel: u64, _notification: u64) needs { Mac } {
+    let manager = Mac.send(Mac.find_class(c"NSAppleEventManager"), Mac.selector(c"sharedAppleEventManager"))
+    let _ = Mac.send4(manager, Mac.selector(c"setEventHandler:andSelector:forEventClass:andEventID:"),
+        delegate, Mac.selector(c"beakOpenDocuments:withReplyEvent:"), 0x61657674, 0x6f646f63) // aevt, odoc
+}
+
+// Restrict coercion to file URLs, bookmarks, aliases, FSRefs and FSSpecs.
+// A plain string must not be interpreted as a filesystem path.
+priv fn add_document(urls: u64, item: u64) needs { Mac } {
+    let kind = Mac.send(item, Mac.selector(c"descriptorType")) & 0xffff_ffff
+    if !(kind is 0x6675726c | 0x626d726b | 0x616c6973 | 0x66737266 | 0x66737320) { return }
+    let url = Mac.send(item, Mac.selector(c"fileURLValue"))
+    if url != 0 { let _ = Mac.send1(urls, Mac.selector(c"addObject:"), url) }
+}
+
+priv fn documents(direct: u64) -> u64 needs { Mac } {
+    let urls = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
+    if Mac.send(direct, Mac.selector(c"descriptorType")) & 0xffff_ffff == 0x6c697374 { // list
+        for i in 0..Mac.send(direct, Mac.selector(c"numberOfItems")) {
+            add_document(urls, Mac.send1(direct, Mac.selector(c"descriptorAtIndex:"), i + 1))
+        }
+    } else { add_document(urls, direct) }
+    urls
+}
+
+@c_fn("beak_open_documents")
+pub fn beak_open_documents(delegate: u64, _sel: u64, event: u64, _reply: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let direct = Mac.send1(event, Mac.selector(c"paramDescriptorForKeyword:"), 0x2d2d2d2d) // ----
+    beak_open_urls(delegate, 0, app(), documents(direct))
+}
+
 @c_fn("beak_open_urls")
 pub fn beak_open_urls(_delegate: u64, _sel: u64, app: u64, urls: u64) needs { Mac } {
     let pool = Mac.pool_push()
@@ -365,6 +406,8 @@ pub fn prepare() needs { Mac } {
     let delegate = Mac.find_class(c"UiAppDelegate")
     stand_in(delegate, c"handleQuitAppleEvent:withReplyEvent:", c"beakQuitEvent:withReplyEvent:", Mac.quit_event().raw(), c"v@:@@")
     stand_in(delegate, c"applicationShouldTerminate:", c"beakShouldTerminate:", Mac.should_terminate().raw(), c"Q@:@")
+    let _ = Mac.add_method(delegate, Mac.selector(c"beakOpenDocuments:withReplyEvent:"), Mac.open_documents().raw(), c"v@:@@")
+    let _ = Mac.add_method(delegate, Mac.selector(c"applicationWillFinishLaunching:"), Mac.will_launch().raw(), c"v@:@")
     let _ = Mac.add_method(delegate, Mac.selector(c"application:openURLs:"), Mac.open_urls().raw(), c"v@:@@")
 }
 
