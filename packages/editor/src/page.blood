@@ -51,8 +51,10 @@ pub struct Page {
     pieces: Vec<Para> = []
     /// Where each paragraph starts, with the room above it, and where the last one ends.
     tops: Vec<f32> = []
-    /// How far into its paragraph each room starts, after the rooms before it on the same side.
-    room_tops: Vec<f32> = []
+    /// The paragraph of each room and how far it starts after others on the same side.
+    room_tops: Vec<(u64, f32)> = []
+    /// The byte range covered by each run of grounds, in paint order.
+    ground_bounds: Vec<(u64, u64)> = []
     /// The spans of each paragraph, and where in them those of each start.
     spans: Vec<u32> = []
     spans_at: Vec<u64> = []
@@ -209,6 +211,7 @@ priv fn Page.arrange(mut p: Page, e: Edit) {
     }
     p.give_spans()
     p.give_rooms()
+    p.bound_grounds()
     p.reuse(move old)
     p.stack()
     p.look_around(e)
@@ -262,6 +265,43 @@ priv fn Page.give_spans(mut p: Page) {
     p.spans_at = move count
 }
 
+/// A quote may span many shorter blocks. Searching solely by either end
+/// can skip a visible background, or keep us walking the enclosing quote.
+priv const GROUND_RUN: u64 = 32
+
+priv fn Page.bound_grounds(mut p: Page) {
+    p.ground_bounds.clear()
+    let count = p.sheet.grounds.len()
+    if count <= GROUND_RUN { return }
+    let i: u64 = 0
+    while i < count {
+        let (start, end) = (p.sheet.grounds[i].from, p.sheet.grounds[i].to)
+        let next = std.num.min(count, i + GROUND_RUN)
+        for k in i + 1..next {
+            start = std.num.min(start, p.sheet.grounds[k].from)
+            end = std.num.max(end, p.sheet.grounds[k].to)
+        }
+        p.ground_bounds.push((start, end))
+        i = next
+    }
+}
+
+/// First ground in [from, to] at or after start, or the end of the list.
+fn Page.next_ground(p: Page, start: u64, from: u64, to: u64) -> u64 {
+    let i = start
+    let count = p.sheet.grounds.len()
+    while i < count {
+        if i % GROUND_RUN == 0 && !p.ground_bounds.is_empty() {
+            let (a, b) = p.ground_bounds[i / GROUND_RUN]
+            if b < from || a > to { i += GROUND_RUN; continue }
+        }
+        let g = p.sheet.grounds[i]
+        if g.to >= from && g.from <= to { return i }
+        i += 1
+    }
+    count
+}
+
 priv fn Page.give_rooms(mut p: Page) {
     p.room_tops.clear()
     let piece: u64 = std.u64.MAX
@@ -275,11 +315,11 @@ priv fn Page.give_rooms(mut p: Page) {
             below = 0.0
         }
         if r.above {
-            p.room_tops.push(above)
+            p.room_tops.push((i, above))
             above += r.h
             p.pieces[i].above += r.h
         } else {
-            p.room_tops.push(below)
+            p.room_tops.push((i, below))
             below += r.h
             p.pieces[i].below += r.h
         }
@@ -449,8 +489,8 @@ pub fn Page.caret_rect(p: Page, e: Edit) -> ui.Rect {
 /// Where what goes into room `i` of the sheet belongs, from the top left corner of the view.
 pub fn Page.room(p: Page, i: u64) -> ui.Rect {
     let r = p.sheet.rooms[i]
-    let n = p.piece_of(r.at)
-    let y = p.frame.top + p.tops[n] + p.room_tops[i] - p.scroll.y
+    let (n, offset) = p.room_tops[i]
+    let y = p.frame.top + p.tops[n] + offset - p.scroll.y
     if !r.above { y += p.pieces[n].above + p.pieces[n].h }
     let (left, w) = p.column()
     ui.Rect.new(left, y, w, r.h)
