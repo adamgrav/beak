@@ -31,6 +31,10 @@ pub struct Code {
     w: f32 = 0.0
     h: f32 = 0.0
     held: Held = .Nothing
+    /// The horizontal viewport starts after the line numbers and scrolls
+    /// vertically with the code. Its thumb is on the last row of the viewport.
+    across: Option<f32> = .None
+    over_x: bool = false
     /// The lines selected from the numbers, from which on.
     lines_from: Option<u64> = .None
     /// Where the pointer is while a button is down, for scrolling at the edges.
@@ -179,7 +183,7 @@ pub fn Code.reveal_range(mut c: Code, e: Edit, from: u64, to: u64) {
 pub fn Code.wants(c: Code, e: Edit, ev: ui.InputEvent) -> bool {
     match ev.kind {
         .Down { button, clicks: _ } => button == .Left
-        .Move => !(c.held is .Nothing) || c.lines_from is .Some(_) || c.scroll.is_held() || !c.scroll.near || c.scroll.over != c.over_bar(ev.x)
+        .Move => !(c.held is .Nothing) || c.lines_from is .Some(_) || c.scroll.is_held() || c.across is .Some(_) || !c.scroll.near || c.scroll.over != c.over_bar(ev.x) || c.over_x != c.on_across(ev.x, ev.y)
         .Key { key, repeat: _ } => !c.composing.is_empty() || e.takes(key, ev.mods)
         .KeyUp { key: _ } | .Mods => false
         .Leave => c.scroll.near
@@ -187,6 +191,38 @@ pub fn Code.wants(c: Code, e: Edit, ev: ui.InputEvent) -> bool {
     }
 }
 priv fn Code.over_bar(c: Code, x: f32) -> bool { x >= c.w - kit.BAR_W && x <= c.w && c.scroll.most_y() > 0.0 }
+
+fn Code.across_y(c: Code) -> f32 { c.h + (c.scroll.most_y() - c.scroll.y) }
+
+fn Code.across_thumb(c: Code) -> Option<(f32, f32)> {
+    let (at, long) = kit.thumb_on(c.scroll.w - 4.0, c.scroll.w, c.scroll.most_x(), c.scroll.x)?
+    .Some((c.w - c.scroll.w + 2.0 + at, long))
+}
+
+priv fn Code.on_across(c: Code, x: f32, y: f32) -> bool {
+    x >= c.w - c.scroll.w && x < c.w && y <= c.h && y >= c.across_y() - 14.0 && c.scroll.most_x() > 0.0 && c.scroll.w > 28.0
+}
+
+priv fn Code.pull_across(mut c: Code, x: f32) {
+    let .Some(grip) = c.across else { return }
+    let .Some((_, long)) = c.across_thumb() else { return }
+    let free = c.scroll.w - 4.0 - long
+    if free > 0.0 {
+        let start = c.w - c.scroll.w + 2.0
+        let _ = c.scroll.to((x - start - grip) / free * c.scroll.most_x(), c.scroll.y)
+    }
+}
+
+priv fn Code.grab_across(mut c: Code, x: f32, y: f32) -> bool {
+    if !c.on_across(x, y) { return false }
+    let .Some((at, long)) = c.across_thumb() else { return false }
+    c.across = .Some(if x >= at && x <= at + long { x - at } else { long / 2.0 })
+    if x < at || x > at + long {
+        c.pull_across(x)
+        if c.across_thumb() is .Some((now, _)) { c.across = .Some(x - now) }
+    }
+    true
+}
 
 /// Does what an event asks for. The window must be drawn again after it.
 pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
@@ -200,6 +236,7 @@ pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             c.x = ev.x
             c.y = ev.y
             if c.scroll.grab(ev.x - (c.w - c.scroll.w), ev.y) { return out }
+            if c.grab_across(ev.x, ev.y) { return out }
             c.end_composing()
             if ev.x < c.gutter(e) - 1.0 {
                 let (at, _) = c.hit(e, ev.x, ev.y)
@@ -216,11 +253,13 @@ pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
         .Move => {
             c.scroll.near = true
             c.scroll.over = c.over_bar(ev.x)
+            c.over_x = c.on_across(ev.x, ev.y)
             c.x = ev.x
             c.y = ev.y
-            if c.scroll.is_held() { c.scroll.drag(ev.y) } else { out.again = c.follow(mut e) }
+            if c.scroll.is_held() { c.scroll.drag(ev.y) } else if c.across is .Some(_) { c.pull_across(ev.x) } else { out.again = c.follow(mut e) }
         }
         .Up { button: _ } => {
+            if c.across is .Some(_) { c.across = .None; return out }
             let (at, _) = c.hit(e, ev.x, ev.y)
             e.release(std.mem.replace(mut c.held, .Nothing), at, ev.mods)
             c.lines_from = .None
@@ -228,10 +267,11 @@ pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
         }
         .Cancel => {
             c.held = .Nothing
+            c.across = .None
             c.lines_from = .None
             c.scroll.release()
         }
-        .Leave => { c.scroll.over = false; c.scroll.near = false }
+        .Leave => { c.scroll.over = false; c.scroll.near = false; c.over_x = false }
         .Wheel { dx, dy, precise: _ } => { let _ = c.scroll.by(dx, dy) }
         .Key { key, repeat: _ } => {
             if !c.composing.is_empty() {
