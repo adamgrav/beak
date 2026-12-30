@@ -11,6 +11,51 @@ priv fn request_answer(mut s: Window, base: repo.Branch, since: str, text: str, 
     s.take_comparison(base, repo.Compared { since: since.clone(), changes: [c] }, [one], mut tx)
 }
 
+priv fn read_requested_history(mut s: Window, mut tx: Tx) needs { Machine } {
+    let .Some(path) = s.history_asked else { assert false; return }
+    let .Ok(h) = (try repo.History.read(s.edits.root, path)) else { assert false; return }
+    s.history_read(move h, mut tx)
+}
+
+test "history follows a move during the read and keeps commit paths" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("history-moved", ["old/a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "original"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open_history("old/a", mut tx)
+        assert (try std.sys.Fs.rename("$root/old", "$root/new")) is .Ok(_)
+        s.follow_move("old", "new")
+        read_requested_history(mut s, mut tx)
+        assert s.history is .Some(h) && h.path == "new/a" && h.names == ["old/a"]
+        assert (try std.sys.Fs.write_atomic("$root/b", "another\n")) is .Ok(_)
+        assert git_says(root, ["commit", "-qm", "unrelated", "--", "b"]) is .Some(_)
+        for turn in 0..3 {
+            if turn == 1 { assert git_says(root, ["add", "-A"]) is .Some(_) }
+            if turn == 2 { assert git_says(root, ["commit", "-qm", "moved"]) is .Some(_) }
+            let .Ok(snapshot) = (try repo.snapshot(root, .Stages)) else { assert false; return }
+            s.snapshot = move snapshot
+            s.read_history_again(mut tx)
+            read_requested_history(mut s, mut tx)
+            assert s.history is .Some(h) && h.path == "new/a"
+            let names: Vec<str> = if turn == 2 { ["new/a", "old/a"] } else { ["old/a"] }
+            assert s.history is .Some(h) && h.names == names
+        }
+        s.follow_move("new/a", "renamed")
+        assert s.history is .Some(h) && h.path == "renamed" && h.names == ["new/a", "old/a"]
+        s.follow_move("renamed", "new/a")
+        s.open_history("b", mut tx)
+        s.read_history_again(mut tx)
+        read_requested_history(mut s, mut tx)
+        assert s.history is .Some(h) && h.path == "b"
+    }
+}
+
 test "history ignores a stale answer for the file left behind after switching away and back" {
     provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
         let root = folder("request-history-back", ["a", "b"])

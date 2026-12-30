@@ -120,22 +120,48 @@ pub fn Window.open_history(mut s: Window, path: str, mut tx: Tx) needs { Machine
     s.ask_for_history(path, mut tx)
 }
 
+fn Window.move_history(mut s: Window, old: str, new: str) {
+    if std.mem.take(mut s.history) is .Some(h) {
+        if after_move(h.path, old, new) is .Some(path) { h.path = path }
+        s.history = .Some(h)
+    }
+    if s.history_target is .Some(was) && after_move(was, old, new) is .Some(path) {
+        s.history_target = .Some(path)
+    }
+}
+
+/// Until a move reaches HEAD, --follow needs the name from before the move.
+priv fn Window.history_source(s: Window, path: str) -> str {
+    for c in s.snapshot.changes {
+        if c.path != path { continue }
+        if c.status == .Renamed && c.old_path is .Some(old) { return old.clone() }
+        if c.status is .Untracked | .Added {
+            if s.history_target is .Some(current) && current == path && s.history_asked is .Some(from) { return from.clone() }
+            if s.history is .Some(h) && h.path == path && !h.names.is_empty() { return h.names[0].clone() }
+        }
+    }
+    path.clone()
+}
+
 priv fn Window.ask_for_history(mut s: Window, path: str, mut tx: Tx) {
-    s.history_asked = .Some(path.clone())
-    tx.wish(.Ask { question: .History { root: s.edits.root.clone(), path: path.clone() } })
+    let source = s.history_source(path)
+    s.history_target = .Some(path.clone())
+    s.history_asked = .Some(source.clone())
+    tx.wish(.Ask { question: .History { root: s.edits.root.clone(), path: source } })
 }
 
 /// There are new commits, perhaps of the file whose history shows.
 pub fn Window.read_history_again(mut s: Window, mut tx: Tx) {
     s.source.graph = repo.Graph.new(s.log.clone())
     // A refresh should never bring a previous file back on top of a new request.
-    if s.history_asked is .Some(path) { let again = path.clone(); s.ask_for_history(again, mut tx) }
+    if s.history_target is .Some(path) { let again = path.clone(); s.ask_for_history(again, mut tx) }
     else if s.history is .Some(h) { let path = h.path.clone(); s.ask_for_history(path, mut tx) }
 }
 
 pub fn Window.history_read(mut s: Window, move h: repo.History, mut tx: Tx) needs { Machine } {
     if !(s.history_asked is .Some(path) && path == h.path) { return }
     s.history_asked = .None
+    if std.mem.take(mut s.history_target) is .Some(path) { h.path = path }
     if h.graph.log.is_empty() {
         s.close_history(mut tx)
         s.notice("No history", "No commit has ${h.path} yet.")
@@ -147,6 +173,7 @@ pub fn Window.history_read(mut s: Window, move h: repo.History, mut tx: Tx) need
 }
 
 pub fn Window.close_history(mut s: Window, mut tx: Tx) needs { Machine } {
+    s.history_target = .None
     if std.mem.take(mut s.history_asked) is .Some(_) { tx.wish(.StopHistory) }
     if std.mem.take(mut s.history) is .Some(_) { s.close_commit() }
 }
@@ -154,6 +181,7 @@ pub fn Window.close_history(mut s: Window, mut tx: Tx) needs { Machine } {
 /// Shows the commit that a line is from.
 pub fn Window.go_to_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine } {
     if s.ask_owner(.Commit { id: id.clone() }, mut tx) { return }
+    s.history_target = .None
     if std.mem.take(mut s.history_asked) is .Some(_) { tx.wish(.StopHistory) }
     s.history = .None
     s.show(.Changes, mut tx)
