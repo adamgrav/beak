@@ -100,24 +100,39 @@ pub fn Window.go_elsewhere(s: Window, path: str, line: Option<u64>, mut tx: Tx) 
     true
 }
 
-/// Opens `paths`, each in the window that suits it.
-pub fn Window.open_from_outside(mut s: Window, paths: Vec<str>, mut tx: Tx) needs { Machine } {
+/// Settle each request before choosing the window for the next one. A
+/// folder in a Finder batch can be the new home for the remaining files.
+fn App.open_paths(mut a: App, win: u32, paths: Vec<str>, clock: i64) -> Vec<Asked> needs { Machine } {
+    let out: Vec<Asked> = []
     for path in paths {
-        let folder = is_folder(path)
-        let real = if folder {
-            match (try repo.open(path)) { .Ok((root, _)) => root, .Err(_) => path.clone() }
-        } else {
-            std.sys.Fs.resolve(path) ?? path.clone()
-        }
-        let keys: Vec<u32> = []
-        let roots: Vec<str> = []
-        for p in tx.peers { if p.kin.owner is .None { keys.push(p.key); roots.push(p.root.clone()) } }
-        let there = pick(roots.view_of(), real, folder)
-        if there is .Some(i) && keys[i] != s.key {
-            tx.wish(.Tell { win: keys[i], note: .Open { path: real } })
-        } else {
-            s.open_here(real, mut tx)
-        }
+        let (real, to) = destination(a.peers, path)
+        let asked = a.react(to ?? win, clock) { mut s, mut tx => s.open_here(real, mut tx) }
+        out.append_move(asked)
+    }
+    out
+}
+
+/// The resolved file or project and the main window best placed to open it.
+priv fn destination(peers: Vec<Peer>, path: str) -> (str, Option<u32>) needs { Machine } {
+    let folder = is_folder(path)
+    let real = if folder {
+        match (try repo.open(path)) { .Ok((root, _)) => root, .Err(_) => path.clone() }
+    } else {
+        std.sys.Fs.resolve(path) ?? path.clone()
+    }
+    let keys: Vec<u32> = []
+    let roots: Vec<str> = []
+    for p in peers { if p.kin.owner is .None { keys.push(p.key); roots.push(p.root.clone()) } }
+    let to: Option<u32> = match pick(roots.view_of(), real, folder) { .Some(i) => .Some(keys[i]), .None => .None }
+    (real, to)
+}
+
+fn Window.open_from_outside(mut s: Window, path: str, mut tx: Tx) needs { Machine } {
+    let (real, to) = destination(tx.peers, path)
+    if to is .Some(win) && win != s.key {
+        tx.wish(.Tell { win, note: .Open { path: real } })
+    } else {
+        s.open_here(real, mut tx)
     }
 }
 

@@ -12,3 +12,30 @@ test "Finder only drains requests with a live target" {
     w.app.used(1)
     assert w.for_open(3) == .Some(1)
 }
+
+test "Finder batches route subsequent files to projects just opened" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("present", ["one"])
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let other = folder("batch", ["two", "nested/三", "nested/é"])
+        defer { let _ = try std.sys.Fs.remove_tree(other) }
+        let starts: Vec<Option<str>> = [.Some(home.clone()), .None]
+        for start in starts {
+            let a = App.new(1)
+            let win = a.open(start, .None)
+            let _ = a.open_paths(win, [other.clone(), "$other/two", "$other/nested", "$other/nested/三",
+                "$other/nested", "$other/nested/é", "$other/two", home.clone(), "$home/one"], 1)
+            assert a.windows.len() == 3
+            for s in a.windows {
+                if s.edits.root == home {
+                    assert s.has("one") && s.pane.open.len() == 1
+                } else if s.edits.root == other {
+                    assert s.has("two") && s.pane.open.len() == 1
+                } else {
+                    assert s.edits.root == "$other/nested" && s.pane.open.len() == 2
+                    assert s.pane.open[0].path == "三" && s.pane.open[1].path == "é"
+                }
+            }
+        }
+    }
+}
