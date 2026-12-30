@@ -283,6 +283,7 @@ pub struct Access {
     priv active_owners: Vec<A11yOwnerFrame>
     priv active_stacks: Vec<A11yStackFrame>
     focus: ui.Id
+    priv fields: Vec<(u64, ui.Id)> = []
     voice: ui.Id
     diffs: u64
     marks: u64 = 0
@@ -976,6 +977,7 @@ priv fn preserve_skipped_container(
 /// Returns the same FNV-1a visibility signature as `visibility_signature`.
 priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a: ui.engine.Access) -> u64 {
     clear_tree(mut a.curr)
+    a.fields.clear()
     a.vis_text.clear()
     a.pending_names.clear()
     a.active_owners.clear()
@@ -1020,6 +1022,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_right_click = is_right_click || mk.right_click is .Some(_)
                 is_accessible = is_accessible || mk.extra == MARK_ACCESSIBLE
                 textbox = textbox || mk.extra == MARK_TEXTBOX
+                if mk.extra == MARK_FOCUS_FOR {
+                    let owner = mk.aux0.to_u64() | (mk.aux1.to_u64() << 32u64)
+                    a.fields.push((owner, decl.id[i]))
+                }
                 if mk.extra == MARK_RANGE || mk.extra == MARK_RANGE_ADJ || mk.extra == MARK_SLIDER {
                     has_range = true
                     is_adj_range = mk.extra != MARK_RANGE
@@ -1361,6 +1367,7 @@ fn mark_signature(decl: Decl) -> u64 {
 /// publishes its final coordinates once, instead of speaking every sample.
 pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engine.Shown, eph: ui.engine.Ephemera, laid_out: bool) {
     if a.defer_sync { return }
+    let prior = a.reported_focus()
     let marks = mark_signature(decl)
     collect_overlays(decl, shown, mut a.overlays)
     // A sprung scroll settling is its own event: another busy track must not hide it.
@@ -1379,10 +1386,18 @@ pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engi
         a.voice = eph.voice
         a.diffs = a.diffs + 1
     }
-    if eph.focus != a.focus {
-        a.update.focus = Option<ui.Id>.Some { value: eph.focus }
-        a.focus = eph.focus
+    a.focus = eph.focus
+    let field = a.reported_focus()
+    if field != prior { a.update.focus = .Some(field) }
+}
+
+/// Resolve against the committed tree. A field hidden by a modal or clipped out
+/// of the visible area cannot claim focus on behalf of its keyboard owner.
+pub fn Access.reported_focus(a: ui.engine.Access) -> ui.Id {
+    for (owner, field) in a.fields {
+        if owner == a.focus.bits && a.curr.find(field) is .Some(_) { return field }
     }
+    a.focus
 }
 
 /// Converts `s` to its 64-byte C ABI wire record using rebased text offsets `label_at`/`value_at`.
@@ -1465,7 +1480,7 @@ pub fn Access.pack_full(
     removed.clear()
     bytes.clear()
     pack_slice(a.curr.nodes, a.curr.bytes, mut nodes, mut bytes)
-    Option<ui.Id>.Some { value: a.focus }
+    Option<ui.Id>.Some { value: a.reported_focus() }
 }
 
 /// Coalesces `a` onto an already-staged update buffer before native flush: replaces `nodes` and
@@ -1495,7 +1510,7 @@ pub fn Access.pack_coalesced(
     removed.truncate(kept)
     for id in a.update.removed { removed.push(id.bits) }
     pack_slice(a.curr.nodes, a.curr.bytes, mut nodes, mut bytes)
-    Option<ui.Id>.Some { value: a.focus }
+    Option<ui.Id>.Some { value: a.reported_focus() }
 }
 
 /// The node `id` in the committed tree.
