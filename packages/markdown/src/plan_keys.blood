@@ -228,25 +228,60 @@ priv fn list_column(text: str, from: u64, current: u64, m: Lister, out: bool) ->
     if out { 0 } else { current + m.len + 1 }
 }
 
+/// The first nonblank line sets the distance for the selection. Move
+/// children and continuation lines by that distance, preserving tabs.
+priv fn indent_lines(mut e: editor.Edit, start: u64, until: u64, out: bool) {
+    let text = e.text.all()
+    let shift: Option<u64> = .None
+    let changes: Vec<editor.Change> = []
+    let at = start
+    while at < until {
+        let from = at
+        let end = line_end(text, from)
+        at = end + 1
+        let prefix = Cursor { at: from, to: end }
+        prefix.skip_all(text)
+        if prefix.at == end { continue }
+        if shift is .None {
+            let by = if marker_in(text[from..end]) is .Some(m) {
+                let col = list_column(text, from, prefix.col, m, out)
+                if out { prefix.col - col } else { col - prefix.col }
+            } else { 4u64 }
+            if by == 0 { return }
+            shift = .Some(by)
+        }
+        let by = shift ?? 0
+        let target = if out { prefix.col.saturating_sub(by) } else { prefix.col + by }
+        if target != prefix.col { changes.push(to_column(text, from, prefix.at, target)) }
+    }
+    e.change(move changes, .None)
+}
+
+/// Keep every whole tab that fits, then fill the remaining columns with spaces.
+priv fn to_column(text: str, from: u64, to: u64, target: u64) -> editor.Change {
+    let kept = Cursor { at: from, to }
+    kept.skip(text, target)
+    let keep = kept.at - if kept.rest > 0 { 1u64 } else { 0 }
+    let add = target - (Cursor { at: from, to: keep }).indent(text)
+    editor.Change { from: keep, to, with: std.text.repeat(" ", add) }
+}
+
 /// Moves the list item at the caret in or out by a level.
 fn indent(mut e: editor.Edit, out: bool) -> bool {
     let text = e.text.all()
     let (a, b) = e.range()
     let (from, to) = (line_start(text, a), line_end(text, a))
+    if b > to { indent_lines(mut e, from, b, out); return true }
     let .Some(m) = marker_in(text[from..to]) else { return false }
-    if b > to { return false }
     let prefix = Cursor { at: from, to: from + m.at }
     let current = prefix.indent(text)
     let target = list_column(text, from, current, m, out)
     if current == target { return true }
-    // Keep every whole tab that fits, then fill the remaining columns with spaces.
-    let kept = prefix
-    kept.skip(text, target)
-    let keep = kept.at - if kept.rest > 0 { 1u64 } else { 0 }
-    let add = target - (Cursor { to: keep, ..prefix }).indent(text)
-    let less = prefix.to - keep
+    let change = to_column(text, from, prefix.to, target)
+    let add = change.with.len()
+    let less = change.to - change.from
     let caret = editor.Caret.over(std.num.max(a.saturating_sub(less), from) + add, std.num.max(b.saturating_sub(less), from) + add)
-    e.change([editor.Change { from: keep, to: prefix.to, with: std.text.repeat(" ", add) }], .Some(editor.Carets { all: [caret] }))
+    e.change([change], .Some(editor.Carets { all: [caret] }))
     true
 }
 
