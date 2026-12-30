@@ -248,3 +248,38 @@ test "a restored draft belongs to its diff until the first scan or failure" {
         }
     }
 }
+
+test "a preview that starts showing a draft stays after the next scan" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("draft-preview", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for restart in [false, true] {
+            let tx = Tx {}
+            let s = diff_window(root, mut tx)
+            s.open("a", .None, true, mut tx)
+            s.edits.changed("a", "edited")
+            let next = diff_after_write(s)
+            let deleted = diff_after_write(s)
+            deleted.snapshot.changes[1].status = .Deleted
+            deleted.snapshot.changes[1].new = ""
+            deleted.diffs[1].file = diff_of(deleted.snapshot.changes[1], "")
+            deleted.listing.files = ["c"]
+            s.answered(.Fresh { fresh: move deleted }, mut tx)
+            s.open_diff(of_file("a"), false, mut tx)
+            assert s.pane.open[1].preview && !s.is_dirty(s.pane.open[1])
+            if restart {
+                let kept = s.as_kept()
+                s = Window.load(1, .Some(root.clone()), mut tx)
+                s.edits.git = true
+                s.bring_back(kept, mut tx)
+            }
+            s.answered(.Fresh { fresh: move next }, mut tx)
+            s.adopt_lost(mut tx)
+            assert s.is_dirty(s.pane.open[1])
+            assert !s.pane.open[1].preview
+            s.open_diff(of_file("c"), false, mut tx)
+            assert s.pane.open.len() == 3 && s.pane.open[2].preview
+            assert s.edits.draft("a") == .Some("edited")
+        }
+    }
+}
