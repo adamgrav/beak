@@ -17,6 +17,7 @@ pub struct Colours {
     of: Option<(u64, u64, u64)> = .None
     /// The path whose language the session is for.
     path: str = ""
+    named: Option<highlights.Lang> = .None
     /// How many line tints were built, for tests.
     built: u64 = 0
 }
@@ -31,12 +32,20 @@ pub fn look_of_kind(k: highlights.Kind) -> kit.Syntax {
     }
 }
 
-priv fn session_of(path: str, t: editor.Text) -> Option<highlights.Session> {
-    // A shebang is the only contents-based hint. Don't copy a whole stretch for it.
-    let first = t.line(0)
-    let lang = highlights.Lang.of_file(path, if first.starts_with("#!") { first.to_owned() } else { "" })?
-    if lang == highlights.PLAIN { return .None }
-    .Some(highlights.Session.open(lang, t.len(), t.stretches()) { i => t.stretch(i) })
+/// Only scripts whose filename leaves the language open need to
+/// consult the first line again after a change.
+priv fn Buffer.language(b: Buffer) -> Option<highlights.Lang> {
+    let named = b.colours.named
+    if named is .Some(lang) && lang != highlights.AUTO { return named }
+    let first = b.edit.text.line(0)
+    if first.starts_with("#!") { highlights.Lang.of_file(b.path, first) } else { named }
+}
+
+priv fn Buffer.session_of(b: Buffer, lang: Option<highlights.Lang>) -> Option<highlights.Session> {
+    let .Some(kind) = lang else { return .None }
+    if kind == highlights.PLAIN { return .None }
+    let t = b.edit.text
+    .Some(highlights.Session.open(kind, t.len(), t.stretches()) { i => t.stretch(i) })
 }
 
 /// Brings the colours in step with the text, as far as shows, and reads on if there is more.
@@ -45,7 +54,10 @@ pub fn Buffer.colour(mut b: Buffer) {
     let rev = b.edit.rev()
     let s = std.mem.take(mut b.colours.session)
     let moved = b.colours.of is .Some(_) && b.colours.path != b.path
-    if moved { s = .None }
+    if moved || b.colours.of is .None { b.colours.named = highlights.Lang.of_file(b.path, "") }
+    let resolve = moved || b.colours.of is .None || b.colours.rev != rev
+    let language: Option<highlights.Lang> = if resolve { b.language() } else { .None }
+    if moved || (resolve && s is .Some(known) && language != .Some(known.lang())) { s = .None }
     let same = s is .Some(_) && b.colours.rev == rev && b.colours.of is .Some(_)
     if s is .Some(_) && b.colours.rev != rev {
         let .Some(known) = move s else { return }
@@ -57,7 +69,7 @@ pub fn Buffer.colour(mut b: Buffer) {
         s = if fits { .Some(known) } else { .None }
     }
     let fresh = moved || (s is .None && (b.colours.of is .None || b.colours.rev != rev))
-    if fresh { s = session_of(b.path, b.edit.text) }
+    if fresh { s = b.session_of(language) }
     b.colours.rev = rev
     if b.colours.path != b.path { b.colours.path = b.path.clone() }
     let .Some(known) = move s else {
