@@ -17,6 +17,8 @@ priv struct Draft {
     disk: str
     /// A successful save which the repository worker has yet to see.
     saved: bool = false
+    /// Reopened from a diff before its first working tree snapshot.
+    restoring: bool = false
     /// The text that is not saved yet.
     unsaved: Option<Writing> = .None
 }
@@ -200,6 +202,20 @@ pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) needs { std.sys.Fs } 
     }
 }
 
+fn Edits.wait_for_diff(mut e: Edits, path: str) {
+    let (at, there) = e.at(path)
+    if there { e.drafts[at].restoring = e.drafts[at].unsaved is .Some(_) }
+}
+
+fn Edits.waiting_for_diff(e: Edits, path: str) -> bool {
+    let (at, there) = e.at(path)
+    there && e.drafts[at].restoring && e.drafts[at].unsaved is .Some(_)
+}
+
+fn Edits.stop_waiting(mut e: Edits) {
+    for d in mut e.drafts { d.restoring = false }
+}
+
 fn Edits.loaded_if(mut e: Edits, snapshot: repo.Snapshot, current: |str, str| -> bool) {
     if e.drafts.is_empty() { return }
     let pending: Vec<u64> = []
@@ -215,7 +231,7 @@ fn Edits.loaded_if(mut e: Edits, snapshot: repo.Snapshot, current: |str, str| ->
             pending.push(at)
         }
     }
-    for d in mut e.drafts { d.saved = false }
+    for d in mut e.drafts { d.saved = false; d.restoring = false }
     for at in pending { e.drafts[at].saved = true }
     e.drafts.retain { d => d.saved || d.unsaved is .Some(_) }
 }
@@ -271,13 +287,17 @@ priv fn Buffer.read_draft(mut b: Buffer, text: str) {
 
 pub fn Edits.changed(mut e: Edits, path: str, move text: str) {
     let (at, there) = e.at(path)
-    if there { e.drafts[at].unsaved = if text == e.drafts[at].disk { .None } else { .Some(.Whole { text }) } }
+    if there {
+        e.drafts[at].restoring = false
+        e.drafts[at].unsaved = if text == e.drafts[at].disk { .None } else { .Some(.Whole { text }) }
+    }
 }
 
 /// Keeps the unsaved text in step with the open buffer.
 fn Edits.typed(mut e: Edits, b: Buffer) {
     let (at, there) = e.at(b.path)
     if !there { return }
+    e.drafts[at].restoring = false
     let old = std.mem.take(mut e.drafts[at].unsaved)
     e.drafts[at].unsaved = writing(move old, b, e.drafts[at].disk)
 }
@@ -335,6 +355,7 @@ pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { r
         if kept {
             e.drafts[at].disk = text
             e.drafts[at].unsaved = .None
+            e.drafts[at].restoring = false
             e.drafts[at].saved = true
             out.any = true
         }

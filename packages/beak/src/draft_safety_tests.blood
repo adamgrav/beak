@@ -209,3 +209,42 @@ test "draft safety when reopening a diff before the save reaches the worker" {
         assert s.has_blocks(0) && s.changes.d.editing.file is .None
     }
 }
+
+test "a restored draft belongs to its diff until the first scan or failure" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("waiting-draft", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for all in [true, false] {
+            for mode in 0..4u64 {
+                let tx = Tx {}
+                let s = diff_window(root, mut tx)
+                s.open_diff(if all { DiffTab.all(.None) } else { of_file("a") }, true, mut tx)
+                s.edits.opened("a", "a")
+                s.edits.changed("a", "edited")
+                assert s.is_held("a") && !s.has("a")
+                let fresh = Window.load(1, .Some(root.clone()), mut tx)
+                fresh.edits.git = mode != 3
+                fresh.bring_back(s.as_kept(), mut tx)
+                assert fresh.is_held("a")
+                if mode != 3 {
+                    assert !fresh.has("a")
+                    assert fresh.is_dirty(fresh.pane.open[0])
+                    assert fresh.lost_with([fresh.pane.open[0].path.clone()]) == ["a"]
+                }
+                if mode == 2 {
+                    fresh.answered(.Failed { why: "read failed" }, mut tx)
+                } else if mode < 2 {
+                    if mode == 1 { s.snapshot.changes[1].staged = true }
+                    fresh.answered(.Fresh { fresh: diff_after_write(s) }, mut tx)
+                }
+                fresh.adopt_lost(mut tx)
+                assert fresh.is_held("a") && fresh.has("a") == (mode != 0)
+                assert fresh.edits.draft("a") == .Some("edited")
+                if mode != 0 {
+                    let .Some(at) = fresh.pane.find("a") else { assert false; return }
+                    assert fresh.pane.open[at].edit.text.same("edited")
+                }
+            }
+        }
+    }
+}
