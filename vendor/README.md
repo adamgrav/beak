@@ -14,6 +14,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 ## Changes since the baseline
 
 - `Runner.next_prepared` lets Beak restore a new window’s placement and viewport before drawing. The macOS host checks every window’s inbox and waits on a single AppKit queue, so Beak opts into `Runner.share_events`. Individual window deadlines, display ticks and file descriptor wakes still apply.
+- The macOS runner waits for a requested display-link tick instead of polling an animation every 16 ms. AppKit can stop the ticks for a covered window. File changes and explicit timer deadlines still wake the runner.
 - `Shell.wake_at` bounds the next wait without sending a message. The regular recovery snapshot can run on time without redrawing the editor.
 - The main Metal layer uses two display surfaces to shorten the queue during scrolling. Uploads still use three slots.
 - `mac/metal_mac.m` draws text using the same smoothing weights as AppKit. Monochrome masks vary by luminance. Color emoji keep one shape across text colors. Labels aligned on their cap height use the original outlines. The renderer also shares a conversion table for eight-bit sRGB.

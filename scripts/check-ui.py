@@ -14,10 +14,32 @@ ROOT = Path(__file__).resolve().parents[1]
 import_ui = runpy.run_path(str(ROOT / 'scripts/import-ui.py'))['copy_ui']
 
 
+def check_preparation(upstream, source):
+    """The extra hook must leave the runner's ordinary turn and unwinding alone."""
+    def turn(text, name):
+        start = text.index(f'pub fn Runner.{name}<')
+        return text[start:text.index('\n}\n', start) + 2]
+
+    original = turn(upstream.read_text(), 'next')
+    expected = original.replace('Runner.next<', 'Runner.next_prepared<').replace(
+        '    draw: |WinId,', '    prepare: |mut S, mut ui.app.Runner<WinId, Msg>| -> (),\n    draw: |WinId,'
+    ).replace(
+        '                r.reconcile_windows()',
+        '                let seq = r.next_win_seq\n'
+        '                r.reconcile_windows()\n'
+        '                if seq != r.next_win_seq { prepare(mut state, mut r) }'
+    )
+    actual = source.read_text()
+    if turn(actual, 'next') != original or turn(actual, 'next_prepared') != expected:
+        raise SystemExit('Runner.next and next_prepared must differ only by the opening hook')
+
+
 def verify(checkout, raw):
     with tempfile.TemporaryDirectory(prefix='beak-ui-') as tmp:
         base = Path(tmp) / 'baseline'
         import_ui(checkout, base)
+        runner = Path('ui.app/runner.blood')
+        check_preparation(base / runner, ROOT / 'vendor' / runner)
         work = Path(tmp) / 'blood'
         work.mkdir()
         with subprocess.Popen(['git', '-C', checkout, 'archive', 'HEAD'],
@@ -41,7 +63,7 @@ def verify(checkout, raw):
 
         tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction',
                  'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi',
-                 'a11y', 'scope', 'slab/memo', 'routing/on_click']
+                 'a11y', 'scope', 'slab/memo', 'routing/on_click', 'app/runner_internal']
         if not raw:
             check_weighted_letters(work)
         env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))

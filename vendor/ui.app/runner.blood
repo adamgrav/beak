@@ -1231,9 +1231,13 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
             return 0u64
         }
-        // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
-        // busy-spin with wait_ms = 0 when the session itself has no pending work.
-        if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && ui.app.ACTIVE_WAIT_MS < best {
+        // On macOS an armed display link posts the next tick to the shared
+        // event queue. A covered window may get no ticks for minutes. Polling
+        // every 16 ms cannot advance its animation, and the link resumes
+        // when visible. Real timers and pending submissions still wake us.
+        let active = r.live[i].session.scene.wants_frame_now()
+        let linked = std.os.target_os() == OS_MACOS && !r.headless && r.live[i].sh.requested_ticks()
+        if ((active && !linked) || r.live[i].sh.needs_active_disarm(active)) && ui.app.ACTIVE_WAIT_MS < best {
             best = ui.app.ACTIVE_WAIT_MS
         }
         if r.live[i].session.scene.next_deadline_ns() is .Some(deadline_ns) {
@@ -2593,15 +2597,88 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
     draw: |WinId, S, mut ui.View<Msg>| -> (),
     update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
 ) -> bool from {} needs { ui.WindowHost } {
-    r.next_prepared(
-        mut state,
-        { s, mut sh => shell(s, mut sh) },
-        { mut _, mut _ => },
-        { win, s, mut v => draw(win, s, mut v) },
-        { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
-    )
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<Msg>.Done
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            shell(state, mut r.sh)
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid = r.slot_id(slot)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw(wid, state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let sink = r.begin_on_any(slot)
+                update(mut state, move msg, mut sink)
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    clean = true
+    !r.should_exit()
 }
 
+// Keep Runner.next identical to upstream. Blood 0.0.26 cannot forward
+// these inline blocks through a closure when they raise or exit their
+// caller. scripts/check-ui.py checks the two entry points stay in sync.
 /// Calls prepare after opening native windows and before the first layout and
 /// reveal. This lets a client restore placement, UI scale and native font features
 /// without an initial submit at the wrong size or a second window-opening turn.
