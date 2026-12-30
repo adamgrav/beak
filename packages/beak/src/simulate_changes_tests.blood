@@ -417,3 +417,39 @@ fn stroll(seed: u64) needs { Ground, std.sys.Stdio } {
 test "changes are staged and discarded as asked while the files change" (seed: u64) {
     provide { std.sys.Host, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), repo.Trash.Folder("/nowhere") } { stroll(seed) }
 }
+
+test "a queued discard checks untracked files before touching the tracked ones" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()) } {
+        in_scratch("discard-save") { base =>
+            let root = "$base/project"
+            assert (try std.sys.Fs.make_dir_all(root)) is .Ok(_)
+            provide { repo.Trash.Folder("$base/trash") } {
+                make_yard(root)
+                let tracked = "$root/${KEPT[0].0}"
+                assert (try std.sys.Fs.write_atomic(tracked, "changed")) is .Ok(_)
+                assert (try std.sys.Fs.write_atomic("$root/new", "original")) is .Ok(_)
+                let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+                defer wake.close()
+                let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+                defer worker.close()
+                let y = Yard.start(root, worker)
+                let _ = worker.deliver()
+                while worker.answer() is .Some(a) {
+                    y.run(worker) { mut s, mut tx => s.answered(a.clone(), mut tx) }
+                }
+                y.run(worker) { mut s, mut tx =>
+                    s.ask_to_discard("")
+                    s.answer(.Lose, mut tx)
+                }
+                assert (try std.sys.Fs.write_atomic("$root/new", "a later save")) is .Ok(_)
+                assert worker.deliver() is .Some(.Discard { .. })
+                assert (std.sys.Fs.read_text("$root/new") ?? "") == "a later save"
+                assert (std.sys.Fs.read_text(tracked) ?? "") == "changed"
+                while worker.answer() is .Some(a) {
+                    y.run(worker) { mut s, mut tx => s.answered(a.clone(), mut tx) }
+                }
+                assert y.app.windows[0].edits.ask is .Some(.Notice { .. })
+            }
+        }
+    }
+}

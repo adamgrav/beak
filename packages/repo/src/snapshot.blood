@@ -86,12 +86,18 @@ priv fn side(e: Entry, status: Status, staged: bool, from: str) -> Side {
 /// Every change in the repository containing `dir`, staged ones first, then sorted by path. A
 /// folder outside of any has none.
 pub fn snapshot(dir: str, compare: Compare) -> Snapshot needs { Machine } fails { Fault } {
+    snapshot_if(dir, compare, { _ => true })?
+}
+
+/// The same read as a refresh, limited to entries a queued operation might replace.
+priv fn snapshot_if(dir: str, compare: Compare, include: |Entry| -> bool) -> Snapshot needs { Machine } fails { Fault } {
     let (root, git) = open(dir)?
     if !git { return Snapshot { name: folder_name(root), root, git } }
     let Head { branch, link, entries, .. } = status(root)?
 
     let sides: Vec<Side> = Vec.new()
     for e in entries {
+        if !include(e) { continue }
         match compare {
             .Head => if e.status is .Some(status) { sides.push(side(e, status, false, "HEAD")) }
             .Stages => {
@@ -211,4 +217,39 @@ priv fn is_still(root: str, change: Change) -> bool needs { std.sys.Fs } fails {
         .Some(picture) => std.bytes.eq(now.view_of(), picture.view_of())
         .None => true
     }
+}
+
+/// Keep the identity of a change at the time of the question without copying
+/// an entire diff into a dialog. The print covers both sides, including binary
+/// data. Compare the kind and lock as well (for example file versus symlink).
+@derive(Eq)
+pub struct ChangeStamp {
+    pub path: str
+    staged: bool
+    status: Status
+    before: Option<str>
+    sides: Option<(bool, bool)>
+    print: u64
+    locked: Option<str>
+}
+
+pub fn Change.stamp(c: Change) -> ChangeStamp {
+    ChangeStamp { path: c.path.clone(), staged: c.staged, status: c.status, before: c.old_path.clone(), sides: c.sides, print: c.print, locked: c.locked.clone() }
+}
+
+/// Git has a chance to change the index too while a question is open.
+/// Read just the selected files in the worker. Like the snapshot, both
+/// lists are in path order and contain only unstaged entries.
+priv fn check_paths(root: str, expected: [ChangeStamp]) needs { Machine } fails { Fault } {
+    if expected.len == 0 { return }
+    let names: std.Set<str> = std.Set.new()
+    for c in expected { let _ = names.insert_str_view(c.path) }
+    let fresh = snapshot_if(root, .Stages, { e => names.contains_str(e.path) })?
+    let at = 0u64
+    for c in fresh.changes {
+        if c.staged { continue }
+        if at >= expected.len || c.stamp() != expected[at] { fail Fault.changed_meanwhile() }
+        at += 1
+    }
+    if at != expected.len { fail Fault.changed_meanwhile() }
 }

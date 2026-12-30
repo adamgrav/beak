@@ -147,7 +147,8 @@ priv fn MergeModel.work(mut m: MergeModel, worker: repo.Worker<Diff>) -> Option<
                 m.staged[i] = m.disk[i].clone()
                 m.unmerged.retain { path => path != p }
             }
-            .Take { path, ours } => {
+            .Take { expected, ours } => {
+                let path = expected.path.clone()
                 if path != "gone.txt" { return .Some("chose an entire version of $path") }
                 m.disk[2] = if ours { .Some(MERGE_OURS[2].clone()) } else { .None }
                 m.staged[2] = m.disk[2].clone()
@@ -379,6 +380,29 @@ test "a merge continues and aborts with the missing file kept or deleted" {
                 .Choose(.Ours), .Choose(.Theirs), .Choose(.Both), .Undo, .Choose(.Both), .Resolved, .Work, .Work,
                 .Stage(1), .Press(.StageAnyway), .Work, .Version, .Press(answer), .Work, .Continue, .Work,
                 .Again, .Abort, .Press(.Abort), .Work])
+        }
+    }
+}
+
+test "a queued version never deletes an edit saved after the question" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        in_scratch("conflict-save") { root =>
+            merge_make(root)
+            let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+            defer wake.close()
+            let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+            defer worker.close()
+            let m = MergeModel { yard: Yard.start(root, worker) }
+            m.merge()
+            for step in [MergeStep.Work, MergeStep.Version, MergeStep.Press(.DeleteFile)] {
+                assert m.act(worker, step) is .None
+            }
+            assert m.yard.app.windows[0].busy.any()
+            assert (try std.sys.Fs.write_atomic("$root/gone.txt", "a later save\n")) is .Ok(_)
+            let _ = m.work(worker)
+            assert merge_disk(root)[2] == .Some("a later save\n")
+            assert m.yard.app.windows[0].edits.ask is .Some(.Notice { .. })
+            assert (git_says(root, ["ls-files", "-u", "--", "gone.txt"]) ?? "").contains("gone.txt")
         }
     }
 }
