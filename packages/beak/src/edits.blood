@@ -15,6 +15,8 @@ priv struct Draft {
     path: str
     /// The text the file on disk is known to hold.
     disk: str
+    /// A successful save which the repository worker has yet to see.
+    saved: bool = false
     /// The text that is not saved yet.
     unsaved: Option<Writing> = .None
 }
@@ -108,6 +110,13 @@ pub fn Edits.draft(e: Edits, path: str) -> Option<str> {
     match e.drafts[at].unsaved { .Some(w) => .Some(w.text(e.drafts[at].disk)), .None => .None }
 }
 
+fn Edits.just_saved(e: Edits, path: str) -> bool {
+    let (at, there) = e.at(path)
+    there && e.drafts[at].saved
+}
+
+fn Edits.awaiting_scan(e: Edits) -> bool { e.drafts.any { d => d.saved } }
+
 pub fn Edits.is_unsaved(e: Edits, path: str) -> bool {
     let (at, there) = e.at(path)
     there && e.drafts[at].unsaved is .Some(_)
@@ -186,24 +195,29 @@ fn holds_text(c: repo.Change) -> bool {
 /// Takes in the files as they are on disk now, keeping what is unsaved.
 pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) needs { std.sys.Fs } {
     let root = e.root.clone()
-    e.loaded_if(snapshot) { c =>
-        // The worker can have read this file before a save followed by undo.
-        // Confirm only a match that would otherwise drop a draft.
-        (try repo.read(whole(root, c.path))) is .Ok(file) && file.locked is .None && file.text == c.new
+    e.loaded_if(snapshot) { path, text =>
+        (try repo.read(whole(root, path))) is .Ok(file) && file.locked is .None && file.text == text
     }
 }
 
-fn Edits.loaded_if(mut e: Edits, snapshot: repo.Snapshot, current: |repo.Change| -> bool) {
+fn Edits.loaded_if(mut e: Edits, snapshot: repo.Snapshot, current: |str, str| -> bool) {
     if e.drafts.is_empty() { return }
+    let pending: Vec<u64> = []
     for c in snapshot.changes {
         if !holds_text(c) { continue }
-        // Something else wrote the same text.
         let (at, there) = e.at(c.path)
-        if there && e.drafts[at].unsaved is .Some(w) && w.same(e.drafts[at].disk, c.new) && current(c) {
+        if !there { continue }
+        // A scan started before Save can still be in flight. Only go back to
+        // disk if a match would drop a draft or a scan contradicts our save.
+        if e.drafts[at].unsaved is .Some(w) && w.same(e.drafts[at].disk, c.new) && current(c.path, c.new) {
             e.drafts[at].unsaved = .None
+        } else if e.drafts[at].saved && c.new != e.drafts[at].disk && current(c.path, e.drafts[at].disk) {
+            pending.push(at)
         }
     }
-    e.drafts.retain { d => d.unsaved is .Some(_) }
+    for d in mut e.drafts { d.saved = false }
+    for at in pending { e.drafts[at].saved = true }
+    e.drafts.retain { d => d.saved || d.unsaved is .Some(_) }
 }
 
 /// Notes the text on disk of a file about to be edited.
@@ -211,6 +225,7 @@ pub fn Edits.opened(mut e: Edits, path: str, text: str) {
     let (at, there) = e.at(path)
     if there {
         if e.drafts[at].unsaved is .Some(_) || e.drafts[at].disk == text { return }
+        e.drafts[at].saved = false
         e.drafts[at].disk = text.clone()
         return
     }
@@ -310,7 +325,12 @@ pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { r
                 false
             }
         }
-        if kept { e.drafts[at].disk = text; e.drafts[at].unsaved = .None; out.any = true }
+        if kept {
+            e.drafts[at].disk = text
+            e.drafts[at].unsaved = .None
+            e.drafts[at].saved = true
+            out.any = true
+        }
     }
     out
 }

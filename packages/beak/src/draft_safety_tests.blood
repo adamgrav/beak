@@ -16,7 +16,7 @@ test "draft safety when unavailable content is represented by empty strings" {
         let e = Edits {}
         e.opened("a", "base")
         e.changed("a", "")
-        e.loaded_if(repo.Snapshot { root: "", git: true, name: "test", changes: [move c] }) { _ => true }
+        e.loaded_if(repo.Snapshot { root: "", git: true, name: "test", changes: [move c] }) { _, _ => true }
         if i == 5 { assert !e.is_unsaved("a") } else { assert e.draft("a") == .Some("") }
     }
 }
@@ -95,6 +95,8 @@ test "draft safety on undo in an inline diff after an external edit" {
         fresh.diffs[1].file = diff_of(fresh.snapshot.changes[1], "external")
         s.take_in(move fresh, mut tx)
         assert s.changes.files[0].new.text == "mine a"
+        // Another file was saved while this draft survived.
+        s.stale = true
         let undo = conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 3)
         s.on_diff(.Input { ev: undo }, mut tx)
         assert !s.edits.is_unsaved("a")
@@ -144,5 +146,66 @@ test "draft safety when a diff can no longer show an empty draft" {
         assert s.changes.d.editing.file is .None
         assert s.has("a") && s.edits.draft("a") == .Some("")
         assert s.move_blocked("closed", "a", tx)
+    }
+}
+
+test "draft safety when Replace All and Undo Replace reach the inline editor" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-replace", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        s.toggle_diff_edit(mut tx)
+        s.paste_in_diff("mine ", mut tx)
+        let what = repo.Replace {
+            query: repo.Query { text: "mine" }, with: "ours",
+            files: [("a", [repo.Place { line: 1, byte: 0 }])]
+        }
+        s.replace_all(move what, mut tx)
+        assert s.edits.draft("a") == .Some("ours a")
+        assert s.changes.files[0].new.text == "ours a"
+        assert s.changes.d.editing.file is .None
+        s.toggle_diff_edit(mut tx)
+        s.undo_replace(mut tx)
+        assert s.edits.draft("a") == .Some("mine a")
+        assert s.changes.files[0].new.text == "mine a"
+        assert s.changes.d.editing.file is .None
+        assert std.sys.Fs.read_text("$root/a")? == "a"
+    }
+}
+
+test "draft safety when reopening a diff before the save reaches the worker" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-saved", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        s.toggle_diff_edit(mut tx)
+        s.paste_in_diff("mine ", mut tx)
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "mine a"
+        s.show_diff(of_file("c"), true, mut tx)
+        s.show_diff(of_file("a"), true, mut tx)
+        assert s.changes.files[0].new.text == "mine a"
+        // A pre-save scan may finish after that tab switch.
+        let old = diff_after_write(s)
+        s.take_in(move old, mut tx)
+        assert s.changes.files[0].new.text == "mine a"
+        assert !s.has_blocks(0)
+        s.toggle_diff_edit(mut tx)
+        s.paste_in_diff("more ", mut tx)
+        s.save_current(mut tx)
+        assert s.edits.ask is .None && !s.edits.is_unsaved("a")
+        assert std.sys.Fs.read_text("$root/a")? == "more mine a"
+        // A real external write back to the old value must still win.
+        std.sys.Fs.write_atomic("$root/a", "a")?
+        let reverted = diff_after_write(s)
+        s.take_in(move reverted, mut tx)
+        assert s.changes.files[0].new.text == "a"
+        assert s.has_blocks(0) && s.changes.d.editing.file is .None
     }
 }
