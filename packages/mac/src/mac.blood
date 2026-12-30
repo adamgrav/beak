@@ -244,7 +244,10 @@ pub fn beak_should_terminate(delegate: u64, _sel: u64, sender: u64) -> u64 needs
 
 @c_fn("beak_open_urls")
 pub fn beak_open_urls(_delegate: u64, _sel: u64, app: u64, urls: u64) needs { Mac } {
-    let paths = Mac.send1(urls, Mac.selector(c"valueForKey:"), native("path"))
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let paths = paths_from_urls(urls)
+    if Mac.send(paths, Mac.selector(c"count")) == 0 { return }
     let key = Mac.selector(c"beakOpened")
     let before = Mac.associated(app, key)
     let all = if before == 0 { paths } else { Mac.send1(before, Mac.selector(c"arrayByAddingObjectsFromArray:"), paths) }
@@ -263,13 +266,18 @@ pub fn offer_opened(host: u64) needs { Mac } {
 pub fn opened() -> Vec<str> needs { Mac } {
     let key = Mac.selector(c"beakOpened")
     let all = Mac.associated(app(), key)
+    if all == 0 { return [] }
+    let out = read_paths(all)
+    Mac.associate(app(), key, 0, 0x301)
+    out
+}
+
+priv fn read_paths(all: u64) -> Vec<str> needs { Mac } {
     let out: Vec<str> = []
-    if all == 0 { return out }
     for i in 0..Mac.send(all, Mac.selector(c"count")) {
         let text = Mac.send1(all, Mac.selector(c"objectAtIndex:"), i)
         if Mac.text_of(text, Mac.selector(c"UTF8String")) is .Some(path) { out.push(path.clone()) }
     }
-    Mac.associate(app(), key, 0, 0x301)
     out
 }
 
@@ -853,8 +861,13 @@ priv fn has_file_urls(info: u64) -> bool needs { Mac } {
 }
 
 priv fn file_paths(info: u64) -> Vec<str> needs { Mac } {
-    let out: Vec<str> = []
-    let urls = dragged_urls(info)
+    read_paths(paths_from_urls(dragged_urls(info)))
+}
+
+/// Keep the native strings until the first window can take them. A URL sent
+/// to the app may have a local-looking path even when it isn't a file URL.
+priv fn paths_from_urls(urls: u64) -> u64 needs { Mac } {
+    let out = Mac.send(Mac.find_class(c"NSMutableArray"), Mac.selector(c"array"))
     if urls == 0 { return out }
     let url_class = Mac.find_class(c"NSURL")
     for i in 0..Mac.send(urls, Mac.selector(c"count")) {
@@ -865,10 +878,8 @@ priv fn file_paths(info: u64) -> Vec<str> needs { Mac } {
         let url = if Mac.send(one, Mac.selector(c"isFileReferenceURL")) & 0xff == 0 { one } else { Mac.send(one, Mac.selector(c"filePathURL")) }
         if url == 0 { continue }
         let text = Mac.send(url, Mac.selector(c"path"))
-        if text == 0 { continue }
-        let .Some(path) = Mac.text_of(text, Mac.selector(c"UTF8String")) else { continue }
-        if !path.starts_with("/") { continue }
-        out.push(path.clone())
+        if text == 0 || Mac.send(text, Mac.selector(c"isAbsolutePath")) & 0xff == 0 { continue }
+        let _ = Mac.send1(out, Mac.selector(c"addObject:"), text)
     }
     out
 }
