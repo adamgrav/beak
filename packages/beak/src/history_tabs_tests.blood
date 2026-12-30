@@ -62,3 +62,56 @@ test "file history remembers earlier names and keeps the remaining files availab
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "diff switches do not inherit another tab's scrollbar hover or repeat" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("review-indicators", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.snapshot.changes = [repo.Change { path: path.clone(), status: .Modified, old: "old\n", new: "changed!\n".repeat(200) } for path in ["a", "b"]]
+        for path in ["a", "b", "a"] {
+            s.open_diff(DiffTab.of(.None, Side { path: path.clone(), staged: false }), true, mut tx)
+            s.face_diff()
+            s.fit()
+            assert s.changes.d.scroll.most_y() > 0.0
+            assert s.changes.d.scroll.repeat_at() is .None
+            assert !s.changes.d.scroll.near && !s.changes.d.scroll.over
+            assert s.changes.d.scroll.bars_due(kit.Bars { now: 100 }) is .None
+            s.changes.d.scroll.indicate(100, false, true)
+            s.changes.d.scroll.near = true
+            s.changes.d.scroll.over = true
+            let (w, h) = (s.changes.d.scroll.w, s.changes.d.scroll.h)
+            assert s.changes.d.scroll.grab(w - 3.0, h - 9.0, 0.0, false, 100)
+            assert s.changes.d.scroll.repeat_at() is .Some(_)
+        }
+    }
+}
+
+test "diff switches use only the first matching side for a single-file tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("review-duplicate", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Modified, old: "", new: "index", staged: true }
+            repo.Change { path: "a", status: .Modified, old: "index", new: "first" }
+            repo.Change { path: "a", status: .Modified, old: "index", new: "second" }
+        ]
+        s.open_diff(DiffTab.of(.None, Side { path: "a", staged: false }), true, mut tx)
+        s.face_diff()
+        assert s.changes.places == [1]
+        assert s.changes.files.len() == 1 && s.changes.files[0].new.text == "first"
+        s.open_diff(DiffTab.all(.None), true, mut tx)
+        s.face_diff()
+        assert s.changes.places == [0, 1, 2] && s.changes.files.len() == 3
+        s.open_diff(DiffTab.of(.None, Side { path: "a", staged: true }), true, mut tx)
+        s.face_diff()
+        assert s.changes.places == [0] && s.changes.files[0].new.text == "index"
+    }
+}
