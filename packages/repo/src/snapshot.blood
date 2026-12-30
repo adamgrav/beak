@@ -240,17 +240,19 @@ pub fn Change.stamp(c: Change) -> ChangeStamp {
 }
 
 /// Git has a chance to change the index too while a question is open.
-/// Read just the selected files in the worker. Like the snapshot, both
-/// lists are in path order and contain only unstaged entries.
+/// The window can have sorted the selected files into tree order. Match
+/// them in Git path order, retaining every check on the change itself.
 priv fn check_paths(root: str, expected: [ChangeStamp]) needs { Machine } fails { Fault } {
     if expected.len == 0 { return }
     let names: std.Set<str> = std.Set.new()
     for c in expected { let _ = names.insert_str_view(c.path) }
     let fresh = snapshot_if(root, .Stages, { e => names.contains_str(e.path) })?
+    let ordered = expected.to_vec()
+    ordered.sort_by { a, b => a.path.cmp(b.path) }
     let at = 0u64
     for c in fresh.changes {
         if c.staged { continue }
-        if at >= expected.len || c.stamp() != expected[at] { fail Fault.changed_meanwhile() }
+        if at >= expected.len || c.stamp() != ordered[at] { fail Fault.changed_meanwhile() }
         at += 1
     }
     if at != expected.len { fail Fault.changed_meanwhile() }
@@ -258,5 +260,10 @@ priv fn check_paths(root: str, expected: [ChangeStamp]) needs { Machine } fails 
 
 /// Abort may undo changes outside the files that still have markers.
 pub fn Snapshot.stamps(s: Snapshot) -> Vec<ChangeStamp> {
-    s.changes.map { c => c.stamp() }
+    let stamps = s.changes.map { c => c.stamp() }
+    // A folder may come before a root file only in the window.
+    stamps.sort_by { a, b =>
+        if a.staged != b.staged { if a.staged { .Less } else { .Greater } } else { a.path.cmp(b.path) }
+    }
+    stamps
 }
