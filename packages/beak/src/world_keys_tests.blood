@@ -94,3 +94,59 @@ test "menu shortcuts cannot crowd out controls added to a small scene" {
         assert picked == 62
     }
 }
+
+priv fn draw_tick(static_view: bool, mut v: ui.View<u32>) {
+    if static_view { v.static_between_ticks() }
+    v.button("file", "File", 1)
+    v.hotkey_in(ui.Id.none(), 1, 1)
+}
+
+priv fn ignore_tick(mut _app: bool, move _id: u32, move cmds: ui.Cmds<u32>) -> ui.Cmds<u32> { cmds }
+
+test "only a clock independent draft survives a later display tick" {
+    let scene = ui.Scene.open<u32>(8u64, 900.0, 620.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    scene.rebase_clock(1)
+    let stable = true
+    let _ = scene.step_with(stable, mut shell, ui.OutlineText {}, draw_tick)
+    for i in 1..5u64 {
+        stable = i < 3
+        scene.input_with(mut stable, .Key { key: .Hotkey { id: 1 } }, draw_tick, ignore_tick)
+        assert scene.staged
+        let now_ns = 1 + i * 16_666_667
+        scene.input_with(mut stable, .Tick { now_ns }, draw_tick, ignore_tick)
+        let _ = scene.step_with(stable, mut shell, ui.OutlineText {}, { cached, mut v =>
+            if cached { assert false }
+            v.button("clock", "Clock", 1)
+            v.hotkey_in(ui.Id.none(), 1, 1)
+        })
+        let key = if stable { "file" } else { "clock" }
+        assert scene.control(ui.key(key)) is .Some(_)
+        assert scene.slab.v.now_ns == now_ns
+    }
+}
+
+priv fn draw_clock_canvas(_on: bool, mut v: ui.View<u32>) {
+    v.static_between_ticks()
+    v.canvas("progress", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ =>
+        let pen = ui.canvas.StrokeStyle { width: 1.0, ink: kit.rgb(kit.TEXT) }
+        c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.0, 0.0, 2.0, pen)
+    }
+    v.hotkey_in(ui.Id.none(), 1, 1)
+}
+
+test "a canvas can observe the scene clock even inside a clock independent app" {
+    let scene = ui.Scene.open<u32>(8u64, 900.0, 620.0)
+    let shell = ui.FakeShell {}
+    scene.rebase_clock(1)
+    let on = true
+    let _ = scene.step_with(on, mut shell, ui.OutlineText {}, draw_clock_canvas)
+    scene.input_with(mut on, .Key { key: .Hotkey { id: 1 } }, draw_clock_canvas, ignore_tick)
+    assert scene.staged
+    scene.input_with(mut on, .Tick { now_ns: 16_666_667 }, draw_clock_canvas, ignore_tick)
+    let _ = scene.step_with(on, mut shell, ui.OutlineText {}, { _, mut v =>
+        v.button("fresh", "Fresh", 1)
+    })
+    assert scene.control(ui.key("fresh")) is .Some(_)
+}

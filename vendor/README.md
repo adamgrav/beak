@@ -29,6 +29,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `window/core.blood` converts pixel-precise trackpad movement to logical points at the current UI scale. A wheel notch keeps the same logical step.
 - `View.paint_image` paints a rectangle from an uploaded texture inside an open group. It has no separate layout or input target. The encoder and layout checks apply the same placement and clipping. The split diff uses this to tile the diagonal pattern over gaps. If a picture needs the last image slot, the pattern falls back to triangle strips.
 
+- `View.static_between_ticks` lets Beak reuse a draw prepared during input when only the display clock has advanced. The app supplies its own times for the caret and highlights. A canvas, a moving view spring, pending measurements or a change to the viewport still require a fresh draw.
 - `step.blood` reserves space for both shortcuts and controls in the owner table. A window with more shortcuts than visible rows can still accept input as new controls appear.
 - `View.hotkey_in` lets the app declare a native action on a specific displayed group, such as a modal picture preview. An absent, disabled or occluded group cannot handle the action.
 
