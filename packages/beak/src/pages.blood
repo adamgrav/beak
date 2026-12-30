@@ -246,7 +246,9 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
     for i in 0..s.changes.files.len() {
         let page = s.is_page(i)
         let picture = match s.change(i) { .Some(c) => c.old_picture is .Some(_) || c.new_picture is .Some(_), .None => false }
-        if !page && !picture {
+        // A collapsed Markdown file needs only its header. Keep any
+        // open folds just as we do when switching to the source view.
+        if !picture && (!page || s.changes.d.rows.files[i].collapsed) {
             let body: Option<f32> = if s.unread_change(i) is .Some(_) { .Some(diffview.HEADER_H) } else { .None }
             let path = s.changes.keys[i].path
             if is_markdown(path) && !had.is_empty() {
@@ -275,6 +277,9 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
                     }
                 }
             }
+            // Keep a record even when there were no open folds. Otherwise
+            // the empty-leaf fast path misses the next expansion.
+            if page { all.push(Leaf { at: i, key: "$of ${s.changes.keys[i].staged} $path" }) }
             s.changes.d.set_body(s.changes.files, i.to_u32(), body)
             continue
         }
@@ -311,7 +316,12 @@ pub fn Window.fit_leaves(mut s: Window, w: f32) {
             let (from, to) = s.changes.d.body_sight(i.to_u32())
             let near = to > 0.0 - s.changes.d.h * AHEAD && from < leaf.h + s.changes.d.h * AHEAD
             if near && !s.changes.d.rows.files[i].collapsed { s.hang_change(i, mut leaf) }
-            leaf.h = match leaf.picture { .Some(p) => p.height(s.shelf, w), .None => std.num.max(leaf.h, UNREAD_H) }
+            if leaf.picture is .Some(p) {
+                let shown = p
+                shown.remember(s.shelf)
+                leaf.h = shown.height(s.shelf, w)
+                leaf.picture = .Some(shown)
+            } else { leaf.h = std.num.max(leaf.h, UNREAD_H) }
         }
         s.changes.d.set_body(s.changes.files, i.to_u32(), .Some(leaf.h))
         all.push(leaf)
@@ -333,7 +343,11 @@ priv fn Window.hang_change(mut s: Window, file: u64, mut leaf: Leaf) {
     let sides: [Option<markdown.PictureFile>; 2] = [.None, .None]
     for k in 0..2u64 {
         let bytes: Option<Vec<u8>> = match s.change(file) { .Some(c) => if k == 0 { c.old_picture.clone() } else { c.new_picture.clone() }, .None => .None }
-        if bytes is .Some(b) { sides[k] = .Some(markdown.PictureFile { at: s.shelf.want_bytes(b), bytes: b.len() }) }
+        if bytes is .Some(b) {
+            let at = s.shelf.want_bytes(b)
+            let previous: Option<markdown.PictureFile> = if leaf.picture is .Some(p) { if k == 0 { p.before } else { p.after } } else { .None }
+            sides[k] = .Some(if previous is .Some(f) { f.reload(at) } else { markdown.PictureFile { at, bytes: b.len() } })
+        }
     }
     leaf.picture = .Some(markdown.PictureChange { before: sides[0], after: sides[1] })
 }

@@ -91,3 +91,59 @@ test "markdown page folds drop when the file leaves the diff" {
     s.fit_leaves(900.0)
     assert s.changes.leaves.is_empty()
 }
+
+test "collapsed Markdown waits to parse the page and order its pictures" {
+    let source = "intro\n\n![Plot](one.png)\n\n```mermaid\ngraph LR\n A-->B\n```\n"
+    let s = page_fold_window("a.md", "", source)
+    s.pages = true
+    for closed in [true, false, true, false] {
+        s.changes.d.rows.set_collapsed(s.changes.files, 0, closed)
+        s.shelf.begin_layout()
+        s.fit_leaves(820.0)
+        if closed {
+            assert s.changes.leaves[0].page is .None && s.shelf.wanted().is_empty()
+        } else {
+            assert s.changes.leaves.len() == 1 && s.shelf.wanted().len() == 2
+        }
+    }
+}
+
+test "collapsing a Markdown file keeps the runs the reader opened" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(880.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, true)
+    s.fit_leaves(880.0)
+    assert s.changes.leaves[0].page is .None && s.changes.leaves[0].folds == [2u64]
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+    s.fit_leaves(880.0)
+    let .Some(again) = s.changes.leaves[0].page else { assert false; return }
+    assert again.folds() == [2u64]
+}
+
+test "a picture diff keeps its height when earlier images leave the shelf" {
+    let s = page_fold_window("x.png", "", "")
+    s.snapshot.changes[0].binary = true
+    s.snapshot.changes[0].new_picture = .Some([1, 2, 3])
+    s.changes.d.fit(s.changes.files, 700.0, 400.0)
+    s.fit_leaves(700.0)
+    let .Some(p) = s.changes.leaves[0].picture else { assert false; return }
+    let .Some(after) = p.after else { assert false; return }
+    s.shelf.put(after.at, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 960.0, shown_h: 480.0 }))
+    s.fit_leaves(700.0)
+    let original = s.changes.leaves[0].h
+    assert original > 340.0
+    // An earlier entry was retired while this file was not in view.
+    s.shelf = markdown.Shelf {}
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, true)
+    s.fit_leaves(700.0)
+    assert s.changes.leaves[0].h == original
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+    s.fit_leaves(700.0)
+    assert s.changes.leaves[0].h == original
+    s.fit_leaves(500.0)
+    assert s.changes.leaves[0].h > 240.0 && s.changes.leaves[0].h < original
+}

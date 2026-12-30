@@ -11,11 +11,33 @@ priv const UNREADABLE: str = "This picture can’t be read."
 
 /// A picture of the shelf, and how large its file is.
 @derive(Copy, Eq)
-pub struct PictureFile { pub at: u64, pub bytes: u64 }
+pub struct PictureFile {
+    pub at: u64
+    pub bytes: u64
+    /// Retiring an offscreen texture must not move files below this one.
+    known: Option<(f32, f32)> = .None
+}
+
+priv fn PictureFile.dimensions(f: PictureFile, shelf: Shelf) -> Option<(f32, f32)> {
+    match shelf.see(f.at) {
+        .Ready { w, h } => .Some((w, h))
+        .Waiting => f.known
+        .Bad { .. } => .None
+    }
+}
 
 /// The two versions of a picture in a commit. One is missing if it came or went.
 @derive(Copy, Eq)
 pub struct PictureChange { pub before: Option<PictureFile>, pub after: Option<PictureFile> }
+
+/// Record the size on the change itself. Its bytes stay the same while
+/// the picture can be released and loaded again under a fresh shelf key.
+pub fn PictureChange.remember(mut c: PictureChange, shelf: Shelf) {
+    if c.before is .Some(f) { c.before = .Some(PictureFile { known: f.dimensions(shelf), ..f }) }
+    if c.after is .Some(f) { c.after = .Some(PictureFile { known: f.dimensions(shelf), ..f }) }
+}
+
+pub fn PictureFile.reload(f: PictureFile, key: u64) -> PictureFile { PictureFile { at: key, ..f } }
 
 priv fn tenths(n: u64, unit: u64) -> str {
     let all = (n * 10 + unit / 2) / unit
@@ -43,7 +65,7 @@ priv fn PictureChange.scale(c: PictureChange, shelf: Shelf, w: f32) -> f32 {
     for f in [c.before, c.after] {
         let .Some(f) = f else { continue }
         sides += 1.0
-        if shelf.see(f.at) is .Ready { w, h } { sizes.push((w, h)) }
+        if f.dimensions(shelf) is .Some(size) { sizes.push(size) }
     }
     if sides == 0.0 { return 1.0 }
     alike_scale(sizes, std.num.max((w - 2.0 * PADDING - (sides - 1.0) * GAP) / sides - 4.0, 1.0), HEIGHT)
@@ -54,7 +76,9 @@ pub fn PictureChange.height(c: PictureChange, shelf: Shelf, w: f32) -> f32 {
     let k = c.scale(shelf, w)
     let most: f32 = 0.0
     for f in [c.before, c.after] {
-        if f is .Some(f) { if shelf.see(f.at) is .Ready { h, .. } { most = std.num.max(most, std.num.max(h * k, 1.0) + 4.0) } }
+        if f is .Some(f) && f.dimensions(shelf) is .Some((_, h)) {
+            most = std.num.max(most, std.num.max(h * k, 1.0) + 4.0)
+        }
     }
     TOP + most + CAPTION_H + 8.0
 }
