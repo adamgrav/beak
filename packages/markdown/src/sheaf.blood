@@ -16,6 +16,10 @@ struct Laid {
 
 struct Sheaf {
     read: Read
+    /// Preserve cell markup only for the tables that need it for images.
+    tables: Vec<(u64, Table)> = []
+    names: str = ""
+    shelf_rev: u64 = 0
     laid: Vec<Laid> = []
     w: f32 = 0.0
     h: f32 = 0.0
@@ -25,7 +29,22 @@ struct Sheaf {
 const CODE_PAD: f32 = 12.0
 priv const COPY_SIZE: f32 = 24.0
 
-fn sheaf_of(source: str) -> Sheaf { Sheaf { read: read(source) } }
+fn sheaf_of(source: str) -> Sheaf {
+    let s = Sheaf { read: read(source) }
+    for i in 0..s.read.pieces.len() {
+        let p = s.read.pieces[i]
+        let .Table { aligns, rows } = p.what else { continue }
+        if !p.bars.is_empty() { continue }
+        let (a, b) = (s.read.source(p.from), s.read.source(p.to))
+        if a >= b || b > source.len { continue }
+        let raw: view str = source[a..b].trim_end_view()
+        if !raw.contains("![") && !raw.contains("<img") { continue }
+        let .Some(t) = Table.parse(raw) else { continue }
+        if t.columns() == aligns.len() && t.rows() == rows.len() { s.tables.push((i, t)) }
+    }
+    if !s.tables.is_empty() { s.names = names_in(source) }
+    s
+}
 
 /// What is at a point.
 enum Spot {
@@ -49,6 +68,8 @@ fn Sheaf.fit(mut s: Sheaf, w: f32, from: str, mut shelf: Shelf, mut ruler: edito
     let y: f32 = 0.0
     let old = std.mem.replace(mut s.laid, [])
     let had = old.len() == s.read.pieces.len()
+    let fresh = s.shelf_rev != shelf.rev
+    let table = 0u64
     for i in 0..s.read.pieces.len() {
         let p = s.read.pieces[i]
         let room = std.num.max(w - p.x, 40.0)
@@ -71,8 +92,13 @@ fn Sheaf.fit(mut s: Sheaf, w: f32, from: str, mut shelf: Shelf, mut ruler: edito
                 l.text = .Some(move t)
             },
             .Table { aligns, rows } => {
-                let g: Option<Grid> = if had { std.mem.replace(mut old[i].grid, .None) } else { .None }
-                let g = if move g is .Some(g) { g } else { grid_of(aligns, rows) }
+                let images = table < s.tables.len() && s.tables[table].0 == i
+                let reuse = had && !(images && fresh)
+                let g: Option<Grid> = if reuse { std.mem.replace(mut old[i].grid, .None) } else { .None }
+                let g = if move g is .Some(g) { g } else if images {
+                    grid_of_table(s.tables[table].1, s.names, from, mut shelf)
+                } else { grid_of(aligns, rows) }
+                if images { table += 1 }
                 g.fit(room, mut ruler)
                 s.rough = s.rough || g.rough
                 l.h = g.h()
@@ -124,6 +150,7 @@ fn Sheaf.fit(mut s: Sheaf, w: f32, from: str, mut shelf: Shelf, mut ruler: edito
         y += l.h
         s.laid.push(move l)
     }
+    s.shelf_rev = shelf.rev
     s.h = y
 }
 
@@ -270,10 +297,14 @@ fn Sheaf.hang_pictures<Msg>(s: Sheaf, mut v: ui.View<Msg>, shelf: Shelf, x: f32,
     let (first, end) = laid_in_sight(s.laid, y, sight)
     for i in first..end {
         let l = s.laid[i]
-        let .Some(n) = l.picture else { continue }
-        let .Some(id) = shelf.image(n) else { continue }
-        let alt = match s.read.pieces[i].what { .Picture { alt, .. } => copied(alt), .Diagram { .. } => shelf.description(n), _ => "" }
-        picture_at(mut v, "$key $i", id, x + s.read.pieces[i].x, y + l.y, l.pic_w, l.pic_h, 4.0, alt)
+        let p = s.read.pieces[i]
+        if l.picture is .Some(n) {
+            if shelf.image(n) is .Some(id) {
+                let alt = match p.what { .Picture { alt, .. } => copied(alt), .Diagram { .. } => shelf.description(n), _ => "" }
+                picture_at(mut v, "$key $i", id, x + p.x, y + l.y, l.pic_w, l.pic_h, 4.0, alt)
+            }
+        }
+        if l.grid is .Some(g) && !g.pictures.is_empty() { g.hang_pictures(mut v, shelf, x + p.x, y + l.y, sight, "$key grid $i", .None) }
     }
 }
 
@@ -316,9 +347,20 @@ fn Sheaf.at(s: Sheaf, x: f32, y: f32, ruler: editor.Ruler) -> Spot {
     }
     if p.what is .Text { rich, .. } { if l.text is .Some(t) { return s.spot_in(rich, t, dx, dy, ruler, p.from) } }
     if p.what is .Table { rows, .. } { if l.grid is .Some(g) {
+        if g.hit_picture(dx, dy) is .Some(slot) {
+            let pic = g.pictures[slot]
+            return .Picture { i: pic.n, alt: copied(pic.alt), diagram: .None }
+        }
         let .Some((r, c)) = g.cell_at(dx, dy) else { return .Text { at: s.read.source(p.from), link: .None } }
         let at = g.inside(r, c)
-        if c < rows[r].len() { return s.spot_in(rows[r][c], g.cells[r][c], dx - at.x, dy - at.y, ruler, p.from) }
+        let (near, under, piece) = g.text_under(r, c, dx - at.x, dy - at.y, ruler)
+        let link: Option<str> = .None
+        if under is .Some(u) {
+            if g.link_index(r, c, piece, u) is .Some(which) { link = .Some(g.links[which].link.dest.clone()) }
+            if link is .None && g.starts.is_empty() && c < rows[r].len() { link = rows[r][c].link_at(u) }
+        }
+        let mapped = if c < rows[r].len() { rows[r][c].source(near) ?? p.from } else { p.from }
+        return .Text { at: s.read.source(mapped), link }
     } }
     return .Text { at: s.read.source(p.from), link: .None }
 }

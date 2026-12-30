@@ -8,6 +8,8 @@ struct Reader {
     h: f32 = 0.0
     copied: str = ""
     link: str = ""
+    clicked: Option<u64> = .None
+    alt: str = ""
 }
 enum ReaderMsg { Page { e: ui.InputEvent } }
 
@@ -24,14 +26,15 @@ impl ui.App<ReaderMsg> for Reader {
                 if did.copy is .Some(t) { s.copied = "$t" }
                 if did.link is .Some(t) { s.link = "$t" }
                 let w = s.w
+                if did.picture is .Some(i) { s.clicked = .Some(i); s.alt = did.alt.clone() }
                 if did.grew { s.p.fit(w, mut s.shelf) }
             }
         }
     }
 }
 
-fn reader(old: str, new: str, w: f32, h: f32) -> kit.Rig<Reader, ReaderMsg> needs { ui.WindowHost, kit.Fonts } {
-    let r: kit.Rig<Reader, ReaderMsg> = kit.Rig.open(Reader { p: markdown.ChangedPage.new(old, new, "a.md"), w, h }, w, h)
+fn reader(old: str, new: str, w: f32, h: f32, path: str = "a.md") -> kit.Rig<Reader, ReaderMsg> needs { ui.WindowHost, kit.Fonts } {
+    let r: kit.Rig<Reader, ReaderMsg> = kit.Rig.open(Reader { p: markdown.ChangedPage.new(old, new, path), w, h }, w, h)
     let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
     let _ = r.run.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Bold", 0)
     kit.load_icons(mut r.run)
@@ -103,6 +106,36 @@ test "a change that doesn't show says so" {
         picture(r.png(), "changed-nothing")
         let e = reader("", "", 900.0, 300.0)
         e.close()
+        r.close()
+    }
+}
+
+test "a changed page resolves pictures in a table and keeps links and selection around them" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let new = "| a | b |\n| --- | --- |\n| before ![Pic][plot] [after](next.md) | x |\n\n[plot]: pic.png\n"
+        let r = reader("", new, 700.0, 400.0, "docs/a.md")
+        let wanted = r.s.shelf.wanted()
+        assert wanted.len() == 1
+        match r.s.shelf.what(wanted[0]) {
+            .File { path } => assert path == "docs/pic.png",
+            _ => assert false,
+        }
+        let before = r.s.p.height()
+        r.s.shelf.put(wanted[0], .Ok(cell_picture_ramp(120, 60)))
+        let _ = r.run.with_window(1) { mut window => let _ = r.s.shelf.hang(mut window) }
+        calm(mut r)
+        assert r.s.p.height() > before
+        let key = "root/page/block 0 grid 0 cell 0/across"
+        assert r.speak(key) == "Pic, image"
+        let .Some(box) = r.rect("$key/round") else { r.close(); assert false; return }
+        assert box.w == 120.0 && box.h == 60.0
+        r.click(box.x + 50.0, box.y + 30.0)
+        assert r.s.clicked == .Some(wanted[0]) && r.s.alt == "Pic"
+        r.click(box.x + 12.0, box.y + box.h + 11.0)
+        assert r.s.link == "next.md"
+        r.drag(52.0, 20.0, 690.0, 330.0)
+        r.key('c', kit.CMD)
+        assert r.s.copied.contains("before") && r.s.copied.contains("after")
         r.close()
     }
 }
