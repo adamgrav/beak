@@ -19,7 +19,7 @@ priv fn Page.over_bar(p: Page, x: f32) -> bool { p.frame.wraps && x >= p.w - kit
 
 /// Does what an event asks for. The window must be drawn again after it. If the look of the page
 /// goes by the text or by what is selected, `show` comes first.
-pub fn Page.handle(mut p: Page, mut e: Edit, ev: ui.InputEvent) -> Outcome {
+pub fn Page.handle(mut p: Page, mut e: Edit, ev: ui.InputEvent, jump: bool = true) -> Outcome {
     let was = e.rev()
     if p.rev != .Some(was) { p.keep(e) }
     let out = Outcome { did: Did {}, changed: false }
@@ -31,7 +31,10 @@ pub fn Page.handle(mut p: Page, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             p.blink.touch(ev.time_ns)
             p.x = ev.x
             p.y = ev.y
-            if p.frame.wraps && p.scroll.grab(ev.x, ev.y) { return out }
+            if p.frame.wraps && p.scroll.grab(ev.x, ev.y, 0.0, jump, ev.time_ns) {
+                p.look_around(e)
+                return out
+            }
             p.end_composing()
             let (c, under) = p.hit(ev.x, ev.y)
             p.held = e.press(c.focus, under, ev.x, ev.y, clicks, ev.mods)
@@ -48,6 +51,7 @@ pub fn Page.handle(mut p: Page, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             } else { out.again = p.drag_on(mut e) }
         }
         .Up { button: _ } => {
+            if p.scroll.is_held() { p.scroll.release(); return out }
             let (c, _) = p.hit(ev.x, ev.y)
             e.release(std.mem.replace(mut p.held, .Nothing), c.focus, ev.mods)
             p.lean(mut e, c)
@@ -93,16 +97,21 @@ pub fn Page.handle(mut p: Page, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             p.focused = true
             p.blink.touch(ev.time_ns)
         }
-        .Blur => {
-            p.focused = false
-            p.end_composing()
-        }
+        .Blur => p.blur()
         _ => {}
     }
     out.changed = e.rev() != was
     if out.changed || composed || p.is_composing() { p.keep(e) }
     if shows { p.reveal(e) }
     out
+}
+
+/// End pointer capture and paging without losing the reading position.
+pub fn Page.blur(mut p: Page) {
+    p.scroll.leave()
+    p.held = .Nothing
+    p.focused = false
+    p.end_composing()
 }
 
 pub fn Page.end_composing(mut p: Page) {
@@ -139,7 +148,13 @@ priv fn Page.beyond(p: Page) -> (f32, f32) { (if p.frame.wraps { 0.0 } else { pa
 
 /// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
 /// whether to call it again.
-pub fn Page.tick(mut p: Page, mut e: Edit, seconds: f32) -> bool {
+pub fn Page.tick(mut p: Page, mut e: Edit, seconds: f32, now: u64 = 0) -> bool {
+    if p.scroll.repeat_at() is .Some(_) {
+        let t = p.scroll.vertical()
+        let again = p.scroll.repeat_track(t, p.y, now)
+        p.look_around(e)
+        return again
+    }
     if p.held is .Nothing { return false }
     let (dx, dy) = p.beyond()
     let _ = p.scroll.by(drift(dx, seconds), drift(dy, seconds))

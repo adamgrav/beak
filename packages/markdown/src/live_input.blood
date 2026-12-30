@@ -199,7 +199,7 @@ pub fn Live.focus(mut l: Live, on: bool) {
     l.quiet = false
     l.reading_y = .None
     l.focused = on
-    if !on { l.stop_editing() }
+    if !on { l.stop_editing(); l.held_page = false; l.page.blur() }
     l.page.focused = on && l.cell is .None
 }
 pub fn Live.is_focused(l: Live) -> bool { l.focused }
@@ -239,7 +239,9 @@ pub fn Live.caret_rect(l: Live, e: editor.Edit) -> ui.Rect {
 }
 
 /// Does what an event asks for. The window must be drawn again after it.
-pub fn Live.handle(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent) -> Outcome {
+pub fn Live.handle(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, bars: kit.Bars = kit.Bars {}) -> Outcome {
+    let y = l.page.scroll.y
+    let held = l.page.scroll.over || l.page.scroll.is_held()
     let out = Outcome {}
     let was = e.rev()
     if l.rev != .Some(was) { l.read(e, mut shelf); l.lay(e, mut shelf) }
@@ -253,7 +255,7 @@ pub fn Live.handle(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
                 let _ = l.page.scroll.to(0.0, y)
             }
             l.held_page = false
-            l.press(mut e, mut shelf, ev, button, clicks, mut out)
+            l.press(mut e, mut shelf, ev, button, clicks, bars, mut out)
         }
         .Move | .Up { .. } | .Cancel => {
             if l.held_cell { l.to_cell(mut e, mut shelf, ev, mut out) } else {
@@ -291,12 +293,15 @@ pub fn Live.handle(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
         l.lay(e, mut shelf)
         if out.changed && l.page.focused { l.page.reveal(e) }
     }
+    let left = held && !l.page.scroll.over && !l.page.scroll.is_held()
+    l.page.scroll.indicate(ev.time_ns, false, y != l.page.scroll.y || left && !(ev.kind is .Blur))
+    if l.page.scroll.repeat_at() is .Some(_) { out.again = true }
     out
 }
 
 /// Leaves an event to the text.
-priv fn Live.pass(mut l: Live, mut e: editor.Edit, ev: ui.InputEvent, mut out: Outcome) {
-    let o = l.page.handle(mut e, ev)
+priv fn Live.pass(mut l: Live, mut e: editor.Edit, ev: ui.InputEvent, mut out: Outcome, bars: kit.Bars = kit.Bars {}) {
+    let o = l.page.handle(mut e, ev, bars.jump != ev.mods.opt)
     out.again = o.again
     out.did = move o.did
 }
@@ -323,7 +328,7 @@ priv fn Live.be_quiet(mut l: Live, ev: ui.InputEvent) {
     if !l.focused { l.quiet = true } else if l.focused_at == ev.time_ns { l.focus(false) }
 }
 
-priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, button: ui.Button, clicks: u32, mut out: Outcome) {
+priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.InputEvent, button: ui.Button, clicks: u32, bars: kit.Bars, mut out: Outcome) {
     if button == .Right {
         if l.cell_under(ev.x, ev.y) is .Some((table, r, c)) { if !e.locked { out.menu = l.menu_of(table, r, c, ev.x, ev.y) } }
         l.be_quiet(ev)
@@ -331,7 +336,7 @@ priv fn Live.press(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: ui.Inp
     }
     if button != .Left { return }
     if l.page.scroll.most_y() > 0.0 && ev.x >= l.w - kit.BAR_W {
-        l.pass(mut e, ev, mut out)
+        l.pass(mut e, ev, mut out, bars)
         return
     }
     if l.cell_rect() is .Some(at) {
@@ -599,8 +604,8 @@ pub fn Live.undo(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, redo: bool) 
 }
 
 /// Goes on scrolling while the button is held at an edge. Says whether to call it again.
-pub fn Live.tick(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, seconds: f32) -> bool {
-    let again = l.page.tick(mut e, seconds)
+pub fn Live.tick(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, seconds: f32, now: u64 = 0) -> bool {
+    let again = l.page.tick(mut e, seconds, now)
     if again { l.lay(e, mut shelf) }
     again
 }
