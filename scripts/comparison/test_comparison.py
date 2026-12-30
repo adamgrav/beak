@@ -1,0 +1,177 @@
+"""Exercise accounting, fixture fences and result checks without opening windows."""
+
+import json
+import tempfile
+import unittest
+from itertools import permutations
+from pathlib import Path
+
+from projects import git, make, verify
+from summarize import NAMES, checked, describe, summarize
+
+
+def records():
+    builds = {n: dict(name=n, driver="fixture") for n in NAMES}
+    plan = dict(
+        builds=builds,
+        measurements=["type"],
+        rounds=6,
+        events=200,
+        machine="probe",
+        timestamp="local",
+        seed=1,
+        scripts={},
+    )
+    data = []
+    for i, order in enumerate(permutations(NAMES)):
+        for position, name in enumerate(order):
+            cpu = (i + 1) * {"rust": 8, "rust-tuned": 4, "blood": 3}[name]
+            data.append(
+                dict(
+                    block=i,
+                    case="type",
+                    position=position,
+                    name=name,
+                    workload="type",
+                    project="code",
+                    events=200,
+                    injections=200,
+                    covered=200,
+                    presented=200,
+                    size=[1180, 760, 1],
+                    size_end=[1180, 760, 1],
+                    valid=True,
+                    visible=True,
+                    footprint_mib=42,
+                    peak_mib=52,
+                    wall_ms=8200,
+                    cpu_ms=cpu,
+                    draft_matches=True,
+                    draft_sha256="same",
+                    injection_to_present_ms=dict(p95=25),
+                    pacing_ms=dict(p95=50),
+                )
+            )
+    return plan, data
+
+
+class Comparison(unittest.TestCase):
+    def test_paired_statistics(self):
+        plan, data = records()
+        result = describe("type", checked(plan, list(reversed(data)))["type"])
+        self.assertEqual(result["rounds"], 6)
+        self.assertEqual(result["metrics"]["cpu_ms"]["rust"]["median"], 28)
+        self.assertEqual(result["ratios"]["blood/rust"]["cpu_ms"]["median"], 0.375)
+        self.assertEqual(result["ratios"]["blood/rust-tuned"]["cpu_ms"]["lower"], 6)
+        self.assertEqual(result["totals"]["presented"]["blood"], 1200)
+        self.assertNotIn("cpu_energy_mj", result["metrics"])
+
+    def test_pairing_precedes_median(self):
+        plan, data = records()
+        for row in data:
+            if row["name"] == "blood":
+                row["cpu_ms"] = [3, 6, 9, 1, 1, 1][row["block"]]
+        result = describe("type", checked(plan, data)["type"])
+        self.assertAlmostEqual(
+            result["ratios"]["blood/rust"]["cpu_ms"]["median"], (1 / 32 + 3 / 8) / 2
+        )
+
+    def test_refuse_corrupt_or_unmatched_runs(self):
+        for corruption in (
+            dict(valid=False),
+            dict(draft_matches=False),
+            dict(cpu_ms=float("nan")),
+            dict(covered=189),
+            dict(draft_sha256="different"),
+            dict(visible=False),
+            dict(events=120),
+            dict(position=2),
+            dict(size=[1180, 760, 2], size_end=[1180, 760, 2]),
+        ):
+            plan, data = records()
+            data[0].update(corruption)
+            with self.subTest(corruption=corruption), self.assertRaises(ValueError):
+                checked(plan, data)
+        plan, data = records()
+        for incomplete in (
+            data[1:],
+            data[:-3],
+            data + [data[0]],
+            data[:-3] + [dict(r, block=5) for r in data[:3]],
+        ):
+            with self.assertRaises(ValueError):
+                checked(plan, incomplete)
+
+    def test_no_pooling(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = [Path(d) / n for n in ("one", "two")]
+            for index, path in enumerate(paths):
+                path.mkdir()
+                plan, data = records()
+                if index:
+                    plan.update(machine="second", measurements=["large"])
+                    for r in data:
+                        r.update(case="large", project="long")
+                (path / "plan.json").write_text(json.dumps(plan))
+                (path / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in data))
+            self.assertEqual(summarize(paths[:1])["runs"][0]["trials"], 18)
+            with self.assertRaisesRegex(ValueError, "Different hosts"):
+                summarize(paths)
+            with self.assertRaisesRegex(ValueError, "Duplicate case"):
+                summarize(paths[:1] * 2)
+
+    def test_resources_have_no_presentation_claim(self):
+        plan, data = records()
+        plan.update(pictures=True, mode="resources")
+        for r in data:
+            r.update(capture_sha256="b" * 64, mode="resources", submitted=170, gpu_total_ms=94)
+            for key in ("injection_to_present_ms", "pacing_ms", "covered", "presented"):
+                del r[key]
+        result = describe("type", checked(plan, data)["type"])
+        self.assertIn("cpu_ms", result["metrics"])
+        self.assertNotIn("pacing_ms.p95", result["metrics"])
+        data[0].update(presented=0)
+        with self.assertRaises(ValueError):
+            checked(plan, data)
+
+    def test_compositor_excludes_cpu(self):
+        plan, data = records()
+        plan.update(mode="window", observer={"binary": "abc"})
+        for r in data:
+            r.update(
+                mode="window",
+                window_samples=122,
+                window_covered=199,
+                input_to_window_ms={"p95": 39},
+                window_pacing_ms={"p95": 16.6},
+            )
+        result = describe("type", checked(plan, data)["type"])
+        self.assertNotIn("cpu_ms", result["metrics"])
+        self.assertNotIn("pacing_ms.p95", result["metrics"])
+        self.assertIn("window_pacing_ms.p95", result["metrics"])
+        data[0].update(window_covered=188)
+        with self.assertRaises(ValueError):
+            checked(plan, data)
+
+    def test_git_fence(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            repo = make(root, "project", {"file": "sample"}, {})
+            verify(repo)
+            child = repo / "no-repo"
+            child.mkdir()
+            with self.assertRaises(ValueError):
+                verify(child)
+            link = root / "alias"
+            link.symlink_to(repo)
+            with self.assertRaises(ValueError):
+                verify(link)
+            work = root / "linked"
+            git(repo, "worktree", "add", "--quiet", "--detach", str(work))
+            with self.assertRaises(ValueError):
+                verify(work)
+            self.assertEqual((repo / "file").read_text(), "sample")
+
+
+if __name__ == "__main__":
+    unittest.main()

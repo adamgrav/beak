@@ -1,0 +1,203 @@
+# Comparing three local builds of Beak on macOS
+
+Use an Apple silicon Mac on macOS 15 or newer with a spare, unlocked desktop.
+**The trials bring windows forward and can take keyboard focus.** Do not run
+them on a desktop someone is using. Stop on a lock, a failed timing check or
+unexpected input. Keep separate series for each machine, display and scale.
+
+The three builds are stock Rust 0.1.11 at `e6afd7f`, the Rust comparison
+branch with its Rune patches, and the Blood comparison branch. Each uses its
+normal release profile with the same small test driver linked into the
+executable. The compiler, app revision, executable digest and driver digest
+are recorded beside each binary. The private review bundles created by
+`just review` do not contain this driver.
+
+## Build from committed revisions
+
+The build Mac needs Xcode, Nix, Python 3.9 or later, the two checkouts,
+and the dependencies of their locked development shells and Cargo builds
+in their local caches. Commands below start at the Blood checkout. Set
+`rust` to the path of the Rust lab checkout. Replace the two revisions if
+you want to measure different candidates.
+
+```sh
+lab=$(mktemp -d)
+scripts="$PWD/scripts/comparison"
+python3 "$scripts/build.py" "$lab" rust "$rust"
+python3 "$scripts/build.py" "$lab" rust-tuned "$rust" --revision 04f12e5
+python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 278f308
+python3 "$scripts/build.py" "$lab" blood-original "$PWD"
+python3 "$scripts/portable.py" "$lab" "$lab/stage" --original
+python3 "$scripts/observer.py" "$lab/stage"
+python3 "$scripts/showcase.py" "$lab/stage" --build
+python3 "$scripts/stress.py" "$lab/stage" --build
+```
+
+The build script archives the selected Git commits under `sources/`.
+Uncommitted changes are excluded. The staging step copies only binaries,
+metadata and the runner. It replaces a Nix libiconv path in the two Rust
+copies with Apple's libiconv and signs the copies ad hoc, as for the review
+bundle. It records both digests. The original build files stay intact.
+The optional historical pair also requires the 0.0.23 development shell.
+For the three current builds only, omit the blood-original command and
+the `--original` flag. The last three commands compile the optional
+single-window observer, movie recorder and endurance helpers. Run them
+from the **source** tree against the staging directory, once each.
+The staged directory can be copied to a fresh temporary folder on a second
+Apple silicon Mac with Apple Git and Python. No installation is required.
+
+## Run on a dedicated test desktop
+
+Change to the staged directory on the test Mac. Use a new series name each
+time. The warm-up checks placement and collects example window captures.
+Keep the pointer away from the test window. Avoid concurrent tests, builds,
+power mode changes, display changes and other heavy workloads.
+
+```sh
+python3 tools/run.py . warm --rounds 1 --events 33 --cases start type large source diff markdown --pictures --stop-on-error
+python3 tools/run.py . launch --rounds 18 --cases start --stop-on-error
+python3 tools/run.py . active --rounds 12 --events 200 --cases type large source diff markdown --pictures --stop-on-error
+python3 tools/run.py . quiet --rounds 6 --cases idle empty hidden --stop-on-error
+```
+
+Each series gets freshly created Git repositories inside its own directory.
+The runner checks the project root and Git metadata before launches, sets a
+Git lookup ceiling and disables global Git configuration. Each process has
+its own home, settings, state, update fixture and readiness directory.
+The driver posts synthetic events to its own app queue. It requests a
+ScreenCaptureKit image only of the matching window ID and process ID.
+There is no desktop capture. Still images are taken after measurement.
+
+For each case, every block runs all three apps once. A cycle of six blocks
+uses all six orders, so each app goes first, second and third twice. Cases
+are shuffled within a block using the recorded seed. Each app starts in a
+new process. System caches are allowed to stay warm.
+
+| Case | What the driver does |
+|---|---|
+| start | Open the small source project. Record the first drawable request, unocclusion, key-window notification, app readiness and first nonzero Metal presentation time separately. |
+| type, large | Open 1,800 or 100,000 lines of Rust. Insert 200 letters with a nominal 40 ms interval. Check every byte of the draft, its disk baseline and the caret. |
+| source, diff, markdown | Scroll 200 times by 24 points, nominally every 8.33 ms. The diff has 25 changed files. The Markdown page has 120 sections. Check the tab, every wheel and the final displacement of 4,800 points. |
+| idle, empty, hidden | Leave an open file, no tab, or a window ordered out. Allow seven seconds to settle, record a six-second transition, then measure about ten seconds at rest. Use the actual elapsed time recorded in each trial. |
+
+The non-launch window is 1180 by 760 points, at either 1× or 2× backing
+scale. The startup trial uses the app's initial window size. A wheel is
+posted as a marker and delivered at dequeue. Blood reads the wheel from the
+queue. The Rust host needs delivery to the hit-tested view's wheel responder.
+Synthetic input bypasses hardware and the system-wide event path. This
+matters when interpreting differences of a few milliseconds.
+
+## When Metal reports zero for every presentation
+
+Keep the default mode for physical displays with valid presentation times.
+On the 60 Hz remote desktop used in this review, even the presented handlers
+for visible windows returned zero. Discard these as timing data. A zero here
+does not say whether a frame appeared or was dropped.
+
+Run the counter trials **without** a capture stream. Run the separate timing
+trials with the observer. Both modes require a working graphical session.
+Use new series names and stop on failure.
+
+```sh
+python3 tools/run.py . active2 --rounds 12 --events 200 --cases type large source diff markdown --pictures --resources-only --stop-on-error
+python3 tools/run.py . quiet2 --rounds 6 --cases idle empty hidden --pictures --resources-only --stop-on-error
+python3 tools/run.py . starts2 --rounds 18 --cases start --window-samples --stop-on-error
+python3 tools/run.py . updates2 --rounds 12 --events 200 --cases type large source diff markdown --window-samples --pictures --stop-on-error
+python3 tools/run.py . previous2 --rounds 6 --events 200 --names blood-original blood --cases type large source --pictures --resources-only --stop-on-error
+```
+
+The timing observer follows the test process and the ID of one window.
+It uses only complete samples and [WindowServer display times](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/displaytime).
+The registration and first-window counters include the cost of attaching the
+observer during the launch animation. For input, pair the first subsequent
+drawable request with the first sampled update at or after that request.
+The sample can be unrelated to the change and one sample can cover several
+inputs. The observer may skip frames. The results describe window updates.
+They cannot establish when a pixel reached physical glass or arrived at a
+remote viewer. Keep GPU command times, input times and window gaps separate.
+
+The historical Blood run is a paired counter test. The older rewrite lacks
+the Files header, so the first click moves up one row. The diff workflow
+changed and that build does not save a comparable Markdown page offset.
+Neither case qualifies for this comparison.
+
+## Longer checks and recordings
+
+On the same dedicated desktop, run the following separately from the timed
+series. None of these steps are needed to read the retained measurements.
+
+```sh
+python3 tools/showcase.py . --live demo3
+python3 tools/stress.py . --live tabs3 --kind tabs
+python3 tools/stress.py . --live terminal3 --kind terminal --units 90
+```
+
+The recorder captures only the current test window and writes silent H.264
+clips. The tab case checks 25 named files, revisits a warm pair and then
+five older tabs. The terminal case substitutes an inert writer for the shell.
+Each ten-second cycle adds 1,200 coloured rows, types one letter in the
+editor and sends 65 wheel steps each way. Check the draft, descriptor
+samples, exact row count, final screenshot and memory across the run.
+A single endurance pass can expose growth. It cannot rule out every leak.
+
+## Sample projects for manual checks
+
+Run `python3 "$scripts/samples.py" /path/to/new-samples` using an unused
+directory with a version of Apple Git that supports relative worktree paths.
+Give each app its own `Compass` project. Both have a second worktree named
+`Harbor`, one staged file, two unstaged files and one untracked file.
+Move each pair together so their worktree links remain valid.
+
+## Read the results
+
+Copy the requested series directories back to the build machine or copy
+`summarize.py` to the test machine. Only `plan.json` and `results.jsonl`
+are needed per series. Run the following in the staged directory with
+`scripts` pointing to the comparison scripts.
+
+```sh
+python3 "$scripts/summarize.py" series/launch series/active series/quiet
+python3 "$scripts/summarize.py" --json series/launch series/active series/quiet > comparison.json
+(cd "$scripts" && python3 -B -m unittest -v test_comparison)
+```
+
+For the separate virtual-display runs use the matching plan and scripts.
+The audit reads the raw counters, actions, draft digests and capture hashes
+without launching Beak. It uses macOS Mach timebase conversion.
+
+```sh
+python3 "$scripts/audit.py" --source tools series/active2 series/quiet2 series/starts2 series/updates2 series/previous2
+python3 "$scripts/summarize.py" --json series/active2 series/quiet2 > counters.json
+python3 "$scripts/summarize.py" --json series/starts2 series/updates2 > windows.json
+python3 "$scripts/summarize.py" --json series/previous2 > historical.json
+```
+
+The summary rejects missing, duplicate, invalid and unbalanced trials.
+Keep failed series for diagnosis. Exclude warm-ups and rerun incomplete
+cycles with new names. The report uses trial medians, with min, quartiles
+and max in JSON. A percentage change uses the median of the ratios of
+matched trials within blocks. The JSON also counts how often a candidate
+used less than its reference. These are descriptive results for this setup.
+
+- CPU is process user plus system time between markers, with Mach ticks
+  converted using the host timebase and cross-checked against `getrusage`.
+  Instructions and cycles help separate changes in work from core scheduling.
+  Child process CPU is listed separately.
+- Energy is the process counter `ri_energy_nj` in millijoules when available.
+  Treat it as a CPU energy estimate. It excludes total display, GPU and
+  machine power. Zero or missing deltas are omitted from comparisons.
+  GPU time sums completed command-buffer durations and can overlap.
+- The early idle interval includes any remaining caret blink. The main idle interval starts after the ten-second blink policy expires. Both intervals have their own CPU, duration and frame counters.
+- Memory is the physical footprint in MiB at the end of the interval and
+  the lifetime peak up to that point. The peak includes launch and setup.
+- A frame counts when Metal reports a nonzero `presentedTime`. The timing
+  proxy pairs each injected event with the first presentation whose drawable
+  request followed it. Several events can share a frame. It includes queuing
+  and cannot identify the exact frame carrying a particular edit. At least
+  95% of inputs must have a following presentation. The actual draft and
+  scroll checks guard against lost work.
+- Pacing measures intervals between presentations, including any deliberate
+  gaps between inputs. Typing has a longer nominal gap than scrolling. Tail
+  values use nearest ranks within each trial, then the median across trials.
+  Counts above 25, 50 and 100 ms are also available. Compare like cases at
+  the same refresh rate. A 60 Hz display cannot establish 120 Hz performance.
