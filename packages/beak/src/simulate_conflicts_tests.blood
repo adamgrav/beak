@@ -142,7 +142,7 @@ priv fn MergeModel.work(mut m: MergeModel, worker: repo.Worker<Diff>) -> Option<
     if failed && !(m.yard.app.windows[0].edits.ask is .Some(.Notice { .. })) { return .Some("a Git error went unreported") }
     if !failed && op is .Some(one) {
         match one {
-            .Stage { paths } => for p in paths {
+            .Stage { paths, .. } => for p in paths {
                 let .Some(i) = MERGE_FILES.find_index({ name => name == p }) else { return .Some("staged $p") }
                 m.staged[i] = m.disk[i].clone()
                 m.unmerged.retain { path => path != p }
@@ -380,6 +380,33 @@ test "a merge continues and aborts with the missing file kept or deleted" {
                 .Choose(.Ours), .Choose(.Theirs), .Choose(.Both), .Undo, .Choose(.Both), .Resolved, .Work, .Work,
                 .Stage(1), .Press(.StageAnyway), .Work, .Version, .Press(answer), .Work, .Continue, .Work,
                 .Again, .Abort, .Press(.Abort), .Work])
+        }
+    }
+}
+
+test "staging other files does not settle a conflict that regained its markers" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        in_scratch("stage-later") { root =>
+            merge_make(root)
+            let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+            defer wake.close()
+            let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+            defer worker.close()
+            let m = MergeModel { yard: Yard.start(root, worker) }
+            m.merge()
+            assert m.act(worker, .Work) is .None
+            let marked = m.disk[0].clone() ?? ""
+            assert !marked.is_empty()
+            assert (try std.sys.Fs.write_atomic("$root/a.txt", "settled\n")) is .Ok(_)
+            m.yard.run(worker) { mut s, mut tx => s.stage(false, "", mut tx) }
+            assert m.yard.app.windows[0].edits.ask is .Some(.Markers { .. })
+            assert m.act(worker, .Press(.StageOthers)) is .None
+            assert m.yard.app.windows[0].busy.any()
+            assert (try std.sys.Fs.write_atomic("$root/a.txt", marked)) is .Ok(_)
+            let _ = m.work(worker)
+            assert (git_says(root, ["ls-files", "-u", "--", "a.txt"]) ?? "").contains("a.txt")
+            assert m.yard.app.windows[0].edits.ask is .Some(.Notice { .. })
+            assert merge_disk(root)[0] == .Some(marked.clone())
         }
     }
 }
