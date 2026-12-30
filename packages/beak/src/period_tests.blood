@@ -1,0 +1,94 @@
+/// Keeping many tabs, and the drafts of some of them, exactly as they are.
+namespace beak
+
+test "as_kept keeps many clean and dirty tabs and exact drafts" {
+    let tx = Tx {}
+    let root = "/repo/with/a/long/root/path/for-keeping"
+    let s = Window { key: 9, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: root.clone() } }
+    s.pane.open.push(Buffer.new(tx.number(), "/Untitled-1", "", .None, false))
+    let clean_path = "src/clean/very-long-file-name-that-is-not-inline.rs"
+    s.pane.open.push(Buffer.new(tx.number(), clean_path, "clean\n", .None, false))
+    let draft_path = "src/draft/very-long-file-name-that-is-not-inline.rs"
+    s.pane.open.push(Buffer.new(tx.number(), draft_path, "old\n", .None, false))
+    let disk = "old line one\nold line two with long content beyond inline storage\n"
+    let text = "new line one\nnew line two with long content beyond inline storage\n"
+    s.edits.opened(draft_path, disk)
+    s.edits.changed(draft_path, text.clone())
+    s.pane.open.push(Buffer.diff_tab(tx.number(), DiffTab.all(.Some("abc1234")), false))
+    for i in 2..40u64 {
+        let path = "src/group-$i/very-long-file-name-that-is-not-inline.rs"
+        s.pane.open.push(Buffer.new(tx.number(), path, "text $i\n", .None, i % 7 == 0))
+        if i % 5 == 0 {
+            s.edits.opened(path, "disk $i with enough bytes not to be inline\n")
+            s.edits.changed(path, "draft $i with enough bytes not to be inline\n")
+        }
+    }
+    s.pane.active = 2
+
+    let kept = s.as_kept()
+    assert kept.root == root
+    assert kept.tabs.len() == 40
+    assert kept.tabs[0].path == clean_path
+    assert kept.tabs[1].path == draft_path
+    assert kept.tabs[39].path == "src/group-39/very-long-file-name-that-is-not-inline.rs"
+    assert kept.tabs[35].preview && !kept.tabs[39].preview
+    assert kept.active == 1
+    assert kept.drafts.len() == 8
+    assert kept.drafts.any({ d => d.path == draft_path && d.disk == disk && d.text == text })
+    assert kept.drafts.any({ d =>
+        d.path == "src/group-35/very-long-file-name-that-is-not-inline.rs"
+        && d.disk == "disk 35 with enough bytes not to be inline\n"
+        && d.text == "draft 35 with enough bytes not to be inline\n"
+    })
+    let saved = std.json.decode<repo.Kept>(std.json.encode(kept)) ?? repo.Kept {}
+    assert saved == kept
+
+    // A skipped active tab keeps the first tab showing; the last kept tab keeps its index.
+    s.pane.active = 0
+    assert s.as_kept().active == 0
+    s.pane.active = 3
+    assert s.as_kept().active == 0
+    s.pane.active = s.pane.open.len() - 1
+    let last = s.as_kept()
+    assert last.tabs.len() == 40 && last.active == 39
+}
+
+test "delivering an offered tab moves its buffer and pending bytes together" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let app = App.new(10)
+        app.windows.push(Window { key: 1, kin: Kin { id: 8 }, pane: Pane { id: 1 }, edits: Edits {} })
+        let disk = std.text.repeat("one\r\ntwo\r\n", 30000)
+        let text = "é${disk}"
+        let tab = Buffer.new(42, "a.txt", text, .None, false)
+        tab.edit.set_caret(2)
+        let offer: Vec<Taken> = [Taken { tab: move tab, disk: disk.clone(), unsaved: .Some(text.clone()) }]
+        let before = std.perf.heap_bytes()
+        let _ = app.step(1, { mut s, mut tx =>
+            tx.wish(.Tell { win: 1, note: .Take { tabs: std.mem.take(mut offer), current: .Some("a.txt") } })
+        })
+        let used = std.perf.heap_bytes() - before
+        let s = app.windows[0]
+        assert s.pane.open.len() == 1 && s.pane.open[0].id == 42
+        assert s.pane.open[0].text() == text && s.pane.open[0].edit.caret().focus == 2
+        assert s.edits.draft_is("a.txt", text) && s.edits.disk("a.txt") == .Some(disk[..])
+        assert used < 64_000
+    }
+}
+
+test "a pane can revisit its own draft without a copy but must refresh the other pane" {
+    let disk = std.text.repeat("one\r\ntwo\r\n", 30000)
+    let e = Edits {}
+    e.opened("a.txt", disk)
+    let a = Buffer.new(10, "a.txt", disk, .None, false)
+    let b = Buffer.new(20, "a.txt", disk, .None, false)
+    a.edit.insert("é\n")
+    b.edit.insert("z")
+    assert a.edit.rev() == b.edit.rev()
+    e.typed(a)
+    let before = std.perf.heap_bytes()
+    assert e.refresh_draft(mut a)
+    assert std.perf.heap_bytes() == before
+    assert e.refresh_draft(mut b) && b.text() == a.text()
+    assert a.edit.undo()
+    assert e.refresh_draft(mut a) && a.text() == b.text()
+}
