@@ -116,3 +116,36 @@ test "resizing a page repeatedly asks for the first and last diagram widths" {
         assert e.orders.try_recv() is .Err(_)
     }
 }
+
+test "a diagram request with unchanged width follows display density and code face" {
+    provide { std.sys.Host, vector.CoreText } {
+        let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane {} }
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        s.style_pictures(2.0, "Menlo")
+        let chart = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 490.0 })
+        let photo = s.shelf.want(.File { path: "still.png" })
+        let svg = s.shelf.want_bytes("svg-diff")
+        s.shelf.put(photo, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 80.0, shown_h: 100.0 }))
+        s.shelf.put(svg, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 80.0, shown_h: 100.0, scalable: true }))
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        assert old.at == chart && old.pixels == 2.0
+        s.style_pictures(2.0, "Menlo")
+        assert s.shelf.revision(chart) == old.revision
+        s.style_pictures(2.0, "Monaco")
+        assert s.shelf.revision(chart) != old.revision
+        assert s.shelf.revision(svg) == 0
+        s.style_pictures(2.5, "Monaco")
+        assert s.shelf.revision(svg) == 1 && s.shelf.revision(photo) == 0
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: chart, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("stale"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(chart) is .Waiting
+        let _ = w.app.windows[0].order(e)
+        let .Ok(new) = e.orders.try_recv() else { assert false; return }
+        assert new.at == chart && new.face == "Monaco" && new.pixels == 2.5
+        assert new.what is .Sketch { w: width, .. } && width == 490.0
+    }
+}
