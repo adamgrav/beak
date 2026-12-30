@@ -1,0 +1,70 @@
+/// Preedit in a form belongs to the field, before any form shortcuts.
+namespace beak
+
+priv fn form_input(move kind: ui.InputKind, submit: bool = false) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: move kind, mods: ui.Mods { cmd: submit }, x: 0.0, y: 0.0,
+        rect: ui.Rect.new(0.0, 0.0, 330.0, 50.0), time_ns: 7
+    }
+}
+
+priv fn form_window() -> Window needs { Machine } {
+    let a = index_change("a", true, "one\n", "two\n")
+    let s = index_window([a], DiffTab.all(.None))
+    s.review.draft = .Some(Drafted.new(index_note(1, "a", 1, ""), "start"))
+    s.source.message.set("start")
+    s.fit_diff()
+    s.source.message.fit(330.0)
+    s
+}
+
+priv fn mark_form(mut s: Window, on: Place, mut tx: Tx) needs { Machine } {
+    s.on_field(on, form_input(.Focus), mut tx)
+    s.with_field(on) { mut field => field.edit.select(1, 4) }
+    s.on_field(on, form_input(.Composing { text: "にほ", caret: 6 }), mut tx)
+}
+
+test "marked text prevents submitting the previous note or commit message" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for on in [Place.Note, .Message] {
+            let tx = Tx {}
+            let s = form_window()
+            mark_form(mut s, on, mut tx)
+            s.on_field(on, form_input(.Key { key: .Enter, repeat: false }, true), mut tx)
+            assert s.review.draft is .Some(_) && s.review.notes.is_empty()
+            assert !s.source.committing && tx.wishes.is_empty()
+            let intact = false
+            s.with_field(on) { mut f => intact = f.page.preedit() == "にほ" && f.text() == "start" }
+            assert intact
+            s.on_field(on, form_input(.Text { text: "日本" }), mut tx)
+            s.on_field(on, form_input(.Key { key: .Enter, repeat: false }, true), mut tx)
+            if on == .Note {
+                assert s.review.draft is .None && s.review.notes.len() == 1
+                assert s.review.notes[0].text == "s日本t"
+            } else {
+                assert s.source.committing && s.source.message.text() == "s日本t"
+            }
+        }
+    }
+}
+
+test "marked text on blur finishes exactly once in the field it belongs to unless cancelled" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for on in [Place.Note, .Message] {
+            for cancel in [false, true] {
+                let tx = Tx {}
+                let s = form_window()
+                mark_form(mut s, on, mut tx)
+                if cancel { s.on_field(on, form_input(.Composing { text: "", caret: 0 }), mut tx) }
+                s.on_field(on, form_input(.Blur), mut tx)
+                s.on_field(on, form_input(.Blur), mut tx)
+                let want = if cancel { "start" } else { "sにほt" }
+                let .Some(d) = s.review.draft else { assert false; return }
+                assert d.field.text() == (if on == .Note { want } else { "start" })
+                assert s.source.message.text() == (if on == .Message { want } else { "start" })
+                assert !d.field.page.is_composing() && !s.source.message.page.is_composing()
+                assert tx.wishes.is_empty()
+            }
+        }
+    }
+}

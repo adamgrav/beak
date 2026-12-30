@@ -72,6 +72,39 @@ pub fn Window.with_field(mut s: Window, on: Place, f: |mut editor.Field|) {
     }
 }
 
+/// The read-only counterpart of with_field, for native input ownership.
+fn Window.field_at(s: Window, on: Place) -> Option<view editor.Field> from { s } {
+    match on {
+        .Palette => if s.palette is .Some(p) { .Some(p.field) } else { .None }
+        .Find => .Some(s.find.wanted.field)
+        .With => .Some(s.find.with)
+        .Search => .Some(s.search.wanted.field)
+        .SearchWith => .Some(s.search.with)
+        .Message => .Some(s.source.message)
+        .Start => .Some(s.start.field)
+        .Note => if s.review.draft is .Some(d) { .Some(d.field) } else { .None }
+        .Name => if s.naming is .Some(n) { .Some(n.name) } else { .None }
+        _ => .None
+    }
+}
+
+fn Window.field_marked(s: Window, on: Place) -> bool {
+    s.field_at(on) is .Some(f) && f.page.is_composing()
+}
+
+/// Finish a live selection before moving the caret or leaving its field.
+/// A cancelled composition has already cleared the marked text.
+fn Window.finish_field(mut s: Window, on: Place, mut tx: Tx) needs { Machine } {
+    if !s.field_marked(on) { return }
+    let changed = false
+    let now = s.now
+    s.with_field(on) { mut f =>
+        let e = preedit_commit(f.page.preedit().to_owned(), now)
+        changed = f.handle(e).changed
+    }
+    if changed { s.field_changed(on, mut tx) }
+}
+
 /// Takes the keyboard from every field but the one at `on`.
 fn Window.only_field(mut s: Window, on: Place) {
     s.pane.blur()
@@ -82,7 +115,9 @@ fn Window.only_field(mut s: Window, on: Place) {
 
 /// Takes in what was typed in a field, once it had its say as to keys such as Enter.
 pub fn Window.on_field(mut s: Window, on: Place, e: ui.InputEvent, mut tx: Tx) needs { Machine } {
-    if e.kind is .Key { key, .. } && s.field_key(on, key, e.mods, mut tx) { return }
+    // Give the input method first refusal, including Return in a commit message.
+    if e.kind is .Key { key, .. } && !s.field_marked(on) && s.field_key(on, key, e.mods, mut tx) { return }
+    if e.kind is .Blur | .Down { .. } { s.finish_field(on, mut tx) }
     if e.kind is .Focus { s.finish_preedit(mut tx); s.only_field(on) }
     if on is .Name && e.kind is .Blur { s.end_naming(true, mut tx); return }
     let (copied, pastes, changed): (Option<str>, bool, bool) = (.None, false, false)
