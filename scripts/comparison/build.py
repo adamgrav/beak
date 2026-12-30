@@ -112,7 +112,7 @@ def inner(source, name, binary, sha):
     )
     compiler = (
         compile_blood(source, binary)
-        if name in ("blood", "blood-original")
+        if name in ("blood", "blood-original", "blood-next")
         else compile_rust(source, name, binary)
     )
     record = dict(
@@ -131,7 +131,7 @@ def inner(source, name, binary, sha):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="dedicated comparison directory")
-    parser.add_argument("name", choices=(*NAMES, "blood-original"))
+    parser.add_argument("name", choices=(*NAMES, "blood-original", "blood-next"))
     parser.add_argument(
         "repo", type=Path, help="Rust lab checkout for either Rust build, Blood checkout for Blood"
     )

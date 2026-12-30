@@ -201,3 +201,39 @@ used less than its reference. These are descriptive results for this setup.
   values use nearest ranks within each trial, then the median across trials.
   Counts above 25, 50 and 100 ms are also available. Compare like cases at
   the same refresh rate. A 60 Hz display cannot establish 120 Hz performance.
+
+## Compare Blood releases
+
+Use this branch’s scripts for both builds. The pair compares the earlier reviewed
+app with this branch. It includes the compiler, locked dependencies and the
+vendored UI and VT changes. Keep this pair out of the three-way and historical
+results. Supply a Git checkout containing both revisions and both pinned development
+shells. The timing driver is unchanged.
+
+```sh
+lab=$(mktemp -d)
+scripts="$PWD/scripts/comparison"
+python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 278f308
+python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision HEAD
+python3 "$scripts/portable.py" "$lab" "$lab/stage" --upgrade
+```
+
+On an **unlocked, dedicated Mac only**, change to the staged directory and use
+the same precautions as for the main runs. The following trial takes focus and
+uses a single still image of the test window after each measurement.
+
+```sh
+python3 tools/run.py . upgrade --rounds 6 --events 200 --names blood blood-next --cases type large source diff markdown --pictures --resources-only --stop-on-error
+```
+
+To analyse the series offline, set `scripts` to this branch’s comparison tools
+and run the readers in the staged directory.
+
+```sh
+python3 -B "$scripts/audit.py" --source tools series/upgrade
+python3 -B "$scripts/summarize.py" series/upgrade
+```
+
+The reader requires two distinct Blood releases and executables, the same driver
+and an equal number of trials in both orders. The change is relative to the build
+named `blood`. Both versions use the current Files header and scroll checks.

@@ -60,13 +60,18 @@ def main():
         action="store_true",
         help="also stage the previous Blood rewrite for a separate pair",
     )
+    parser.add_argument(
+        "--upgrade", action="store_true", help="stage only the two Blood toolchain builds"
+    )
     args = parser.parse_args()
+    if args.upgrade and args.original:
+        parser.error("Stage the toolchain pair separately.")
     args.out.mkdir(mode=0o700)
     for folder in ("tools", "bin"):
         (args.out / folder).mkdir()
     if args.original:
         stage(args.builds, args.out, "blood-original")
-    for name in NAMES:
+    for name in ("blood", "blood-next") if args.upgrade else NAMES:
         stage(args.builds, args.out, name)
     for name in (
         "build.py",

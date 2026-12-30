@@ -51,7 +51,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="directory prepared by build.py")
     parser.add_argument("tag", help="new measurement series, e.g. local-1")
-    parser.add_argument("--names", nargs="+", choices=(*NAMES, "blood-original"), default=NAMES)
+    parser.add_argument(
+        "--names", nargs="+", choices=(*NAMES, "blood-original", "blood-next"), default=NAMES
+    )
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--events", type=int, default=200)
     parser.add_argument("--rounds", type=int, default=6)
@@ -105,6 +107,8 @@ def main():
         parser.error(
             "Use a separate --resources-only pair of blood-original and blood. Their diff interfaces differ."
         )
+    if "blood-next" in args.names and set(args.names) != {"blood", "blood-next"}:
+        parser.error("Use --names blood blood-next for a separate toolchain comparison.")
     binaries = {}
     for name in args.names:
         exe = base / "bin" / name

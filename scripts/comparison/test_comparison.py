@@ -66,6 +66,35 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result["totals"]["presented"]["blood"], 1200)
         self.assertNotIn("cpu_energy_mj", result["metrics"])
 
+    def test_toolchain_pair_has_its_own_reference(self):
+        plan, triples = records()
+        plan["builds"] = {
+            key: dict(name=key, compiler="blood " + release, binary=key, driver="fixture")
+            for key, release in (("blood", "0.0.26"), ("blood-next", "0.0.28"))
+        }
+        pair = []
+        for row in triples:
+            if row["name"] == "rust":
+                continue
+            new = row["name"] == "blood"
+            pair.append(
+                dict(
+                    row,
+                    name="blood-next" if new else "blood",
+                    position=(int(new) + row["block"]) % 2,
+                )
+            )
+        value = describe("type", checked(plan, pair)["type"])
+        self.assertEqual(value["ratios"]["blood-next/blood"]["cpu_ms"]["median"], 0.75)
+        self.assertEqual(list(value["metrics"]["cpu_ms"]), ["blood", "blood-next"])
+        for field in ("binary", "compiler"):
+            build = plan["builds"]["blood-next"]
+            old = build[field]
+            build[field] = plan["builds"]["blood"][field]
+            with self.assertRaisesRegex(ValueError, "distinct Blood"):
+                checked(plan, pair)
+            build[field] = old
+
     def test_pairing_precedes_median(self):
         plan, data = records()
         for row in data:

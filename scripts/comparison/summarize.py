@@ -10,11 +10,13 @@ from statistics import quantiles
 
 NAMES = ("rust", "rust-tuned", "blood")
 HISTORICAL = ("blood-original", "blood")
+UPGRADE = ("blood", "blood-next")
 LABELS = {
     "rust": "Stock Rust",
     "rust-tuned": "Tuned Rust",
     "blood": "Blood",
     "blood-original": "Original Blood",
+    "blood-next": "Updated Blood",
 }
 CASES = {
     "start": ("code", "launch"),
@@ -107,6 +109,13 @@ def sample(row, key):
     return value
 
 
+def names_for(builds):
+    for names in (NAMES, HISTORICAL, UPGRADE):
+        if set(builds) == set(names):
+            return names
+    raise ValueError("Need all three builds or a separate Blood pair")
+
+
 def checked(plan, records):
     rounds = plan["rounds"]
     cases = plan["measurements"]
@@ -118,11 +127,17 @@ def checked(plan, records):
         "Resource trials require app captures and exclude launch",
     )
     require(rounds >= 6 and rounds % 6 == 0, "Need complete six-block cycles")
-    names = HISTORICAL if set(plan["builds"]) == set(HISTORICAL) else NAMES
-    require(
-        set(plan["builds"]) == set(names),
-        "Need all three builds or the separate original Blood pair",
-    )
+    names = names_for(plan["builds"])
+    if names == UPGRADE:
+        old, new = (plan["builds"][name] for name in names)
+        require(
+            old["compiler"].split()[:1] == new["compiler"].split()[:1] == ["blood"]
+            and len(old["compiler"].split()) > 1
+            and len(new["compiler"].split()) > 1
+            and old["compiler"].split()[1] != new["compiler"].split()[1]
+            and old["binary"] != new["binary"],
+            "Expected two distinct Blood releases and binaries",
+        )
     if names == HISTORICAL:
         require(
             mode == "resources" and "diff" not in cases,
@@ -218,8 +233,8 @@ def checked(plan, records):
 
 
 def describe(case, blocks):
-    names = HISTORICAL if "blood-original" in blocks[0] else NAMES
-    pairs = (("blood", "blood-original"),) if names == HISTORICAL else PAIRS
+    names = names_for(blocks[0])
+    pairs = PAIRS if names == NAMES else ((names[1], names[0]),)
     active = CASES[case][1] in ("type", "scroll")
     keys = START if case == "start" else COMMON + (TAILS if active else SETTLING)
     rows = [r for b in blocks for r in b.values()]
@@ -288,13 +303,19 @@ def summarize(folders):
 
 
 def markdown(report):
-    legacy = "blood-original" in report["builds"]
-    names = HISTORICAL if legacy else NAMES
-    print("# Original and current Blood\n" if legacy else "# Three-way measurements\n")
+    names = names_for(report["builds"])
+    heading = {
+        NAMES: "Three-way measurements",
+        HISTORICAL: "Original and current Blood",
+        UPGRADE: "Blood toolchain comparison",
+    }
+    print("# " + heading[names] + "\n")
     print(
         "Medians across complete blocks. The last columns use the median of within-block ratios. Negative changes mean lower values.\n"
     )
-    cells = [LABELS[n] for n in names] + ["Blood vs " + LABELS[n] for n in names[:-1]]
+    cells = [LABELS[n] for n in names] + [
+        LABELS[names[-1]] + " vs " + LABELS[n] for n in names[:-1]
+    ]
     print("| Case | Blocks | Metric | " + " | ".join(cells) + " |")
     print("|---|---:|---|" + "---:|" * len(cells))
     for case, result in report["cases"].items():
@@ -321,7 +342,7 @@ def markdown(report):
                 continue
             nums = [f"{result['metrics'][key][name]['median']:.2f}" for name in names]
             for ref in names[:-1]:
-                change = result["ratios"].get("blood/" + ref, {}).get(key)
+                change = result["ratios"].get(names[-1] + "/" + ref, {}).get(key)
                 nums.append(f"{(change['median'] - 1) * 100:+.1f}%" if change else "—")
             print(f"| {case} | {result['rounds']} | {key} | " + " | ".join(nums) + " |")
 
