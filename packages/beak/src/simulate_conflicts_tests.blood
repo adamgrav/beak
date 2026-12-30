@@ -406,3 +406,62 @@ test "a queued version never deletes an edit saved after the question" {
         }
     }
 }
+
+test "a queued abort does not replace a save made after confirmation" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        in_scratch("abort-save") { root =>
+            merge_make(root)
+            let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+            defer wake.close()
+            let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+            defer worker.close()
+            let m = MergeModel { yard: Yard.start(root, worker) }
+            m.merge()
+            for step in [MergeStep.Work, MergeStep.Abort, MergeStep.Press(.Abort)] {
+                assert m.act(worker, step) is .None
+            }
+            assert m.yard.app.windows[0].busy.any()
+            assert (try std.sys.Fs.write_atomic("$root/a.txt", "a later save\n")) is .Ok(_)
+            let _ = m.work(worker)
+            assert merge_disk(root)[0] == .Some("a later save\n")
+            assert m.yard.app.windows[0].edits.ask is .Some(.Notice { .. })
+            assert git_says(root, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]) is .Some(_)
+        }
+    }
+}
+
+test "saving instead of discarding cancels a destructive conflict choice" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        for abort in [false, true] {
+            in_scratch("save-keep") { root =>
+                merge_make(root)
+                let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+                defer wake.close()
+                let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+                defer worker.close()
+                let m = MergeModel { yard: Yard.start(root, worker) }
+                m.merge()
+                for step in [MergeStep.Work, MergeStep.Open(0), MergeStep.Choose(.Ours)] {
+                    assert m.act(worker, step) is .None
+                }
+                let wanted = m.files[0].output()
+                assert m.yard.app.windows[0].edits.is_unsaved("a.txt")
+                if abort {
+                    assert m.act(worker, .Abort) is .None
+                    assert m.act(worker, .Press(.Abort)) is .None
+                } else {
+                    m.yard.run(worker) { mut s, mut tx =>
+                        s.choose_version("a.txt")
+                        s.answer(.KeepTheirs, mut tx)
+                    }
+                }
+                assert m.yard.app.windows[0].edits.ask is .Some(.Unsaved { .. })
+                assert m.act(worker, .Press(.Save)) is .None
+                assert !m.yard.app.windows[0].busy.any()
+                assert worker.deliver() is .None
+                assert merge_disk(root)[0] == .Some(wanted)
+                assert (git_says(root, ["ls-files", "-u", "--", "a.txt"]) ?? "").contains("a.txt")
+            }
+        }
+    }
+}
