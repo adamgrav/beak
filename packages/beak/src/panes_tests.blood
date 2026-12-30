@@ -97,6 +97,59 @@ test "tabs go from side to side and between windows" {
     }
 }
 
+test "a diff tab is dragged only along its own row" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("diff-drag", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx =>
+            let tab = Buffer.diff_tab(tx.number(), DiffTab.all(.None), true)
+            tab.preview = false
+            s.pane.open.push(move tab)
+            s.open("a", .None, true, mut tx)
+            s.open("b", .None, true, mut tx)
+        })
+        let side = app.windows[0].pane.id
+        let path = app.windows[0].pane.open[0].path.clone()
+        assert is_diff(path)
+
+        // Over the text of its own side it stays where it was.
+        let d = app.windows[0].dragged(side, path)
+        let _ = app.drop(d, main, .Some(.In { side, at: .None }))
+        assert names(app.windows[0].pane) == "$path a b"
+        // Along its row it moves.
+        let _ = app.drop(d, main, .Some(.In { side, at: .Some(3) }))
+        assert names(app.windows[0].pane) == "a b $path"
+        // Its hint and drop are not accepted over text or another side.
+        assert app.windows[0].accepts(main, side, path, Spot.Tab { side, at: 2 }.target())
+        assert !app.windows[0].accepts(main, side, path, Spot.Text { side, to: .In { side, at: .None } }.target())
+        assert app.windows[0].accepts(main, side, "a", Spot.Text { side, to: .Side { right: true } }.target())
+        let _ = app.step(main, { mut s, mut tx => s.send_tab("a", side, .Side { right: true }, false, mut tx) })
+        let new_side = app.windows[0].pane.id
+        let old_side = app.windows[0].beside[0].id
+        assert old_side == side && new_side != old_side
+        assert app.windows[0].accepts(main, old_side, path, Spot.Tab { side: old_side, at: 0 }.target())
+        assert !app.windows[0].accepts(main, old_side, path, Spot.Tab { side: new_side, at: 0 }.target())
+        let d = app.windows[0].dragged(old_side, path)
+        let _ = app.drop(d, main, .Some(.In { side: new_side, at: .Some(0) }))
+        assert app.windows[0].beside[0].has(path) && !app.windows[0].pane.has(path)
+        // A stale side that does not hold the tab is no place for it either.
+        let stale = app.windows[0].dragged(new_side, path)
+        let _ = app.drop(stale, main, .Some(.In { side: new_side, at: .Some(0) }))
+        assert !app.windows[0].accepts(main, new_side, path, Spot.Tab { side: new_side, at: 0 }.target())
+        assert app.windows[0].beside[0].has(path) && !app.windows[0].pane.has(path)
+        // Nor is another window.
+        let other = app.open(.Some(root.clone()), .None)
+        let oi = app.at(other) ?? 0
+        let other_side = app.windows[oi].pane.id
+        assert !app.windows[oi].accepts(main, old_side, path, Spot.Tab { side: other_side, at: 0 }.target())
+        let d = app.windows[0].dragged(old_side, path)
+        let _ = app.drop(d, other, .Some(.In { side: other_side, at: .Some(0) }))
+        assert app.windows[0].beside[0].has(path) && !app.windows[oi].has(path)
+    }
+}
+
 test "picks the window that shows it or the last" {
     let roots: Vec<str> = ["/a", "", "/a/b", "/c"]
     assert pick(roots.view_of(), "/a/x", false) == .Some(0)
