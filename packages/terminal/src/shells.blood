@@ -1,7 +1,14 @@
 /// The shells of all windows. They are no part of the windows' state, as that has to be plain data.
 namespace terminal
 
-priv linear struct Held { win: u32, id: u64, process: u32, agreed_until: u64 = 0, wire: Shared<Mutex<Wire>> }
+priv linear struct Held {
+    win: u32
+    id: u64
+    process: u32
+    agreed: Option<Job> = .None
+    agreed_until: u64 = 0
+    wire: Shared<Mutex<Wire>>
+}
 
 pub linear struct Shells {
     fresh: std.sync.Sink<Fresh>
@@ -132,36 +139,42 @@ pub fn Shells.follow(mut s: Shells, windows: Vec<u32>) needs { repo.WakePipe } {
 }
 
 /// The programs that shells wait for, in all windows.
-pub fn Shells.running(s: Shells) -> Vec<str> needs { JobControl } {
+pub fn Shells.running(s: Shells) -> Vec<Job> needs { JobControl } {
     s.programs(.None, .None)
 }
 
 /// A quit passes through the windows one by one. Remember the answer for
-/// these particular shells long enough to finish the other questions.
-pub fn Shells.agree(mut s: Shells, win: Option<u32>, now: u64) {
+/// the jobs named in this question long enough to finish the others.
+pub fn Shells.agree(mut s: Shells, jobs: Vec<Job>, now: u64) {
     for i in 0..s.all.len() {
-        if win is .None || win == .Some(s.all[i].win) { s.all[i].agreed_until = now + 20_000_000_000 }
+        for j in jobs {
+            if j.shell != s.all[i].process { continue }
+            s.all[i].agreed = .Some(j.clone())
+            s.all[i].agreed_until = now + 20_000_000_000
+            break
+        }
     }
 }
 
-pub fn Shells.to_end(s: Shells, win: Option<u32>, now: u64) -> Vec<str> needs { JobControl } {
+pub fn Shells.to_end(s: Shells, win: Option<u32>, now: u64) -> Vec<Job> needs { JobControl } {
     s.programs(win, .Some(now))
 }
 
-priv fn Shells.programs(s: Shells, win: Option<u32>, now: Option<u64>) -> Vec<str> needs { JobControl } {
-    let names: Vec<str> = []
+priv fn Shells.programs(s: Shells, win: Option<u32>, now: Option<u64>) -> Vec<Job> needs { JobControl } {
+    let jobs: Vec<Job> = []
     for h in s.all {
         if win is .Some(w) && w != h.win { continue }
-        if now is .Some(t) && t < h.agreed_until { continue }
-        if h.foreground(true) is .Some(name) { names.push(name) }
+        let .Some(job) = h.foreground(true) else { continue }
+        if now is .Some(t) && t < h.agreed_until && h.agreed is .Some(accepted) && accepted == job { continue }
+        jobs.push(move job)
     }
-    names
+    jobs
 }
 
 /// Ask only about this terminal's foreground job. Pty.spawn makes the shell
 /// the session leader. A shell prompt, even one accepting bracketed pastes,
 /// is never a review destination.
-priv fn Held.foreground(h: Held, for_quit: bool) -> Option<str> needs { JobControl } {
+priv fn Held.foreground(h: Held, for_quit: bool) -> Option<Job> needs { JobControl } {
     h.wire.with_mutex { mut w =>
         if w.dropped || w.ended || w.master < 0 { return .None }
         let front = JobControl.group(w.master)
@@ -171,7 +184,8 @@ priv fn Held.foreground(h: Held, for_quit: bool) -> Option<str> needs { JobContr
         if front != JobControl.group(w.master) { return .None }
         // A pipeline may outlive its leader. Still ask before ending it,
         // but do not offer it as a place to send text.
-        if for_quit && name.is_none() { .Some("a program") } else { name }
+        let title = if for_quit { name ?? "a program" } else { name? }
+        .Some(Job { shell: h.process, group: front, name: title })
     }
 }
 
@@ -180,7 +194,7 @@ pub fn Panel.running(p: Panel, win: u32, shells: Shells) -> Vec<(u64, str)> need
     let out: Vec<(u64, str)> = []
     for h in shells.all {
         if h.win != win || !p.list.any({ t => t.id == h.id }) { continue }
-        if h.foreground(false) is .Some(name) { out.push((h.id, name)) }
+        if h.foreground(false) is .Some(job) { out.push((h.id, job.name.clone())) }
     }
     out
 }

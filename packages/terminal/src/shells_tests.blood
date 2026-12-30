@@ -81,7 +81,7 @@ test "runs a shell and hangs up on it" {
             let pid = pid_in(p.text()) ?? "none"
             seen.push(runs_still(pid) && s.running().is_empty())
             p.send("sleep 60\r")
-            seen.push(until(mut s, mut p, mut rest) { p, s => s.running() == ["sleep"] && p.running(1, s).len() == 1 && p.running(2, s).is_empty() })
+            seen.push(until(mut s, mut p, mut rest) { p, s => terminal.job_names(s.running()) == ["sleep"] && p.running(1, s).len() == 1 && p.running(2, s).is_empty() })
             p.close(0)
             let left = s.carry(1, mut p, "/")
             seen.push(!p.open && left.is_empty() && s.running().is_empty())
@@ -175,8 +175,9 @@ test "only a live foreground job in this tab is a review destination" {
             let first = p.typing() ?? 0
             p.send("sleep 60\r")
             seen.push(until(mut s, mut p, mut rest) { p, s => p.running(1, s) == [(first, "sleep")] })
-            s.agree(.Some(1), SECOND)
-            seen.push(s.to_end(.None, 2 * SECOND).is_empty() && s.to_end(.None, 22 * SECOND) == ["sleep"])
+            let shown = s.to_end(.Some(1), SECOND)
+            s.agree(shown, SECOND)
+            seen.push(s.to_end(.None, 2 * SECOND).is_empty() && terminal.job_names(s.to_end(.None, 22 * SECOND)) == ["sleep"])
             p.add()
             let second = p.typing() ?? 0
             seen.push(second != first && first != 0 && second != 0)
@@ -185,7 +186,7 @@ test "only a live foreground job in this tab is a review destination" {
                 p.running(1, s) == [(first, "sleep"), (second, "sleep")] && p.running(2, s).is_empty()
             })
             // Agreement for the first job cannot cover a later terminal.
-            seen.push(s.to_end(.Some(1), 2 * SECOND) == ["sleep"] && s.to_end(.Some(2), 2 * SECOND).is_empty())
+            seen.push(terminal.job_names(s.to_end(.Some(1), 2 * SECOND)) == ["sleep"] && s.to_end(.Some(2), 2 * SECOND).is_empty())
             p.send("\x03")
             seen.push(until(mut s, mut p, mut rest) { p, s => p.running(1, s) == [(first, "sleep")] })
             p.close(0)
@@ -194,8 +195,20 @@ test "only a live foreground job in this tab is a review destination" {
             let last = p.typing() ?? 0
             p.send("sleep 60\r")
             seen.push(until(mut s, mut p, mut rest) { p, s => last != first && p.running(1, s) == [(last, "sleep")] })
+            // A cancelled quit may leave a tab running. The next job can
+            // have exactly the same name as the one that was approved.
+            let answer = s.to_end(.Some(1), SECOND)
+            s.agree(answer, SECOND)
+            p.send("\x03")
+            seen.push(until(mut s, mut p, mut rest) { _p, s => s.running().is_empty() })
+            p.send("sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { p, s => p.running(1, s) == [(last, "sleep")] })
+            seen.push(terminal.job_names(s.to_end(.None, 2 * SECOND)) == ["sleep"])
+            // A delayed answer to the old question cannot cover the new job.
+            s.agree(answer, 3 * SECOND)
+            seen.push(terminal.job_names(s.to_end(.None, 4 * SECOND)) == ["sleep"])
         }?
-        check(seen, 8)
+        check(seen, 12)
     }
 }
 
