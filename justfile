@@ -3,6 +3,10 @@ app := "target/Beak Blood.app"
 default:
     @just --list
 
+# Private comparison app with its own profile, signed only for this computer
+review dir="target/review": platform
+    python3 scripts/review.py "{{ absolute_path(dir) }}"
+
 # Build the small Apple CryptoKit adapters for release verification and signing
 platform:
     @scripts/platform.sh

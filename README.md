@@ -28,6 +28,19 @@ The editor, diffs, Markdown, diagrams, SVG and Git integration are written in Bl
 colours use lexers translated from WebAssembly to Blood. The app uses the system Git, Apple
 frameworks and the [Blood UI and terminal packages](vendor/README.md).
 
+## Private comparison
+
+Run `nix develop --command just review` to build `target/review/Beak Blood.app`
+with the local review entry point.
+For another copy, pass a fresh folder to `just review`. The app is signed for this Mac only.
+It stays in that folder and cannot install the terminal command or check for updates.
+
+The app keeps its windows, drafts and recent folders under
+`~/Library/Application Support/Beak Review/Blood`. It ignores `BEAK_STATE` and uses
+`~/.config/beak-review/blood/settings.json` for settings. An absolute `XDG_CONFIG_HOME`
+replaces `~/.config`. Files you open, Git operations and the terminal work as usual.
+For side-by-side testing use separate copies of the same repository.
+
 ## Installing
 
 It needs a Mac with Apple silicon and macOS 15 or later, and has to be built from source. It is called
