@@ -165,10 +165,14 @@ priv fn MergeModel.work(mut m: MergeModel, worker: repo.Worker<Diff>) -> Option<
                 if !m.merging { return .Some("aborted outside a merge") }
                 m.merging = false
                 m.unmerged.clear()
-                m.disk = [.Some(merge_text(t)) for t in MERGE_OURS]
-                m.staged = m.disk.clone()
+                // Git leaves unstaged edits intact when the index already matches HEAD.
+                for i in 0..MERGE_OURS.len {
+                    let head = Option.Some(merge_text(MERGE_OURS[i]))
+                    if m.staged[i] != head { m.disk[i] = head.clone() }
+                    m.staged[i] = head
+                }
                 for i in 0..2u64 {
-                    if !m.files[i].dirty() { m.files[i].refresh(merge_text(MERGE_OURS[i]), m.yard.app.windows[0].has(MERGE_FILES[i])) }
+                    if !m.files[i].dirty() { m.files[i].refresh(m.disk[i].clone() ?? "", m.yard.app.windows[0].has(MERGE_FILES[i])) }
                 }
             }
             _ => return .Some("unexpected Git operation")
@@ -374,6 +378,15 @@ priv fn in_merge(seed: u64, fixed: Vec<MergeStep>) needs { Ground, std.sys.Stdio
 test "merges follow the selected text through undo, save, stage and abort" (seed: u64) {
     provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
         in_merge(seed, [])
+    }
+}
+
+test "aborting preserves later saves to files already staged as ours" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        for keep in [Keep.Ours, Keep.Theirs] {
+            in_merge(0, [.Work, .Open(0), .Choose(keep), .Choose(keep), .Choose(keep), .Resolved,
+                .Work, .Work, .Undo, .Save, .Work, .Abort, .Press(.Abort), .Work])
+        }
     }
 }
 
