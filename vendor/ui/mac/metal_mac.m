@@ -6207,8 +6207,10 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         if (srgb) { m->layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
         m->layer.contentsScale = m->scale;
         m->layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
-        // Keep 3 on the main layer to match RING_COUNT for stall-free 120 Hz ProMotion triple buffering.
-        m->layer.maximumDrawableCount = 3;
+        // Reserve two display surfaces. A third lets scrolling run an extra frame
+        // ahead of the display. Keep the three independent upload slots so the
+        // GPU can finish reading each without blocking the next upload.
+        m->layer.maximumDrawableCount = 2;
     } else {
         // A windowed renderer without a drawable layer can never present a frame.
         fprintf(stderr, "ui metal: windowed renderer without a CAMetalLayer\n");

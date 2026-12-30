@@ -13,6 +13,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 ## Changes since the baseline
 
+- The main Metal layer uses two display surfaces to shorten the queue during scrolling. Uploads still use three slots.
 - `mac/metal_mac.m` draws text using the same smoothing weights as AppKit. Monochrome masks vary by luminance. Color emoji keep one shape across text colors. Labels aligned on their cap height use the original outlines. The renderer also shares a conversion table for eight-bit sRGB.
 - The input pass in `paint_text.blood` and `gpu/paint_rect.blood` omits marks that cannot affect hit testing.
 - `mac/shell_mac.m`, `ui_host_abi.h`, `window/core.blood`, `step.blood` and `view.blood` preserve the modifiers of a typed character and distinguish it from a commit made by an input method. This matters when a terminal program asks for the Kitty keyboard protocol.
