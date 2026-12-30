@@ -187,3 +187,69 @@ test "refreshing a split updates both sides and keeps an unsaved draft" {
         assert s.edits.draft("a") == .Some("mine three\n") && (s.edits.disk("a") ?? "") == "three\n"
     }
 }
+
+test "read only refresh keeps the editor and banner in sync even for equal normalized text" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("read-only-reload", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let plain = "a\nb\n"
+        let mixed = "a\r\nb\n"
+        let b = Buffer.new(1, "a.txt", plain, .None, false)
+        let edits = Edits { root: root.clone() }
+        edits.opened("a.txt", plain)
+        let rev = b.edit.rev()
+        let event = ui.InputEvent { kind: .Composing { text: "世界", caret: 3 }, x: 0.0, y: 0.0,
+            rect: ui.Rect.new(0.0, 0.0, 700.0, 400.0), mods: ui.Mods {}, time_ns: 7 }
+        let _ = b.view.handle(mut b.edit, event)
+        assert b.view.is_composing()
+        std.sys.Fs.write_atomic("$root/a.txt", mixed)?
+        b.refresh(mut edits)
+        assert b.locked is .Some(_)
+        b.edit.typed("x")
+        b.edit.paste("y")
+        assert b.edit.text.same(plain)
+        assert b.edit.locked && b.edit.rev() == rev && !b.view.is_composing()
+        assert edits.disk("a.txt") == .Some(mixed)
+        let copy = b.again(2)
+        assert copy.edit.locked
+        std.sys.Fs.write_atomic("$root/a.txt", plain)?
+        copy.refresh(mut edits)
+        assert copy.locked is .None && !copy.edit.locked
+        copy.edit.typed("x")
+        assert copy.edit.text.same("xa\nb\n")
+    }
+}
+
+test "read only refresh after saving a copy unlocks both views" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("read-only-copy", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/source", "a\nb\n")?
+        std.sys.Fs.symlink("source", "$root/a.txt")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        assert s.pane.open[0].edit.locked && s.pane.open[0].locked is .Some(_)
+        s.beside.push(Pane { id: 8, open: [s.pane.open[0].again(9)] })
+        s.save_chosen("a.txt", [], .Stay, .Some("$root/b.txt"), mut tx)
+        assert s.pane.open[0].path == "b.txt" && s.beside[0].open[0].path == "b.txt"
+        assert !s.pane.open[0].edit.locked && s.pane.open[0].locked is .None
+        assert !s.beside[0].open[0].edit.locked && s.beside[0].open[0].locked is .None
+    }
+}
+
+test "read only refresh keeps a mixed line ending copy intact and locked" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("read-only-copy-mixed", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let mixed = "a\nb\r\n"
+        std.sys.Fs.write_atomic("$root/a.txt", mixed)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        s.save_chosen("a.txt", [], .Stay, .Some("$root/b.txt"), mut tx)
+        assert s.pane.open[0].path == "b.txt"
+        assert s.pane.open[0].edit.locked && s.pane.open[0].locked is .Some(_)
+        assert (try repo.read("$root/b.txt")) is .Ok(read) && read.text == mixed
+    }
+}
