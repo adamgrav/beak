@@ -67,7 +67,17 @@ fn Window.on_page_control(mut s: Window, side: u64, id: u64, action: markdown.Pa
     let i = s.pane.active
     if s.pane.id != side || i >= s.pane.open.len() || s.pane.open[i].id != id || !s.pane.open[i].is_page() { return }
     let out = s.pane.open[i].page.activate(mut s.pane.open[i].edit, mut s.shelf, action, s.now)
+    // The accessible button has no pointer press to direct the next key.
+    // Send Undo to the page without turning on its text caret.
+    if out.changed { s.page_keys(s.pane.open[i].focused, mut tx) }
     s.finish_page(out, mut tx)
+}
+
+priv fn Window.page_keys(mut s: Window, editing: bool, mut tx: Tx) {
+    let i = s.pane.active
+    s.pane.open[i].focused = editing
+    s.pane.open[i].page.take_keys(editing)
+    tx.wish(.Focus { on: .Page })
 }
 
 priv fn Window.finish_page(mut s: Window, out: markdown.Outcome, mut tx: Tx) needs { Machine } {
@@ -80,7 +90,7 @@ priv fn Window.finish_page(mut s: Window, out: markdown.Outcome, mut tx: Tx) nee
     if out.did.paste { tx.wish(.Paste { on: .Editor }) }
     if out.menu is .Some(m) { s.table_menu(m, mut tx) }
     if out.changed { s.typed(mut tx) } else { s.mark() }
-    if out.picture is .Some(at) { s.enlarge(at, mut tx) }
+    if out.picture is .Some(at) { s.enlarge(at, mut tx, out.alt) }
     if out.link is .Some(link) { let from = s.pane.open[i].path.clone(); s.follow(from, link, mut tx) }
 }
 
@@ -124,6 +134,8 @@ pub fn Window.follow(mut s: Window, from: str, link: str, mut tx: Tx) needs { Ma
             if s.in_diff() {
                 if !s.lists(from) { return }
                 s.open(from, .None, true, mut tx)
+                if !(s.pane.path() is .Some(p) && p == from) { return }
+                s.show_as(.Page, mut tx)
             }
             s.go_to_heading(from, slug)
         }
@@ -346,7 +358,7 @@ pub fn Window.on_leaf(mut s: Window, file: u64, e: ui.InputEvent, mut tx: Tx) ne
         s.copied_at = s.now
         tx.wish(.Copy { text: "$text" })
     }
-    if did.picture is .Some(at) { s.enlarge(at, mut tx) }
+    if did.picture is .Some(at) { s.enlarge(at, mut tx, did.alt) }
     if did.link is .Some(link) { s.follow(path, link, mut tx) }
 }
 
@@ -366,8 +378,12 @@ pub fn Window.draw_leaf(s: Window, mut v: ui.View<What>, file: u64) {
 
 // As large as the window.
 
-pub fn Window.enlarge(mut s: Window, at: u64, mut tx: Tx) {
-    let name = match s.shelf.what(at) { .File { path } if !s.shelf.is_bytes(at) => name_of(path).to_owned(), _ => "" }
+pub fn Window.enlarge(mut s: Window, at: u64, mut tx: Tx, alt: str = "") {
+    let name = if !std.text.trim_view(alt).is_empty() { alt.clone() } else { s.shelf.description(at) }
+    if std.text.trim_view(name).is_empty() {
+        name = match s.shelf.what(at) { .File { path } if !s.shelf.is_bytes(at) => name_of(path).to_owned(), _ => "Picture" }
+    }
+    s.page_behind = if s.pane.current() is .Some(b) && b.is_page() { .Some((b.id, b.focused)) } else { .None }
     s.enlarged = .Some(markdown.Enlarged.new(at, name))
     tx.wish(.Focus { on: .Enlarged })
 }
@@ -401,7 +417,12 @@ fn Window.picture_key(mut s: Window, what: Do) -> bool {
 }
 
 pub fn Window.leave_enlarged(mut s: Window, mut tx: Tx) {
-    if std.mem.take(mut s.enlarged) is .Some(_) { s.focus_editor(mut tx) }
+    if std.mem.take(mut s.enlarged) is .None { return }
+    let i = s.pane.active
+    if std.mem.take(mut s.page_behind) is .Some((id, editing)) && i < s.pane.open.len() &&
+            s.pane.open[i].id == id && s.pane.open[i].is_page() {
+        s.page_keys(editing, mut tx)
+    } else { s.focus_editor(mut tx) }
 }
 
 // All of them.
