@@ -4,6 +4,16 @@ The reference is the Rust app at `e6afd7f`. The two builds can run side by side.
 This is a development branch. The version in the Blood release configuration belongs
 to its own channel. It does not identify a Rust release.
 
+The **private review** build uses a third profile under
+`~/Library/Application Support/Beak Review/Blood` and settings in
+`~/.config/beak-review/blood/settings.json`. Its Rust companion uses
+`Beak Review/Rust` and `beak-review/rust`. Neither review build installs
+the command or applies updates. An absolute `XDG_CONFIG_HOME` replaces
+`~/.config`. The usual development and release paths are listed below.
+
+See [the parity ledger](parity-0.1.11.md) for per-change evidence and
+[the architecture review](architecture-0.1.11.md) for the decisions behind it.
+
 ## What to try
 
 See the [manual](manual.md) for keys and limits.
@@ -24,7 +34,7 @@ See the [manual](manual.md) for keys and limits.
 
 - Blood 0.0.26 requires macOS 15 on Apple silicon. The reference app supports
   macOS 14. Building the Blood branch uses the Apple Swift toolchain for CryptoKit.
-- The app is called **Beak Blood**. Its command is `beak-blood`, its settings live
+- The regular Blood app is called **Beak Blood**. Its command is `beak-blood`, its settings live
   in `~/.config/beak-blood` and its saved windows, drafts and review state live
   under `~/Library/Application Support/Beak Blood`. It does not import Rust's
   unsaved state or use Rust's update channel. Both apps can edit the same files on

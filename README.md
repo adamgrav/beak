@@ -4,7 +4,9 @@ A native code editor for macOS, built around reading diffs. This branch is a rew
 Beak in [Blood](https://blood-lang.org), with the colours and icons of
 [Pierre](https://pierre.computer)'s Diffs and Trees. It follows the Rust app through 0.1.11.
 The [manual](docs/manual.md) covers the controls and the [comparison](docs/differences.md)
-lists the remaining differences.
+lists the remaining differences. The [parity ledger](docs/parity-0.1.11.md) covers
+the 44 Rust changes. See [architecture and tradeoffs](docs/architecture-0.1.11.md)
+and [how to reproduce the measurements](scripts/comparison/README.md).
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 
