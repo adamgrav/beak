@@ -18,12 +18,18 @@ priv fn word_view_draw(s: WordView, mut v: ui.View<WordMsg>) {
     }
 }
 
-priv fn word_scene(move files: Vec<diffs.FileDiff>, split: bool, selected: Option<diffs.Lines>) -> ui.Scene<WordMsg> {
+priv fn word_scene(move files: Vec<diffs.FileDiff>, split: bool, selected: Option<diffs.Lines>, scroll_x: f32 = 0.0, open_gaps: bool = false) -> ui.Scene<WordMsg> {
     let s = WordView { files: move files, d: diffview.Diff {} }
     let keys = [f.path().to_owned() for f in s.files]
     s.d.rows.split = split
     s.d.show(s.files, move keys)
+    if open_gaps {
+        for i in 0..s.files.len() {
+            for g in 0..s.files[i].gaps() { s.d.rows.open(s.files, i.to_u32(), g, .All) }
+        }
+    }
     s.d.fit(s.files, 320.0, 240.0)
+    if scroll_x > 0.0 { let _ = s.d.scroll.to(scroll_x, 0.0) }
     s.d.selected = selected
     let scene = ui.Scene.open<WordMsg>(256u64, 320.0, 240.0)
     scene.prefer(.Instant)
@@ -66,4 +72,70 @@ test "selection keeps the rounded word highlight" {
     let scene = word_scene([file], false, .Some(lines))
     let new = word_radii(scene, kit.rgb(Ground.AddedWord.color()))
     assert new.len() == 1 && new[0] == WORD_RADIUS
+}
+
+priv fn marker_file(old: str, new: str) -> diffs.FileDiff {
+    diffs.diff(.Some("a.txt"), .Some("a.txt"), old.clone(), new.clone())
+}
+
+/// The painted marker boxes: `(x, y, w, h)` in their code column.
+priv fn marker_boxes(scene: ui.Scene<WordMsg>) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    let bytes: [u8] = scene.slab.v.decl.bytes.view_of()
+    for i in 0..scene.slab.v.decl.paint_texts.len() {
+        let t = scene.slab.v.decl.paint_texts[i]
+        let from = t.byte_off.to_u64()
+        let to = from + t.byte_len.to_u64()
+        if to > bytes.len { continue }
+        if std.text.from_utf8_lossy(bytes[from..to]) == "No newline at end of file" { out.push((t.x, t.y, t.w, t.h)) }
+    }
+    out
+}
+
+priv fn filled_at(scene: ui.Scene<WordMsg>, color: u32, y: f32) -> bool {
+    let ink = kit.rgb(color)
+    for p in scene.slab.v.decl.paints {
+        if p.mark.fill == ink && (p.mark.at.y - y).abs() < 0.01 && p.mark.at.h > 10.0 { return true }
+    }
+    false
+}
+
+test "paired lines show the marker only for the side without a last newline" {
+    for split in [false, true] {
+        for (old, new) in [("old", "new\n"), ("old\n", "new")] {
+            let scene = word_scene([marker_file(old, new)], split, .None)
+            let boxes = marker_boxes(scene)
+            assert boxes.len() == 1
+            if split {
+                let y = boxes[0].1
+                assert filled_at(scene, Ground.Removed.color(), y)
+                assert filled_at(scene, Ground.Added.color(), y)
+            }
+        }
+    }
+}
+
+test "unchanged hunk context shows one marker unified and two split" {
+    let old = "a\nb\nc\nd\ne"
+    let new = "a\nb\nX\nd\ne"
+    assert marker_boxes(word_scene([marker_file(old, new)], false, .None)).len() == 1
+    assert marker_boxes(word_scene([marker_file(old, new)], true, .None)).len() == 2
+}
+
+test "expanding unchanged gaps leaves their last line unmarked" {
+    let old = "a\nb\nc\nd\ne\nf\ng"
+    let new = "a\nX\nc\nd\ne\nf\ng"
+    assert marker_boxes(word_scene([marker_file(old, new)], false, .None)).len() == 0
+    assert marker_boxes(word_scene([marker_file(old, new)], false, .None, 0.0, true)).len() == 0
+}
+
+test "the marker scrolls horizontally with the code" {
+    let old = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let new = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
+    for split in [false, true] {
+        let a = marker_boxes(word_scene([marker_file(old, new)], split, .None))
+        let b = marker_boxes(word_scene([marker_file(old, new)], split, .None, 40.0))
+        assert a.len() == 1 && b.len() == 1
+        assert (b[0].0 - (a[0].0 - 40.0)).abs() < 0.01
+    }
 }

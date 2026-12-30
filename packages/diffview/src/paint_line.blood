@@ -182,8 +182,23 @@ fn Diff.paint_stripes<Msg>(d: Diff, mut v: ui.View<Msg>, first: u32, rows: u32, 
     }
 }
 
-/// Draws the words under a last line without a line break, and more of its ground.
+/// A pair stretches on both sides, even if only one side lacks a newline.
 fn Diff.paint_open<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, s: diffs.Spot, b: diffs.Band, y: f32) {
+    if s.band == 0 { return }
+    let kind = d.rows.files[s.file.to_u64()].bands[(s.band - 1).to_u64()].kind
+    if kind == .Same { return }
+    for side in [diffs.Side.Old, diffs.Side.New] {
+        if !kind.has(side) { continue }
+        let p = d.part(files, s.file, side)
+        let (ground, color) = if side == .Old { (Ground.Removed, kit.DELETED) } else { (Ground.Added, kit.ADDED) }
+        kit.fill(mut v, p.x, y, p.gutter - LINE, b.h, kit.rgb(ground.color()))
+        kit.fill(mut v, p.x + p.gutter, y, p.w - p.gutter, b.h, kit.rgb(ground.color()))
+        kit.fill(mut v, p.x, y, BAR, b.h, kit.rgb(color))
+    }
+}
+
+/// Draws the words under a last line without a line break, clipped to the code column.
+fn Diff.draw_marker<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, s: diffs.Spot, b: diffs.Band, y: f32) {
     if s.band == 0 { return }
     let f: view diffs.FileDiff = files[s.file.to_u64()]
     let kind = d.rows.files[s.file.to_u64()].bands[(s.band - 1).to_u64()].kind
@@ -193,13 +208,15 @@ fn Diff.paint_open<Msg>(d: Diff, files: [diffs.FileDiff], mut v: ui.View<Msg>, s
         if n == 0 || !kind.has(side) || !f.lacks_break(side, n - 1) { continue }
         let p = d.part(files, s.file, side)
         if p.side is .Some(only) && only != side { continue }
-        if kind != .Same {
-            let (ground, color) = if side == .Old { (Ground.Removed, kit.DELETED) } else { (Ground.Added, kit.ADDED) }
-            kit.fill(mut v, p.x, y, p.gutter - LINE, b.h, kit.rgb(ground.color()))
-            kit.fill(mut v, p.x + p.gutter, y, p.w - p.gutter, b.h, kit.rgb(ground.color()))
-            kit.fill(mut v, p.x, y, BAR, b.h, kit.rgb(color))
+        // The line may already be above the viewport. Clip its marker independently.
+        let ix = s.file.to_u64() * 2 + if side == .Old { 0 } else { 1 }
+        let clip = v.style(ui.Style { clip_children: true })
+        v.row_ix(ix, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.x + p.gutter } }) { mut v =>
+            let width = std.num.max(p.w - p.gutter, 1.0)
+            v.col("end", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, style: clip }) { mut v =>
+                kit.put(mut v, "No newline at end of file", PAD_LEFT - d.scroll.x, y, width + d.scroll.x, b.h - 2.0, kit.rgba(kit.MUTED, 0.60), font)
+            }
         }
-        kit.put(mut v, "No newline at end of file", p.x + p.gutter + PAD_LEFT, y, p.w - p.gutter - PAD_LEFT, b.h - 2.0, kit.rgba(kit.MUTED, 0.60), font)
         // Both sides say the same of an unchanged line.
         if p.side is .None { return }
     }
