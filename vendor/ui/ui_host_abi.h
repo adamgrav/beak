@@ -118,6 +118,10 @@
 #define UI_A11Y_ACT_PRESS 1u
 #define UI_A11Y_ACT_FOCUS 2u
 #define UI_A11Y_ACT_VOICE 3u
+#define UI_A11Y_ACT_INCREMENT 4u
+#define UI_A11Y_ACT_DECREMENT 5u
+// Width in whole points is the upper half of the set-value action.
+#define UI_A11Y_ACT_SET 6u
 // UiA11yNode.role discriminants matching pkg/ui/a11y.blood's Role.raw().
 #define UI_A11Y_ROLE_GROUP       0u
 #define UI_A11Y_ROLE_GRID        1u
@@ -133,6 +137,8 @@
 #define UI_A11Y_ROLE_EMBED        11u
 #define UI_A11Y_ROLE_RADIO_BUTTON 12u
 #define UI_A11Y_ROLE_IMAGE        13u
+// A splitter uses the last reserved word for min and max in whole points.
+#define UI_A11Y_ROLE_SPLITTER     14u
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u

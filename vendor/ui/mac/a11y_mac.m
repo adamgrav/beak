@@ -6,6 +6,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <Cocoa/Cocoa.h>
+#include <math.h>
 #include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -41,6 +42,7 @@ static NSAccessibilityRole ns_role_for(uint8_t role) {
         case UI_A11Y_ROLE_EMBED:        return NSAccessibilityGroupRole;
         case UI_A11Y_ROLE_RADIO_BUTTON: return NSAccessibilityRadioButtonRole;
         case UI_A11Y_ROLE_IMAGE:        return NSAccessibilityImageRole;
+        case UI_A11Y_ROLE_SPLITTER:     return NSAccessibilitySplitterRole;
         default:                        return NSAccessibilityGroupRole;
     }
 }
@@ -50,7 +52,8 @@ static NSAccessibilityRole ns_role_for(uint8_t role) {
 static BOOL ns_role_has_title(uint8_t role) {
     return role == UI_A11Y_ROLE_BUTTON ||
            role == UI_A11Y_ROLE_SWITCH ||
-           role == UI_A11Y_ROLE_RADIO_BUTTON;
+           role == UI_A11Y_ROLE_RADIO_BUTTON ||
+           role == UI_A11Y_ROLE_SPLITTER;
 }
 
 static BOOL ns_role_is_static_text(uint8_t role) {
@@ -105,6 +108,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) float        relH;
 @property (nonatomic, assign) uint32_t     posInSet;
 @property (nonatomic, assign) uint32_t     setSize;
+@property (nonatomic, assign) uint32_t     splitterLimits;
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
 @property (nonatomic, assign) NSUInteger   orderIndex;
@@ -191,6 +195,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (id)accessibilityValue {
+    if (self.roleRaw == UI_A11Y_ROLE_SPLITTER) return @(self.valueText.integerValue);
     // Check box and radio values are always explicit NSNumbers: 0 = off, 1 = on, 2 = mixed.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) {
         if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
@@ -328,7 +333,49 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
             self.roleRaw == UI_A11Y_ROLE_RADIO_BUTTON || (self.flagsRaw & UI_A11Y_FLAG_PRESSABLE));
 }
 
+- (BOOL)canAdjust {
+    return self.roleRaw == UI_A11Y_ROLE_SPLITTER && self.store != nil &&
+           self.nodeId != 0 && self.isAccessibilityEnabled;
+}
+
+- (id)accessibilityMinValue {
+    return self.roleRaw == UI_A11Y_ROLE_SPLITTER ? @(self.splitterLimits & 0xFFFFu) : nil;
+}
+
+- (id)accessibilityMaxValue {
+    return self.roleRaw == UI_A11Y_ROLE_SPLITTER ? @(self.splitterLimits >> 16) : nil;
+}
+
+- (BOOL)accessibilityPerformIncrement {
+    if (![self canAdjust]) return NO;
+    [self.store emitAction:UI_A11Y_ACT_INCREMENT nodeId:self.nodeId];
+    return YES;
+}
+
+- (BOOL)accessibilityPerformDecrement {
+    if (![self canAdjust]) return NO;
+    [self.store emitAction:UI_A11Y_ACT_DECREMENT nodeId:self.nodeId];
+    return YES;
+}
+
+- (void)setAccessibilityValue:(id)value {
+    if (self.roleRaw != UI_A11Y_ROLE_SPLITTER) {
+        [super setAccessibilityValue:value];
+        return;
+    }
+    if (![self canAdjust] || ![value isKindOfClass:NSNumber.class]) return;
+    double width = [value doubleValue];
+    if (!isfinite(width)) return;
+    uint32_t points = (uint32_t)round(fmax(0.0, fmin(65535.0, width)));
+    [self.store emitAction:(UI_A11Y_ACT_SET | (points << 16)) nodeId:self.nodeId];
+}
+
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)action {
+    if (action == @selector(accessibilityPerformIncrement) ||
+        action == @selector(accessibilityPerformDecrement) ||
+        (self.roleRaw == UI_A11Y_ROLE_SPLITTER && action == @selector(setAccessibilityValue:))) {
+        return [self canAdjust];
+    }
     if (action == @selector(accessibilityPerformPress)) return [self canPress];
     return [super isAccessibilitySelectorAllowed:action];
 }
@@ -754,6 +801,7 @@ bool ui_mac_a11y_update(
             el.relH = n->h;
             el.posInSet = n->pos_in_set;
             el.setSize = n->set_size;
+            el.splitterLimits = n->pad;
             el.labelText = next_label;
             el.valueText = next_value;
         }

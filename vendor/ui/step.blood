@@ -110,6 +110,8 @@ pub enum Input {
     /// Focus or activate an enabled control in the last presented frame by stable identity.
     Focus { id: ui.Id }
     Activate { id: ui.Id }
+    /// A native adjustment of the displayed splitter with this identity.
+    Adjust { id: ui.Id, change: ui.Adjustment }
     /// The VoiceOver cursor moved to `id`.
     Voice { id: ui.Id }
     Resize { width: f32, height: f32 }
@@ -2310,6 +2312,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Cancel => ui.Input.Cancel
         ui.Input.Focus { id } => ui.Input.Focus { id }
         ui.Input.Activate { id } => ui.Input.Activate { id }
+        ui.Input.Adjust { id, change } => ui.Input.Adjust { id, change }
         ui.Input.Voice { id } => ui.Input.Voice { id }
         ui.Input.Resize { width, height } => ui.Input.Resize { width, height }
         ui.Input.Tick { now_ns } => ui.Input.Tick { now_ns }
@@ -3360,6 +3363,18 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
         }
+        ui.Input.Adjust { id, change } => {
+            // Validate against the same presented, enabled control as a
+            // pointer action. A stale VoiceOver cursor is never sufficient.
+            if adjustable_rect(w, id) is .Some(rect) {
+                let event = make_focus_ev(.Adjust { change }, rect, ui.Mods {}, meta.time_ns)
+                let pr = start_probe(mut d, mut w, id.bits, .NotifyOnly, move event)
+                return (move d, move pr)
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
         ui.Input.Key { .. } | ui.Input.Preedit { .. } | ui.Input.Commit { .. } => {
             let is_hotkey = if ev is ui.Input.Key { key, .. } {
                 key is ui.KeyIn.Hotkey { .. }
@@ -3390,6 +3405,15 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             return (move d, move p)
         }
     }
+}
+
+priv fn adjustable_rect<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    if id.is_none() || w.routing.current != w.routing.displayed.block || w.routing.displayed.is_occluded(id) { return .None }
+    let sem = w.a11y.node(id)?
+    if sem.role != .Splitter || sem.flags & ui.DISABLED != 0 || sem.bounds.w <= 0.0 || sem.bounds.h <= 0.0 { return .None }
+    let p = w.control(id)?
+    if !member_wants_input(w.members, p.target.owner, ui.InputMask.of(.Adjust)) { return .None }
+    w.displayed_input_rect_for(id.bits)
 }
 
 priv fn start_host_key_probe<Msg>(
@@ -5030,6 +5054,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 (paint_if(focus_control(mut w, owner, pick)), .Done)
             } else { (ui.engine.FrameKind.Idle, .Done) }
         }
+        ui.Input.Adjust { .. } => (ui.engine.FrameKind.Idle, .Done)
         ui.Input.Voice { id } => (paint_if(w.eph.voice_to(id)), .Done)
         ui.Input.Resize { width, height } => {
             w.slab.v.vw = ui.nonneg_f32(width)

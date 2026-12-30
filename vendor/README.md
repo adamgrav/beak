@@ -30,6 +30,8 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 - `View.hotkey_in` lets the app declare a native action on a specific displayed group, such as a modal picture preview. An absent, disabled or occluded group cannot handle the action.
 
+- The splitter role exposes its width, range and increment, decrement and set actions to macOS accessibility clients. The range uses the reserved word in the native node. Adjustments travel through the window input queue and the app checks that the divider is still available before resizing.
+
 ## Checking the changes
 
 Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.26 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.

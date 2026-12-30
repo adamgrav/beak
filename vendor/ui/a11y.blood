@@ -38,6 +38,7 @@ pub enum Role {
     @std.Name(text: "radio button")
     RadioButton
     Image
+    Splitter
 }
 
 /// Wire discriminant of `Role` matching `UI_A11Y_ROLE_*` in `ui_host_abi.h`.
@@ -58,6 +59,7 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
         ui.engine.Role.Embed => 11u8
         ui.engine.Role.RadioButton => 12u8
         ui.engine.Role.Image => 13u8
+        ui.engine.Role.Splitter => 14u8
     }
 }
 
@@ -107,13 +109,15 @@ pub struct Sem {
     flags: u8
     pos_in_set: u64
     set_size: u64
+    /// Low and high 16-bit point limits on splitters. Zero on other roles.
+    limits: u32 = 0
     bounds: ui.Rect
 }
 
 @budget(max_heap_allocs: 0)
 priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
     a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
-        && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
+        && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.limits == b.limits && a.bounds == b.bounds
 }
 
 /// FNV-1a over `len` bytes of `bytes` from `at`: what the diff compares labels and values by.
@@ -995,6 +999,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_image = false
         let has_range = false
         let is_adj_range = false
+        let limits = 0u32
         let is_heading = false
         let is_dialog = false
         let is_draggable = false
@@ -1025,6 +1030,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 if mk.extra == MARK_FOCUS_FOR {
                     let owner = mk.aux0.to_u64() | (mk.aux1.to_u64() << 32u64)
                     a.fields.push((owner, decl.id[i]))
+                }
+                if mk.extra == MARK_SPLITTER {
+                    limits = mk.aux0 | (mk.aux1 << 16)
+                    is_adj_range = true
                 }
                 if mk.extra == MARK_RANGE || mk.extra == MARK_RANGE_ADJ || mk.extra == MARK_SLIDER {
                     has_range = true
@@ -1121,6 +1130,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             .Some(.Switch)
         } else if is_radio {
             .Some(.RadioButton)
+        } else if limits != 0 {
+            .Some(.Splitter)
         } else if is_image {
             .Some(.Image)
         } else if is_dialog {
@@ -1173,6 +1184,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 flags
                 pos_in_set: pos
                 set_size: of
+                limits
                 bounds: ui.Rect {
                     x: a11y_rel_offset(r.x, o.x),
                     y: a11y_rel_offset(r.y, o.y),
@@ -1185,7 +1197,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             let derives_name = match final_role {
                 .Button | .Switch | .RadioButton | .ListItem | .Heading => true
                 .Group | .Grid | .ScrollView | .List | .Label
-                | .TextField | .Dialog | .Embed | .Image => false
+                | .TextField | .Dialog | .Embed | .Image | .Splitter => false
             }
             if label_len == 0u32
                 && action_click
@@ -1430,7 +1442,8 @@ pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32) -> ui.engine.A
         role: s.role.raw()
         flags: s.flags
         reserved: 0u16
-        pad: 0u32
+        // The last reserved word carries the limits without resizing the ABI node.
+        pad: s.limits
     }
 }
 
