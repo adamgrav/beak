@@ -247,3 +247,56 @@ test "compressed SVG in Markdown is decoded before drawing" {
     assert markdown.svg_text("<svg></svg>") == .Some("<svg></svg>")
     assert markdown.svg_text("just text") is .None
 }
+
+test "a long diagram edit session retires old drawings without reviving stale handles" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("")
+        let s = markdown.Shelf {}
+        s.begin_layout()
+        let pin = s.want(.File { path: "pinned.png" })
+        let first = s.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 360.0 })
+        s.put(pin, .Ok(ramp(4, 4)))
+        s.put(first, .Ok(ramp(3, 3)))
+        let _ = r.run.with_window(1) { mut window => let _ = s.hang(mut window) }
+        let held = s.image(pin)
+        assert held is .Some(_)
+        s.hold(pin)
+        let last = first
+        for seq in 0..512u64 {
+            s.begin_layout()
+            last = s.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B$seq", w: 360.0 })
+            assert s.wanted() == [last]
+            s.put(last, .Ok(ramp(3, 3)))
+            let _ = r.run.with_window(1) { mut window => let _ = s.hang(mut window) }
+            assert s.image(last) is .Some(_)
+            assert s.image(pin) == held
+        }
+        // At most the two live items plus a small history remain.
+        assert s.retained() <= 34
+        assert first != last && s.image(first) is .None && !s.stay(first)
+        s.put(first, .Err("stale worker"))
+        assert s.see(last) is .Ready { .. }
+        s.restyle(true, true)
+        assert s.wanted() == [last]
+        let again = s.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 360.0 })
+        assert again != first && s.see(again) is .Waiting
+        s.unhold()
+        r.close()
+    }
+}
+
+test "a few large dormant diagrams also respect the history budget" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = wall("")
+        let s = markdown.Shelf {}
+        let body = std.text.repeat("x", 1 << 20)
+        for i in 0..12u64 {
+            s.begin_layout()
+            let n = s.want(.Sketch { sketch: .Mermaid, source: "$i$body", w: 400.0 })
+            let _ = r.run.with_window(1) { mut window => let _ = s.hang(mut window) }
+            assert s.wanted() == [n]
+        }
+        assert s.retained() <= 5
+        r.close()
+    }
+}

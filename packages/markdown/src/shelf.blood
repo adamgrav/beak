@@ -27,6 +27,7 @@ pub enum Want {
 priv enum State { Wanted, Made { raster: Raster }, Hung { id: ui.ImageId, bytes: u64 }, Bad { why: str }, Gone }
 
 priv struct Item {
+    name: u64
     want: Want
     state: State
     /// How large it is to be shown, once that is known.
@@ -53,7 +54,10 @@ pub enum View { Waiting, Ready { w: f32, h: f32 }, Bad { why: str } }
 pub struct Shelf {
     /// Goes up whenever a page may look different.
     pub rev: u64 = 0
-    items: Vec<Item> = []
+    // Raw SlotMap keys cross the app boundary. An old page, worker
+    // reply or hover callback must never resolve to a reused slot.
+    items: std.SlotMap<Item> = std.SlotMap.new()
+    missing: Want = .File { path: "" }
     names: Map<u64, u64> = Map.new()
     clock: u64 = 0
     layout: u64 = 0
@@ -136,52 +140,65 @@ fn Shelf.drawing(mut s: Shelf) -> u64 {
 /// not alternate, so only another layout may supersede a pending picture.
 pub fn Shelf.begin_layout(mut s: Shelf) { s.layout += 1 }
 
+/// Number of active and cached items in the window.
+pub fn Shelf.retained(s: Shelf) -> u64 { s.items.len() }
+
+priv fn Shelf.index(s: Shelf, key: u64) -> Option<u64> {
+    s.items.index_of(std.SlotMap.Key.from_raw<Item>(key)?)
+}
+
+priv fn Shelf.key(s: Shelf, i: u64) -> u64 { s.items.keys_view()[i].raw() }
+
 /// Says that a page shows this now, and gives its number.
 pub fn Shelf.want(mut s: Shelf, move want: Want, drawing: u64 = 0) -> u64 {
     let name = if drawing == 0 { name_of(want) } else { mix_in(name_of(want), drawing) }
-    if s.names.lookup(name) is .Some(i) {
-        s.keep(i)
+    if s.names.lookup(name) is .Some(key) && s.index(key) is .Some(i) {
+        s.keep_at(i)
         let w = if want is .Sketch { w, .. } { w } else { 0.0 }
-        let had = if s.items[i].want is .Sketch { w, .. } { w } else { 0.0 }
+        let had = if s.items.values_view()[i].want is .Sketch { w, .. } { w } else { 0.0 }
         if w != had {
-            s.items[i].want = move want
+            let items = s.items.values_mut()
+            items[i].want = move want
             s.again(i)
         }
-        return i
+        return key
     }
-    s.items.push(Item { want: move want, state: .Wanted, used: s.clock, layout: s.layout })
-    let i = s.items.len() - 1
-    s.names.insert(name, i)
-    i
+    let key = s.items.insert(Item { name, want: move want, state: .Wanted, used: s.clock, layout: s.layout }).raw()
+    s.names.insert(name, key)
+    key
 }
 
 /// Keep exactly the picture the user opened, even if a replacement is on its way.
-pub fn Shelf.hold(mut s: Shelf, i: u64) {
+pub fn Shelf.hold(mut s: Shelf, key: u64) {
     s.unhold()
-    if s.items[i].old is .Some((id, bytes)) {
-        s.items[i].old = .None
-        s.items[i].state = .Hung { id, bytes }
-        s.items[i].revision += 1
+    let i = s.index(key) ?? return
+    let items = s.items.values_mut()
+    if items[i].old is .Some((id, bytes)) {
+        items[i].old = .None
+        items[i].state = .Hung { id, bytes }
+        items[i].revision += 1
         s.changed_behind = true
     }
-    if s.items[i].state is .Hung { .. } { s.preview = .Some(i) }
+    if items[i].state is .Hung { .. } { s.preview = .Some(key) }
 }
 
 pub fn Shelf.unhold(mut s: Shelf) {
-    let .Some(i) = std.mem.take(mut s.preview) else { return }
-    if std.mem.take(mut s.changed_behind) { s.again(i) }
+    let .Some(key) = std.mem.take(mut s.preview) else { return }
+    if std.mem.take(mut s.changed_behind) && s.index(key) is .Some(i) { s.again(i) }
 }
 
 /// Has a picture made once more. The old one shows until then.
 priv fn Shelf.again(mut s: Shelf, i: u64) {
-    s.items[i].revision += 1
-    if s.preview == .Some(i) {
+    let held = s.preview == .Some(s.key(i))
+    let items = s.items.values_mut()
+    items[i].revision += 1
+    if held {
         s.changed_behind = true
         return
     }
-    if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
-    s.items[i].over = .None
-    s.items[i].state = .Wanted
+    if items[i].state is .Hung { id, bytes } { items[i].old = .Some((id, bytes)) }
+    items[i].over = .None
+    items[i].state = .Wanted
 }
 
 /// Keep photos and other fixed-size rasters as they are when zooming or
@@ -189,27 +206,28 @@ priv fn Shelf.again(mut s: Shelf, i: u64) {
 pub fn Shelf.restyle(mut s: Shelf, scale: bool, face: bool) {
     if !scale && !face { return }
     for i in 0..s.items.len() {
-        if s.items[i].state is .Gone { continue }
-        let needed = match s.items[i].want {
+        let items = s.items.values_view()
+        if items[i].state is .Gone { continue }
+        let needed = match items[i].want {
             .Sketch { sketch, .. } => scale || (face && sketch == .Mermaid)
-            .File { .. } => scale && s.items[i].scalable
+            .File { .. } => scale && items[i].scalable
         }
         if needed { s.again(i) }
     }
 }
 
 /// Ignore a first SVG result that was made before a change in display density.
-pub fn Shelf.redraw(mut s: Shelf, i: u64) { s.again(i) }
+pub fn Shelf.redraw(mut s: Shelf, key: u64) { if s.index(key) is .Some(i) { s.again(i) } }
 
 /// The picture of these bytes, which are not in a file that has a path. They are read at once.
 pub fn Shelf.of_bytes(mut s: Shelf, bytes: [u8]) -> u64 {
     let i = s.want_bytes(bytes)
-    if s.items[i].state is .Wanted { s.put(i, decode(bytes)) }
+    if s.index(i) is .Some(j) && s.items.values_view()[j].state is .Wanted { s.put(i, decode(bytes)) }
     i
 }
 
 /// Whether picture `i` is one of [[Shelf.want_bytes]], which no path leads to.
-pub fn Shelf.is_bytes(s: Shelf, i: u64) -> bool { if s.items[i].want is .File { path } { path.starts_with("bytes:") } else { false } }
+pub fn Shelf.is_bytes(s: Shelf, key: u64) -> bool { if s.what(key) is .File { path } { path.starts_with("bytes:") } else { false } }
 
 /// The same, but someone else has to read them and [[Shelf.put]] the picture there.
 pub fn Shelf.want_bytes(mut s: Shelf, bytes: [u8]) -> u64 {
@@ -232,38 +250,50 @@ pub fn Shelf.want_bytes(mut s: Shelf, bytes: [u8]) -> u64 {
 /// What the pages want and don't have yet, by number.
 pub fn Shelf.wanted(s: Shelf) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..s.items.len() {
-        if s.items[i].layout == s.layout && s.items[i].state is .Wanted { out.push(i) }
+    let items = s.items.values_view()
+    for i in 0..items.len {
+        if items[i].layout == s.layout && items[i].state is .Wanted { out.push(s.key(i)) }
     }
     out
 }
 
 /// Reject replies for superseded layouts before the host reads the file again.
-pub fn Shelf.expects(s: Shelf, i: u64, revision: u64) -> bool {
-    i < s.items.len() && s.items[i].layout == s.layout && s.items[i].revision == revision && s.items[i].state is .Wanted
+pub fn Shelf.expects(s: Shelf, key: u64, revision: u64) -> bool {
+    let i = s.index(key) ?? return false
+    let items = s.items.values_view()
+    items[i].layout == s.layout && items[i].revision == revision && items[i].state is .Wanted
 }
 
 /// Identifies the file or sketch version that a worker was asked to draw.
-pub fn Shelf.revision(s: Shelf, i: u64) -> u64 { s.items[i].revision }
+pub fn Shelf.revision(s: Shelf, key: u64) -> u64 {
+    let i = s.index(key) ?? return std.u64.MAX
+    s.items.values_view()[i].revision
+}
 
-pub fn Shelf.what(s: Shelf, i: u64) -> view Want { s.items[i].want }
+pub fn Shelf.what(s: Shelf, key: u64) -> view Want from { s } {
+    let raw = std.SlotMap.Key.from_raw<Item>(key) ?? return s.missing
+    if s.items.get_view(raw) is .Some(item) { return item.want }
+    s.missing
+}
 
 /// Puts a picture there, or says why there is none.
-pub fn Shelf.put(mut s: Shelf, i: u64, move made: Result<Raster, str>) {
-    if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
-    s.items[i].over = .None
+pub fn Shelf.put(mut s: Shelf, key: u64, move made: Result<Raster, str>) {
+    let i = s.index(key) ?? return
+    let items = s.items.values_mut()
+    if items[i].state is .Hung { id, bytes } { items[i].old = .Some((id, bytes)) }
+    items[i].over = .None
     match move made {
         .Ok(r) => {
             let raster = r
             let description = std.mem.replace(mut raster.description, "")
-            s.items[i].scalable = raster.scalable
-            s.items[i].description = move description
-            s.items[i].size = .Some((raster.shown_w, raster.shown_h))
-            s.items[i].state = .Made { raster: move raster }
+            items[i].scalable = raster.scalable
+            items[i].description = move description
+            items[i].size = .Some((raster.shown_w, raster.shown_h))
+            items[i].state = .Made { raster: move raster }
         },
         .Err(why) => {
-            s.items[i].description = ""
-            s.items[i].state = .Bad { why: move why }
+            items[i].description = ""
+            items[i].state = .Bad { why: move why }
         },
     }
     s.rev += 1
@@ -272,10 +302,10 @@ pub fn Shelf.put(mut s: Shelf, i: u64, move made: Result<Raster, str>) {
 /// Gets all that is wanted: `file` reads one, and gives nothing if there is none or it is larger
 /// than `MOST_BYTES`; `draw` makes the picture of a drawing, or says what is wrong with it. Says
 /// whether anything came.
-pub fn Shelf.work(mut s: Shelf, file: |str| -> Option<Vec<u8>>, draw: |Sketch, str, f32| -> Result<Raster, str>) -> bool {
+pub fn Shelf.work(mut s: Shelf, file: |view str| -> Option<Vec<u8>>, draw: |Sketch, view str, f32| -> Result<Raster, str>) -> bool {
     let all = s.wanted()
     for i in all {
-        let made: Result<Raster, str> = match s.items[i].want {
+        let made: Result<Raster, str> = match s.what(i) {
             .File { path } => if file(path) is .Some(bytes) {
                 let source = svg_text(bytes)
                 if move source is .Some(text) { draw(.Svg, text, WIDTH) } else { decode(bytes) }
@@ -291,26 +321,30 @@ pub fn Shelf.work(mut s: Shelf, file: |str| -> Option<Vec<u8>>, draw: |Sketch, s
 /// one, such as the time it was written.
 pub fn Shelf.check(mut s: Shelf, stamp: |str| -> u64) {
     for i in 0..s.items.len() {
-        let .File { path } = s.items[i].want else { continue }
-        if !path.starts_with("bytes:") { s.check_at(i, stamp(path)) }
+        let .File { path } = s.items.values_view()[i].want else { continue }
+        if !path.starts_with("bytes:") { s.check_at(s.key(i), stamp(path)) }
     }
 }
 
 /// Check the particular file about to be drawn or handed back by a worker.
 /// The first observation can also record a missing file (stamp zero).
-pub fn Shelf.check_at(mut s: Shelf, i: u64, now: u64) {
-    if s.items[i].stamp == .Some(now) { return }
-    let first = s.items[i].stamp is .None
-    s.items[i].stamp = .Some(now)
-    if s.items[i].state is .Gone { return }
-    if !first || (now != 0 && s.items[i].state is .Bad { .. }) { s.again(i) }
+pub fn Shelf.check_at(mut s: Shelf, key: u64, now: u64) {
+    let i = s.index(key) ?? return
+    let items = s.items.values_mut()
+    if items[i].stamp == .Some(now) { return }
+    let first = items[i].stamp is .None
+    items[i].stamp = .Some(now)
+    if items[i].state is .Gone { return }
+    if !first || (now != 0 && items[i].state is .Bad { .. }) { s.again(i) }
 }
 
 priv fn Shelf.oldest(s: Shelf) -> Option<u64> {
     let oldest: Option<u64> = .None
-    for i in 0..s.items.len() {
-        if s.preview == .Some(i) || s.items[i].used + 1 >= s.clock || !(s.items[i].state is .Hung { .. }) { continue }
-        if oldest is .Some(j) && s.items[j].used <= s.items[i].used { continue }
+    let items = s.items.values_view()
+    for i in 0..items.len {
+        if s.layout != 0 && items[i].layout == s.layout { continue }
+        if s.preview == .Some(s.key(i)) || items[i].used + 1 >= s.clock || !(items[i].state is .Hung { .. }) { continue }
+        if oldest is .Some(j) && items[j].used <= items[i].used { continue }
         oldest = .Some(i)
     }
     oldest
@@ -318,11 +352,66 @@ priv fn Shelf.oldest(s: Shelf) -> Option<u64> {
 
 priv fn Shelf.evict(mut s: Shelf, mut window: ui.Window) -> u64 needs { ui.WindowHost } {
     let .Some(i) = s.oldest() else { return 0 }
-    let .Hung { id, bytes } = s.items[i].state else { return 0 }
+    let items = s.items.values_mut()
+    let .Hung { id, bytes } = items[i].state else { return 0 }
     window.release_image(id)
-    s.items[i].over = .None
-    s.items[i].state = .Gone
+    items[i].over = .None
+    items[i].state = .Gone
     bytes
+}
+
+/// History is for quick back-and-forth navigation. A long edit session
+/// may generate a different diagram at each keystroke. Bound both the
+/// number of old drawings and the bytes retained by their source text.
+priv const HISTORY: u64 = 32
+priv const HISTORY_BYTES: u64 = 4 << 20
+
+priv fn Item.words(item: Item) -> u64 {
+    let source = match item.want { .File { path } => path.len(), .Sketch { source, .. } => source.len() }
+    let failure = if item.state is .Bad { why } { why.len() } else { 0 }
+    source + item.description.len() + failure
+}
+
+priv fn Shelf.trim(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.items.is_empty() || s.layout == 0 { return false }
+    let count = 0u64
+    let bytes = 0u64
+    let any = false
+    for i in 0..s.items.len() {
+        if s.items.values_view()[i].layout == s.layout || s.preview == .Some(s.key(i)) { continue }
+        count += 1
+        let items = s.items.values_mut()
+        bytes += items[i].words()
+        // A replaced image is only useful until the redraw arrives. A
+        // hidden page stops ordering that redraw, so release it here.
+        if items[i].old is .Some((id, _)) {
+            window.release_image(id)
+            items[i].old = .None
+            any = true
+        }
+        if items[i].state is .Made { .. } {
+            items[i].state = .Gone
+            any = true
+        }
+    }
+    if count <= HISTORY && bytes <= HISTORY_BYTES { return any }
+    let cold: Vec<(u64, u64)> = []
+    for i in 0..s.items.len() {
+        let age = s.items.values_view()[i].layout
+        if age != s.layout && s.preview != .Some(s.key(i)) { cold.push((age, s.key(i))) }
+    }
+    cold.sort_by_key { pair => pair.0 }
+    for pair in cold {
+        if count <= HISTORY && bytes <= HISTORY_BYTES { break }
+        let key = std.SlotMap.Key.from_raw<Item>(pair.1) ?? continue
+        let item = s.items.remove(key) ?? continue
+        let _ = s.names.remove(item.name)
+        if item.state is .Hung { id, .. } { window.release_image(id) }
+        count -= 1
+        bytes -= item.words()
+        any = true
+    }
+    any
 }
 
 /// Hands new pictures to the window and takes back the least recently seen
@@ -335,18 +424,19 @@ pub fn Shelf.hang(mut s: Shelf, mut window: ui.Window) -> bool needs { ui.Window
 /// An optional decoration may lend its slot to a picture when all are in use.
 /// Clear the caller's handle as soon as the decoration leaves the window.
 pub fn Shelf.hang_with_spare(mut s: Shelf, mut window: ui.Window, mut spare: ui.ImageId) -> bool needs { ui.WindowHost } {
-    let any = false
+    let any = s.trim(mut window)
     s.clock += 1
     for i in 0..s.items.len() {
-        if s.items[i].state is .Made { .. } {
-            let was = std.mem.replace(mut s.items[i].state, .Gone)
+        if s.items.values_view()[i].state is .Made { .. } {
+            let items = s.items.values_mut()
+            let was = std.mem.replace(mut items[i].state, .Gone)
             if move was is .Made { raster } {
                 let w = raster.w.to_u64()
                 let h = raster.h.to_u64()
-                let old = if s.items[i].old is .Some((id, _)) { id } else { ui.ImageId.none() }
+                let old = if items[i].old is .Some((id, _)) { id } else { ui.ImageId.none() }
                 let id = window.replace_image(old, raster.rgba, w, h)
                 if !id.is_none() {
-                    s.items[i].old = .None
+                    items[i].old = .None
                 } else if old.is_none() {
                     // One retry per picture. An invalid or oversized upload
                     // must not flush the rest of the cache.
@@ -357,17 +447,19 @@ pub fn Shelf.hang_with_spare(mut s: Shelf, mut window: ui.Window, mut spare: ui.
                         if !id.is_none() { spare = ui.ImageId.none() }
                     }
                 }
-                s.items[i].state = if id.is_none() { .Bad { why: "The window has no room for this picture." } } else { .Hung { id, bytes: raster.rgba.len() } }
+                let items = s.items.values_mut()
+                items[i].state = if id.is_none() { .Bad { why: "The window has no room for this picture." } } else { .Hung { id, bytes: raster.rgba.len() } }
             }
             any = true
         }
-        if !(s.items[i].state is .Wanted) && s.items[i].old is .Some((id, _)) {
+        let items = s.items.values_mut()
+        if !(items[i].state is .Wanted) && items[i].old is .Some((id, _)) {
             window.release_image(id)
-            s.items[i].old = .None
+            items[i].old = .None
         }
     }
     let full: u64 = 0
-    for item in s.items {
+    for item in s.items.values_view() {
         if item.state is .Hung { bytes, .. } { full += bytes }
         if item.old is .Some((_, bytes)) { full += bytes }
     }
@@ -384,7 +476,7 @@ pub fn Shelf.hang_with_spare(mut s: Shelf, mut window: ui.Window, mut spare: ui.
 /// Transfer all owned images to the window's release queue. Hover images
 /// belong to the host and must only be released there.
 pub fn Shelf.retire(mut s: Shelf, mut ids: Vec<ui.ImageId>) {
-    for item in s.items {
+    for item in s.items.values_view() {
         if item.state is .Hung { id, .. } { ids.push(id) }
         if item.old is .Some((id, _)) { ids.push(id) }
     }
@@ -395,53 +487,67 @@ pub fn Shelf.retire(mut s: Shelf, mut ids: Vec<ui.ImageId>) {
 pub fn Shelf.fall(mut s: Shelf) {
     s.preview = .None
     s.changed_behind = false
-    for i in 0..s.items.len() {
-        s.items[i].old = .None
-        s.items[i].over = .None
-        if s.items[i].state is .Hung { .. } { s.items[i].state = .Gone }
+    let items = s.items.values_mut()
+    for i in 0..items.len {
+        items[i].old = .None
+        items[i].over = .None
+        if items[i].state is .Hung { .. } { items[i].state = .Gone }
     }
 }
 
 /// Says that a picture shows outside of the pages: in a change, by itself or large. The app calls it
 /// each time around for those. False means that it was put away, and `of_bytes` has to read it again.
-pub fn Shelf.stay(mut s: Shelf, i: u64) -> bool {
-    if s.is_bytes(i) && s.items[i].state is .Gone { return false }
-    s.keep(i)
+pub fn Shelf.stay(mut s: Shelf, key: u64) -> bool {
+    let i = s.index(key) ?? return false
+    if s.is_bytes(key) && s.items.values_view()[i].state is .Gone { return false }
+    s.keep_at(i)
     true
 }
 
 /// Says that a picture is on a page that shows, so that it stays.
-fn Shelf.keep(mut s: Shelf, i: u64) {
-    s.items[i].layout = s.layout
-    s.items[i].used = s.clock
-    if s.items[i].state is .Gone { s.items[i].state = .Wanted }
+fn Shelf.keep(mut s: Shelf, key: u64) {
+    if s.index(key) is .Some(i) { s.keep_at(i) }
 }
 
-pub fn Shelf.see(s: Shelf, i: u64) -> View {
-    if s.items[i].state is .Bad { why } { return .Bad { why: copied(why) } }
-    if s.items[i].size is .Some((w, h)) { .Ready { w, h } } else { .Waiting }
+priv fn Shelf.keep_at(mut s: Shelf, i: u64) {
+    let items = s.items.values_mut()
+    items[i].layout = s.layout
+    items[i].used = s.clock
+    if items[i].state is .Gone { items[i].state = .Wanted }
+}
+
+pub fn Shelf.see(s: Shelf, key: u64) -> View {
+    let i = s.index(key) ?? return .Waiting
+    let items = s.items.values_view()
+    if items[i].state is .Bad { why } { return .Bad { why: copied(why) } }
+    if items[i].size is .Some((w, h)) { .Ready { w, h } } else { .Waiting }
 }
 
 /// What the window calls the picture, if it has it. A host may show another picture in its place.
-pub fn Shelf.image(s: Shelf, i: u64) -> Option<ui.ImageId> {
-    let own: Option<ui.ImageId> = if s.items[i].state is .Hung { id, .. } { .Some(id) } else if s.items[i].old is .Some((id, _)) { .Some(id) } else { .None }
+pub fn Shelf.image(s: Shelf, key: u64) -> Option<ui.ImageId> {
+    let i = s.index(key)?
+    let items = s.items.values_view()
+    let own: Option<ui.ImageId> = if items[i].state is .Hung { id, .. } { .Some(id) } else if items[i].old is .Some((id, _)) { .Some(id) } else { .None }
     if own is .None { return .None }
-    if s.items[i].over is .Some(id) { .Some(id) } else { own }
+    if items[i].over is .Some(id) { .Some(id) } else { own }
 }
 
 /// What a screen reader says about picture `i`, when the host that made it gave words.
-pub fn Shelf.description(s: Shelf, i: u64) -> str {
-    if i < s.items.len() { s.items[i].description.clone() } else { "" }
+pub fn Shelf.description(s: Shelf, key: u64) -> str {
+    if s.index(key) is .Some(i) { s.items.values_view()[i].description.clone() } else { "" }
 }
 
 /// The picture that the host shows in place of `i` while the pointer is on it.
-pub fn Shelf.over_image(s: Shelf, i: u64) -> Option<ui.ImageId> {
-    if i < s.items.len() { s.items[i].over } else { .None }
+pub fn Shelf.over_image(s: Shelf, key: u64) -> Option<ui.ImageId> {
+    if s.index(key) is .Some(i) { s.items.values_view()[i].over } else { .None }
 }
 
 /// Shows `id` in place of picture `i`, or its own picture when `id` is none.
-pub fn Shelf.set_over(mut s: Shelf, i: u64, id: Option<ui.ImageId>) {
-    if i < s.items.len() { s.items[i].over = id }
+pub fn Shelf.set_over(mut s: Shelf, key: u64, id: Option<ui.ImageId>) {
+    if s.index(key) is .Some(i) {
+        let items = s.items.values_mut()
+        items[i].over = id
+    }
 }
 
 fn kind_of(k: highlights.Kind) -> kit.Syntax {
