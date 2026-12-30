@@ -115,14 +115,27 @@ pub fn Window.show_beside(mut s: Window) {
         for o in mut p.open {
             if o.path != b.path { continue }
             o.set_text(b.edit.text.all())
+            // The change is already in the active editor's history.
+            o.edit.forget_steps()
             o.preview = false
         }
     }
 }
 
+/// Of two views of a file, the one on the side in use owns its history.
+/// Hand it over when changing sides, opening, moving or closing either view.
+fn Pane.give_steps(mut p: Pane, mut to: Buffer) {
+    if p.find(to.path) is .Some(i) { p.open[i].edit.give_steps(mut to.edit) }
+}
+
+fn Pane.receive_steps(mut p: Pane, mut from: Buffer) {
+    if p.find(from.path) is .Some(i) { from.edit.give_steps(mut p.open[i].edit) }
+}
+
 /// Makes `new` the side in use, and returns the one that was.
 priv fn Window.replace_pane(mut s: Window, move new: Pane) -> Pane {
     s.pane.blur()
+    for b in mut new.open { s.pane.give_steps(mut b) }
     let old = std.mem.replace(mut s.pane, move new)
     s.look()
     old
@@ -182,6 +195,7 @@ pub fn Window.activate(mut s: Window, i: u64) {
 
 priv fn Window.close_one(mut s: Window, path: str) {
     let .Some(i) = s.pane.find(path) else { return }
+    if !s.beside.is_empty() { s.beside[0].receive_steps(mut s.pane.open[i]) }
     let _ = s.pane.take(i)
     if !is_untitled(path) && !is_diff(path) {
         s.closed.retain { p => p != path }
@@ -221,8 +235,13 @@ pub fn Window.send_tab(mut s: Window, path: str, from: u64, to: Target, copy: bo
     }
     let there = s.pane.find(path)
     let shows = match there {
-        .Some(n) => { s.pane.open[n].preview = false; n }
+        .Some(n) => {
+            if !copy { tab.edit.give_steps(mut s.pane.open[n].edit) }
+            s.pane.open[n].preview = false
+            n
+        }
         .None => {
+            if copy && !s.beside.is_empty() { s.beside[0].give_steps(mut tab) }
             let n = std.num.min(at ?? s.pane.active + 1, s.pane.open.len())
             let _ = try s.pane.open.insert(n, move tab)
             n

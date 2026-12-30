@@ -1,0 +1,78 @@
+/// Undo and redo in a split editor with one file open on both sides.
+namespace beak
+
+priv fn mirror_undo_key(key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns }
+}
+
+priv fn mirror_undo_text(text: str, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Text { text: text.clone() }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+priv fn both_views(s: Window, plain: str, draft: Option<str>) {
+    assert s.pane.open[0].edit.text.same(plain)
+    if !s.beside.is_empty() { assert s.beside[0].open[0].edit.text.same(plain) }
+    assert s.edits.draft("a") == draft
+    assert s.is_dirty(s.pane.open[0]) == (draft is .Some(_))
+}
+
+test "undo after mirrored typing can switch sides and redo without undoing the mirror" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-undo", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "base\r\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.pane.open[0].edit.set_caret(3)
+        s.on_open_tab(.Split, mut tx)
+        let right = s.pane.id
+        assert s.beside.len() == 1 && right != left
+        s.pane.open[0].edit.set_caret(0)
+        let key: ui.KeyIn = .Char { ch: 122 }
+        let undo = ui.Mods { cmd: true }
+        let redo = ui.Mods { cmd: true, shift: true }
+        s.on(.Text { side: right, e: mirror_undo_text("a", 1) }, mut tx)
+        s.on(.Text { side: right, e: mirror_undo_text("b", 2) }, mut tx)
+        both_views(s, "abbase\n", .Some("abbase\r\n"))
+        assert s.pane.open[0].edit.caret().focus == 2
+        s.on(.Text { side: right, e: mirror_undo_key(key, undo, 3) }, mut tx)
+        both_views(s, "base\n", .None)
+        assert s.pane.open[0].edit.caret().focus == 0
+
+        s.use_pane(left)
+        assert s.pane.open[0].edit.caret().focus == 3
+        s.on(.Text { side: left, e: mirror_undo_key(key, undo, 4) }, mut tx)
+        both_views(s, "base\n", .None)
+        s.on(.Text { side: left, e: mirror_undo_key(key, redo, 5) }, mut tx)
+        both_views(s, "abbase\n", .Some("abbase\r\n"))
+        s.close_here(["a"], mut tx)
+        assert s.pane.id == right && s.beside.is_empty()
+        s.on(.Text { side: right, e: mirror_undo_key(key, undo, 6) }, mut tx)
+        both_views(s, "base\n", .None)
+        assert std.sys.Fs.read_text("$root/a")? == "base\r\n"
+    }
+}
+
+test "splitting after an edit and opening a second copy keep the earlier steps" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-before", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "hé\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on(.Text { side: s.pane.id, e: mirror_undo_text("字", 1) }, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        both_views(s, "字hé\n", .Some("字hé\n"))
+        s.on(.Text { side: s.pane.id, e: mirror_undo_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 2) }, mut tx)
+        both_views(s, "hé\n", .None)
+        s.open("b", .None, true, mut tx)
+        s.close_here(["a"], mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on(.Text { side: s.pane.id, e: mirror_undo_key(.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, 3) }, mut tx)
+        assert s.edits.draft("a") == .Some("字hé\n")
+        assert s.pane.open[s.pane.active].text() == s.beside[0].open[0].text()
+    }
+}

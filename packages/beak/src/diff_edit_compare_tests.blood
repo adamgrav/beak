@@ -1,0 +1,114 @@
+/// Inline diff edits keep horizontal scroll while split copies and staged views stay in step.
+namespace beak
+
+priv fn edit_compare_key(key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> diffview.Event {
+    .Input { ev: ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns } }
+}
+
+priv fn edit_compare_text(text: str, time_ns: u64) -> diffview.Event {
+    .Input { ev: ui.InputEvent { kind: .Text { text: text.clone() }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns } }
+}
+
+priv fn edit_compare_tab(staged: bool) -> DiffTab {
+    DiffTab.of(.None, Side { staged, path: "c".clone() })
+}
+
+priv fn edit_compare_window(root: str, long: str, mut tx: Tx) -> Window needs { Machine } {
+    let s = Window.load(1, .Some(root.clone()), mut tx)
+    s.loading = false
+    s.edits.git = true
+    let index = "index\n"
+    s.snapshot.changes = [
+        repo.Change { staged: true, path: "c", status: .Modified, old: "base\n", new: index.clone() }
+        repo.Change { path: "c", status: .Modified, old: index.clone(), new: "${long}\nshort\n" }
+    ]
+    s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+    s.list_changes()
+    s.w = 1200.0
+    s.h = 600.0
+    s.fit()
+    s
+}
+
+priv fn edit_compare_normal(s: Window) -> str {
+    let at = s.pane.find("c") ?? 0
+    s.pane.open[at].edit.text.all()
+}
+
+priv fn edit_compare_beside(s: Window) -> str {
+    let at = s.beside[0].find("c") ?? 0
+    s.beside[0].open[at].edit.text.all()
+}
+
+test "inline edit delete undo keeps horizontal scroll and staged and split views in sync" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("edit-compare-sync", ["c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let long = std.text.repeat("0123456789abcdefghijklmnopqrstuvwxyz", 4)
+        let original = "${long}\nshort\n"
+        let inserted = "${long}X\nshort\n"
+        std.sys.Fs.write_atomic("$root/c", original)?
+        let tx = Tx {}
+        let s = edit_compare_window(root, long.clone(), mut tx)
+
+        // One file in both split panes, and its staged and unstaged diffs in the other tabs.
+        s.open("c", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.show_diff(edit_compare_tab(true), true, mut tx)
+        s.show_diff(edit_compare_tab(false), true, mut tx)
+        s.fit()
+        assert s.pane.open.len() == 3 && s.beside[0].open.len() == 1
+        assert s.pane.find(edit_compare_tab(true).key()) is .Some(_)
+        assert s.pane.find(edit_compare_tab(false).key()) is .Some(_)
+        assert edit_compare_normal(s) == original && edit_compare_beside(s) == original
+
+        s.toggle_diff_edit(mut tx)
+        assert s.changes.d.editing.file == .Some(0)
+        s.fit()
+        let end = s.changes.d.editing.edit.text.line_end(0)
+        s.changes.d.editing.edit.set_caret(end)
+
+        // Insert, then scroll to the far right of the widened line, delete it, and undo twice.
+        s.on(.Diff { e: edit_compare_text("X", 1) }, mut tx)
+        assert s.edits.draft("c") == .Some(inserted.clone())
+        assert s.changes.files[0].new.text == inserted
+        assert edit_compare_normal(s) == inserted && edit_compare_beside(s) == inserted
+        let _ = s.changes.d.scroll.to(s.changes.d.scroll.most_x(), s.changes.d.scroll.y)
+        let far = s.changes.d.scroll.x
+        assert far > 0.0
+
+        s.on(.Diff { e: edit_compare_key(.Backspace, ui.Mods {}, 2) }, mut tx)
+        assert s.edits.draft("c") is .None
+        assert s.changes.files[0].new.text == original
+        assert edit_compare_normal(s) == original && edit_compare_beside(s) == original
+        // The last column went away. Clamp once, then stay put on undo.
+        far = std.num.min(far, s.changes.d.scroll.most_x())
+        assert (s.changes.d.scroll.x - far).abs() < 0.01
+
+        s.on(.Diff { e: edit_compare_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 3) }, mut tx)
+        assert s.edits.draft("c") == .Some(inserted.clone())
+        assert s.changes.files[0].new.text == inserted
+        assert edit_compare_normal(s) == inserted && edit_compare_beside(s) == inserted
+        assert (s.changes.d.scroll.x - far).abs() < 0.01
+
+        s.on(.Diff { e: edit_compare_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 4) }, mut tx)
+        assert s.edits.draft("c") is .None
+        assert s.changes.files[0].new.text == original
+        assert edit_compare_normal(s) == original && edit_compare_beside(s) == original
+        assert (s.changes.d.scroll.x - far).abs() < 0.01
+
+        // The staged view still shows the index text, and returning shows the unstaged text.
+        s.show_diff(edit_compare_tab(true), true, mut tx)
+        s.fit()
+        assert s.changes.d.editing.file is .None
+        assert s.changes.files[0].old.text == "base\n" && s.changes.files[0].new.text == "index\n"
+        assert s.edits.draft("c") is .None
+        assert edit_compare_normal(s) == original && edit_compare_beside(s) == original
+
+        s.show_diff(edit_compare_tab(false), true, mut tx)
+        s.fit()
+        assert s.changes.files[0].new.text == original
+        assert s.edits.draft("c") is .None
+        assert edit_compare_normal(s) == original && edit_compare_beside(s) == original
+    }
+}
