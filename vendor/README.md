@@ -1,6 +1,6 @@
 # Blood’s macOS toolkit
 
-The baseline comes from [Blood 0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/ui) under the [MIT licence](LICENSE). It includes `ui`, its subpackages and `vt`. The workspace resolves the family together. Application code and the compiler use the same release.
+The baseline comes from [Blood 0.0.28](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/ui) under the [MIT licence](LICENSE). It includes `ui`, its subpackages and `vt`. The workspace resolves the family together. Application code and the compiler use the same release.
 
 To reproduce the baseline, run the following from the root of Beak with a clean checkout of Blood at the linked revision. The script creates the output directory, which must be new.
 
@@ -27,7 +27,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 - `View.on_accessible` binds a screen reader press independently of pointer and keyboard focus. Scoped views and memoized rows rebase their message offsets. The displayed binding stores the original target so revocation, unmounting and disabling take effect before the next draw. Hidden and occluded elements cannot send a press.
 - `View.describe_textbox` exposes a custom editor with a bounded spoken value. The editor keeps ownership of input, selection ranges and its cursor. The macOS adapter also recognizes radio buttons and images, distinguishes control names from values and clears retired accessibility elements.
 
-- `window/core.blood` converts pixel-precise trackpad movement to logical points at the current UI scale. A wheel notch keeps the same logical step.
+- `window/core.blood` converts pixel-precise trackpad movement to logical points at the current UI scale. A wheel notch keeps the same logical step. The 0.0.28 notch and page flags travel with the decoded event so native scrollers can apply upstream easing. Custom wheel responders keep their own input policy.
 - `View.paint_image` paints a rectangle from an uploaded texture inside an open group. It has no separate layout or input target. The encoder and layout checks apply the same placement and clipping. The split diff uses this to tile the diagonal pattern over gaps. If a picture needs the last image slot, the pattern falls back to triangle strips.
 
 - `View.static_between_ticks` lets Beak reuse a draw prepared during input when only the display clock has advanced. The app supplies its own times for the caret and highlights. A canvas, a moving view spring, pending measurements or a change to the viewport still require a fresh draw.
@@ -38,7 +38,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 ## Checking the changes
 
-Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.26 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
+Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.28 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. It checks the macOS image table size against the two pressure tests, which fill all 1,024 slots and force eviction or reuse. The suite also exercises the wheel easing, bidi and field stop changes, plus VT encoding, DCS, OSC and Kitty image handling. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
 
 - The mixed emoji test counts new shapes separately. A new weight must upload exactly the monochrome shapes. Another frame, a change in opacity or any recoloring of the emoji must upload none.
 - The polarity test allows light letters up to 16% heavier than black and expects near-white to be at least 10% heavier with font smoothing on. It retains the original 6% tolerance for the same grey on opposite backgrounds.

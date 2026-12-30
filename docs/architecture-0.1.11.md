@@ -173,9 +173,18 @@ in the [workspace](../workspace.blood), [lock](../package.lock), Nix toolchain a
    Rebase them along with [host translation](../vendor/ui/window/core.blood)
    and rerun gesture, keyboard, accessibility and scroll tests on both scales.
 
-These releases were reviewed at source and release-note level. No 0.0.27 or
-0.0.28 build is included in the measurements. Upgrade the toolchain, locked
-dependencies and vendored family together in a fresh comparison.
+The three-way measurements still use the original 0.0.26 pin. This companion
+branch moves the compiler, the 12 locked packages and the UI and VT source
+overlay together to 0.0.28. It names Blood as the source for the transitive
+watcher grant, keeping its permissions unchanged. The Mac host retains the
+splitter role and clears both the alert and input state when resetting. The
+scroll decoder carries notch and page flags separately from point precision.
+[Tests](../packages/beak/src/wheel_zoom_tests.blood) exercise all three at
+multiple scales. The image pressure tests fill the new 1,024-slot Metal table.
+
+Use the [separate two-build protocol](../scripts/comparison/README.md#compare-blood-releases)
+to compare the complete versions. The release changes include more than compiler
+code generation. The result cannot attribute a delta to the compiler alone.
 
 ## Before changing the default
 

@@ -1,4 +1,4 @@
-"""Run upstream checks with Beak's vendored UI overlaid on Blood 0.0.26.
+"""Run upstream checks with Beak's vendored UI overlaid on Blood 0.0.28.
 
 All changes, including the test instrumentation, are confined to a temporary
 checkout. Use --stock-tests to see the two original weight assumptions.
@@ -34,12 +34,25 @@ def check_preparation(upstream, source):
         raise SystemExit('Runner.next and next_prepared must differ only by the opening hook')
 
 
+def check_image_limit(base):
+    """The pressure tests must actually fill the upstream image table."""
+    import re
+    header = Path('ui/ui_host_abi.h')
+    tests = ROOT / 'packages/beak/src/diagram_hover_tests.blood'
+    limit = re.search(r'METAL_IMAGE_SLOTS: u64 = (\d+)', tests.read_text())
+    for directory in (base, ROOT / 'vendor'):
+        host = re.search(r'#define UI_MAX_IMAGES\s+(\d+)u', (directory / header).read_text())
+        if not limit or not host or limit[1] != host[1]:
+            raise SystemExit('Run the image pressure tests at the Metal image limit')
+
+
 def verify(checkout, raw):
     with tempfile.TemporaryDirectory(prefix='beak-ui-') as tmp:
         base = Path(tmp) / 'baseline'
         import_ui(checkout, base)
         runner = Path('ui.app/runner.blood')
         check_preparation(base / runner, ROOT / 'vendor' / runner)
+        check_image_limit(base)
         work = Path(tmp) / 'blood'
         work.mkdir()
         with subprocess.Popen(['git', '-C', checkout, 'archive', 'HEAD'],
@@ -61,22 +74,26 @@ def verify(checkout, raw):
                 raise SystemExit(f'Unexpected upstream file for {path}')
             dest.write_bytes(new)
 
-        tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction',
+        ui_tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction',
                  'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi',
-                 'a11y', 'scope', 'slab/memo', 'routing/on_click', 'app/runner_internal']
+                 'a11y', 'scope', 'slab/memo', 'routing/on_click', 'routing/wheel_ease',
+                 'app/runner_internal', 'slab/field_stops', 'field/bidi_offsets']
+        vt_tests = ['encode', 'dcs', 'osc_ext', 'kitty_graphics', 'ops_m2']
+        tests = [f'pkg/ui/{name}_tests.blood' for name in ui_tests]
+        tests.extend(f'pkg/vt/{name}_tests.blood' for name in vt_tests)
         if not raw:
             check_weighted_letters(work)
         env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))
         failed = []
         if not raw:
-            tests.append('gpu/encode')
-        for name in tests:
-            test = f'pkg/ui/{name}.blood' if name == 'gpu/encode' else f'pkg/ui/{name}_tests.blood'
+            tests.append('pkg/ui/gpu/encode.blood')
+        for test in tests:
+            print(test, flush=True)
             result = subprocess.run(['blood', 'test', test], cwd=work, env=env)
             if result.returncode:
-                failed.append(name)
+                failed.append(test)
         if failed:
-            raise SystemExit(f'Failed UI tests {failed}')
+            raise SystemExit(f'Failed UI or terminal tests {failed}')
 
 
 def check_weighted_letters(work):

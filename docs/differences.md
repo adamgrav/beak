@@ -32,7 +32,7 @@ See the [manual](manual.md) for keys and limits.
 
 ## Differences to keep in mind
 
-- Blood 0.0.26 requires macOS 15 on Apple silicon. The reference app supports
+- Blood 0.0.28 requires macOS 15 on Apple silicon. The reference app supports
   macOS 14. Building the Blood branch uses the Apple Swift toolchain for CryptoKit.
 - The regular Blood app is called **Beak Blood**. Its command is `beak-blood`, its settings live
   in `~/.config/beak-blood` and its saved windows, drafts and review state live
