@@ -1,0 +1,285 @@
+/// Render every step, including detached windows, at the same five sizes as
+/// the desktop simulation. External requests (opening apps, downloads, shell
+/// processes) are never dispatched.
+namespace beak
+
+priv const LONG_PATH: str = "docs/a folder with quite a long name/another file whose name is far too long for any tab or sidebar.md"
+priv const LAYOUT_FILES: [str; 4] = ["a.txt", "page.md", "lines.rs", LONG_PATH]
+priv const SIZES: [(f32, f32); 5] = [
+    (1440.0, 900.0), (1000.0, 1200.0), (900.0, 600.0), (700.0, 900.0), (640.0, 400.0)
+]
+priv const LAYOUT_COMMANDS: [Do; 33] = [
+    .NewTab, .NewFolder, .GoToFile, .Rename, .CloseTab, .CloseSavedTabs, .ReopenClosedTab,
+    .Find, .Replace, .ReplaceInAllFiles, .GoToLine, .NextChange, .CommandPalette, .Search,
+    .Files, .Changes, .MarkdownSource, .ShowOrHideOutline, .GoToHeading, .NextTab,
+    .SplitEditor, .MoveTabToTheOtherSide, .ZoomIn, .ZoomOut, .ActualSize,
+    .ShowOrHideSidebar, .Terminal, .UnifiedOrSplitDiff, .EditInDiff, .AmendLastCommit,
+    .ShowOrHideBlame, .AddReviewNote, .AllChangesOnOnePage
+]
+
+@derive(Copy, Eq, Show)
+priv enum LayoutStep {
+    Blank, Folder, Detach, Size(u64), Open(u64), Choose(u64), Update(u64)
+    Dismiss, Ask(u64), Answer, Letter, Slash, Escape, Down, Enter
+}
+
+priv struct LayoutModel {
+    app: App
+    size: u64 = 0
+    zoom: f32 = 1.0
+}
+
+priv fn layout_files(root: str) needs { std.sys.Fs, std.sys.Process } {
+    let wide = std.text.repeat("a word and another ", 30)
+    let page = "# Heading\n\n$wide\n\n## A heading that goes on for $wide\n\n| a | $wide |\n|---|---|\n| 1 | 2 |\n\n~~~rust\nfn main() {} // $wide\n~~~\n\n- [ ] $wide\n"
+    assert (try std.sys.Fs.write_atomic("$root/a.txt", wide)) is .Ok(_)
+    assert (try std.sys.Fs.write_atomic("$root/lines.rs", std.text.repeat("fn f() {}\n", 200))) is .Ok(_)
+    for path in ["page.md", LONG_PATH] { assert (try std.sys.Fs.write_atomic("$root/$path", page)) is .Ok(_) }
+    assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+}
+
+priv fn layout_open(folder: Option<str>) -> App needs { Machine } {
+    let app = App.new(1)
+    let _ = app.open(folder, .None)
+    let _ = app.step(1) { mut s, mut tx =>
+        s.settle_start(mut tx)
+        if !s.edits.has_folder() { return }
+        s.loading = false
+        let text = std.text.repeat("fn f() {}\n", 200)
+        let change = repo.Change { path: "lines.rs", status: .Modified, old: "fn f() {}\n", new: text, print: 10 }
+        s.changes.read([diff_of(change, change.new)])
+        s.snapshot = repo.Snapshot { root: s.edits.root.clone(), git: true, name: "repo", branch: std.text.repeat("long-", 16), changes: [move change] }
+        s.list_changes()
+        s.count()
+    }
+    app
+}
+
+priv fn layout_phase(i: u64) -> repo.Phase {
+    let why = "The download did not arrive whole, and there was no way to go on with it from there."
+    match i {
+        0 => .Checking
+        1 => .Current
+        2 => .Available
+        3 => .Loading(100)
+        4 => .Ready
+        5 => .Busy(["a-program-with-a-long-name"])
+        6 => .Busy(["cargo", "vim"])
+        7 => .ByHand(why.clone())
+        8 => .Failed(why.clone())
+        _ => .Updated
+    }
+}
+
+priv fn layout_steps(s: Window) -> Vec<LayoutStep> {
+    let out: Vec<LayoutStep> = [.Size(i) for i in 0..SIZES.len()]
+    for i in 0..10u64 { out.push(.Update(i)) }
+    if s.pill.open && pill_shows_close(s.updates.phase) { out.push(.Dismiss) }
+    if s.edits.ask is .Some(_) {
+        for _ in 0..6 { out.push(.Answer) }
+        return out
+    }
+    let more: [LayoutStep; 10] = [.Blank, .Folder, .Ask(0), .Ask(1), .Ask(2), .Letter, .Slash, .Escape, .Down, .Enter]
+    for step in more { out.push(step) }
+    if s.edits.has_folder() {
+        for _ in 0..3 { for i in 0..LAYOUT_FILES.len() { out.push(.Open(i)) } }
+    }
+    if !s.is_small() && s.pane.current() is .Some(_) { out.push(.Detach); out.push(.Detach) }
+    for i in 0..LAYOUT_COMMANDS.len() { out.push(.Choose(i)) }
+    out
+}
+
+priv fn layout_key(mut s: Window, step: LayoutStep, mut tx: Tx) needs { Machine, std.sys.Env } {
+    let key: ui.KeyIn = match step { .Escape => .Escape, .Down => .Down, _ => .Enter }
+    let kind: ui.InputKind = match step {
+        .Letter => .Text { text: "a" }
+        .Slash => .Text { text: "/" }
+        _ => .Key { key, repeat: false }
+    }
+    let e = ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 }
+    if s.palette is .Some(p) {
+        // Choosing an arbitrary command could ask for a real operation.
+        if step is .Enter && p.is_of_commands() { return }
+        s.on_field(.Palette, e, mut tx)
+    } else if s.is_blank() {
+        // A leading slash would offer the system root as a folder.
+        if step is .Slash && s.start.field.text().is_empty() { return }
+        s.on_field(.Start, e, mut tx)
+    } else if s.find.open {
+        s.on_field(.Find, e, mut tx)
+    } else if s.pane.current() is .Some(b) && b.diff is .None {
+        s.on(.Text { side: s.pane.id, e }, mut tx)
+    }
+}
+
+priv fn LayoutModel.act(mut m: LayoutModel, step: LayoutStep, root: str) needs { Machine, std.sys.Env } {
+    if step is .Size(i) { m.size = i; return }
+    if step is .Blank | .Folder || m.app.windows.is_empty() {
+        m.app = layout_open(if step is .Blank { .None } else { .Some(root.clone()) })
+        return
+    }
+    let win = m.app.windows[m.app.windows.len() - 1].key
+    let requests = m.app.step(win) { mut s, mut tx =>
+        match step {
+            .Detach => s.run_command(.MoveTabToANewWindow, mut tx)
+            .Choose(i) => s.run_command(LAYOUT_COMMANDS[i], mut tx)
+            .Open(i) => s.open(LAYOUT_FILES[i], .None, true, mut tx)
+            .Update(i) => { s.updates.phase = layout_phase(i); s.pill.open = true }
+            .Dismiss => s.on_pill(.Dismiss, mut tx)
+            .Ask(i) => {
+                let paths: Vec<str> = [f.clone() for f in LAYOUT_FILES]
+                s.edits.ask = .Some(match i {
+                    0 => .Notice { title: "Couldn’t save", message: std.text.repeat(LONG_PATH, 4) }
+                    1 => .Unsaved { paths, then: .Stay }
+                    _ => .Changed { paths, then: .Stay }
+                })
+            }
+            .Answer => s.answer(.Cancel, mut tx)
+            _ => layout_key(mut s, step, mut tx)
+        }
+        s.settle_start(mut tx)
+    }
+    for r in requests {
+        if r.wish is .Zoom { larger } { m.zoom = repo.next_zoom(m.zoom, larger) ?? m.zoom }
+    }
+}
+
+priv fn layout_inside(inner: ui.Rect, outer: ui.Rect) -> bool {
+    inner.x >= outer.x - 1.0 && inner.y >= outer.y - 1.0 && inner.w >= 0.0 && inner.h >= 0.0
+    && inner.x + inner.w <= outer.x + outer.w + 1.0 && inner.y + inner.h <= outer.y + outer.h + 1.0
+}
+
+priv fn layout_check(s: Window) -> Option<str> {
+    let scene = ui.Scene.open<What>(512u64, s.w, s.h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { window, mut v => window.draw(mut v, true) })
+    let view = ui.Rect.new(0.0, 0.0, s.w, s.h)
+    let (w, h) = s.main_size()
+    let main = ui.Rect.new(s.side_w(), BAR_H, w, h)
+    let base = "window/all/body/right/main"
+    let checks: Vec<(str, ui.Rect)> = [("window", view), ("window/all/bar", view), ("window/all/body", view), (base.clone(), main)]
+    if s.has_side() {
+        checks.push(("window/all/body/rail", view))
+        if s.sidebar_open {
+            checks.push(("window/all/body/sidebar", view))
+            checks.push(("window/edge/grip", view))
+        }
+    }
+    if s.is_blank() {
+        for key in ["find", "buttons"] { checks.push(("$base/start/page/$key", main)) }
+    } else if s.error is .None {
+        checks.push(("$base/panes/pane-${s.pane.id}/row/tabs", main))
+        if !s.beside.is_empty() {
+            checks.push(("$base/panes/pane-${s.beside[0].id}/row/tabs", main))
+            checks.push(("$base/split/grip", main))
+        }
+        if s.find.open && !s.pane.open.is_empty() { checks.push(("$base/find/card", main)) }
+    }
+    if s.terminals.open { checks.push(("window/all/body/right/panel/terminal", view)) }
+    if s.palette is .Some(p) {
+        checks.push(("window/palette/card", view))
+        if !p.rows.is_empty() {
+            if p.at >= p.rows.len() { return .Some("palette selection ${p.at} past ${p.rows.len()}") }
+            let y = p.list.y_of(p.at)
+            if y < -0.5 || y + p.list.row_h > p.list.scroll.h + 0.5 { return .Some("palette selection at $y of ${p.list.scroll.h}") }
+        }
+    }
+    if s.asking() is .Some(ask) {
+        let card = "window/dialog/card"
+        checks.push((card.clone(), view))
+        let .Some(bounds) = scene.rect_of(kit.id_of(card)) else { return .Some("missing dialog") }
+        for button in ask.choices { checks.push(("$card/foot/${button.label}", bounds)) }
+    }
+    if s.pill.open { checks.push(("window/pill/update-pill", view)) }
+    for (path, outer) in checks {
+        let .Some(box) = scene.rect_of(kit.id_of(path)) else { return .Some("missing $path") }
+        if !layout_inside(box, outer) { return .Some("$path at ${box.x},${box.y} ${box.w}x${box.h} outside ${outer.x},${outer.y} ${outer.w}x${outer.h}") }
+    }
+    .None
+}
+
+priv fn layout_walk(root: str, seed: u64) -> Option<str> needs { Machine, std.sys.Env } {
+    let m = LayoutModel { app: layout_open(.Some(root.clone())) }
+    let tape = std.tape.fresh(seed)
+    let steps: Vec<LayoutStep> = []
+    for _ in 0..30 {
+        let n = m.app.windows.len()
+        let choices: Vec<LayoutStep> = if n == 0 { [.Folder] } else { layout_steps(m.app.windows[n - 1]) }
+        let step = choices[tape.pick(choices.len())]
+        steps.push(step)
+        m.act(step, root)
+        let (w, h) = SIZES[m.size]
+        for s in mut m.app.windows {
+            if s.edits.has_folder() && s.edits.root != root { return .Some("window left the test folder") }
+            s.w = (w / m.zoom * 16.0).round() / 16.0
+            s.h = (h / m.zoom * 16.0).round() / 16.0
+            s.fit()
+            if layout_check(s) is .Some(why) { return .Some("layout seed $seed ${s.w} x ${s.h} after $steps: $why") }
+        }
+    }
+    .None
+}
+
+test "layout fits through resizes, commands, dialogs and tab moves" (seed: u64) {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("layout-$seed", LAYOUT_FILES)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        layout_files(root)
+        if layout_walk(root, seed) is .Some(why) {
+            std.sys.Stdio.eprintln(why)
+            assert false
+        }
+    }
+}
+
+/// A window can start out at the highest zoom, which a short walk seldom reaches.
+test "the smallest window keeps the start page, palette and dialogs reachable at every zoom" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("zoom-fit", LAYOUT_FILES)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        layout_files(root)
+        let failed = false
+        for zoom in repo.ZOOMS {
+            let m = LayoutModel { app: layout_open(.None), size: 4, zoom }
+            let steps: Vec<LayoutStep> = [.Blank, .Choose(26), .Folder, .Open(1), .Choose(12), .Down, .Down,
+                .Choose(6), .Ask(0), .Answer, .Ask(1), .Answer, .Ask(2), .Answer, .Choose(26), .Choose(8)]
+            for step in steps {
+                m.act(step, root)
+                for s in mut m.app.windows {
+                    s.w = (640.0 / zoom * 16.0).round() / 16.0
+                    s.h = (400.0 / zoom * 16.0).round() / 16.0
+                    s.fit()
+                    if layout_check(s) is .Some(why) {
+                        failed = true
+                        std.sys.Stdio.eprintln("zoom $zoom $step $why")
+                    }
+                }
+            }
+        }
+        assert !failed
+    }
+}
+
+test "a long dialog at high zoom scrolls the message and keeps every answer in reach" {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {}, w: 320.0, h: 200.0 }
+    s.notice("Couldn’t save", std.text.repeat("A very long error message.\n", 50))
+    s.fit()
+    let app = AxWindow { s }
+    let scene = ui.Scene.open<What>(256u64, 320.0, 200.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(app, mut shell, ui.OutlineText {})
+    let card = ui.key("window").child("dialog").child("card")
+    let body = card.child("body")
+    let .Some(box) = scene.rect_of(body) else { assert false; return }
+    assert box.h > 0.0 && box.h <= 65.0
+    assert scene.scroll_of(body) == 0.0
+    let button = card.child("foot").child("OK")
+    let .Some(first) = scene.rect_of(button) else { assert false; return }
+    scene.input(mut app, .Wheel { x: box.x + 10.0, y: box.y + 22.0, dy: 3000.0, precise: true })
+    let _ = scene.step(app, mut shell, ui.OutlineText {})
+    assert scene.scroll_of(body) > 0.0
+    let .Some(last) = scene.rect_of(button) else { assert false; return }
+    assert first.y == last.y && last.y + last.h <= 200.0
+}

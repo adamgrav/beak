@@ -198,29 +198,47 @@ pub fn Window.on_folders(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs 
 
 priv fn Window.start_w(s: Window) -> f32 { std.num.min(s.w - 48.0, START_W) }
 
+/// Give up margins and gaps first when the terminal leaves little room.
+@derive(Copy)
+priv struct StartFit { top: f32, field: f32, gap: f32, list: f32 }
+
+priv fn Window.start_fit(s: Window) -> StartFit {
+    let (_, h) = s.main_size()
+    let field = std.num.clamp(h - START_BUTTONS_H, 0.0, START_FIELD_H)
+    let room = std.num.max(0.0, h - field - START_BUTTONS_H)
+    let gap = std.num.clamp((room - FOLDER_H) / 2.0, 0.0, START_GAP)
+    let spare = std.num.max(room - 2.0 * gap - NONE_H, 0.0)
+    let top = std.num.min(spare, START_TOP)
+    let bottom = std.num.min(spare - top, START_BOTTOM)
+    let need = if s.start.lines.is_empty() { NONE_H } else { s.start.list.full_h() }
+    let list = std.num.min(need, room - top - bottom - 2.0 * gap)
+    StartFit { top, field, gap, list }
+}
+
 pub fn Window.fit_start(mut s: Window) {
     let w = s.start_w()
-    s.start.field.fit(w - 41.0, START_FIELD_H - 2.0)
-    let (_, h) = s.main_size()
-    let room = h - START_TOP - START_BOTTOM - START_FIELD_H - START_BUTTONS_H - 2.0 * START_GAP
-    let need = if s.start.lines.is_empty() { NONE_H } else { s.start.list.full_h() }
-    s.start.list.fit(w, std.num.max(std.num.min(need, room), 0.0))
+    let fit = s.start_fit()
+    s.start.field.fit(w - 41.0, std.num.max(0.0, fit.field - 2.0))
+    let shrank = s.start.list.scroll.h > fit.list
+    s.start.list.fit(w, fit.list)
+    if shrank && s.start.at < s.start.lines.len() { s.start.list.reveal(s.start.at) }
 }
 
 pub fn Window.draw_start(s: Window, mut v: ui.View<What>, caret: bool) {
     let w = s.start_w()
-    let around = v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: START_TOP, bottom: 0.0 } })
+    let fit = s.start_fit()
+    let around = v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: fit.top, bottom: 0.0 } })
     v.col("start", ui.Box { w: .Fill, h: .Fill, align: .Center, style: around }) { mut v =>
-        v.col("page", ui.Box { w: .Fixed(w), gap: START_GAP }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(w), gap: fit.gap }) { mut v =>
             let frame = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 10.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), pad: ui.Insets { left: 12.0, right: 5.0, top: 0.0, bottom: 0.0 } })
-            v.row("find", ui.Box { w: .Fixed(w), h: .Fixed(START_FIELD_H), gap: 8.0, align: .Center, style: frame }) { mut v =>
+            v.row("find", ui.Box { w: .Fixed(w), h: .Fixed(fit.field), gap: 8.0, align: .Center, style: frame }) { mut v =>
                 v.stack("icon", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => kit.icon(mut v, .Search, 0.0, 0.0, 16.0, kit.rgb(kit.MUTED)) }
                 draw_field(s.start.field, mut v, .Start, caret)
             }
             if s.start.lines.is_empty() {
-                v.stack("none", ui.Box { w: .Fixed(w), h: .Fixed(NONE_H) }) { mut v =>
+                v.stack("none", ui.Box { w: .Fixed(w), h: .Fixed(fit.list) }) { mut v =>
                     let text = if s.start.field.text().trim().is_empty() { "The folders you open will be listed here." } else { "No folders match." }
-                    kit.put(mut v, text, 12.0, 0.0, w - 24.0, NONE_H, kit.rgb(kit.MUTED), kit.face(11.0))
+                    kit.put(mut v, text, 12.0, 0.0, w - 24.0, fit.list, kit.rgb(kit.MUTED), kit.face(11.0))
                 }
             } else {
                 v.scope("list", |move e: widgets.ListEvent| -> What { .List { on: .Start, e } }, |mut v| {
