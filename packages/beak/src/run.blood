@@ -336,6 +336,23 @@ fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs 
 
 fn World.host(w: World, win: u32) -> u64 { match w.ready.find_index({ r => r.0 == win }) { .Some(i) => w.ready[i].1, .None => 0 } }
 
+/// The host reveals new windows after the input batch. Remember the last
+/// explicit request until then, even if it is for an existing window.
+fn World.want_front(mut w: World, win: u32) {
+    if w.app.at(win) is .None { return }
+    let pending = !w.opening.is_empty() || w.app.windows.any({ s => w.host(s.key) == 0 })
+    w.after_open = if pending { .Some(win) } else { .None }
+}
+
+fn World.restore_front(mut w: World) -> Option<u64> {
+    let win = w.after_open?
+    if w.app.at(win) is .None { w.after_open = .None; return .None }
+    if w.app.windows.any({ s => w.host(s.key) == 0 }) { return .None }
+    w.after_open = .None
+    w.app.used(win)
+    .Some(w.host(win))
+}
+
 priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
     if !w.app.moved.is_empty() {
         let frames: Vec<(u32, repo.Frame)> = []
@@ -381,7 +398,10 @@ priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Bench
                 if w.script.due() is .None { popup(items) }
             }
             .Focus { on } => cmds.focus(w.place(win, on))
-            .FocusWindow => mac.focus(host)
+            .FocusWindow => {
+                w.want_front(win)
+                if w.after_open is .None { mac.focus(host) }
+            }
             .PlaceTab { .. } => {} // Applied before the recovery snapshot.
             .Quit => w.quit(mut benches, mut cmds)
             .CheckEnd => {
@@ -547,6 +567,7 @@ pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>, opening: bool =
             if win == w.front() { mac.offer_opened(host) }
             if w.script.due() is .Some(_) { mac.step_back(host, w.script.lines[0] == "show") }
         }
+        if !w.opening.is_empty() && w.restore_front() is .Some(host) { mac.focus(host) }
         w.opening.clear()
     }
     let restyled = w.restyle
