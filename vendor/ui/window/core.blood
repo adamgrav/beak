@@ -619,7 +619,7 @@ pub fn ShellCore.present_args(c: ui.engine.ShellCore, kind: ui.engine.FrameKind,
 /// This event as the input a frame takes, if it maps directly. Desktop, iOS, and Web hosts share
 /// one `EV_SCROLL` wire (content-motion sign: `+a` content right, `+b` content down); this decoder
 /// negates `EV_SCROLL` into `ui.Input.Wheel`'s viewport-offset sign (`+dx` right, `+dy` down).
-pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) -> Option<ui.Input> {
+pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32, ui_scale: f32 = 1.0) -> Option<ui.Input> {
     if ev.kind == ui.engine.EV_TICK {
         Option<ui.Input>.Some { value: ui.Input.Tick { now_ns: ev.t_ns } }
     } else if ev.kind == ui.engine.EV_RESIZE {
@@ -631,15 +631,20 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
     } else if ev.kind == ui.engine.EV_UP {
         Option<ui.Input>.Some { value: ui.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
     } else if ev.kind == ui.engine.EV_SCROLL {
+        // AppKit sends trackpad movement in window points. Convert after
+        // decoding the fixed-point wire so small gestures keep their precision.
+        // Discrete wheel notches already express a logical line distance.
+        let precise = ui.engine.wheel_precise(ev.mods)
+        let unit: f32 = if precise && ui_scale > 0.0 { 16.0 * ui_scale } else { 16.0 }
         Option<ui.Input>.Some {
             value: ui.Input.Wheel {
                 x: pointer_x
                 y: pointer_y
-                dy: 0.0 - ev.b.to_f32() / 16.0
-                dx: 0.0 - ev.a.to_f32() / 16.0
+                dy: 0.0 - ev.b.to_f32() / unit
+                dx: 0.0 - ev.a.to_f32() / unit
                 phase: ui.engine.wheel_phase(ev.mods)
                 momentum_phase: ui.engine.wheel_momentum_phase(ev.mods)
-                precise: ui.engine.wheel_precise(ev.mods)
+                precise
             }
         }
     } else if ev.kind == ui.engine.EV_KEY && ev.a > 0 {
@@ -701,6 +706,8 @@ pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let text = ui.field_ime_text(sh.core.host_handle(), ev)
         ev.ime_input(move text)
+    } else if ev.kind == ui.engine.EV_SCROLL && ui.engine.wheel_precise(ev.mods) {
+        ev.input(pointer_x, pointer_y, sh.ui_scale())
     } else {
         ev.input(pointer_x, pointer_y)
     }
