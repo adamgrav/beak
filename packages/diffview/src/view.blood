@@ -101,12 +101,12 @@ pub struct Diff {
     /// How much room there is.
     w: f32 = 0.0
     h: f32 = 0.0
-    /// What the rows were when the widest line and gutter were looked up.
+    /// Which revision supplied the per-file horizontal limits.
     measured: Option<u64> = .None
     /// The last top offset for which the visible headers and lines were measured.
     measured_y: f32 = 0.0
-    widest: f32 = 0.0
-    gutter: f32 = 0.0
+    room: f32 = 1.0
+    extra: f32 = 0.0
 }
 
 @derive(Copy, Eq, Show)
@@ -206,7 +206,7 @@ pub fn Diff.fit(mut d: Diff, files: [diffs.FileDiff], w: f32, h: f32) {
         if at is .Some(s) { d.scroll.y = d.rows.y(s).to_f32() }
     }
     d.measured = .None
-    d.keep(files)
+    if !d.editing.composing.is_empty() { d.reveal_caret(files) } else { d.keep(files) }
 }
 
 /// Shows both sides beside each other, or below each other. What is on the screen stays there.
@@ -294,16 +294,41 @@ fn Diff.line_on(d: Diff, s: diffs.Spot, side: diffs.Side) -> Option<diffs.LineRe
 /// whether to draw again.
 pub fn Diff.settle(mut d: Diff) -> bool needs { ui.WindowHost } { d.grid.ruler.settle() }
 
-/// Works out how far there is to scroll, and has what shows measured.
-fn Diff.keep(mut d: Diff, files: [diffs.FileDiff]) {
+/// The side that remains in a new or deleted file uses the full
+/// viewport even among files with two columns.
+fn Diff.code_room(d: Diff, files: [diffs.FileDiff], file: u32) -> f32 {
+    let part = d.part(files, file, .New)
+    let divider = if d.rows.is_split(file) { LINE / 2.0 } else { 0.0 }
+    std.num.max(part.w - part.gutter - divider, 1.0)
+}
+
+fn Diff.fit_scroll(mut d: Diff, files: [diffs.FileDiff]) {
     if d.measured != .Some(d.rows.rev) {
         d.measured = .Some(d.rows.rev)
-        d.widest = d.rows.widest().to_f32() * d.grid.code.char_w + PAD_LEFT + PAD_RIGHT
-        d.gutter = 0.0
-        for i in 0..files.len { d.gutter = std.num.max(d.gutter, d.part(files, i.to_u32(), .New).gutter) }
+        d.room = std.num.max(d.w, 1.0)
+        d.extra = 0.0
+        for i in 0..files.len {
+            let f = d.rows.files[i]
+            if f.collapsed || f.body is .Some(_) { continue }
+            let room = d.code_room(files, i.to_u32())
+            let wide = f.widest.to_f32() * d.grid.code.char_w + PAD_LEFT + PAD_RIGHT
+            d.room = std.num.min(d.room, room)
+            d.extra = std.num.max(d.extra, wide - room)
+        }
     }
-    let room = std.num.max((if d.rows.split { d.w / 2.0 - LINE / 2.0 } else { d.w }) - d.gutter, 1.0)
-    d.scroll.fit(room, d.h, d.widest, d.rows.height().to_f32())
+    let extra = d.extra
+    if !d.editing.composing.is_empty() && d.editing.file is .Some(file) {
+        let line = d.editing.edit.text.line_of(d.editing.edit.caret().from())
+        let (whole, _, _, _) = editor.composed_line(d.editing.edit, d.editing.composing, line)
+        let wide = d.grid.measure_columns(whole) * d.grid.code.char_w + PAD_LEFT + PAD_RIGHT
+        extra = std.num.max(extra, wide - d.code_room(files, file))
+    }
+    d.scroll.fit(d.room, d.h, d.room + extra, d.rows.height().to_f32())
+}
+
+/// Works out how far there is to scroll, and has what shows measured.
+fn Diff.keep(mut d: Diff, files: [diffs.FileDiff]) {
+    d.fit_scroll(files)
     d.measured_y = d.scroll.y
     if d.scroll.most_x() <= 0.0 { if d.scroll.is_held(true) { d.scroll.release() }; d.hbar_over = false }
     let font = kit.face(13.0)

@@ -74,14 +74,28 @@ pub fn Code.gutter(c: Code, e: Edit) -> f32 {
 /// Takes in how much room there is. To be called whenever that or the text was changed other than
 /// by an event.
 pub fn Code.fit(mut c: Code, e: Edit, w: f32, h: f32) {
+    let resized = c.w != w || c.h != h
     c.w = w
     c.h = h
-    c.keep(e)
+    c.keep(e, resized && c.is_composing())
 }
 
-priv fn Code.keep(mut c: Code, e: Edit) {
+/// The preview can extend past the longest line even though the text
+/// and its revision have not changed. Keep it through every relayout.
+priv fn Code.fit_scroll(mut c: Code, e: Edit) {
     let code = c.grid.code
-    c.scroll.fit(std.num.max(c.w - c.gutter(e), 0.0), c.h, e.text.widest().to_f32() * code.char_w + PAD_X * 2.0, e.text.lines().to_f32() * code.line_h + PAD_Y * 2.0)
+    let columns = e.text.widest().to_f32()
+    if !c.composing.is_empty() {
+        let line = e.text.line_of(c.focus(e))
+        let (whole, _, _, _) = composed_line(e, c.composing, line)
+        columns = std.num.max(columns, c.grid.measure_columns(whole))
+    }
+    c.scroll.fit(std.num.max(c.w - c.gutter(e), 0.0), c.h, columns * code.char_w + PAD_X * 2.0, e.text.lines().to_f32() * code.line_h + PAD_Y * 2.0)
+}
+
+priv fn Code.keep(mut c: Code, e: Edit, reveal: bool = false) {
+    c.fit_scroll(e)
+    if reveal { c.show_caret(e) }
     let caret = c.focus(e)
     if c.seen != .Some((e.rev(), caret)) {
         c.seen = .Some((e.rev(), caret))
@@ -89,13 +103,6 @@ priv fn Code.keep(mut c: Code, e: Edit) {
     }
     let (first, end) = c.lines(e)
     for i in first..end { c.grid.measure(e.text.line(i)) }
-    if !c.composing.is_empty() {
-        let line = e.text.line_of(c.focus(e))
-        if line >= first && line < end {
-            let (whole, _, _, _) = composed_line(e, c.composing, line)
-            c.grid.measure(whole)
-        }
-    }
 }
 
 /// Finds out how wide the writing is that no grid fits. The app's loop calls this after events.
@@ -150,7 +157,9 @@ pub fn Code.hit(c: Code, e: Edit, x: f32, y: f32) -> (u64, u64) {
 }
 
 /// Shows the caret, going no further than is needed.
-pub fn Code.reveal(mut c: Code, e: Edit) {
+pub fn Code.reveal(mut c: Code, e: Edit) { c.keep(e, true) }
+
+priv fn Code.show_caret(mut c: Code, e: Edit) {
     // Match the native caret viewport on both axes. Padding belongs to
     // the scrolled content. A jump to column zero can leave it offscreen.
     let r = c.caret_rect(e)
@@ -158,7 +167,6 @@ pub fn Code.reveal(mut c: Code, e: Edit) {
     let dx = if r.x < gutter { r.x - gutter } else { std.num.max(0.0, r.x + r.w - c.w) }
     let dy = if r.y < 0.0 { r.y } else { std.num.max(0.0, r.y + r.h - c.h) }
     if dx != 0.0 || dy != 0.0 { let _ = c.scroll.by(dx, dy) }
-    c.keep(e)
 }
 
 /// Shows a range in the middle if it is out of sight, or too near the top, where the find bar may
@@ -306,16 +314,7 @@ priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent, bars: kit.Bars) 
         _ => {}
     }
     out.changed = e.rev() != was
-    if out.changed || shows {
-        let widest = e.text.widest().to_f32()
-        let wide = if c.composing.is_empty() { widest } else {
-            let line = e.text.line_of(c.focus(e))
-            let (whole, _, _, _) = composed_line(e, c.composing, line)
-            std.num.max(widest, c.grid.column(whole, whole.len))
-        }
-        c.scroll.fit(c.scroll.w, c.h, std.num.max(wide * c.grid.code.char_w + PAD_X * 2.0, c.scroll.full_w), e.text.lines().to_f32() * c.grid.code.line_h + PAD_Y * 2.0)
-    }
-    if shows { c.reveal(e) } else { c.keep(e) }
+    c.keep(e, shows)
     out
 }
 
