@@ -2022,6 +2022,28 @@ pub fn View.on_input_masked<Msg>(
     }
 }
 
+/// Answer a scratch input request at a known live handler without rebuilding
+/// its ancestors. This is only for a unique target in the displayed tree.
+/// The caller checks that the current state still draws that same handler,
+/// and supplies exactly its mask and reply. All other requests, including
+/// unpruned retries, must continue through the normal draw.
+@inline
+pub fn View.answer_input<Msg>(
+    mut v: ui.View<Msg>,
+    id: ui.Id,
+    mask: ui.InputMask,
+    send: (move ui.InputEvent) -> ui.Reply<Msg>,
+) -> bool {
+    if !v.is_probe || v.probe_prune != .Active || v.request_consumed || v.reply is .Some(_) ||
+            id.is_none() || mask.bits() == 0u16 || !(v.input_request is .Some(r) && r.key == id.bits) {
+        return false
+    }
+    if ui.engine.take_input_at(mut v, id.bits, mask) is .Some(ev) {
+        ui.engine.record_input_reply(mut v, send(move ev))
+    }
+    true
+}
+
 /// A headless toggle switch exposing `Role.Switch` and `CHECKED` state; sends
 /// `on_toggle(!checked)` when activated by pointer press, Enter or Space, or accessibility press.
 pub fn View.toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, on_toggle: fn(bool) -> Msg) {
@@ -2305,7 +2327,11 @@ pub fn take_input_event<Msg>(mut v: ui.View<Msg>, mask: ui.InputMask) -> Option<
     if v.last_closed == ui.NO_NODE { return .None }
     let ix = v.last_closed.to_u64()
     if ix < v.msg_floor || ix >= v.decl.len() { return .None }
-    let want = v.decl.id[ix].bits
+    take_input_at(mut v, v.decl.id[ix].bits, mask)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn take_input_at<Msg>(mut v: ui.View<Msg>, want: u64, mask: ui.InputMask) -> Option<ui.InputEvent> {
     let req = std.mem.replace(mut v.input_request, .None)
     match move req {
         .Some(r) => if r.key == want {

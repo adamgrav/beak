@@ -150,9 +150,33 @@ priv fn World.blinks(w: World) -> Option<u64> {
     .Some(w.now + wait.ns.to_u64())
 }
 
+/// The scene has already routed the input to a particular node. These
+/// stable editor paths have the same handlers as draw_buffer and diff.draw.
+/// Leave other panes, views and transient controls to the general draw.
+fn Window.answer_editor(s: Window, win: u32, mut v: ui.View<Msg>) -> bool {
+    if s.error is .Some(_) { return false }
+    let .Some(b) = s.pane.current() else { return false }
+    if b.diff is .Some(_) {
+        if s.changes.facing != .Some(b.id) || s.changes.files.is_empty() { return false }
+        let d: view diffview.Diff = s.changes.d
+        return v.answer_input(s.element(.Diff), editor.text_inputs()) { move ev =>
+            if !d.wants(ev) { .Pass }
+            else if d.is_idle(s.changes.files, ev) { .Take }
+            else { .Send(Msg { win, act: .Did { what: .Diff { e: .Input { ev } } } }) }
+        }
+    }
+    if b.is_picture() || b.is_page() && b.page.rev is .None { return false }
+    let side = s.pane.id
+    v.answer_input(s.element(.Editor), editor.text_inputs()) { move e =>
+        let wants = if b.is_page() { b.page.wants(b.edit, e) } else { b.view.wants(b.edit, e) }
+        if wants { .Send(Msg { win, act: .Did { what: .Text { side, e } } }) } else { .Pass }
+    }
+}
+
 pub fn World.draw(w: World, win: u32, mut v: ui.View<Msg>) {
     let .Some(at) = w.app.at(win) else { return }
     let s = w.app.windows[at]
+    if v.is_probe && s.answer_editor(win, mut v) { return }
     let caret = match s.blink() { .Some(b) => b.is_shown(w.now), .None => true }
     v.scope("app", |move what: What| -> Msg { Msg { win, act: .Did { what } } }, |mut v| { s.draw(mut v, caret) })
     // A scratch draw answers just one input request. Its bindings are

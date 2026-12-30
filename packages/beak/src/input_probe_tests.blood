@@ -1,0 +1,86 @@
+namespace beak
+
+struct ProbeApp {
+    world: World
+    direct: bool = false
+    received: Vec<ui.InputEvent> = []
+}
+
+priv fn draw_probe(a: ProbeApp, mut v: ui.View<Msg>) {
+    if !a.direct && v.is_probe {
+        let s = a.world.app.windows[0]
+        v.scope("app", |move what: What| -> Msg { Msg { win: 1, act: .Did { what } } }, |mut v| { s.draw(mut v, true) })
+    } else { a.world.draw(1, mut v) }
+}
+
+priv fn listen(mut a: ProbeApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    assert msg.win == 1
+    let s = a.world.app.windows[0]
+    match msg.act {
+        .Did { what: .Text { side, e } } => {
+            assert side == s.pane.id && !s.in_diff()
+            a.received.push(e.clone())
+        }
+        .Did { what: .Diff { e: .Input { ev } } } => {
+            assert s.in_diff()
+            a.received.push(ev.clone())
+        }
+        _ => assert false
+    }
+    cmds
+}
+
+/// Replay the same events against a normal handler and the shortcut,
+/// letting the scene route them to the live target in both cases.
+priv fn check_editor_probes(move s: Window, on: Place) {
+    s.fit()
+    let id = s.element(on)
+    let a = ProbeApp { world: World { app: App.new(1) } }
+    a.world.app.windows.push(move s)
+    let expected: Vec<ui.InputEvent> = []
+    for direct in [false, true] {
+        a.direct = direct
+        a.received.clear()
+        let w = ui.Scene.open<Msg>(512u64, 1440.0, 900.0)
+        let shell = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(a, mut shell, ui.OutlineText {}, draw_probe)
+        let .Some(box) = w.rect_of(id) else { assert false; return }
+        let (x, y) = (box.x + 123.0, box.y + 105.0)
+        w.input_with(mut a, .Wheel { x, y, dx: 0.5, dy: 17.0, precise: true }, draw_probe, listen)
+        assert box.w > 123.0 && box.h > 105.0
+        assert !a.received.is_empty()
+        assert (w.last_probe_nodes == 0) == direct
+        w.input_with(mut a, .Move { x, y }, draw_probe, listen)
+        w.input_with(mut a, .Down { x, y }, draw_probe, listen)
+        w.input_with(mut a, .Up { x, y }, draw_probe, listen)
+        w.input_with(mut a, .Key { key: .Tab }, draw_probe, listen)
+        w.input_with(mut a, .Preedit { text: "世界", cursor_start: 3, cursor_end: 3 }, draw_probe, listen)
+        w.input_with(mut a, .Commit { text: "café 🎶", composed: true }, draw_probe, listen)
+        w.input_with(mut a, .Commit { text: "j" }, draw_probe, listen)
+        if direct {
+            assert a.received.len() == expected.len()
+            for i in 0..expected.len() { assert a.received[i] == expected[i] }
+        } else { expected = a.received.clone() }
+    }
+}
+
+test "editor input probes and registered handlers give the same replies" {
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+    s.pane.open.push(Buffer.new(1, "code.rs", std.text.repeat("let x = 1;\n", 120), .None, false))
+    check_editor_probes(move s, .Editor)
+    let p = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 7 } }
+    p.pane.open.push(Buffer.new(1, "a.md", std.text.repeat("# A page\n\n- [ ] task\n\n", 120), .None, false))
+    check_editor_probes(move p, .Editor)
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let c = repo.Change { path: "a", status: .Modified, old: std.text.repeat("before\n", 120), new: std.text.repeat("after\n", 120), print: 1 }
+        let d = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "fixture", git: true },
+            changes: Changes { tab: .Some(DiffTab.all(.None)) } }
+        d.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: [c.clone()] }
+        d.changes.read([diff_of(c, c.new)])
+        d.fill_diff()
+        d.changes.facing = .Some(1)
+        d.pane.open.push(Buffer.diff_tab(1, DiffTab.all(.None), false))
+        check_editor_probes(move d, .Diff)
+    }
+}
