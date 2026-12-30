@@ -18,8 +18,18 @@ struct Parts {
     plain: Option<str> = .None
     /// Each change is relative to that base, sorted and disjoint.
     changes: Vec<highlights.Change> = []
-    strings: Vec<str> = []
+    /// The inserted bytes, in editor order. A long insertion is stored
+    /// in several blocks so typing into a paste only replaces one block.
+    blocks: Vec<DraftBlock> = []
 }
+
+struct DraftBlock {
+    /// Offset in the live editor at rev, before any CRLF expansion.
+    at: u64
+    bytes: str
+}
+
+priv const DRAFT_BLOCK: u64 = 16384
 
 fn Writing.text(w: Writing, disk: str) -> str {
     match w {
@@ -48,11 +58,17 @@ priv fn Parts.same(p: Parts, disk: str, other: str) -> bool {
     let base: view str = draft_base(p.plain, disk)
     let at: u64 = 0
     let out: u64 = 0
-    for i in 0..p.changes.len() {
-        let c = p.changes[i]
+    let block = 0u64
+    for c in p.changes {
         let between: view str = base[at..c.at]
         if !same_piece(between, crlf, other, mut out) { return false }
-        if !same_piece(p.strings[i], crlf, other, mut out) { return false }
+        let left = c.added
+        while left > 0 {
+            let bytes = p.blocks[block].bytes
+            if !same_piece(bytes, crlf, other, mut out) { return false }
+            left -= bytes.len
+            block += 1
+        }
         at = c.at + c.removed
     }
     let tail: view str = base[at..]
@@ -92,11 +108,17 @@ fn Parts.text(p: Parts, disk: str) -> str {
     let out = std.text.Builder.with_capacity(p.size)
     let crlf = p.plain is .Some(_)
     let at: u64 = 0
-    for i in 0..p.changes.len() {
-        let c = p.changes[i]
+    let block = 0u64
+    for c in p.changes {
         let between: view str = base[at..c.at]
         editor.push_encoded(mut out, between, crlf)
-        editor.push_encoded(mut out, p.strings[i], crlf)
+        let left = c.added
+        while left > 0 {
+            let bytes = p.blocks[block].bytes
+            editor.push_encoded(mut out, bytes, crlf)
+            left -= bytes.len
+            block += 1
+        }
         at = c.at + c.removed
     }
     let tail: view str = base[at..]
@@ -112,9 +134,7 @@ fn writing(move old: Option<Writing>, b: Buffer, disk: str) -> Option<Writing> {
         if parts.rev == rev { return old }
         if b.edit.since(parts.rev) is .Some(deltas) {
             let .Some(.Parts { parts: p }) = move old else { return .None }
-            for d in deltas {
-                highlights.follow(mut p.changes, highlights.Change { at: d.at, removed: d.removed, added: d.inserted })
-            }
+            p.follow(deltas)
             p.rev = rev
             p.size = b.edit.text.encoded_len(b.crlf)
             return keep_parts(move p, b.edit.text, disk)
@@ -134,14 +154,16 @@ fn writing(move old: Option<Writing>, b: Buffer, disk: str) -> Option<Writing> {
 priv fn keep_parts(move p: Parts, text: editor.Text, disk: str) -> Option<Writing> {
     let (was, now) = (0u64, 0u64)
     let keep: u64 = 0
-    p.strings.clear()
+    let old = if p.blocks.is_empty() { [] } else { std.mem.take(mut p.blocks) }
+    let block = 0u64
+    if !old.is_empty() { p.blocks.reserve(old.len() + 2) }
     for i in 0..p.changes.len() {
         let c = p.changes[i]
         now += c.at - was
         was = c.at + c.removed
         if c.removed != c.added || (c.removed != 0 && !text.has(now, draft_base(p.plain, disk)[c.at..was])) {
             p.changes[keep] = c
-            p.strings.push(text.slice(now, now + c.added))
+            copy_blocks(mut p.blocks, text, now, now + c.added, mut old, mut block)
             keep += 1
         }
         now += c.added
@@ -150,4 +172,45 @@ priv fn keep_parts(move p: Parts, text: editor.Text, disk: str) -> Option<Writin
     // Mixed endings are normalized on edit, just as in Buffer.text.
     if keep == 0 && same_endings(p.plain, disk) { return .None }
     .Some(.Parts { parts: p })
+}
+
+/// Unchanged blocks have known positions after each edit. Drop any that
+/// were touched, and coalesce small fragments on the next copy so we
+/// never accumulate a separate allocation for each appended key.
+priv fn Parts.follow(mut p: Parts, deltas: Vec<editor.Delta>) {
+    p.blocks.retain { block => block.bytes.len >= DRAFT_BLOCK / 2 }
+    for d in deltas {
+        for block in mut p.blocks {
+            if block.at + block.bytes.len <= d.at { continue }
+            if block.at >= d.at + d.removed {
+                block.at = block.at - d.removed + d.inserted
+            } else { block.bytes = "" }
+        }
+        highlights.follow(mut p.changes, highlights.Change { at: d.at, removed: d.removed, added: d.inserted })
+    }
+    p.blocks.retain { block => !block.bytes.is_empty() }
+}
+
+/// Move whole blocks from the previous draft. Copy only the gaps between
+/// them, in chunks ending at character boundaries.
+priv fn copy_blocks(mut out: Vec<DraftBlock>, text: editor.Text, from: u64, end: u64, mut old: Vec<DraftBlock>, mut i: u64) {
+    let at = from
+    while at < end {
+        while i < old.len() && old[i].at < at { i += 1 }
+        let stop = std.num.min(at + DRAFT_BLOCK, end)
+        if i < old.len() {
+            if old[i].at == at && at + old[i].bytes.len <= end {
+                let bytes = std.mem.take(mut old[i].bytes)
+                let len = bytes.len
+                out.push(DraftBlock { at, bytes: move bytes })
+                at += len
+                i += 1
+                continue
+            }
+            if old[i].at > at { stop = std.num.min(stop, old[i].at) }
+        }
+        stop = text.floor(stop)
+        out.push(DraftBlock { at, bytes: text.slice(at, stop) })
+        at = stop
+    }
 }

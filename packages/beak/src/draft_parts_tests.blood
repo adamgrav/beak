@@ -60,8 +60,8 @@ test "draft parts keep two distant changes without copying the lines between the
     let w = writing(move w, b, disk)
     assert w is .Some(.Parts { .. })
     if w is .Some(.Parts { parts }) {
-        assert parts.changes.len() == 2 && parts.strings.len() == 2
-        assert parts.strings[0] == "😀" && parts.strings[1] == "missing"
+        assert parts.changes.len() == 2 && parts.blocks.len() == 2
+        assert parts.blocks[0].bytes == "😀" && parts.blocks[1].bytes == "missing"
         assert parts.plain is .None
         assert parts.text(disk) == b.text()
     }
@@ -88,4 +88,63 @@ test "draft parts rescan a different pane, a whole replacement and expired edit 
     agree_with_buffer(mut kept, b, disk)
     b.set_text(disk)
     agree_with_buffer(mut kept, b, disk)
+}
+
+test "draft parts keep a large paste without copying it again on every edit" {
+    let disk = "one\r\ntwo\r\nthree\r\n"
+    let kept = Edits {}
+    kept.opened("test", disk)
+    let b = Buffer.new(53, "test", disk, .None, false)
+    b.edit.set_caret(4)
+    b.edit.insert("😀e\u{301}  line.\n".repeat(160000))
+    agree_with_buffer(mut kept, b, disk)
+    for spot in [b.edit.caret().focus, 4, b.edit.text.len() / 2, 0, b.edit.text.len() - 3] {
+        b.edit.set_caret(b.edit.text.floor(spot))
+        b.edit.insert("語")
+        let before = std.perf.heap_bytes()
+        kept.typed(b)
+        let allocated = std.perf.heap_bytes() - before
+        assert allocated < 96 * 1024
+        agree_with_buffer(mut kept, b, disk)
+    }
+    let from = b.edit.text.floor(16800)
+    let to = b.edit.text.floor(88000)
+    b.edit.select(from, to)
+    b.edit.insert("🐥\n".repeat(200))
+    b.edit.set_caret(1)
+    b.edit.insert("z")
+    agree_with_buffer(mut kept, b, disk)
+    for _ in 0..8 {
+        assert b.edit.undo()
+        agree_with_buffer(mut kept, b, disk)
+    }
+    assert !kept.is_unsaved("test")
+    for _ in 0..8 {
+        assert b.edit.redo()
+        agree_with_buffer(mut kept, b, disk)
+    }
+}
+
+test "draft parts translate untouched paste blocks through distant and overlapping edits" {
+    let disk = "x\r\nhello\r\n".repeat(2200)
+    let kept = Edits {}
+    kept.opened("test", disk)
+    let b = Buffer.new(54, "test", disk, .None, false)
+    let rng = std.rand.seeded(48291)
+    let bits = ["x", "é", "漢字\nw", "", "ab\r\n", "🦎"]
+    for i in 0u64..75 {
+        if i % 15 == 0 {
+            b.edit.set_caret(b.edit.text.floor(b.edit.text.len() / 2))
+            b.edit.insert("😀e\u{301}  line.\n".repeat(3300))
+            agree_with_buffer(mut kept, b, disk)
+        }
+        for _ in 0..(1 + rng.below(5)) {
+            let at = b.edit.text.floor(rng.below(b.edit.text.len() + 1))
+            let to = b.edit.text.floor(std.num.min(at + rng.below(340), b.edit.text.len()))
+            b.edit.select(at, to)
+            b.edit.insert(bits[rng.below(bits.len())])
+            if rng.below(6) == 0 { let _ = b.edit.undo() }
+        }
+        agree_with_buffer(mut kept, b, disk)
+    }
 }
