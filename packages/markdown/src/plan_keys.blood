@@ -199,6 +199,35 @@ fn delete_back(mut e: editor.Edit, p: Plan) -> bool {
     true
 }
 
+/// A child starts under the text of its parent, even for unlike markers.
+/// Pass earlier children and continuation lines, stopping at an unrelated block.
+priv fn list_column(text: str, from: u64, current: u64, m: Lister, out: bool) -> u64 {
+    if out && current == 0 { return 0 }
+    let i = from
+    while i > 0 {
+        let end = i - 1
+        i = line_start(text, end)
+        let line: view str = text[i..end].trim_end_view()
+        let c = Cursor { at: 0, to: line.len }
+        c.skip_all(line)
+        if c.at == line.len || c.col > current { continue }
+        // An empty item still establishes a level, with one column after its marker.
+        let .Some(p) = marker_in(text[i..end]) else {
+            if c.col == 0 { break }
+            continue
+        }
+        if out {
+            if c.col < current { return c.col }
+        } else {
+            let gap = p.end - p.at - p.len
+            let body = c.col + p.len + if gap > 4 || p.end >= line.len { 1 } else { gap }
+            if body > current { return body }
+            break
+        }
+    }
+    if out { current.saturating_sub(m.len + 1) } else { current + m.len + 1 }
+}
+
 /// Moves the list item at the caret in or out by a level.
 fn indent(mut e: editor.Edit, out: bool) -> bool {
     let text = e.text.all()
@@ -206,15 +235,18 @@ fn indent(mut e: editor.Edit, out: bool) -> bool {
     let (from, to) = (line_start(text, a), line_end(text, a))
     let .Some(m) = marker_in(text[from..to]) else { return false }
     if b > to { return false }
-    let wide = m.len + 1
-    if out {
-        let less = std.num.min(wide, m.at)
-        if less == 0 { return true }
-        let to = editor.Caret.over(std.num.max(a.saturating_sub(less), from), std.num.max(b.saturating_sub(less), from))
-        e.change([editor.Change { from, to: from + less, with: "" }], .Some(editor.Carets { all: [to] }))
-    } else {
-        e.change([editor.Change { from, to: from, with: std.text.repeat(" ", wide) }], .Some(editor.Carets { all: [editor.Caret.over(a + wide, b + wide)] }))
-    }
+    let prefix = Cursor { at: from, to: from + m.at }
+    let current = prefix.indent(text)
+    let target = list_column(text, from, current, m, out)
+    if current == target { return true }
+    // Keep every whole tab that fits, then fill the remaining columns with spaces.
+    let kept = prefix
+    kept.skip(text, target)
+    let keep = kept.at - if kept.rest > 0 { 1u64 } else { 0 }
+    let add = target - (Cursor { to: keep, ..prefix }).indent(text)
+    let less = prefix.to - keep
+    let caret = editor.Caret.over(std.num.max(a.saturating_sub(less), from) + add, std.num.max(b.saturating_sub(less), from) + add)
+    e.change([editor.Change { from: keep, to: prefix.to, with: std.text.repeat(" ", add) }], .Some(editor.Carets { all: [caret] }))
     true
 }
 
