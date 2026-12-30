@@ -13,6 +13,7 @@ pub struct List {
     /// The row under the mouse, and where the mouse is.
     pub over: Option<u64> = .None
     pub x: f32 = 0.0
+    over_x: bool = false
 }
 
 pub enum ListEvent {
@@ -20,7 +21,7 @@ pub enum ListEvent {
     Moved { x: f32, y: f32 }
     Up
     Left
-    Wheel { dy: f32 }
+    Wheel { dx: f32, dy: f32 }
     /// A row activated without a pointer, as by VoiceOver.
     Activate { row: u64 }
 }
@@ -95,7 +96,13 @@ priv fn List.visible(l: List) -> (u64, u64) {
 
 /// The scroll bar at `dy` in the open row's coordinates.
 priv fn List.paint_bar(l: List, mut v: ui.View<ListEvent>, dy: f32) {
-    if !l.scroll.near && !l.scroll.is_held() { return }
+    if !l.scroll.near && !l.scroll.is_held() && !l.scroll.is_held(true) { return }
+    let track = l.horizontal()
+    if kit.thumb_on(track.length, track.room, l.scroll.most_x(), l.scroll.x) is .Some((at, long)) {
+        let bold = l.over_x || l.scroll.is_held(true)
+        let h: f32 = if bold { 8.0 } else { 6.0 }
+        kit.fill(mut v, track.start + at, dy + l.scroll.h - h - 2.0, long, h, kit.bar_color(bold), h / 2.0)
+    }
     if l.scroll.thumb() is .Some((at, long)) {
         let bold = l.scroll.over || l.scroll.is_held()
         let w: f32 = if bold { 8.0 } else { 6.0 }
@@ -125,22 +132,43 @@ pub fn List.reveal(mut l: List, row: u64) {
 
 pub fn List.to_top(mut l: List) { let _ = l.scroll.to(0.0, 0.0) }
 
+/// Only lists with a wider content area, such as a change preview, can scroll sideways.
+priv fn List.horizontal(l: List) -> kit.Track {
+    let edge = if l.scroll.most_y() > 0.0 { kit.BAR_W } else { 0.0 }
+    kit.Track { start: 2.0, length: l.scroll.w - 4.0 - edge, room: l.scroll.w, across: true }
+}
+
+priv fn List.on_bottom(l: List, x: f32, y: f32) -> bool {
+    l.scroll.most_x() > 0.0 && y >= l.scroll.h - kit.BAR_W && y <= l.scroll.h
+        && x >= 0.0 && x <= l.scroll.w && (l.scroll.most_y() <= 0.0 || x < l.scroll.w - kit.BAR_W)
+}
+
 pub fn List.handle(mut l: List, e: ListEvent) -> Option<Pressed> {
     match e {
         .Down { x, y, right, clicks, mods } => {
+            if !right && l.on_bottom(x, y) {
+                let t = l.horizontal()
+                if l.scroll.take_track(t, x, true, 0) { return .None }
+            }
             if !right && l.scroll.grab(x, y) { return .None }
             return .Some(Pressed { row: l.row_at(y), x, y, right, clicks, mods })
         }
         .Moved { x, y } => {
             if l.scroll.is_held() { l.scroll.drag(y); return .None }
+            if l.scroll.is_held(true) {
+                let t = l.horizontal()
+                l.scroll.pull_track(t, x)
+                return .None
+            }
+            l.over_x = l.on_bottom(x, y)
             l.scroll.near = true
             l.scroll.over = x >= l.scroll.w - kit.BAR_W
             l.over = l.row_at(y)
             l.x = x
         }
         .Up => l.scroll.release()
-        .Left => { l.over = .None; l.scroll.over = false; l.scroll.near = false }
-        .Wheel { dy } => { let _ = l.scroll.by(0.0, dy); l.over = .None }
+        .Left => { l.over = .None; l.over_x = false; l.scroll.over = false; l.scroll.near = false }
+        .Wheel { dx, dy } => { let _ = l.scroll.by(dx, dy); l.over = .None }
         .Activate { row } => {
             if row >= l.len { return .None }
             return .Some(Pressed { pointer: false, row: .Some(row), x: 0.0, y: l.y_of(row) + l.row_h / 2.0, right: false, clicks: 1, mods: ui.Mods {} })
@@ -195,7 +223,7 @@ pub fn List.draw_roles(l: List, mut v: ui.View<ListEvent>, key: str, name: str,
             .Move => .Send(.Moved { x: e.x, y: e.y })
             .Up { .. } | .Cancel => .Send(.Up)
             .Leave => .Send(.Left)
-            .Wheel { dy, .. } => .Send(.Wheel { dy })
+            .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy })
             _ => .Pass
         }
     }

@@ -36,6 +36,9 @@ priv struct Before {
     old: Vec<str>
     tints: Vec<Vec<kit.Tint>>
     list: widgets.List
+    measured: Option<(kit.Code, u64)> = .None
+    settling: bool = false
+    width: f32 = 0.0
     left: f32 = 0.0
     top: f32 = 0.0
 }
@@ -317,6 +320,38 @@ priv fn before_of(b: Buffer, k: diffs.Block) -> Before {
     Before { owner: b.id, basis: b.since.basis, block: k, title, old: lines, tints, list: widgets.List { len: n, pad: 6.0 } }
 }
 
+/// Keep the whole width across a resize. Joined writing can gain or
+/// lose columns when the window supplies its font measurements.
+priv fn Before.measure(mut c: Before, mut grid: editor.Grid, settled: bool) {
+    c.measured = .Some((grid.code, grid.ruler.generation()))
+    let columns: f32 = 0.0
+    c.settling = false
+    for line in c.old {
+        let plain = std.text.is_ascii(line)
+        if !plain && !settled { c.settling = true }
+        let wide = if plain && !line.contains("\t") { line.len.to_f32() } else { grid.measure_columns(line) }
+        columns = std.num.max(columns, wide)
+    }
+    c.width = columns * grid.code.char_w + 24.0
+}
+
+fn Window.settle_peek(mut s: Window) {
+    if !(s.peek is .Some(p) && p.card is .Some(c) && c.settling) { return }
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    let .Some(p) = std.mem.take(mut s.peek) else { return }
+    if std.mem.take(mut p.card) is .Some(c) {
+        if c.owner == s.pane.open[i].id {
+            c.measure(mut s.pane.open[i].view.grid, true)
+            let (w, h) = (c.list.scroll.w, c.list.scroll.h)
+            let full = c.list.full_h()
+            c.list.scroll.fit(w, h, c.width, full)
+        }
+        p.card = .Some(c)
+    }
+    s.peek = .Some(p)
+}
+
 /// Brings the card in line with the text, `h` high and `w` wide.
 pub fn Window.fit_peek(mut s: Window, w: f32, h: f32) {
     let .Some(p) = std.mem.take(mut s.peek) else { return }
@@ -334,8 +369,14 @@ pub fn Window.fit_peek(mut s: Window, w: f32, h: f32) {
             c.left = (inset * (64.0 / 88.0)).round()
             let note = if b.locked is .Some(_) { NOTE_H } else { 0.0 }
             let room = std.num.max(h - note - CARD_BAR - 12.0, 0.0)
-            c.list.fit(std.num.clamp(w - inset, 0.0, 820.0), if c.old.is_empty() { 0.0 } else { std.num.min(shown, room) })
             let below = (marked(k).1 + 1).to_f32() * s.code.line_h - b.view.scroll.y
+            let key = (b.view.grid.code, b.view.grid.ruler.generation())
+            if c.measured != .Some(key) {
+                let i = s.pane.active
+                c.measure(mut s.pane.open[i].view.grid, false)
+            }
+            let full = c.list.full_h()
+            c.list.scroll.fit(std.num.clamp(w - inset, 0.0, 820.0), if c.old.is_empty() { 0.0 } else { std.num.min(shown, room) }, c.width, full)
             // Below the block if there is room for it, or else at the bottom.
             c.top = std.num.max(std.num.min(below, h - note - CARD_BAR - c.list.scroll.h - 12.0), 0.0) + 4.0 + note
             card = .Some(c)
@@ -372,7 +413,11 @@ pub fn Window.draw_peek(s: Window, b: Buffer, mut v: ui.View<What>) {
                     c.list.draw_roles(mut v, "rows", "What was there before", { i => if i < c.old.len() { widgets.RowMeta { label: spoken_row(c.old[i]), actionable: false } } else { widgets.RowMeta { actionable: false } } }) { mut v, i, y =>
                         let g: view editor.Grid = b.view.grid
                         kit.fill(mut v, 0.0, y - 6.0, w, s.code.line_h + 12.0, kit.mix(kit.DELETED, 0.12, kit.PANEL))
-                        if i < c.tints.len() { g.paint(mut v, c.old[i], 12.0, y, 0.0, w / g.code.char_w, c.tints[i], editor.Shift.none()) { kind, _at => (kind.color(), std.u64.MAX) } } else { kit.put(mut v, c.old[i], 12.0, y, w, s.code.line_h, kit.rgb(kit.TEXT), g.code.font()) }
+                        let x = 12.0 - c.list.scroll.x
+                        let left = std.num.max(-x / g.code.char_w, 0.0)
+                        let right = (w - x) / g.code.char_w
+                        let colors: [kit.Tint] = if i < c.tints.len() { c.tints[i].view_of() } else { [] }
+                        g.paint(mut v, c.old[i], x, y, left, right, colors, editor.Shift.none()) { kind, _at => (kind.color(), std.u64.MAX) }
                     }
                 })
             }
