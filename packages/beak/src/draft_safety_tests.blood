@@ -16,7 +16,7 @@ test "draft safety when unavailable content is represented by empty strings" {
         let e = Edits {}
         e.opened("a", "base")
         e.changed("a", "")
-        e.loaded(repo.Snapshot { root: "", git: true, name: "test", changes: [move c] })
+        e.loaded_if(repo.Snapshot { root: "", git: true, name: "test", changes: [move c] }) { _ => true }
         if i == 5 { assert !e.is_unsaved("a") } else { assert e.draft("a") == .Some("") }
     }
 }
@@ -27,6 +27,33 @@ priv fn diff_after_write(s: Window) -> repo.Fresh<Diff> {
     snapshot.git = true
     let diffs = [Diff { file: diff_of(c, c.new) } for c in snapshot.changes]
     repo.Fresh { snapshot, diffs, listing: repo.Listing { files: ["a", "c"], folders: [], ignored: repo.Paths {} }, log: [] }
+}
+
+test "a scan from before saving does not erase the next undo" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("stale-scan", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("a", .None, true, mut tx)
+        let old = diff_after_write(s)
+        s.pane.open[0].edit.insert("saved ")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "saved a"
+        assert s.pane.open[0].edit.undo()
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("a")
+        s.take_in(move old, mut tx)
+        assert s.edits.draft("a") == .Some("a")
+        assert s.pane.open[0].text() == "a"
+        assert s.edits.disk("a") == .Some("saved a")
+        // If another tool really writes the draft, it can become clean.
+        std.sys.Fs.write_atomic("$root/a", "a")?
+        let now = diff_after_write(s)
+        s.take_in(move now, mut tx)
+        assert !s.edits.is_unsaved("a") && s.pane.open[0].text() == "a"
+    }
 }
 
 test "draft safety while an unchanged snapshot arrives between starting and typing in a diff" {

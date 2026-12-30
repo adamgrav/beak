@@ -184,13 +184,22 @@ fn holds_text(c: repo.Change) -> bool {
 }
 
 /// Takes in the files as they are on disk now, keeping what is unsaved.
-pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) {
+pub fn Edits.loaded(mut e: Edits, snapshot: repo.Snapshot) needs { std.sys.Fs } {
+    let root = e.root.clone()
+    e.loaded_if(snapshot) { c =>
+        // The worker can have read this file before a save followed by undo.
+        // Confirm only a match that would otherwise drop a draft.
+        (try repo.read(whole(root, c.path))) is .Ok(file) && file.locked is .None && file.text == c.new
+    }
+}
+
+fn Edits.loaded_if(mut e: Edits, snapshot: repo.Snapshot, current: |repo.Change| -> bool) {
     if e.drafts.is_empty() { return }
     for c in snapshot.changes {
         if !holds_text(c) { continue }
         // Something else wrote the same text.
         let (at, there) = e.at(c.path)
-        if there && e.drafts[at].unsaved is .Some(w) && w.same(e.drafts[at].disk, c.new) {
+        if there && e.drafts[at].unsaved is .Some(w) && w.same(e.drafts[at].disk, c.new) && current(c) {
             e.drafts[at].unsaved = .None
         }
     }
