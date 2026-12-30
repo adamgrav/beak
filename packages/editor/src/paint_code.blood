@@ -23,17 +23,19 @@ pub fn Shift.none() -> Shift { Shift { at: std.u64.MAX, more: 0 } }
 /// colours of a line, in order, with places from its start. `caret` is whether the caret shows
 /// just now, from `blink`. `label` names it to a screen reader, as its path or a title.
 pub fn Code.draw<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, key: str, caret: bool, tints: |u64| -> [kit.Tint], send: |move ui.InputEvent| -> Msg, label: str = "") {
-    let gutter = c.gutter(e)
-    let (first, end) = c.lines(e)
-    let line_h = c.grid.code.line_h
-    let main = e.caret()
-    // Of whole lines that are selected, the last one is the current one.
-    let current = {
-        let line = e.text.line_of(main.focus)
-        if main.focus > main.anchor && main.focus == e.text.line_start(line) { line - 1 } else { line }
-    }
     let clip = v.style(ui.Style { clip_children: true })
     v.stack(key, ui.Box { w: ui.Sizing.fixed(c.w), h: ui.Sizing.fixed(c.h), style: clip }) { mut v =>
+        describe_spoken(mut v, e, if e.locked { ui.READ_ONLY } else { 0 }, label)
+        let gutter = c.gutter(e)
+        let (first, end) = c.lines(e)
+        let line_h = c.grid.code.line_h
+        let main = e.caret()
+        // Of whole lines that are selected, the last one is the current one.
+        let current = {
+            let line = e.text.line_of(main.focus)
+            if main.focus > main.anchor && main.focus == e.text.line_start(line) { line - 1 } else { line }
+        }
+        let (origin, left, right) = c.viewport()
         if current >= first && current < end { kit.fill(mut v, 0.0, c.top(current), c.w, line_h, kit.rgb(CURRENT)) }
         for fill in c.fills {
             if fill.end <= first || fill.from >= end { continue }
@@ -44,16 +46,15 @@ pub fn Code.draw<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, key: str, caret: bo
         }
         kit.fill(mut v, gutter - 1.0, 0.0, 1.0, c.h, kit.rgb(kit.BORDER))
         v.row("lines", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("numbers", ui.Box { w: ui.Sizing.fixed(gutter), h: .Fill, style: clip }) { mut v => c.paint_numbers(e, mut v, first, end, current) }
+            v.col("numbers", ui.Box { w: ui.Sizing.fixed(gutter), h: .Fill, style: clip }) { mut v => c.paint_numbers(e, mut v, first, end, current, gutter) }
             v.col("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
                 c.paint_under(e, mut v, first, end)
-                for i in first..end { c.paint_line(e, mut v, i, tints(i)) }
-                if c.focused && !e.locked && (caret || !(c.held is .Nothing)) { c.paint_carets(e, mut v, first, end) }
+                for i in first..end { c.paint_line(e, mut v, i, tints(i), origin, left, right) }
+                if c.focused && !e.locked && (caret || !(c.held is .Nothing)) { c.paint_carets(e, mut v, first, end, gutter) }
             }
         }
         v.col("bar", ui.Box { w: .Fill, h: .Fill }) { mut v => c.paint_bars(mut v) }
     }
-    describe_spoken(mut v, e, if e.locked { ui.READ_ONLY } else { 0 }, label)
     v.on_input_masked(text_inputs()) { move ev => if c.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
 }
 
@@ -92,10 +93,20 @@ fn describe_spoken<Msg>(mut v: ui.View<Msg>, e: Edit, flags: u8, label: str) {
 
 priv fn Code.top(c: Code, line: u64) -> f32 { PAD_Y + line.to_f32() * c.grid.code.line_h - c.scroll.y }
 
-priv fn Code.paint_numbers<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64, current: u64) {
+/// Where the columns of a line that show are: its left edge in the view, and the first and last
+/// column to draw.
+priv fn Code.viewport(c: Code) -> (f32, f32, f32) {
+    let code = c.grid.code
+    (
+        PAD_X - c.scroll.x,
+        std.num.max((c.scroll.x - PAD_X) / code.char_w - 1.0, 0.0),
+        (c.scroll.x + c.scroll.w) / code.char_w + 1.0,
+    )
+}
+
+priv fn Code.paint_numbers<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64, current: u64, gutter: f32) {
     let line_h = c.grid.code.line_h
     let font = c.grid.code.font()
-    let gutter = c.gutter(e)
     for b in c.beside {
         if b.last < first || b.first >= end { continue }
         match b.look {
@@ -199,7 +210,7 @@ priv fn Code.paint_range<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, from: u64, 
     }
 }
 
-priv fn Code.paint_line<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, line: u64, tints: [kit.Tint]) {
+priv fn Code.paint_line<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, line: u64, tints: [kit.Tint], origin: f32, left: f32, right: f32) {
     let s = e.text.line(line)
     if !c.composing.is_empty() {
         let sel = e.caret()
@@ -217,19 +228,19 @@ priv fn Code.paint_line<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, line: u64, t
                     let to = moved_at(t.at.to_u64() + t.len.to_u64(), lo, hi, more)
                     if to > from { mapped.push(kit.Tint { at: from.to_u32(), len: (to - from).to_u32(), kind: t.kind }) }
                 }
-                c.paint_text(mut v, whole, c.top(line), mapped.view_of(), Shift.none())
+                c.paint_text(mut v, whole, c.top(line), mapped.view_of(), Shift.none(), origin, left, right)
                 if more > 0 {
                     let from = c.grid.column(whole, lo)
                     let to = c.grid.column(whole, lo + more)
                     kit.fill(mut v, PAD_X - c.scroll.x + from * c.grid.code.char_w, c.top(line) + c.grid.code.line_h - 3.0, (to - from) * c.grid.code.char_w, 1.0, kit.rgb(kit.TEXT))
                 }
             } else {
-                c.paint_text(mut v, whole, c.top(line), tints, Shift { at: lo, more })
+                c.paint_text(mut v, whole, c.top(line), tints, Shift { at: lo, more }, origin, left, right)
             }
             return
         }
     }
-    c.paint_text(mut v, s, c.top(line), tints, Shift.none())
+    c.paint_text(mut v, s, c.top(line), tints, Shift.none(), origin, left, right)
 }
 
 /// Where a byte of a line is once the range `from..to` is replaced by `more` bytes.
@@ -237,11 +248,8 @@ priv fn moved_at(at: u64, from: u64, to: u64, more: u64) -> u64 {
     if at <= from { at } else if at < to { from + more } else { at - to + from + more }
 }
 
-priv fn Code.paint_text<Msg>(c: Code, mut v: ui.View<Msg>, s: str, y: f32, tints: [kit.Tint], shift: Shift) {
-    let code = c.grid.code
-    let left = std.num.max((c.scroll.x - PAD_X) / code.char_w - 1.0, 0.0)
-    let right = (c.scroll.x + c.scroll.w) / code.char_w + 1.0
-    c.grid.paint(mut v, s, PAD_X - c.scroll.x, y, left, right, tints, shift) { kind, _at => (kind.color(), std.u64.MAX) }
+priv fn Code.paint_text<Msg>(c: Code, mut v: ui.View<Msg>, s: str, y: f32, tints: [kit.Tint], shift: Shift, origin: f32, left: f32, right: f32) {
+    c.grid.paint(mut v, s, origin, y, left, right, tints, shift) { kind, _at => (kind.color(), std.u64.MAX) }
 }
 
 /// Draws the part of a line that is between the columns `left` and `right`. Its first column is at
@@ -317,9 +325,8 @@ priv fn is_blank(s: str, from: u64, to: u64) -> bool {
     true
 }
 
-priv fn Code.paint_carets<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64) {
+priv fn Code.paint_carets<Msg>(c: Code, e: Edit, mut v: ui.View<Msg>, first: u64, end: u64, gutter: f32) {
     if first >= end { return }
-    let gutter = c.gutter(e)
     let ink = kit.rgb(kit.TEXT)
     let (from, to) = (e.text.line_start(first), e.text.line_end(end - 1))
     if c.held is .Moving { drop } {
