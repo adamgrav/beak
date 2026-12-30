@@ -70,14 +70,38 @@ test "draft recovery accepts identical disk text without replacing it" {
             std.sys.Fs.write_atomic("$root/a", text)?
             let before = std.sys.Fs.stat("$root/a")?
             let out = e.write(["a"], false)
-            assert out.any && out.changed.is_empty() && out.failed.is_empty()
+            assert out.written == ["a"] && out.changed.is_empty() && out.failed.is_empty()
             assert !e.is_unsaved("a")
             assert std.sys.Fs.stat("$root/a")? == before
         }
         e.changed("a", "new")
         std.sys.Fs.write_atomic("$root/a", "not")?
         let out = e.write(["a"], false)
-        assert !out.any && out.changed == ["a"]
+        assert out.written.is_empty() && out.changed == ["a"]
         assert e.draft("a") == .Some("new")
+    }
+}
+
+test "saving a deleted draft lists it before the next scan" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-missing", ["文档/a.txt", "b.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let path = "文档/a.txt"
+        s.edits.opened(path, path)
+        s.edits.changed(path, "mine")
+        s.edits.opened("b.txt", "b.txt")
+        s.edits.changed("b.txt", "also mine")
+        for p in [path.clone(), "b.txt"] { std.sys.Fs.remove("$root/$p")? }
+        s.list_files([])
+        s.save_all(mut tx)
+        assert !s.explorer.contains(path)
+        assert s.edits.ask is .Some(.Changed { .. })
+        s.answer(.Overwrite, mut tx)
+        assert s.edits.ask is .None
+        assert s.edits.unsaved().is_empty()
+        assert s.explorer.contains(path) && s.lists(path)
+        assert s.explorer.contains("b.txt") && s.lists("b.txt")
     }
 }
