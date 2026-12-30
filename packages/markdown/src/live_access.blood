@@ -3,7 +3,7 @@
 namespace markdown
 
 @derive(Copy)
-pub enum PageControl { Task { i: u64 }, Link { i: u64 }, Copy { i: u64 } }
+pub enum PageControl { Task { i: u64 }, Link { i: u64 }, Copy { i: u64 }, AddRow { i: u64 }, AddColumn { i: u64 } }
 
 @derive(Copy)
 pub struct PageAction { rev: u64, control: PageControl }
@@ -34,8 +34,23 @@ pub fn Live.activate(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, action: 
             if i >= l.plan.code.len() || l.is_covered(l.plan.code[i].from, selected) { return out }
             l.copy_fence(i, now, mut out)
         }
+        .AddRow { i } => l.activate_table(mut e, mut shelf, i, true, selected, mut out),
+        .AddColumn { i } => l.activate_table(mut e, mut shelf, i, false, selected, mut out),
     }
     out
+}
+
+/// Adds a row or column to drawn table `i`, as a mouse press on its rail does.
+fn Live.activate_table(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, i: u64, row: bool, selected: Option<(u64, u64)>, mut out: Outcome) {
+    if i >= l.plan.drawn.len() || i >= l.blocks.len() || e.locked { return }
+    let d = l.plan.drawn[i]
+    if !d.table || shows_raw(selected, d.from, d.to) || !l.is_covered(d.from, selected) { return }
+    let at = if l.blocks[i].grid is .Some(g) {
+        if row { g.cells.len() } else { g.leans.len() }
+    } else { return }
+    let was = e.rev()
+    l.change_table(mut e, mut shelf, d.from, if row { .AddRow { at } } else { .AddColumn { at } })
+    out.changed = e.rev() != was
 }
 
 fn Live.copy_fence(mut l: Live, i: u64, now: u64, mut out: Outcome) {
@@ -79,7 +94,7 @@ priv fn target<Msg>(
 
 fn Live.access<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, send: |PageAction| -> Msg) {
     let p = l.plan
-    if p.heads.is_empty() && p.tasks.is_empty() && p.links.is_empty() && p.code.is_empty() { return }
+    if p.heads.is_empty() && p.tasks.is_empty() && p.links.is_empty() && p.code.is_empty() && p.drawn.is_empty() { return }
     let (from, to) = l.in_sight()
     let selected = l.selected(e)
     let rev = e.rev()
@@ -105,6 +120,19 @@ fn Live.access<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, send: |PageAct
         let label = plain(l.text[k.from..k.to])
         target(mut v, "link $i", l.label_box(k.from, k.to), l.h, if label.is_empty() { "Link" } else { label },
             .Some(send(PageAction { rev, control: .Link { i } })), .None, k.dest)
+    }
+    if !e.locked {
+        let (first, beyond) = l.rooms_in_sight((-RAIL, l.h))
+        for n in first..beyond {
+            let .Drawn { i } = l.rooms[n] else { continue }
+            if i >= l.blocks.len() || i >= p.drawn.len() || !p.drawn[i].table { continue }
+            let .Some(g) = l.blocks[i].grid else { continue }
+            let at = l.page.room(n)
+            target(mut v, "add column $i", g.column_rail(at.x, at.y), l.h, "Add column",
+                .Some(send(PageAction { rev, control: .AddColumn { i } })))
+            target(mut v, "add row $i", g.row_rail(at.x, at.y), l.h, "Add row",
+                .Some(send(PageAction { rev, control: .AddRow { i } })))
+        }
     }
     let (first, end) = l.visible_copies(e, selected, from, to)
     for i in first..end {

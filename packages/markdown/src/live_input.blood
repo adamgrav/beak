@@ -23,10 +23,13 @@ priv fn Live.block_at(l: Live, x: f32, y: f32) -> Option<(u64, f32, f32)> {
     .None
 }
 
+/// Drawing, hit testing and assistive actions share the same bounds.
+fn Grid.column_rail(g: Grid, x: f32, y: f32) -> ui.Rect { ui.Rect.new(x + g.w() + RAIL_GAP, y, RAIL, g.h()) }
+fn Grid.row_rail(g: Grid, x: f32, y: f32) -> ui.Rect { ui.Rect.new(x, y + g.h() + RAIL_GAP, g.w(), RAIL - RAIL_GAP) }
+
 priv fn rail_at(g: Grid, x: f32, y: f32) -> Rail {
-    let (w, h) = (g.w(), g.h())
-    if x >= w && x < w + RAIL_GAP + RAIL && y >= 0.0 && y < h { return .Column }
-    if y >= h && y < h + RAIL && x >= 0.0 && x < w { return .Row }
+    if g.column_rail(0.0, 0.0).contains(x, y) { return .Column }
+    if g.row_rail(0.0, 0.0).contains(x, y) { return .Row }
     .None
 }
 
@@ -107,9 +110,9 @@ priv fn Live.over_at(l: Live, e: editor.Edit, x: f32, y: f32) -> Over {
     if x >= l.w - kit.BAR_W || x < 0.0 || y < 0.0 || y >= l.h { return .Nothing }
     if l.block_at(x, y) is .Some((i, dx, dy)) {
         if l.blocks[i].grid is .Some(g) {
-            let rail = rail_at(g, dx, dy)
+            let rail: Rail = if e.locked { .None } else { rail_at(g, dx, dy) }
             if rail == .None && (g.picture_under(dx, dy) is .Some(_) || g.over_link(dx, dy, l.page.ruler)) { return .Link }
-            if dy < g.h() || rail != .None { return .Table { i, rail } }
+            if dy < g.h() || dx < g.w() && dy < g.h() + RAIL { return .Table { i, rail } }
         }
         if l.blocks[i].sheaf is .Some(s) {
             match s.at(dx, dy, l.page.ruler) {
@@ -149,7 +152,7 @@ pub fn Live.over_diagram(l: Live) -> Option<DiagramTarget> {
 }
 
 /// Whether the pointer is over something that a press does something with.
-pub fn Live.is_over_link(l: Live) -> bool { l.over is .Link || l.over is .Diagram { .. } }
+pub fn Live.is_over_link(l: Live) -> bool { l.over is .Link || l.over is .Diagram { .. } || l.over is .Table { rail, .. } && rail != .None }
 
 /// Whether an event is for the page.
 pub fn Live.wants(l: Live, e: editor.Edit, ev: ui.InputEvent) -> bool {
@@ -348,11 +351,8 @@ priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: 
         let hit: Option<(u64, u64, u64, u64, Option<str>)> = .None
         let rail: Rail = .None
         let picture: Option<u64> = .None
-        let (rows, columns) = (0u64, 0u64)
         if l.blocks[i].grid is .Some(g) {
             rail = rail_at(g, dx, dy)
-            rows = g.cells.len()
-            columns = g.leans.len()
             if rail == .None && g.hit_picture(dx, dy) is .Some(slot) {
                 picture = .Some(g.pictures[slot].n)
                 out.alt = g.pictures[slot].alt.clone()
@@ -365,15 +365,17 @@ priv fn Live.press_drawn(mut l: Live, mut e: editor.Edit, mut shelf: Shelf, ev: 
                 hit = .Some((r, c, near, piece, move link))
             }
         }
+        // Keep the active row when adding a column beside an edited cell.
+        if rail != .None {
+            let selected = l.selected(e)
+            l.activate_table(mut e, mut shelf, i, rail == .Row, selected, mut out)
+            return
+        }
         // Keep the layout that was clicked until we have the exact cell and source offset.
         l.drop_cell()
         if picture is .Some(n) {
             out.picture = .Some(n)
             l.be_quiet(ev)
-            return
-        }
-        if rail != .None {
-            if !e.locked { l.change_table(mut e, mut shelf, d.from, if rail == .Row { .AddRow { at: rows } } else { .AddColumn { at: columns } }) }
             return
         }
         let .Some((r, c, near, piece, link)) = hit else { return }
