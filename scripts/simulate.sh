@@ -20,3 +20,4 @@ if [ "$git_runs" -lt 1 ]; then git_runs=1; fi
 blood test packages/beak -k "staged and discarded" --seeds "$start:$git_runs"
 blood test packages/beak -k "worktrees keep each" --seeds "$start:$git_runs"
 blood test packages/beak -k "file tree changes preserve" --seeds "$start:$git_runs"
+blood test packages/beak -k "merges follow" --seeds "$start:$git_runs"

@@ -1,0 +1,384 @@
+/// Resolve a real merge in different orders, undo choices, save, stage, abort
+/// and try it again. The text between literal Git markers supplies an independent
+/// expectation. Only Work delivers a background operation.
+namespace beak
+
+priv const MERGE_FILES: [str; 3] = ["a.txt", "b.txt", "gone.txt"]
+priv const MERGE_BASE: [str; 3] = ["0\n1\n2\n3\n4\n5\n6\n7\n8\n", "0\r\n1", "start\n"]
+priv const MERGE_OURS: [str; 3] = ["0\nours 1\n2\n3\nours 4\nand more\n5\n6\nours 7\n8\n", "0\r\nours", "ours\n"]
+priv const MERGE_THEIRS: [str; 2] = ["0\ntheirs 1\n2\n3\n5\n6\ntheirs 7\n8\n", "0\r\ntheirs\r\n"]
+
+@derive(Copy, Eq, Show)
+priv enum MergeStep {
+    Open(u64), Choose(Keep), Walk(bool), Undo, Save, Resolved, Version, Continue, Abort
+    Stage(u64), Guard(u64), Work, Again, Press(Answer)
+}
+
+priv struct MergeFile {
+    now: str
+    before: Vec<str> = []
+    crlf: bool
+    base: str
+}
+
+priv struct MergeModel {
+    yard: Yard
+    files: Vec<MergeFile> = []
+    disk: Vec<Option<str>> = []
+    staged: Vec<Option<str>> = []
+    unmerged: Vec<str> = []
+    merging: bool = true
+}
+
+priv fn merge_git(root: str, args: Vec<str>) needs { std.sys.Process } {
+    assert git_says(root, args) is .Some(_)
+}
+
+priv fn merge_text(text: str) -> str {
+    text.replace("\n2\n", "\n2\nsecond\nthird\nfourth\nfifth\n").replace("\n6\n", "\n6\nsixth\nseventh\neighth\nninth\n")
+}
+
+priv fn merge_write(root: str, side: [str]) needs { std.sys.Fs } {
+    // Longer stretches of unchanged lines keep the three choices independent in Git.
+    for i in 0..side.len {
+        let text = merge_text(side[i])
+        assert (try std.sys.Fs.write_atomic("$root/${MERGE_FILES[i]}", text)) is .Ok(_)
+    }
+}
+
+priv fn merge_make(root: str) needs { std.sys.Fs, std.sys.Process } {
+    merge_git(root, ["init", "-q", "-b", "main"])
+    for (name, value) in [("user.name", "a"), ("user.email", "a@example.com"), ("core.editor", "true"), ("core.autocrlf", "false")] {
+        merge_git(root, ["config", name.clone(), value.clone()])
+    }
+    merge_write(root, MERGE_BASE)
+    merge_git(root, ["add", "-A"])
+    merge_git(root, ["commit", "-qm", "base"])
+    merge_git(root, ["switch", "-qc", "side"])
+    merge_write(root, MERGE_THEIRS)
+    assert (try std.sys.Fs.remove("$root/gone.txt")) is .Ok(_)
+    merge_git(root, ["commit", "-qam", "theirs"])
+    merge_git(root, ["switch", "-q", "main"])
+    merge_write(root, MERGE_OURS)
+    merge_git(root, ["commit", "-qam", "ours"])
+    merge_git(root, ["tag", "ours"])
+}
+
+priv fn MergeFile.read(raw: str) -> MergeFile {
+    MergeFile { now: raw.replace("\r\n", "\n"), crlf: raw.contains("\r\n"), base: raw.clone() }
+}
+
+/// A live editor can undo a refresh as well as a manual choice.
+priv fn MergeFile.refresh(mut f: MergeFile, raw: str, open: bool) {
+    let next = MergeFile.read(raw)
+    if open {
+        next.before = std.mem.take(mut f.before)
+        if f.now != next.now { next.before.push(f.now.clone()) }
+    }
+    f = next
+}
+
+priv fn MergeFile.output(f: MergeFile) -> str { if f.crlf { f.now.replace("\n", "\r\n") } else { f.now.clone() } }
+
+priv fn MergeFile.dirty(f: MergeFile) -> bool { f.output() != f.base }
+
+priv fn merge_disk(root: str) -> Vec<Option<str>> needs { std.sys.Fs } {
+    let files: Vec<Option<str>> = []
+    for path in MERGE_FILES {
+        let read: Option<str> = try std.sys.Fs.read_text("$root/$path")
+        files.push(read)
+    }
+    files
+}
+
+priv fn MergeModel.merge(mut m: MergeModel) needs { std.sys.Fs, std.sys.Process } {
+    let root = m.yard.root.clone()
+    assert git_says(root, ["merge", "--no-edit", "side"]) is .None
+    m.disk = merge_disk(root)
+    m.unmerged = [p.clone() for p in MERGE_FILES]
+    m.staged = [.None, .None, .None]
+    m.merging = true
+    for i in 0..2u64 {
+        let raw = m.disk[i].clone() ?? ""
+        assert raw.contains("<<<<<<< HEAD")
+        if i < m.files.len() {
+            m.files[i].refresh(raw, m.yard.app.windows[0].has(MERGE_FILES[i]))
+        } else { m.files.push(MergeFile.read(raw)) }
+    }
+}
+
+/// Choose the first conflict ending after the caret, or the last if it is past them all.
+priv fn MergeFile.choose(mut f: MergeFile, focus: u64, keep: Keep) {
+    let end = ">>>>>>> side\n"
+    let text = f.now.clone()
+    let after = std.text.count(text[std.num.min(focus, text.len)..], end)
+    let skip = std.text.count(text, end).saturating_sub(std.num.max(after, 1))
+    let parts = text.split("<<<<<<< HEAD\n")
+    let at = skip + 1
+    assert at < parts.len()
+    let sides = parts[at].split("=======\n")
+    assert sides.len() == 2
+    let tail = sides[1].split(end)
+    assert tail.len() == 2
+    let with = ""
+    if keep != .Theirs { with.push(sides[0]) }
+    if keep != .Ours { with.push(tail[0]) }
+    with.push(tail[1])
+    let now = parts[0].clone()
+    for j in 1..parts.len() {
+        if at == j { now.push(with) } else { now.push("<<<<<<< HEAD\n"); now.push(parts[j]) }
+    }
+    f.before.push(text)
+    f.now = now
+}
+
+priv fn MergeModel.work(mut m: MergeModel, worker: repo.Worker<Diff>) -> Option<str> needs { Ground } {
+    let op = worker.deliver()
+    let failed = false
+    while worker.answer() is .Some(a) {
+        if a is .Done { failed: .Some(_), .. } { failed = true }
+        m.yard.run(worker) { mut s, mut tx => s.answered(a.clone(), mut tx) }
+    }
+    if failed && !(m.yard.app.windows[0].edits.ask is .Some(.Notice { .. })) { return .Some("a Git error went unreported") }
+    if !failed && op is .Some(one) {
+        match one {
+            .Stage { paths } => for p in paths {
+                let .Some(i) = MERGE_FILES.find_index({ name => name == p }) else { return .Some("staged $p") }
+                m.staged[i] = m.disk[i].clone()
+                m.unmerged.retain { path => path != p }
+            }
+            .Take { path, ours } => {
+                if path != "gone.txt" { return .Some("chose an entire version of $path") }
+                m.disk[2] = if ours { .Some(MERGE_OURS[2].clone()) } else { .None }
+                m.staged[2] = m.disk[2].clone()
+                m.unmerged.retain { p => p != path }
+            }
+            .GoOn { .. } => {
+                if !m.merging || !m.unmerged.is_empty() { return .Some("continued at the wrong time") }
+                let parents = git_says(m.yard.root, ["log", "-1", "--format=%P"]) ?? ""
+                if parents.trim().split(" ").len() != 2 { return .Some("no merge commit") }
+                m.merging = false
+            }
+            .Abort { .. } => {
+                if !m.merging { return .Some("aborted outside a merge") }
+                m.merging = false
+                m.unmerged.clear()
+                m.disk = [.Some(merge_text(t)) for t in MERGE_OURS]
+                m.staged = m.disk.clone()
+                for i in 0..2u64 {
+                    if !m.files[i].dirty() { m.files[i].refresh(merge_text(MERGE_OURS[i]), m.yard.app.windows[0].has(MERGE_FILES[i])) }
+                }
+            }
+            _ => return .Some("unexpected Git operation")
+        }
+    }
+    let root = m.yard.root.clone()
+    let index: Vec<Option<str>> = [git_says(root, ["show", ":$p"]) for p in MERGE_FILES]
+    if index != m.staged { return .Some("index $index, expected ${m.staged}") }
+    let left = git_says(root, ["diff", "--name-only", "--diff-filter=U"]) ?? return .Some("cannot read conflicts")
+    let paths = [p.clone() for p in left.split("\n") if !p.is_empty()]
+    if paths != m.unmerged { return .Some("Git reports $paths, expected ${m.unmerged}") }
+    let active = git_says(root, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]) is .Some(_)
+    if active != m.merging { return .Some("merge state disagrees with Git") }
+    .None
+}
+
+priv fn merge_front(s: Window) -> Option<u64> {
+    let path = s.pane.path()?
+    MERGE_FILES.find_index { name => path == name && name != "gone.txt" }
+}
+
+priv fn MergeModel.steps(m: MergeModel) -> Vec<MergeStep> {
+    let s = m.yard.app.windows[0]
+    let out: Vec<MergeStep> = [.Work, .Work, .Work]
+    if s.asking() is .Some(q) {
+        for _ in 0..4 { for c in q.choices { out.push(.Press(c.answer)) } }
+        return out
+    }
+    for i in 0..2u64 { out.push(.Open(i)); out.push(.Open(i)) }
+    if m.merging { out.push(.Abort) }
+    if m.merging && m.unmerged.is_empty() {
+        for _ in 0..6 { out.push(.Continue) }
+    }
+    if !m.merging && !s.busy.any() && !m.files.any({ f => f.dirty() }) {
+        for _ in 0..6 { out.push(.Again) }
+    }
+    if m.unmerged.contains("gone.txt") { for _ in 0..3 { out.push(.Version) } }
+    for i in 0..2u64 {
+        if m.unmerged.contains(MERGE_FILES[i]) { out.push(.Guard(i)); out.push(.Stage(i)) }
+    }
+    if merge_front(s) is .Some(i) {
+        out.push(.Walk(true)); out.push(.Walk(false)); out.push(.Undo); out.push(.Save)
+        if m.unmerged.contains(MERGE_FILES[i]) && s.pane.open[s.pane.active].locked is .None {
+            if m.files[i].now.contains("<<<<<<< HEAD\n") {
+                for _ in 0..3 { out.push(.Choose(.Ours)); out.push(.Choose(.Theirs)); out.push(.Choose(.Both)) }
+            } else {
+                for _ in 0..6 { out.push(.Resolved) }
+            }
+        }
+    }
+    out
+}
+
+priv fn MergeModel.act(mut m: MergeModel, worker: repo.Worker<Diff>, step: MergeStep) -> Option<str> needs { Ground } {
+    let front = merge_front(m.yard.app.windows[0])
+    let saved: Vec<str> = []
+    match step {
+        .Work => return m.work(worker)
+        .Again => {
+            if m.merging { return .Some("merge has not completed yet") }
+            // Only within the private test repo. A save after abort may have left changes.
+            let here = git_says(m.yard.root, ["rev-parse", "--show-toplevel"]) ?? ""
+            if here.trim() != m.yard.root { return .Some("not in the test repository") }
+            merge_git(m.yard.root, ["switch", "-q", "--discard-changes", "-C", "replay", "ours"])
+            m.merge()
+            return m.work(worker)
+        }
+        .Open(i) => m.yard.run(worker) { mut s, mut tx =>
+            let path = MERGE_FILES[i].clone()
+            if !s.open_conflict(path, true, mut tx) { s.open(path, .None, true, mut tx) }
+        }
+        .Choose(keep) => {
+            let i = front?
+            let focus = m.yard.app.windows[0].pane.current()?.edit.caret().focus
+            m.files[i].choose(focus, keep)
+            m.yard.run(worker) { mut s, mut tx => s.resolve(.Choose { keep }, mut tx) }
+        }
+        .Walk(forward) => m.yard.run(worker) { mut s, mut tx => s.resolve(.Step { forward }, mut tx) }
+        .Undo => {
+            let i = front?
+            let now = m.files[i].now.clone()
+            let unsaved = m.files[i].dirty()
+            m.yard.run(worker) { mut s, mut tx =>
+                let at = s.pane.active
+                if s.pane.open[at].edit.undo() {
+                    now = s.pane.open[at].edit.text.all()
+                    s.typed(mut tx)
+                }
+            }
+            if now != m.files[i].now {
+                let n = m.files[i].before.len()
+                while n > 0 && m.files[i].before[n - 1] != now { n -= 1 }
+                if n == 0 { return .Some("undo produced a text never shown: $now") }
+                m.files[i].before.truncate(n - 1)
+                m.files[i].now = now
+                // Undoing the last draft shows anything that changed on disk in the meantime.
+                if unsaved && !m.files[i].dirty() { m.files[i].refresh(m.disk[i].clone() ?? "", true) }
+            }
+        }
+        .Save | .Resolved => {
+            let i = front?
+            let ask = m.files[i].dirty() && m.disk[i] != .Some(m.files[i].base.clone())
+            if !ask { saved.push(MERGE_FILES[i].clone()) }
+            m.yard.run(worker) { mut s, mut tx =>
+                if step is .Save { s.save_current(mut tx) } else { s.resolve(.Done, mut tx) }
+            }
+            if (m.yard.app.windows[0].edits.ask is .Some(.Changed { .. })) != ask { return .Some("wrong question on save") }
+        }
+        .Guard(i) => {
+            m.yard.run(worker) { mut s, mut _tx => s.ask_to_discard(MERGE_FILES[i]) }
+            if !(m.yard.app.windows[0].edits.ask is .Some(.Notice { title, .. }) && title == "Can’t discard yet") {
+                return .Some("discard did not guard a conflict")
+            }
+        }
+        .Stage(i) => m.yard.run(worker) { mut s, mut tx => s.stage(false, MERGE_FILES[i], mut tx) }
+        .Version => m.yard.run(worker) { mut s, mut _tx => s.choose_version("gone.txt") }
+        .Continue => m.yard.run(worker) { mut s, mut tx => s.source_press(.Continue, mut tx) }
+        .Abort => m.yard.run(worker) { mut s, mut tx => s.source_press(.Abort, mut tx) }
+        .Press(answer) => {
+            if m.yard.app.windows[0].edits.ask is .Some(.Unsaved { paths, .. }) {
+                if answer is .Save { saved = paths.clone() }
+                if answer is .Discard {
+                    for i in 0..2u64 {
+                        if paths.contains(MERGE_FILES[i]) { m.files[i].refresh(m.disk[i].clone() ?? "", true) }
+                    }
+                }
+            }
+            if m.yard.app.windows[0].edits.ask is .Some(.Changed { paths, .. }) {
+                if answer is .Overwrite { saved = paths.clone() }
+                if answer is .DiscardMine {
+                    for i in 0..2u64 {
+                        if paths.contains(MERGE_FILES[i]) { m.files[i].refresh(m.disk[i].clone() ?? "", true) }
+                    }
+                }
+            }
+            m.yard.run(worker) { mut s, mut tx => s.answer(answer, mut tx) }
+        }
+    }
+    for i in 0..2u64 {
+        if saved.contains(MERGE_FILES[i]) && m.files[i].dirty() {
+            let text = m.files[i].output()
+            m.disk[i] = .Some(text.clone())
+            m.files[i].base = text
+        }
+    }
+    .None
+}
+
+priv fn MergeModel.verify(m: MergeModel) -> Option<str> needs { std.sys.Fs } {
+    let got = merge_disk(m.yard.root)
+    if got != m.disk { return .Some("disk $got, expected ${m.disk}") }
+    let s = m.yard.app.windows[0]
+    if s.edits.ask is .Some(.Unsaved { then: .Stay, .. }) { return .Some("save or discard leads nowhere") }
+    let seen = [c.path.clone() for c in s.snapshot.changes if c.status is .Conflicted]
+    seen.sort()
+    if seen != m.unmerged || s.source.conflicts != seen.len() { return .Some("sidebar $seen, expected ${m.unmerged}") }
+    if (s.snapshot.doing is .Some(.Merge)) != m.merging { return .Some("merge banner disagrees with Git") }
+    for i in 0..2u64 {
+        let p = MERGE_FILES[i]
+        let f = m.files[i]
+        for b in s.pane.open {
+            if b.path == p && b.edit.text.all() != f.now { return .Some("$p shows ${b.edit.text.all()}, expected ${f.now}") }
+        }
+        let draft: Option<str> = if f.dirty() { .Some(f.output()) } else { .None }
+        if s.edits.draft(p) != draft { return .Some("$p draft ${s.edits.draft(p)}, expected $draft") }
+    }
+    .None
+}
+
+priv fn merge_walk(root: str, seed: u64, fixed: Vec<MergeStep>) needs { Ground, std.sys.Stdio } {
+    merge_make(root)
+    let .Ok(wake) = (try repo.Wake.new()) else { assert false; return }
+    defer wake.close()
+    let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+    defer worker.close()
+    let m = MergeModel { yard: Yard.start(root, worker) }
+    m.merge()
+    let tape = std.tape.fresh(seed)
+    let steps: Vec<MergeStep> = []
+    let count = if fixed.is_empty() { 31 } else { fixed.len() }
+    for i in 0..count {
+        let choices = m.steps()
+        let next = if !fixed.is_empty() { fixed[i] } else if i == 0 { MergeStep.Work } else { choices[tape.pick(choices.len())] }
+        steps.push(next)
+        let wrong = m.act(worker, next)
+        if wrong is .None { wrong = m.verify() }
+        if wrong is .Some(why) {
+            std.sys.Stdio.eprintln("merge $seed at $i after $steps: $why")
+            assert false
+        }
+    }
+}
+
+priv fn in_merge(seed: u64, fixed: Vec<MergeStep>) needs { Ground, std.sys.Stdio, std.os.Libc } {
+    in_scratch("merge-$seed") { root =>
+        merge_walk(root, seed, fixed)
+    }
+}
+
+test "merges follow the selected text through undo, save, stage and abort" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        in_merge(seed, [])
+    }
+}
+
+test "a merge continues and aborts with the missing file kept or deleted" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(test_git_env()), repo.Trash.Folder("/dev/null") } {
+        for answer in [Answer.KeepFile, Answer.DeleteFile] {
+            in_merge(0, [.Work, .Open(0), .Guard(0), .Press(.Fine),
+                .Choose(.Ours), .Choose(.Theirs), .Choose(.Both), .Undo, .Choose(.Both), .Resolved, .Work, .Work,
+                .Stage(1), .Press(.StageAnyway), .Work, .Version, .Press(answer), .Work, .Continue, .Work,
+                .Again, .Abort, .Press(.Abort), .Work])
+        }
+    }
+}
