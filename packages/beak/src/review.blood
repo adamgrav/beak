@@ -31,8 +31,6 @@ pub enum NotePress { Keep, Drop, Change { id: u64 }, Remove { id: u64 }, RemoveC
 
 priv const NOTE_ROW: f32 = 24.0
 priv const MOST_ROWS: u64 = 6
-/// What the draft goes by in the diff.
-const DRAFT: u64 = 0
 priv const CARD_W: f32 = 640.0
 priv const OLD: u32 = 0xffca00
 
@@ -133,13 +131,17 @@ priv fn Window.notes_at(s: Window) -> Option<str> {
     .Some(repo.notes_file(state, s.edits.root))
 }
 
-/// Reads the notes again, which another window may have changed. Says whether they are others.
-fn Window.reread_notes(mut s: Window) -> bool needs { Machine } {
-    let .Some(file) = s.notes_at() else { return false }
-    let .Ok(notes) = (try repo.read_notes(file)) else { return false }
-    if notes == s.review.notes { return false }
-    s.review.notes = notes
-    true
+/// Only change the notes after a successful read. A partial in-memory
+/// set must never replace a file we could not read.
+fn Window.reread_notes(mut s: Window, report: bool = false) -> bool needs { Machine } {
+    let .Some(file) = s.notes_at() else { return true }
+    match (try repo.read_notes(file)) {
+        .Ok(notes) => { if notes != s.review.notes { s.review.notes = notes }; true }
+        .Err(why) => {
+            if report { s.notice("Couldn’t read the notes", why.text) }
+            false
+        }
+    }
 }
 
 /// Takes in what another window did to the notes.
@@ -176,7 +178,7 @@ priv fn Window.find_note(s: Window, mut n: repo.Note) needs { Machine } {
 /// Finds the lines of the notes in the files as they are now.
 pub fn Window.find_notes(mut s: Window) needs { Machine } {
     if !s.edits.git { return }
-    let _ = s.reread_notes()
+    if !s.reread_notes() { return }
     let notes = std.mem.take(mut s.review.notes)
     let before = notes.clone()
     for n in mut notes {
@@ -206,7 +208,7 @@ pub fn Window.write_note(mut s: Window, lines: diffs.Lines, mut tx: Tx) needs { 
     let start = if lines.from.side == side { lines.from.line } else { lines.to.line }
     let commit = note_commit(s.shown_commit(), side == .Old)
     let note = repo.Note {
-        id: repo.now_ms(), path: s.changes.keys[file].path.clone(), old: side == .Old, staged: s.changes.keys[file].staged, commit
+        id: repo.note_id(s.review.notes, repo.now_ms()), path: s.changes.keys[file].path.clone(), old: side == .Old, staged: s.changes.keys[file].staged, commit
         lines: repo.pair(std.num.min(start, lines.to.line), std.num.max(start, lines.to.line))
     }
     if !note.put_on(s.changes.files[file].text(side).text) { return }
@@ -257,7 +259,7 @@ fn Window.leave_note(mut s: Window) -> bool needs { Machine } {
 /// Has the notes on what was `old` go by its new name.
 pub fn Window.move_notes(mut s: Window, old: str, new: str) needs { Machine } {
     if !s.edits.git { return }
-    let _ = s.reread_notes()
+    if !s.reread_notes(true) { return }
     if repo.move_notes(mut s.review.notes, old, new) { s.notes_changed() }
 }
 
@@ -265,7 +267,7 @@ pub fn Window.move_notes(mut s: Window, old: str, new: str) needs { Machine } {
 pub fn Window.copy_notes(mut s: Window, mut tx: Tx) needs { Machine } {
     s.keep_note()
     if s.review.draft is .Some(_) { return }
-    let _ = s.reread_notes()
+    if !s.reread_notes(true) { return }
     let notes = repo.notes_to_copy(s.review.notes)
     if notes.is_empty() { return }
     tx.wish(.Copy { text: repo.notes_message(notes, s.title) { path => fence_of(path) } })
@@ -277,7 +279,7 @@ pub fn Window.copy_notes(mut s: Window, mut tx: Tx) needs { Machine } {
 pub fn Window.send_notes(mut s: Window, mut tx: Tx) needs { Machine } {
     s.keep_note()
     if s.review.draft is .Some(_) { return }
-    let _ = s.reread_notes()
+    if !s.reread_notes(true) { return }
     let notes = repo.notes_to_copy(s.review.notes)
     if notes.is_empty() { return }
     let text = repo.notes_message(notes, s.title) { path => fence_of(path) }
@@ -286,7 +288,7 @@ pub fn Window.send_notes(mut s: Window, mut tx: Tx) needs { Machine } {
 
 /// Marks the notes as passed on, once the host has sent them.
 pub fn Window.notes_sent(mut s: Window, passed: [repo.Note]) needs { Machine } {
-    let _ = s.reread_notes()
+    if !s.reread_notes(true) { return }
     if repo.mark_passed(mut s.review.notes, passed) { s.notes_changed() }
 }
 
@@ -347,8 +349,8 @@ pub fn Window.note_press(mut s: Window, what: NotePress, mut tx: Tx) needs { Mac
             s.review.draft = .Some(Drafted.new(n, n.text))
             tx.wish(.Focus { on: .Note })
         }
-        .Remove { id } => { let _ = s.reread_notes(); s.review.notes.retain { n => n.id != id }; s.notes_changed() }
-        .RemoveCopied => { let _ = s.reread_notes(); s.review.notes.retain { n => !n.copied }; s.notes_changed() }
+        .Remove { id } => { if !s.reread_notes(true) { return }; s.review.notes.retain { n => n.id != id }; s.notes_changed() }
+        .RemoveCopied => { if !s.reread_notes(true) { return }; s.review.notes.retain { n => !n.copied }; s.notes_changed() }
         .Copy => s.copy_notes(mut tx)
         .Send => s.send_notes(mut tx)
     }
@@ -451,7 +453,7 @@ pub fn Window.place_notes(mut s: Window, w: f32) {
             d.w = s.card_w(file, d.note.old, w) - 36.0
             if d.field.page.ruler.host() != host { d.field.page.ruler.follow(host) }
             d.field.fit(d.w)
-            out.push(diffs.Note { file: file.to_u32(), at: diffs.LineRef { side: note_side(d.note.old), line: d.note.lines.b }, h: 16.0 + 20.0 + 16.0 + d.field.height() + 32.0, id: DRAFT })
+            out.push(diffs.Note { file: file.to_u32(), at: diffs.LineRef { side: note_side(d.note.old), line: d.note.lines.b }, h: 16.0 + 20.0 + 16.0 + d.field.height() + 32.0, id: d.note.id })
         }
         s.review.draft = .Some(d)
     }
@@ -470,8 +472,7 @@ pub fn Window.draw_note(s: Window, mut v: ui.View<What>, id: u64, caret: bool) {
     let style = v.style(ui.Style { pad: ui.Insets.xy(16.0, 8.0) })
     v.row("note", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
         let look = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 8.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), pad: ui.Insets.all(10.0) })
-        if id == DRAFT {
-            let .Some(d) = s.review.draft else { return }
+        if s.review.draft is .Some(d) && id == d.note.id {
             let w = d.w + 36.0
             v.col("card", ui.Box { w: .Fixed(w), h: .Fill, gap: 8.0, style: look }) { mut v => draw_draft(d, mut v, w - 20.0, caret) }
             return

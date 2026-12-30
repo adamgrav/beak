@@ -143,19 +143,28 @@ pub fn move_notes(mut notes: Vec<Note>, old: str, new: str) -> bool {
     any
 }
 
+/// A timestamp need not be unique, even for notes in the same window.
+pub fn note_id(notes: Vec<Note>, start: u64) -> u64 {
+    let id = start
+    while notes.any({ n => n.id == id }) { id = std.u64.wrapping_add(id, 1) }
+    id
+}
+
 /// Puts `note` with this `text` among `notes`, or changes the one that it was before. Without a text,
 /// a new one is dropped and one that is there stays as it is.
 pub fn keep_note(mut notes: Vec<Note>, note: Note, text: str) {
     let text = text.trim()
     if text.is_empty() { return }
-    if notes.find_index({ n => n.id == note.id }) is .Some(i) {
-        if notes[i].text != text {
+    if notes.find_index({ n => n.id == note.id }) is .Some(i) && (!note.text.is_empty() || notes[i] == note) {
+        if notes[i].text == text || note.text.trim() == text { return }
+        if notes[i].text == note.text {
             notes[i].text = text
             notes[i].copied = false
+            return
         }
-        return
+        // Another window changed this note too. Keep each version.
     }
-    notes.push(Note { text, ..note.clone() })
+    notes.push(Note { id: note_id(notes, note.id), text, ..note.clone() })
     notes.sort_by { a, b =>
         let by_path = a.path.cmp(b.path)
         let by_first = a.lines.a.cmp(b.lines.a)
@@ -251,7 +260,22 @@ pub fn read_notes(file: str) -> Vec<Note> needs { std.sys.Fs } fails { Fault } {
         std.sys.IoError { path, kind } => fail Fault.io(std.sys.IoError { path, kind })
         std.Malformed { .. } => fail Fault.new("it is not UTF-8 text")
     }
-    std.json.decode<Vec<Note>>(text) ?? fail Fault.new("the notes make no sense")
+    let notes = std.json.decode<Vec<Note>>(text) ?? fail Fault.new("the notes make no sense")
+    // Legacy files may have several missing ids. Keep each first occurrence,
+    // assigning the rest unused ids in file order on both platforms.
+    let used: std.Set<u64> = std.Set.new()
+    for n in notes { let _ = used.insert(n.id) }
+    if used.len() != notes.len() {
+        let seen: std.Set<u64> = std.Set.new()
+        let next: u64 = 1
+        for n in mut notes {
+            if seen.insert(n.id) { continue }
+            while used.contains(next) { next += 1 }
+            n.id = next
+            next += 1
+        }
+    }
+    notes
 }
 
 /// Keeps `notes` in `file`, which goes when there are none.

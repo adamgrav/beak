@@ -133,7 +133,7 @@ test "review placement matches staged keys, drafts and widths" {
         s.fit_diff()
         assert s.review.cards.len() == 3
         assert !s.review.cards.any { c => c.id == 10 }
-        assert !index_has_note(s, 0, 10) && index_has_note(s, 0, 0)
+        assert index_has_note(s, 0, 10) && !index_has_note(s, 0, 0)
         assert s.review.card_by_id.get_cloned(10) is .None && s.review.card_by_id.get_cloned(11) == .Some(0)
         let draft_w = if s.review.draft is .Some(d) { d.w } else { 0.0 }
         assert draft_w > 0.0 && draft_w == s.pane_w(s.in_diff()) / 2.0 - kit.BAR_W - 32.0 - 36.0
@@ -197,5 +197,40 @@ test "a long review follows first staged and unstaged instances as paths move" {
         s.fit_diff()
         assert s.review.cards[0].id == 100 && s.review.cards[24].id == 1
         assert index_has_note(s, 24, 100)
+    }
+}
+
+priv fn draw_old_card(s: Window, mut v: ui.View<What>) { s.draw_note(mut v, 0, false) }
+
+test "legacy note id zero renders its card even with a draft open" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = index_window([index_change("a", false, "was", "a")], DiffTab.all(.None))
+        s.review.notes = [index_note(0, "a", 1, "legacy")]
+        s.review.draft = .Some(Drafted.new(index_note(10, "a", 1, ""), "typing"))
+        s.fit_diff()
+        let scene = ui.Scene.open<What>(1024u64, 900.0, 200.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_old_card)
+        let head = ui.key("note").child("card").child("head")
+        assert ui.Scene.rect_of(scene, head.child("edit")) is .Some(_)
+        assert index_has_note(s, 0, 0) && index_has_note(s, 0, 10)
+    }
+}
+
+test "removing a review note stops on a failed read" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("review-read", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = index_window([index_change("a", false, "was", "a")], DiffTab.all(.None))
+        s.dirs.state = .Some(root.clone())
+        let file = repo.notes_file(root, s.edits.root)
+        s.review.notes = [index_note(10, "a", 1, "legacy")]
+        repo.write_notes(file, s.review.notes)?
+        std.sys.Fs.write_atomic(file, "[broken")?
+        let tx = Tx {}
+        s.note_press(.Remove { id: 10 }, mut tx)
+        assert std.sys.Fs.read_text(file)? == "[broken"
+        assert s.review.notes.len() == 1 && s.edits.ask is .Some(.Notice { .. })
     }
 }
