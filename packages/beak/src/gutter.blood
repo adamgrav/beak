@@ -60,9 +60,34 @@ priv fn within_lines(old: str, new: editor.Text, from: u64, to: u64, b: u64) -> 
     let last = new.line_of(to) + 1
     let end = if last < new.lines() { new.line_start(last) } else { new.len() }
     let old_end = std.num.min(std.text.find_byte_in(old, b, old.len, '\n') + 1, old.len)
-    let d = diffs.diff(.Some(""), .Some(""), old[start..old_end].clone(), new.slice(start, end))
+    let before: view str = old[start..old_end]
+    if single_mark(before, new, above, start, end) is .Some(marks) { return marks }
+    let blocks = diffs.changed_blocks(before.to_owned(), new.slice(start, end))
     let more = above.to_u32()
-    [diffs.Block { old: b.old + more, old_to: b.old_to + more, new: b.new + more, new_to: b.new_to + more } for b in d.blocks()]
+    [diffs.Block { old: b.old + more, old_to: b.old_to + more, new: b.new + more, new_to: b.new_to + more } for b in blocks]
+}
+
+/// A paste into one line is one block if that line cannot occur in the
+/// replacement. Pieces contain whole lines, so a line without its break
+/// cannot straddle two pieces. Let the usual matcher resolve any ambiguity.
+priv fn single_mark(old: str, new: editor.Text, above: u64, from: u64, to: u64) -> Option<Vec<diffs.Block>> {
+    if old.is_empty() && from == to { return .Some([]) }
+    let count = if old.ends_with("\n") { old.len - 1 } else { old.len }
+    let line: view str = old[..count]
+    if line.contains("\n") || line.ends_with("\r") || (count == 0 && !old.is_empty()) { return .None }
+    if old.contains("\u{0}") { return .Some([]) }
+    for i in new.stretch_of(from)..new.stretches() {
+        let start = new.stretch_start(i)
+        if start >= to { break }
+        let piece = new.stretch(i)
+        let part: view str = piece[from.saturating_sub(start)..std.num.min(piece.len, to - start)]
+        if part.contains("\u{0}") { return .Some([]) }
+        if count > 0 && part.contains(line) { return .None }
+    }
+    let first = above.to_u32()
+    let last = new.line_of(to).to_u32()
+    if to > from && new.byte(to - 1) != .Some('\n') { last += 1 }
+    .Some([diffs.Block { old: first, old_to: if old.is_empty() { first } else { first + 1 }, new: first, new_to: last }])
 }
 
 /// The lines that a block is marked at, the last included: the one above, where lines are gone.
