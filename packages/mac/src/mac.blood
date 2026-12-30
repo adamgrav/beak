@@ -45,6 +45,7 @@ pub extern service Mac {
     priv fn send1(object: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
     priv fn send2(object: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
     priv fn send3(object: u64, sel: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend";
+    priv fn send4(object: u64, sel: u64, a: u64, b: u64, c: u64, d: u64) -> u64 = "objc_msgSend";
     priv fn next_event(object: u64, sel: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 = "objc_msgSend";
     priv fn send_text(object: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
     priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
@@ -589,8 +590,11 @@ priv fn target() -> u64 needs { Mac } {
     one
 }
 
-priv fn add(menu: u64, title: str, action: u64, to: u64, key: str, mods: u64) -> u64 needs { Mac } {
-    let item = Mac.send3(menu, Mac.selector(c"addItemWithTitle:action:keyEquivalent:"), native(title), action, native(key))
+priv fn add(menu: u64, title: str, action: u64, to: u64, key: str, mods: u64, at: Option<u64> = .None) -> u64 needs { Mac } {
+    let item = match at {
+        .Some(i) => Mac.send4(menu, Mac.selector(c"insertItemWithTitle:action:keyEquivalent:atIndex:"), native(title), action, native(key), i)
+        .None => Mac.send3(menu, Mac.selector(c"addItemWithTitle:action:keyEquivalent:"), native(title), action, native(key))
+    }
     if !key.is_empty() { let _ = Mac.send1(item, Mac.selector(c"setKeyEquivalentModifierMask:"), mask(mods)) }
     if to != 0 { let _ = Mac.send1(item, Mac.selector(c"setTarget:"), to) }
     item
@@ -600,10 +604,17 @@ priv fn line(menu: u64) needs { Mac } { let _ = Mac.send1(menu, Mac.selector(c"a
 
 priv fn fill(menu: u64, items: [Item], of: str) needs { Mac } {
     let _ = Mac.send1(menu, Mac.selector(c"setAutoenablesItems:"), 0)
+    // Keep the system's Dictation and Emoji items below the editor commands.
+    let at: Option<u64> = .None
+    if of == "Edit" {
+        let all = Mac.send2(menu, Mac.selector(c"indexOfItemWithTarget:andAction:"), 0, Mac.selector(c"selectAll:"))
+        if all < Mac.send(menu, Mac.selector(c"numberOfItems")) { at = .Some(all + 1) }
+    }
     for i in items {
         if i.menu != of { continue }
         if i.title.is_empty() { line(menu); continue }
-        let item = add(menu, i.title, Mac.selector(c"beakPick:"), target(), i.key, i.mods)
+        let item = add(menu, i.title, Mac.selector(c"beakPick:"), target(), i.key, i.mods, at)
+        if at is .Some(pos) { at = .Some(pos + 1) }
         let _ = Mac.send1(item, Mac.selector(c"setTag:"), i.id.to_u64())
         if !i.enabled {
             // AppKit validates the application menu again as it opens.
@@ -619,11 +630,29 @@ priv fn new_menu(title: str) -> u64 needs { Mac } {
     Mac.send(menu, Mac.selector(c"autorelease"))
 }
 
-priv fn hang(bar: u64, menu: u64) needs { Mac } {
+priv fn hang(bar: u64, menu: u64, at: u64) needs { Mac } {
     let holder = Mac.send(Mac.find_class(c"NSMenuItem"), Mac.selector(c"new"))
     let _ = Mac.send1(holder, Mac.selector(c"setSubmenu:"), menu)
-    let _ = Mac.send1(bar, Mac.selector(c"addItem:"), holder)
+    let _ = Mac.send2(bar, Mac.selector(c"insertItem:atIndex:"), holder, at)
     Mac.release(holder)
+}
+
+/// Leave Edit in place. The shell uses the identity of this menu to route
+/// remapped shortcuts. Detaching it makes AppKit add its own items twice.
+priv fn keep_edit(bar: u64, windows: u64) -> u64 needs { Mac } {
+    let i = Mac.send(bar, Mac.selector(c"numberOfItems"))
+    let edit = 0u64
+    while i > 1 {
+        i -= 1
+        let item = Mac.send1(bar, Mac.selector(c"itemAtIndex:"), i)
+        let menu = Mac.send(item, Mac.selector(c"submenu"))
+        if menu == windows { continue }
+        let undo = Mac.send2(menu, Mac.selector(c"indexOfItemWithTarget:andAction:"), 0, Mac.selector(c"undo:"))
+        if undo < Mac.send(menu, Mac.selector(c"numberOfItems")) { edit = menu } else {
+            let _ = Mac.send1(bar, Mac.selector(c"removeItemAtIndex:"), i)
+        }
+    }
+    edit
 }
 
 /// Puts the app's menu, those called `titles` and the one for windows, which comes before Help, in
@@ -631,7 +660,7 @@ priv fn hang(bar: u64, menu: u64) needs { Mac } {
 pub fn menu_bar(name: str, titles: [str], items: [Item]) needs { Mac } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
-    let bar = new_menu("")
+    let bar = Mac.send(app(), Mac.selector(c"mainMenu"))
     let app_menu = new_menu(name)
     let _ = add(app_menu, "About ${name}", Mac.selector(c"orderFrontStandardAboutPanel:"), 0, "", 0)
     fill(app_menu, items, "")
@@ -647,26 +676,42 @@ pub fn menu_bar(name: str, titles: [str], items: [Item]) needs { Mac } {
     let _ = add(app_menu, "Show All", Mac.selector(c"unhideAllApplications:"), 0, "", 0)
     line(app_menu)
     let _ = add(app_menu, "Quit ${name}", Mac.selector(c"terminate:"), 0, "q", CMD)
-    hang(bar, app_menu)
+    let first = Mac.send1(bar, Mac.selector(c"itemAtIndex:"), 0)
+    let _ = Mac.send1(first, Mac.selector(c"setSubmenu:"), app_menu)
+    // Only the app menu changes after startup.
+    let key = Mac.selector(c"beakMenus")
+    if Mac.associated(bar, key) != 0 { return }
+    Mac.associate(bar, key, 1, 0)
+    let windows = Mac.send(app(), Mac.selector(c"windowsMenu"))
+    let edit = keep_edit(bar, windows)
+    finish_windows(windows)
+    let at = 1u64
     for title in titles {
-        if title == "Help" { hang(bar, windows_menu()) }
-        let menu = new_menu(title)
+        if title == "Help" { at += 1 } // Window goes before Help.
+        let existing = title == "Edit" && edit != 0
+        let menu = if existing { edit } else { new_menu(title) }
         fill(menu, items, title)
-        hang(bar, menu)
+        if existing {
+            let _ = Mac.send1(menu, Mac.selector(c"setAutoenablesItems:"), 1)
+        } else { hang(bar, menu, at) }
         if title == "Help" { let _ = Mac.send1(app(), Mac.selector(c"setHelpMenu:"), menu) }
+        at += 1
     }
-    let _ = Mac.send1(app(), Mac.selector(c"setMainMenu:"), bar)
 }
 
-priv fn windows_menu() -> u64 needs { Mac } {
-    let menu = new_menu("Window")
-    let _ = add(menu, "Minimize", Mac.selector(c"performMiniaturize:"), 0, "m", CMD)
-    let _ = add(menu, "Zoom", Mac.selector(c"performZoom:"), 0, "", 0)
-    let _ = add(menu, "Enter Full Screen", Mac.selector(c"toggleFullScreen:"), 0, "f", CMD | CTRL)
-    line(menu)
-    let _ = add(menu, "Bring All to Front", Mac.selector(c"arrangeInFront:"), 0, "", 0)
-    let _ = Mac.send1(app(), Mac.selector(c"setWindowsMenu:"), menu)
-    menu
+priv fn finish_windows(menu: u64) needs { Mac } {
+    // The shell installed Close and AppKit supplied its alternate, Close
+    // All. Release Command-W to Beak's own Close Tab.
+    let at = Mac.send2(menu, Mac.selector(c"indexOfItemWithTarget:andAction:"), 0, Mac.selector(c"performClose:"))
+    if at < Mac.send(menu, Mac.selector(c"numberOfItems")) {
+        let close = Mac.send1(menu, Mac.selector(c"itemAtIndex:"), at)
+        let _ = Mac.send1(close, Mac.selector(c"setKeyEquivalent:"), native(""))
+    }
+    let all = Mac.send2(menu, Mac.selector(c"indexOfItemWithTarget:andAction:"), 0, Mac.selector(c"arrangeInFront:"))
+    if all >= Mac.send(menu, Mac.selector(c"numberOfItems")) {
+        line(menu)
+        let _ = add(menu, "Bring All to Front", Mac.selector(c"arrangeInFront:"), 0, "", 0)
+    }
 }
 
 /// Shows a menu at the pointer, and returns once it is closed. What was chosen comes as an event.
