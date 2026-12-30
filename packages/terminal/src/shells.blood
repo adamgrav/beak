@@ -132,8 +132,8 @@ pub fn Shells.follow(mut s: Shells, windows: Vec<u32>) needs { repo.WakePipe } {
 }
 
 /// The programs that shells wait for, in all windows.
-pub fn Shells.running(s: Shells) -> Vec<str> needs { std.sys.Process } {
-    programs(s.all.map { h => h.process })
+pub fn Shells.running(s: Shells) -> Vec<str> needs { JobControl } {
+    s.programs(.None, .None)
 }
 
 /// A quit passes through the windows one by one. Remember the answer for
@@ -144,15 +144,43 @@ pub fn Shells.agree(mut s: Shells, win: Option<u32>, now: u64) {
     }
 }
 
-pub fn Shells.to_end(s: Shells, win: Option<u32>, now: u64) -> Vec<str> needs { std.sys.Process } {
-    let ids: Vec<u32> = []
-    for h in s.all {
-        if h.agreed_until <= now && (win is .None || win == .Some(h.win)) { ids.push(h.process) }
-    }
-    programs(ids)
+pub fn Shells.to_end(s: Shells, win: Option<u32>, now: u64) -> Vec<str> needs { JobControl } {
+    s.programs(win, .Some(now))
 }
 
-priv fn programs(shells: Vec<u32>) -> Vec<str> needs { std.sys.Process } {
-    if shells.is_empty() { return [] }
-    match printed("/bin/ps", ["-axo", "pid=,pgid=,tpgid=,comm="]) { .Some(listed) => in_front(listed, shells), .None => [] }
+priv fn Shells.programs(s: Shells, win: Option<u32>, now: Option<u64>) -> Vec<str> needs { JobControl } {
+    let names: Vec<str> = []
+    for h in s.all {
+        if win is .Some(w) && w != h.win { continue }
+        if now is .Some(t) && t < h.agreed_until { continue }
+        if h.foreground(true) is .Some(name) { names.push(name) }
+    }
+    names
+}
+
+/// Ask only about this terminal's foreground job. Pty.spawn makes the shell
+/// the session leader. A shell prompt, even one accepting bracketed pastes,
+/// is never a review destination.
+priv fn Held.foreground(h: Held, for_quit: bool) -> Option<str> needs { JobControl } {
+    h.wire.with_mutex { mut w =>
+        if w.dropped || w.ended || w.master < 0 { return .None }
+        let front = JobControl.group(w.master)
+        let shell = h.process.to_i32()
+        if front <= 1 || front == shell { return .None }
+        let name = job_name(shell, front)
+        if front != JobControl.group(w.master) { return .None }
+        // A pipeline may outlive its leader. Still ask before ending it,
+        // but do not offer it as a place to send text.
+        if for_quit && name.is_none() { .Some("a program") } else { name }
+    }
+}
+
+/// The terminals of the window `win` that have a program in front, by tab and name.
+pub fn Panel.running(p: Panel, win: u32, shells: Shells) -> Vec<(u64, str)> needs { JobControl } {
+    let out: Vec<(u64, str)> = []
+    for h in shells.all {
+        if h.win != win || !p.list.any({ t => t.id == h.id }) { continue }
+        if h.foreground(false) is .Some(name) { out.push((h.id, name)) }
+    }
+    out
 }

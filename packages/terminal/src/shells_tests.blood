@@ -1,7 +1,7 @@
 namespace terminal.tests
 
 /// All that real shells need, and what the app gives them.
-priv bundle Real = { terminal.Office, std.sys.Clock, std.sys.Process }
+priv bundle Real = { terminal.Office, terminal.JobControl, std.sys.Clock, std.sys.Process }
 
 const SECOND: u64 = 1000000000
 
@@ -66,7 +66,7 @@ fn staged(program: str, play: |mut terminal.Shells, mut terminal.Panel| -> () fr
 fn joined(p: terminal.Panel) -> str { p.text().replace("\n", "").replace(" ", "") }
 
 test "runs a shell and hangs up on it" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -98,7 +98,7 @@ fn check(seen: Vec<bool>, steps: u64) needs { std.test.Asserts } {
 }
 
 test "a terminal goes when its shell ends" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -118,7 +118,7 @@ test "a terminal goes when its shell ends" {
 }
 
 test "a shell that can't be started" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
         let seen: Vec<bool> = []
         staged("/nowhere/sh") { mut s, mut p =>
             let rest = s.carry(1, mut p, "/")
@@ -130,7 +130,7 @@ test "a shell that can't be started" {
 }
 
 test "a program that does not read holds up nobody" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -154,7 +154,7 @@ test "a program that does not read holds up nobody" {
 }
 
 test "all output arrives, even when nobody looks for a while" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -167,9 +167,36 @@ test "all output arrives, even when nobody looks for a while" {
     }
 }
 
-test "the programs in front" {
-    let listed = "  10  10  12 -zsh\n  12  12  12 /usr/bin/vim\n 20 20 20 /bin/sh\n 30 30 31 fish\n 31 31 31 -weird name\nbroken\n"
-    assert terminal.in_front(listed, [10, 20, 30, 40]) == ["vim", "weird name"]
+test "only a live foreground job in this tab is a review destination" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+        let seen: Vec<bool> = []
+        staged("/bin/sh") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            let first = p.typing() ?? 0
+            p.send("sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { p, s => p.running(1, s) == [(first, "sleep")] })
+            s.agree(.Some(1), SECOND)
+            seen.push(s.to_end(.None, 2 * SECOND).is_empty() && s.to_end(.None, 22 * SECOND) == ["sleep"])
+            p.add()
+            let second = p.typing() ?? 0
+            seen.push(second != first && first != 0 && second != 0)
+            p.send("sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { p, s =>
+                p.running(1, s) == [(first, "sleep"), (second, "sleep")] && p.running(2, s).is_empty()
+            })
+            // Agreement for the first job cannot cover a later terminal.
+            seen.push(s.to_end(.Some(1), 2 * SECOND) == ["sleep"] && s.to_end(.Some(2), 2 * SECOND).is_empty())
+            p.send("\x03")
+            seen.push(until(mut s, mut p, mut rest) { p, s => p.running(1, s) == [(first, "sleep")] })
+            p.close(0)
+            seen.push(until(mut s, mut p, mut rest) { p, s => p.typing() == .Some(second) && p.running(1, s).is_empty() && s.running().is_empty() })
+            p.add()
+            let last = p.typing() ?? 0
+            p.send("sleep 60\r")
+            seen.push(until(mut s, mut p, mut rest) { p, s => last != first && p.running(1, s) == [(last, "sleep")] })
+        }?
+        check(seen, 8)
+    }
 }
 
 test "the variables of a shell" {

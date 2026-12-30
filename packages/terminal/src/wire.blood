@@ -12,6 +12,8 @@ priv const GULP: u64 = 64 * 1024
 
 /// What a shell and its window have for each other.
 struct Wire {
+    /// Borrowed from the owning port. Read only while holding this lock.
+    master: i32 = -1
     /// Written by the program.
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     /// There is no more to come.
@@ -153,6 +155,7 @@ priv fn refuse(fresh: std.sync.Channel<Fresh>, bells: Bells) needs { Office } {
 priv fn port_of(move one: Fresh, token: u64) -> Port needs { std.os.Libc } {
     let Fresh { shell, wire } = move one
     let fd = shell.wait_handle().as_raw_fd() ?? -1
+    wire.with_mutex { mut w => w.master = fd }
     // One program that doesn't read must not hold up the others.
     let _ = try std.os.Libc.fcntl(fd, F_SETFL, O_NONBLOCK)
     Port { token, fd, shell, wire, unsent: std.bytes.Bytes.new(), sent: 0, reads: true, writes: false, over: false }
@@ -167,6 +170,8 @@ priv fn hang_up_next(over: std.sync.Channel<Port>) needs { pty.PtySys, std.os.Li
 
 priv fn hang_up(move l: Port) needs { pty.PtySys, std.os.Libc } {
     let Port { shell, wire, .. } = move l
+    // Clear the borrowed descriptor before it can be reused by another terminal.
+    wire.with_mutex { mut w => w.master = -1 }
     Shared.release_mutex(move wire)
     let _ = shell.close()
 }
