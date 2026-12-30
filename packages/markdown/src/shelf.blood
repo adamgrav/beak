@@ -51,6 +51,10 @@ pub struct Shelf {
     items: Vec<Item> = []
     names: Map<u64, u64> = Map.new()
     clock: u64 = 0
+    /// The current preview borrows one uploaded image. Coalesce any
+    /// replacements until it closes, without copying the texture.
+    preview: Option<u64> = .None
+    changed_behind: bool = false
     highlighter: highlights.Highlighter = highlights.Highlighter.new()
     tints: Map<u64, u64> = Map.new()
     colours: Vec<Vec<kit.Tint>> = []
@@ -134,9 +138,30 @@ pub fn Shelf.want(mut s: Shelf, move want: Want) -> u64 {
     i
 }
 
+/// Keep exactly the picture the user opened, even if a replacement is on its way.
+pub fn Shelf.hold(mut s: Shelf, i: u64) {
+    s.unhold()
+    if s.items[i].old is .Some((id, bytes)) {
+        s.items[i].old = .None
+        s.items[i].state = .Hung { id, bytes }
+        s.items[i].revision += 1
+        s.changed_behind = true
+    }
+    if s.items[i].state is .Hung { .. } { s.preview = .Some(i) }
+}
+
+pub fn Shelf.unhold(mut s: Shelf) {
+    let .Some(i) = std.mem.take(mut s.preview) else { return }
+    if std.mem.take(mut s.changed_behind) { s.again(i) }
+}
+
 /// Has a picture made once more. The old one shows until then.
 priv fn Shelf.again(mut s: Shelf, i: u64) {
     s.items[i].revision += 1
+    if s.preview == .Some(i) {
+        s.changed_behind = true
+        return
+    }
     if s.items[i].state is .Hung { id, bytes } { s.items[i].old = .Some((id, bytes)) }
     s.items[i].over = .None
     s.items[i].state = .Wanted
@@ -236,7 +261,7 @@ pub fn Shelf.check(mut s: Shelf, stamp: |str| -> u64) {
 priv fn Shelf.oldest(s: Shelf) -> Option<u64> {
     let oldest: Option<u64> = .None
     for i in 0..s.items.len() {
-        if s.items[i].used + 1 >= s.clock || !(s.items[i].state is .Hung { .. }) { continue }
+        if s.preview == .Some(i) || s.items[i].used + 1 >= s.clock || !(s.items[i].state is .Hung { .. }) { continue }
         if oldest is .Some(j) && s.items[j].used <= s.items[i].used { continue }
         oldest = .Some(i)
     }
@@ -320,6 +345,8 @@ pub fn Shelf.retire(mut s: Shelf, mut ids: Vec<ui.ImageId>) {
 
 /// Forgets what the window had, which is closed.
 pub fn Shelf.fall(mut s: Shelf) {
+    s.preview = .None
+    s.changed_behind = false
     for i in 0..s.items.len() {
         s.items[i].old = .None
         s.items[i].over = .None

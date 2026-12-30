@@ -279,3 +279,36 @@ test "two folder changes between frames retire both shelves and retain the windo
         r.close()
     }
 }
+
+test "the enlarged picture stays as opened until the backdrop closes" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let root = folder("picture-snapshot", ["sample.svg"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let r: kit.Rig<HoverProbe, u64> = kit.Rig.open(HoverProbe {}, 32.0, 32.0)
+        r.turn()
+        let at = s.shelf.want(.File { path: "sample.svg" })
+        s.shelf.put(at, .Ok(hover_tile(0)))
+        let _ = r.run.with_window(1) { mut window => let _ = s.hang_pictures(mut window) }
+        let shown = s.shelf.image(at)
+        assert shown is .Some(_)
+        s.check_pictures()
+        s.enlarge(at, mut tx)
+        std.sys.Fs.remove("$root/sample.svg")?
+        s.refresh()
+        s.fit()
+        assert s.shelf.image(at) == shown
+        assert s.shelf.wanted().is_empty()
+        std.sys.Fs.write_atomic("$root/sample.svg", "<svg/>")?
+        s.check_pictures()
+        assert s.shelf.wanted().is_empty()
+        s.leave_enlarged(mut tx)
+        assert s.shelf.wanted().len() == 1 && s.shelf.wanted()[0] == at
+        s.shelf.put(at, .Err("changed"))
+        let _ = r.run.with_window(1) { mut window => let _ = s.hang_pictures(mut window) }
+        assert s.shelf.image(at) is .None
+        assert s.shelf.see(at) is .Bad { why } && why == "changed"
+        r.close()
+    }
+}
