@@ -98,6 +98,9 @@ priv fn finish_move(dir: str) -> bool needs { std.sys.Fs } {
 /// be written, even if a newer edit, close or transfer arrives in between.
 priv struct Journal {
     written: Map<str, Kept> = Map.new()
+    // Canonical JSON of the previous disk text of one large window.
+    disk_file: str = ""
+    encoded_disk: str = ""
     dir: str = ""
     pending: Vec<MovedWindow> = []
 }
@@ -115,6 +118,8 @@ fn Journal.flush(mut j: Journal) -> bool needs { std.sys.Fs } {
 }
 
 fn Journal.together(mut j: Journal, move dir: str, move changes: Vec<MovedWindow>) -> bool needs { std.sys.Fs } {
+    j.disk_file = ""
+    j.encoded_disk = ""
     j.dir = dir
     changes.drain_with { move w =>
         let _ = j.written.remove(w.file(j.dir))
@@ -131,8 +136,20 @@ fn Journal.put(mut j: Journal, move file: str, move kept: Kept, force: bool) -> 
         return j.flush()
     }
     if !force && j.written.get_view_str(file) is .Some(last) && last == kept { return true }
+    let cached = file == j.disk_file && !j.encoded_disk.is_empty()
+    let large = !force && !kept.is_empty() && large_window(kept)
+    let same = large && cached && j.written.get_view_str(file) is .Some(previous)
+        && previous.drafts.len() == 1 && previous.drafts[0].disk == kept.drafts[0].disk
     let _ = j.written.remove(file)
-    if (try store_kept(file, kept)) is .Err(_) { return false }
+    if large && (same || std.json.str_encoded_len(kept.drafts[0].disk) <= MAX_QUOTED) {
+        if !same { j.encoded_disk = std.json.encode(kept.drafts[0].disk) }
+        j.disk_file = ""
+        if (try reuse_disk(file, mut kept, j.encoded_disk)) is .Err(_) { j.encoded_disk = ""; return false }
+        j.disk_file = file.clone()
+    } else {
+        if cached { j.disk_file = ""; j.encoded_disk = "" }
+        if (try store_kept(file, kept)) is .Err(_) { return false }
+    }
     if !kept.is_empty() { j.written.insert(move file, move kept) }
     true
 }

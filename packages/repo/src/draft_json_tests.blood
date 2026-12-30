@@ -1,0 +1,123 @@
+namespace repo
+
+test "large window snapshots round trip ordinary JSON after small edits" {
+    let body = "φé🐳\r\nend of line \"disk\":[],\"text\":\" λ\\\n".repeat(14500)
+    let k = Kept { root: "/marks", message: ",\"disk\": ,\"text\":", drafts: [
+        KeptDraft { path: "🐳.md", disk: body.clone(), text: body.clone() }
+    ] }
+    let quoted = std.json.encode(body)
+    assert large_window(k)
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("window-body")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(temp.path(), "window-1.json")
+        for key in ["é", "x\r\n\n", "\u{0}\u{1}\u{7f}\u{85}\u{2028}", "🐦", "\"\\", "a".repeat(20000), ""] {
+            let middle = body.floor_char_boundary(body.len / 2)
+            for next in ["$key$body", "$body$key", "${body[..middle]}$key${body[middle..body.len]}", key.clone()] {
+                k.drafts[0].text = next.clone()
+                let expected = std.json.encode(k)
+                reuse_disk(path, mut k, quoted)?
+                let bytes = text_at(path)?
+                assert k.drafts[0].text == next && k.drafts[0].disk == body
+                assert expected == bytes
+                assert k == (std.json.decode<Kept>(bytes) ?? Kept {})
+            }
+        }
+        // A non-power-of-two stride varies block alignment and the side
+        // with fewer bytes. Leave both quoted and unquoted bytes in each.
+        for n in 1u64..50u64 {
+            let from = body.floor_char_boundary((n * 26903) % body.len)
+            let to = body.floor_char_boundary(std.num.min(body.len, from + (n * 4137) % 49157))
+            k.drafts[0].text = "${body[..from]}\u{1}⚘\"${body[to..body.len]}"
+            reuse_disk(path, mut k, quoted)?
+            assert text_at(path)? == std.json.encode(k)
+        }
+    }
+}
+
+priv layer FailBody: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > BLOCK { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "large window snapshots are atomic even after a header has been written" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("window-body")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let file = "$dir/window-1.json"
+        let j = Journal {}
+        let body = "a".repeat(BLOCK - 1)
+        body.push("🍏\n".repeat(115000))
+        let k = Kept { root: "/marks", used: 1, note: .Some(Writing { text: "Δ" }),
+            drafts: [KeptDraft { path: "x", disk: body.clone(), text: "$body!" }] }
+        let old = std.json.encode(k)
+        assert Journal.put(mut j, file.clone(), k.clone(), false)
+        assert text_at(file)? == old && !j.encoded_disk.is_empty()
+        k.drafts[0].text = "x$body"
+        provide { FailBody } {
+            assert !Journal.put(mut j, file.clone(), k.clone(), false)
+        }
+        assert text_at(file)? == old && j.encoded_disk.is_empty()
+        provide { PutWholeFailSync } {
+            assert !Journal.put(mut j, file.clone(), k.clone(), false)
+        }
+        provide { PutWholeFailClose } {
+            assert !Journal.put(mut j, file.clone(), k.clone(), false)
+        }
+        provide { PutWholeFailRename } {
+            assert !Journal.put(mut j, file.clone(), k.clone(), false)
+        }
+        assert text_at(file)? == old && std.sys.Fs.list(dir)?.len() == 1
+        assert Journal.put(mut j, file.clone(), k.clone(), false)
+        assert text_at(file)? == std.json.encode(k)
+        provide { PutWholeFailSync } {
+            assert Journal.put(mut j, file.clone(), k.clone(), false)
+            assert !Journal.put(mut j, file.clone(), k.clone(), true)
+        }
+        assert j.encoded_disk.is_empty()
+        assert Journal.put(mut j, file.clone(), k.clone(), true)
+        assert text_at(file)? == std.json.encode(k)
+    }
+}
+
+test "large window snapshots reuse only the exact disk text across transfers and other windows" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("window-switch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let j = Journal {}
+        let one = "$dir/window-1.json"
+        let two = "$dir/window-2.json"
+        let large = "🐦\"\\\r\n".repeat(70000)
+        let a = Kept { root: "/marks", drafts: [KeptDraft { path: "a", disk: large.clone(), text: " $large" }] }
+        let b = a.clone()
+        b.drafts[0].disk = "🐦\\\"\n\r".repeat(70000)
+        assert Journal.put(mut j, one.clone(), a.clone(), false)
+        assert Journal.put(mut j, one.clone(), b.clone(), false)
+        assert text_at(one)? == std.json.encode(b)
+        assert Journal.put(mut j, two.clone(), a.clone(), false)
+        b.used = 7
+        assert Journal.put(mut j, one.clone(), b.clone(), false)
+        assert text_at(two)? == std.json.encode(a)
+        assert text_at(one)? == std.json.encode(b)
+        assert Journal.together(mut j, dir.clone(), [
+            MovedWindow { number: 1, kept: a.clone() }, MovedWindow { number: 2, kept: b.clone() }
+        ])
+        assert j.encoded_disk.is_empty()
+        a.drafts[0].text = "$large🥞"
+        assert Journal.put(mut j, one.clone(), a.clone(), false)
+        assert text_at(one)? == std.json.encode(a)
+        assert text_at(two)? == std.json.encode(b)
+        a.aside.push(b.clone())
+        assert Journal.put(mut j, one.clone(), a.clone(), false)
+        assert j.encoded_disk.is_empty() && text_at(one)? == std.json.encode(a)
+        a.aside = []
+        a.drafts[0].disk = "\u{0}".repeat(1500000)
+        assert Journal.put(mut j, one.clone(), a.clone(), false)
+        assert j.encoded_disk.is_empty() && text_at(one)? == std.json.encode(a)
+    }
+}
