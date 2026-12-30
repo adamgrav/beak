@@ -1889,25 +1889,25 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 }
 
 - (void)unmarkText {
-    BORROW_SHELL(s, self.shellHandle);
-    if (!s) return;
-    uint64_t ts = shell_now_ns(s);
-    pthread_mutex_lock(&s->mu);
-    bool pushed = false;
-    bool had = s->ime_preedit.len > 0u;
-    ui_ime_buf_clear(&s->ime_preedit);
-    s->ime_key_repeat = false;
-    s->ime_key_mods = 0u;
-    s->ime_preedit_sel_start = 0u;
-    s->ime_preedit_sel_end = 0u;
-    inbox_drop_stale_preedit_locked(s);
-    if (had && !inbox_tail_is_preedit_clear_locked(s)) {
-        pushed = inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
+    // AppKit accepts pending input on unmarkText. It can immediately send
+    // insertText: with a second character for this very same keyDown:.
+    // Reuse the commit queue and its full-inbox handling for both. The
+    // explicit cancel paths clear ime_preedit before discarding the context.
+    NSString *marked = nil;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (!s) return;
+        pthread_mutex_lock(&s->mu);
+        if (s->ime_preedit.len > 0u) {
+            marked = [[NSString alloc] initWithBytes:ui_ime_buf_data(&s->ime_preedit)
+                                              length:s->ime_preedit.len
+                                            encoding:NSUTF8StringEncoding];
+        }
+        s->ime_key_repeat = false;
+        s->ime_key_mods = 0u;
+        pthread_mutex_unlock(&s->mu);
     }
-    bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
-    s->ime_handled_key = true;
-    pthread_mutex_unlock(&s->mu);
-    if (wake) post_wakeup_event();
+    if (marked.length) [self insertText:marked replacementRange:NSMakeRange(NSNotFound, 0)];
 }
 
 // Anchors both markedRange and selectedRange at cursor.sel_start and converts UTF-8 byte offsets
@@ -5742,7 +5742,7 @@ static bool async_wake_clear_inbox(uint64_t host) {
 }
 
 static bool async_wake_fire_and_wait(
-    uint64_t host, const char *label, void (^fire)(void), HostEvent *out
+    uint64_t host, const char *label, void (^fire)(void), HostEvent *out, HostEvent *next
 ) {
     if (!async_wake_reset()) return false;
     __block bool fired = false;
@@ -5765,12 +5765,13 @@ static bool async_wake_fire_and_wait(
         uint64_t rem_ms = (wait_ns + 999999uLL) / 1000000uLL;
         n = blood_ui_poll_live(host, rem_ms, evs, 8, NULL, 0);
     }
-    if (!fired || n != 1u || elapsed_ms >= 1000u) {
+    if (!fired || n != (next ? 2u : 1u) || elapsed_ms >= 1000u) {
         fprintf(stderr, "async_wakes failed: %s n=%llu fired=%d elapsed_ms=%llu\n",
                 label, (unsigned long long)n, fired ? 1 : 0, (unsigned long long)elapsed_ms);
         return false;
     }
     *out = evs[0];
+    if (next) *next = evs[1];
     return true;
 }
 
@@ -5828,7 +5829,7 @@ bool ui_shell_test_async_wakes(void) {
 
         if (async_wake_fire_and_wait(h, "setFrameSize", ^{
                 [view setFrameSize:NSMakeSize(320, 240)];
-            }, &ev)) {
+            }, &ev, NULL)) {
             if (!(ev.kind == 2u && ev.a == 320 * 16 && ev.b == 240 * 16)) {
                 fprintf(stderr, "async_wakes failed: setFrameSize kind=%u a=%d b=%d\n",
                         ev.kind, ev.a, ev.b);
@@ -5842,7 +5843,7 @@ bool ui_shell_test_async_wakes(void) {
                 [view setMarkedText:@"ka"
                       selectedRange:NSMakeRange(2, 0)
                    replacementRange:NSMakeRange(NSNotFound, 0)];
-            }, &ev)) {
+            }, &ev, NULL)) {
             if (!(ev.kind == UI_EV_PREEDIT && ev.mods == 2u)) {
                 fprintf(stderr, "async_wakes failed: setMarkedText kind=%u mods=%u\n",
                         ev.kind, ev.mods);
@@ -5852,10 +5853,15 @@ bool ui_shell_test_async_wakes(void) {
             ok = false;
         }
 
+        HostEvent commit = { 0 };
         if (ok && async_wake_fire_and_wait(h, "unmarkText", ^{
                 [view unmarkText];
-            }, &ev)) {
-            if (!(ev.kind == UI_EV_PREEDIT && ev.mods == 0u)) {
+            }, &ev, &commit)) {
+            uint8_t bytes[8] = { 0 };
+            uint64_t len = blood_ui_ime_commit(h, bytes, sizeof(bytes));
+            if (!(ev.kind == UI_EV_PREEDIT && ev.mods == 0u &&
+                  commit.kind == UI_EV_COMMIT && commit.mods == UI_COMMIT_COMPOSED &&
+                  commit.a == 2 && commit.b == 'k' && len == 2u && memcmp(bytes, "ka", 2) == 0)) {
                 fprintf(stderr, "async_wakes failed: unmarkText kind=%u mods=%u\n",
                         ev.kind, ev.mods);
                 ok = false;
@@ -5866,7 +5872,7 @@ bool ui_shell_test_async_wakes(void) {
 
         if (ok && async_wake_fire_and_wait(h, "insertText", ^{
                 [view insertText:@"hi" replacementRange:NSMakeRange(NSNotFound, 0)];
-            }, &ev)) {
+            }, &ev, NULL)) {
             if (!(ev.kind == UI_EV_COMMIT && ev.a == 2 && ev.b == 'h')) {
                 fprintf(stderr, "async_wakes failed: insertText kind=%u a=%d b=%d\n",
                         ev.kind, ev.a, ev.b);
@@ -6101,7 +6107,7 @@ bool ui_shell_test_icon_ready_wake(void) {
                 MacShell *ms = borrow_shell(h);
                 if (ms) on_icon_ready(ms);
                 end_shell_borrow(ms);
-            }, &ev)) {
+            }, &ev, NULL)) {
             if (!(ev.kind == 2u && ev.a == 300 * 16 + 8 && ev.b == 200 * 16 + 4)) {
                 fprintf(stderr, "icon_wake failed: on_icon_ready kind=%u a=%d b=%d\n",
                         ev.kind, ev.a, ev.b);
