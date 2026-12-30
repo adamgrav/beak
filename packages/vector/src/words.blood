@@ -72,6 +72,9 @@ priv fn Reading.add(mut r: Reading, text: str, style: Style, width: Option<f32>)
     while i < b.len {
         let c = b[i]
         let n = std.num.min(letter_size(c), b.len - i)
+        // Ordinary SVG text drops line endings. Preserved text keeps each
+        // tab and line ending as a space.
+        if !style.keep_space && (c == 10 || c == 13) { i += 1; continue }
         if is_space(c) {
             if !style.keep_space && (r.spaced || !r.begun) { i += 1; continue }
             r.spaced = true
@@ -102,16 +105,15 @@ priv fn Reading.put(mut r: Reading, letter: str, style: Style, width: Option<f32
     let (dx, dy): (f32, f32) = (0.0, 0.0)
     let moved = false
     if !r.places.is_empty() && !joins(letter) {
-        // The innermost element that has a place for this letter decides.
-        let (has_dx, has_dy) = (false, false)
+        // Inner coordinates override outer ones. Relative shifts add up.
         let i = r.places.len()
         while i > 0 {
             i -= 1
             let at = r.places[i].used
             if at < r.places[i].x.len() && x is .None { x = .Some(r.places[i].x[at]); moved = true }
             if at < r.places[i].y.len() && y is .None { y = .Some(r.places[i].y[at]); moved = true }
-            if at < r.places[i].dx.len() && !has_dx { dx = r.places[i].dx[at]; has_dx = true; moved = true }
-            if at < r.places[i].dy.len() && !has_dy { dy = r.places[i].dy[at]; has_dy = true; moved = true }
+            if at < r.places[i].dx.len() { dx += r.places[i].dx[at]; moved = true }
+            if at < r.places[i].dy.len() { dy += r.places[i].dy[at]; moved = true }
             r.places[i].used += 1
         }
     }
@@ -239,19 +241,19 @@ priv fn Maker.lay_text(
         y = s.doc.length(id, "y", view.h, style.size, 0.0) + style.size
     }
     // Words with a place of their own begin a piece that is anchored for itself.
-    let (piece, start): (u64, f32) = (0, x)
+    let (piece, advance): (u64, f32) = (0, 0.0)
     let how: Anchor = .Start
     let foreign = s.doc.node(id).tag is .ForeignObject
     for i in 0..r.words.len() {
         let w = r.words[i]
         if i == 0 || w.x is .Some(_) || w.y is .Some(_) {
-            anchor(mut out, piece, how, x - start)
+            anchor(mut out, piece, how, advance)
             if w.x is .Some(v) { x = v }
             if w.y is .Some(v) { y = v }
             piece = out.len()
             if foreign { how = .Start } else { how = w.style.anchor }
             // What it is moved by is not part of its width.
-            start = x + w.dx
+            advance = 0.0
         }
         x += w.dx
         y += w.dy
@@ -278,8 +280,9 @@ priv fn Maker.lay_text(
         }
         if (x + y + down).is_finite() { out.push(Laid { set: move set, style: w.style, x, y: y + down }) }
         x += size.width
+        advance += size.width
     }
-    anchor(mut out, piece, how, x - start)
+    anchor(mut out, piece, how, advance)
     out
 }
 

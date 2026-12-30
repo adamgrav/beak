@@ -181,7 +181,7 @@ priv fn Maker.read_filter(mut o: Maker, s: Source, id: u32, on: OpenLayer, mut e
         s.sheet.resolve(d, chain, mut o.matching, mut o.budget, mut o.props)?
         chain.truncate(chain.len() - 1)
         let linear = match o.props.get(.ColorInterpolationFilters) { .Some(v) => !is_srgb(d.of(v)), .None => light }
-        let .Some(work) = o.read_step(s, step, on, area, results, e.steps.len(), mut entries)? else { continue }
+        let .Some(work) = o.read_step(s, step, on, results, e.steps.len(), mut entries)? else { continue }
         if d.attr_span(step, .Svg, "result") is .Some(v) {
             let name = d.trim(v)
             if !name.is_empty() { results.push(Result { name, step: e.steps.len().to_u32() }) }
@@ -199,7 +199,7 @@ priv fn Maker.flood_color(o: Maker, d: Doc, current: u32) -> u32 {
 }
 
 priv fn Maker.read_step(
-    mut o: Maker, s: Source, id: u32, on: OpenLayer, area: Option<Bounds>, results: Vec<Result>, made: u64, mut entries: u64
+    mut o: Maker, s: Source, id: u32, on: OpenLayer, results: Vec<Result>, made: u64, mut entries: u64
 ) -> Option<Work> needs { CoreText } fails { Refused } {
     let d = s.doc
     let from = from_of(d, id, "in", results, made)
@@ -246,13 +246,13 @@ priv fn Maker.read_step(
             }
             .Some(.Merge(move all))
         }
-        "feImage" => .Some(.Draw(o.draw_for_step(s, id, on, area)?))
+        "feImage" => .Some(.Draw(o.draw_for_step(s, id, on)?))
         _ => .None
     }
 }
 
 /// The picture that an `feImage` brings in: an element of the file, or one that the file holds.
-priv fn Maker.draw_for_step(mut o: Maker, s: Source, id: u32, on: OpenLayer, area: Option<Bounds>) -> Steps needs { CoreText } fails { Refused } {
+priv fn Maker.draw_for_step(mut o: Maker, s: Source, id: u32, on: OpenLayer) -> Steps needs { CoreText } fails { Refused } {
     let d = s.doc
     let begun = o.begin_part()
     let set = Setting { at: on.at, view: on.view, style: Style { color: on.color }, above: Local {}, depth: 1 }
@@ -264,13 +264,8 @@ priv fn Maker.draw_for_step(mut o: Maker, s: Source, id: u32, on: OpenLayer, are
             o.leave()
         }
     } else if d.href(id) is .Some(url) {
-        let frame = area ?? Bounds { x0: 0.0, y0: 0.0, x1: on.view.w, y1: on.view.h }
-        let x = d.length(id, "x", on.view.w, on.size, frame.x0)
-        let y = d.length(id, "y", on.view.h, on.size, frame.y0)
-        let w = d.length(id, "width", on.view.w, on.size, frame.width())
-        let h = d.length(id, "height", on.view.h, on.size, frame.height())
-        let fit = match d.attr(id, "preserveAspectRatio") { .Some(p) => fit_of(p), .None => Fit {} }
-        if is_frame(x, y, w, h) { o.draw_held(s, d.of(url), set, x, y, Size { w, h }, fit)? }
+        // A filter source starts at its natural size in user space.
+        o.draw_held(s, d.of(url), set, 0.0, 0.0, Size { w: -1.0, h: -1.0 }, Fit {})?
     }
     o.end_part(begun)
 }
@@ -285,18 +280,20 @@ priv const GREEN: f32 = 0.715
 priv const BLUE: f32 = 0.072
 
 fn saturated(by: f32) -> [f32; 20] {
-    let rest = 1.0 - by
+    if !by.is_finite() { return same_colors() }
     [
-        RED * rest + by, GREEN * rest, BLUE * rest, 0.0, 0.0
-        RED * rest, GREEN * rest + by, BLUE * rest, 0.0, 0.0
-        RED * rest, GREEN * rest, BLUE * rest + by, 0.0, 0.0
+        RED + 0.787 * by, GREEN - GREEN * by, BLUE - BLUE * by, 0.0, 0.0
+        RED - RED * by, GREEN + 0.285 * by, BLUE - BLUE * by, 0.0, 0.0
+        RED - RED * by, GREEN - GREEN * by, BLUE + 0.928 * by, 0.0, 0.0
         0.0, 0.0, 0.0, 1.0, 0.0
     ]
 }
 
 /// Turns the hue by an angle in degrees.
 fn turned_hue(by: f32) -> [f32; 20] {
-    let (s, c) = std.f32.sin_cos(by * std.f32.PI / 180.0)
+    let rad = by * (std.f32.PI / 180.0)
+    let (s, c) = std.f32.sin_cos(rad)
+    if !rad.is_finite() || !s.is_finite() || !c.is_finite() { return same_colors() }
     [
         RED + c * 0.787 - s * RED, GREEN - c * GREEN - s * GREEN, BLUE - c * BLUE + s * 0.928, 0.0, 0.0
         RED - c * RED + s * 0.143, GREEN + c * 0.285 + s * 0.140, BLUE - c * BLUE - s * 0.283, 0.0, 0.0

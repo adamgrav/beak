@@ -1,0 +1,91 @@
+/// Filters as Rune's SVG renderer implements them: matrices, chains, inputs and operators.
+namespace vector.tests
+
+test "filter colour matrices guard non-finite factors and large hue angles" {
+    let identity: [f32; 20] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let s = vector.saturated(bad)
+        let h = vector.turned_hue(bad)
+        for i in 0u64..20u64 {
+            assert s[i] == identity[i]
+            assert h[i] == identity[i]
+        }
+    }
+    for v in vector.turned_hue(2.0e38) { assert v.is_finite() }
+}
+
+test "a filter skips unsupported primitives and blends its inputs in order" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<filter id="f" color-interpolation-filters="sRGB">
+            <feFlood flood-color="#00ff00" result="g"/>
+            <feTile in="g" result="ignored"/>
+            <feBlend in="g" in2="SourceGraphic" mode="normal"/>
+            <feTile/>
+        </filter>
+        <rect width="16" height="16" fill="#ff0000" filter="url(#f)"/>"##)
+        assert p.at(8, 8) == 0x00ff00ff
+    }
+}
+
+test "a filter merges named results over the source and ignores trailing steps" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<filter id="f" color-interpolation-filters="sRGB">
+            <feFlood flood-color="#0000ff" result="b"/>
+            <feMerge>
+                <feMergeNode in="SourceGraphic"/>
+                <feMergeNode in="b"/>
+            </feMerge>
+            <feTile/>
+        </filter>
+        <rect width="8" height="16" fill="#ff0000" filter="url(#f)"/>
+        <rect x="8" width="8" height="16" fill="#00ff00"/>"##)
+        assert p.at(4, 8) == 0x0000ffff
+        assert p.at(12, 8) == 0x00ff00ff
+    }
+}
+
+test "a filter dispatches composite operators and colour matrix types" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<filter id="sum" color-interpolation-filters="sRGB">
+            <feFlood flood-color="#00ff00" result="g"/>
+            <feComposite in="g" in2="SourceGraphic" operator="arithmetic" k1="0" k2="1" k3="0" k4="0"/>
+        </filter>
+        <filter id="out" color-interpolation-filters="sRGB">
+            <feFlood flood-color="#00ff00" result="g"/>
+            <feComposite in="g" in2="SourceGraphic" operator="out"/>
+        </filter>
+        <filter id="gray" color-interpolation-filters="sRGB">
+            <feColorMatrix type="saturate" values="0"/>
+        </filter>
+        <rect width="4" height="16" fill="#ff0000" filter="url(#sum)"/>
+        <rect x="4" width="4" height="16" fill="#ff0000" filter="url(#out)"/>
+        <rect x="8" width="4" height="16" fill="#ff0000" filter="url(#gray)"/>
+        <rect x="12" width="4" height="16" fill="#ff0000" filter="grayscale(1)"/>"##)
+        assert p.at(2, 8) == 0x00ff00ff
+        assert p.at(6, 8) == 0
+        assert p.at(10, 8) == 0x363636ff
+        assert p.at(14, 8) == 0x363636ff
+    }
+}
+
+test "a filter covers the pixels touched by fractional edges" {
+    provide { vector.CoreText } {
+        let p = drawn(64, r##"<filter id="f"><feFlood flood-color="blue" flood-opacity=".5"/></filter>
+            <rect x="11" y="11" width="39" height="34" fill="red" filter="url(#f)"/>"##)
+        assert p.at(7, 7) == 0x0000ff80
+        assert p.at(53, 48) == 0x0000ff80
+        assert p.at(53, 49) == 0
+    }
+}
+
+test "an embedded filter source starts at its natural size" {
+    provide { vector.CoreText } {
+        let inner = base64(whole(6, r##"<rect width="4" height="4" fill="lime"/>"##))
+        let p = drawn(16, "<filter id=\"f\"><feImage href=\"data:image/svg+xml;base64,$inner\"/></filter><rect width=\"16\" height=\"16\" filter=\"url(#f)\"/>")
+        assert p.at(3, 3) == 0x00ff00ff
+        assert p.at(4, 4) == 0
+    }
+}
