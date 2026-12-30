@@ -145,8 +145,11 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
     let any = false
     let begun = std.sys.Clock.now()
     for at in s.shelf.wanted() {
-        let revision = s.shelf.revision(at)
-        if s.ordered.any({ o => o == (at, revision) }) { continue }
+        // Resizing an open diagram can change its width once per frame.
+        // Leave just one job for that picture on the easel. The return
+        // wakes us to draw the latest version if the old one is stale.
+        if s.ordered.len() >= 2 * PAINTERS { break }
+        if s.ordered.any({ o => o.0 == at }) { continue }
         let what: Motif = match s.shelf.what(at) {
             .Sketch { sketch, source, w } => .Sketch { sketch, source: source.clone(), w }
             .File { path } => .File { path: "${whole(s.edits.root, path.clone())}" }
@@ -154,7 +157,11 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
         if s.shelf.is_bytes(at) { what = match s.bytes_of(at) { .Some(bytes) => .Bytes { bytes }, .None => continue } }
         // How long a drawing takes doesn't follow from its size.
         let small = match what {
-            .File { path } => !path.ends_with(".svg") && !path.ends_with(".svgz") && match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(f) => f.len <= SMALL, .Err(_) => true }
+            .File { path } => {
+                let (stamp, bytes) = picture_file(path)
+                s.shelf.check_at(at, stamp)
+                !path.ends_with(".svg") && !path.ends_with(".svgz") && bytes <= SMALL
+            }
             .Bytes { bytes } => bytes.len() <= SMALL && !markdown.is_svg(bytes)
             .Sketch { .. } | .Hover { .. } => false
         }
@@ -166,6 +173,7 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
             any = true
             continue
         }
+        let revision = s.shelf.revision(at)
         s.ordered.push((at, revision))
         let _ = e.orders.send(Order { win: s.key, epoch: s.picture_epoch, at, revision, what, pixels: s.pixels, face: s.code_face.clone() })
     }
@@ -174,7 +182,6 @@ fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clo
         let HoverOrder { item, generation, edge, serial, scene, width, pixels, face } = move h
         let _ = e.orders.send(Order { win: s.key, epoch: s.picture_epoch, at: item, revision: 0, pixels, face, what: .Hover { scene, width, generation, edge, serial } })
     }
-    if any || !s.ordered.is_empty() { s.check_pictures() }
     any
 }
 
@@ -185,7 +192,7 @@ pub fn Window.check_pictures(mut s: Window) needs { std.sys.Fs } {
 }
 
 /// Takes in the pictures that are done.
-fn World.take_pictures(mut w: World, e: Easel) {
+fn World.take_pictures(mut w: World, e: Easel) needs { std.sys.Fs } {
     while e.made.try_recv() is .Ok(m) {
         let (win, epoch) = match m { .Picture { win, epoch, .. } | .Hover { win, epoch, .. } => (win, epoch) }
         let .Some(i) = w.app.at(win) else { continue }
@@ -196,11 +203,16 @@ fn World.take_pictures(mut w: World, e: Easel) {
     }
 }
 
-priv fn Window.take_picture(mut s: Window, move m: Painted) {
+priv fn Window.take_picture(mut s: Window, move m: Painted) needs { std.sys.Fs } {
     match move m {
         .Picture { at, revision, pixels, face, picture, scene, .. } => {
             let .Some(i) = s.ordered.find_index({ o => o == (at, revision) }) else { return }
             let _ = s.ordered.try_remove(i)
+            // The notification of a file change can still be on its way.
+            if s.shelf.what(at) is .File { path } && !s.shelf.is_bytes(at) {
+                let stamp = stamp_of(whole(s.edits.root, path.clone()))
+                s.shelf.check_at(at, stamp)
+            }
             if s.shelf.revision(at) != revision { return }
             if s.shelf.what(at) is .Sketch { sketch: .Mermaid, w, .. } {
                 let card = if picture is .Ok(raster) { raster.shown_w } else { w }
