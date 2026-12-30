@@ -109,3 +109,53 @@ priv layer PutWholeFailRename: std.sys.Fs needs { std.sys.Fs } {
     }
     ..
 }
+
+test "review changes report a sync failure before replacing the previous notes and marks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("review-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = notes_file(temp.path(), "/a")
+        let marks = reviewed_file(temp.path(), "/a")
+        let old: Vec<Note> = [Note { id: 1, path: "x", text: "original" }]
+        write_notes(file, old)?
+        let r = Reviewed {}
+        r.set(5, true, 123)
+        write_reviewed(marks, r)?
+        r.set(6, true, 124)
+        provide { PutWholeFailSync } {
+            assert (try write_notes(file, [Note { id: 1, path: "x", text: "changed" }])) is .Err(_)
+            assert (try write_reviewed(marks, r)) is .Err(_)
+        }
+        assert read_notes(file)? == old
+        let restored = read_reviewed(marks)?
+        assert restored.marks.contains(5) && !restored.marks.contains(6)
+    }
+}
+
+priv layer FailReviewDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
+
+test "review changes can be retried if the directory sync failed after a rename" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("review-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = notes_file(temp.path(), "/a")
+        let draft = Note { id: 4, path: "x", lines: pair(1, 1) }
+        let notes: Vec<Note> = []
+        keep_note(mut notes, draft, "from a")
+        write_notes(file, notes)?
+        keep_note(mut notes, draft, "from b")
+        provide { FailReviewDirectorySync } {
+            assert (try write_notes(file, notes)) is .Err(_)
+        }
+        let on_disk = read_notes(file)?
+        assert on_disk == notes && notes.len() == 2
+        keep_note(mut on_disk, draft, "from b")
+        write_notes(file, on_disk)?
+        assert read_notes(file)? == notes
+    }
+}
