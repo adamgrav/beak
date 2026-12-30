@@ -313,7 +313,9 @@ pub fn Diff.settle(mut d: Diff) -> bool needs { ui.WindowHost } {
 /// viewport even among files with two columns.
 fn Diff.code_room(d: Diff, files: [diffs.FileDiff], file: u32) -> f32 {
     let part = d.part(files, file, .New)
-    let divider = if d.rows.is_split(file) { LINE / 2.0 } else { 0.0 }
+    // The width calculation reserves a single point for the divider
+    // between the columns, shared by the two halves.
+    let divider = if d.rows.is_split(file) { 0.5f32 } else { 0.0 }
     std.num.max(part.w - part.gutter - divider, 1.0)
 }
 
@@ -454,29 +456,60 @@ pub fn Diff.gutter_w(d: Diff, files: [diffs.FileDiff], file: u32) -> f32 { d.par
 /// Where the first column of the code is.
 fn Diff.origin(d: Diff, p: Part) -> f32 { p.x + p.gutter + PAD_LEFT - d.scroll.x }
 
-/// Where the sideways bar starts and how long its track is. It ends clear of the upright bar.
-fn Diff.hbar_track(d: Diff) -> (f32, f32) {
-    // Split panes move together. The track describes the whole viewport.
-    (0.0, std.num.max(d.w - kit.BAR_W, 0.0))
+/// The same inset track drives painting, dragging and paging. Leave
+/// the bottom corner clear when both bars would otherwise meet there.
+priv const BAR_STRIP: f32 = 14.0
+priv const BAR_INSET: f32 = 2.0
+
+priv fn Diff.tracks(d: Diff) -> (f32, f32) {
+    let x = d.w - 2.0 * BAR_INSET
+    let y = d.h - HEADER_H - 2.0 * BAR_INSET
+    if d.scroll.most_x() <= 0.5 || x < kit.LEAST_THUMB { x = 0.0 }
+    if d.scroll.most_y() <= 0.5 || y < kit.LEAST_THUMB { y = 0.0 }
+    if x > 0.0 && y > 0.0 {
+        if y - BAR_STRIP < kit.LEAST_THUMB { y = 0.0 }
+        else if x - BAR_STRIP < kit.LEAST_THUMB { x = 0.0 }
+        else { x -= BAR_STRIP; y -= BAR_STRIP }
+    }
+    (x, y)
 }
 
-/// Where the thumb of the sideways bar starts on its track and how long it is, if there is more
-/// than shows.
+fn Diff.hbar_track(d: Diff) -> (f32, f32) {
+    let (length, _) = d.tracks()
+    (BAR_INSET, length)
+}
+
 fn Diff.hbar_thumb(d: Diff) -> Option<(f32, f32)> {
     let (_, track) = d.hbar_track()
     kit.thumb_on(track, d.w, d.scroll.most_x(), d.scroll.x)
 }
 
-/// Whether a point is on the sideways bar.
+fn Diff.vbar_thumb(d: Diff) -> Option<(f32, f32)> {
+    let t = d.vertical()
+    let (at, long) = kit.thumb_on(t.length, t.room, d.scroll.most_y(), d.scroll.y)?
+    .Some((t.start + at, long))
+}
+
 fn Diff.hbar_at(d: Diff, x: f32, y: f32) -> bool {
-    if d.scroll.most_x() <= 0.0 || d.h <= 0.0 || y < d.h - kit.BAR_W || y > d.h { return false }
+    if y < d.h - BAR_STRIP || y > d.h { return false }
     let (from, track) = d.hbar_track()
-    track > 0.0 && x >= from && x < from + track
+    x >= from && x < from + track
+}
+
+fn Diff.vbar_at(d: Diff, x: f32, y: f32) -> bool {
+    if x < d.w - BAR_STRIP || x > d.w { return false }
+    let t = d.vertical()
+    y >= t.start && y < t.start + t.length
 }
 
 fn Diff.horizontal(d: Diff) -> kit.Track {
     let (from, track) = d.hbar_track()
     kit.Track { across: true, start: from, length: track, room: d.w }
+}
+
+fn Diff.vertical(d: Diff) -> kit.Track {
+    let (_, length) = d.tracks()
+    kit.Track { start: HEADER_H + BAR_INSET, length, room: d.h, covered: HEADER_H }
 }
 
 fn Diff.look(d: Diff, file: u32) -> Option<view Look> from { d } {
