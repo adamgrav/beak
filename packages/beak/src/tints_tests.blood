@@ -205,3 +205,66 @@ test "the interpreter of an extensionless script changes when its first line doe
         assert_frame(b, text, path, 0.0, 120.0)
     }
 }
+
+test "cold tabs leave room for recent colours without dropping edits or undo" {
+    let w = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {} }
+    let text = code_lines(2600)
+    let h: f32 = 200.0
+    for i in 0..22u64 {
+        let b = open_at(text, "file-$i.rs", 0.0, h)
+        b.id = i + 1
+        if i == 0 { b.edit.insert("// ") }
+        w.pane.open.push(b)
+        w.pane.active = i
+        w.colour()
+        while w.pane.open[i].reads_on() { w.colour() }
+    }
+    let bytes: u64 = 0
+    for i in 0..20u64 {
+        if w.pane.open[i].colours.session is .Some(s) { bytes += s.memory() }
+    }
+    assert bytes <= 16 * 1024 * 1024
+    assert w.pane.open[0].colours.session is .None
+    assert w.pane.open[20].colours.session is .Some(_)
+    assert w.pane.open[21].colours.session is .Some(_)
+    let old = w.pane.open[20].colours.built
+    w.pane.active = 20
+    w.colour()
+    assert w.pane.open[20].colours.built == old
+    w.pane.active = 0
+    w.colour()
+    assert w.pane.open[0].edit.text.all() == "// $text"
+    assert_frame(w.pane.open[0], "// $text", "file-0.rs", 0.0, h)
+    // Merely visiting this viewport should not allocate a new lexer.
+    assert w.pane.open[0].colours.session is .None
+    assert w.pane.open[0].edit.undo()
+    w.colour()
+    assert w.pane.open[0].edit.text.all() == text
+    assert_frame(w.pane.open[0], text, "file-0.rs", 0.0, h)
+}
+
+test "a cold tab keeps only the viewport that still matches its revision" {
+    let h: f32 = 160.0
+    let text = code_lines(6000)
+    let y: f32 = 85000.0
+    let b = cooked_at(text, "deep.rs", y, h)
+    let first = b.colours.first
+    assert first > 3000 && b.tints_of(first).len > 0
+    b.colours.park()
+    b.colour()
+    assert b.colours.session is .None
+    assert_frame(b, text, "deep.rs", y, h)
+    let _ = b.view.scroll.to(0.0, y + 30.0)
+    b.view.fit(b.edit, 400.0, h)
+    b.colour()
+    assert b.colours.session is .Some(_)
+    assert b.reads_on() && b.colours.first > first
+    let fresh = cooked_at(text, "deep.rs", y + 30.0, h)
+    assert tints_same(b.tints_of(b.colours.first), fresh.tints_of(b.colours.first))
+    while b.reads_on() { b.colour() }
+    assert_frame(b, text, "deep.rs", y + 30.0, h)
+    b.colours.park()
+    b.path = "deep.txt"
+    b.colour()
+    assert b.tints_of(b.colours.first).len == 0
+}
