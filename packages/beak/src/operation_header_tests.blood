@@ -158,3 +158,90 @@ test "remote controls follow the link and Stop replaces them while syncing" {
         r.close()
     }
 }
+
+priv fn amending(mut tx: Tx) -> Window needs { Machine } {
+    let s = header_window(mut tx)
+    s.source.message.set("amend me")
+    s.source.amending = .Some(Amending { id: "abc", typed: "before" })
+    s
+}
+
+test "failed amend keeps the field for an edited retry and restores the prior message" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let r = probe(amending(mut tx))
+        assert r.speak("root/source/changes/message/commit").contains("Change Message")
+        assert r.speak("root/source/changes/message/amend").contains("Keep the last commit as it is")
+
+        r.s.s.source_press(.Commit, mut tx)
+        assert r.s.s.source.committing && r.s.s.busy.any()
+        assert tx.wishes.any { w => w is .Run { op: .Amend { message, id } } && message == "amend me" && id == "abc" }
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Committing")
+
+        // A second press while Git works does not start another amend.
+        tx.wishes.clear()
+        r.s.s.source_press(.Commit, mut tx)
+        assert !tx.wishes.any { w => w is .Run { .. } }
+        assert r.s.s.source.amending is .Some(_)
+
+        // Git refuses the amend: the edit stays, and so does the commit being amended.
+        r.s.s.answered(.Done { op: .Amend { message: "amend me", id: "abc" }, failed: .Some("a hook said no") }, mut tx)
+        assert !r.s.s.source.committing && !r.s.s.busy.any()
+        assert r.s.s.source.amending is .Some(a) && a.id == "abc" && a.typed == "before" && r.s.s.source.message.text() == "amend me"
+        assert r.s.s.edits.ask is .Some(.Notice { title, message }) && title == "Couldn’t change the commit" && message == "a hook said no"
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Change Message")
+        assert r.speak("root/source/changes/message/amend").contains("Keep the last commit as it is")
+
+        // Dismiss the notice, edit the message and retry: still the same commit.
+        r.s.s.answer(.Fine, mut tx)
+        tx.wishes.clear()
+        r.s.s.source.message.set("amended again")
+        r.s.s.source_press(.Commit, mut tx)
+        assert r.s.s.source.committing && tx.wishes.any { w => w is .Run { op: .Amend { message, id } } && message == "amended again" && id == "abc" }
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Committing")
+
+        // Success clears amending and restores the draft that was there before it began.
+        r.s.s.answered(.Done { op: .Amend { message: "amended again", id: "abc" }, failed: .None }, mut tx)
+        assert !r.s.s.source.committing && !r.s.s.busy.any() && r.s.s.source.amending is .None
+        assert r.s.s.source.message.text() == "before" && r.s.s.source.typed() == "before"
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Commit All")
+        assert r.speak("root/source/changes/message/amend").contains("Amend the last commit")
+
+        // With nothing staged and no amend in progress, pressing commit starts no Git operation.
+        tx.wishes.clear()
+        r.s.s.source_press(.Commit, mut tx)
+        assert !tx.wishes.any { w => w is .Run { .. } } && r.s.s.source.amending is .None
+        r.close()
+    }
+}
+
+test "typing after an amend starts is kept for the next commit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = amending(mut tx)
+        s.source_press(.Commit, mut tx)
+        s.source.message.set("next message")
+        s.answered(.Done { op: .Amend { message: "amend me", id: "abc" }, failed: .None }, mut tx)
+        assert s.source.amending is .None && s.source.message.text() == "next message" && s.source.typed() == "next message"
+        tx.wishes.clear()
+        s.source_press(.Commit, mut tx)
+        assert !tx.wishes.any { w => w is .Run { .. } }
+    }
+}
+
+test "Keep restores the message typed before amending after a failure" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = amending(mut tx)
+        s.source_press(.Commit, mut tx)
+        s.answered(.Done { op: .Amend { message: "amend me", id: "abc" }, failed: .Some("no") }, mut tx)
+        assert s.source.amending is .Some(_) && s.source.message.text() == "amend me"
+        s.answer(.Fine, mut tx)
+        s.source_press(.KeepCommit, mut tx)
+        assert s.source.amending is .None && s.source.message.text() == "before"
+    }
+}

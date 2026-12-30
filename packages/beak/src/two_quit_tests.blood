@@ -1,0 +1,87 @@
+/// Quitting two windows: one with a draft, one busy with Git, cancel and retry.
+namespace beak
+
+test "quit visits dirty and busy windows, keeps drafts on cancel, and retries to success" {
+    provide { std.sys.Host, vector.CoreText, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, repo.WakePipe, repo.FileCalls, pty.PtySys, std.os.Libc } {
+        provide { ui.desktop.Host.Memory } {
+            provide { repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+                let root_a = folder("two-quit-a", [])
+                let root_b = folder("two-quit-b", [])
+                defer { let _ = try std.sys.Fs.remove_tree(root_a); let _ = try std.sys.Fs.remove_tree(root_b) }
+                let tx = Tx {}
+                let a = Window { key: 1, kin: Kin {}, edits: Edits { root: root_a.clone() }, pane: Pane {} }
+                a.edits.opened("a", "base\n")
+                a.edits.changed("a", "dirty\n")
+                let b = Window { key: 2, kin: Kin {}, edits: Edits { root: root_b.clone() }, pane: Pane {} }
+                b.run(.Stage { paths: ["b"] }, mut tx)
+                tx.wishes.clear()
+                let w = World { app: App.new(7) }
+                w.app.windows.push(a)
+                w.app.windows.push(b)
+                let benches = Benches.new(.Some("/not-started"))?
+                defer { benches.stop(); benches.release() }
+
+                // The dirty window asks first and leaves both windows untouched.
+                let first = ui.Cmds.new<Msg>()
+                w.quit(mut benches, mut first)
+                assert first.is_empty()
+                assert w.app.windows[0].edits.ask is .Some(.Unsaved { then: .Quit, .. })
+                assert w.app.windows[0].edits.unsaved() == ["a"]
+                assert w.app.windows[0].leaving is .None && w.app.windows[1].leaving is .None
+
+                // Cancelling keeps the actual draft and records no intent to leave.
+                let cancel_a = Tx {}
+                w.app.windows[0].answer(.Cancel, mut cancel_a)
+                assert cancel_a.wishes.any { w => w is .Stay } && !cancel_a.wishes.any({ w => w is .Quit })
+                assert w.app.windows[0].edits.ask is .None
+                let drafts = w.app.windows[0].edits.drafts()
+                assert drafts.len() == 1 && drafts[0].path == "a" && drafts[0].disk == "base\n" && drafts[0].text == "dirty\n"
+                assert w.app.windows[0].as_kept().drafts == drafts
+                assert w.app.windows[0].leaving is .None && w.app.windows[1].leaving is .None
+
+                // Retrying asks again; discarding A lets quit reach busy B and stop there.
+                let retry_a = ui.Cmds.new<Msg>()
+                w.quit(mut benches, mut retry_a)
+                assert retry_a.is_empty() && w.app.windows[0].edits.ask is .Some(.Unsaved { then: .Quit, .. })
+                let discard_a = Tx {}
+                w.app.windows[0].answer(.Discard, mut discard_a)
+                assert discard_a.wishes.any { w => w is .Quit }
+                assert w.app.windows[0].edits.drafts().is_empty() && w.app.windows[0].as_kept().drafts.is_empty()
+                let stop_b = ui.Cmds.new<Msg>()
+                w.quit(mut benches, mut stop_b)
+                assert stop_b.is_empty() && w.app.windows[0].edits.ask is .None
+                assert w.app.windows[1].leaving is .Some(.Quit)
+
+                // After the busy question, cancelling clears B's intent and keeps Git running.
+                let due = w.app.windows[1].busy.due() ?? 0
+                assert due > 0
+                w.app.windows[1].now = due
+                w.app.windows[1].poll_busy()
+                assert w.app.windows[1].edits.ask is .Some(.Busy { then: .Quit })
+                assert w.app.windows[1].leaving is .None && w.app.windows[1].busy.any()
+                let cancel_b = Tx {}
+                w.app.windows[1].answer(.Cancel, mut cancel_b)
+                assert cancel_b.wishes.any { w => w is .Stay } && !cancel_b.wishes.any({ w => w is .Quit })
+                assert w.app.windows[1].edits.ask is .None && w.app.windows[1].leaving is .None
+                assert w.app.windows[1].busy.any()
+
+                // Retrying marks B to quit once its work is done; finishing it requests quit again.
+                let retry_b = ui.Cmds.new<Msg>()
+                w.quit(mut benches, mut retry_b)
+                assert retry_b.is_empty() && w.app.windows[1].leaving is .Some(.Quit)
+                let done_b = Tx {}
+                w.app.windows[1].answered(.Done { op: .Stage { paths: ["b"] }, failed: .None }, mut done_b)
+                assert done_b.wishes.any { w => w is .Quit }
+                assert !w.app.windows[1].busy.any() && w.app.windows[1].leaving is .None
+
+                // The final pass has nothing left to ask or wait for.
+                let last = ui.Cmds.new<Msg>()
+                w.quit(mut benches, mut last)
+                assert last.len() == 1 && last.pop() is .Some(.Quit)
+                assert w.app.windows[0].edits.drafts().is_empty() && w.app.windows[1].edits.drafts().is_empty()
+                assert w.app.windows[0].as_kept().drafts.is_empty() && w.app.windows[1].as_kept().drafts.is_empty()
+                assert w.app.windows[0].leaving is .None && w.app.windows[1].leaving is .None
+            }
+        }
+    }
+}

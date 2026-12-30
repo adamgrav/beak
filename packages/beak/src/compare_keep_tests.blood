@@ -1,0 +1,121 @@
+/// Comparison state and review marks across worktree switches, restarts and same-named files.
+namespace beak
+
+priv fn keep_change(path: str, print: u64, new: str = "two\n") -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: "one\n", new: new.clone(), print }
+}
+
+priv fn keep_diff(change: repo.Change) -> Diff {
+    Diff { file: diff_of(change, change.new) }
+}
+
+priv fn keep_show(mut s: Window, root: str, change: repo.Change) {
+    s.loading = false
+    s.edits.root = root.clone()
+    s.edits.git = true
+    s.snapshot = repo.Snapshot { root: root.clone(), git: true, name: "repo", changes: [change.clone()].to_vec() }
+    s.changes.of = .None
+    s.changes.keys = [Side { staged: false, path: change.path.clone() }].to_vec()
+    s.changes.places = [0u64].to_vec()
+}
+
+priv fn keep_window(key: u32, root: str, state: str, change: repo.Change) -> Window needs { Machine } {
+    let tx = Tx { dirs: Dirs { state: .Some(state.clone()) } }
+    let s = Window.load(key, .Some(root.clone()), mut tx)
+    keep_show(mut s, root, change)
+    s
+}
+
+test "review marks are kept per worktree and restore across switch and restart" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("compare-keep-home", ["common.txt"])
+        let away = folder("compare-keep-away", ["common.txt"])
+        let state = folder("compare-keep-state", [])
+        defer {
+            let _ = try std.sys.Fs.remove_tree(home)
+            let _ = try std.sys.Fs.remove_tree(away)
+            let _ = try std.sys.Fs.remove_tree(state)
+        }
+        let change = keep_change("common.txt", 42)
+        let home_marks = repo.reviewed_file(state.clone(), home.clone())
+        let away_marks = repo.reviewed_file(state.clone(), away.clone())
+        assert home_marks != away_marks
+        let tx = Tx { dirs: Dirs { state: .Some(state.clone()) } }
+        let s = keep_window(1, home.clone(), state.clone(), change.clone())
+        s.toggle_reviewed(0, mut tx)
+        assert s.is_reviewed(0)
+        assert std.sys.Fs.exists(home_marks.clone())? && !std.sys.Fs.exists(away_marks.clone())?
+
+        // The same relative file and change in another worktree has its own mark file.
+        s.change_worktree(away.clone(), mut tx)
+        keep_show(mut s, away.clone(), change.clone())
+        assert !s.is_reviewed(0)
+        s.read_reviewed()
+        assert !s.is_reviewed(0)
+        s.toggle_reviewed(0, mut tx)
+        assert s.is_reviewed(0)
+        assert std.sys.Fs.exists(home_marks.clone())? && std.sys.Fs.exists(away_marks.clone())?
+
+        // Returning restores this worktree's mark; taking it away removes only its file.
+        s.change_worktree(home.clone(), mut tx)
+        keep_show(mut s, home.clone(), change.clone())
+        s.read_reviewed()
+        assert s.is_reviewed(0)
+        s.toggle_reviewed(0, mut tx)
+        assert !s.is_reviewed(0) && !std.sys.Fs.exists(home_marks.clone())? && std.sys.Fs.exists(away_marks.clone())?
+        s.toggle_reviewed(0, mut tx)
+        assert s.is_reviewed(0)
+
+        // Restart reads the mark back from disk for this worktree.
+        let kept = std.json.decode<repo.Kept>(std.json.encode(s.as_kept()))?
+        let there = keep_window(2, home, state, change)
+        there.bring_back(kept, mut tx)
+        there.read_reviewed()
+        assert there.is_reviewed(0)
+    }
+}
+
+test "comparison follows worktree switch but not restart" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("compare-keep-home", ["common.txt"])
+        let away = folder("compare-keep-away", ["common.txt"])
+        let state = folder("compare-keep-state", [])
+        defer {
+            let _ = try std.sys.Fs.remove_tree(home)
+            let _ = try std.sys.Fs.remove_tree(away)
+            let _ = try std.sys.Fs.remove_tree(state)
+        }
+        let base = repo.Branch { name: "main".clone(), remote: .None, current: false, time: 0 }
+        let home_change = keep_change("common.txt", 11, "home\n")
+        let away_change = keep_change("common.txt", 21, "away\n")
+        let tx = Tx { dirs: Dirs { state: .Some(state.clone()) } }
+        let s = keep_window(1, home.clone(), state.clone(), home_change.clone())
+        s.open("common.txt", .None, true, mut tx)
+        s.compare_with(base.clone(), mut tx)
+        s.take_comparison(base.clone(), repo.Compared { since: "home-base", changes: [home_change.clone()].to_vec() }, [keep_diff(home_change)].to_vec(), mut tx)
+        assert s.comparison is .Some(shown) && shown.about.parents == ["home-base"]
+        assert s.changes.of == .Some("compared:main") && s.in_diff()
+
+        // The request follows to the new root; the old comparison's tab does not.
+        s.change_worktree(away.clone(), mut tx)
+        assert s.edits.root == away && s.compared_with == .Some(base.clone()) && s.compare_wish is .Some(.List)
+        assert s.comparison is .None && !s.in_diff() && s.pane.open.len() == 1 && s.pane.open[0].path == "common.txt"
+        assert tx.wishes.any { w => w is .Ask { question: .Compare { root, .. } } && root == away }
+
+        // The answer for this worktree replaces the comparison list.
+        keep_show(mut s, away.clone(), away_change.clone())
+        s.take_comparison(base.clone(), repo.Compared { since: "away-base", changes: [away_change.clone()].to_vec() }, [keep_diff(away_change.clone())].to_vec(), mut tx)
+        assert s.comparison is .Some(shown) && shown.about.parents == ["away-base"] && shown.changes[0].new == "away\n"
+        assert s.changes.of is .None && s.compare_wish is .None
+
+        // A comparison tab is not kept across restart, and neither is the comparison.
+        s.show_diff(DiffTab.all(.Some("compared:main")), true, mut tx)
+        assert s.changes.of == .Some("compared:main") && s.in_diff()
+        let kept = std.json.decode<repo.Kept>(std.json.encode(s.as_kept()))?
+        assert kept.tabs.len() == 1 && kept.tabs[0].path == "common.txt"
+        let there = keep_window(2, away.clone(), state.clone(), keep_change("common.txt", 21, "away\n"))
+        there.bring_back(kept, mut tx)
+        assert there.compared_with is .None && there.comparison is .None && !there.in_diff() && there.changes.of is .None
+        assert there.pane.open.len() == 1 && there.pane.open[0].path == "common.txt"
+    }
+}

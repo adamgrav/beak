@@ -1,0 +1,71 @@
+/// Applying settings to sessions that are already open, without a window host.
+namespace beak
+
+test "live settings reach every existing window and only changed files apply" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("settings-live-windows", ["code.rs", "notes.md"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/code.rs", "fn main() {\n}\n")?
+        let notes = "# Notes\n\nParagraph one.\n\n```rs\nfn main() {}\n```\n"
+        std.sys.Fs.write_atomic("$root/notes.md", notes)?
+        let settings = "$root/settings.json"
+        let state = "$root/state"
+        let tx = Tx {}
+
+        // An existing session: a split Markdown/code window and a second code window.
+        let one = Window.load(1, .Some(root.clone()), mut tx)
+        one.open("code.rs", .None, true, mut tx)
+        one.open("notes.md", .None, true, mut tx)
+        let side = one.pane.id
+        one.send_tab("notes.md", side, .Side { right: true }, false, mut tx)
+        let two = Window.load(2, .Some(root.clone()), mut tx)
+        two.open("code.rs", .None, true, mut tx)
+        let app = App.new(1)
+        app.windows.push(one)
+        app.windows.push(two)
+        let w = World { app, home: .Some(repo.Home { settings: settings.clone(), state: state.clone() }) }
+        assert w.apply_settings() is .None
+        w.restyle = false
+        assert w.app.tab_width == 4 && w.app.windows.len() == 2
+
+        std.sys.Fs.write_atomic(settings, "{\"font\": \"  \\\"Iosevka, Mono\\\"  \", \"size\": 16, \"tabWidth\": 2}")?
+        w.read_settings()
+        assert w.settings.font == "Iosevka Mono"
+        assert w.settings.size == 16.0 && w.settings.tab_width == 2
+        assert w.app.tab_width == 2 && w.restyle
+        for s in w.app.windows { assert s.tab_width == 2 }
+        assert w.app.windows[0].beside.len() == 1
+        assert w.app.windows[0].pane.open[0].path == "notes.md" && w.app.windows[0].pane.open[0].shown is .Page
+        assert w.app.windows[0].beside[0].open[0].path == "code.rs"
+        // The open buffer keeps its indentation; new tabs in the same windows take the new width.
+        assert w.app.windows[0].beside[0].open[0].edit.indent == (.Spaces { n: 4 })
+        for i in 0..w.app.windows.len() {
+            let before = w.app.windows[i].pane.open.len()
+            w.app.windows[i].new_tab(mut tx)
+            assert w.app.windows[i].pane.open.len() == before + 1
+            let at = w.app.windows[i].pane.active
+            assert w.app.windows[i].pane.open[at].edit.indent == (.Spaces { n: 2 })
+        }
+
+        // Saving without changing settings changes nothing.
+        w.restyle = false
+        w.read_settings()
+        assert !w.restyle && w.settings.size == 16.0 && w.app.tab_width == 2
+
+        // A bad rewrite keeps the live settings and is reported once to the front window.
+        std.sys.Fs.write_atomic(settings, "{\"size\": 41, \"tabWidth\": 1}")?
+        w.read_settings()
+        assert w.settings.size == 16.0 && w.settings.tab_width == 2 && w.app.tab_width == 2
+        assert !w.restyle && w.app.windows[0].tab_width == 2 && w.app.windows[1].tab_width == 2
+        assert w.app.windows[1].edits.ask is .Some(.Notice { .. })
+        w.app.windows[1].edits.ask = .None
+        w.read_settings()
+        assert w.app.windows[1].edits.ask is .None && !w.restyle
+
+        // Removing the file returns to the defaults in every existing window.
+        std.sys.Fs.remove(settings)?
+        w.read_settings()
+        assert w.settings == repo.Settings {} && w.app.tab_width == 4 && w.restyle
+        for s in w.app.windows { assert s.tab_width == 4 }
+    }
+}
