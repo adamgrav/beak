@@ -33,7 +33,6 @@ pub struct Code {
     held: Held = .Nothing
     /// The horizontal viewport starts after the line numbers and scrolls
     /// vertically with the code. Its thumb is on the last row of the viewport.
-    across: Option<f32> = .None
     over_x: bool = false
     /// The lines selected from the numbers, from which on.
     lines_from: Option<u64> = .None
@@ -183,7 +182,7 @@ pub fn Code.reveal_range(mut c: Code, e: Edit, from: u64, to: u64) {
 pub fn Code.wants(c: Code, e: Edit, ev: ui.InputEvent) -> bool {
     match ev.kind {
         .Down { button, clicks: _ } => button == .Left
-        .Move => !(c.held is .Nothing) || c.lines_from is .Some(_) || c.scroll.is_held() || c.across is .Some(_) || !c.scroll.near || c.scroll.over != c.over_bar(ev.x) || c.over_x != c.on_across(ev.x, ev.y)
+        .Move => !(c.held is .Nothing) || c.lines_from is .Some(_) || c.scroll.is_held() || c.scroll.is_held(true) || !c.scroll.near || c.scroll.over != c.over_bar(ev.x) || c.over_x != c.on_across(ev.x, ev.y)
         .Key { key, repeat: _ } => !c.composing.is_empty() || e.takes(key, ev.mods)
         .KeyUp { key: _ } | .Mods => false
         .Leave => c.scroll.near
@@ -203,40 +202,24 @@ priv fn Code.on_across(c: Code, x: f32, y: f32) -> bool {
     x >= c.w - c.scroll.w && x < c.w && y <= c.h && y >= c.across_y() - 14.0 && c.scroll.most_x() > 0.0 && c.scroll.w > 28.0
 }
 
-priv fn Code.pull_across(mut c: Code, x: f32) {
-    let .Some(grip) = c.across else { return }
-    let .Some((_, long)) = c.across_thumb() else { return }
-    let free = c.scroll.w - 4.0 - long
-    if free > 0.0 {
-        let start = c.w - c.scroll.w + 2.0
-        let _ = c.scroll.to((x - start - grip) / free * c.scroll.most_x(), c.scroll.y)
-    }
-}
-
-priv fn Code.grab_across(mut c: Code, x: f32, y: f32) -> bool {
-    if !c.on_across(x, y) { return false }
-    let .Some((at, long)) = c.across_thumb() else { return false }
-    c.across = .Some(if x >= at && x <= at + long { x - at } else { long / 2.0 })
-    if x < at || x > at + long {
-        c.pull_across(x)
-        if c.across_thumb() is .Some((now, _)) { c.across = .Some(x - now) }
-    }
-    true
+priv fn Code.horizontal(c: Code) -> kit.Track {
+    kit.Track { across: true, start: c.w - c.scroll.w + 2.0, length: c.scroll.w - 4.0, room: c.scroll.w }
 }
 
 /// Does what an event asks for. The window must be drawn again after it.
-pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
+pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent, bars: kit.Bars = kit.Bars {}) -> Outcome {
     let (x, y) = (c.scroll.x, c.scroll.y)
-    let held_x = c.over_x || c.across is .Some(_)
+    let held_x = c.over_x || c.scroll.is_held(true)
     let held_y = c.scroll.over || c.scroll.is_held()
-    let out = c.input(mut e, ev)
-    let left_x = held_x && !c.over_x && c.across is .None
+    let out = c.input(mut e, ev, bars)
+    if c.scroll.repeat_at() is .Some(_) { out.again = true }
+    let left_x = held_x && !c.over_x && !c.scroll.is_held(true)
     let left_y = held_y && !c.scroll.over && !c.scroll.is_held()
     c.scroll.indicate(ev.time_ns, x != c.scroll.x || left_x, y != c.scroll.y || left_y)
     out
 }
 
-priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
+priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent, bars: kit.Bars) -> Outcome {
     let was = e.rev()
     let out = Outcome { did: Did {}, changed: false }
     let shows = false
@@ -246,8 +229,12 @@ priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             c.blink.touch(ev.time_ns)
             c.x = ev.x
             c.y = ev.y
-            if c.scroll.grab(ev.x - (c.w - c.scroll.w), ev.y) { return out }
-            if c.grab_across(ev.x, ev.y) { return out }
+            let jump = bars.jump != ev.mods.opt
+            if c.scroll.grab(ev.x - (c.w - c.scroll.w), ev.y, 0.0, jump, bars.now) { return out }
+            if c.on_across(ev.x, ev.y) {
+                let t = c.horizontal()
+                if c.scroll.take_track(t, ev.x, jump, bars.now) { return out }
+            }
             c.end_composing()
             if ev.x < c.gutter(e) - 1.0 {
                 let (at, _) = c.hit(e, ev.x, ev.y)
@@ -267,10 +254,10 @@ priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             c.over_x = c.on_across(ev.x, ev.y)
             c.x = ev.x
             c.y = ev.y
-            if c.scroll.is_held() { c.scroll.drag(ev.y) } else if c.across is .Some(_) { c.pull_across(ev.x) } else { out.again = c.follow(mut e) }
+            if c.scroll.is_held() { c.scroll.drag(ev.y) } else if c.scroll.is_held(true) { let t = c.horizontal(); c.scroll.pull_track(t, ev.x) } else { out.again = c.follow(mut e) }
         }
         .Up { button: _ } => {
-            if c.across is .Some(_) { c.across = .None; return out }
+            if c.scroll.is_held(true) || c.scroll.is_held() { c.scroll.release(); return out }
             let (at, _) = c.hit(e, ev.x, ev.y)
             e.release(std.mem.replace(mut c.held, .Nothing), at, ev.mods)
             c.lines_from = .None
@@ -278,7 +265,6 @@ priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
         }
         .Cancel => {
             c.held = .Nothing
-            c.across = .None
             c.lines_from = .None
             c.scroll.release()
         }
@@ -313,6 +299,7 @@ priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent) -> Outcome {
             c.blink.touch(ev.time_ns)
         }
         .Blur => {
+            c.scroll.release()
             c.focused = false
             c.end_composing()
         }
@@ -403,7 +390,12 @@ priv fn Code.follow(mut c: Code, mut e: Edit) -> bool {
 
 /// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
 /// whether to call it again.
-pub fn Code.tick(mut c: Code, mut e: Edit, seconds: f32) -> bool {
+pub fn Code.tick(mut c: Code, mut e: Edit, seconds: f32, now: u64 = 0) -> bool {
+    if c.scroll.repeat_at() is .Some(_) {
+        let across = c.scroll.is_held(true)
+        let track = if across { c.horizontal() } else { c.scroll.vertical() }
+        return c.scroll.repeat_track(track, if across { c.x } else { c.y }, now)
+    }
     if c.held is .Nothing && c.lines_from is .None { return false }
     let across = if c.lines_from is .Some(_) { 0.0 } else { past(c.x - c.gutter(e), c.scroll.w) }
     let _ = c.scroll.by(drift(across, seconds), drift(past(c.y, c.h), seconds))
