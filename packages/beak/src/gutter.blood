@@ -6,6 +6,8 @@ namespace beak
 pub struct Since {
     /// None if there is nothing to compare with.
     pub base: Option<str> = .None
+    /// The same line bounds can hold different text after a refresh.
+    basis: u64 = 0
     blocks: Vec<diffs.Block> = []
     /// The state of the text that they are of, and whether they are to be found again.
     rev: u64 = 0
@@ -26,12 +28,15 @@ pub struct Peek {
 }
 
 priv struct Before {
+    owner: u64
+    basis: u64
     block: diffs.Block
     title: str
     /// The lines that were there, with their colours.
     old: Vec<str>
     tints: Vec<Vec<kit.Tint>>
     list: widgets.List
+    left: f32 = 0.0
     top: f32 = 0.0
 }
 
@@ -41,6 +46,7 @@ priv const CARD_BAR: f32 = 36.0
 
 fn Since.set(mut s: Since, move base: Option<str>) {
     if s.base == base { return }
+    s.basis += 1
     s.base = base
     s.stale = true
 }
@@ -267,6 +273,8 @@ pub fn Window.revert_block(mut s: Window, mut tx: Tx) needs { Machine } {
     if i >= s.pane.open.len() || s.pane.open[i].locked is .Some(_) || s.pane.open[i].path != p.path { return }
     s.pane.open[i].compare()
     let .Some(k) = s.pane.open[i].block_at(p.line) else { return }
+    let .Some(c) = p.card else { return }
+    if c.owner != s.pane.open[i].id || c.basis != s.pane.open[i].since.basis || c.block != k { return }
     let .Some(base) = s.pane.open[i].since.base.clone() else { return }
     let new = diffs.swap(s.pane.open[i].edit.text.all(), k.new, k.new_to, base, k.old, k.old_to)
     let (from, to, a, b) = s.pane.open[i].edit.text.difference(new)
@@ -306,7 +314,7 @@ priv fn before_of(b: Buffer, k: diffs.Block) -> Before {
         }
     }
     let n = lines.len()
-    Before { block: k, title, old: lines, tints, list: widgets.List { len: n, pad: 6.0 } }
+    Before { owner: b.id, basis: b.since.basis, block: k, title, old: lines, tints, list: widgets.List { len: n, pad: 6.0 } }
 }
 
 /// Brings the card in line with the text, `h` high and `w` wide.
@@ -315,16 +323,21 @@ pub fn Window.fit_peek(mut s: Window, w: f32, h: f32) {
     let card: Option<Before> = .None
     if s.pane.current() is .Some(b) && b.path == p.path && b.shown is .Source && b.block_at(p.line) is .Some(k) && marked(k).0 == p.line {
         let had = std.mem.take(mut p.card)
-        let same = had is .Some(c) && c.block == k
+        let same = had is .Some(c) && c.owner == b.id && c.basis == b.since.basis && c.block == k
         let c: Option<Before> = if same { had } else { .Some(before_of(b, k)) }
         if c is .Some(_) {
             let .Some(c) = c else { return }
             c.list.row_h = s.code.line_h
             let shown = std.num.min(c.old.len(), MOST_OLD).to_f32() * s.code.line_h + 12.0
-            c.list.fit(std.num.max(std.num.min(w - 88.0, 820.0), 0.0), if c.old.is_empty() { 0.0 } else { shown })
+            // Give up the margins before truncating the title. Keep both controls in the pane.
+            let inset = std.num.clamp(w - 220.0, 0.0, 88.0)
+            c.left = (inset * (64.0 / 88.0)).round()
+            let note = if b.locked is .Some(_) { NOTE_H } else { 0.0 }
+            let room = std.num.max(h - note - CARD_BAR - 12.0, 0.0)
+            c.list.fit(std.num.clamp(w - inset, 0.0, 820.0), if c.old.is_empty() { 0.0 } else { std.num.min(shown, room) })
             let below = (marked(k).1 + 1).to_f32() * s.code.line_h - b.view.scroll.y
             // Below the block if there is room for it, or else at the bottom.
-            c.top = std.num.max(std.num.min(below, h - CARD_BAR - c.list.scroll.h - 12.0), 0.0) + 4.0 + if b.locked is .Some(_) { NOTE_H } else { 0.0 }
+            c.top = std.num.max(std.num.min(below, h - note - CARD_BAR - c.list.scroll.h - 12.0), 0.0) + 4.0 + note
             card = .Some(c)
         }
     }
@@ -338,12 +351,18 @@ pub fn Window.draw_peek(s: Window, b: Buffer, mut v: ui.View<What>) {
     if p.path != b.path { return }
     let .Some(c) = p.card else { return }
     let w = c.list.scroll.w
-    let cover = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 64.0, right: 0.0, top: c.top, bottom: 0.0 } })
+    let cover = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: c.left, right: 0.0, top: c.top, bottom: 0.0 } })
     v.col("peek", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
         let look = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 8.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), clip_children: true })
         v.col("card", ui.Box { w: .Fixed(w), h: .Fixed(CARD_BAR + c.list.scroll.h), style: look }) { mut v =>
-            v.row("bar", ui.Box { w: .Fill, h: .Fixed(CARD_BAR), gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 6.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
-                words(mut v, "title", c.title, kit.MUTED, kit.face(13.0))
+            let gap = if w < 220.0 { 4.0f32 } else { 8.0 }
+            let left = if w < 220.0 { 6.0f32 } else { 12.0 }
+            let revert = if b.locked is .None { 24.0 + v.measure_text("Revert", kit.strong(13.0)) + gap } else { 0.0 }
+            let room = w - left - 6.0 - 2.0 * gap - 24.0 - revert
+            let title = bar_label(mut v, c.title, room, kit.face(13.0))
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(CARD_BAR), gap, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left, right: 6.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                v.describe_label(c.title)
+                words(mut v, "title", title, kit.MUTED, kit.face(13.0))
                 v.space()
                 if b.locked is .None { widgets.button(mut v, "revert", "Revert", .Neutral, .Press { what: .Revert }) }
                 widgets.icon_button(mut v, "close", .Close, "Close", widgets.Face { size: 24.0 }, .Press { what: .ClosePeek })
