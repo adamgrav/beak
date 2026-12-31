@@ -140,14 +140,21 @@ impl State {
             self.diff.set_collapsed(file, folded);
         } else if folded {
             self.pages.folded.insert(self.shown[file].clone());
+            self.diff.set_collapsed(file, true);
         } else {
             self.pages.folded.remove(&self.shown[file]);
+            self.diff.show_file_note(file);
         }
     }
 
     /// Has the page of a file that does not show be open the next time.
     pub fn unfold_page(&mut self, key: &Key) {
-        self.pages.folded.remove(key);
+        if self.pages.folded.remove(key)
+            && let Some(file) = self.shown.iter().position(|k| k == key)
+            && self.is_page(file)
+        {
+            self.diff.show_file_note(file);
+        }
     }
 
     /// Shows Markdown files as they read, or their lines.
@@ -159,12 +166,7 @@ impl State {
         let folded: Vec<bool> = (0..self.shown.len()).map(|i| self.is_folded(i)).collect();
         self.pages.on = on;
         for (file, folded) in folded.into_iter().enumerate() {
-            // The page stands where the lines would be.
-            let page = self.is_page(file);
-            self.diff.set_collapsed(file, folded || page);
-            if page {
-                self.fold(file, folded);
-            }
+            self.fold(file, folded);
         }
     }
 
@@ -175,7 +177,7 @@ impl State {
         self.pages.opened.retain(|(k, _)| shown.contains(k));
         for file in 0..self.shown.len() {
             if self.is_page(file) {
-                self.diff.set_collapsed(file, true);
+                self.fold(file, self.is_folded(file));
             }
         }
     }
@@ -214,27 +216,96 @@ fn shows(pairs: &[Pair]) -> Vec<bool> {
         .collect()
 }
 
+enum Entry {
+    Fold(usize, usize),
+    Block(usize),
+}
+
+/// Keep the same runs of unchanged blocks in layout and in the scroll estimate.
+fn entries<'a>(s: &'a State, file: usize, c: &'a Compared) -> impl Iterator<Item = Entry> + 'a {
+    let mut at = 0;
+    let mut until = 0;
+    std::iter::from_fn(move || {
+        if at >= c.pairs.len() {
+            return None;
+        }
+        let start = at;
+        if at >= until {
+            let count = c.shows[at..].iter().take_while(|show| !**show).count();
+            until = at + count;
+            if count >= FEW && !s.pages.opened.contains(&(s.shown[file].clone(), at)) {
+                at = until;
+                return Some(Entry::Fold(start, count));
+            }
+        }
+        at += 1;
+        Some(Entry::Block(start))
+    })
+}
+
+/// Estimate a page before the virtual list mounts it. Count the blocks,
+/// line heights, rules and padding, without building any controls or decoding
+/// images. Layout takes over for wrapped lines and variable-size content.
+pub fn estimate(s: &State, file: usize) -> Option<f32> {
+    let c = s.compared(file)?;
+    let mut height = 48.0;
+    for (n, item) in entries(s, file, &c).enumerate() {
+        let Entry::Block(at) = item else {
+            height += 56.0;
+            continue;
+        };
+        let pair = c.pairs[at];
+        let body = match pair {
+            Pair::Same(_, j) | Pair::Added(j) | Pair::Changed(_, j) => &c.new.blocks[j].body,
+            Pair::Removed(i) => &c.old.blocks[i].body,
+        };
+        height += if n == 0 { 8.0 } else { above(body) };
+        let changed = matches!(pair, Pair::Changed(..));
+        height += match body {
+            Body::Prose(lines) => lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let gap = if i == 0 {
+                        0.0
+                    } else if line.marker.is_some() {
+                        4.0
+                    } else {
+                        8.0
+                    };
+                    let text = if line.level == 0 {
+                        23.0
+                    } else {
+                        markdown::HEADINGS[usize::from(line.level) - 1].1
+                    };
+                    let rule = match (changed, line.level) {
+                        (false, 1) => 9.0,
+                        (false, 2) => 7.0,
+                        _ => 0.0,
+                    };
+                    gap + text + rule
+                })
+                .sum::<f32>(),
+            Body::Table(_, rows) => 2.0 + 35.0 * rows.len() as f32,
+            Body::Code(_, lines) => 20.0 + 19.0 * lines.len() as f32,
+            Body::Other(source) => 23.0 * source.lines().count().max(1) as f32,
+        };
+    }
+    if c.pairs.iter().all(|p| Fate::of(*p) == Fate::Same) {
+        height += 40.0;
+    }
+    Some(height)
+}
+
 /// `file` as it reads, with what changed in it marked.
 pub fn view(s: &State, file: usize, k: &Kit) -> Option<El> {
     let c = s.compared(file)?;
     let mut page = col().w_full().max_w(WIDTH);
-    let shows = &c.shows;
-    let mut i = 0;
-    let mut first = true;
-    while i < c.pairs.len() {
-        let hidden = shows[i..].iter().take_while(|s| !**s).count();
-        let id = (s.shown[file].clone(), i);
-        if hidden >= FEW && !s.pages.opened.contains(&id) {
-            page = page.child(fold(id, hidden, k));
-            first = false;
-            i += hidden;
-            continue;
-        }
-        for at in i..i + hidden.max(1) {
-            page = page.child(block(s, file, &c, at, first, k));
-            first = false;
-        }
-        i += hidden.max(1);
+    for (n, item) in entries(s, file, &c).enumerate() {
+        page = page.child(match item {
+            Entry::Fold(at, count) => fold((s.shown[file].clone(), at), count, k),
+            Entry::Block(at) => block(s, file, &c, at, n == 0, k),
+        });
     }
     if c.pairs.iter().all(|p| Fate::of(*p) == Fate::Same) {
         let words = "Nothing that shows on the page has changed. See Source for the lines.";

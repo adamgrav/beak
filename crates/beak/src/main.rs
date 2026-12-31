@@ -558,7 +558,7 @@ fn rail(s: &State, k: &Kit) -> El {
 }
 
 /// What is below the title bar: `main`, with the sidebar beside it unless there is nothing yet.
-fn body(s: &State, main: El, k: &Kit) -> El {
+fn body(s: &State, main: El, k: &Kit, sidebar: PaneState) -> El {
     // What is left below the bar, however high that is.
     let place = row().key("body").w_full().grow(1.0).min_h(0.0);
     if s.is_blank() || s.is_small() {
@@ -566,7 +566,7 @@ fn body(s: &State, main: El, k: &Kit) -> El {
     }
     let body = SplitView::new(main)
         .sidebar(
-            &s.sidebar,
+            &sidebar,
             |s: &mut State| &mut s.sidebar,
             match s.screen {
                 Screen::Files => sidebar::explorer(s, k),
@@ -689,11 +689,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let (width, height) = cx.window_size();
+    // At high zoom a saved sidebar can be wider than the whole window.
+    // Constrain the rendered copy so resizing back recovers its preference.
+    let limit = (width - RAIL_W).min(s.sidebar.max_width());
+    let sidebar = s
+        .sidebar
+        .with_width(s.sidebar.width())
+        .range(s.sidebar.min_width(), limit);
     let panel_h = s.terminals.shown_height(height - BAR_H);
     let side = if s.is_small() {
         0.0
     } else {
-        RAIL_W + s.sidebar.shown_width()
+        RAIL_W + sidebar.shown_width()
     };
     let main = match s.error.clone() {
         _ if s.is_blank() => start::view(s, &k),
@@ -703,7 +710,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .padding(48.0)
             .center()
             .child(text(m).font(k.ty.ui).color(k.c.text_muted).wrap()),
-        None => panes::view(s, [width - side, height - BAR_H - panel_h], &k),
+        None => panes::view(
+            s,
+            [width - side, height - BAR_H - panel_h],
+            &k,
+            cx.env().scale,
+        ),
     };
     let main = col()
         .w_full()
@@ -716,7 +728,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(k.c.bg_base)
         .on_paste(|s: &mut State, text, _| s.paste_in_terminal(text))
         .child(bar)
-        .child(body(s, main, &k))
+        .child(body(s, main, &k, sidebar))
         // Of the window and of nothing in it, for no screen to push it out.
         .children(pill::view(s, width, panel_h, &k))
         .children(palette::view(s, &k))

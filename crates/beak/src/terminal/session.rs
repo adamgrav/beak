@@ -472,8 +472,10 @@ mod tests {
         assert!(until(|| names(&to_end(None)) == ["sleep"]));
         assert!(has_recipient(other.shell));
         other.send(&b"\x03"[..]);
-        assert!(until(|| !has_recipient(other.shell)));
-        assert!(to_end(None).is_empty());
+        // A job that has exited stops receiving input before its shell
+        // takes the terminal back. Closing still waits for that handoff.
+        assert!(until(|| to_end(None).is_empty()));
+        assert!(!has_recipient(other.shell));
         drop(other);
         // Cancelling the quit and starting a new job in this same tab
         // does not give permission to end the second job.

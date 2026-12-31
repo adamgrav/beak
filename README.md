@@ -51,6 +51,9 @@ just run ~/some/repo
 just check
 ```
 
+The development shell prepares [Rune with Beak's patches](patches/rune/README.md)
+at `target/rune`. Reload the shell if the patches change.
+
 - `crates/beak`: the app.
 - `crates/repo`: reading Git repositories, and saving files.
 - `crates/update-sign`: signs releases for the updater.

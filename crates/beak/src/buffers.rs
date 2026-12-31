@@ -7,8 +7,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune::{El, Key, MultiCaretClick, ScrollPos, Tx, col, el, row, text};
-use rune_edit::TextEdit;
+use rune::{El, Key, MultiCaretClick, ScrollPos, TextEdit, Tx, col, el, row, text};
 use rune_kit::{CodeEditor, IndentStyle, Kit};
 
 use crate::diff_tabs::{self, View};
@@ -250,17 +249,8 @@ impl Buffer {
     /// Only the active side of a split owns undo and redo. Transfer on
     /// pane changes, leaving model identity, IME and selections in place.
     pub fn give_steps(&mut self, to: &mut Buffer) {
-        if self.edit.text != to.edit.text {
-            return;
-        }
-        let history = self
-            .edit
-            .history_json(self.edit.history_capacity(), usize::MAX);
-        to.edit.clear_history();
-        if let Some(history) = history
-            && to.edit.restore_history_json(&history)
-        {
-            self.edit.clear_history();
+        if self.edit.move_plain_history_to(&mut to.edit) {
+            CodeEditor::handoff_highlighting(&self.edit, &to.edit);
         }
     }
 
@@ -713,7 +703,7 @@ pub fn read(root: &Path, path: &str) -> io::Result<(String, Option<&'static str>
 }
 
 /// The open file of `p`, in as much room as given.
-pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
+pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit, scale: f32) -> El {
     let Some(b) = p.current() else {
         return files::nothing_open(k);
     };
@@ -791,7 +781,22 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
                 .child(match b.shown {
                     As::Page => live::view(s, p, b, height, k),
                     As::Source => {
-                        let code = code().height(height).build(k).key(b.key());
+                        // Splitting one source file should not alternate two
+                        // oversized lexer sessions and evict both on each frame.
+                        let source = s
+                            .buffers
+                            .current()
+                            .filter(|other| {
+                                !in_use
+                                    && other.path == b.path
+                                    && other.diff.is_none()
+                                    && other.shown == As::Source
+                            })
+                            .map(|other| &other.edit);
+                        let code = code()
+                            .height(height)
+                            .build_for_panes(k, scale, source)
+                            .key(b.key());
                         let code = scrolls(code, b);
                         if s.peek.is_some() {
                             // It would stay behind where it is.

@@ -1,23 +1,28 @@
 default:
     @just --list
 
+# Verify the shell has the patches in this checkout, also after a branch change.
+[private]
+rune:
+    @sh scripts/rune.sh check
+
 # Open a repository in Beak
-run repo=".":
-    cargo run --release -p beak -- "{{ absolute_path(repo) }}"
+run repo=".": rune
+    cargo run --locked --release -p beak -- "{{ absolute_path(repo) }}"
 
 # Everything that has to pass before a commit
-check:
+check: rune
     cargo fmt --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo test --locked --workspace
 
 # Use Beak at random, looking for text that gets lost
-simulate *args:
+simulate *args: rune
     scripts/simulate.sh {{ args }}
 
 # Measure startup and memory
-bench repo=".":
-    cargo build --release
+bench repo=".": rune
+    cargo build --locked --release
     python3 scripts/bench.py "{{ absolute_path(repo) }}"
 
 # Copy Pierre's icons again, after changing their versions in scripts/icons
@@ -41,10 +46,10 @@ app-icon:
     cp "$out/Assets.car" "$out/Beak.icns" "$assets/"
 
 # Build target/Beak.app, signed for this computer only unless CODESIGN_IDENTITY names a certificate
-app:
+app: rune
     #!/bin/sh
     set -eu
-    cargo build --release -p beak
+    cargo build --locked --release -p beak
     app=target/Beak.app
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/bin"
@@ -79,7 +84,7 @@ release how="": check app
     scripts/release.sh {{ how }}
 
 # Publish the files that `just release` made, with the notes in docs/releases
-publish:
+publish: rune
     scripts/publish.sh
 
 # Install Beak.app, and the beak command in a folder on the PATH

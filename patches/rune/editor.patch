@@ -1,0 +1,1984 @@
+diff --git a/crates/rune-edit/src/history/edit.rs b/crates/rune-edit/src/history/edit.rs
+index 72f857d..eea07a7 100644
+--- a/crates/rune-edit/src/history/edit.rs
++++ b/crates/rune-edit/src/history/edit.rs
+@@ -33,6 +33,22 @@ impl TextEdit {
+         }
+     }
+
++    /// Moves a plain document's undo and redo stacks to its other view.
++    /// The caller identifies the two views of one file. Their selections,
++    /// display mappings, revisions and model identities stay local.
++    pub fn move_plain_history_to(&mut self, to: &mut TextEdit) -> bool {
++        if !self.recording() || !to.recording()
++            || self.is_rich() || to.is_rich() || !self.is_plain() || !to.is_plain()
++            || !self.soft_breaks.is_empty() || !to.soft_breaks.is_empty()
++            || self.text != to.text
++        {
++            return false;
++        }
++        self.break_history_group();
++        to.history = std::mem::replace(&mut self.history, history::empty_history());
++        true
++    }
++
+     /// An undo group opened on the document as it is now.
+     pub(crate) fn group_from_here(&self) -> Group {
+         if self.secure { Group::Unrecorded } else { Group::Open(self.snapshot_now(), Vec::new()) }
+diff --git a/crates/rune-edit/src/history_tests.rs b/crates/rune-edit/src/history_tests.rs
+index fd209d8..141a8f4 100644
+--- a/crates/rune-edit/src/history_tests.rs
++++ b/crates/rune-edit/src/history_tests.rs
+@@ -977,3 +977,57 @@ fn sequential_typing_with_view_snapshots_keeps_history_cow_unshared() {
+     rich.undo();
+     assert_eq!(rich.content_revision(), rev_before_meta_undo, "metadata-only undo must not bump content_revision");
+ }
++
++
++#[test]
++fn split_history_keeps_both_models_and_selections_and_moves_both_stacks() {
++    let mut left = TextEdit::new("sun");
++    left.set_caret(3);
++    left.insert("日");
++    left.insert("moon");
++    left.undo();
++    assert_eq!(left.text, "sun日");
++    left.set_selection(1, 3);
++    let mut right = TextEdit::new(&left.text);
++    right.set_caret(0);
++    let ids = (left.model_id(), right.model_id());
++    let revs = (left.content_revision(), right.content_revision());
++    let history = left.history.clone();
++    assert!(left.move_plain_history_to(&mut right));
++    assert!(std::sync::Arc::ptr_eq(&history, &right.history));
++    assert_eq!(ids, (left.model_id(), right.model_id()));
++    assert_eq!(revs, (left.content_revision(), right.content_revision()));
++    assert_eq!((left.anchor, left.focus, right.anchor, right.focus), (1, 3, 0, 0));
++    assert_eq!(left.history_len(), (0, 0));
++    assert_eq!(right.history_len(), (1, 1));
++    right.redo();
++    assert_eq!(right.text, "sun日moon");
++    right.undo();
++    assert!(right.move_plain_history_to(&mut left));
++    left.undo();
++    assert_eq!(left.text, "sun");
++    left.redo();
++    assert_eq!(left.text, "sun日");
++    left.redo();
++    assert_eq!(left.text, "sun日moon");
++}
++
++#[test]
++fn split_history_keeps_separate_runs_and_refuses_incompatible_destinations() {
++    let mut from = TextEdit::new("");
++    from.ime(&Ime::Commit("abc".into()));
++    let mut to = TextEdit::new("abc");
++    to.set_caret(3);
++    for mut other in [TextEdit::new("xyz"), TextEdit::new("abc").secure(), TextEdit::new("abc").rich()] {
++        assert!(!from.move_plain_history_to(&mut other));
++        assert!(!other.move_plain_history_to(&mut from));
++    }
++    from.undo_group(|edit| assert!(!edit.move_plain_history_to(&mut to)));
++    to.undo_group(|edit| assert!(!from.move_plain_history_to(edit)));
++    assert!(from.move_plain_history_to(&mut to));
++    to.ime(&Ime::Commit("def".into()));
++    to.undo();
++    assert_eq!(to.text, "abc");
++    to.undo();
++    assert_eq!(to.text, "");
++}
+diff --git a/crates/rune-el/src/el/text_spec/shared_spans/in_place.rs b/crates/rune-el/src/el/text_spec/shared_spans/in_place.rs
+index 964f941..85d41b2 100644
+--- a/crates/rune-el/src/el/text_spec/shared_spans/in_place.rs
++++ b/crates/rune-el/src/el/text_spec/shared_spans/in_place.rs
+@@ -276,21 +276,12 @@ impl SharedSpans {
+         }
+     }
+
+-    /// Replaces `range` in a uniquely owned `ColorSharedVec` with `replacement` in place and shifts
+-    /// downstream spans (`range.end..`) by `delta`, preserving its certified proof in
+-    /// `O(|replacement|)`. Returns `Ok(true)` when mutated in place, `Ok(false)` when not a uniquely
+-    /// owned `ColorSharedVec`, or `Err(())` without mutating `self` on out-of-bounds ranges,
+-    /// empty/unsorted/overlapping spans, shifted suffix overflow/underflow, or neighbor overlap.
+-    #[doc(hidden)]
+-    #[allow(clippy::result_unit_err)]
+-    pub fn try_splice_color_in_place(
+-        &mut self,
+-        range: std::ops::Range<usize>,
++    fn validate_color_splice(
++        vec: &[ColorSpan],
++        range: &std::ops::Range<usize>,
+         replacement: &[ColorSpan],
+         delta: isize,
+-    ) -> Result<bool, ()> {
+-        let Self::ColorSharedVec(s) = self else { return Ok(false) };
+-        let Some(vec) = Rc::get_mut(&mut s.spans) else { return Ok(false) };
++    ) -> Result<(), ()> {
+         if range.start > range.end || range.end > vec.len() {
+             return Err(());
+         }
+@@ -315,6 +306,81 @@ impl SharedSpans {
+         } else if prev_end.is_some_and(|pe| next_start.is_some_and(|ns| pe > ns)) {
+             return Err(());
+         }
++        Ok(())
++    }
++
++    /// Build a separate snapshot when a displayed frame still holds the old one.
++    /// Both sides share the in-place splice checks. A constant translation preserves
++    /// order, so only the replacement and its two boundaries need verification.
++    #[doc(hidden)]
++    pub fn try_copy_color_splice(
++        &self,
++        range: std::ops::Range<usize>,
++        replacement: &[ColorSpan],
++        delta: isize,
++        spare: Option<&mut Self>,
++    ) -> Option<Self> {
++        let Self::ColorSharedVec(s) = self else { return None };
++        let old = s.spans.as_slice();
++        Self::validate_color_splice(old, &range, replacement, delta).ok()?;
++        let n = (old.len() - range.len()).checked_add(replacement.len())?;
++        if n == 0 {
++            return Some(Self::Empty);
++        }
++        // The undo slot that will be retired by this commit can fund the
++        // new frame. Never recycle storage held by a renderer or a weak reference.
++        let mut out = spare.and_then(|slot| {
++            let Self::ColorSharedVec(candidate) = slot else { return None };
++            let vec = Rc::get_mut(&mut candidate.spans)?;
++            if vec.capacity() > n.saturating_mul(2) {
++                return None;
++            }
++            let mut reuse = std::mem::take(vec);
++            *slot = Self::Empty;
++            reuse.clear();
++            Some(reuse)
++        }).unwrap_or_default();
++        if out.capacity() < n {
++            // Grow across successive highlight steps instead of reallocating
++            // on each 4k-line continuation. Cap slack for long documents.
++            out.reserve_exact(n.saturating_add((n / 3).min(262_144)));
++        }
++        out.extend_from_slice(&old[..range.start]);
++        out.extend_from_slice(replacement);
++        let suffix = &old[range.end..];
++        if delta == 0 {
++            out.extend_from_slice(suffix);
++        } else {
++            // The extreme endpoints above bound every addition in the sorted suffix.
++            out.extend(suffix.iter().copied().map(|mut sp| {
++                sp.start = sp.start.wrapping_add(delta as u32);
++                sp.end = sp.end.wrapping_add(delta as u32);
++                sp
++            }));
++        }
++        Some(Self::ColorSharedVec(SealedColorSpans {
++            spans: Rc::new(out),
++            proof: s.proof,
++        }))
++    }
++
++    /// Replaces `range` in a uniquely owned `ColorSharedVec` with `replacement` in place and shifts
++    /// downstream spans (`range.end..`) by `delta`, preserving its certified proof in
++    /// `O(|replacement|)`. Returns `Ok(true)` when mutated in place, `Ok(false)` when not a uniquely
++    /// owned `ColorSharedVec`, or `Err(())` without mutating `self` on out-of-bounds ranges,
++    /// empty/unsorted/overlapping spans, shifted suffix overflow/underflow, or neighbor overlap.
++    #[doc(hidden)]
++    #[allow(clippy::result_unit_err)]
++    pub fn try_splice_color_in_place(
++        &mut self,
++        range: std::ops::Range<usize>,
++        replacement: &[ColorSpan],
++        delta: isize,
++    ) -> Result<bool, ()> {
++        let Self::ColorSharedVec(s) = self else { return Ok(false) };
++        let Some(vec) = Rc::get_mut(&mut s.spans) else { return Ok(false) };
++        Self::validate_color_splice(vec, &range, replacement, delta)?;
++        let d = delta as i64;
+         let tail_start = range.start + replacement.len();
+         if replacement.len() == range.end - range.start {
+             vec[range].copy_from_slice(replacement);
+@@ -464,4 +530,116 @@ impl SharedSpans {
+         }
+         el
+     }
+-}
+\ No newline at end of file
++}
++
++#[cfg(test)]
++mod tests {
++    use std::rc::Rc;
++
++    use super::super::{SealedColorSpans, SealedSpanProof, SharedSpans};
++    use crate::Color;
++    use crate::text::{ColorSpan, SpanProof};
++
++    fn cs(start: u32, end: u32) -> ColorSpan {
++        ColorSpan::new(start, end, Color::WHITE)
++    }
++
++    fn colors(spans: &SharedSpans) -> Vec<ColorSpan> {
++        spans.as_color_spans().expect("color-backed").to_vec()
++    }
++
++    fn color_splice(
++        old: &SharedSpans,
++        range: std::ops::Range<usize>,
++        replacement: &[ColorSpan],
++        delta: isize,
++        spare: Option<&mut SharedSpans>,
++    ) -> Option<SharedSpans> {
++        old.try_copy_color_splice(range, replacement, delta, spare)
++    }
++
++    #[test]
++    fn copy_splice_reuses_unique_spare() {
++        let old = SharedSpans::from_color_vec(vec![cs(0, 4), cs(4, 8)]);
++        let mut spare = SharedSpans::from_color_vec(vec![cs(0, 1), cs(1, 2), cs(2, 3)]);
++        let buf = spare.as_color_spans().unwrap().as_ptr();
++        let out = color_splice(&old, 1..1, &[cs(4, 6)], 2, Some(&mut spare)).unwrap();
++        assert!(spare.is_empty());
++        assert_eq!(colors(&out), vec![cs(0, 4), cs(4, 6), cs(6, 10)]);
++        assert_eq!(out.as_color_spans().unwrap().as_ptr(), buf);
++        assert!(out.proof().is_sorted_disjoint());
++    }
++
++    #[test]
++    fn copy_splice_skips_spare_pinned_by_rc() {
++        let old = SharedSpans::from_color_vec(vec![cs(0, 4), cs(4, 8)]);
++        let mut spare = SharedSpans::from_color_vec(vec![cs(0, 1)]);
++        let pin = spare.clone();
++        let buf = spare.as_color_spans().unwrap().as_ptr();
++        let out = color_splice(&old, 1..1, &[cs(4, 6)], 2, Some(&mut spare)).unwrap();
++        assert_eq!(colors(&out), vec![cs(0, 4), cs(4, 6), cs(6, 10)]);
++        assert!(spare.ptr_eq(&pin));
++        assert_eq!(spare.as_color_spans().unwrap().as_ptr(), buf);
++        assert_eq!(colors(&spare), vec![cs(0, 1)]);
++    }
++
++    #[test]
++    fn copy_splice_skips_spare_pinned_by_weak() {
++        let old = SharedSpans::from_color_vec(vec![cs(0, 4), cs(4, 8)]);
++        let mut spare = SharedSpans::from_color_vec(vec![cs(0, 1)]);
++        let weak = Rc::downgrade(spare.as_color_shared_vec().unwrap());
++        let buf = spare.as_color_spans().unwrap().as_ptr();
++        let out = color_splice(&old, 1..1, &[cs(4, 6)], 2, Some(&mut spare)).unwrap();
++        assert_eq!(colors(&out), vec![cs(0, 4), cs(4, 6), cs(6, 10)]);
++        assert_eq!(spare.as_color_spans().unwrap().as_ptr(), buf);
++        assert_eq!(colors(&spare), vec![cs(0, 1)]);
++        let upgraded = weak.upgrade().expect("spare remains alive");
++        assert!(Rc::ptr_eq(&upgraded, spare.as_color_shared_vec().unwrap()));
++        drop(upgraded);
++        assert_eq!(Rc::strong_count(spare.as_color_shared_vec().unwrap()), 1);
++    }
++
++    #[test]
++    fn copy_splice_rejected_shift_leaves_spare_untouched() {
++        let old = SharedSpans::from_color_vec(vec![cs(0, 4), cs(4, 8)]);
++        let mut spare = SharedSpans::from_color_vec(vec![cs(0, 1)]);
++        let buf = spare.as_color_spans().unwrap().as_ptr();
++        // Suffix underflow and neighbor overlap are both rejected before touching spare.
++        assert!(color_splice(&old, 1..1, &[cs(4, 6)], -5, Some(&mut spare)).is_none());
++        assert!(color_splice(&old, 1..1, &[cs(4, 6)], 0, Some(&mut spare)).is_none());
++        assert_eq!(spare.as_color_spans().unwrap().as_ptr(), buf);
++        assert_eq!(colors(&spare), vec![cs(0, 1)]);
++    }
++
++    #[test]
++    fn copy_splice_empty_replacement_and_empty_result() {
++        let old = SharedSpans::from_color_vec(vec![cs(0, 4), cs(4, 8)]);
++        let mut spare = SharedSpans::from_color_vec(vec![cs(0, 1)]);
++        let buf = spare.as_color_spans().unwrap().as_ptr();
++        let empty = color_splice(&old, 0..2, &[], 0, Some(&mut spare));
++        assert!(matches!(empty, Some(SharedSpans::Empty)));
++        assert_eq!(spare.as_color_spans().unwrap().as_ptr(), buf);
++        assert_eq!(colors(&spare), vec![cs(0, 1)]);
++        let out = color_splice(&old, 1..2, &[], 0, None).unwrap();
++        assert_eq!(colors(&out), vec![cs(0, 4)]);
++        assert!(out.proof().is_sorted_disjoint());
++    }
++
++    #[test]
++    fn copy_splice_rejects_oversized_spare_capacity() {
++        let old = SharedSpans::from_color_vec(vec![cs(0, 4), cs(8, 12)]);
++        let mut vec = Vec::with_capacity(64);
++        vec.push(cs(0, 1));
++        let mut spare = SharedSpans::ColorSharedVec(SealedColorSpans {
++            spans: Rc::new(vec),
++            proof: SealedSpanProof::new(SpanProof::EMPTY, true),
++        });
++        let buf = spare.as_color_spans().unwrap().as_ptr();
++        let out = color_splice(&old, 1..1, &[cs(4, 6)], 0, Some(&mut spare)).unwrap();
++        assert_eq!(colors(&out), vec![cs(0, 4), cs(4, 6), cs(8, 12)]);
++        assert_ne!(out.as_color_spans().unwrap().as_ptr(), buf);
++        assert_eq!(spare.as_color_spans().unwrap().as_ptr(), buf);
++        assert_eq!(spare.as_color_shared_vec().unwrap().capacity(), 64);
++        assert_eq!(colors(&spare), vec![cs(0, 1)]);
++    }
++}
+diff --git a/crates/rune-kit-core/src/code_editor/gutter.rs b/crates/rune-kit-core/src/code_editor/gutter.rs
+index 533c02e..36c5f09 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter.rs
+@@ -419,6 +419,7 @@ pub(super) fn build_gutter(
+     on_gutter_press: Option<&GutterPressFn>,
+     editor_select: Option<EditorGutterSelect>,
+     disabled: bool,
++    scale: f32,
+ ) -> El {
+     let marker_lanes = markers_cfg.lane_count();
+     if marker_lanes > 0 && !markers_cfg.explicit_width {
+@@ -502,7 +503,7 @@ pub(super) fn build_gutter(
+
+     gutter = gutter.child(numbers);
+     if has_aligned {
+-        for line_el in build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, &number_colors) {
++        for line_el in build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, &number_colors, scale) {
+             gutter = gutter.child(line_el);
+         }
+     }
+@@ -786,6 +787,7 @@ impl<'a> LineNumberGutter<'a> {
+             self.on_gutter_press.as_ref(),
+             None,
+             false,
++            0.0,
+         )
+     }
+ }
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/caches.rs b/crates/rune-kit-core/src/code_editor/gutter/caches.rs
+index 2135cb3..258d9a8 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/caches.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/caches.rs
+@@ -216,6 +216,7 @@ pub(crate) struct GutterCaches {
+     next_seq: u64,
+     claimed_ordinals: HashMap<u64, ClaimedSite, BuildHasherDefault<rune_motion::Fx>>,
+     pub(super) wrap_rows: Budget<u64, WrapRowsBucket>,
++    pub(super) flat_editors: [Option<super::wrap_rows::FlatEditorRows>; 4],
+     pub(super) active_drag: Option<ActiveGutterDrag>,
+ }
+
+@@ -227,6 +228,7 @@ impl GutterCaches {
+             next_seq: 0,
+             claimed_ordinals: HashMap::default(),
+             wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
++            flat_editors: [None; 4],
+             active_drag: None,
+         }
+     }
+@@ -269,6 +271,7 @@ impl GutterCaches {
+         self.call_sites.shrink_to_fit();
+         self.claimed_ordinals.clear();
+         self.claimed_ordinals.shrink_to_fit();
++        self.flat_editors.fill(None);
+         self.wrap_rows.rest_at(commit_gen);
+     }
+
+@@ -285,6 +288,7 @@ impl GutterCaches {
+             self.claimed_ordinals.retain(|_, site| site.prune_dead());
+             shrink_sparse_map(&mut self.claimed_ordinals);
+         }
++        self.flat_editors.fill(None);
+         self.wrap_rows.trim_unused_at(commit_gen);
+     }
+
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/fills.rs b/crates/rune-kit-core/src/code_editor/gutter/fills.rs
+index e45f45e..b799577 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/fills.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/fills.rs
+@@ -605,6 +605,7 @@ pub(in crate::code_editor) fn build_gutter_number_spans(
+ /// Builds pinned right-aligned line-number elements at each visible line's measured `y` coordinate
+ /// when CJK/fallback font metrics inflate one or more rows above `line_px`, applying the same
+ /// deduplicated `number_colors` resolved for standard `gutter-numbers`.
++#[allow(clippy::too_many_arguments)]
+ pub(super) fn build_aligned_gutter_lines(
+     k: &Kit,
+     lines: &[AlignedGutterLine],
+@@ -613,33 +614,102 @@ pub(super) fn build_aligned_gutter_lines(
+     pad_r: f32,
+     pad_y: f32,
+     number_colors: &[(usize, Color)],
++    scale: f32,
+ ) -> Vec<El> {
+-    let mut color_idx = 0usize;
+-    lines
+-        .iter()
+-        .enumerate()
+-        .map(|(idx, line)| {
+-            while color_idx < number_colors.len() && number_colors[color_idx].0 < idx {
+-                color_idx += 1;
++    let mut out = Vec::new();
++    let pack = lines.len() >= 256 && scale.is_finite() && scale > 0.0
++        && matches!(style.family, rune::Family::Mono | rune::Family::SystemMono)
++        && rune::text::ascii_metrics(style).is_some_and(|(widths, _, _)| {
++            let digits = &widths[16..26];
++            digits.iter().all(|w| *w == digits[0])
++        });
++    let baseline = |h: f32| {
++        let font = TextStyle { size: style.size * scale, line_height: h * scale, ..style };
++        rune::text::measure_line_metrics("0", font, None).first().map(|m| m.baseline)
++    };
++    let normal = if pack { baseline(style.line_px()) } else { None };
++    let mut last = (0.0, 0.0);
++    let mut colors = number_colors.iter().copied().peekable();
++    let mut idx = 0usize;
++    while idx < lines.len() {
++        let line = &lines[idx];
++        let colored = colors.next_if(|&(at, _)| at == idx);
++        let color = colored.map_or(k.c.text_faint, |(_, c)| c);
++        let mut end = idx + 1;
++        // A fallback font can lift all 100k rows. Pack consecutive rows
++        // with equal spacing into multiline labels. Keep exact positions
++        // for irregular rows and split on any number color override.
++        // Align::End positions the entire text box, so start a new one
++        // whenever the decimal width changes.
++        if normal.is_some() && colored.is_none() && line.height.is_finite() && line.height > 0.0 {
++            let digits = line.line_number.max(1).ilog10() + 1;
++            let limit = 10usize.saturating_pow(digits);
++            let stop = colors.peek().map_or(lines.len(), |&(n, _)| n.min(lines.len()));
++            while end < stop && end - idx < 4096 {
++                let next = &lines[end];
++                let offset = end - idx;
++                let wanted = (f64::from(line.y) + offset as f64 * f64::from(line.height)) as f32;
++                if next.height != line.height || next.y != wanted
++                    || next.line_number >= limit
++                    || line.line_number.checked_add(offset) != Some(next.line_number)
++                {
++                    break;
++                }
++                end += 1;
++            }
++        }
++        // A label's origin snaps once, then its lines advance in device
++        // pixels. Interleave up to ten labels at fractional zoom so every
++        // subsequent baseline lands an integer number of pixels away.
++        let stride = (1..=10).find(|&n| {
++            let px = (line.height * n as f32) * scale;
++            px.fract() == 0.0 && end - idx >= 8 * n
++        });
++        let (prefix, stride, lift) = if let Some(stride) = stride {
++            let step = line.height * stride as f32;
++            if last.0 != step {
++                let shift = baseline(step).zip(normal).map_or(0.0, |(a, b)| (a - b) / scale);
++                last = (step, shift);
+             }
+-            let color = if number_colors.get(color_idx).is_some_and(|&(v, _)| v == idx) {
+-                number_colors[color_idx].1
++            ("gutter-run-", stride, last.1)
++        } else {
++            // Emit every row in the verified range individually. Do not
++            // scan the same 4096 rows again at each unsupported scale.
++            ("gutter-line-", end - idx, 0.0)
++        };
++        for start in idx..idx + stride {
++            let row = &lines[start];
++            let count = (end - start).div_ceil(stride);
++            let label = if count == 1 {
++                text(format_args!("{}", row.line_number)).font(style)
+             } else {
+-                k.c.text_faint
++                let numbers = if stride == 1 {
++                    super::plan::format_uniform_gutter_numbers(row.line_number, count)
++                } else {
++                    use std::fmt::Write as _;
++                    let mut buf = String::with_capacity(count * (row.line_number.max(1).ilog10() as usize + 2));
++                    for i in (start..end).step_by(stride) {
++                        if i != start { buf.push('\n'); }
++                        write!(buf, "{}", lines[i].line_number).unwrap();
++                    }
++                    buf
++                };
++                text(numbers).font(style.lh(row.height * stride as f32)).by_line()
+             };
+-            text(format_args!("{}", line.line_number))
+-                .key(StackKey::prefixed("gutter-line-", idx).as_str())
++            out.push(label
++                .key(StackKey::prefixed(prefix, start).as_str())
+                 .dir(Direction::Ltr)
+-                .font(style)
+                 .align(Align::End)
+                 .color(color)
+-                .pin(Some(pad_l), Some(pad_y + line.y), Some(pad_r), None)
+-                .h(line.height)
++                .pin(Some(pad_l), Some(pad_y + row.y - lift), Some(pad_r), None)
++                .h(row.height * ((count - 1) * stride + 1) as f32 + lift)
+                 .motion(Spring::NONE)
+                 .motion_intent(MotionIntent::STEP)
+-                .a11y_hidden()
+-        })
+-        .collect()
++                .a11y_hidden());
++        }
++        idx = end;
++    }
++    out
+ }
+
+ #[cfg(test)]
+@@ -668,6 +738,88 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn packed_labels_keep_irregular_rows_folds_width_changes_and_colors() {
++        let k = Kit::neutral(true);
++        let mut rows: Vec<_> = (0..10000).map(|i| AlignedGutterLine {
++            line_number: i + 1,
++            y: 21.0 * i as f32,
++            height: 21.0,
++        }).collect();
++        for row in &mut rows[380..] { row.line_number += 10; }
++        rows[500].height = 25.0;
++        for row in &mut rows[501..] { row.y += 4.0; }
++        rows[581].y += 0.125;
++        let labels = build_aligned_gutter_lines(
++            &k, &rows, k.ty.mono, 4.0, 4.0, 0.0, &[(10, Color::WHITE), (125, Color::WHITE)], 2.0,
++        );
++        assert!(labels.len() < 60, "expected grouped numbers, got {}", labels.len());
++        let mut at = 0;
++        for el in &labels {
++            let label = el.text.as_deref().unwrap().content.as_str();
++            let start = at;
++            for decimal in label.lines() {
++                assert_eq!(decimal, rows[at].line_number.to_string());
++                assert_eq!(decimal.len(), rows[start].line_number.to_string().len());
++                assert_eq!(rows[at].line_number, rows[start].line_number + at - start);
++                assert_eq!(rows[at].height, rows[start].height);
++                assert_eq!(rows[at].y, rows[start].y + rows[start].height * (at - start) as f32);
++                if matches!(at, 10 | 125 | 500 | 581) { assert_eq!(label, decimal); }
++                at += 1;
++            }
++            assert!(at > start && at - start <= 4096);
++            let family = if at - start == 1 { "line" } else { "run" };
++            assert_eq!(el.key_ref(), Some(format!("gutter-{family}-{start}").as_str()));
++        }
++        assert_eq!(at, rows.len());
++        // An unknown scale cannot certify device-pixel alignment.
++        let fallbacks = build_aligned_gutter_lines(
++            &k, &rows[..300], k.ty.mono, 4.0, 4.0, 0.0, &[], f32::NAN,
++        );
++        assert_eq!(fallbacks.len(), 300);
++        // No stride up to ten can turn 21 * 1.15 into whole pixels.
++        let odd_scale = build_aligned_gutter_lines(
++            &k, &rows, k.ty.mono, 4.0, 4.0, 0.0, &[(172, Color::WHITE)], 1.15,
++        );
++        assert_eq!(odd_scale.len(), rows.len());
++        for (i, label) in odd_scale.iter().enumerate() {
++            assert_eq!(label.text.as_deref().unwrap().content.as_str(), rows[i].line_number.to_string());
++            assert_eq!(label.key_ref(), Some(format!("gutter-line-{i}").as_str()));
++        }
++    }
++
++    #[test]
++    fn fractional_scale_does_not_accumulate_half_pixel_rounding_across_lines() {
++        let k = Kit::neutral(true);
++        let rows: Vec<_> = (0..4099).map(|i| AlignedGutterLine {
++            line_number: i + 1,
++            y: 1.0 + 21.0 * i as f32,
++            height: 21.0,
++        }).collect();
++        for scale in [1.5, 1.6, 1.8, 2.2, 2.5, 3.5] {
++            let labels = build_aligned_gutter_lines(
++                &k, &rows, k.ty.mono, 4.0, 4.0, 8.0, &[(1200, Color::WHITE)], scale,
++            );
++            assert!(labels.len() < 90, "scale {scale}: expected groups, got {}", labels.len());
++            let mut numbers = Vec::new();
++            for label in &labels {
++                let t = label.text.as_deref().unwrap();
++                let group: Vec<usize> = t.content.as_str().lines().map(|n| n.parse().unwrap()).collect();
++                if group.contains(&1201) { assert_eq!(group, [1201]); }
++                if group.len() > 1 {
++                    let step_px = t.style.line_px() * scale;
++                    assert_eq!(step_px, step_px.round());
++                    for pair in group.windows(2) {
++                        assert_eq!((pair[1] - pair[0]) as f32 * 21.0 * scale, step_px);
++                    }
++                }
++                numbers.extend(group);
++            }
++            numbers.sort_unstable();
++            assert!(numbers.into_iter().eq(1..=rows.len()));
++        }
++    }
++
+     #[test]
+     fn stack_buf_and_aligned_or_tall_fill_builders_match_formatted_strings() {
+         let mut small = StackBuf::<8>::new();
+@@ -686,7 +838,7 @@ mod tests {
+         let nums: Vec<usize> = (0..=200).chain([1000, usize::MAX]).collect();
+         let aligned: Vec<AlignedGutterLine> =
+             nums.iter().map(|&line_number| AlignedGutterLine { line_number, y: 0.0, height: 18.0 }).collect();
+-        let line_els = build_aligned_gutter_lines(&k, &aligned, k.ty.mono, 4.0, 4.0, 0.0, &[]);
++        let line_els = build_aligned_gutter_lines(&k, &aligned, k.ty.mono, 4.0, 4.0, 0.0, &[], 2.0);
+         assert_eq!(line_els.len(), nums.len());
+         for (idx, (el, &line_num)) in line_els.iter().zip(&nums).enumerate() {
+             assert_eq!(el.key_ref(), Some(format!("gutter-line-{idx}").as_str()));
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/gutter_perf_tests.rs b/crates/rune-kit-core/src/code_editor/gutter/gutter_perf_tests.rs
+index e9ebf35..7cf2124 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/gutter_perf_tests.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/gutter_perf_tests.rs
+@@ -5,7 +5,8 @@ use rune::{Cx, El, Env, Runtime, el};
+
+ use super::compact::{DocFingerprints, SUPERBLOCK_GROUPS, SuperblockDigest, choose_block_lines};
+ use super::super::plan::{
+-    DecimalCursor, GutterPlanCache, TEST_MAX_PLAN_CACHE_BYTES, format_uniform_gutter_numbers, plan_cache_slot,
++    DecimalCursor, GutterPlanCache, LargeUniformGutterTextCache, TEST_MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES,
++    TEST_MAX_PLAN_CACHE_BYTES, format_uniform_gutter_numbers, large_uniform_gutter_text_slot, plan_cache_slot,
+     uniform_gutter_num_range,
+ };
+ use super::scan::{
+@@ -722,6 +723,86 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
+     .unwrap();
+ }
+
++#[test]
++fn large_uniform_gutter_text_reuses_bounded_slot_with_isolation_and_lifecycle() {
++    std::thread::spawn(|| {
++        let style = Kit::neutral(true).ty.mono;
++        let opts = |first_line: usize, active_line: Option<usize>| GutterOptions {
++            first_line, min_digits: None, explicit_width: None, active_line, wrap_width: None,
++            wrap_pending: false, wrap_anywhere: false, line_starts: None, format_numbers: true,
++        };
++        let build = |first_line: usize, line_count: usize, active_line: Option<usize>| {
++            GutterPlan::build_with_folds("", "", line_count, style, opts(first_line, active_line), None, None)
++        };
++
++        let slot = large_uniform_gutter_text_slot();
++        let line_count = 100_000usize;
++        let p1 = build(1, line_count, Some(line_count - 1));
++        let expected_len = uniform_gutter_num_range(1, line_count - 1).end;
++        assert!(expected_len > TEST_MAX_PLAN_CACHE_BYTES && expected_len <= TEST_MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES);
++        assert_eq!(&p1.gutter_text[p1.active_num_range.clone()], "100000");
++        assert_eq!((p1.gutter_text.len(), slot.borrow().bytes()), (expected_len, expected_len));
++        assert_eq!(plan_cache_slot().borrow().bytes(), 0, "oversized uniform text must bypass GutterPlanCache");
++
++        let p2 = build(1, line_count, Some(line_count / 2));
++        assert_eq!(p2.gutter_text.as_str(), p1.gutter_text.as_str());
++        assert_eq!(p2.gutter_text.as_str().as_ptr(), p1.gutter_text.as_str().as_ptr(), "same key shares large text");
++        assert_eq!(&p2.gutter_text[p2.active_num_range.clone()], "50001");
++        assert!(p2.fold_markers.is_empty() && p2.aligned_lines.is_empty());
++
++        // Secure builds neither read nor replace the shared slot, even for identical keys.
++        let sec = GutterPlan::build_with_folds_secure("", "", line_count, style, opts(1, Some(0)), None, None);
++        assert_eq!(sec.gutter_text.as_str(), p1.gutter_text.as_str());
++        assert_ne!(sec.gutter_text.as_str().as_ptr(), p1.gutter_text.as_str().as_ptr(), "secure must not reuse Rc");
++        assert_eq!(build(1, line_count, Some(0)).gutter_text.as_str().as_ptr(), p1.gutter_text.as_str().as_ptr());
++
++        // Different key replaces the single entry; reentrant build falls back to fresh formatting.
++        let other = build(2, line_count, None);
++        assert_ne!(other.gutter_text.as_str().as_ptr(), p1.gutter_text.as_str().as_ptr());
++        assert_eq!(slot.borrow().bytes(), other.gutter_text.len());
++        {
++            let _held = slot.borrow_mut();
++            let cont = build(2, line_count, Some(3));
++            assert_eq!(cont.gutter_text.as_str(), other.gutter_text.as_str());
++            assert_ne!(cont.gutter_text.as_str().as_ptr(), other.gutter_text.as_str().as_ptr());
++        }
++
++        // Over-capacity text is rejected without dropping the existing entry.
++        let before = slot.borrow().bytes();
++        slot.borrow_mut().insert(1, 1, Rc::from("x".repeat(TEST_MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES + 1)));
++        assert_eq!(slot.borrow().bytes(), before, "over-cap text must not enter large slot");
++
++        // Runtime lifecycle: trim_unused and rest clear the per-runtime slot.
++        struct App { show: bool, slot: Rc<RefCell<Option<Rc<RefCell<LargeUniformGutterTextCache>>>>> }
++        fn view(s: &App, _: &mut Cx<App>) -> El {
++            if s.show {
++                let _ = GutterPlan::build("", 100_000, Kit::neutral(true).ty.mono, 0, None, true);
++                *s.slot.borrow_mut() = Some(large_uniform_gutter_text_slot());
++            }
++            el()
++        }
++        let cap = Rc::new(RefCell::new(None));
++        let mut rt = Runtime::new(
++            App { show: true, slot: Rc::clone(&cap) }, view, (240.0, 160.0), Env::new(true, 1.0),
++        );
++        rt.frame(0.0);
++        let rt_slot = cap.borrow().clone().expect("large uniform text slot");
++        assert!(rt_slot.borrow().bytes() > TEST_MAX_PLAN_CACHE_BYTES);
++        rt.core_mut().trim_unused();
++        assert_eq!(rt_slot.borrow().bytes(), 0, "trim_unused must clear large uniform text slot");
++        rt.update(|s, _| s.show = true);
++        rt.frame(1.0 / 60.0);
++        let rt_slot = cap.borrow().clone().expect("rebuilt large uniform text slot");
++        assert!(rt_slot.borrow().bytes() > TEST_MAX_PLAN_CACHE_BYTES);
++        rt.update(|s, _| s.show = false);
++        rt.frame(2.0 / 60.0);
++        rt.rest();
++        assert_eq!(rt_slot.borrow().bytes(), 0, "rest must clear large uniform text slot");
++    })
++    .join()
++    .unwrap();
++}
++
+ fn make_large_tex_fixture(lines: usize) -> String {
+     let mut out = String::with_capacity(lines * 68);
+     for i in 0..lines {
+@@ -924,3 +1005,76 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
+     .join()
+     .unwrap();
+ }
++
++fn check_flat_editor(edit: &rune::TextEdit, label: &str, style: rune::TextStyle) -> usize {
++    let count = 1 + edit.text.bytes().filter(|&b| b == b'\n').count();
++    let snap = edit.view_snapshot_certified();
++    assert!(snap.certified_text_hash().is_some());
++    take_measured_logical_lines();
++    let got = super::flat_editor_rows(&snap, count, style);
++    let measured = take_measured_logical_lines();
++    let expected = line_metrics_per_logical_line_uncached(&snap.text, count, style, None, false, None);
++    assert_metrics_eq(&got, &expected, label);
++    measured
++}
++
++#[test]
++fn flat_editor_does_not_evict_the_other_side_of_a_split() {
++    std::thread::spawn(|| {
++        let style = Kit::neutral(true).ty.mono;
++        let mut left = rune::TextEdit::new("let a = 1;\n".repeat(200));
++        let mut right = rune::TextEdit::new("let b = 2;\n".repeat(250));
++        for e in [&left, &right] {
++            check_flat_editor(e, "initial", style);
++        }
++        for e in [&left, &right] {
++            assert!(gutter_caches_slot().borrow().flat_editors.iter().flatten().any(|r| r.model == e.model_id()));
++        }
++        for e in [&mut left, &mut right] {
++            e.set_caret(2);
++            e.insert("x");
++            assert_eq!(check_flat_editor(e, "in split", style), 1);
++            assert_eq!(check_flat_editor(e, "same", style), 0);
++        }
++    }).join().unwrap();
++}
++
++#[test]
++fn flat_editor_uses_one_line_only_for_an_exact_splice() {
++    std::thread::spawn(|| {
++        let style = Kit::neutral(true).ty.mono;
++        let mut edit = rune::TextEdit::new(&"let count = 42;\r\n".repeat(5000));
++        let check = |edit: &rune::TextEdit, label: &str| check_flat_editor(edit, label, style);
++        check(&edit, "initial");
++        edit.set_caret(5);
++        edit.insert("xy");
++        assert_eq!(check(&edit, "first line"), 1);
++        assert_eq!(check(&edit, "same"), 0);
++        edit.set_selection(19, 21);
++        edit.insert("z");
++        assert_eq!(check(&edit, "replace"), 1);
++        edit.set_caret(edit.text.len());
++        edit.insert("last");
++        assert_eq!(check(&edit, "last"), 1);
++        for text in ["é", "漢", "🥙", "\n", "a\r\nb", "\u{2028}", "\u{0301}", "\t"] {
++            edit.set_caret(edit.text.len());
++            edit.insert(text);
++            check(&edit, text);
++        }
++        edit.set_selection(0, 40);
++        edit.insert("first\nsecond\n");
++        check(&edit, "replace across breaks");
++        edit.text.replace_range(0..5, "words");
++        check(&edit, "direct write before snapshot");
++        edit.set_caret(0);
++        edit.insert("next");
++        edit.insert("edit");
++        check(&edit, "skipped revision");
++        // An uncertified snapshot must never enter or replace the editor slot.
++        let prior = gutter_caches_slot().borrow().flat_editors.map(|v| v.map(|r| (r.model, r.rev, r.hash)));
++        let other = rune::TextEdit::new("other");
++        let _ = super::flat_editor_rows(&other, 1, style);
++        let after = gutter_caches_slot().borrow().flat_editors.map(|v| v.map(|r| (r.model, r.rev, r.hash)));
++        assert_eq!(prior, after);
++    }).join().unwrap();
++}
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/plan.rs b/crates/rune-kit-core/src/code_editor/gutter/plan.rs
+index 9afb7a1..16f7d88 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/plan.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/plan.rs
+@@ -15,12 +15,16 @@ use rune::TextStyle;
+ use rune::el::TextStr;
+
+ #[cfg(test)]
+-pub(super) use self::cache::{GutterPlanCache, TEST_MAX_PLAN_CACHE_BYTES};
++pub(super) use self::cache::{
++    GutterPlanCache, LargeUniformGutterTextCache, TEST_MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES,
++    TEST_MAX_PLAN_CACHE_BYTES,
++};
+ use self::cache::{
+-    CachedGutterPlan, MAX_PLAN_CACHE_BYTES, empty_aligned_lines, empty_collapsed_fold_ends, empty_fold_markers,
+-    empty_line_bounds, empty_num_ranges, empty_row_ys, empty_rows, folds_signature,
++    CachedGutterPlan, MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES, MAX_PLAN_CACHE_BYTES, empty_aligned_lines,
++    empty_collapsed_fold_ends, empty_fold_markers, empty_line_bounds, empty_num_ranges, empty_row_ys, empty_rows,
++    folds_signature,
+ };
+-pub(super) use self::cache::plan_cache_slot;
++pub(super) use self::cache::{large_uniform_gutter_text_slot, plan_cache_slot};
+ pub(super) use self::numbers::{DecimalCursor, format_uniform_gutter_numbers, uniform_gutter_num_range};
+ use super::wrap_rows::{
+     CachedLineMetrics, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
+@@ -379,7 +383,19 @@ impl GutterPlan {
+         folds: Option<&FoldMap>,
+         byte_map: Option<&FoldByteMap>,
+     ) -> GutterPlan {
+-        Self::build_with_folds_inner(authored_source, display_text, line_count, style, opts, folds, byte_map, false)
++        Self::build_with_folds_inner(authored_source, display_text, line_count, style, opts, folds, byte_map, false, None)
++    }
++
++    /// Uses an isolated, certified snapshot, never the application's mutable text.
++    pub(in crate::code_editor) fn build_plain_editor(
++        edit: &rune::TextEdit,
++        line_count: usize,
++        style: TextStyle,
++        opts: GutterOptions<'_>,
++    ) -> GutterPlan {
++        Self::build_with_folds_inner(
++            &edit.text, &edit.text, line_count, style, opts, None, None, edit.is_secure(), Some(edit),
++        )
+     }
+
+     /// Uncached variant of [`Self::build_with_folds`] for `.secure()` editors so plaintext never
+@@ -393,7 +409,7 @@ impl GutterPlan {
+         folds: Option<&FoldMap>,
+         byte_map: Option<&FoldByteMap>,
+     ) -> GutterPlan {
+-        Self::build_with_folds_inner(authored_source, display_text, line_count, style, opts, folds, byte_map, true)
++        Self::build_with_folds_inner(authored_source, display_text, line_count, style, opts, folds, byte_map, true, None)
+     }
+
+     #[allow(clippy::too_many_arguments)]
+@@ -406,6 +422,7 @@ impl GutterPlan {
+         folds: Option<&FoldMap>,
+         byte_map: Option<&FoldByteMap>,
+         secure: bool,
++        editor: Option<&rune::TextEdit>,
+     ) -> GutterPlan {
+         let folds = folds.filter(|f| f.has_folds());
+         let has_folds = folds.is_some();
+@@ -440,6 +457,10 @@ impl GutterPlan {
+             let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
+             if secure {
+                 line_metrics_per_logical_line_uncached(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
++            } else if let Some(edit) = editor
++                && wrap_width.is_none() && measure_starts.is_none() && vis_count >= 4096
++            {
++                super::wrap_rows::flat_editor_rows(edit, vis_count, style)
+             } else {
+                 line_metrics_per_logical_line(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
+             }
+@@ -552,7 +573,6 @@ impl GutterPlan {
+                 Some(al) => (uniform_gutter_num_range(first_line, al), (al as f64 * f64::from(row_h)) as f32, row_h),
+                 None => (0..0, 0.0, line_px),
+             };
+-            let gutter_text = format_uniform_gutter_numbers(first_line, vis_count);
+             let aligned_lines: Rc<[AlignedGutterLine]> = if has_inflated {
+                 (0..vis_count)
+                     .map(|vis_idx| AlignedGutterLine {
+@@ -565,12 +585,31 @@ impl GutterPlan {
+                 empty_aligned_lines()
+             };
+             let uniform_rows = Some((vis_count, row_h));
+-            let bytes = gutter_text
+-                .len()
++            let text_bytes = uniform_gutter_num_range(first_line, vis_count - 1).end;
++            let bytes = text_bytes
+                 .saturating_add(aligned_lines.len().saturating_mul(size_of::<AlignedGutterLine>()))
+                 .saturating_add(96);
+-            let gutter_text = if let Some(slot) = plan_cache && bytes <= MAX_PLAN_CACHE_BYTES {
+-                let shared_text: Rc<str> = Rc::from(gutter_text);
++            let large_text = if plan_cache.is_some()
++                && bytes > MAX_PLAN_CACHE_BYTES
++                && text_bytes <= MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES
++            {
++                let large_slot = large_uniform_gutter_text_slot();
++                if let Some(hit) = large_slot.try_borrow().ok().and_then(|slot| slot.get(first_line, vis_count)) {
++                    Some(hit)
++                } else {
++                    let shared: Rc<str> = Rc::from(format_uniform_gutter_numbers(first_line, vis_count));
++                    if let Ok(mut slot) = large_slot.try_borrow_mut() {
++                        slot.insert(first_line, vis_count, Rc::clone(&shared));
++                    }
++                    Some(shared)
++                }
++            } else {
++                None
++            };
++            let gutter_text = if let Some(shared) = large_text {
++                TextStr::from(shared)
++            } else if let Some(slot) = plan_cache && bytes <= MAX_PLAN_CACHE_BYTES {
++                let shared_text: Rc<str> = Rc::from(format_uniform_gutter_numbers(first_line, vis_count));
+                 slot.borrow_mut().insert(CachedGutterPlan {
+                     first_line,
+                     vis_count,
+@@ -592,7 +631,7 @@ impl GutterPlan {
+                 });
+                 TextStr::from(shared_text)
+             } else {
+-                TextStr::from(gutter_text)
++                TextStr::from(format_uniform_gutter_numbers(first_line, vis_count))
+             };
+             return GutterPlan {
+                 gutter_width, gutter_text, active_num_range, active_vis, active_y, active_h, first_line, line_px,
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/plan/cache.rs b/crates/rune-kit-core/src/code_editor/gutter/plan/cache.rs
+index 90642a5..3c68e19 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/plan/cache.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/plan/cache.rs
+@@ -11,9 +11,15 @@ use crate::code_editor::fold::{FoldMap, FoldMarker};
+
+ const MAX_PLAN_CACHE_ENTRIES: usize = 4;
+ pub(super) const MAX_PLAN_CACHE_BYTES: usize = 256 * 1024;
++/// Maximum byte length of a uniform line-number text retained by the single large-text slot.
++/// Longer texts are formatted afresh so one very large document cannot pin unbounded memory.
++pub(super) const MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+ #[cfg(test)]
+ pub(in crate::code_editor::gutter) const TEST_MAX_PLAN_CACHE_BYTES: usize = MAX_PLAN_CACHE_BYTES;
++#[cfg(test)]
++pub(in crate::code_editor::gutter) const TEST_MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES: usize =
++    MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES;
+
+ pub(super) fn empty_rows() -> Rc<[usize]> {
+     rune_core::tls::thread_local! { static E: Rc<[usize]> = Rc::from([]); }
+@@ -177,3 +183,47 @@ pub(in crate::code_editor::gutter) fn plan_cache_slot() -> Rc<RefCell<GutterPlan
+         Some(GutterPlanCache::clear),
+     )
+ }
++
++struct CachedLargeUniformGutterText {
++    first_line: usize,
++    vis_count: usize,
++    text: Rc<str>,
++}
++
++/// Bounded single-entry store for uniform gutter digit text that exceeds [`MAX_PLAN_CACHE_BYTES`].
++/// Cleared on runtime trim/rest and never consulted for `.secure()` or pending-wrap plans.
++#[derive(Default)]
++pub(in crate::code_editor::gutter) struct LargeUniformGutterTextCache {
++    entry: Option<CachedLargeUniformGutterText>,
++}
++
++impl LargeUniformGutterTextCache {
++    pub(super) fn get(&self, first_line: usize, vis_count: usize) -> Option<Rc<str>> {
++        let entry = self.entry.as_ref()?;
++        (entry.first_line == first_line && entry.vis_count == vis_count).then(|| Rc::clone(&entry.text))
++    }
++
++    pub(in crate::code_editor::gutter) fn insert(&mut self, first_line: usize, vis_count: usize, text: Rc<str>) {
++        if text.len() > MAX_LARGE_UNIFORM_GUTTER_TEXT_BYTES {
++            return;
++        }
++        self.entry = Some(CachedLargeUniformGutterText { first_line, vis_count, text });
++    }
++
++    fn clear(&mut self, _commit_gen: u64) {
++        self.entry = None;
++    }
++
++    #[cfg(test)]
++    pub(in crate::code_editor::gutter) fn bytes(&self) -> usize {
++        self.entry.as_ref().map_or(0, |entry| entry.text.len())
++    }
++}
++
++pub(in crate::code_editor::gutter) fn large_uniform_gutter_text_slot() -> Rc<RefCell<LargeUniformGutterTextCache>> {
++    rune::runtime_slot_with_trim(
++        LargeUniformGutterTextCache::default,
++        Some(LargeUniformGutterTextCache::clear),
++        Some(LargeUniformGutterTextCache::clear),
++    )
++}
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/wrap_rows.rs b/crates/rune-kit-core/src/code_editor/gutter/wrap_rows.rs
+index 21f783a..3fe7684 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/wrap_rows.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/wrap_rows.rs
+@@ -810,3 +810,83 @@ fn match_cross_tier(
+     }
+     (prefix, suffix)
+ }
++
++/// A few uniform documents per runtime, so the two sides of a split can alternate. No source text, per-line data or new shared
++/// allocation is held here. The certified byte identities are those already
++/// matched by the syntax session for a single editor splice.
++#[derive(Clone, Copy)]
++pub(super) struct FlatEditorRows {
++    model: u64,
++    rev: u64,
++    hash: u64,
++    len: usize,
++    lines: usize,
++    style: TextStyle,
++    metrics: crate::MetricsKey,
++    height: f32,
++}
++
++impl FlatEditorRows {
++    fn reuse(self, edit: &rune::TextEdit, hash: u64) -> bool {
++        if self.rev == edit.content_revision() && self.hash == hash && self.len == edit.text.len() {
++            return true;
++        }
++        let Some(last) = edit.last_edit() else { return false };
++        if (last.prev_rev, last.prev_hash) != (self.rev, self.hash)
++            || (last.new_rev, last.new_hash) != (edit.content_revision(), hash)
++            || self.len.checked_sub(last.removed as usize) != edit.text.len().checked_sub(last.inserted as usize)
++        {
++            return false;
++        }
++        let at = last.at as usize;
++        let Some(end) = at.checked_add(last.inserted as usize) else { return false };
++        let Some(inserted) = edit.text.get(at..end) else { return false };
++        // Same line count and no inserted newline imply no removed newline.
++        if inserted.contains('\n') { return false; }
++        let start = edit.text[..at].rfind('\n').map_or(0, |i| i + 1);
++        let raw_end = scan::find_next_newline(edit.text.as_bytes(), end)
++            .map_or(edit.text.len(), |i| i + 1);
++        let stop = scan::strip_line_ending(edit.text.as_bytes(), start, raw_end);
++        let row = full_measure_rows(&edit.text[start..stop], 1, self.style, None, layout_options(None, false), None, false);
++        row.is_uniform_one() && row.height_overrides().is_empty()
++            && row.default_row_height().to_bits() == self.height.to_bits()
++    }
++}
++
++/// Only used with a direct, unwrapped, non-secure display snapshot. A change to
++/// the font metrics, row height, line count or edit lineage takes the ordinary path.
++pub(super) fn flat_editor_rows(edit: &rune::TextEdit, lines: usize, style: TextStyle) -> CachedLineMetrics {
++    let full = || line_metrics_per_logical_line(&edit.text, lines, style, None, false, None);
++    // A custom measurer may not preserve metrics outside the changed line.
++    if rune::text::active_measurer().is_some() { return full() }
++    let Some(hash) = edit.certified_text_hash() else { return full() };
++    let Some((metrics, _)) = wrap_metrics_key() else { return full() };
++    let model = edit.model_id();
++    let cache = gutter_caches_slot();
++    let prior = cache.borrow().flat_editors.iter().flatten().find(|r| r.model == model).copied();
++    let rows = if let Some(old) = prior
++        && old.lines == lines && old.style == style && old.metrics == metrics
++        && old.reuse(edit, hash)
++        && wrap_metrics_key().is_some_and(|(m, _)| m == metrics)
++    {
++        CachedLineMetrics::empty_uniform(lines, old.height)
++    } else {
++        full()
++    };
++    let next = (rows.is_uniform_one() && rows.height_overrides().is_empty()
++        && wrap_metrics_key().is_some_and(|(m, _)| m == metrics)).then_some(FlatEditorRows {
++            model, rev: edit.content_revision(), hash, len: edit.text.len(), lines, style, metrics,
++            height: rows.default_row_height(),
++        });
++    // Retain a fixed number of entries, most recently used first.
++    let entries = &mut cache.borrow_mut().flat_editors;
++    let pos = entries.iter().position(|v| v.is_some_and(|r| r.model == model));
++    if next.is_some() {
++        let i = pos.or_else(|| entries.iter().position(Option::is_none)).unwrap_or(entries.len() - 1);
++        entries[..=i].rotate_right(1);
++        entries[0] = next;
++    } else if let Some(i) = pos {
++        entries[i] = None;
++    }
++    rows
++}
+diff --git a/crates/rune-kit-core/src/code_editor/gutter/wrap_rows/width_drag_tests.rs b/crates/rune-kit-core/src/code_editor/gutter/wrap_rows/width_drag_tests.rs
+index f46c569..8565413 100644
+--- a/crates/rune-kit-core/src/code_editor/gutter/wrap_rows/width_drag_tests.rs
++++ b/crates/rune-kit-core/src/code_editor/gutter/wrap_rows/width_drag_tests.rs
+@@ -343,6 +343,16 @@ fn non_monotone_widths_custom_measurer_line_starts_and_modal_ties() {
+         let mut ts = TextSystem::default().with_measurer(Rc::new(NonMonotoneMeasurer));
+         rune::text::lend(&mut ts, || {
+             assert!(rune::text::active_measurer().is_some());
++            // A custom measurer is free to depend on text outside the edited line.
++            // Only the ordinary whole-document cache may handle these snapshots.
++            let mut edit = rune::TextEdit::new(doc);
++            let _ = super::flat_editor_rows(&edit.view_snapshot_certified(), 2, style);
++            edit.set_caret(1);
++            edit.insert("X");
++            take_measured_logical_lines();
++            let _ = super::flat_editor_rows(&edit.view_snapshot_certified(), 2, style);
++            assert!(!super::gutter_caches_slot().borrow().flat_editors.iter().flatten().any(|r| r.model == edit.model_id()));
++
+             take_measured_logical_lines();
+             let m150 = line_metrics_per_logical_line(doc, 2, style, Some(150.0), false, None);
+             assert_eq!(m150.visual_rows(0), 1);
+diff --git a/crates/rune-kit-core/src/code_editor/highlight/session_cache.rs b/crates/rune-kit-core/src/code_editor/highlight/session_cache.rs
+index 730c1a7..24c26dd 100644
+--- a/crates/rune-kit-core/src/code_editor/highlight/session_cache.rs
++++ b/crates/rune-kit-core/src/code_editor/highlight/session_cache.rs
+@@ -18,7 +18,7 @@ use rune_highlights::{Lang, SessionConfig, SessionPhase, StepBudget};
+
+ use super::splice::{
+     SpliceBuf, collect_range_spans, line_byte_offset_in_str, line_offset_from, line_start_before,
+-    splice_session_lines,
++    splice_reusing,
+ };
+ use crate::syntax::{SYNTAX_GAUGE, SyntaxSession, SyntaxSessionPool, SyntaxTheme, hash_of};
+
+@@ -72,6 +72,9 @@ struct EditorSyntaxMeta {
+     step_seq: u64,
+     current: Option<CachedDocSnapshot>,
+     prev: Option<CachedDocSnapshot>,
++    // While the initial highlight is still advancing, use the vacant undo
++    // slot's budget to alternate two display buffers. No third snapshot.
++    spare: SharedSpans,
+     splice_buf: SpliceBuf,
+ }
+
+@@ -86,6 +89,7 @@ impl EditorSyntaxMeta {
+             step_seq: 0,
+             current: None,
+             prev: None,
++            spare: SharedSpans::EMPTY,
+             splice_buf: SpliceBuf::default(),
+         }
+     }
+@@ -97,7 +101,15 @@ impl EditorSyntaxMeta {
+             (_, Some(p)) => p.span_bytes(),
+             (_, None) => 0,
+         };
+-        cur.saturating_add(prev).saturating_add(self.splice_buf.capacity_bytes())
++        let spare = self.spare.as_color_shared_vec()
++            .map_or(0, |v| v.capacity().saturating_mul(size_of::<ColorSpan>()));
++        cur.saturating_add(prev).saturating_add(spare).saturating_add(self.splice_buf.capacity_bytes())
++    }
++
++    fn keep_pending_buffer(&mut self, old: SharedSpans, new: &SharedSpans, pending: bool) {
++        if self.prev.is_none() && pending && old.as_color_shared_vec().is_some() && !old.ptr_eq(new) {
++            self.spare = old;
++        }
+     }
+
+     fn rotate_current_to_prev(&mut self) {
+@@ -248,6 +260,11 @@ impl EditorSyntaxCache {
+     fn finish_op(&mut self) {
+         self.pool.enforce_budget();
+         self.meta.retain(|(k, _)| self.pool.contains(k));
++        for (_, m) in &mut self.meta {
++            if m.prev.is_some() || m.current.as_ref().is_none_or(|cur| cur.settled) {
++                m.spare = SharedSpans::EMPTY;
++            }
++        }
+         if self.meta.is_empty() && self.meta.capacity() > 0 {
+             self.meta.shrink_to_fit();
+         }
+@@ -269,6 +286,7 @@ impl EditorSyntaxCache {
+         self.pool.trim_unused();
+         for (_, m) in &mut self.meta {
+             m.prev = None;
++            m.spare = SharedSpans::EMPTY;
+             m.splice_buf.clear_and_shrink();
+         }
+         self.finish_op();
+@@ -298,6 +316,7 @@ impl EditorSyntaxCache {
+                 let m = &mut self.meta[mi].1;
+                 if m.current.as_ref().is_none_or(|c| c.text_len != 0 || c.content_rev != rev) {
+                     m.rotate_current_to_prev();
++                    m.spare = SharedSpans::EMPTY;
+                     m.splice_buf.clear_and_shrink();
+                     m.current = Some(CachedDocSnapshot {
+                         content_rev: rev,
+@@ -449,9 +468,12 @@ impl EditorSyntaxCache {
+             } else {
+                 line_byte_offset_in_str(src, dirty_start)
+             };
+-            let buf = &mut self.meta[mi].1.splice_buf;
+-            let out =
+-                splice_session_lines(session, &mut old, buf, dirty_start..dirty_end, start_byte, 0, doc_len, theme);
++            let m = &mut self.meta[mi].1;
++            let out = splice_reusing(
++                session, &mut old, &mut m.splice_buf, dirty_start..dirty_end, start_byte,
++                0, doc_len, theme, Some(&mut m.spare),
++            );
++            m.keep_pending_buffer(old, &out.spans, pending);
+             let nb = pending_byte_after_splice(
+                 src,
+                 pending,
+@@ -515,6 +537,13 @@ impl EditorSyntaxCache {
+         let prev_settled = self.meta[mi].1.current.as_ref().is_some_and(|c| c.settled);
+         let session = self.pool.get_mut(&key)?;
+         let edit_anchor = byte_range.start;
++        // A single-line insertion that does not split a CRLF has no line-number delta.
++        let inline_insert = byte_range.is_empty()
++            && !inserted.contains(['\n', '\r'])
++            && !(edit_anchor > 0 && src.as_bytes()[edit_anchor - 1] == b'\r'
++                && src.as_bytes().get(edit_anchor + inserted.len()) == Some(&b'\n'))
++            && edit_anchor < hint_byte
++            && hint_byte <= old_len;
+         let report = session.apply_byte_edit(byte_range, inserted).ok()?;
+         if session.is_faulted() {
+             self.meta[mi].1.current = None;
+@@ -549,7 +578,25 @@ impl EditorSyntaxCache {
+         let next_pending = pending_cursor(session);
+         let (spans, next_byte, rotate_prev) = if !whole_doc {
+             let dirty_start = edit_start.min(before).min(new_lc);
+-            let dirty_end = if prev_settled {
++            // The edit report can include the entire outstanding, uncolored tail. If
++            // tokenization converged on the inserted line and jumped straight back to
++            // the same pending cursor, the previously colored prefix after that line
++            // is still exact. Never preserve stale spans beyond the old pending cursor.
++            let rejoined = !prev_settled
++                && inline_insert
++                && pending
++                && next_pending == hint_line
++                && report.previous_line_count == new_lc
++                && dirty_start == edit_start
++                && edit_start + 1 < next_pending
++                && step_res.lines_processed == 1
++                && step_res.settled_lines == Some(edit_start..next_pending)
++                && self.meta[mi].1.current.as_ref()
++                    .and_then(|cur| cur.spans.as_color_spans())
++                    .is_some_and(|s| s.last().is_none_or(|last| last.end as usize <= hint_byte));
++            let dirty_end = if rejoined {
++                edit_start + 1
++            } else if prev_settled {
+                 let tok_end = step_res
+                     .settled_lines
+                     .as_ref()
+@@ -584,28 +631,44 @@ impl EditorSyntaxCache {
+             // the backing `Rc<[T]>` directly in place with zero reallocation.
+             let mut old_spans =
+                 self.meta[mi].1.current.as_mut().map_or(SharedSpans::EMPTY, |c| std::mem::take(&mut c.spans));
+-            let buf = &mut self.meta[mi].1.splice_buf;
+-            let out = splice_session_lines(
++            let m = &mut self.meta[mi].1;
++            // Only a copy splice of a settled document rotates and replaces
++            // the undo slot. An in-place edit must leave that slot intact.
++            let spare = if prev_settled && old_len > 0 {
++                m.prev.as_mut().map(|snap| &mut snap.spans)
++            } else {
++                Some(&mut m.spare)
++            };
++            let out = splice_reusing(
+                 session,
+                 &mut old_spans,
+-                buf,
++                &mut m.splice_buf,
+                 dirty_start..dirty_end,
+                 start_byte,
+                 delta,
+                 old_len,
+                 ctx.theme,
++                spare,
+             );
+-            let nb = pending_byte_after_splice(
+-                src,
+-                pending,
+-                (dirty_start, start_byte),
+-                (dirty_end, out.end_byte),
+-                next_pending,
+-            );
+-            if !out.mutated_in_place
+-                && let Some(cur) = self.meta[mi].1.current.as_mut()
+-            {
+-                cur.spans = old_spans;
++            let nb = if rejoined {
++                hint_byte + inserted.len()
++            } else {
++                pending_byte_after_splice(
++                    src,
++                    pending,
++                    (dirty_start, start_byte),
++                    (dirty_end, out.end_byte),
++                    next_pending,
++                )
++            };
++            if !out.mutated_in_place {
++                if prev_settled {
++                    if let Some(cur) = m.current.as_mut() {
++                        cur.spans = old_spans;
++                    }
++                } else {
++                    m.keep_pending_buffer(old_spans, &out.spans, pending);
++                }
+             }
+             (out.spans, nb, !out.mutated_in_place)
+         } else {
+@@ -660,7 +723,47 @@ pub(in crate::code_editor) fn rest_editor_syntax_cache() { with_cache(EditorSynt
+ #[cfg(test)]
+ pub(in crate::code_editor) fn trim_editor_syntax_cache() { with_cache(EditorSyntaxCache::trim_unused); }
+
+-#[cfg(test)]
++/// Move the warm lexer and its matching snapshots, keeping both TextEdit
++/// identities intact. A different file, a stale render or incomplete
++/// content information must fall back to the ordinary resolution path.
++pub(in crate::code_editor) fn handoff_highlighting(from: &TextEdit, to: &TextEdit) {
++    if from.is_secure() || to.is_secure() || from.model_id() == to.model_id() {
++        return;
++    }
++    EDITOR_SYNTAX_CACHE.with_borrow_mut(|cache| {
++        if cache.web_gen != crate::syntax::builtin_web_generation()
++            || !cache.meta.iter().any(|(k, _)| k.model_id == from.model_id())
++            || from.text != to.text
++        {
++            return;
++        }
++        let rev = from.content_revision();
++        let hash = from.certified_text_hash().unwrap_or_else(|| TextEdit::hash_bytes(from.text.as_bytes()));
++        let len = from.text.len();
++        // A model may have been rendered in several languages. Only take
++        // sessions that describe the current text and can be stepped as-is.
++        while let Some(i) = cache.meta.iter().position(|(key, m)| {
++            key.model_id == from.model_id()
++                && m.session_rev == rev && m.session_hash == hash && m.session_len == len
++                && m.current.as_ref().is_some_and(|s| {
++                    s.content_rev == rev && s.text_len == len && s.text_hash == hash
++                })
++        }) {
++            let (old, mut m) = cache.meta.swap_remove(i);
++            let Some(session) = cache.pool.take_session(&old) else { continue };
++            let new = EditorSyntaxKey { model_id: to.model_id(), ..old };
++            m.session_rev = to.content_revision();
++            if let Some(cur) = m.current.as_mut() {
++                cur.content_rev = m.session_rev;
++            }
++            cache.meta.retain(|(k, _)| *k != new);
++            cache.pool.put_session(new, session, &mut Vec::new());
++            cache.meta.push((new, m));
++        }
++        cache.finish_op();
++    });
++}
++
+ pub(in crate::code_editor) fn peek_editor_spans(
+     edit: &TextEdit,
+     lang: &str,
+@@ -676,6 +779,7 @@ pub(in crate::code_editor) fn peek_editor_spans(
+     let text_hash = edit.certified_text_hash().unwrap_or_else(|| TextEdit::hash_bytes(edit.text.as_bytes()));
+     let theme_hash = hash_of(*theme);
+     EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++        if c.web_gen != crate::syntax::builtin_web_generation() { return None; }
+         let mi = c.meta_index(key)?;
+         let cur = c.meta[mi].1.current.as_ref()?;
+         (cur.content_rev == rev
+@@ -697,4 +801,195 @@ pub(in crate::code_editor) fn editor_syntax_cache_stats() -> (usize, usize, usiz
+ #[cfg(test)]
+ pub(super) fn editor_syntax_splice_buf_bytes() -> usize {
+     EDITOR_SYNTAX_CACHE.with_borrow(|c| c.meta.iter().map(|(_, m)| m.splice_buf.capacity_bytes()).sum())
+-}
+\ No newline at end of file
++}
++
++#[cfg(test)]
++fn assert_editor_syntax_gauge(cache: &EditorSyntaxCache) {
++    let slots = cache.meta.capacity().saturating_mul(size_of::<(EditorSyntaxKey, EditorSyntaxMeta)>());
++    let snaps: usize = cache.meta.iter().map(|(_, m)| m.retained_bytes()).sum();
++    assert_eq!(cache.meta_gauge.bytes(), slots.saturating_add(snaps));
++}
++
++#[test]
++fn pending_prefix_splice_matches_fully_decoded_lines_and_keeps_old_frames() {
++    let theme = SyntaxTheme::neutral(true);
++    for ending in ["\n", "\r\n", "\r"] {
++        rest_editor_syntax_cache();
++        let mut edit = TextEdit::new(&format!("fn one(x: usize) -> usize {{ x + 1 }}{ending}").repeat(11_000));
++        let key = EditorSyntaxKey { model_id: edit.model_id(), lang: Lang::from_name_or_auto("rust") };
++        let (held, tick) = resolve_editor_spans(&edit, "rust", &theme, 6);
++        assert!(tick.is_some());
++        let before = held.as_color_spans().unwrap().to_vec();
++        let cursor = EDITOR_SYNTAX_CACHE.with_borrow(|c| c.meta[c.meta_index(key).unwrap()].1.pending_line);
++        assert!(cursor > 100 && cursor < 11_000);
++        for (i, text) in ["a", "ñ", "電", "word", "_", "λ"].into_iter().enumerate() {
++            edit.set_caret(line_byte_offset_in_str(&edit.text, 6 + i) + 4);
++            edit.insert(text);
++            let (now, tick) = resolve_editor_spans(&edit, "rust", &theme, 6);
++            assert!(tick.is_some());
++            EDITOR_SYNTAX_CACHE.with_borrow_mut(|c| {
++                let mi = c.meta_index(key).unwrap();
++                let meta = &c.meta[mi].1;
++                assert_eq!(meta.pending_line, cursor, "edit {i} ending {ending:?}");
++                assert_eq!(meta.pending_byte, line_byte_offset_in_str(&edit.text, cursor));
++                let session = c.pool.get_mut(&key).unwrap();
++                let n = session.line_count();
++                let (want, _) = collect_range_spans(session, &mut SpliceBuf::default(), 0..n, 0, false, &theme);
++                let a = now.as_color_spans().unwrap();
++                let b = want.as_color_spans().unwrap();
++                assert_eq!(a.len(), b.len());
++                assert_eq!(a.iter().zip(b).position(|(x, y)| x != y), None, "edit {i}, {ending:?}");
++            });
++            assert!(held.as_color_spans().unwrap() == before);
++        }
++        // State-changing and multiline edits must still use the full invalidation rules.
++        for value in ["/*", "*/", "first\nsecond"] {
++            edit.set_caret(line_byte_offset_in_str(&edit.text, 2) + 4);
++            edit.insert(value);
++            let mut last = resolve_editor_spans(&edit, "rust", &theme, 2);
++            for _ in 0..32 {
++                if last.1.is_none() { break; }
++                last = resolve_editor_spans(&edit, "rust", &theme, 2);
++            }
++            assert!(last.1.is_none());
++            let mut session = SyntaxSession::new(Some("rust"), &edit.text);
++            session.flush();
++            let n = session.line_count();
++            let (want, _) = collect_range_spans(&mut session, &mut SpliceBuf::default(), 0..n, 0, false, &theme);
++            assert!(last.0.as_color_spans() == want.as_color_spans(), "{value:?}, {ending:?}");
++        }
++    }
++    rest_editor_syntax_cache();
++}
++
++#[test]
++fn pending_initial_highlight_alternates_shared_spare_frames_and_reclaims_on_trim() {
++    rest_editor_syntax_cache();
++    let theme = SyntaxTheme::neutral(true);
++    let edit = TextEdit::new(&"fn f(){}\n".repeat(13_000));
++    let key = EditorSyntaxKey { model_id: edit.model_id(), lang: Lang::from_name_or_auto("rust") };
++    let (frame1, tick1) = resolve_editor_spans(&edit, "rust", &theme, 0);
++    assert!(tick1.is_some());
++    let frame1_bytes = frame1.as_color_spans().unwrap().to_vec();
++    let shared_frame1 = frame1.clone();
++    let (frame2, tick2) = resolve_editor_spans(&edit, "rust", &theme, 0);
++    assert!(tick2.is_some() && !frame2.ptr_eq(&frame1));
++    assert_eq!(frame1.as_color_spans().unwrap(), frame1_bytes.as_slice());
++    EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++        let m = &c.meta[c.meta_index(key).unwrap()].1;
++        assert!(m.prev.is_none() && m.spare.ptr_eq(&shared_frame1));
++        assert!(m.current.as_ref().unwrap().spans.ptr_eq(&frame2));
++        let spare = m.spare.as_color_shared_vec().expect("pending spare is color shared vec");
++        assert!(spare.capacity() > 0);
++        assert_eq!(
++            m.retained_bytes(),
++            m.current.as_ref().unwrap().span_bytes()
++                + spare.capacity() * size_of::<ColorSpan>()
++                + m.splice_buf.capacity_bytes(),
++        );
++        assert_editor_syntax_gauge(c);
++    });
++    // Shared frame1 (spare) and frame2 (current) must stay untouched; frame2 retires to spare.
++    let frame2_bytes = frame2.as_color_spans().unwrap().to_vec();
++    let (frame3, tick3) = resolve_editor_spans(&edit, "rust", &theme, 0);
++    assert!(tick3.is_some() && !frame3.ptr_eq(&frame1) && !frame3.ptr_eq(&frame2));
++    assert_eq!(frame1.as_color_spans().unwrap(), frame1_bytes.as_slice());
++    assert_eq!(shared_frame1.as_color_spans().unwrap(), frame1_bytes.as_slice());
++    assert_eq!(frame2.as_color_spans().unwrap(), frame2_bytes.as_slice());
++    let (spare_bytes, splice_bytes, gauge_before) = EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++        let m = &c.meta[c.meta_index(key).unwrap()].1;
++        assert!(m.prev.is_none() && m.spare.ptr_eq(&frame2));
++        assert!(m.current.as_ref().unwrap().spans.ptr_eq(&frame3));
++        assert_editor_syntax_gauge(c);
++        let spare = m.spare.as_color_shared_vec().expect("pending spare is color shared vec");
++        (spare.capacity() * size_of::<ColorSpan>(), m.splice_buf.capacity_bytes(), c.meta_gauge.bytes())
++    });
++    assert!(spare_bytes > 0);
++    trim_editor_syntax_cache();
++    let (count_after, _, gauge_after, prev_after) = editor_syntax_cache_stats();
++    assert_eq!((count_after, prev_after), (1, 0));
++    assert_eq!(gauge_before - gauge_after, spare_bytes + splice_bytes);
++    EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++        let m = &c.meta[c.meta_index(key).unwrap()].1;
++        assert!(m.spare.is_empty() && m.prev.is_none() && m.splice_buf.capacity_bytes() == 0);
++        assert!(m.current.as_ref().unwrap().spans.ptr_eq(&frame3));
++        assert_editor_syntax_gauge(c);
++    });
++    assert_eq!(frame1.as_color_spans().unwrap(), frame1_bytes.as_slice());
++    assert_eq!(frame2.as_color_spans().unwrap(), frame2_bytes.as_slice());
++    assert!(!frame3.is_empty());
++    // Continue the pending initial highlight from the trimmed state until it settles.
++    drop((frame1, shared_frame1, frame2));
++    let (mut current, mut tick) = (frame3, tick3);
++    while tick.is_some() {
++        let (next, next_tick) = resolve_editor_spans(&edit, "rust", &theme, 0);
++        assert!(!next.ptr_eq(&current));
++        current = next;
++        tick = next_tick;
++    }
++    let peeked = peek_editor_spans(&edit, "rust", &theme).unwrap();
++    assert!(peeked.1 && peeked.0.ptr_eq(&current));
++    EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++        let m = &c.meta[c.meta_index(key).unwrap()].1;
++        assert!(m.current.as_ref().unwrap().settled && m.prev.is_none() && m.spare.is_empty());
++        assert_editor_syntax_gauge(c);
++    });
++    rest_editor_syntax_cache();
++}
++
++#[test]
++fn settled_undo_snapshot_survives_followup_pending_initial_highlight() {
++    rest_editor_syntax_cache();
++    let theme = SyntaxTheme::neutral(true);
++    let mut edit = TextEdit::new(&"fn f(){}\n".repeat(9_000));
++    let key = EditorSyntaxKey { model_id: edit.model_id(), lang: Lang::from_name_or_auto("rust") };
++    let mut last = resolve_editor_spans(&edit, "rust", &theme, 0);
++    for _ in 0..32 {
++        if last.1.is_none() {
++            break;
++        }
++        last = resolve_editor_spans(&edit, "rust", &theme, 0);
++    }
++    assert!(last.1.is_none());
++    let settled = last.0;
++    let settled_bytes = settled.as_color_spans().unwrap().to_vec();
++    // A full replacement rotates the settled frame into the undo slot (prev) while the
++    // replacement runs as a fresh pending initial highlight.
++    edit.set_selection(0, edit.text.len());
++    edit.insert(&"let y = 2;\n".repeat(13_000));
++    let (mut frame, mut tick) = resolve_editor_spans(&edit, "rust", &theme, 0);
++    assert!(tick.is_some());
++    let mut steps = 0usize;
++    loop {
++        EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++            let m = &c.meta[c.meta_index(key).unwrap()].1;
++            let prev = m.prev.as_ref().expect("settled frame rotated into undo slot");
++            assert!(prev.settled && prev.spans.ptr_eq(&settled));
++            assert_eq!(prev.spans.as_color_spans().unwrap(), settled_bytes.as_slice());
++            assert!(m.spare.is_empty());
++            assert_editor_syntax_gauge(c);
++        });
++        if tick.is_none() {
++            break;
++        }
++        steps += 1;
++        assert!(steps < 32, "follow-up pending highlight did not settle");
++        let (next, next_tick) = resolve_editor_spans(&edit, "rust", &theme, 0);
++        assert!(!next.ptr_eq(&frame));
++        frame = next;
++        tick = next_tick;
++    }
++    assert!(steps > 0);
++    assert_eq!(settled.as_color_spans().unwrap(), settled_bytes.as_slice());
++    let peeked = peek_editor_spans(&edit, "rust", &theme).unwrap();
++    assert!(peeked.1 && peeked.0.ptr_eq(&frame));
++    EDITOR_SYNTAX_CACHE.with_borrow(|c| {
++        let m = &c.meta[c.meta_index(key).unwrap()].1;
++        assert!(m.current.as_ref().unwrap().settled && m.spare.is_empty());
++        assert!(m.prev.as_ref().unwrap().spans.ptr_eq(&settled));
++        assert_editor_syntax_gauge(c);
++    });
++    let (_, _, _, prev_count) = editor_syntax_cache_stats();
++    assert_eq!(prev_count, 1);
++    rest_editor_syntax_cache();
++}
+diff --git a/crates/rune-kit-core/src/code_editor/highlight/splice.rs b/crates/rune-kit-core/src/code_editor/highlight/splice.rs
+index 63673b1..2951859 100644
+--- a/crates/rune-kit-core/src/code_editor/highlight/splice.rs
++++ b/crates/rune-kit-core/src/code_editor/highlight/splice.rs
+@@ -218,6 +218,7 @@ fn suffix_shift_safe(first_start: Option<u32>, last_end: Option<u32>, delta: isi
+     }
+ }
+
++#[cfg(test)]
+ #[allow(clippy::too_many_arguments)]
+ pub(super) fn splice_session_lines(
+     session: &mut SyntaxSession,
+@@ -228,9 +229,24 @@ pub(super) fn splice_session_lines(
+     delta: isize,
+     old_doc_len: usize,
+     theme: &SyntaxTheme,
++) -> SpliceOutcome {
++    splice_reusing(session, old, buf, dirty_lines, start_byte, delta, old_doc_len, theme, None)
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(super) fn splice_reusing(
++    session: &mut SyntaxSession,
++    old: &mut SharedSpans,
++    buf: &mut SpliceBuf,
++    dirty_lines: Range<usize>,
++    start_byte: usize,
++    delta: isize,
++    old_doc_len: usize,
++    theme: &SyntaxTheme,
++    spare: Option<&mut SharedSpans>,
+ ) -> SpliceOutcome {
+     let outcome =
+-        splice_session_lines_inner(session, old, buf, dirty_lines, start_byte, delta, old_doc_len, theme);
++        splice_session_lines_inner(session, old, buf, dirty_lines, start_byte, delta, old_doc_len, theme, spare);
+     buf.reset_scratch();
+     outcome
+ }
+@@ -244,6 +260,7 @@ fn splice_session_lines_inner(
+     delta: isize,
+     old_doc_len: usize,
+     theme: &SyntaxTheme,
++    spare: Option<&mut SharedSpans>,
+ ) -> SpliceOutcome {
+     let new_lc = session.line_count();
+     let start_line = dirty_lines.start.min(new_lc);
+@@ -305,6 +322,9 @@ fn splice_session_lines_inner(
+                 mutated_in_place: true,
+             };
+         }
++        if let Some(spans) = old.try_copy_color_splice(pre..suf_i, mid, delta, spare) {
++            return SpliceOutcome { spans, end_byte: eb, mutated_in_place: false };
++        }
+         // Single-pass CoW snapshot when `old` is shared with a live frame or snapshot.
+         let old_s = old.as_color_spans().unwrap_or(&[]);
+         let suf = &old_s[suf_i..];
+diff --git a/crates/rune-kit-core/src/code_editor/highlight/splice_tests.rs b/crates/rune-kit-core/src/code_editor/highlight/splice_tests.rs
+index 3084ad6..e93ea6e 100644
+--- a/crates/rune-kit-core/src/code_editor/highlight/splice_tests.rs
++++ b/crates/rune-kit-core/src/code_editor/highlight/splice_tests.rs
+@@ -444,3 +444,55 @@ fn cow_splice_tracks_span_capacity_without_retaining_duplicate_buffer() {
+     .join()
+     .unwrap();
+ }
++
++#[test]
++fn shared_color_copy_detaches_frames_and_only_reuses_an_unshared_retired_slot() {
++    let a = |start, end| ColorSpan::new(start, end, Color::WHITE);
++    let b = |start, end| ColorSpan::new(start, end, Color::BLACK);
++    let original = [a(0, 3), b(3, 7), b(12, 14), a(16, 20)];
++    let shared = SharedSpans::from_color_vec(original.to_vec());
++    let held = shared.clone();
++    let mut slot = SharedSpans::from_color_vec(original.to_vec());
++    let mut pin = Some(slot.clone());
++    let ptr = slot.as_color_spans().unwrap().as_ptr();
++    for pinned in [true, false] {
++        let out = shared.try_copy_color_splice(1..3, &[a(3, 9)], -7, Some(&mut slot)).unwrap();
++        assert_eq!(out.as_color_spans().unwrap(), &[a(0, 3), a(3, 9), a(9, 13)]);
++        assert_eq!(out.proof(), shared.proof());
++        assert_eq!(out.as_color_spans().unwrap().as_ptr() != ptr, pinned);
++        assert_eq!(held.as_color_spans().unwrap(), original);
++        if pinned {
++            assert_eq!(slot.as_color_spans().unwrap(), original);
++            drop(pin.take());
++        } else {
++            assert!(slot.is_empty());
++        }
++    }
++}
++
++#[test]
++fn shared_color_splices_reject_bad_bounds_before_taking_storage() {
++    let span = |start, end| ColorSpan::new(start, end, Color::WHITE);
++    let original = [span(1, 3), span(8, 11), span(u32::MAX - 3, u32::MAX - 1)];
++    let source = SharedSpans::from_color_vec(original.to_vec());
++    let mut slot = SharedSpans::from_color_vec(original.to_vec());
++    for (range, replacement, delta) in [
++        (std::ops::Range { start: 2, end: 1 }, vec![], 0),
++        (0..4, vec![], 0),
++        (1..2, vec![span(4, 4)], 0),
++        (1..2, vec![span(6, 9), span(8, 11)], 0),
++        (1..2, vec![span(2, 9)], 0),
++        (0..1, vec![span(1, 5)], -5),
++        (0..1, vec![], isize::MIN),
++        (1..2, vec![], isize::MAX),
++        (1..2, vec![], 2),
++    ] {
++        assert!(source.try_copy_color_splice(range, &replacement, delta, Some(&mut slot)).is_none());
++        assert_eq!(slot.as_color_spans().unwrap(), original);
++        assert_eq!(source.as_color_spans().unwrap(), original);
++    }
++    let empty = source.try_copy_color_splice(0..3, &[], -1, None).unwrap();
++    assert!(empty.is_empty());
++    let shifted = source.try_copy_color_splice(0..0, &[], 1, None).unwrap();
++    assert_eq!(shifted.as_color_spans().unwrap()[2], span(u32::MAX - 2, u32::MAX));
++}
+diff --git a/crates/rune-kit-core/src/code_editor/highlight_large_tests.rs b/crates/rune-kit-core/src/code_editor/highlight_large_tests.rs
+index 4e9a92b..50bf163 100644
+--- a/crates/rune-kit-core/src/code_editor/highlight_large_tests.rs
++++ b/crates/rune-kit-core/src/code_editor/highlight_large_tests.rs
+@@ -386,6 +386,80 @@ fn incremental_interior_edits_match_cold_session_for_unweighted_and_weighted_the
+     .unwrap();
+ }
+
++#[test]
++fn accelerated_pending_stateful_edits_match_fresh_full_lexer() {
++    std::thread::spawn(|| {
++        rest_editor_syntax_cache();
++        // Real sampled Rust text, repeated so viewport-limited stepping stays pending while
++        // single-line inline edits exercise the accelerated pending-edit splice path.
++        let fixture = include_str!("highlight.rs").repeat(16);
++        assert!(fixture.lines().count() > 2_000, "fixture must stay pending past the edits below");
++        let dark = SyntaxTheme::neutral(true);
++        let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Keyword, 700.0);
++        let edits: &[(usize, &str, &str)] = &[
++            (3, "/* ", "open outer block comment"),
++            (97, " */ ", "close outer block comment"),
++            (211, "let raw = r####\"", "open multiline raw string"),
++            (407, "\"####; ", "close multiline raw string"),
++            (700, "/* outer /* inner ", "open nested block comment"),
++            (1000, " */ still outer */", "close nested block comment"),
++            (1200, "/* sampled trailing state", "open trailing comment through EOF"),
++        ];
++
++        for (theme, mode) in [(&dark, "color"), (&weighted, "weighted")] {
++            rest_editor_syntax_cache();
++            let mut edit = TextEdit::new(&fixture);
++            let (first, tick) = resolve_editor_spans(&edit, "rust", theme, 0);
++            assert!(tick.is_some(), "{mode}: large fixture must begin pending");
++            assert!(!first.is_empty());
++
++            for &(line, insert, label) in edits {
++                let start = edit.line_range(line).start;
++                edit.set_caret(start);
++                edit.insert(insert);
++                let (spans, tick) = resolve_editor_spans(&edit, "rust", theme, line);
++                assert!(tick.is_some(), "{mode}: accelerated pending edit `{label}` must remain pending");
++                assert!(!spans.is_empty());
++
++                if theme.has_weights() {
++                    let got = spans.as_slice();
++                    let got_end = got.last().map_or(0, |s| s.end as usize);
++                    let want = cold_session_weighted_spans("rust", &edit.text, theme);
++                    let prefix = want.iter().take_while(|s| s.end as usize <= got_end).count();
++                    assert_eq!(got, &want[..prefix], "{mode}: pending frame mismatch after `{label}`");
++                } else {
++                    let got = spans.as_color_spans().unwrap_or(&[]);
++                    let got_end = got.last().map_or(0, |s| s.end as usize);
++                    let want = cold_session_color_spans("rust", &edit.text, theme);
++                    let prefix = want.iter().take_while(|s| s.end as usize <= got_end).count();
++                    assert_eq!(got, &want[..prefix], "{mode}: pending frame mismatch after `{label}`");
++                }
++            }
++
++            let active_line = edits.last().unwrap().0;
++            let (settled, _) = resolve_until_settled(&edit, "rust", theme, active_line);
++            if theme.has_weights() {
++                let want = cold_session_weighted_spans("rust", &edit.text, theme);
++                assert_eq!(
++                    settled.as_slice(),
++                    want.as_slice(),
++                    "{mode}: settled stateful pending edits must match fresh full lexer"
++                );
++            } else {
++                let want = cold_session_color_spans("rust", &edit.text, theme);
++                assert_eq!(
++                    settled.as_color_spans().unwrap_or(&[]),
++                    want.as_slice(),
++                    "{mode}: settled stateful pending edits must match fresh full lexer"
++                );
++            }
++        }
++        rest_editor_syntax_cache();
++    })
++    .join()
++    .unwrap();
++}
++
+ #[test]
+ fn syntax_gauge_returns_to_zero_on_rest_and_drops_prev_on_trim() {
+     std::thread::spawn(|| {
+@@ -584,3 +658,118 @@ fn crlf_widening_edits_and_pending_theme_switch_keep_exact_parity() {
+     .join()
+     .unwrap();
+ }
++
++#[test]
++fn split_view_borrows_identical_tokens_without_advancing_or_installing_a_second_session() {
++    std::thread::spawn(|| {
++        rest_editor_syntax_cache();
++        let k = Kit::neutral(true);
++        let theme = SyntaxTheme::neutral(true);
++        let mut active = TextEdit::new(make_large_tex(8500));
++        active.set_caret(0);
++        let mut peer = TextEdit::new(active.text.clone());
++        peer.set_caret(77);
++        let read = |from: &TextEdit, to: &TextEdit, theme: SyntaxTheme| {
++            let mut surface = super::surface::CodeSurfaceOpts::new(std::panic::Location::caller(), None);
++            surface.syntax_theme = Some(theme);
++            surface.take_merged_editor_spans(&k, None, None, Some("latex"), to, 0, Some(from))
++        };
++        let (first, pending) = resolve_editor_spans(&active, "tex", &theme, 0);
++        assert!(pending.is_some());
++        let (shared, second_tick) = read(&active, &peer, theme);
++        assert!(second_tick.is_none() && first.ptr_eq(&shared));
++        assert!(peek_editor_spans(&peer, "tex", &theme).is_none());
++        let (held, done) = peek_editor_spans(&active, "tex", &theme).unwrap();
++        assert!(!done && held.ptr_eq(&first));
++        assert_eq!((active.focus, peer.focus), (0, 77));
++        let (all, _) = resolve_until_settled(&active, "tex", &theme, 0);
++        let next = read(&active, &peer, theme).0;
++        assert!(all.ptr_eq(&next));
++        assert_eq!(all.as_color_spans().unwrap(), cold_session_color_spans("tex", &active.text, &theme));
++        assert!(peek_editor_spans(&peer, "tex", &theme).is_none());
++
++        // Same bytes but a different theme require a separate snapshot.
++        let light = SyntaxTheme::neutral(false);
++        let rethemed = read(&active, &peer, light).0;
++        assert!(!rethemed.ptr_eq(&all));
++        assert!(peek_editor_spans(&peer, "tex", &light).is_some());
++        // Equal lengths are not proof, including out-of-band mutation.
++        peer.text.replace_range(..1, "%");
++        let (own, _) = read(&active, &peer, theme);
++        assert!(!own.ptr_eq(&all));
++        let (settled, _) = resolve_until_settled(&peer, "tex", &theme, 0);
++        assert_eq!(settled.as_color_spans().unwrap(), cold_session_color_spans("tex", &peer.text, &theme));
++        rest_editor_syntax_cache();
++    }).join().unwrap();
++}
++
++
++#[test]
++fn changing_active_panes_reuses_settled_and_partial_work_across_distinct_revisions() {
++    std::thread::spawn(|| {
++        rest_editor_syntax_cache();
++        let k = Kit::neutral(true);
++        let theme = SyntaxTheme::from_kit(&k);
++        let mut a = TextEdit::new(make_large_tex(8500));
++        a.set_caret(0);
++        a.insert("xyz");
++        let mut b = TextEdit::new(a.text.clone());
++        b.set_caret(b.text.len());
++        assert_ne!(a.model_id(), b.model_id());
++        assert_ne!(a.content_revision(), b.content_revision());
++
++        let build = |edit: &TextEdit, source: Option<&TextEdit>, kit: &Kit| {
++            CodeEditor::new(edit)
++                .language("tex")
++                .width(Some(420.0))
++                .height(240.0)
++                .build_for_panes(kit, 2.0, source)
++        };
++        let _active = build(&a, None, &k);
++        let _beside = build(&b, Some(&a), &k);
++        let (first, done) = peek_editor_spans(&a, "tex", &theme).unwrap();
++        assert!(!done);
++        CodeEditor::handoff_highlighting(&a, &b);
++        let (moved, done) = peek_editor_spans(&b, "tex", &theme).expect("pending spans follow focus");
++        assert!(!done && first.ptr_eq(&moved));
++        assert!(peek_editor_spans(&a, "tex", &theme).is_none());
++        let (all, _) = resolve_until_settled(&b, "tex", &theme, 8499);
++        let cold = cold_session_color_spans("tex", &a.text, &theme);
++        assert_eq!(all.as_color_spans().unwrap(), cold);
++        for _ in 0..4 {
++            CodeEditor::handoff_highlighting(&b, &a);
++            let _left = build(&a, None, &k);
++            let _right = build(&b, Some(&a), &k);
++            let (now, done) = peek_editor_spans(&a, "tex", &theme).unwrap();
++            assert!(done && now.ptr_eq(&all));
++            CodeEditor::handoff_highlighting(&a, &b);
++            let (now, tick) = resolve_editor_spans(&b, "tex", &theme, 8499);
++            assert!(tick.is_none() && now.ptr_eq(&all));
++            assert_eq!(editor_syntax_cache_stats().0, 1);
++        }
++
++        // Theme changes and ordinary edits must continue from the new model.
++        let light = Kit::neutral(false);
++        let _left = build(&b, None, &light);
++        let _right = build(&a, Some(&b), &light);
++        let theme = SyntaxTheme::from_kit(&light);
++        let (light_spans, _) = resolve_until_settled(&b, "tex", &theme, 8499);
++        assert_eq!(light_spans.as_color_spans().unwrap(), cold_session_color_spans("tex", &b.text, &theme));
++        b.insert("a");
++        CodeEditor::handoff_highlighting(&a, &b);
++        let (after, _) = resolve_until_settled(&b, "tex", &theme, 8499);
++        assert_eq!(after.as_color_spans().unwrap(), cold_session_color_spans("tex", &b.text, &theme));
++        b.undo();
++        CodeEditor::handoff_highlighting(&b, &a);
++        let (undo, _) = resolve_until_settled(&a, "tex", &theme, 0);
++        assert_eq!(undo.as_color_spans().unwrap(), light_spans.as_color_spans().unwrap());
++
++        // Equal lengths alone are not sufficient. Never share with a secure field.
++        let mut unrelated = TextEdit::new(a.text.clone());
++        unrelated.text.replace_range(..1, "q");
++        CodeEditor::handoff_highlighting(&a, &unrelated);
++        CodeEditor::handoff_highlighting(&a, &TextEdit::new(a.text.clone()).secure());
++        assert!(peek_editor_spans(&a, "tex", &theme).unwrap().0.ptr_eq(&undo));
++        rest_editor_syntax_cache();
++    }).join().unwrap();
++}
+diff --git a/crates/rune-kit-core/src/code_editor/surface.rs b/crates/rune-kit-core/src/code_editor/surface.rs
+index 0eef282..5e9b133 100644
+--- a/crates/rune-kit-core/src/code_editor/surface.rs
++++ b/crates/rune-kit-core/src/code_editor/surface.rs
+@@ -67,6 +67,7 @@ pub(crate) struct CodeSurfaceOpts {
+     pub(crate) fold_labels: Option<FoldLabelsFn>,
+     pub(crate) markers: Vec<GutterMarker>,
+     pub(crate) gutter_marker_lanes: usize,
++    pub(crate) gutter_scale: f32,
+     pub(crate) on_marker_press: Option<MarkerPressFn>,
+     pub(crate) on_gutter_press: Option<GutterPressFn>,
+     pub(crate) on_hover_offset: Option<HoverOffsetHandler>,
+@@ -110,6 +111,7 @@ impl CodeSurfaceOpts {
+             fold_labels: None,
+             markers: Vec::new(),
+             gutter_marker_lanes: 0,
++            gutter_scale: 0.0,
+             on_marker_press: None,
+             on_gutter_press: None,
+             on_hover_offset: None,
+@@ -247,6 +249,7 @@ impl CodeSurfaceOpts {
+         }
+     }
+
++    #[allow(clippy::too_many_arguments)]
+     pub(super) fn take_merged_editor_spans(
+         &mut self,
+         k: &Kit,
+@@ -255,12 +258,29 @@ impl CodeSurfaceOpts {
+         language: Option<&str>,
+         edit: &rune::TextEdit,
+         active_line: usize,
++        _source: Option<&rune::TextEdit>,
+     ) -> (rune::SharedSpans, Option<(u64, u64)>) {
+         let extra = std::mem::take(&mut self.extra_spans);
+         if highlighter.is_some() || language.is_some() {
+             let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
+-            let (syntax_spans, pending) =
+-                resolve_editor_shared_spans(highlighter, highlight_key, language, &theme, edit, active_line);
++            // The other view already advanced the lexer this frame.
++            // Reuse even a pending result without a second continuation.
++            // Only the owner schedules a wake. Otherwise use this view's
++            // own model, including on a mismatch or an evicted session.
++            #[cfg(feature = "syntax")]
++            let shared = _source.and_then(|source| {
++                let lang = language?;
++                if highlighter.is_some() || edit.is_secure() || source.is_secure() || source.text != edit.text {
++                    return None;
++                }
++                super::highlight::session_cache::peek_editor_spans(source, lang, &theme)
++                    .map(|(spans, _)| (spans, None))
++            });
++            #[cfg(not(feature = "syntax"))]
++            let shared = None;
++            let (syntax_spans, pending) = shared.unwrap_or_else(|| {
++                resolve_editor_shared_spans(highlighter, highlight_key, language, &theme, edit, active_line)
++            });
+             if extra.is_empty() {
+                 return (syntax_spans, pending);
+             }
+diff --git a/crates/rune-kit-core/src/code_editor/view.rs b/crates/rune-kit-core/src/code_editor/view.rs
+index ab0cd04..c779485 100644
+--- a/crates/rune-kit-core/src/code_editor/view.rs
++++ b/crates/rune-kit-core/src/code_editor/view.rs
+@@ -84,8 +84,28 @@ pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
+ }
+
+ impl CodeEditor {
++    /// Moves a warm syntax session between identical views on a change
++    /// of focus. Call once before building the newly active view.
++    pub fn handoff_highlighting(from: &rune::TextEdit, to: &rune::TextEdit) {
++        #[cfg(feature = "syntax")]
++        super::highlight::session_cache::handoff_highlighting(from, to);
++        #[cfg(not(feature = "syntax"))]
++        let _ = (from, to);
++    }
++
++
+     /// Builds the code editor element tree using tokens from `k`.
+-    pub fn build(mut self, k: &Kit) -> El {
++    pub fn build(self, k: &Kit) -> El {
++        self.build_for_panes(k, 0.0, None)
++    }
++
++    /// Shares a built-in syntax session with another view of the same
++    /// document. Only equal, non-secure text can reuse the other's tokens.
++    /// Selection, input, undo, focus and layout remain local to each view.
++    /// Pass the pixel scale from Cx::env() for gutter alignment. Build
++    /// the editor that owns the syntax source first on every frame.
++    pub fn build_for_panes(mut self, k: &Kit, scale: f32, source: Option<&rune::TextEdit>) -> El {
++        self.surface.gutter_scale = scale;
+         let c = &k.c;
+         let disabled = self.state == State::Disabled;
+         let style = self.surface.style.unwrap_or(k.ty.mono);
+@@ -231,6 +251,8 @@ impl CodeEditor {
+                     has_folds.then_some(&fold_map),
+                     active_byte_map,
+                 )
++            } else if !has_folds && !self.wrap && matches!(display_text, Cow::Borrowed(_)) {
++                GutterPlan::build_plain_editor(edit, line_count, style, gutter_opts)
+             } else {
+                 GutterPlan::build_with_folds(
+                     source_text,
+@@ -343,6 +365,7 @@ impl CodeEditor {
+                 lang,
+                 edit,
+                 active_line,
++                source,
+             )
+         };
+         let min_inner = self.surface.min_inner(line_px, pad_y);
+@@ -710,6 +733,7 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
+             surface.on_gutter_press.as_ref(),
+             b.editor_select,
+             b.disabled,
++            surface.gutter_scale,
+         ));
+     }
+     body = body.child(code_slot);

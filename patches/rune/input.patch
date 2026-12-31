@@ -1,0 +1,208 @@
+diff --git a/crates/rune-runtime/src/runtime/input/key_releases.rs b/crates/rune-runtime/src/runtime/input/key_releases.rs
+index ccec39d..dd45400 100644
+--- a/crates/rune-runtime/src/runtime/input/key_releases.rs
++++ b/crates/rune-runtime/src/runtime/input/key_releases.rs
+@@ -6,10 +6,10 @@ use crate::PhysicalKeyCode;
+ use super::*;
+
+ /// Whether a logical key press arriving mid-composition is intercepted for the input method
+-/// (confirm or cancel) rather than routed to app or element handlers.
++/// to edit or accept its candidate without changing the document or focus.
+ #[inline]
+ #[doc(hidden)] pub fn is_ime_key(key: &crate::Key) -> bool {
+-    matches!(key, crate::Key::Enter | crate::Key::Escape)
++    matches!(key, crate::Key::Enter | crate::Key::Escape | crate::Key::Tab | crate::Key::Backspace | crate::Key::Delete)
+ }
+
+ /// Identifies a pressed key by physical code when both sides supply one (invariant to modifier
+@@ -761,3 +761,12 @@ impl RuntimeCore {
+         ran
+     }
+ }
++
++#[test]
++fn composing_reserves_delete_and_traversal_keys_for_the_input_method() {
++    use crate::Key;
++    for key in [Key::Backspace, Key::Delete, Key::Tab, Key::Enter, Key::Escape] {
++        assert!(is_ime_key(&key), "{key:?}");
++    }
++    assert!(!is_ime_key(&Key::Text("b".into())));
++}
+diff --git a/crates/rune-runtime/src/runtime/input/keys.rs b/crates/rune-runtime/src/runtime/input/keys.rs
+index 63239fc..079bb98 100644
+--- a/crates/rune-runtime/src/runtime/input/keys.rs
++++ b/crates/rune-runtime/src/runtime/input/keys.rs
+@@ -128,8 +128,8 @@ impl RuntimeCore {
+         // With no focused element, app-owned navigation (e.g. a toolbar)
+         // gets first refusal before Rune starts a new Tab traversal.
+         let app_first = self.kbd.focus.path().is_none();
+-        // Return and Escape that reach a field mid-composition belong to the input method: they
+-        // confirm or cancel it, and submit, blur and press nothing.
++        // The input method owns candidate editing and traversal during a composition.
++        // Consume a raw fallback here, matching the corresponding release guard.
+         let composing = self.composing(app);
+         if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
+         if let Some(outcome) = self.cancel_armed_space_on_escape(app, ev, one) {
+diff --git a/crates/rune-shell/src/native_menu/standard_macos.rs b/crates/rune-shell/src/native_menu/standard_macos.rs
+index c4efb72..7209368 100644
+--- a/crates/rune-shell/src/native_menu/standard_macos.rs
++++ b/crates/rune-shell/src/native_menu/standard_macos.rs
+@@ -12,9 +12,9 @@ use crate::runtime::Unhandled;
+ use rune_objc::app_kit::{
+     NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowButton,
+ };
+-use rune_objc::foundation::{NSProcessInfo, NSThread};
++use rune_objc::foundation::{NSNotFound, NSProcessInfo, NSThread};
+ use rune_objc::{
+-    AnyObject, BOOL, NSPoint, NSString, Retained, Sel, class, from_objc_bool, lookup_class,
++    AnyObject, BOOL, NSPoint, NSRange, NSString, NSUInteger, Retained, Sel, class, from_objc_bool, lookup_class,
+     msg_send, objc_bool,
+ };
+
+@@ -206,9 +206,18 @@ unsafe fn commit_composition(view: &NSView) {
+         if !context.is_null() {
+             let (): () = msg_send![context, discardMarkedText];
+         }
+-        // Back to winit's ground state whether or not it committed: right after a commit winit
+-        // treats the next key as part of it and drops it.
+-        let (): () = msg_send![view, unmarkText];
++        // An input method that did not commit left the view holding a preedit.
++        // Cancel it explicitly. unmarkText would accept it and put text the
++        // user cancelled into the redo stack.
++        let left: BOOL = msg_send![view, hasMarkedText];
++        if from_objc_bool(left) {
++            let empty = NSString::from_str("");
++            let (): () = msg_send![view,
++                setMarkedText: empty.as_objc_ptr(),
++                selectedRange: NSRange::new(0, 0),
++                replacementRange: NSRange::new(NSNotFound as NSUInteger, 0)
++            ];
++        }
+     }
+ }
+
+diff --git a/crates/rune-window/src/macos/ime.rs b/crates/rune-window/src/macos/ime.rs
+index d2e05c5..53911f2 100644
+--- a/crates/rune-window/src/macos/ime.rs
++++ b/crates/rune-window/src/macos/ime.rs
+@@ -212,6 +212,17 @@ impl MacosIme {
+         emit_enabled
+     }
+
++    /// AppKit may unmark and then insert an ordinary character inside one keyDown:.
++    /// The unmark commits the composition. Let insert_text account for the key
++    /// and mouse phases exactly as for an explicit replacement.
++    pub(crate) fn accept_marked_text(&mut self, text: &str) -> bool {
++        if !text.is_empty() && self.insert_text(true, text) == InsertTextAction::CommitMarked {
++            return true;
++        }
++        self.unmark_text();
++        false
++    }
++
+     pub(crate) fn unmark_text(&mut self) -> bool {
+         if self.is_enabled() {
+             self.state = ImeState::Ground;
+diff --git a/crates/rune-window/src/macos/ime_tests.rs b/crates/rune-window/src/macos/ime_tests.rs
+index db6c1cf..f684e04 100644
+--- a/crates/rune-window/src/macos/ime_tests.rs
++++ b/crates/rune-window/src/macos/ime_tests.rs
+@@ -82,3 +82,30 @@ fn normal_and_password_purposes_keep_routing_repeats_to_ime() {
+     ime.set_purpose(ImePurpose::Normal);
+     assert!(ime.should_route_key_down_to_ime(true, true, false));
+ }
++
++#[test]
++fn accepting_marked_text_keeps_an_insert_that_follows_in_the_same_keydown() {
++    let mut ime = MacosIme::default();
++    assert!(ime.set_marked_text(true));
++    let frame = ime.begin_key_down();
++    assert!(ime.accept_marked_text("にほ"));
++    assert_eq!(ime.insert_text(false, "b"), InsertTextAction::None);
++    assert!(ime.finish_key_down(frame, true));
++    assert_eq!(ime.state(), ImeState::Ground);
++
++    // Replacing a composition or clicking elsewhere must commit it only once.
++    assert!(!ime.set_marked_text(true));
++    let frame = ime.begin_key_down();
++    assert!(ime.accept_marked_text("日本"));
++    assert!(!ime.finish_key_down(frame, true));
++    assert!(!ime.set_marked_text(true));
++    assert!(ime.begin_mouse_down(true));
++    assert!(ime.accept_marked_text("猫"));
++    assert_eq!(ime.finish_mouse_down(false, "猫"), super::ime::MouseDownAction::None);
++    assert!(!ime.set_marked_text(true));
++    assert!(!ime.accept_marked_text(""));
++    assert_eq!(ime.state(), ImeState::Ground);
++    assert!(!ime.set_marked_text(true));
++    assert!(!ime.accept_marked_text("\u{1b}"));
++    assert_eq!(ime.state(), ImeState::Ground);
++}
+diff --git a/crates/rune-window/src/macos/view_ime.rs b/crates/rune-window/src/macos/view_ime.rs
+index d196659..5b08885 100644
+--- a/crates/rune-window/src/macos/view_ime.rs
++++ b/crates/rune-window/src/macos/view_ime.rs
+@@ -171,6 +171,10 @@ impl RuneView {
+         if !self.ime_has_marked_text() {
+             return false;
+         }
++        // The editor already cancelled this composition. A synchronous
++        // unmarkText callback from AppKit must not restore it after undo.
++        self.clear_marked_text_state();
++        let _ = self.with_ime(MacosIme::unmark_text);
+         if let Some(ctx) = self.existing_input_context() {
+             ctx.discard_marked_text();
+             true
+@@ -212,8 +216,6 @@ impl RuneView {
+         selected_range: NSRange,
+         replacement_range: NSRange,
+     ) {
+-        self.record_ime_replacement(replacement_range);
+-
+         let (marked_text, ns_string) =
+             if let Some(attr) = down_ref::<NSAttributedString>(string, class!(NSAttributedString)) {
+                 let text = attr.string();
+@@ -237,11 +239,16 @@ impl RuneView {
+
+         let has_marked = marked_len > 0;
+         if has_marked {
++            self.record_ime_replacement(replacement_range);
+             let origin = compute_marked_origin(existing_origin, replacement_range, self.ivars().ime_document.borrow().as_ref());
+             let sel_loc = selected_range.location.min(marked_len);
+             self.ivars().marked_origin.set(Some(origin));
+             self.ivars().marked_selection.set(NSRange::new(sel_loc, selected_range.length.min(marked_len - sel_loc)));
+         } else {
++            // The host never consumes a selection for an empty preedit.
++            // Don't leave it for a later insertion at a different caret.
++            self.ivars().ime_replacement.set(None);
++            *self.ivars().ime_clauses.borrow_mut() = None;
+             self.ivars().marked_origin.set(None);
+             self.ivars().marked_selection.set(NSRange::new(0, 0));
+         }
+@@ -265,15 +272,21 @@ impl RuneView {
+     }
+
+     pub(crate) fn ime_unmark_text(&self) {
++        if !self.ime_has_marked_text() {
++            return;
++        }
++        let text = self.ivars().marked_text.borrow().string().to_string_utf8();
+         self.clear_marked_text_state();
+         *self.ivars().ime_clauses.borrow_mut() = None;
+-        self.ivars().ime_replacement.set(None);
+-        *self.ivars().ime_document.borrow_mut() = None;
+-        if let Some(ctx) = self.existing_input_context() {
+-            ctx.discard_marked_text();
++        let commit = self.with_ime(|ime| ime.accept_marked_text(&text));
++        if !commit {
++            self.ivars().ime_replacement.set(None);
+         }
++        *self.ivars().ime_document.borrow_mut() = None;
+         self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+-        let _ = self.with_ime(MacosIme::unmark_text);
++        if commit {
++            self.queue_event(WindowEvent::Ime(Ime::Commit(text)));
++        }
+     }
+
+     pub(crate) fn ime_valid_attributes(&self) -> Retained<NSArray> {

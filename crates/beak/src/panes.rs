@@ -452,7 +452,7 @@ fn target(el: El, among: Option<u32>, spot: impl Fn(PointerEvent) -> Spot + Copy
     })
 }
 
-fn pane(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
+fn pane(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit, scale: f32) -> El {
     let id = p.id;
     let split = s.beside.is_some();
     let text = [width, height - tabs::HEIGHT];
@@ -460,7 +460,7 @@ fn pane(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
         .key("below")
         .w_full()
         .h(text[1])
-        .child(buffers::editor(s, p, text, k));
+        .child(buffers::editor(s, p, text, k, scale));
     let below = target(below, None, move |at| {
         let right = at.x > at.w / 2.0;
         Spot::Text(
@@ -504,10 +504,10 @@ fn pane(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El {
 }
 
 /// The open files, in as much room as given.
-pub fn view(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
+pub fn view(s: &State, [width, height]: [f32; 2], k: &Kit, scale: f32) -> El {
     let panes = row().key("panes").w_full().h_full();
     let Some(beside) = &s.beside else {
-        return panes.child(pane(s, &s.buffers, [width, height], k));
+        return panes.child(pane(s, &s.buffers, [width, height], k, scale));
     };
     let (left, right) = if s.right {
         (beside, &s.buffers)
@@ -531,10 +531,20 @@ pub fn view(s: &State, [width, height]: [f32; 2], k: &Kit) -> El {
             }
             s.share = ((d.data + d.dx).clamp(least, most) / room).clamp(0.0, 1.0);
         });
+    // Resolve the active file first. The second view can now share
+    // its tokens even while a large file is still being highlighted.
+    let draw_left = || pane(s, left, [left_w, height], k, scale);
+    let draw_right = || pane(s, right, [room - left_w, height], k, scale);
+    let (left, right) = if s.right {
+        let right = draw_right();
+        (draw_left(), right)
+    } else {
+        (draw_left(), draw_right())
+    };
     panes
-        .child(pane(s, left, [left_w, height], k))
+        .child(left)
         .child(row().w(1.0).h_full().shrink_by(0.0).fill(hex(SEPARATOR)))
-        .child(pane(s, right, [room - left_w, height], k))
+        .child(right)
         .child(grip)
 }
 

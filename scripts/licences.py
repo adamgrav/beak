@@ -50,14 +50,14 @@ def built_in():
             continue
         seen.add(i)
         todo += [d["pkg"] for d in nodes[i]["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
-    return sorted((packages[i] for i in seen if packages[i]["source"]), key=lambda p: p["name"])
+    return sorted((packages[i] for i in seen if i not in meta["workspace_members"]), key=lambda p: p["name"])
 
 
 def licences(package):
     folder = pathlib.Path(package["manifest_path"]).parent
     named = re.compile("licen[sc]e|copying|notice|unlicense|copyright", re.I)
     own = [f for f in sorted(folder.iterdir()) if f.is_file() and named.match(f.name)]
-    if not own and package["source"].startswith("git"):
+    if not own and (package["source"] is None or package["source"].startswith("git")):
         own = [f for f in [folder.parent.parent / "LICENSE"] if f.is_file()]
     # One will do where there is a choice.
     mit = [f for f in own if "MIT" in f.name.upper()]

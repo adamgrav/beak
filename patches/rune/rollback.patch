@@ -1,0 +1,118 @@
+diff --git a/crates/rune-runtime/src/runtime/types/tree_state/slots.rs b/crates/rune-runtime/src/runtime/types/tree_state/slots.rs
+index 4c8069f..ff2ae87 100644
+--- a/crates/rune-runtime/src/runtime/types/tree_state/slots.rs
++++ b/crates/rune-runtime/src/runtime/types/tree_state/slots.rs
+@@ -51,10 +51,12 @@ pub(super) fn set_parked_bit(bits: &mut Vec<u64>, slot: NodeSlot, on: bool) {
+ }
+
+ #[inline(always)]
+-pub(crate) fn mask_tail_bits(alive: &mut [u64], slot_len: usize) {
++pub(crate) fn mask_tail_bits(bits: &mut [u64], slot_len: usize) {
++    // Parked bits can stop before the last word when the live tree grows
++    // without parking another subtree. Those earlier words have no padding.
+     let rem = slot_len & 63;
+     if rem != 0
+-        && let Some(last) = alive.last_mut()
++        && let Some(last) = bits.get_mut(slot_len >> 6)
+     {
+         *last &= (1u64 << rem) - 1;
+     }
+diff --git a/crates/rune-runtime/src/runtime/types/tree_state/topo.rs b/crates/rune-runtime/src/runtime/types/tree_state/topo.rs
+index dc8cc00..f21b26e 100644
+--- a/crates/rune-runtime/src/runtime/types/tree_state/topo.rs
++++ b/crates/rune-runtime/src/runtime/types/tree_state/topo.rs
+@@ -1271,6 +1271,51 @@ mod tests {
+         assert_eq!(tree.built_id_at(1), Some(NodeId(0)));
+     }
+
++    #[test]
++    fn rollback_keeps_parked_subtree_below_the_last_slot_word() {
++        let mut tree = TreeState::new();
++        let mut undo = crate::runtime::types::CommitUndo::default();
++        let mut delta = crate::runtime::types::CommitDelta::default();
++        for s in 0..3 {
++            let n = named_node(&mut tree, 100 + s as u64, &format!("r/n{s}"));
++            tree.insert_slot(s, n, None, &mut undo, &mut delta);
++            if s != 0 {
++                tree.attach_child_tail(if s == 2 { 1 } else { 0 }, s, &mut undo, &mut delta);
++            }
++        }
++        tree.set_root_slot(Some(0));
++        tree.mark_topo_synced();
++        undo.clear();
++        delta.clear();
++
++        // Only word 0 has parked bits.
++        tree.save_commit_scalars(&mut undo);
++        tree.stage_park_subtree(&[1], &[1, 2], &mut undo, &mut delta);
++        tree.parked_node_mut(1).set_parent(None);
++        tree.mark_topo_synced();
++        undo.clear();
++        delta.clear();
++        assert_eq!(tree.parked_count(), 2);
++
++        // Grow the live tree into a second word without parking any more nodes.
++        for s in 3..65 {
++            let n = named_node(&mut tree, 100 + s as u64, &format!("r/n{s}"));
++            tree.insert_slot(s, n, None, &mut undo, &mut delta);
++            tree.attach_child_tail(0, s, &mut undo, &mut delta);
++        }
++        tree.mark_topo_synced();
++        undo.clear();
++        delta.clear();
++
++        // A tentative pass can finish without touching either parked slot.
++        tree.save_commit_scalars(&mut undo);
++        tree.rollback_undo(&mut undo);
++        assert!(tree.is_parked(1) && tree.is_parked(2));
++        assert_eq!(tree.parked_count(), 2);
++        assert_eq!(tree.parked_node(2).parent(), Some(1));
++        assert!(tree.is_alive(64));
++    }
++
+     #[test]
+     fn rollback_undo_restores_parked_staged_unparked_exiting_and_overwritten() {
+         let mut tree = TreeState::new();
+diff --git a/crates/rune-runtime/src/runtime/types/tree_state/undo.rs b/crates/rune-runtime/src/runtime/types/tree_state/undo.rs
+index 17ce3de..cf9bb18 100644
+--- a/crates/rune-runtime/src/runtime/types/tree_state/undo.rs
++++ b/crates/rune-runtime/src/runtime/types/tree_state/undo.rs
+@@ -3,7 +3,7 @@
+
+ use super::super::commit_delta::{UNPARKED_LAYOUT_RELEASED_BIT, UNPARKED_ROOT_BIT};
+ use super::super::topo::SlotTopo;
+-use super::slots::set_parked_bit;
++use super::slots::{mask_tail_bits, set_parked_bit};
+ use super::{CommitUndo, HashMap, Node, NodeFlags, NodeGeomFlags, NodeSlot, TreeState};
+
+ #[inline(always)]
+@@ -17,16 +17,6 @@ fn set_alive_bit(alive: &mut [u64], slot: NodeSlot, on: bool) {
+     }
+ }
+
+-#[inline(always)]
+-fn mask_tail_alive_bits(alive: &mut [u64], slot_len: usize) {
+-    let rem = slot_len & 63;
+-    if rem != 0
+-        && let Some(last) = alive.last_mut()
+-    {
+-        *last &= (1u64 << rem) - 1;
+-    }
+-}
+-
+ #[inline]
+ fn restore_unparked_node_fields(n: &mut Node, prev_epoch: u32, prev_flags: u32) {
+     if n.has_text() {
+@@ -241,10 +231,10 @@ impl TreeState {
+             self.root_origins.truncate(saved_len);
+         }
+         self.alive.truncate(saved_len.div_ceil(64));
+-        mask_tail_alive_bits(&mut self.alive, saved_len);
++        mask_tail_bits(&mut self.alive, saved_len);
+         if !self.parked_bits.is_empty() {
+             self.parked_bits.truncate(saved_len.div_ceil(64));
+-            mask_tail_alive_bits(&mut self.parked_bits, saved_len);
++            mask_tail_bits(&mut self.parked_bits, saved_len);
+         }
+         // Recompute `parked_count` from `parked_bits` (rather than restoring a saved scalar)
+         // because out-of-band evictions such as `evict_memo_prefix` inside `on_focus_change`

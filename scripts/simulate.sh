@@ -11,7 +11,7 @@ tear=$(cargo metadata --locked --format-version 1 |
     python3 -c 'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "tear-host"))')
 cargo build --quiet --release --locked --manifest-path "${tear%/crates/*}/Cargo.toml" \
     --target-dir "$here/target/tear-cli" -p tear-cli --bin tear
-BEAK_TESTS=$(cargo test --profile simulate -p beak --bin beak --no-run --message-format=json |
+BEAK_TESTS=$(cargo test --locked --profile simulate -p beak --bin beak --no-run --message-format=json |
     python3 -c 'import json, sys; print([p for p in map(lambda l: json.loads(l).get("executable"), sys.stdin) if p][-1])')
 export BEAK_TESTS
 

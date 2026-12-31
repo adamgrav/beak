@@ -59,6 +59,7 @@ pub fn changes(s: &State, width: f32, b: &Buffer, k: &Kit) -> El {
             s.diff_find.highlights(&s.diff, file, at, &find_kit)
         })
         .file_header(move |s: &State, file, _| header(s, file, width, &header_kit))
+        .row_estimates(s.diff.keys_rev(), estimate_row)
         .decorate_row(move |s: &State, meta, el| match meta.kind {
             DiffRowKind::Gap(gap) => fold_bar(s, meta.file, gap, &row_kit),
             DiffRowKind::Line => {
@@ -69,18 +70,40 @@ pub fn changes(s: &State, width: f32, b: &Buffer, k: &Kit) -> El {
                 }
                 blocks::hovered(s, meta, line(s, meta, el, width, gutter, line_h))
             }
-            DiffRowKind::FileHeader if s.is_page(meta.file) && !s.is_folded(meta.file) => {
-                // As wide as the window, though lines of other files may be wider.
-                let page = pages::view(s, meta.file, &row_kit);
-                let page = page.map(|p| DiffView::<State>::sticky_annotation(&s.diff, p));
-                col().w_full().child(el).children(page)
-            }
+            DiffRowKind::FileNote if s.is_page(meta.file) => pages::view(s, meta.file, &row_kit)
+                .map_or(el, |p| DiffView::<State>::sticky_annotation(&s.diff, p)),
             DiffRowKind::FileNote => pictures::compared(s, meta.file, width, &row_kit)
                 .or_else(|| unread(s, meta.file, &row_kit))
                 .map_or(el, |p| DiffView::<State>::sticky_annotation(&s.diff, p)),
             _ => el,
         })
         .build(s, k)
+}
+
+/// Jumping past a boundary before it has mounted should land on the same line
+/// as scrolling through it. Leave variable content like previews to layout.
+fn estimate_row(s: &State, index: usize) -> Option<f32> {
+    let meta = s.diff.row_meta(index)?;
+    match meta.kind {
+        DiffRowKind::FileHeader => Some(HEADER_H),
+        DiffRowKind::Gap(gap) => {
+            let last = gap == s.diff.files().get(meta.file)?.hunks.len();
+            Some(gap_h(gap) - if last { INSET } else { 0.0 })
+        }
+        DiffRowKind::Line => {
+            let next = s.diff.row_meta(index + 1).map(|row| row.kind);
+            matches!(next, None | Some(DiffRowKind::FileHeader)).then(|| settings::line_h() + INSET)
+        }
+        DiffRowKind::FileNote if s.is_page(meta.file) => pages::estimate(s, meta.file),
+        DiffRowKind::FileNote => {
+            let c = s.change(meta.file)?;
+            if c.pictures.iter().any(Option::is_some) {
+                return None;
+            }
+            let unread = unread_reason(s, meta.file).is_some();
+            Some(if unread { HEADER_H } else { 40.0 })
+        }
+    }
 }
 
 fn header(s: &State, file: usize, width: f32, k: &Kit) -> El {
@@ -151,13 +174,17 @@ fn header(s: &State, file: usize, width: f32, k: &Kit) -> El {
         .children(edit::controls(s, file, k))
 }
 
-/// Says why a file does not show that may well be text.
-fn unread(s: &State, file: usize, k: &Kit) -> Option<El> {
+fn unread_reason(s: &State, file: usize) -> Option<&'static str> {
     let c = s.change(file).filter(|c| c.binary)?;
-    let why = c.locked.filter(|_| {
+    c.locked.filter(|_| {
         let committed = s.viewed_commit().is_some_and(|c| c.against.is_none());
         !committed && !c.staged && !c.is_not_text()
-    })?;
+    })
+}
+
+/// Says why a file does not show that may well be text.
+fn unread(s: &State, file: usize, k: &Kit) -> Option<El> {
+    let why = unread_reason(s, file)?;
     let why = format!("Not shown, because {why}.");
     let why = text(why).font(k.ty.ui).color(hex(MUTED));
     let row = row().w_full().h(HEADER_H).px(16.0).items_center();
@@ -408,4 +435,129 @@ fn covered(diagonal: u32, side: u32) -> f32 {
     let stripes = [0, side, 2 * side].map(|start| start as f32 - diagonal as f32);
     let cover = stripes.map(|at| before(at + 2.0 * SQRT_2) - before(at));
     cover.iter().sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulate::Scene;
+
+    fn story(title: &str, v: &str) -> String {
+        (1..=50)
+            .map(|j| format!("## {title} {j:02}\n\nThe {v} crossing.\n\n"))
+            .collect()
+    }
+
+    #[test]
+    fn markdown_has_a_separate_row_before_it_scrolls_into_view() {
+        let mut scene = Scene::new("unvisited-pages");
+
+        scene.write("a.rs", &"// previous\n".repeat(400));
+        scene.write("b.md", &story("Amber", "previous"));
+        scene.commit("base");
+        scene.write("a.rs", &"// next\n".repeat(400));
+        scene.write("b.md", &story("Amber", "next"));
+        scene.work();
+        scene.run(|s, tx| {
+            s.open_diff(diff_tabs::View::all(None), true, tx);
+            s.show_pages(true);
+        });
+
+        let heights = |s: &State| {
+            (0..s.diff.row_count())
+                .filter(|&i| s.diff.row_meta(i).unwrap().file == 1)
+                .map(|i| estimate_row(s, i))
+                .collect::<Vec<_>>()
+        };
+        // One 28-pt heading with a 7-pt rule, plus a paragraph and spacing.
+        // The first heading has 8 points above it instead of 24.
+        let open = [Some(44.0), Some(48.0 + 50.0 * 94.0 - 16.0)];
+        assert_eq!(heights(&scene.rt.state), open);
+        let rev = scene.rt.state.diff.keys_rev();
+        scene.run(|s, tx| s.toggle_reviewed(1, tx));
+        assert_ne!(scene.rt.state.diff.keys_rev(), rev);
+        assert_eq!(heights(&scene.rt.state), [Some(44.0)]);
+        scene.run(|s, tx| s.toggle_reviewed(1, tx));
+        assert_eq!(heights(&scene.rt.state), open);
+        scene.run(|s, _| s.show_pages(false));
+        assert!(heights(&scene.rt.state).len() > 2);
+        scene.run(|s, _| s.show_pages(true));
+        assert_eq!(heights(&scene.rt.state), open);
+    }
+
+    #[test]
+    fn marking_a_tall_page_immediately_reveals_its_neighbor() {
+        let mut scene = Scene::new("folded-pages");
+
+        let files = ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"];
+        for file in files {
+            scene.write(file, &story(file, "previous"));
+        }
+        scene.commit("base");
+        for file in files {
+            scene.write(file, &story(file, "next"));
+        }
+        scene.work();
+        scene.run(|s, tx| {
+            s.open_diff(diff_tabs::View::all(None), true, tx);
+            s.show_pages(true);
+        });
+        for _ in 0..12 {
+            scene.frames();
+        }
+        for y in [7250.0, 0.0] {
+            scene.run(move |_, tx| tx.scroll_to_instant("diff/scroll-scroll-area/scroll", 0.0, y));
+            for _ in 0..6 {
+                scene.frames();
+            }
+        }
+        scene
+            .rt
+            .try_click_by_role("button", "Mark a.md as reviewed")
+            .unwrap();
+        for _ in 0..5 {
+            scene.frames();
+        }
+        let rows = scene.rt.elements();
+        let top = |label: &str| {
+            rows.iter()
+                .find(|e| !e.exiting && e.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .rect[1]
+        };
+        let gap = top("Collapse b.md") - top("Expand a.md");
+        assert!(
+            (gap - HEADER_H).abs() <= 0.1,
+            "next header {gap} points down"
+        );
+    }
+
+    #[test]
+    fn unvisited_file_boundaries_use_their_decorated_heights() {
+        let mut scene = Scene::new("unvisited-file-heights");
+        let text = |line: &str| {
+            format!(
+                "{}{}\n{}",
+                "before\n".repeat(12),
+                line,
+                "after\n".repeat(15)
+            )
+        };
+        scene.write("a.txt", &text("old"));
+        scene.write("b.txt", "old\n");
+        scene.commit("base");
+        scene.write("a.txt", &text("new"));
+        scene.write("b.txt", "new\n");
+        scene.work();
+        scene.run(|s, tx| s.open_diff(diff_tabs::View::all(None), true, tx));
+
+        let state = &scene.rt.state;
+        let diff = &state.diff;
+        assert_eq!(diff.files().len(), 2);
+        let special: Vec<_> = (0..diff.row_count())
+            .filter_map(|i| estimate_row(state, i))
+            .collect();
+        assert_eq!(special, [44.0, 40.0, 40.0, 44.0, settings::line_h() + 8.0]);
+        assert_eq!(estimate_row(state, diff.row_count()), None);
+    }
 }
