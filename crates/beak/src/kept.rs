@@ -373,9 +373,16 @@ impl Found {
 /// small.
 pub fn sort(found: &mut [Found]) {
     let full = |f: &&Found| !f.kept.is_small();
-    let full: Vec<u64> = found.iter().filter(full).map(|f| f.kept.id).collect();
+    let full: Vec<_> = found
+        .iter()
+        .filter(full)
+        .map(|f| (f.kept.id, f.kept.root.clone()))
+        .collect();
     for f in &mut *found {
-        f.kept.owner = f.kept.owner.filter(|id| full.contains(id));
+        f.kept.owner = f
+            .kept
+            .owner
+            .filter(|id| *id != 0 && full.iter().any(|(i, root)| i == id && *root == f.kept.root));
     }
     found.sort_by_key(|f| f.kept.is_small());
 }
@@ -455,6 +462,10 @@ static WRITER: LazyLock<Writer> = LazyLock::new(|| {
     });
     Writer::new(jobs)
 });
+
+pub fn enabled() -> bool {
+    OWN.get().is_some()
+}
 
 fn store(key: &str, window: Kept, wait: bool) -> bool {
     if OWN.get().is_none() {
@@ -895,6 +906,28 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Job::Timers(_))));
         drop(rx);
         assert!(!writer.timer("main".into(), Box::default()));
+    }
+
+    #[test]
+    fn a_restored_owner_must_still_show_the_same_folder() {
+        let found = |id, root: &str, owner| Found {
+            file: PathBuf::new(),
+            kept: Kept {
+                id,
+                root: root.into(),
+                owner,
+                ..Kept::default()
+            },
+        };
+        let mut all = [
+            found(2, "here", Some(1)),
+            found(3, "there", Some(1)),
+            found(1, "here", None),
+            found(4, "here", Some(0)),
+        ];
+        sort(&mut all);
+        assert_eq!(all.iter().filter(|f| f.kept.is_small()).count(), 1);
+        assert_eq!(all.last().unwrap().kept.id, 2);
     }
 
     #[test]

@@ -65,8 +65,8 @@ pub enum As {
 }
 
 impl Buffer {
-    /// One-line drafts do not encode a line separator. Use the saved baseline
-    /// even if the file was removed or changed in the meantime.
+    /// A draft can have no breaks or contain a literal CR. Only decode CRLF
+    /// if the saved baseline used it, even if the file has since changed.
     pub fn from_edit(
         path: &str,
         text: &str,
@@ -74,11 +74,16 @@ impl Buffer {
         preview: bool,
         edits: &Edits,
     ) -> Buffer {
-        let mut b = Self::new(path, text, locked, preview);
-        if edits.is_unsaved(path) && !text.contains('\n') {
-            b.crlf = edits.disk(path).is_some_and(|disk| disk.contains("\r\n"));
+        if !edits.is_unsaved(path) {
+            return Self::new(path, text, locked, preview);
         }
-        b
+        let crlf = edits.disk(path).is_some_and(|disk| disk.contains("\r\n"));
+        let plain = if crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.to_owned()
+        };
+        Self::from_plain(path, plain, crlf, locked, preview)
     }
 
     pub fn new(path: &str, text: &str, locked: Option<&'static str>, preview: bool) -> Buffer {

@@ -566,6 +566,28 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_a_literal_carriage_return_in_an_lf_draft() {
+        let f = crate::simulate::Scene::new("recover-literal");
+        f.write("a", "ab\nc");
+        let tx = &mut Tx::default();
+        let mut s = window("before", &f.root, &["a"], tx);
+        let b = s.buffers.current_mut().unwrap();
+        b.edit.set_caret(1);
+        b.edit.insert("\r");
+        b.edit.insert("\n");
+        s.typed();
+        let expected = "a\r\nb\nc";
+        assert_eq!(s.edits.draft("a"), Some(expected));
+        let mut reopened = State::load("after".into(), Some(&f.root));
+        reopened.bring_back(s.as_kept());
+        let b = reopened.buffers.current().unwrap();
+        assert_eq!(b.text(), expected);
+        assert_eq!(b.edit.text, expected);
+        reopened.save_current(tx);
+        assert_eq!(f.text("a"), expected);
+    }
+
+    #[test]
     fn failed_handoff_never_creates_a_second_draft() {
         let missing = std::env::temp_dir().join(format!(
             "beak-drag-{}-{}",
