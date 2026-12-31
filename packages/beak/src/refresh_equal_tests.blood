@@ -1,7 +1,7 @@
 /// Setting or refreshing an open file with text it already has keeps its editing state.
 namespace beak
 
-test "setting equal plain, CRLF and mixed text keeps state" {
+test "setting equal text keeps state and mixed endings preserve their bytes" {
     let plain = Buffer.new(5, "plain", "one\ntwo\n", .None, false)
     plain.edit.insert("x")
     assert plain.edit.undo()
@@ -32,7 +32,7 @@ test "setting equal plain, CRLF and mixed text keeps state" {
     b.set_text("fn one() {}\nfn two() {}\n")
     assert b.edit.rev() == rev && b.edit.range() == range && b.edit.can_redo()
     b.set_text("fn one() {}\r\nfn two() {}\n")
-    assert b.edit.rev() == rev && b.edit.range() == range && b.edit.can_redo()
+    assert b.edit.rev() > rev && b.edit.text.same("fn one() {}\r\nfn two() {}\n")
 
     let notes = Buffer.new(2, "notes.md", "one\r\ntwo\r\n", .None, false)
     notes.page.page.scroll.y = 17.5
@@ -42,7 +42,7 @@ test "setting equal plain, CRLF and mixed text keeps state" {
 
     // A lone CR is text, not a line ending to ignore.
     let mixed = Buffer.new(3, "mixed", "a\r\nb\n", .None, false)
-    assert mixed.crlf && mixed.edit.text.same("a\nb\n")
+    assert !mixed.crlf && mixed.edit.text.same("a\r\nb\n")
     let mixed_rev = mixed.edit.rev()
     mixed.set_text("a\r\nb\n")
     assert mixed.edit.rev() == mixed_rev
@@ -135,8 +135,8 @@ test "refreshing a mixed file keeps its exact bytes" {
         let rev = p.open[0].edit.rev()
         p.refresh(mut edits)
         assert p.open[0].locked == .Some("it mixes different line endings")
-        assert p.open[0].crlf && p.open[0].edit.rev() == rev && p.open[0].edit.text.same("a\nb\n")
-        assert p.open[0].text() == "a\r\nb\r\n"
+        assert !p.open[0].crlf && p.open[0].edit.rev() == rev && p.open[0].edit.text.same("a\r\nb\n")
+        assert p.open[0].text() == "a\r\nb\n"
 
         std.sys.Fs.write_atomic("$root/cr", "a\rb\r\nc")?
         let cr = Buffer.new(2, "cr", "a\rb\r\nc", .None, false)
@@ -188,7 +188,7 @@ test "refreshing a split updates both sides and keeps an unsaved draft" {
     }
 }
 
-test "read only refresh keeps the editor and banner in sync even for equal normalized text" {
+test "read only refresh preserves mixed line endings and stops composition" {
     provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
         let root = folder("read-only-reload", [])
         defer { let _ = try std.sys.Fs.remove_tree(root) }
@@ -207,8 +207,8 @@ test "read only refresh keeps the editor and banner in sync even for equal norma
         assert b.locked is .Some(_)
         b.edit.typed("x")
         b.edit.paste("y")
-        assert b.edit.text.same(plain)
-        assert b.edit.locked && b.edit.rev() == rev && !b.view.is_composing()
+        assert b.edit.text.same(mixed)
+        assert b.edit.locked && b.edit.rev() > rev && !b.view.is_composing()
         assert edits.disk("a.txt") == .Some(mixed)
         let copy = b.again(2)
         assert copy.edit.locked

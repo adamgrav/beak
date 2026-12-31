@@ -47,24 +47,31 @@ pub enum As {
 }
 
 pub fn Buffer.new(id: u64, path: str, text: str, locked: Option<str>, preview: bool, tab: u64 = 4) -> Buffer {
-    let edit = editor.Edit.new(text)
+    Buffer.decoded(id, path, text, locked, preview, tab, uses_crlf(text))
+}
+
+/// Only strip a CR when every line break has one. Preserve mixed bytes even in a locked view.
+priv fn uses_crlf(text: str) -> bool {
+    text.contains("\r\n") && std.text.count(text, "\r\n") == std.bytes.count_byte(text, '\n')
+}
+
+priv fn Buffer.decoded(id: u64, path: str, text: str, locked: Option<str>, preview: bool, tab: u64, crlf: bool) -> Buffer {
+    let edit = if crlf { editor.Edit.new(text) } else { editor.Edit.from_plain(text) }
     edit.indent = indent_of(text, tab)
     edit.locked = locked is .Some(_)
     Buffer {
-        id, path: path.clone(), edit, crlf: std.text.contains(text, "\r\n")
+        id, path: path.clone(), edit, crlf
         locked: locked.clone(), preview
         shown: if is_markdown(path) { .Page } else { .Source }
     }
 }
 
-/// A one-line draft carries no separator of its own. Use the saved baseline
+/// A draft may have no separator or a literal CR. Use its saved baseline
 /// even if another program has since replaced or deleted the file.
 fn Buffer.from_edit(id: u64, path: str, text: str, locked: Option<str>, preview: bool, tab: u64, edits: Edits) -> Buffer {
-    let b = Buffer.new(id, path, text, locked, preview, tab)
-    if edits.is_unsaved(path) && !text.contains("\n") && edits.disk(path) is .Some(disk) {
-        b.crlf = std.text.contains(disk, "\r\n")
-    }
-    b
+    if !edits.is_unsaved(path) { return Buffer.new(id, path, text, locked, preview, tab) }
+    let crlf = edits.disk(path) is .Some(disk) && uses_crlf(disk)
+    Buffer.decoded(id, path, text, locked, preview, tab, crlf)
 }
 
 /// Start a fresh tab from the current view without decoding its text twice.
@@ -79,11 +86,10 @@ fn Buffer.reopened(b: Buffer, id: u64) -> Buffer {
 
 /// A one-line save has no separator. Keep the line ending of unchanged text.
 fn Buffer.read_disk(mut b: Buffer, text: str, locked: Option<str>) {
-    if !b.crlf || text.contains("\n") || !b.edit.text.same(text) {
-        b.crlf = text.contains("\r\n")
-    }
+    let crlf = uses_crlf(text)
+    if !b.crlf || text.contains("\n") || !b.edit.text.same(text) { b.crlf = crlf }
     b.set_locked(locked.clone())
-    b.set_text(text)
+    if crlf { b.set_crlf(text) } else { b.set_plain(text) }
 }
 
 fn Buffer.is_composing(b: Buffer) -> bool {
@@ -119,7 +125,7 @@ pub fn Buffer.focus(mut b: Buffer) {
 
 /// Whether `t` holds `text` with its CRLF line breaks taken as line feeds.
 priv fn same_plain(t: editor.Text, text: str) -> bool {
-    if !std.text.contains(text, "\r\n") { return t.same(text) }
+    if t.encoded_len(true) != text.len { return false }
     let b: [u8] = text
     let at: u64 = 0
     for i in 0..t.stretches() {
@@ -143,6 +149,18 @@ priv fn same_plain(t: editor.Text, text: str) -> bool {
 
 /// Takes in `text`, as an edit that can be undone.
 pub fn Buffer.set_text(mut b: Buffer, text: str) {
+    if uses_crlf(text) { b.set_crlf(text) } else { b.set_plain(text) }
+}
+
+/// The source is editor text. No further line ending conversion is safe.
+fn Buffer.set_plain(mut b: Buffer, text: str) {
+    if !b.edit.text.same(text) {
+        b.stop_editing()
+        let _ = b.edit.replace_plain(text)
+    }
+}
+
+priv fn Buffer.set_crlf(mut b: Buffer, text: str) {
     if same_plain(b.edit.text, text) { return }
     b.stop_editing()
     let _ = b.edit.replace_all(text)

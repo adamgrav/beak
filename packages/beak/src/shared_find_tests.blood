@@ -109,3 +109,50 @@ test "find navigation restores the origin and remembers selection on each side" 
         assert s.pane.open[0].edit.range() == (18, 20)
     }
 }
+
+test "ending fidelity when replacing all around a literal carriage return" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("replace-returns", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.set_caret(1)
+        s.pane.open[0].edit.insert("\r")
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("a\r\nb\nc")
+        s.open_replace(mut tx)
+        s.find.wanted.field.set("b")
+        s.find.with.set("B")
+        s.find_changed()
+        s.find_press(.All, mut tx)
+        assert s.edits.draft("a") == .Some("a\r\nB\nc")
+        assert s.pane.open[0].edit.undo()
+        assert s.pane.open[0].edit.text.same("a\r\nb\nc")
+    }
+}
+
+test "ending fidelity and find marks follow the focused pane" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("split-find-marks", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.open_find(mut tx)
+        s.find.wanted.field.set("b")
+        s.find_changed()
+        assert s.pane.open[0].view.marks.len() == 1
+        let other = s.beside[0].id
+        s.use_pane(other)
+        assert s.pane.open[0].view.marks.len() == 1
+        assert s.beside[0].open[0].view.marks.is_empty()
+        s.find.wanted.field.set("no such word")
+        s.find_changed()
+        assert s.pane.open[0].view.marks.is_empty() && s.beside[0].open[0].view.marks.is_empty()
+    }
+}
