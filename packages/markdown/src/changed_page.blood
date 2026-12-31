@@ -154,6 +154,7 @@ pub fn ChangedPage.fit(mut p: ChangedPage, w: f32, mut shelf: Shelf) {
         p.w = w
         return
     }
+    let ends = p.selection_ends()
     if p.rows.is_empty() { p.build(mut shelf) }
     p.w = w
     p.shelf_rev = shelf.rev
@@ -173,6 +174,13 @@ pub fn ChangedPage.fit(mut p: ChangedPage, w: f32, mut shelf: Shelf) {
         y += h
     }
     p.h = y + BOTTOM
+    // A selected placeholder can disappear or turn into an error message.
+    // Its byte offsets have no meaning in the replacement.
+    if ends != p.selection_ends() {
+        p.selected = .None
+        p.held = false
+        p.pressed = .None
+    }
 }
 
 /// How wide the text can be.
@@ -489,13 +497,13 @@ priv fn grid_text_count(g: Grid) -> u64 {
     n
 }
 
-/// How many texts a sheaf has once laid out.
+/// Reserve a slot for each non-table piece, even if a picture or diagram
+/// has replaced its text. A later selection keeps its number.
 priv fn sheaf_text_count(s: Sheaf) -> u64 {
     let n = 0u64
     for i in 0..s.laid.len() {
         let l = s.laid[i]
-        if l.text is .Some(_) { n += 1 }
-        if l.grid is .Some(g) { n += grid_text_count(g) }
+        if l.grid is .Some(g) { n += grid_text_count(g) } else { n += 1 }
     }
     n
 }
@@ -552,12 +560,15 @@ fn Sheaf.texts(s: Sheaf, n: u64, x: f32, y: f32, f: |u64, editor.Passage, f32, f
     for i in 0..s.laid.len() {
         let l = s.laid[i]
         let left = x + s.read.pieces[i].x
+        if l.grid is .Some(g) {
+            n = g.texts(n, left, y + l.y, { n, t, x, y => f(n, t, x, y) })
+            continue
+        }
         if l.text is .Some(t) {
             let pad: f32 = if s.is_code(i) { CODE_PAD } else { 0.0 }
             f(n, t, left + pad, y + l.y + pad)
-            n += 1
         }
-        if l.grid is .Some(g) { n = g.texts(n, left, y + l.y, { n, t, x, y => f(n, t, x, y) }) }
+        n += 1
     }
     n
 }
@@ -645,6 +656,19 @@ priv fn part_of(s: (Mote, Mote), n: u64, len: u64) -> Option<(u64, u64)> {
     if n < a.text || n > b.text { return .None }
     let (from, to) = (if n == a.text { a.at } else { 0 }, if n == b.text { b.at } else { len })
     if from < to { .Some((from, to)) } else { .None }
+}
+
+/// Preserve the selection through a refit while both endpoint passages
+/// still exist and mean the same thing. No work on ordinary scrolls.
+priv fn ChangedPage.selection_ends(p: ChangedPage) -> (Option<str>, Option<str>) {
+    let .Some((a, b)) = p.selected else { return (.None, .None) }
+    let first: Option<str> = .None
+    let last: Option<str> = .None
+    p.texts() { n, t, _x, _y =>
+        if n == a.text { first = .Some(t.text.slice(0, t.text.len())) }
+        if n == b.text && n != a.text { last = .Some(t.text.slice(0, t.text.len())) }
+    }
+    (move first, move last)
 }
 
 /// The selected text, a line for each of its parts.
