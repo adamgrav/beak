@@ -100,11 +100,6 @@ impl State {
         }
         self.focus_editor(tx);
     }
-
-    /// Whether `folder` is another worktree that this window showed before.
-    pub fn is_aside(&self, folder: &Path) -> bool {
-        folder != self.edits.root && self.aside.iter().any(|k| k.root == folder)
-    }
 }
 
 #[cfg(test)]

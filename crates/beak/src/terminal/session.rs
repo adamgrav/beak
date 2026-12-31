@@ -219,8 +219,9 @@ pub fn to_end(shells: Option<&[u32]>) -> Vec<Job> {
     })
 }
 
-/// Subshells can be foreground jobs with bracketed paste enabled.
-fn shell_prompt(name: &str) -> bool {
+/// Subshells, remote sessions and multiplexers can all have a shell
+/// prompt in front with bracketed paste enabled.
+fn may_be_prompt(name: &str) -> bool {
     matches!(
         name,
         "sh" | "bash"
@@ -239,6 +240,12 @@ fn shell_prompt(name: &str) -> bool {
             | "pwsh"
             | "rbash"
             | "rksh"
+            | "ssh"
+            | "mosh"
+            | "mosh-client"
+            | "tmux"
+            | "screen"
+            | "script"
     )
 }
 
@@ -247,7 +254,7 @@ pub fn has_recipient(shell: u32) -> bool {
         all.iter()
             .find(|s| s.shell == shell)
             .and_then(|s| s.foreground(false))
-            .is_some_and(|job| !shell_prompt(&job.name))
+            .is_some_and(|job| !may_be_prompt(&job.name))
     })
 }
 
@@ -417,6 +424,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn a_terminal_inside_a_terminal_may_be_at_a_prompt() {
+        for name in [
+            "sh",
+            "zsh",
+            "fish",
+            "ssh",
+            "mosh-client",
+            "tmux",
+            "screen",
+            "script",
+        ] {
+            assert!(may_be_prompt(name));
+        }
+        assert!(!may_be_prompt("cat"));
     }
 
     #[test]

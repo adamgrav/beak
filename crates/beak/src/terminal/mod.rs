@@ -127,13 +127,13 @@ impl Terminals {
     }
 
     /// The one with a program that can be handed text as a whole, the one in front if possible.
-    /// Nobody expects it in one that is `off` for being started elsewhere.
-    fn taker(&self, off: impl Fn(&Path) -> bool) -> Option<usize> {
+    /// Notes refer to paths in the folder where the terminal was started.
+    fn taker(&self, root: &Path) -> Option<usize> {
         let all = std::iter::once(self.active).chain(0..self.list.len());
         let mut all = all.filter(|i| self.list.get(*i).is_some());
         all.find(|i| {
             let s = &self.list[*i];
-            if s.folder.as_deref().is_some_and(&off) {
+            if s.folder.as_deref() != Some(root) {
                 return false;
             }
             // Without that, each line would be sent off by itself.
@@ -314,7 +314,7 @@ impl State {
             Link::Web(_) => Some((place, link)),
             Link::File(path, line) => {
                 let root = &self.edits.root;
-                let path = match s.folder.as_ref().filter(|f| self.is_aside(f)) {
+                let path = match s.folder.as_ref().filter(|f| *f != root) {
                     Some(folder) => {
                         let path = links::file(folder, &[], &path)?;
                         crate::files::path_in(root, &folder.join(path))
@@ -359,8 +359,7 @@ impl State {
     /// Puts `text` where a program in a terminal takes what is typed, for the user to look at and
     /// send. Says whether there is such a program.
     pub fn hand_to_program(&mut self, text: &str, tx: &mut Tx) -> bool {
-        // A program in another worktree would take the paths for its own.
-        let Some(at) = self.terminals.taker(|folder| self.is_aside(folder)) else {
+        let Some(at) = self.terminals.taker(&self.edits.root) else {
             return false;
         };
         self.terminals.active = at;
@@ -610,7 +609,7 @@ fn tabs(s: &State, k: &Kit) -> El {
         .label("Terminals");
     for (i, session) in t.list.iter().enumerate() {
         let on = i == t.active;
-        let elsewhere = session.folder.as_deref().filter(|f| s.is_aside(f));
+        let elsewhere = session.folder.as_deref().filter(|f| *f != s.edits.root);
         let title = match elsewhere {
             Some(folder) => format!("{} \u{2014} {}", session.title, repo::name(folder)),
             None => session.title.clone(),
@@ -804,6 +803,18 @@ mod tests {
     }
 
     #[test]
+    fn notes_do_not_go_to_a_terminal_left_over_from_another_folder() {
+        let mut s = Scene::terminal("previous-folder");
+        let other = Scene::new("new-folder");
+        s.command("printf '\\033[?2004h'; echo rea''dy; cat -v", "ready");
+        s.until(|s| super::names(&s.terminals.to_end()) == ["cat"]);
+        let there = other.root.clone();
+        s.run(move |s, tx| s.change_folder(&there, tx));
+        assert_eq!(s.rt.state.edits.root, other.root);
+        s.run(|s, tx| assert!(!s.hand_to_program("new folder note", tx)));
+    }
+
+    #[test]
     fn goes_to_a_path_in_what_a_program_wrote() {
         let mut s = Scene::terminal("follows");
         s.write("src/a.rs", "1\n2\n3\n4\n");
@@ -892,7 +903,7 @@ mod tests {
                 .mode()
                 .contains(TermMode::BRACKETED_PASTE)
         );
-        assert_eq!(t.taker(|_| false), None);
+        assert_eq!(t.taker(&s.rt.state.edits.root), None);
         s.rt.state.type_in_terminal("exit\r");
         s.until(|s| s.terminals.to_end().is_empty());
     }
