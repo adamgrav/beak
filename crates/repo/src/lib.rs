@@ -968,8 +968,8 @@ fn sync(file: &fs::File) -> io::Result<()> {
 }
 
 /// An unread version has no content stamp. Two such versions can differ.
-pub fn require_known(changes: &[ChangeStamp]) -> io::Result<()> {
-    if let Some(c) = changes.iter().find(|c| c.print == 0) {
+fn require_known<'a>(changes: impl IntoIterator<Item = &'a ChangeStamp>) -> io::Result<()> {
+    if let Some(c) = changes.into_iter().find(|c| c.print == 0) {
         let why = c.locked.unwrap_or("the contents are unknown");
         return Err(io::Error::other(format!(
             "Beak cannot check {} for changes because {why}.",
@@ -1062,6 +1062,10 @@ fn worktree(path: &Path) -> Result<Contents, &'static str> {
         let target = fs::read_link(path).map_err(|_| closed)?;
         let target = target.to_string_lossy().into_owned();
         Ok(Contents::Other(target.into_bytes()))
+    } else if meta.is_dir() {
+        // Git may report a nested repository as one untracked directory.
+        // Its contents cannot be verified from an empty byte string.
+        Err("it is a folder")
     } else if !meta.is_file() {
         // To read from a pipe would wait for someone to write to it.
         Ok(Contents::Other(Vec::new()))

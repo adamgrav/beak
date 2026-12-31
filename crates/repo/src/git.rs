@@ -678,6 +678,24 @@ mod tests {
     }
 
     #[test]
+    fn an_untracked_repository_is_not_an_empty_file() {
+        let dir = std::env::temp_dir().join(format!("repo-nested-{}", std::process::id()));
+        let nested = dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for folder in [&dir, &nested] {
+            git_run(folder, &["init", "-q", "-b", "trunk"]);
+        }
+        let file = nested.join("a");
+        fs::write(&file, "first").unwrap();
+        let shown = snapshot(&dir, Compare::Stages).unwrap().stamps();
+        assert_eq!(shown.len(), 1);
+        fs::write(&file, "later").unwrap();
+        let result = crate::check_paths(&dir, &shown);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(result.unwrap_err().to_string().contains("folder"));
+    }
+
+    #[test]
     fn an_unread_change_cannot_authorize_discard() {
         let dir = std::env::temp_dir().join(format!("repo-unread-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();

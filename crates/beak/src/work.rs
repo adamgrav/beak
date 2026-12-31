@@ -132,13 +132,7 @@ impl Op {
             Op::Branch(name) => repo::git::create_branch(root, name),
             Op::Take(expected, ours) => repo::merge::take(root, expected, *ours),
             Op::Continue(doing) => repo::merge::go_on(root, *doing),
-            Op::Abort(doing, expected) => repo::snapshot(root, Compare::Stages).and_then(|fresh| {
-                repo::require_known(expected)?;
-                if fresh.doing != Some(*doing) || fresh.stamps() != *expected {
-                    return Err(std::io::Error::other("The repository has changed since Beak last checked. Review the changes and try again."));
-                }
-                repo::merge::abort(root, *doing)
-            }),
+            Op::Abort(doing, expected) => repo::merge::abort(root, *doing, expected),
             Op::Trash(paths) => repo::git::trash(root, paths),
             Op::Copy(from, folder) => return entries::copy_all(root, from, folder),
             Op::FastForward => repo::git::fast_forward(root),

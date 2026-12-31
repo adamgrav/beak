@@ -115,7 +115,20 @@ pub fn go_on(root: &Path, doing: Doing) -> io::Result<()> {
 }
 
 /// Goes back to how things were before.
-pub fn abort(root: &Path, doing: Doing) -> io::Result<()> {
+pub fn abort(root: &Path, doing: Doing, expected: &[crate::ChangeStamp]) -> io::Result<()> {
+    let fresh = crate::snapshot(root, crate::Compare::Stages)?;
+    if fresh.doing != Some(doing) || fresh.stamps() != expected {
+        return Err(io::Error::other(
+            "The repository has changed since Beak last checked. Review the changes and try again.",
+        ));
+    }
+    // Merge abort refuses to overwrite an untracked file. Other operations
+    // such as rebase can reset the whole tree, so keep checking every path there.
+    crate::require_known(
+        expected
+            .iter()
+            .filter(|c| doing != Doing::Merge || c.status != crate::Status::Untracked),
+    )?;
     run(root, &[doing.command(), "--abort"], b"")
 }
 
@@ -193,6 +206,36 @@ mod tests {
     }
 
     #[test]
+    fn merge_abort_leaves_an_unrelated_untracked_file_alone() {
+        let r = parted("large-untracked");
+        r.stops(&["merge", "side"]);
+        let path = r.0.join("large");
+        let file = fs::File::create_new(&path).unwrap();
+        file.set_len(crate::MOST + 1).unwrap();
+        let shown = snapshot(&r.0, Compare::Stages).unwrap().stamps();
+        assert!(crate::require_known(&shown).is_err());
+        abort(&r.0, Doing::Merge, &shown).unwrap();
+        assert_eq!(r.text("a").as_deref(), Some("ours\n"));
+        assert_eq!(fs::metadata(path).unwrap().len(), crate::MOST + 1);
+    }
+
+    #[test]
+    fn abort_still_refuses_an_unreadable_conflict() {
+        let r = parted("large-conflict");
+        r.stops(&["merge", "side"]);
+        let path = r.0.join("a");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(crate::MOST + 1)
+            .unwrap();
+        let shown = snapshot(&r.0, Compare::Stages).unwrap().stamps();
+        let error = abort(&r.0, Doing::Merge, &shown).unwrap_err();
+        assert!(error.to_string().contains("too large"));
+        assert_eq!(fs::metadata(path).unwrap().len(), crate::MOST + 1);
+        assert_eq!(r.state().0, Some(Doing::Merge));
+    }
+
+    #[test]
     fn goes_on_and_back_whatever_it_is() {
         let r = parted("doing");
         assert_eq!(r.state(), (None, vec![]));
@@ -208,7 +251,8 @@ mod tests {
             // Not while something is left.
             assert!(go_on(&r.0, doing).is_ok());
             assert_eq!(r.state().1, ["a"]);
-            abort(&r.0, doing).unwrap();
+            let shown = snapshot(&r.0, Compare::Stages).unwrap().stamps();
+            abort(&r.0, doing, &shown).unwrap();
             assert_eq!(r.state(), (None, vec![]));
             assert_eq!(r.text("a").unwrap(), "ours\n");
 
