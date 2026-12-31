@@ -6,6 +6,9 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <mach/mach_time.h>
 #include <unistd.h>
+#ifdef BEAK_FIRST_KEY
+#include "first_key.h"
+#endif
 
 @interface BeakWindowReceipts : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, strong) SCStream *stream;
@@ -34,6 +37,9 @@
         return;
     double display = ticks.unsignedLongLongValue * (1e-9 * timebase.numer / timebase.denom);
     fprintf(stderr, "COMPOSITOR %.9f %.9f\n", display, CACurrentMediaTime());
+#ifdef BEAK_FIRST_KEY
+    recordLine(sample, display);
+#endif
 }
 @end
 
@@ -47,6 +53,9 @@ static void attach(NSWindow *w, unsigned attempts) {
                 continue;
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.showsCursor = NO;
+#ifdef BEAK_FIRST_KEY
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+#endif
             cfg.ignoreShadowsSingleWindow = YES;
             cfg.capturesAudio = NO;
             cfg.width = (size_t)round(item.frame.size.width);
@@ -94,6 +103,10 @@ __attribute__((constructor)) static void start_window_observer(void) {
         NSString *name = NSProcessInfo.processInfo.arguments.firstObject.lastPathComponent;
         if (![@[ @"blood", @"rust", @"rust-tuned", @"blood-next" ] containsObject:name])
             return;
+#ifdef BEAK_FIRST_KEY
+        if (!armKeyTest())
+            return;
+#endif
         [NSNotificationCenter.defaultCenter
             addObserverForName:NSWindowDidChangeOcclusionStateNotification
                         object:nil

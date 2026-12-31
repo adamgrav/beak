@@ -42,6 +42,47 @@ first such sample is an upper bound on the time until a visible update.
 A key-window notification measures focus. It does not establish that the
 first character was drawn.
 
+## First rendered edit in a restored draft
+
+Build a separate observer in the same `stage` on the build Mac, after
+`observer.py` and before copying the folder to the test desktop.
+
+```sh
+python3 "$scripts/first_key.py" "$lab/stage" --build
+```
+
+On the dedicated desktop at 1920 × 1080 and 1×, use a fresh tag for
+each series. Keep the synthetic projects and result directories together.
+
+```sh
+python3 -B tools/first_key.py . --live draft --rounds 6
+python3 -B tools/first_key.py . --live many --rounds 6 --extra 15
+```
+
+The test restores a changed 1,800-line file with the caret in the first
+comment. It posts one `a` inside the process as the window takes focus.
+The observer records a 340 × 60 strip of this window, using the next line
+to align captures. A no-input control must never match the edited line.
+A separate edit delayed by 800 ms identifies the changed pixels. The mask
+requires a brightness difference of at least 48 across at least 150 stable
+pixels in 80 columns. The first matching sample must follow the input,
+and the final sample must still match. The normalized absolute error
+threshold is 0.18. Each trial also checks the draft, caret, tabs, original
+bytes in the draft and the untouched file on disk.
+
+To replay the evidence locally, point `data` at the retrieved `keystroke`
+directory. The frozen staging directory supplies the exact tools and binaries.
+
+```sh
+python3 -B "$scripts/audit_key.py" --stage "$lab/stage" "$data/draft" "$data/many"
+```
+
+Use the elapsed time from process launch as an upper bound. When the
+first sample already contains the edit, the capture cannot distinguish
+an earlier frame from a later one during observer registration. The
+time from posting the key to seeing the sample includes registration
+and scheduling. It does not measure physical keyboard or display latency.
+
 ## Historical comparison
 
 The earlier three builds are stock Rust 0.1.11 at `e6afd7f`, the Rust comparison
