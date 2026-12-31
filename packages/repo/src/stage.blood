@@ -14,7 +14,15 @@ pub fn stage(root: str, paths: Vec<str>) needs { std.sys.Process, Shell } fails 
     tell_on(root, ["add", "-A"], paths)?
 }
 
-pub fn unstage(root: str, paths: Vec<str>) needs { std.sys.Process, Shell } fails { Fault } {
+/// The index may hold the only copy of an edit made since this row appeared.
+pub fn unstage(root: str, shown: [ChangeStamp]) needs { Machine } fails { Fault } {
+    let paths: Vec<str> = []
+    for c in shown {
+        if !c.staged { fail Fault.changed_meanwhile() }
+        paths.push(c.path.clone())
+        if c.before is .Some(old) { paths.push(old.clone()) }
+    }
+    check_paths(root, shown)?
     tell_on(root, ["reset", "-q"], paths)?
 }
 
@@ -34,11 +42,11 @@ pub fn write_index(root: str, path: str, from: str, to: str) needs { std.sys.Pro
 /// Puts back what is staged, or else committed, in place of `tracked` files, and moves
 /// `untracked` ones to the Trash. Check both groups before modifying either.
 pub fn discard(root: str, tracked: Vec<Change>, untracked: Vec<ChangeStamp>) needs { Machine, Trash } fails { Fault } {
-    check_paths(root, untracked.view_of())?
-    // Binary changes without a preview don't retain their bytes. Check
-    // both sides again, together, before replacing anything.
-    let binary = [c.stamp() for c in tracked if c.binary && c.new_picture is .None]
-    check_paths(root, binary.view_of())?
+    // A changed index can change what restore writes even when the worktree
+    // is byte-for-byte identical. Recheck both sides of every selected change.
+    let selected = tracked.map { c => c.stamp() }
+    for c in untracked { selected.push(c.clone()) }
+    check_paths(root, selected.view_of())?
     let paths: Vec<str> = Vec.new()
     for c in tracked {
         if !is_still(root, c)? { fail Fault { text: "Something else has changed ${c.path} since it was shown." } }

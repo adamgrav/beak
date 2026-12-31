@@ -41,6 +41,8 @@ struct Yard {
     seen: Vec<Option<str>> = [.None, .None, .None]
     /// The same for the discards that were agreed to and are still to be done.
     agreed: Vec<Vec<Option<str>>> = []
+    /// What was shown in the index at each outstanding Unstage request.
+    staged: Vec<Option<str>> = []
     /// The blocks that are to be staged or unstaged.
     asked: Vec<Swap> = []
 }
@@ -174,7 +176,7 @@ fn about(op: Option<repo.Op>) -> str {
         .Some(.Index { path, from, to, .. }) => "putting \"$to\" for \"$from\" in the index at $path"
         .Some(.Rewrite { path, from, to }) => "writing \"$to\" over \"$from\" at $path"
         .Some(.Stage { paths, .. }) => "staging $paths"
-        .Some(.Unstage { paths }) => "unstaging $paths"
+        .Some(.Unstage { shown }) => "unstaging ${shown.map { c => c.path.clone() }}"
         .Some(.Discard { tracked, .. }) => "discarding ${tracked.map { c => c.path.clone() }}"
         _ => "something else"
     }
@@ -207,9 +209,13 @@ fn Yard.work(mut y: Yard, worker: repo.Worker<Diff>) -> Option<str> needs { Grou
                 done = !y.locked
                 if done { for p in paths { if place_in(p) is .Some(i) { index_then[i] = disk[i].clone() } } }
             }
-            .Unstage { paths } => {
-                done = !y.locked
-                if done { for p in paths { if place_in(p) is .Some(i) { index_then[i] = .Some(KEPT[i].1.clone()) } } }
+            .Unstage { shown } => {
+                if shown.len() != 1 || y.staged.is_empty() { return .Some("unexpected unstage request") }
+                let i = place_in(shown[0].path)?
+                let seen = y.staged[0].clone()
+                let _ = y.staged.try_remove(0)
+                done = !y.locked && index[i] == seen
+                if done { index_then[i] = .Some(KEPT[i].1.clone()) }
             }
             .Discard { tracked, unsaved, .. } => {
                 if y.agreed.is_empty() { return .Some("nobody agreed to ${about(op)}") }
@@ -217,7 +223,10 @@ fn Yard.work(mut y: Yard, worker: repo.Worker<Diff>) -> Option<str> needs { Grou
                 let _ = y.agreed.try_remove(0)
                 done = !y.locked
                 // What nobody was asked about must not get lost.
-                for c in tracked { if place_in(c.path) is .Some(i) && disk[i] != seen[i] { done = false } }
+                for c in tracked {
+                    let i = place_in(c.path)?
+                    if disk[i] != seen[i] || index[i] != .Some(c.old.clone()) { done = false }
+                }
                 if done {
                     for c in tracked {
                         let i = place_in(c.path)?
@@ -261,7 +270,7 @@ fn Yard.turns(y: Yard) -> Vec<Turn> needs { std.sys.Fs } {
     out.push(.Reopen)
     if !s.beside.is_empty() { out.push(.Other) }
     if s.pane.current() is .Some(b) && !s.is_dirty(b) { out.push(.Close) }
-    if !s.busy.any() && y.asked.is_empty() && y.agreed.is_empty() { out.push(.Restart) }
+    if !s.busy.any() && y.asked.is_empty() && y.agreed.is_empty() && y.staged.is_empty() { out.push(.Restart) }
     for i in 0..s.snapshot.changes.len() { out.push(.Diff(i, true)); out.push(.Diff(i, false)) }
     if s.in_diff() {
         out.push(.Step(true)); out.push(.Step(false))
@@ -336,6 +345,7 @@ fn Yard.act(mut y: Yard, worker: repo.Worker<Diff>, t: Turn) -> Option<str> need
         }
         .StageFile(n) => {
             let c = y.app.windows[0].snapshot.changes[n].clone()
+            if c.staged { y.staged.push(if c.status is .Deleted { .None } else { .Some(c.new.clone()) }) }
             y.run(worker) { mut s, mut tx => s.stage(c.staged, c.path, mut tx) }
         }
         .DiscardFile(n) => {

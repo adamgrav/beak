@@ -21,6 +21,11 @@ fn shown(dir: str) -> Vec<str> needs { Machine } fails { Fault } {
     out
 }
 
+/// Pick the rows that an Unstage button would have used.
+fn shown_index(dir: str, path: str) -> Vec<ChangeStamp> needs { Machine } fails { Fault } {
+    [c.stamp() for c in snapshot(dir, .Stages)?.changes if c.staged && c.path == path]
+}
+
 /// The changes of files that Git knows, without what is staged.
 fn unstaged(dir: str) -> Vec<Change> needs { Machine } fails { Fault } {
     let changes = snapshot(dir, .Stages)?.changes
@@ -105,7 +110,7 @@ test "stages commits and discards" {
         stage(dir, ["a [1]"])?
         let untracked = "a 1|here|Status.Untracked||other\n"
         assert list_of(shown(dir)?) == list_of(["a [1]|staged|Status.Added||one\n", untracked.clone()])
-        unstage(dir, ["a [1]"])?
+        unstage(dir, shown_index(dir, "a [1]")?.view_of())?
         assert !shown(dir)?.any { c => c.contains("|staged|") }
         stage(dir, ["a [1]"])?
         commit(dir, "First\n\n# not a comment\n")?
@@ -150,9 +155,9 @@ test "stages commits and discards" {
         stage(dir, ["a 1"])?
         assert (try discard(dir, before, unknown)) is .Err(_)
         assert is_there("$dir/a 1") && text_at("$dir/a [1]")? == "three\n"
-        unstage(dir, ["a 1"])?
+        unstage(dir, shown_index(dir, "a 1")?.view_of())?
         put("$dir/a [1]", "four\n")?
-        assert why(try discard(dir, before, unknown)) == "Something else has changed a [1] since it was shown."
+        assert why(try discard(dir, before, unknown)) == Fault.changed_meanwhile().text
         assert is_there("$dir/a 1")
         put("$dir/a [1]", "")?
         let empty = unstaged(dir)?
@@ -173,7 +178,7 @@ test "stages commits and discards" {
 
         git_run(dir, ["mv", "a [1]", "b"])?
         assert list_of(shown(dir)?) == "b|staged|Status.Renamed|two\n|two\n"
-        unstage(dir, ["a [1]", "b"])?
+        unstage(dir, shown_index(dir, "b")?.view_of())?
         assert !shown(dir)?.any { c => c.contains("|staged|") }
         stage(dir, ["a [1]", "b"])?
         commit(dir, "Third")?
@@ -328,5 +333,70 @@ test "what a hook says is what went wrong" {
         assert why(try commit(dir, "a")) == "no\nnever"
         put("$dir/.git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")?
         assert why(try commit(dir, "a")) == "Git failed with exit status: 1"
+    }
+}
+
+test "a later index version survives discard of the working copy and unstage" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("changed-index")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        save_as(dir, "a", "base", "Start")?
+        put("$dir/a", "first")?
+        stage(dir, ["a"])?
+        put("$dir/a", "working copy")?
+        let before = snapshot(dir, .Stages)?
+        assert before.changes.len() == 2
+        let staged = before.changes[0].stamp()
+        let disk = before.changes[1].clone()
+        put("$dir/a", "only in the index")?
+        stage(dir, ["a"])?
+        put("$dir/a", "working copy")?
+        let latest = shown(dir)?
+        assert why(try discard(dir, [disk], [])) == Fault.changed_meanwhile().text
+        assert why(try unstage(dir, [staged.clone()])) == Fault.changed_meanwhile().text
+        assert (try check_paths(dir, [staged])) is .Err(_)
+        assert shown(dir)? == latest
+        assert text_at("$dir/a")? == "working copy"
+    }
+}
+
+test "a newly staged descendant of the old side of a rename survives unstage" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("rename-descendant")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        save_as(dir, "old", "some text\n", "Start")?
+        git_run(dir, ["mv", "old", "new"])?
+        let first = snapshot(dir, .Stages)?.changes
+        assert first.len() == 1 && first[0].old_path == .Some("old")
+        std.sys.Fs.make_dir_all("$dir/old")?
+        put("$dir/old/child", "different\n")?
+        stage(dir, ["old/child"])?
+        put("$dir/old/child", "working\n")?
+        let both = shown(dir)?
+        assert why(try unstage(dir, [first[0].stamp()])) == Fault.changed_meanwhile().text
+        assert shown(dir)? == both
+    }
+}
+
+test "a folder has no content stamp authorizing discard" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let base = provide { Rig, Shell.Fixed(vars.clone()) } { temp_folder("nested-folder")? }
+    provide { Rig, Shell.Fixed(move vars), Trash.Folder("$base/trash") } {
+        let dir = "$base/a"
+        defer remove_folder(base)
+        std.sys.Fs.make_dir_all("$dir/nested")?
+        new_repo(dir)?
+        new_repo("$dir/nested")?
+        save_as("$dir/nested", "kept", "first", "Start")?
+        let shown = snapshot(dir, .Stages)?
+        assert shown.changes.len() == 1
+        put("$dir/nested/kept", "later")?
+        let failed = why(try discard(dir, [], shown.stamps()))
+        assert failed.contains("it is a folder")
+        assert text_at("$dir/nested/kept")? == "later"
     }
 }

@@ -191,6 +191,7 @@ priv fn worktree_at(path: str) -> Taken needs { std.sys.Fs } {
                 std.sys.IoError { .. } => .Unread(CANT_READ)
             }
         },
+        .Dir => .Unread("it is a folder")
         _ => .Other(Vec.new())
     }
 }
@@ -239,19 +240,45 @@ pub fn Change.stamp(c: Change) -> ChangeStamp {
     ChangeStamp { path: c.path.clone(), staged: c.staged, status: c.status, before: c.old_path.clone(), sides: c.sides, print: c.print, locked: c.locked.clone() }
 }
 
+/// Two unread files can have identical metadata and entirely different contents.
+fn ChangeStamp.require_known(c: ChangeStamp) fails { Fault } {
+    if c.print == 0 {
+        let why = c.locked.clone() ?? "the contents are unknown"
+        fail Fault.new("Beak cannot check ${c.path} for changes because $why.")
+    }
+}
+
+/// Resetting both sides of a rename may also affect newly staged children
+/// of the old name, if the file has since been replaced by a directory.
+priv fn selected_path(names: std.Set<str>, path: str, staged: bool) -> bool {
+    if names.contains_str(path) { return true }
+    if staged {
+        for i in 0..path.len {
+            if path.byte(i) == '/' && names.contains_str(path[0..i]) { return true }
+        }
+    }
+    false
+}
+
 /// Git has a chance to change the index too while a question is open.
 /// The window can have sorted the selected files into tree order. Match
 /// them in Git path order, retaining every check on the change itself.
 priv fn check_paths(root: str, expected: [ChangeStamp]) needs { Machine } fails { Fault } {
     if expected.len == 0 { return }
     let names: std.Set<str> = std.Set.new()
-    for c in expected { let _ = names.insert_str_view(c.path) }
-    let fresh = snapshot_if(root, .Stages, { e => names.contains_str(e.path) })?
+    let staged = expected[0].staged
+    for c in expected {
+        c.require_known()?
+        if c.staged != staged { fail Fault.changed_meanwhile() }
+        let _ = names.insert_str_view(c.path)
+        if c.before is .Some(old) { let _ = names.insert_str_view(old) }
+    }
+    let fresh = snapshot_if(root, .Stages, { e => selected_path(names, e.path, staged) })?
     let ordered = expected.to_vec()
     ordered.sort_by { a, b => a.path.cmp(b.path) }
     let at = 0u64
     for c in fresh.changes {
-        if c.staged { continue }
+        if c.staged != staged { continue }
         if at >= expected.len || c.stamp() != ordered[at] { fail Fault.changed_meanwhile() }
         at += 1
     }

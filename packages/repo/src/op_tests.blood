@@ -3,7 +3,7 @@ namespace repo
 test "names what operations do and whether they can be stopped" {
     let cases: Vec<(Op, str, bool)> = [
         (Op.Stage { paths: [] }, "Staging…", true),
-        (Op.Unstage { paths: [] }, "Unstaging…", true),
+        (Op.Unstage { shown: [] }, "Unstaging…", true),
         (Op.Discard { tracked: [], untracked: [], unsaved: [] }, "Discarding…", true),
         (Op.Index { path: "a", from: "", to: "", staged: false }, "Staging…", true),
         (Op.Index { path: "a", from: "", to: "", staged: true }, "Unstaging…", true),
@@ -137,5 +137,45 @@ test "rewrites files and keeps restore errors" {
         assert failed == "b: it changed in the meantime"
         assert text_at("$dir/a")? == "old\n"
         assert text_at("$dir/b")? == "after\n"
+    }
+}
+
+test "an unread conflict cannot authorize side selection or abort" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = merge_parted("oversized-conflict")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+        std.sys.Fs.remove("$dir/a")?
+        let file = io(try std.sys.Fs.open("$dir/a", .CreateNew))?
+        let large = (50u64 << 20) + 1
+        let resized = try std.sys.Fs.truncate(file, large)
+        std.sys.Fs.close_quiet(move file)
+        io(move resized)?
+        let expected = snapshot(dir, .Stages)?.stamps()
+        assert expected.len() == 1
+        for op in [Op.Take { expected: expected[0].clone(), ours: true }, Op.Abort { doing: .Merge, expected }] {
+            let failed = why(try Op.run(op.clone(), dir.clone()))
+            assert failed.contains("it is too large to show")
+            assert std.sys.Fs.stat("$dir/a")?.len == large
+            assert merge_state(dir)?.0 == .Some(Doing.Merge)
+        }
+    }
+}
+
+test "abort merge still allows an unrelated untracked folder" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = merge_parted("unrelated-folder")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+        std.sys.Fs.make_dir_all("$dir/other")?
+        new_repo("$dir/other")?
+        save_as("$dir/other", "x", "private", "Start")?
+        let expected = snapshot(dir, .Stages)?.stamps()
+        assert expected.len() == 2
+        Op.run(.Abort { doing: .Merge, expected }, dir.clone())?
+        assert text_at("$dir/a")? == "ours\n" && text_at("$dir/other/x")? == "private"
+        assert merge_state(dir)?.0 is .None
     }
 }

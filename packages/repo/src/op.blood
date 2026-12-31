@@ -6,7 +6,7 @@ namespace repo
 pub enum Op {
     /// Check only conflicted files for which no markers were approved.
     Stage { paths: Vec<str>, check: Vec<str> = [] }
-    Unstage { paths: Vec<str> }
+    Unstage { shown: Vec<ChangeStamp> }
     Discard {
         /// As they were shown.
         tracked: Vec<Change>
@@ -86,7 +86,7 @@ fn Op.run(op: Op, root: str) needs { Machine, Trash, std.tasks.Tasks } fails { F
             }
             stage(root, paths)?
         }
-        .Unstage { paths } => unstage(root, paths)?
+        .Unstage { shown } => unstage(root, shown.view_of())?
         .Discard { tracked, untracked, .. } => discard(root, tracked, untracked)?
         .Index { path, from, to, .. } => write_index(root, path, from, to)?
         .Rewrite { path, from, to } => {
@@ -108,6 +108,12 @@ fn Op.run(op: Op, root: str) needs { Machine, Trash, std.tasks.Tasks } fails { F
         .Abort { doing, expected } => {
             let fresh = snapshot(root, .Stages)?
             if fresh.doing != .Some(doing) || fresh.stamps() != expected { fail Fault.changed_meanwhile() }
+            // Git protects unrelated untracked files during a merge abort.
+            // Other operations, such as a rebase, can reset the whole tree.
+            for c in expected {
+                if doing is .Merge && c.status is .Untracked { continue }
+                c.require_known()?
+            }
             abort(root, doing)?
         }
         .Commit { message, paths } => {
