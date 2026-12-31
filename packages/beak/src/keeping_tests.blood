@@ -11,6 +11,30 @@ priv fn scroll_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys
     std.sys.Fs.resolve(root) ?? root
 }
 
+test "an unreadable Git index keeps the restored root, error and relative draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("broken-index")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        let kept = s.as_kept()
+        assert kept.drafts.len() == 1
+        assert (try std.sys.Fs.write_atomic("$root/.git/index", "truncated")) is .Ok(_)
+        let again = Window.load(2, .Some(root.clone()), mut tx)
+        assert again.edits.git && again.error is .Some(_)
+        again.bring_back(kept, mut tx)
+        assert again.edits.root == root && again.error is .Some(_)
+        let back = again.as_kept()
+        assert back.drafts.len() == 1 && back.drafts[0].path == "code.rs"
+        assert back.drafts[0].text == kept.drafts[0].text
+        assert back.tabs.len() == 1 && back.tabs[0].path == "code.rs"
+    }
+}
+
 test "keeps Markdown page scroll and source scroll apart across a split" {
     provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
         let root = scroll_folder("split")
