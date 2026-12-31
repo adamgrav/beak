@@ -208,6 +208,31 @@ priv fn copy_in(from: str, into: str) needs { std.sys.Fs, FileCalls } fails { Fa
 /// Copies a file, a link or a folder with all that is in it to `to`, where nothing may be. Takes
 /// away again what it made if that fails.
 priv fn copy_one(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    let modes: Vec<(str, u16)> = []
+    copy_member(from, to, meta, mut modes)?
+    // Children precede their parents. Keep every folder writable until the
+    // last sibling is in place, so a failed copy can still remove its tree.
+    for i in 0..modes.len() {
+        let (path, mode) = modes[i]
+        if (try set_folder_mode(path, mode)) is .Err(why) {
+            let at = i
+            while at > 0 {
+                at -= 1
+                let _ = try set_folder_mode(modes[at].0, 0o700)
+            }
+            rollback_folder(to, why)?
+        }
+    }
+}
+
+priv fn rollback_folder(to: str, why: Fault) needs { std.sys.Fs } fails { Fault } {
+    if (try std.sys.Fs.remove_tree(to)) is .Err(_) {
+        fail Fault.new("${why.text}. Couldn’t remove the incomplete copy at $to")
+    }
+    fail why.clone()
+}
+
+priv fn copy_member(from: str, to: str, meta: std.sys.Stat, mut modes: Vec<(str, u16)>) needs { std.sys.Fs, FileCalls } fails { Fault } {
     if is_there(to) {
         fail Fault.new("it exists already")
     }
@@ -217,7 +242,7 @@ priv fn copy_one(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, Fil
         return
     }
     if meta.kind is .Dir {
-        copy_folder(from, to, meta)?
+        copy_folder(from, to, meta, mut modes)?
         return
     }
     if !(meta.kind is .File) {
@@ -229,23 +254,19 @@ priv fn copy_one(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, Fil
     copy_as_is(from, to)?
 }
 
-/// Copies the folder `from` with everything in it to `to`, where nothing is, and gives it the
-/// same permission bits afterwards.
-priv fn copy_folder(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, FileCalls } fails { Fault } {
-    io(try std.sys.Fs.create_dir(to))?
+/// Only roll back a destination that this operation created.
+priv fn copy_folder(from: str, to: str, meta: std.sys.Stat, mut modes: Vec<(str, u16)>) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    io(try std.sys.Fs.create_dir_mode(to, 0o700))?
     let copied = try {
         for entry in io(try std.sys.Fs.list(from))? {
             let source = std.path.join(from, entry.name)
             let child = std.path.join(to, entry.name)
             let child_meta = io(try std.sys.Fs.lstat(source))?
-            copy_one(source, child, child_meta)?
+            copy_member(source, child, child_meta, mut modes)?
         }
-        set_folder_mode(to, meta.mode)?
+        modes.push((to.clone(), meta.mode))
     }
-    if move copied is .Err(why) {
-        let _ = try std.sys.Fs.remove_tree(to)
-        fail why
-    }
+    if move copied is .Err(why) { rollback_folder(to, why)? }
 }
 
 /// Gives the folder at `path` the permission bits `mode`.

@@ -108,3 +108,40 @@ test "duplicating a link keeps it a link" {
         assert text_at("$dir/a.txt")? == "a"
     }
 }
+
+test "failed copies roll back children with read only folder permissions" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("relocate-readonly")?
+        let source = "$dir/source"
+        let open = "$dir/open"
+        let copy = "$open/source"
+        defer {
+            for path in [source.clone(), copy.clone(), "$dir/source copy"] {
+                if is_there("$path/a") { let _ = try set_mode("$path/a", "755") }
+            }
+            remove_folder(dir)
+        }
+        std.sys.Fs.make_dir_all(open)?
+        for name in ["a", "z"] { std.sys.Fs.make_dir_all("$source/$name")? }
+        // Fs.list returns names in order. The pipe fails after the read-only folder succeeds.
+        let (early, late) = ("a", "z")
+        put("$source/$early/child", "keep")?
+        std.sys.Fs.symlink("$source/$early", "$source/$early/link")?
+        set_mode("$source/$early", "555")?
+        let pipe = "$source/$late/pipe"
+        let made = run(std.sys.Command { args: [pipe.clone()], ..std.sys.command("/usr/bin/mkfifo") }, .None)?
+        assert made.ok()
+        assert (try copy_entries(open, [source.clone()], "")) is .Err(_)
+        assert !is_there(copy)
+        assert (try duplicate_entry(dir, "source")) is .Err(_)
+        assert !is_there("$dir/source copy")
+        assert text_at("$source/$early/child")? == "keep"
+        assert mode_of("$source/$early")? == 0o555
+        std.sys.Fs.remove(pipe)?
+        copy_entries(open, [source.clone()], "")?
+        assert text_at("$copy/$early/child")? == "keep"
+        assert mode_of("$copy/$early")? == 0o555
+        assert std.sys.Fs.read_link("$copy/$early/link")? == "$source/$early"
+    }
+}
