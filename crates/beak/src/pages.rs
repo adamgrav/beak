@@ -204,13 +204,17 @@ impl State {
 
     fn compared(&self, file: usize) -> Option<Rc<Compared>> {
         let (old, new) = self.versions(file)?;
+        Some(self.compare_page(file, old, new, true))
+    }
+
+    fn compare_page(&self, file: usize, old: &str, new: &str, keep: bool) -> Rc<Compared> {
         let key = &self.shown[file];
         let mut cache = self.pages.cache.borrow_mut();
         if let Some(c) = cache.get(key)
             && c.old.text == old
             && c.new.text == new
         {
-            return Some(c.clone());
+            return c.clone();
         }
         let (old, new) = (Version::new(old), Version::new(new));
         let pairs = prose::compare(&old.blocks, &new.blocks);
@@ -233,8 +237,10 @@ impl State {
             pairs,
             shows,
         });
-        cache.insert(key.clone(), compared.clone());
-        Some(compared)
+        if keep {
+            cache.insert(key.clone(), compared.clone());
+        }
+        compared
     }
 }
 
@@ -279,7 +285,22 @@ fn entries<'a>(s: &'a State, file: usize, c: &'a Compared) -> impl Iterator<Item
 /// line heights, rules and padding, without building any controls or decoding
 /// images. Layout takes over for wrapped lines and variable-size content.
 pub fn estimate(s: &State, file: usize) -> Option<f32> {
-    let c = s.compared(file)?;
+    let (old, new) = s.versions(file)?;
+    // Rune can ask about every unseen page in one frame. For large files
+    // use the hunk counts already computed by the worker. A page may be
+    // taller than the largest estimate Rune accepts.
+    if old.len() + new.len() > 32 * 1024 {
+        let rows: usize = s
+            .diff
+            .files()
+            .get(file)?
+            .hunks
+            .iter()
+            .map(|h| h.new_count.max(h.old_count) as usize)
+            .sum();
+        return Some((56.0 + 23.0 * rows.max(1) as f32).min(1_000_000.0));
+    }
+    let c = s.compare_page(file, old, new, false);
     let mut height = 48.0;
     for (n, item) in entries(s, file, &c).enumerate() {
         let Entry::Block(at) = item else {
@@ -314,7 +335,12 @@ pub fn estimate(s: &State, file: usize) -> Option<f32> {
                         (false, 2) => 7.0,
                         _ => 0.0,
                     };
-                    gap + text + rule
+                    let breaks: usize = line
+                        .words
+                        .iter()
+                        .map(|w| w.text.matches('\n').count())
+                        .sum();
+                    gap + text * (1 + breaks) as f32 + rule
                 };
                 if let (Pair::Changed(i, _), Some(rows)) = (pair, rows)
                     && let Body::Prose(old) = &c.old.blocks[i].body
@@ -767,6 +793,39 @@ fn code(a: &[String], b: &[String], info: &str, pairs: &[Pair], k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unvisited_page_counts_hard_breaks_in_unchanged_prose() {
+        let mut f = crate::simulate::Scene::new("hard-breaks");
+        let text = "line  \n".repeat(19) + "last\n\n";
+        f.write("a.md", &(text.clone() + "before\n"));
+        f.commit("original");
+        f.write("a.md", &(text + "after\n"));
+        f.work();
+        f.run(|s, tx| {
+            s.open_diff(crate::diff_tabs::View::all(None), true, tx);
+            s.show_pages(true);
+            let height = estimate(s, 0).unwrap();
+            assert!(height >= 21.0 * 23.0, "height for 21 lines was {height}");
+            assert!(s.pages.cache.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn estimating_a_large_unvisited_page_uses_only_the_diff() {
+        let mut f = crate::simulate::Scene::new("estimate-large-page");
+        f.write("a.md", "# Before\n");
+        f.commit("base");
+        f.write("a.md", &"word word word word\n\n".repeat(2000));
+        f.work();
+        f.run(|s, tx| {
+            s.open_diff(crate::diff_tabs::View::all(None), true, tx);
+            s.show_pages(true);
+            let height = estimate(s, 0).unwrap();
+            assert!(height >= 2000.0 * 23.0);
+            assert!(s.pages.cache.borrow().is_empty());
+        });
+    }
 
     #[test]
     fn unvisited_pages_count_removed_lines_too() {
