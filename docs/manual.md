@@ -249,7 +249,8 @@ Beak skips common shells, SSH and terminal multiplexers such as tmux. It looks a
 program, so check which terminal is active before sending.
 
 - A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
-  Move a file or folder in Beak and a note you're still writing moves with it. Notes on commits
+  A note you're still writing follows a file or folder you move in that window. A move in a
+  separate copy of the window can leave an outdated note under the old name. Notes on commits
   keep the name in the commit.
 - Notes that you copied or sent stay, marked as passed on, until you remove them. The next time, only the
   new ones go along.
