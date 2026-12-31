@@ -12,6 +12,8 @@ runs=${2:-200}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export BEAK_STATE="$scratch"
+# Each seed must produce 1,024 changes, checked in two panes against a plain string.
+blood test packages/editor -k "1024 effective" --seeds "$start:$runs"
 blood test packages/beak -k "keep all text" --seeds "$start:$runs"
 blood test packages/beak -k "layout fits through" --seeds "$start:$runs"
 # Git makes these slower.

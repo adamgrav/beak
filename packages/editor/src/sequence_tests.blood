@@ -334,6 +334,85 @@ test "edit and text agree with a string through mixed changes and undo" {
     assert e.can_undo() == !undo.is_empty()
 }
 
+/// One counted turn changes the text. Repositioning, copying to the
+/// second pane and rejected no-ops do not contribute to the total.
+test "1024 effective edits agree with a plain string in both panes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let all = "one é 漢字 e\u{301} and 🐦\n".repeat(240)
+    let e = editor.Edit.new(all)
+    let id = 1u64
+    let other = e.another(id)
+    let undo: Vec<str> = []
+    let redo: Vec<str> = []
+    let handoffs = 0u64
+    for i in 0..1024u64 {
+        if rng.below(5) == 0 {
+            e.give_steps(mut other)
+            std.mem.swap(mut e, mut other)
+            id = 3 - id
+            handoffs += 1
+        }
+        let was = all.clone()
+        let op = rng.below(12)
+        if op == 0 && !undo.is_empty() {
+            assert e.undo()
+            redo.push(all.clone())
+            all = undo.pop() catch { NotFound => "" }
+        } else if (op == 1 || op == 2) && !redo.is_empty() {
+            assert e.redo()
+            undo.push(all.clone())
+            all = redo.pop() catch { NotFound => "" }
+        } else {
+            model_step(mut undo, mut redo, all)
+            let at = model_boundary(all, rng.below(all.len + 1))
+            if op == 3 {
+                let list = model_change_list(all, mut rng)
+                let next = model_changes(all, list)
+                if next != all {
+                    e.set_caret(at)
+                    e.change(move list, .None)
+                    all = next
+                } else {
+                    e.set_caret(at)
+                    e.insert("*")
+                    all = model_replace(all, at, at, "*")
+                }
+            } else if op == 4 && !all.is_empty() {
+                let (from, to) = model_nonempty_span(all, mut rng, 16)
+                e.select(to, from)
+                e.insert("")
+                all = model_replace(all, from, to, "")
+                assert e.caret().focus == from
+            } else {
+                let to = if op == 5 || op == 6 {
+                    model_boundary(all, std.num.min(at + rng.below(18), all.len))
+                } else { at }
+                let raw = if op == 7 || op == 8 {
+                    MODEL_RAWS[rng.below(MODEL_RAWS.len())].clone()
+                } else { MODEL_BITS[rng.below(MODEL_BITS.len())].clone() }
+                if all[at..to] == model_normalized(raw) { raw.push("+") }
+                let with = model_normalized(raw)
+                e.select(at, to)
+                if op == 7 { e.paste(raw) } else { e.typed(raw) }
+                all = model_replace(all, at, to, with)
+                assert e.caret().focus == at + with.len()
+            }
+        }
+        assert was != all
+        assert e.text.all() == all
+        assert e.can_undo() == !undo.is_empty() && e.can_redo() == !redo.is_empty()
+        // Buffer.follow makes the active pane the sole owner of history.
+        other.mirror_from(e, id)
+        other.forget_steps()
+        assert other.text.all() == all
+        assert !other.can_undo() && !other.can_redo()
+        model_carets(e, all)
+        model_carets(other, all)
+        if i % 64 == 63 { model_text(other.text, all) }
+    }
+    assert handoffs > 0
+}
+
 test "mirrored editor stays identical to a whole replacement across unequal pieces" {
     let rng = std.rand.seeded(904339)
     let baseline = "e\u{301} and 漢字, 🐦 one two\n".repeat(1200)

@@ -34,7 +34,18 @@ pub struct Change { pub from: u64, pub to: u64, pub with: str }
 pub struct Carets { pub all: Vec<Caret>, pub main: u64 = 0 }
 
 struct Hunk { at: u64, gone: str, with: str }
-struct Step { hunks: Vec<Hunk>, before: Carets, after: Carets }
+struct Step {
+    hunks: Vec<Hunk>
+    before: Carets
+    after: Carets
+    /// The two strings in each hunk. Keep this sum while a run grows.
+    changed: u64 = 0
+}
+
+priv fn Step.bytes(step: Step) -> u64 {
+    step.changed + step.hunks.len() * std.mem.size_of<Hunk>()
+        + (step.before.all.len() + step.after.all.len()) * std.mem.size_of<Caret>()
+}
 
 /// What an edit is, which says whether it becomes one step with the edit before it.
 @derive(Eq, Copy)
@@ -386,6 +397,7 @@ pub fn Edit.group(mut e: Edit, f: |mut Edit| -> ()) {
     if e.grouped {
         let last = e.undo.len() - 1
         e.undo[last].after = e.carets.clone()
+        e.trim()
     }
     e.grouped = false
     e.run = .Closed
@@ -453,14 +465,18 @@ fn Edit.swap(mut e: Edit, at: u64, gone: u64, with: str) {
 
 /// Makes `changes`, puts the carets at `next` and keeps how to take it back.
 fn Edit.apply(mut e: Edit, move changes: Vec<Change>, move next: Carets, sort: Sort) {
-    let same = true
-    for c in changes { same = same && c.from == c.to && c.with.is_empty() }
-    if same {
+    let changed = 0u64
+    for c in changes { changed += c.to - c.from + c.with.len() }
+    if changed == 0 {
         e.place(move next)
         return
     }
     let joins = if e.depth > 0 { e.grouped } else {
-        !e.undo.is_empty() && !e.has_selection() && match (e.run, sort) {
+        // An automatic run may break at the budget. A deliberate group,
+        // like one Replace All, must always undo as a unit.
+        !e.undo.is_empty() && !e.has_selection()
+            && e.undo[e.undo.len() - 1].bytes() + changed + changes.len() * std.mem.size_of<Hunk>() <= STEP_BYTES
+            && match (e.run, sort) {
             (.Erasing, .Erased) => true
             (.Typing, .Typed) => true
             (.Erasing, .Typed) => true
@@ -470,6 +486,7 @@ fn Edit.apply(mut e: Edit, move changes: Vec<Change>, move next: Carets, sort: S
     e.redo.clear()
     if !joins { e.undo.push(Step { hunks: [], before: e.carets.clone(), after: Carets { all: [] } }) }
     let last = e.undo.len() - 1
+    e.undo[last].changed += changed
     let one = changes.len() == 1
     changes.reverse()
     for c in move changes {
@@ -488,7 +505,7 @@ fn Edit.apply(mut e: Edit, move changes: Vec<Change>, move next: Carets, sort: S
     e.undo[last].after = e.carets.clone()
     e.grouped = e.depth > 0
     e.run = match sort { .Typed => .Typing, .Erased => .Erasing, .ErasedRun => .Erasing, .Other => .Closed }
-    if !joins { e.trim() }
+    if e.depth == 0 { e.trim() }
 }
 
 /// Lets go of the oldest steps when there are too many. The newest always stays.
@@ -498,7 +515,7 @@ priv fn Edit.trim(mut e: Edit) {
     let i = e.undo.len()
     while i > 0 && keep < STEPS {
         i -= 1
-        for h in e.undo[i].hunks { bytes += h.gone.len() + h.with.len() }
+        bytes += e.undo[i].bytes()
         if keep > 0 && bytes > STEP_BYTES { break }
         keep += 1
     }
