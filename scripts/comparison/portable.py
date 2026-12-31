@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from build import HERE, NAMES, digest
+from build import CANDIDATES, HERE, NAMES, digest
 
 
 def stage(root, folder, name):
@@ -63,7 +63,10 @@ def main():
     parser.add_argument(
         "--upgrade", action="store_true", help="stage only the two Blood toolchain builds"
     )
+    parser.add_argument("--candidates", action="store_true", help="stage released Rust and two Blood builds")
     args = parser.parse_args()
+    if args.candidates and (args.upgrade or args.original):
+        parser.error("Use --candidates alone.")
     if args.upgrade and args.original:
         parser.error("Stage the toolchain pair separately.")
     args.out.mkdir(mode=0o700)
@@ -71,7 +74,8 @@ def main():
         (args.out / folder).mkdir()
     if args.original:
         stage(args.builds, args.out, "blood-original")
-    for name in ("blood", "blood-next") if args.upgrade else NAMES:
+    names = CANDIDATES if args.candidates else NAMES
+    for name in ("blood", "blood-next") if args.upgrade else names:
         stage(args.builds, args.out, name)
     for name in (
         "build.py",

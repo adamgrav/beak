@@ -5,7 +5,46 @@ Use an Apple silicon Mac on macOS 15 or newer with a spare, unlocked desktop.
 them on a desktop someone is using. Stop on a lock, a failed timing check or
 unexpected input. Keep separate series for each machine, display and scale.
 
-The three builds are stock Rust 0.1.11 at `e6afd7f`, the Rust comparison
+## Released Rust and two Blood revisions
+
+The RC1 comparison uses the Rust 0.1.12 release at `dfdc258`, Blood 0.0.28
+at `7d82f9c`, and the selected candidate. For the unoptimized 0.0.29
+control use `ecb6543` in place of HEAD. Run the following in a Blood
+checkout with the Rust release in its Git history. Set `rust` to that
+checkout or another local clone containing the release tag. The build Mac
+needs Apple silicon, Xcode, Python 3.9 or later and the locked Nix and Cargo
+dependencies in its local caches.
+
+```sh
+lab=$(mktemp -d)
+scripts="$PWD/scripts/comparison"
+python3 "$scripts/build.py" "$lab" rust "$rust"
+python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 7d82f9c
+python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision HEAD
+python3 "$scripts/portable.py" "$lab" "$lab/stage" --candidates
+python3 "$scripts/observer.py" "$lab/stage"
+```
+
+Each Blood checkout needs a separate compiler database. The build script
+creates one per executable. In a private copy of `stage` on a dedicated
+test desktop, run the three series separately.
+
+```sh
+python3 -B tools/run.py . start --names rust blood blood-next --cases start --rounds 12 --window-samples --stop-on-error
+python3 -B tools/run.py . active --names rust blood blood-next --cases source diff markdown type large --rounds 6 --events 200 --pictures --resources-only --stop-on-error
+python3 -B tools/run.py . pace --names rust blood blood-next --cases source diff markdown --rounds 6 --events 200 --pictures --window-samples --stop-on-error
+```
+
+Use the reader and audit commands below. Each block contains the three
+builds, and each set of six blocks uses all six orders. A window sample
+can arrive only after registration, which itself follows visibility. The
+first such sample is an upper bound on the time until a visible update.
+A key-window notification measures focus. It does not establish that the
+first character was drawn.
+
+## Historical comparison
+
+The earlier three builds are stock Rust 0.1.11 at `e6afd7f`, the Rust comparison
 branch with its Rune patches, and the Blood comparison branch. Each uses its
 normal release profile with the same small test driver linked into the
 executable. The compiler, app revision, executable digest and driver digest
@@ -23,7 +62,7 @@ you want to measure different candidates.
 ```sh
 lab=$(mktemp -d)
 scripts="$PWD/scripts/comparison"
-python3 "$scripts/build.py" "$lab" rust "$rust"
+python3 "$scripts/build.py" "$lab" rust "$rust" --rust-011
 python3 "$scripts/build.py" "$lab" rust-tuned "$rust" --revision 04f12e5
 python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 278f308
 python3 "$scripts/build.py" "$lab" blood-original "$PWD"

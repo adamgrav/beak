@@ -8,7 +8,8 @@ from itertools import permutations
 from pathlib import Path
 from statistics import quantiles
 
-NAMES = ("rust", "rust-tuned", "blood")
+from build import CANDIDATES, NAMES, STOCK
+
 HISTORICAL = ("blood-original", "blood")
 UPGRADE = ("blood", "blood-next")
 LABELS = {
@@ -86,7 +87,6 @@ TOTALS = (
     "window_delay_over_50ms",
     "window_delay_over_100ms",
 )
-PAIRS = (("rust-tuned", "rust"), ("blood", "rust"), ("blood", "rust-tuned"))
 
 
 def require(condition, message):
@@ -110,7 +110,7 @@ def sample(row, key):
 
 
 def names_for(builds):
-    for names in (NAMES, HISTORICAL, UPGRADE):
+    for names in (NAMES, CANDIDATES, HISTORICAL, UPGRADE):
         if set(builds) == set(names):
             return names
     raise ValueError("Need all three builds or a separate Blood pair")
@@ -128,6 +128,15 @@ def checked(plan, records):
     )
     require(rounds >= 6 and rounds % 6 == 0, "Need complete six-block cycles")
     names = names_for(plan["builds"])
+    if names == CANDIDATES:
+        rust, base, candidate = (plan["builds"][name] for name in names)
+        require(
+            rust["commit"] == STOCK
+            and all(b["compiler"].split()[:1] == ["blood"] for b in (base, candidate))
+            and base["commit"] != candidate["commit"]
+            and base["binary"] != candidate["binary"],
+            "Expected released Rust and two different Blood revisions",
+        )
     if names == UPGRADE:
         old, new = (plan["builds"][name] for name in names)
         require(
@@ -234,7 +243,7 @@ def checked(plan, records):
 
 def describe(case, blocks):
     names = names_for(blocks[0])
-    pairs = PAIRS if names == NAMES else ((names[1], names[0]),)
+    pairs = [(value, ref) for i, value in enumerate(names) for ref in names[:i]]
     active = CASES[case][1] in ("type", "scroll")
     keys = START if case == "start" else COMMON + (TAILS if active else SETTLING)
     rows = [r for b in blocks for r in b.values()]
@@ -306,6 +315,7 @@ def markdown(report):
     names = names_for(report["builds"])
     heading = {
         NAMES: "Three-way measurements",
+        CANDIDATES: "Released Rust, reference Blood and candidate",
         HISTORICAL: "Original and current Blood",
         UPGRADE: "Blood toolchain comparison",
     }
@@ -320,6 +330,7 @@ def markdown(report):
     print("|---|---:|---|" + "---:|" * len(cells))
     for case, result in report["cases"].items():
         for key in (
+            "first_request_ms",
             "first_present_ms",
             "first_window_ms",
             "input_to_window_ms.p95",

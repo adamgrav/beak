@@ -92,7 +92,7 @@ __attribute__((constructor)) static void start_window_observer(void) {
     unsetenv("DYLD_INSERT_LIBRARIES");
     @autoreleasepool {
         NSString *name = NSProcessInfo.processInfo.arguments.firstObject.lastPathComponent;
-        if (![@[ @"blood", @"rust", @"rust-tuned" ] containsObject:name])
+        if (![@[ @"blood", @"rust", @"rust-tuned", @"blood-next" ] containsObject:name])
             return;
         [NSNotificationCenter.defaultCenter
             addObserverForName:NSWindowDidChangeOcclusionStateNotification

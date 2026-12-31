@@ -12,9 +12,11 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-STOCK = "e6afd7f8c0cd4f65255ddcc8dc4541d3a073e8e2"
+STOCK = "dfdc258e01331e7338a3bb88bc9b969438ca1c4e"
+PREVIOUS = "e6afd7f8c0cd4f65255ddcc8dc4541d3a073e8e2"
 LEGACY = "841b4b7f6551a9d8af4db1facfdb4a67ad2ef02b"
 NAMES = ("rust", "rust-tuned", "blood")
+CANDIDATES = ("rust", "blood", "blood-next")
 
 
 def digest(path):
@@ -108,7 +110,7 @@ def inner(source, name, binary, sha):
         GIT_CONFIG_GLOBAL="/dev/null",
         GIT_CONFIG_NOSYSTEM="1",
         GIT_TERMINAL_PROMPT="0",
-        BLOOD_DB=str(binary.parent.parent / "blood-db"),
+        BLOOD_DB=str(binary.parent.parent / ("blood-db-" + name)),
     )
     compiler = (
         compile_blood(source, binary)
@@ -136,6 +138,7 @@ def main():
         "repo", type=Path, help="Rust lab checkout for either Rust build, Blood checkout for Blood"
     )
     parser.add_argument("--revision", default="HEAD")
+    parser.add_argument("--rust-011", action="store_true", help="use the historical 0.1.11 control")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("This comparison needs Apple silicon and macOS 15 or newer.")
@@ -151,7 +154,9 @@ def main():
     ):
         parser.error(f"Use a fresh destination for {args.name}")
     binary.parent.mkdir(parents=True, exist_ok=True)
-    pinned = {"rust": STOCK, "blood-original": LEGACY}
+    if args.rust_011 and args.name != "rust":
+        parser.error("--rust-011 is only for the historical rust control")
+    pinned = {"rust": PREVIOUS if args.rust_011 else STOCK, "blood-original": LEGACY}
     sha = checkout(repo, pinned.get(args.name, args.revision), source)
     # Enter the locked shell of the archived revision, before producing compiler output.
     run(

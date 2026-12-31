@@ -1,11 +1,13 @@
 """Exercise accounting, fixture fences and result checks without opening windows."""
 
 import json
+import sys
 import tempfile
 import unittest
 from itertools import permutations
 from pathlib import Path
 
+from build import STOCK
 from projects import git, make, verify
 from summarize import NAMES, checked, describe, summarize
 
@@ -56,6 +58,19 @@ def records():
 
 
 class Comparison(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Mach timestamps require macOS")
+    def test_launch_records_do_not_depend_on_callback_order(self):
+        from measure import compositor, launch
+
+        lines = ["BOOT drawable 8.25 8.26 0 8.30", "BOOT drawable 8.125 8.13 0 8.40"]
+        self.assertEqual(launch(lines, 8)["first_request_ms"], 125)
+        observation = ["OBS request 8.10 800 600", "COMPOSITOR 8.15 8.20", "OBS start 8.18 0"]
+        self.assertAlmostEqual(compositor(observation, 8, True)["first_window_ms"], 150)
+        for incomplete in (observation[1:], observation[:2], observation[:2] + ["OBS start 8.18 5"],
+                           ["OBS request 8.17 800 600", *observation[1:]]):
+            with self.assertRaises(RuntimeError):
+                compositor(incomplete, 8, True)
+
     def test_paired_statistics(self):
         plan, data = records()
         result = describe("type", checked(plan, list(reversed(data)))["type"])
@@ -65,6 +80,25 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result["ratios"]["blood/rust-tuned"]["cpu_ms"]["lower"], 6)
         self.assertEqual(result["totals"]["presented"]["blood"], 1200)
         self.assertNotIn("cpu_energy_mj", result["metrics"])
+
+    def test_candidate_trio_needs_two_revisions_and_released_rust(self):
+        plan, triples = records()
+        names = {"rust": "rust", "rust-tuned": "blood", "blood": "blood-next"}
+        plan["builds"] = {
+            k: dict(name=k, commit=STOCK if k == "rust" else k, driver="fixture",
+                    compiler="rustc" if k == "rust" else "blood 0.0.29", binary=k)
+            for k in names.values()
+        }
+        rows = [dict(row, name=names[row["name"]]) for row in triples]
+        result = describe("type", checked(plan, rows)["type"])
+        self.assertEqual(result["ratios"]["blood-next/blood"]["cpu_ms"]["median"], 0.75)
+        self.assertEqual(result["ratios"]["blood-next/rust"]["cpu_ms"]["median"], 0.375)
+        for build, key in (("rust", "commit"), ("blood-next", "commit"), ("blood-next", "binary")):
+            saved = plan["builds"][build][key]
+            plan["builds"][build][key] = "blood"
+            with self.assertRaises(ValueError):
+                checked(plan, rows)
+            plan["builds"][build][key] = saved
 
     def test_toolchain_pair_has_its_own_reference(self):
         plan, triples = records()

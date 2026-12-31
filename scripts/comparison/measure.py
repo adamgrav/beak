@@ -109,7 +109,7 @@ def launch(lines, begin):
         _, event, *values = line.split()
         offset = (float(values[0]) - begin) * 1000
         if event == "drawable":
-            result.setdefault("first_request_ms", offset)
+            result["first_request_ms"] = min(offset, result.get("first_request_ms", math.inf))
             if float(values[2]) > 0:
                 visible = (float(values[2]) - begin) * 1000
                 result["first_present_ms"] = min(visible, result.get("first_present_ms", math.inf))
@@ -296,10 +296,14 @@ def compositor(lines, begin, launching):
     ):
         raise RuntimeError("Missing or implausible WindowServer timestamps")
     stamps = sorted(set(t for t, _ in frames))
+    # Registration precedes the first sample. The asynchronous start
+    # callback can follow it, but must confirm a successful capture.
+    requests = [float(s[2]) for s in log if s[:2] == ["OBS", "request"]]
+    started = [s[3] for s in log if s[:2] == ["OBS", "start"]]
+    if len(requests) != 1 or started != ["0"] or requests[0] > stamps[0]:
+        raise RuntimeError("Incomplete window capture registration")
     if launching:
-        attached = next((float(s[2]) for s in log if s[:2] == ["OBS", "request"]), None)
-        if not attached:
-            raise RuntimeError("No window capture registration")
+        attached = requests[0]
         return {
             "first_window_ms": (stamps[0] - begin) * 1000,
             "registration_ms": (attached - begin) * 1000,

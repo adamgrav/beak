@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from build import HERE, NAMES, digest
+from build import CANDIDATES, HERE, NAMES, digest
 from measure import trial
 from projects import prepare
 
@@ -107,8 +107,8 @@ def main():
         parser.error(
             "Use a separate --resources-only pair of blood-original and blood. Their diff interfaces differ."
         )
-    if "blood-next" in args.names and set(args.names) != {"blood", "blood-next"}:
-        parser.error("Use --names blood blood-next for a separate toolchain comparison.")
+    if "blood-next" in args.names and not set(args.names) <= set(CANDIDATES):
+        parser.error("Use released Rust or the reference Blood build with blood-next.")
     binaries = {}
     for name in args.names:
         exe = base / "bin" / name
