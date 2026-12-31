@@ -549,16 +549,28 @@ impl State {
 
     /// Has the notes on what was `old` go by its new name.
     pub fn move_notes(&mut self, old: &str, new: &str) {
-        if !self.ready_to_change_notes(true) {
-            return;
-        }
-        for n in self.review.notes.iter_mut().filter(|n| n.commit.is_none()) {
-            if let Some(path) = after_move(&n.path, old, new) {
+        let follow = |n: &mut Note| {
+            if n.commit.is_none()
+                && let Some(path) = after_move(&n.path, old, new)
+            {
                 n.path = path;
+                return true;
             }
+            false
+        };
+        // A note being typed belongs to the window even if the shared notes
+        // can't be read right now.
+        if let Some(draft) = &mut self.review.draft {
+            follow(&mut draft.note);
         }
-        if !self.review.notes.is_empty() {
-            self.notes_changed();
+        if self.ready_to_change_notes(true) {
+            let mut changed = false;
+            for n in &mut self.review.notes {
+                changed |= follow(n);
+            }
+            if changed {
+                self.notes_changed();
+            }
         }
     }
 
@@ -962,6 +974,20 @@ mod tests {
     }
 
     const CODE: &str = "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n";
+
+    #[test]
+    fn a_note_in_progress_follows_a_folder_move() {
+        let mut s = State::load("moving-note".into(), None);
+        let note = on(CODE, 2, 1);
+        s.review.go_on(Some(Writing {
+            text: "pending".into(),
+            note,
+        }));
+        s.move_notes("src", "renamed");
+        let writing = s.review.writing().unwrap();
+        assert_eq!(writing.text, "pending");
+        assert_eq!(writing.note.path, "renamed/a.rs");
+    }
 
     #[test]
     fn follows_its_lines() {

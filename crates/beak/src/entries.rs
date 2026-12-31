@@ -141,11 +141,8 @@ fn duplicate(root: &Path, path: &str) -> io::Result<String> {
         n => format!("{stem} copy {n}{extension}"),
     });
     for name in names {
-        match fs::File::create_new(root.join(&name)) {
-            Ok(_) => {
-                fs::copy(root.join(path), root.join(&name))?;
-                return Ok(name);
-            }
+        match copy(&root.join(path), &root.join(&name)) {
+            Ok(()) => return Ok(name),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -533,7 +530,6 @@ impl State {
         done: Result<String, (&'static str, String)>,
         tx: &mut Tx,
     ) {
-        let paths = std::mem::take(&mut self.paths);
         let new = match done {
             Ok(new) => new,
             Err((title, message)) => {
@@ -542,7 +538,7 @@ impl State {
             }
         };
         let moved = |p: &String| after_move(p, old, &new).unwrap_or_else(|| p.clone());
-        let mut paths: Vec<String> = paths.iter().map(moved).collect();
+        let mut paths: Vec<String> = self.paths.iter().map(moved).collect();
         paths.sort_unstable();
         self.folders = self.folders.iter().map(moved).collect();
         self.folders.sort_unstable();
@@ -584,6 +580,13 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_duplicate_leaves_no_empty_file() {
+        let f = crate::simulate::Scene::new("failed-duplicate");
+        assert!(duplicate(&f.root, "gone").is_err());
+        assert!(!f.root.join("gone copy").exists());
+    }
 
     #[test]
     fn renames_and_duplicates_without_writing_over() {

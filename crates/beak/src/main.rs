@@ -88,6 +88,24 @@ use work::Worker;
 
 const BAR_H: f32 = 40.0;
 const RAIL_W: f32 = 44.0;
+
+/// Leave room for the editor even at high zoom. Only constrain the rendered
+/// copy so resizing the window back recovers the user's preferred width.
+fn sidebar_for(sidebar: PaneState, width: f32) -> PaneState {
+    const ROOM: f32 = 96.0;
+    let limit = (width - RAIL_W - ROOM).clamp(1.0, sidebar.max_width());
+    sidebar
+        .with_width(sidebar.width())
+        .range(sidebar.min_width().min(limit), limit)
+}
+
+#[test]
+fn the_sidebar_leaves_room_for_the_editor_at_double_zoom() {
+    let saved = PaneState::new(300.0).range(160.0, 600.0);
+    assert_eq!(sidebar_for(saved, 320.0).shown_width(), 180.0);
+    assert_eq!(sidebar_for(saved, 640.0).shown_width(), 300.0);
+    assert_eq!(sidebar_for(saved.collapsed(), 320.0).shown_width(), 0.0);
+}
 /// How much something shrinks that gives way only when nothing else in its row can.
 const LAST: f32 = 0.001;
 /// How small a window can be made.
@@ -162,6 +180,8 @@ struct State {
     graph: Graph,
     /// The commits of one file, in place of all.
     history: Option<history::History>,
+    /// Current path to its name in HEAD for moves made in this window.
+    history_moves: BTreeMap<String, String>,
     history_request: Latest<Result<history::History, String>>,
     pending_history: Option<history::Pending>,
     blame: history::Blames,
@@ -273,6 +293,7 @@ impl State {
             source: Source::default(),
             graph: Graph::default(),
             history: None,
+            history_moves: BTreeMap::new(),
             history_request: Latest::default(),
             pending_history: None,
             blame: history::Blames::default(),
@@ -689,13 +710,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let (width, height) = cx.window_size();
-    // At high zoom a saved sidebar can be wider than the whole window.
-    // Constrain the rendered copy so resizing back recovers its preference.
-    let limit = (width - RAIL_W).min(s.sidebar.max_width());
-    let sidebar = s
-        .sidebar
-        .with_width(s.sidebar.width())
-        .range(s.sidebar.min_width(), limit);
+    let sidebar = sidebar_for(s.sidebar, width);
     let panel_h = s.terminals.shown_height(height - BAR_H);
     let side = if s.is_small() {
         0.0

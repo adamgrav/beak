@@ -110,6 +110,26 @@ impl State {
     }
 
     pub fn move_history(&mut self, old: &str, new: &str) {
+        // Git shows an unstaged move as a deletion and an untracked file.
+        // Keep the original name even if history has never been opened.
+        for path in &self.paths {
+            let Some(target) = crate::entries::after_move(path, old, new) else {
+                continue;
+            };
+            let source = self.history_moves.remove(path);
+            if source.is_none()
+                && matches!(
+                    self.statuses.get(path),
+                    Some(repo::Status::Added | repo::Status::Untracked)
+                )
+            {
+                continue;
+            }
+            let source = source.unwrap_or_else(|| path.clone());
+            if source != target {
+                self.history_moves.insert(target, source);
+            }
+        }
         let paths = self
             .history
             .iter_mut()
@@ -145,6 +165,7 @@ impl State {
                 repo::Status::Added | repo::Status::Untracked => previous,
                 _ => None,
             })
+            .or_else(|| self.history_moves.get(path).map(String::as_str))
             .unwrap_or(path)
             .to_owned();
         self.pending_history = Some(Pending {
@@ -158,6 +179,23 @@ impl State {
 
     /// A later request takes precedence over the history still on screen.
     pub fn read_history_again(&mut self) {
+        if !self.history_moves.is_empty() {
+            // Once the new name has reached HEAD, --follow starts there.
+            let new: std::collections::BTreeSet<_> = self
+                .snapshot
+                .changes
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.status,
+                        repo::Status::Added | repo::Status::Untracked | repo::Status::Renamed
+                    )
+                })
+                .map(|c| c.path.as_str())
+                .collect();
+            self.history_moves
+                .retain(|path, _| new.contains(path.as_str()));
+        }
         if let Some(path) = self
             .pending_history
             .as_ref()
@@ -394,6 +432,49 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("no file history result")
+    }
+
+    #[test]
+    fn history_can_first_open_after_renaming_a_folder() {
+        let mut scene = crate::simulate::Scene::new("history-aftermove");
+        scene.write("old/a", "a\n");
+        scene.commit("original");
+        scene.work();
+        std::fs::rename(scene.root.join("old"), scene.root.join("new")).unwrap();
+        scene.rt.state.follow_move("old", "new");
+        let s = &mut scene.rt.state;
+        s.snapshot = repo::snapshot(&scene.root, repo::Compare::Stages).unwrap();
+        s.ask_for_history("new/a");
+        finish_history(s);
+        let history = s.history.as_ref().unwrap();
+        assert_eq!(history.path, "new/a");
+        assert_eq!(history.names, ["old/a"]);
+        s.close_history();
+        scene.commit("move");
+        scene.work();
+        let s = &mut scene.rt.state;
+        assert!(s.history_moves.is_empty());
+        s.ask_for_history("new/a");
+        finish_history(s);
+        assert_eq!(s.history.as_ref().unwrap().names, ["new/a", "old/a"]);
+    }
+
+    #[test]
+    fn history_can_open_before_the_scan_and_follow_two_moves() {
+        let mut scene = crate::simulate::Scene::new("history-two-moves");
+        scene.write("a", "initial\n");
+        scene.commit("original");
+        scene.work();
+        for (old, new) in [("a", "b"), ("b", "c")] {
+            std::fs::rename(scene.root.join(old), scene.root.join(new)).unwrap();
+            let s = &mut scene.rt.state;
+            s.follow_move(old, new);
+            s.ask_for_history(new);
+            finish_history(s);
+            assert_eq!(s.history.as_ref().unwrap().names, ["a"]);
+            s.close_history();
+            scene.work();
+        }
     }
 
     #[test]
