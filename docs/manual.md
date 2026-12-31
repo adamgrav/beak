@@ -81,7 +81,8 @@ to copy its path. The command palette does the same for the open file. A new nam
 
 Drag a tab along the row to put it elsewhere, onto the left or right half of the editor to split it,
 or out of the window to give it a small one of its own. Another window takes it as well, with its
-unsaved text. A file that is open on both sides has the same text in both. There are at most two sides.
+unsaved text. There are at most two sides. A file open on both shares its text, Undo and Redo history.
+Each side keeps its selection and scroll position.
 
 A small window has only tabs and belongs to the window they came from. The arrow beside the branch moves
 them back. A file is open in one of these windows only, so opening it in another one goes to where it is.
@@ -120,7 +121,7 @@ them out.
   files that aren't UTF-8 text, looks through unsaved text, and stops at 10,000 matches.
 - Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
   selection can't span lines. Whole files have no such limit.
-- Syntax colours stop after the first 128 KiB of a file, a limit in Rune.
+- In large files, syntax colours can take a moment to fill in around the caret.
 
 ## Source control
 
@@ -157,7 +158,8 @@ opens or, on the page with all diffs, the file folds. The lists show which files
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
 that file, also from before it was renamed. Each opens what it did to that file, and a link there opens
-the rest of the commit. The cross beside the title goes back to all commits.
+the rest of the commit. If you move a file or its folder in Beak, you can still open its history in
+that window before you commit the move. The cross beside the title goes back to all commits.
 
 "Show or Hide Blame" adds a line below the open file with who last changed the line with the caret, when,
 and in which commit. Click the commit to see it.
@@ -197,13 +199,17 @@ checkboxes that changed marked. Source shows their lines again.
   matches. A match in a long line may be past the edge, as the diff can't be scrolled to it.
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
   unsaved edits to those files, and refuses while a file has conflicts.
-- Discarding asks first. Untracked files go to the Trash; changes to tracked files are lost.
+- Discarding asks first. Untracked files go to the Trash. Changes to tracked files are lost.
+  If a selected file or the version Git would restore has changed since you saw it, review the
+  refreshed diff before trying again.
 - Beak uses the Git and the environment of your login shell, also when opened from the Dock.
 - Git runs the repository's hooks, and what it says when a commit fails is shown. When Git takes longer
   than a second, the title bar says what it does, with a link that stops it.
 - To Git, a conflict is settled once its file is staged. Beak asks before it stages a file that still has
   conflict markers in it.
-- A file that can't be read, or is larger than 50 MB, is listed without its text.
+- Beak lists a working file it can't read, or one larger than 50 MiB, without its text. It can't
+  tell whether that file changed again. Discard, Choose a Version and Abort stop if they would
+  have to rely on that check.
 
 ### Conflicts
 
@@ -238,9 +244,13 @@ their code, to paste to a coding agent or a colleague.
 
 If a coding agent runs in the terminal, "Send Notes" or ⌥⌘J puts that message where you type to it, for
 you to add to and send with Return. Without a program that takes pasted text as a whole, such as with only
-a shell, Beak says so and sends nothing.
+a shell, Beak says so and sends nothing. Only terminals started in the current folder are eligible.
+Beak skips common shells, SSH and terminal multiplexers such as tmux. It looks at the foreground
+program, so check which terminal is active before sending.
 
 - A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
+  Move a file or folder in Beak and a note you're still writing moves with it. Notes on commits
+  keep the name in the commit.
 - Notes that you copied or sent stay, marked as passed on, until you remove them. The next time, only the
   new ones go along.
 - They are kept in `~/Library/Application Support/Beak/notes`, not in the repository.
@@ -294,7 +304,8 @@ The panel below the editor runs your login shell in the open folder, on the term
 [Alacritty](https://github.com/alacritty/alacritty). Drag its top edge to resize it. Cmd-K clears it,
 Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
 
-- Hidden terminals keep running, also when the window changes to another folder.
+- Hidden terminals keep running when the window changes to another folder. Their tabs show
+  the folder they started in, and relative paths open from there.
 - Closing a window ends its terminals, and quitting ends all of them. Beak asks first if programs run
   in them.
 - Hold Cmd and click a path to open the file, at the line in `src/a.rs:42`, `src/a.rs#L42` or
@@ -333,6 +344,8 @@ does ask, as that is for good. Terminals don't come back.
 - This is kept in `~/Library/Application Support/Beak/windows`, unsaved text included, readable only
   by you.
 - If a file changed on disk meanwhile, saving asks which text to keep.
+- If Beak stops during a tab move, reopen it with 0.1.12 or later to finish recovering both windows
+  before going back to an older version.
 - Closing and quitting wait for Git to finish. If that takes long, you can stop it.
 
 ## Updating
