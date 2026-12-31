@@ -118,8 +118,13 @@ fn phases() -> [Phase; 10] {
         Phase::Available,
         Phase::Loading(100),
         Phase::Ready,
-        Phase::Busy(vec!["a-program-with-a-long-name".to_owned()]),
-        Phase::Busy(vec!["cargo".to_owned(), "vim".to_owned()]),
+        Phase::Busy(vec![crate::terminal::Job::example(
+            "a-program-with-a-long-name",
+        )]),
+        Phase::Busy(vec![
+            crate::terminal::Job::example("cargo"),
+            crate::terminal::Job::example("vim"),
+        ]),
         Phase::ByHand(why),
         Phase::Failed(why.to_owned()),
         Phase::Updated,
@@ -161,6 +166,101 @@ impl Drop for Layout {
     fn drop(&mut self) {
         OPENED.take();
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn blame_fits_a_zoomed_split_with_a_long_subject() {
+    let mut scene = Layout::start();
+    for step in [
+        Step::Size(3),
+        Step::Update(0),
+        Step::Choose(30),
+        Step::Open(1),
+        Step::Choose(20),
+        Step::Choose(22),
+    ] {
+        scene.step(step).unwrap();
+    }
+    for _ in 0..40 {
+        if scene
+            .rt
+            .elements()
+            .iter()
+            .any(|e| e.path.contains("/blame/") && e.path.ends_with("/commit"))
+        {
+            scene.verify().unwrap();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        scene.rest();
+    }
+    panic!("the blame result never appeared");
+}
+
+#[test]
+fn the_change_preview_keeps_revert_and_close_visible_in_a_narrow_split() {
+    let mut scene = Layout::start();
+    for step in [
+        Step::Size(3),
+        Step::Update(0),
+        Step::Open(0),
+        Step::Press(Pressed::Enter),
+        Step::Choose(20),
+        Step::Choose(11),
+    ] {
+        scene.step(step).unwrap();
+    }
+    for size in [3, 4, 0] {
+        scene.step(Step::Size(size)).unwrap();
+        scene.verify().unwrap();
+        for name in ["Revert", "Close"] {
+            assert!(
+                scene.rt.elements().iter().any(|e| {
+                    e.path.contains("/peek/bar/")
+                        && e.label.as_deref() == Some(name)
+                        && e.visible[2] >= 22.0
+                        && e.visible[3] >= 22.0
+                }),
+                "{name} isn't visible"
+            );
+        }
+    }
+}
+
+#[test]
+fn keep_note_and_cancel_stay_visible_on_a_split_diff() {
+    use rune_kit::diff::{LineRange, LineRef, Side};
+    for side in [Side::New, Side::Old] {
+        let mut scene = Layout::start();
+        scene.run(|s, tx| {
+            s.show(crate::Screen::Changes, tx);
+            s.open_all(tx);
+        });
+        scene.run(move |s, _| {
+            let at = LineRef::new(side, 8);
+            s.write_note(LineRange {
+                file: 0,
+                start: at,
+                end: at,
+            });
+        });
+        for width in [1180.0, 820.0, 700.0, LEAST.0] {
+            scene.rt.set_viewport((width, 760.0), 1.0);
+            scene.rest();
+            let elements = scene.rt.elements();
+            for (name, least) in [("Cancel", 36.0), ("Add Note", 46.0)] {
+                let button = elements
+                    .iter()
+                    .find(|e| e.path.contains("/note/") && e.label.as_deref() == Some(name))
+                    .unwrap_or_else(|| panic!("no {name} with window width {width}"));
+                assert!(
+                    button.visible[2] >= least && button.visible[3] >= 24.0,
+                    "{name} at {width} is clipped to {:?}",
+                    button.visible
+                );
+            }
+        }
     }
 }
 

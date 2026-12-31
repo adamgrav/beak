@@ -20,6 +20,12 @@ const COMMITS: usize = 500;
 
 pub const BAR_H: f32 = 26.0;
 
+/// The name in HEAD may differ from the live path even while Git is reading it.
+pub struct Pending {
+    path: String,
+    source: String,
+}
+
 pub struct History {
     path: String,
     graph: Graph,
@@ -103,20 +109,71 @@ impl State {
         self.ask_for_history(path);
     }
 
-    fn ask_for_history(&mut self, path: &str) {
-        let root = self.edits.root.clone();
-        let read = move |path: String| History::read(&root, &path);
-        self.history_request.request(path.to_owned(), read);
+    pub fn move_history(&mut self, old: &str, new: &str) {
+        let paths = self
+            .history
+            .iter_mut()
+            .map(|h| &mut h.path)
+            .chain(self.pending_history.iter_mut().map(|h| &mut h.path));
+        for path in paths {
+            if let Some(target) = crate::entries::after_move(path, old, new) {
+                *path = target;
+            }
+        }
     }
 
-    /// There are new commits, perhaps of the file whose history shows.
+    fn ask_for_history(&mut self, path: &str) {
+        let previous = self
+            .pending_history
+            .as_ref()
+            .filter(|h| h.path == path)
+            .map(|h| h.source.as_str())
+            .or_else(|| {
+                self.history
+                    .as_ref()
+                    .filter(|h| h.path == path)
+                    .and_then(|h| h.names.first().map(String::as_str))
+            });
+        // Until a move reaches HEAD, --follow needs the name from before the move.
+        let source = self
+            .snapshot
+            .changes
+            .iter()
+            .filter(|c| c.path == path)
+            .find_map(|c| match c.status {
+                repo::Status::Renamed => c.old_path.as_deref(),
+                repo::Status::Added | repo::Status::Untracked => previous,
+                _ => None,
+            })
+            .unwrap_or(path)
+            .to_owned();
+        self.pending_history = Some(Pending {
+            path: path.to_owned(),
+            source: source.clone(),
+        });
+        let root = self.edits.root.clone();
+        let read = move |path: String| History::read(&root, &path);
+        self.history_request.request(source, read);
+    }
+
+    /// A later request takes precedence over the history still on screen.
     pub fn read_history_again(&mut self) {
-        if let Some(path) = self.history.as_ref().map(|h| h.path.clone()) {
+        if let Some(path) = self
+            .pending_history
+            .as_ref()
+            .map(|p| p.path.clone())
+            .or_else(|| self.history.as_ref().map(|h| h.path.clone()))
+        {
             self.ask_for_history(&path);
         }
     }
 
-    pub fn show_history(&mut self, history: Result<History, String>) {
+    pub fn show_history(&mut self, mut history: Result<History, String>) {
+        if let Some(pending) = self.pending_history.take()
+            && let Ok(h) = &mut history
+        {
+            h.path = pending.path;
+        }
         match history {
             Ok(h) if h.graph.log.is_empty() => {
                 self.close_history();
@@ -138,6 +195,7 @@ impl State {
     }
 
     pub fn close_history(&mut self) {
+        self.pending_history = None;
         self.history_request.cancel();
         if self.history.take().is_some() {
             self.close_commit();
@@ -187,6 +245,7 @@ impl State {
         if self.ask_owner(Note::Commit(id.to_owned())) {
             return;
         }
+        self.pending_history = None;
         self.history_request.cancel();
         self.history = None;
         self.show(Screen::Changes, tx);
@@ -239,7 +298,7 @@ pub fn title(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// Says below the open file `b` who wrote the line with the caret, when and why.
-pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
+pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, width: f32, k: &Kit) -> Option<El> {
     if !s.blame.on || !s.edits.git || p.id != s.buffers.id || !s.is_in_git(&b.path) {
         return None;
     }
@@ -273,8 +332,15 @@ pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let now = now.map_or(0, |t| t.as_secs() as i64);
     let (id, path) = (c.id.clone(), b.path.clone());
+    // Reserve the icon, both link targets and the file history label.
+    // Fractional flex shrink can leave a long author wider than a split pane.
+    let measure = |s: &str| rune::text::measure(s, &[], k.ty.ui, None).0;
+    let room = (width - 16.0 - 14.0 - 3.0 * 6.0 - 2.0 * 12.0 - measure("File history")).max(0.0);
+    let author = format!("{}, {}", c.author, ago(now - c.time));
+    let by = measure(&author).min(room);
     let subject = row()
         .key("commit")
+        .max_w(room - by + 12.0)
         .h(20.0)
         .px(6.0)
         .shrink()
@@ -305,12 +371,7 @@ pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
                 .min_w(0.0)
                 .gap(6.0)
                 .items_center()
-                .child(
-                    said(format!("{}, {}", c.author, ago(now - c.time)))
-                        .truncate()
-                        .min_w(0.0)
-                        .shrink_by(crate::LAST),
-                )
+                .child(said(author).truncate().w(by).min_w(0.0).shrink())
                 .child(subject),
         )
         .child(
@@ -323,6 +384,62 @@ pub fn blame_bar(s: &State, p: &Buffers, b: &Buffer, k: &Kit) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finish_history(state: &mut State) {
+        for _ in 0..400 {
+            if let Some(result) = state.history_request.take() {
+                state.show_history(result);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("no file history result")
+    }
+
+    #[test]
+    fn history_follows_a_move_during_the_read_and_keeps_commit_paths() {
+        let mut scene = crate::simulate::Scene::new("history-move");
+        scene.write("old/a", "a\n");
+        scene.write("b", "b\n");
+        scene.commit("original");
+        scene.work();
+        let refresh = |scene: &mut crate::simulate::Scene| {
+            let state = &mut scene.rt.state;
+            state.snapshot = repo::snapshot(&scene.root, repo::Compare::Stages).unwrap();
+            state.read_history_again();
+            finish_history(state);
+        };
+        scene.rt.state.ask_for_history("old/a");
+        std::fs::rename(scene.root.join("old"), scene.root.join("new")).unwrap();
+        scene.rt.state.follow_move("old", "new");
+        finish_history(&mut scene.rt.state);
+        let check = |state: &State, names: &[&str]| {
+            let shown = state.history.as_ref().unwrap();
+            assert_eq!(shown.path, "new/a");
+            assert_eq!(shown.names, names);
+        };
+        check(&scene.rt.state, &["old/a"]);
+        scene.write("b", "another\n");
+        scene.git(&["commit", "-qm", "unrelated", "--", "b"]);
+        refresh(&mut scene);
+        check(&scene.rt.state, &["old/a"]);
+        scene.git(&["add", "-A"]);
+        refresh(&mut scene);
+        check(&scene.rt.state, &["old/a"]);
+        scene.commit("moved");
+        refresh(&mut scene);
+        check(&scene.rt.state, &["new/a", "old/a"]);
+        scene.rt.state.follow_move("new/a", "renamed");
+        let shown = scene.rt.state.history.as_ref().unwrap();
+        assert_eq!(shown.path, "renamed");
+        assert_eq!(shown.names, ["new/a", "old/a"]);
+        scene.rt.state.follow_move("renamed", "new/a");
+
+        // A log refresh must not supersede a later click on another file.
+        scene.rt.state.ask_for_history("b");
+        refresh(&mut scene);
+        assert_eq!(scene.rt.state.history.as_ref().unwrap().path, "b");
+    }
 
     #[test]
     fn finds_the_line_before_an_edit() {

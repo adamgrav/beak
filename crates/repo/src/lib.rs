@@ -74,7 +74,32 @@ pub struct Change {
 
 const NOT_TEXT: &str = "it is not UTF-8 text";
 
+/// Identity of a change at the time of a question, without a second copy
+/// of the diff. The print covers both sides, including binary data.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeStamp {
+    pub path: String,
+    staged: bool,
+    status: Status,
+    before: Option<String>,
+    sides: Option<[bool; 2]>,
+    print: u64,
+    locked: Option<&'static str>,
+}
+
 impl Change {
+    pub fn stamp(&self) -> ChangeStamp {
+        ChangeStamp {
+            path: self.path.clone(),
+            before: self.old_path.clone(),
+            staged: self.staged,
+            status: self.status,
+            sides: self.sides,
+            print: self.print,
+            locked: self.locked,
+        }
+    }
+
     /// The same, for a file of which the text after the change can't be shown.
     fn unread(self, why: &'static str) -> Change {
         Change {
@@ -104,6 +129,16 @@ pub struct Snapshot {
     /// What Git waits for someone to finish.
     pub doing: Option<merge::Doing>,
     pub changes: Vec<Change>,
+}
+
+impl Snapshot {
+    /// Abort may undo changes outside the files that still have markers.
+    pub fn stamps(&self) -> Vec<ChangeStamp> {
+        let mut stamps: Vec<_> = self.changes.iter().map(Change::stamp).collect();
+        // Window snapshots follow the tree, worker snapshots follow Git.
+        stamps.sort_by(|a, b| (!a.staged, &a.path).cmp(&(!b.staged, &b.path)));
+        stamps
+    }
 }
 
 /// Where the branch that is checked out goes when it is pushed.
@@ -195,6 +230,15 @@ pub fn name(root: &Path) -> String {
 /// Every change in the repository containing `dir`, staged ones first, then sorted by path. A
 /// folder outside of any has none.
 pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
+    snapshot_if(dir, compare, |_| true)
+}
+
+/// The same read as a refresh, limited to entries a queued operation might replace.
+fn snapshot_if(
+    dir: &Path,
+    compare: Compare,
+    include: impl Fn(&Entry) -> bool,
+) -> io::Result<Snapshot> {
     let (root, git) = open(dir)?;
     if !git {
         return Ok(Snapshot {
@@ -210,31 +254,35 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
     let Head {
         branch,
         link,
-        entries,
+        mut entries,
         ..
     } = status(&root)?;
 
+    entries.retain(include);
     let sides_of: BTreeMap<String, [bool; 2]> = entries
         .iter()
-        .filter_map(|e| Some((e.path.clone(), e.sides?)))
+        .filter_map(|e| e.sides.map(|sides| (e.path.clone(), sides)))
         .collect();
     struct Side {
         status: Status,
         staged: bool,
         old_path: Option<String>,
         old: Option<String>,
+        index: Option<String>,
     }
     let mut sides = Vec::new();
     for e in entries {
-        let old_path = e.old_path.as_deref().unwrap_or(&e.path);
+        let path = e.path.as_str();
+        let old_path = e.old_path.as_deref().unwrap_or(path);
         let has_old = |s| !matches!(s, Status::Added | Status::Untracked);
         let mut add = |status, staged, from: &str, renamed: bool| {
-            let old_path = if renamed { old_path } else { &e.path };
+            let old_path = if renamed { old_path } else { path };
             let side = Side {
                 status,
                 staged,
                 old_path: renamed.then(|| old_path.to_owned()),
                 old: has_old(status).then(|| format!("{from}:{old_path}")),
+                index: (staged && status != Status::Deleted).then(|| format!(":{path}")),
             };
             sides.push((e.path.clone(), side));
         };
@@ -257,32 +305,47 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
             }
         }
     }
-    let staged = |(path, side): &(String, Side)| {
-        let there = side.staged && side.status != Status::Deleted;
-        there.then(|| format!(":{path}"))
-    };
     let on_disk = |(path, side): &(String, Side)| {
         let there = !side.staged && side.status != Status::Deleted;
         there.then(|| worktree(&root.join(path)))
     };
     let news: Vec<_> = sides.iter().map(on_disk).collect();
     let shows = |new: &Option<Result<_, _>>| !matches!(new, Some(Err(_)));
-    let wanted = sides.iter().zip(&news).filter(|(_, new)| shows(new));
-    let wanted = wanted.flat_map(|(s, _)| [s.1.old.clone(), staged(s)]);
-    let blobs = Blobs::read(&root, wanted.flatten().collect())?;
+    let mut wanted = Vec::new();
+    let mut places = Vec::with_capacity(sides.len());
+    for ((_, side), new) in sides.iter().zip(&news) {
+        if !shows(new) {
+            places.push((None, None));
+            continue;
+        }
+        let old = side.old.as_deref().map(|name| {
+            wanted.push(name);
+            wanted.len() - 1
+        });
+        let index = side.index.as_deref().map(|name| {
+            wanted.push(name);
+            wanted.len() - 1
+        });
+        places.push((old, index));
+    }
+    let (out, ranges) = read_blobs(&root, &wanted)?;
+    drop(wanted);
+    let blob = |at: Option<usize>| match at.and_then(|at| ranges[at]) {
+        Some((from, to)) => out[from..to].to_vec(),
+        None => Vec::new(),
+    };
 
     let mut changes = Vec::with_capacity(sides.len());
-    for (entry, new) in sides.into_iter().zip(news) {
-        let index = staged(&entry);
+    for ((entry, new), (old_at, index_at)) in sides.into_iter().zip(news).zip(places) {
         let (path, side) = entry;
-        let old = blobs.get(side.old);
+        let old = blob(old_at);
         let is_staged = side.staged;
         let change = |new| change(path, side.old_path, side.status, old, new);
         changes.push(match new {
             _ if is_staged => Change {
                 staged: true,
                 locked: Some("it is staged"),
-                ..change(blobs.get(index))
+                ..change(blob(index_at))
             },
             None => Change {
                 locked: Some("it is not a regular file"),
@@ -296,8 +359,10 @@ pub fn snapshot(dir: &Path, compare: Compare) -> io::Result<Snapshot> {
             Some(Err(why)) => change(Vec::new()).unread(why),
         });
     }
-    for c in &mut changes {
-        c.sides = sides_of.get(&c.path).copied();
+    if !sides_of.is_empty() {
+        for c in &mut changes {
+            c.sides = sides_of.get(&c.path).copied();
+        }
     }
     changes.sort_by(|a, b| (!a.staged, &a.path).cmp(&(!b.staged, &b.path)));
     Ok(Snapshot {
@@ -357,12 +422,16 @@ fn change(
 
 /// The same number from one version to the next for the same `parts`, but never 0.
 fn print(parts: &[&[u8]]) -> u64 {
+    const PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut add = |b: u8| hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     for part in parts {
         // What ends one part and starts the next is not to be mixed up.
-        part.len().to_le_bytes().into_iter().for_each(&mut add);
-        part.iter().copied().for_each(&mut add);
+        for byte in part.len().to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+        }
+        for &byte in *part {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+        }
     }
     hash.max(1)
 }
@@ -498,22 +567,44 @@ pub fn files(root: &Path, git: bool) -> io::Result<Vec<String>> {
     Ok(files_and_gone(root)?.0)
 }
 
+/// The paths that `git ls-files` lists, each once and in order.
+fn listed(root: &Path, args: &[&str]) -> io::Result<Vec<String>> {
+    let out = output(root, &[&["ls-files", "-z"], args].concat())?;
+    let mut paths: Vec<String> = out
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    // Git gives each kind in order, so there is mostly nothing to do.
+    if paths
+        .windows(2)
+        .any(|pair| pair[0].as_str() >= pair[1].as_str())
+    {
+        paths.sort_unstable();
+        paths.dedup();
+    }
+    Ok(paths)
+}
+
 /// The files on disk, and those that Git tracks but are no longer there.
-fn files_and_gone(root: &Path) -> io::Result<(Vec<String>, BTreeSet<String>)> {
-    let list = |args: &[&str]| {
-        let out = output(root, &[&["ls-files", "-z"], args].concat())?;
-        let paths = out.split(|b| *b == 0).filter(|p| !p.is_empty());
-        let paths = paths.map(|p| String::from_utf8_lossy(p).into_owned());
-        io::Result::Ok(paths.collect::<BTreeSet<_>>())
-    };
-    let gone = list(&["--deleted"])?;
-    let all = list(&["--cached", "--others", "--exclude-standard"])?;
-    Ok((all.difference(&gone).cloned().collect(), gone))
+fn files_and_gone(root: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+    let gone = listed(root, &["--deleted"])?;
+    let mut all = listed(root, &["--cached", "--others", "--exclude-standard"])?;
+    if !gone.is_empty() {
+        let mut next = 0;
+        all.retain(|path| {
+            while next < gone.len() && gone[next].as_str() < path.as_str() {
+                next += 1;
+            }
+            next == gone.len() || gone[next].as_str() != path.as_str()
+        });
+    }
+    Ok((all, gone))
 }
 
 /// The folders on disk that held the files in `gone`. Git takes them for tracked until that is
 /// staged, so it doesn't list them even when nothing is left in them.
-fn emptied_folders(root: &Path, gone: &BTreeSet<String>) -> BTreeSet<String> {
+fn emptied_folders(root: &Path, gone: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut missing = BTreeSet::new();
     for path in gone {
@@ -554,19 +645,25 @@ fn untracked_folders(root: &Path) -> io::Result<Vec<String>> {
         .collect();
     let mut found = Vec::new();
     while !level.is_empty() && found.len() < FOLDER_LIMIT {
-        // Git lists another repository in this one by itself, and says nothing of what is in it.
-        level.retain(|folder| !root.join(folder).join(".git").exists());
         let mut inside = Vec::new();
-        for folder in &level {
+        let mut kept = Vec::with_capacity(level.len());
+        for folder in std::mem::take(&mut level) {
+            let path = root.join(&folder);
+            // Git lists another repository in this one by itself, and says nothing of what
+            // is in it.
+            if path.join(".git").exists() {
+                continue;
+            }
             // It may be gone by now, or closed to us.
-            let entries = fs::read_dir(root.join(folder)).into_iter().flatten();
+            let entries = fs::read_dir(&path).into_iter().flatten();
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     inside.push(format!("{folder}/{}", entry.file_name().to_string_lossy()));
                 }
             }
+            kept.push(folder);
         }
-        found.append(&mut level);
+        found.append(&mut kept);
         if !inside.is_empty() {
             let ignored: BTreeSet<String> = git::ignored(root, &inside)?.into_iter().collect();
             inside.retain(|folder| !ignored.contains(folder));
@@ -640,15 +737,25 @@ fn ignored(root: &Path) -> io::Result<Paths> {
     let mut paths: Vec<_> = paths
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .collect();
-    paths.sort_unstable();
+    if paths
+        .windows(2)
+        .any(|pair| pair[0].as_str() >= pair[1].as_str())
+    {
+        paths.sort_unstable();
+    }
     let mut found = Paths::default();
-    for (i, path) in paths.iter().enumerate() {
-        match path.strip_suffix('/') {
+    let mut paths = paths.into_iter().peekable();
+    while let Some(path) = paths.next() {
+        if path.ends_with('/') {
             // Git also names a folder that merely holds nothing else, with what is in it.
-            Some(_) if paths.get(i + 1).is_some_and(|next| next.starts_with(path)) => {}
-            Some(folder) => found.folders.push(folder.to_owned()),
-            None if is_noise(path.rsplit('/').next().unwrap_or(path)) => {}
-            None => found.files.push(path.clone()),
+            let named_with_contents = paths
+                .peek()
+                .is_some_and(|next| next.starts_with(path.as_str()));
+            if !named_with_contents {
+                found.folders.push(path[..path.len() - 1].to_owned());
+            }
+        } else if !is_noise(path.rsplit('/').next().unwrap_or(path.as_str())) {
+            found.files.push(path);
         }
     }
     found.files.truncate(FOLDER_LIMIT);
@@ -696,9 +803,33 @@ pub fn read(path: &Path) -> io::Result<(String, Option<&'static str>)> {
 /// Whether every line ends the same way. The editor writes one kind of line break, so saving a
 /// file that mixes them would change lines nobody touched.
 fn uniform_breaks(text: &str) -> bool {
-    let count = |s: &str| text.matches(s).count();
-    let crlf = count("\r\n");
-    count("\r") == crlf && (crlf == 0 || count("\n") == crlf)
+    let bytes = text.as_bytes();
+    if !text.contains('\r') {
+        return true;
+    }
+    let mut lf = false;
+    let mut crlf = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if bytes.get(i + 1) != Some(&b'\n') || lf {
+                    return false;
+                }
+                crlf = true;
+                i += 2;
+            }
+            b'\n' => {
+                if crlf {
+                    return false;
+                }
+                lf = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 /// Says that a file is not as it was when it was read.
@@ -717,6 +848,29 @@ impl From<io::Error> for SaveError {
     fn from(e: io::Error) -> Self {
         SaveError::Io(e)
     }
+}
+
+/// An external program may have saved the same text without a corresponding
+/// change listed by Git. Check the draft without following links.
+pub fn already_saved(path: &Path, text: &str) -> bool {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let Ok(fd) = open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    let f = fs::File::from(fd);
+    if !f
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    f.take(text.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes == text.as_bytes()
 }
 
 /// Replaces the contents of the regular file at `path` with `new`, whole or not at all.
@@ -774,17 +928,44 @@ fn sync(file: &fs::File) -> io::Result<()> {
     })
 }
 
+/// Check only selected unstaged files, normalizing the window's tree order to Git path order.
+fn check_paths(root: &Path, expected: &[ChangeStamp]) -> io::Result<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let paths: BTreeSet<_> = expected.iter().map(|c| c.path.as_str()).collect();
+    let fresh = snapshot_if(root, Compare::Stages, |e| paths.contains(e.path.as_str()))?;
+    let mut ordered: Vec<_> = expected.iter().collect();
+    ordered.sort_by_key(|c| &c.path);
+    if fresh
+        .changes
+        .iter()
+        .filter(|c| !c.staged)
+        .map(Change::stamp)
+        .ne(ordered.into_iter().cloned())
+    {
+        return Err(changed_meanwhile());
+    }
+    Ok(())
+}
+
 /// Whether the working tree holds what `change` says, as far as that is known.
 fn is_still(root: &Path, change: &Change) -> io::Result<bool> {
     let path = root.join(&change.path);
     if change.status == Status::Deleted {
-        return Ok(fs::symlink_metadata(&path).is_err());
+        return Ok(fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
     }
     if change.binary && change.pictures[1].is_none() {
         return Ok(true);
     }
-    let (Contents::Regular(now) | Contents::Other(now)) =
+    // An empty file and a file that has disappeared both read as zero bytes.
+    let contents =
         worktree(&path).map_err(|why| io::Error::other(format!("{}: {why}", change.path)))?;
+    let was_regular = change.locked != Some("it is not a regular file");
+    if matches!(contents, Contents::Regular(_)) != was_regular {
+        return Ok(false);
+    }
+    let (Contents::Regular(now) | Contents::Other(now)) = contents;
     Ok(match &change.pictures[1] {
         _ if !change.binary => now == change.new.as_bytes(),
         Some(picture) => now == **picture,
@@ -957,55 +1138,91 @@ fn parse(out: &[u8]) -> Head {
 }
 
 /// The contents of files in Git's store, by name: `HEAD:path`, or `:path` for what is staged.
-struct Blobs(BTreeMap<String, Vec<u8>>);
+struct Blobs {
+    out: Vec<u8>,
+    places: BTreeMap<String, (usize, usize)>,
+}
 
 impl Blobs {
     fn get(&self, name: Option<String>) -> Vec<u8> {
-        let found = name.and_then(|name| self.0.get(&name));
-        found.cloned().unwrap_or_default()
+        let Some((from, to)) = name.and_then(|name| self.places.get(&name).copied()) else {
+            return Vec::new();
+        };
+        self.out[from..to].to_vec()
     }
 
     /// Reads them all through one Git process. Those that don't exist read as empty.
     fn read(root: &Path, names: Vec<String>) -> io::Result<Blobs> {
-        let mut blobs = BTreeMap::new();
-        if names.is_empty() {
-            return Ok(Blobs(blobs));
-        }
-        let mut ask = git(root);
-        ask.args(["cat-file", "--batch", "-z"]);
-        let request: Vec<u8> = names
-            .iter()
-            .flat_map(|name| format!("{name}\0").into_bytes())
-            .collect();
-        let (said, written) = run::run(&mut ask, &request)?;
-        written?;
-        let out = said.stdout;
-
-        let mut rest = &out[..];
-        for name in names {
-            // What is missing is answered by its name, which may hold a line break.
-            let missing = format!("{name} missing\n");
-            if let Some(after) = rest.strip_prefix(missing.as_bytes()) {
-                rest = after;
-                continue;
+        let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (out, ranges) = read_blobs(root, &wanted)?;
+        drop(wanted);
+        let mut places = BTreeMap::new();
+        for (name, range) in names.into_iter().zip(ranges) {
+            if let Some(range) = range {
+                places.insert(name, range);
             }
-            let Some(end) = rest.iter().position(|b| *b == b'\n') else {
-                break;
-            };
-            let header = String::from_utf8_lossy(&rest[..end]).into_owned();
-            rest = &rest[end + 1..];
-            let mut words = header.rsplit(' ');
-            let size = words.next().and_then(|s| s.parse::<usize>().ok());
-            let Some(size) = size.filter(|size| *size < rest.len()) else {
-                return Err(io::Error::other(format!("Git answered {header}")));
-            };
-            if words.next() == Some("blob") {
-                blobs.insert(name, rest[..size].to_vec());
-            }
-            rest = &rest[size + 1..];
         }
-        Ok(Blobs(blobs))
+        Ok(Blobs { out, places })
     }
+}
+
+/// Reads the contents named by `names`, in order, as places in the returned output.
+type BlobRanges = Vec<Option<(usize, usize)>>;
+
+fn read_blobs(root: &Path, names: &[&str]) -> io::Result<(Vec<u8>, BlobRanges)> {
+    if names.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut ask = git(root);
+    ask.args(["cat-file", "--batch", "-z"]);
+    let cap: usize = names.iter().map(|name| name.len() + 1).sum();
+    let mut request = Vec::with_capacity(cap);
+    for name in names {
+        request.extend_from_slice(name.as_bytes());
+        request.push(0);
+    }
+    let (said, written) = run::run(&mut ask, &request)?;
+    written?;
+    let out = said.stdout;
+
+    let mut places = Vec::with_capacity(names.len());
+    let mut rest = &out[..];
+    let mut at = 0usize;
+    for &name in names {
+        // What is missing is answered by its name, which may hold a line break.
+        if rest.starts_with(name.as_bytes()) && rest[name.len()..].starts_with(b" missing\n") {
+            let step = name.len() + b" missing\n".len();
+            rest = &rest[step..];
+            at += step;
+            places.push(None);
+            continue;
+        }
+        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let header = &rest[..end];
+        let body = &rest[end + 1..];
+        let mut words = header.rsplit(|b| *b == b' ');
+        let size = words
+            .next()
+            .and_then(|word| std::str::from_utf8(word).ok())
+            .and_then(|word| word.parse::<usize>().ok());
+        let Some(size) = size.filter(|size| *size < body.len()) else {
+            return Err(io::Error::other(format!(
+                "Git answered {}",
+                String::from_utf8_lossy(header)
+            )));
+        };
+        if words.next() == Some(&b"blob"[..]) {
+            places.push(Some((at + end + 1, at + end + 1 + size)));
+        } else {
+            places.push(None);
+        }
+        rest = &body[size + 1..];
+        at += end + 1 + size + 1;
+    }
+    places.resize(names.len(), None);
+    Ok((out, places))
 }
 
 #[cfg(test)]
@@ -1312,5 +1529,137 @@ mod tests {
         close("closed", 0o600);
         assert_eq!(fs::read_to_string(dir.join("closed")).unwrap(), "one\n");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshots_staged_unstaged_ignored_and_binary_files() {
+        let dir = std::env::temp_dir().join(format!("repo-optimized-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "trunk"]);
+        fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.join("both.txt"), "one\n").unwrap();
+        fs::write(dir.join("before.txt"), "moved\n").unwrap();
+        fs::write(dir.join("gone.txt"), "bye\n").unwrap();
+        fs::write(dir.join("empty.txt"), "").unwrap();
+        fs::write(dir.join("bin.dat"), [0u8, 1]).unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "first"]);
+
+        fs::write(dir.join("both.txt"), "two\n").unwrap();
+        run(&dir, &["add", "both.txt"]);
+        fs::write(dir.join("both.txt"), "three\n").unwrap();
+        run(&dir, &["mv", "before.txt", "after.txt"]);
+        fs::remove_file(dir.join("gone.txt")).unwrap();
+        run(&dir, &["add", "-A", "gone.txt"]);
+        fs::write(dir.join("bin.dat"), [0u8, 2]).unwrap();
+        fs::write(dir.join("ignored.txt"), "ignored\n").unwrap();
+        fs::write(dir.join("new.txt"), "").unwrap();
+
+        let changes = snapshot(&dir, Compare::Stages).unwrap().changes;
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(changes.iter().all(|c| c.path != "ignored.txt"));
+        let of = |path: &str, staged: bool| {
+            changes
+                .iter()
+                .find(|c| c.path == path && c.staged == staged)
+                .unwrap()
+        };
+        let staged = of("both.txt", true);
+        assert_eq!(
+            (&*staged.old, &*staged.new, staged.status, staged.locked),
+            ("one\n", "two\n", Status::Modified, Some("it is staged"))
+        );
+        let unstaged = of("both.txt", false);
+        assert_eq!(
+            (
+                &*unstaged.old,
+                &*unstaged.new,
+                unstaged.status,
+                unstaged.locked
+            ),
+            ("two\n", "three\n", Status::Modified, None)
+        );
+        let renamed = of("after.txt", true);
+        assert_eq!(
+            (
+                &*renamed.old,
+                &*renamed.new,
+                renamed.status,
+                renamed.old_path.as_deref(),
+                renamed.locked
+            ),
+            (
+                "moved\n",
+                "moved\n",
+                Status::Renamed,
+                Some("before.txt"),
+                Some("it is staged")
+            )
+        );
+        let deleted = of("gone.txt", true);
+        assert_eq!(
+            (&*deleted.old, &*deleted.new, deleted.status, deleted.locked),
+            ("bye\n", "", Status::Deleted, Some("it is staged"))
+        );
+        let binary = of("bin.dat", false);
+        assert!(binary.binary);
+        assert_eq!(binary.locked, Some(NOT_TEXT));
+        assert!(binary.old.is_empty() && binary.new.is_empty());
+        assert_ne!(binary.print, 0);
+        let new = of("new.txt", false);
+        assert_eq!(
+            (&*new.old, &*new.new, new.status, new.binary, new.print != 0),
+            ("", "", Status::Untracked, false, true)
+        );
+    }
+
+    #[test]
+    fn uniform_breaks_matches_reference() {
+        fn reference(text: &str) -> bool {
+            let count = |s: &str| text.matches(s).count();
+            let crlf = count("\r\n");
+            count("\r") == crlf && (crlf == 0 || count("\n") == crlf)
+        }
+        let mut cases = vec![String::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for case in &cases {
+                for ch in ["a", "\r", "\n"] {
+                    next.push(format!("{case}{ch}"));
+                }
+            }
+            cases.extend(next);
+        }
+        for case in &cases {
+            assert_eq!(uniform_breaks(case), reference(case), "{case:?}");
+        }
+        for extra in ["ä\r\nβ\n", "a\r\nb\r\n", "a\rb", "\r", "\n", "\r\n"] {
+            assert_eq!(uniform_breaks(extra), reference(extra), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn prints_one_number_for_whole_parts() {
+        fn reference(parts: &[&[u8]]) -> u64 {
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            let mut add = |b: u8| hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            for part in parts {
+                part.len().to_le_bytes().into_iter().for_each(&mut add);
+                part.iter().copied().for_each(&mut add);
+            }
+            hash.max(1)
+        }
+        let check = |parts: &[&[u8]]| assert_eq!(print(parts), reference(parts));
+        check(&[]);
+        check(&[&b"a"[..], &b"bc"[..]]);
+        check(&[&b"ab"[..], &b"c"[..]]);
+        check(&[&b""[..], &b""[..], &b""[..]]);
+        check(&[&b"\0\xff"[..], &b"text\r\n"[..]]);
+        assert_ne!(
+            print(&[&b"a"[..], &b"bc"[..]]),
+            print(&[&b"ab"[..], &b"c"[..]])
+        );
+        assert_ne!(print(&[]), 0);
     }
 }

@@ -232,6 +232,10 @@ impl State {
     fn edited_elsewhere(&mut self) {
         self.stale = true;
         self.refresh();
+        // An inline editor must not overwrite the replacement on its next edit.
+        if self.view.is_some() {
+            self.refill();
+        }
     }
 }
 

@@ -78,7 +78,9 @@ fn versions(root: &Path, path: &str) -> io::Result<Vec<u8>> {
 
 /// Settles the conflict in the file at `path` with one side's version of all of it, or without the
 /// file if that side has none.
-pub fn take(root: &Path, path: &str, ours: bool) -> io::Result<()> {
+pub fn take(root: &Path, expected: &crate::ChangeStamp, ours: bool) -> io::Result<()> {
+    crate::check_paths(root, std::slice::from_ref(expected))?;
+    let path = &expected.path;
     let versions = versions(root, path)?;
     if versions.is_empty() {
         return Err(crate::changed_meanwhile());
@@ -256,8 +258,8 @@ mod tests {
                 [[true, true], [true, false], [false, true]].map(Some)
             );
 
-            for name in ["bytes", "ours", "theirs"] {
-                take(&r.0, name, ours).unwrap();
+            for change in &s.changes {
+                take(&r.0, &change.stamp(), ours).unwrap();
             }
             assert_eq!(r.state(), (Some(Doing::Merge), vec![]));
             let bytes = fs::read(r.0.join("bytes")).unwrap();
@@ -265,7 +267,7 @@ mod tests {
             assert_eq!(r.text("ours").is_some(), ours);
             assert_eq!(r.text("theirs").is_some(), !ours);
             // It is settled by now.
-            assert!(take(&r.0, "bytes", ours).is_err());
+            assert!(take(&r.0, &s.changes[0].stamp(), ours).is_err());
         }
     }
 

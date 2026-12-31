@@ -43,6 +43,7 @@ struct Compared {
     old: Version,
     new: Version,
     pairs: Vec<Pair>,
+    shows: Vec<bool>,
 }
 
 struct Version {
@@ -191,22 +192,33 @@ impl State {
         }
         let (old, new) = (Version::new(old), Version::new(new));
         let pairs = prose::compare(&old.blocks, &new.blocks);
-        let compared = Rc::new(Compared { old, new, pairs });
+        let shows = shows(&pairs);
+        let compared = Rc::new(Compared {
+            old,
+            new,
+            pairs,
+            shows,
+        });
         cache.insert(key.clone(), compared.clone());
         Some(compared)
     }
+}
+
+/// The pairs that changed, or are next to one that changed.
+fn shows(pairs: &[Pair]) -> Vec<bool> {
+    (0..pairs.len())
+        .map(|i| {
+            let near = i.saturating_sub(AROUND)..(i + AROUND + 1).min(pairs.len());
+            pairs[near].iter().any(|p| Fate::of(*p) != Fate::Same)
+        })
+        .collect()
 }
 
 /// `file` as it reads, with what changed in it marked.
 pub fn view(s: &State, file: usize, k: &Kit) -> Option<El> {
     let c = s.compared(file)?;
     let mut page = col().w_full().max_w(WIDTH);
-    let shows: Vec<bool> = (0..c.pairs.len())
-        .map(|i| {
-            let near = i.saturating_sub(AROUND)..(i + AROUND + 1).min(c.pairs.len());
-            c.pairs[near].iter().any(|p| Fate::of(*p) != Fate::Same)
-        })
-        .collect();
+    let shows = &c.shows;
     let mut i = 0;
     let mut first = true;
     while i < c.pairs.len() {
@@ -627,4 +639,28 @@ fn code(a: &[String], b: &[String], info: &str, k: &Kit) -> El {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_changed_blocks_and_their_neighbours() {
+        let pairs = [
+            Pair::Removed(0),
+            Pair::Same(1, 1),
+            Pair::Same(2, 2),
+            Pair::Same(3, 3),
+            Pair::Same(4, 4),
+            Pair::Same(5, 5),
+            Pair::Added(6),
+        ];
+        assert_eq!(
+            shows(&pairs),
+            vec![true, true, false, false, false, true, true]
+        );
+        let same = [Pair::Same(0, 0), Pair::Same(1, 1)];
+        assert!(shows(&same).iter().all(|shown| !shown));
+    }
 }

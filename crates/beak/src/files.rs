@@ -148,11 +148,24 @@ impl State {
 
     /// Opens `folder` in place of what the window shows.
     pub fn change_folder(&mut self, folder: &Path, tx: &mut Tx) {
+        self.replace_folder(folder, false, tx);
+    }
+
+    pub fn replace_folder(&mut self, folder: &Path, worktree: bool, tx: &mut Tx) {
         let mut new = State::load(self.key.clone(), Some(folder));
         if let Some(e) = new.error.take() {
             self.notice("Can\u{2019}t open", format!("{}: {e}", folder.display()));
             return;
         }
+        // The target may now resolve to this very worktree. Keep its live
+        // tabs and editor state rather than replacing them with an empty set.
+        if worktree && new.edits.root == self.edits.root {
+            return;
+        }
+        if !worktree && !self.leave_note() {
+            return;
+        }
+        new.keeper = std::mem::take(&mut self.keeper);
         new.sidebar = std::mem::replace(&mut self.sidebar, rune_kit::PaneState::new(0.0));
         new.sidebar.set_open(true);
         new.titled = std::mem::take(&mut self.titled);
@@ -235,12 +248,31 @@ impl State {
     /// Writes the open file at `path` to `target`, which its tab shows from then on. The dialog has
     /// asked already whether to replace a file there.
     fn write_as(&mut self, path: &str, target: &Path, tx: &mut Tx) -> io::Result<String> {
-        let text = self.edits.text(path).unwrap_or_default().to_owned();
+        let text = self
+            .edits
+            .text(path)
+            .ok_or_else(|| io::Error::other("the original file is no longer open"))?;
+        // The sheet confirms replacing bytes on disk. It knows nothing of a live draft.
+        let new = path_in(&self.edits.root, target);
+        if new != path && self.is_taken_by_text(path, &new) {
+            return Err(io::Error::other(
+                "this file has unsaved edits or is open in another window. Save or close it first.",
+            ));
+        }
+        if self.edits.unsaved().any(|other| {
+            other != path
+                && !is_untitled(other)
+                && crate::entries::same(&self.edits.root.join(other), target)
+        }) {
+            return Err(io::Error::other(
+                "this file has unsaved edits. Save or close it first.",
+            ));
+        }
+        let text = text.to_owned();
         repo::save(target, None, &text).map_err(|e| match e {
             repo::SaveError::Io(e) => e,
             repo::SaveError::Changed => io::Error::other("it changed on disk"),
         })?;
-        let new = path_in(&self.edits.root, target);
         self.edits.forget(path);
         self.edits.forget(&new);
         self.edits.opened(&new, &text);
@@ -426,6 +458,67 @@ pub fn nothing_open(k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_folder_keeps_where_the_window_is() {
+        let base = std::env::temp_dir().join(format!("beak-switch-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let (one, two) = (base.join("one"), base.join("two"));
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        let (one, two) = (
+            fs::canonicalize(one).unwrap(),
+            fs::canonicalize(two).unwrap(),
+        );
+        let mut s = State::load("switch".into(), Some(&one));
+        s.source.message.text = "half a mess".to_owned();
+        let mut tx = Tx::default();
+        s.moved(rune::WindowPlacement {
+            position: (11, 22),
+            content_position: (13, 24),
+            content_size: (1000, 700),
+            scale: 2.0,
+            ..Default::default()
+        });
+        s.used();
+        let placed = serde_json::to_value(s.as_kept()).unwrap();
+
+        s.change_folder(&two, &mut tx);
+        let after = serde_json::to_value(s.as_kept()).unwrap();
+        assert_eq!(s.edits.root, two);
+        assert_eq!(after["frame"], placed["frame"]);
+        assert_eq!(after["used"], placed["used"]);
+        assert_eq!(after["message"], "");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn save_as_preserves_unsaved_destination_and_rejects_missing_source() {
+        let dir = std::env::temp_dir().join(format!("beak-destination-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let mut s = State::load("save-as".into(), None);
+        s.edits.root.clone_from(&root);
+        let mut tx = Tx::default();
+        for path in ["a", "b"] {
+            fs::write(root.join(path), path).unwrap();
+            s.load_tab(path, false).unwrap();
+            s.edits.changed(path, format!("mine {path}"));
+        }
+        let b = root.join("b");
+        let refused = s.write_as("a", &b, &mut tx);
+        let after = fs::read_to_string(&b).unwrap();
+        let missing = s.write_as("gone", &root.join("other"), &mut tx);
+        let created = root.join("other").exists();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("unsaved"));
+        assert_eq!(after, "b");
+        assert_eq!(s.edits.draft("a"), Some("mine a"));
+        assert_eq!(s.edits.draft("b"), Some("mine b"));
+        assert_eq!(s.buffers.open.len(), 2);
+        assert!(missing.is_err());
+        assert!(!created);
+    }
 
     #[test]
     fn makes_files_only_inside() {

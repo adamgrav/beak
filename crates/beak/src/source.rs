@@ -239,15 +239,17 @@ impl State {
         // To Git, a conflict is settled once the file is staged, whatever is in it.
         let conflicts = self.changes_in(false, path);
         let conflicts = conflicts.filter(|c| c.status == Status::Conflicted);
-        let marked = conflicts.filter(|c| {
-            let text = repo::read(&self.edits.root.join(&c.path));
-            text.is_ok_and(|(text, _)| has_markers(&text))
+        let (marked, check): (Vec<_>, Vec<_>) = conflicts.map(|c| c.path.clone()).partition(|p| {
+            repo::read(&self.edits.root.join(p)).is_ok_and(|(text, _)| has_markers(&text))
         });
-        let marked: Vec<String> = marked.map(|c| c.path.clone()).collect();
         if marked.is_empty() {
-            self.run(Op::Stage(paths));
+            self.run(Op::Stage { paths, check });
         } else {
-            self.edits.ask = Some(Ask::Markers(marked, paths));
+            self.edits.ask = Some(Ask::Markers {
+                marked,
+                paths,
+                check,
+            });
         }
     }
 
@@ -265,7 +267,6 @@ impl State {
             self.notice("Can\u{2019}t discard yet", message);
             return;
         }
-        let paths = |changes: Vec<&Change>| changes.iter().map(|c| c.path.clone()).collect();
         let unsaved = |c: &Change| Some((c.path.clone(), self.edits.draft(&c.path)?.to_owned()));
         let op = Op::Discard {
             unsaved: self
@@ -274,7 +275,7 @@ impl State {
                 .filter_map(unsaved)
                 .collect(),
             tracked: tracked.into_iter().cloned().collect(),
-            untracked: paths(untracked),
+            untracked: untracked.into_iter().map(Change::stamp).collect(),
         };
         self.edits.ask = Some(Ask::Discard(op));
     }

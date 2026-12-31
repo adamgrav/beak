@@ -22,12 +22,19 @@ pub struct Edits {
     /// Whether `root` is a Git repository. It is empty while no folder is open.
     pub git: bool,
     drafts: BTreeMap<String, Draft>,
+    // Allocated only while offering tabs or starting a drag. A source
+    // mutation can invalidate the offer even between two window polls.
+    transfer: std::cell::OnceCell<std::sync::Arc<()>>,
     pub ask: Option<Ask>,
 }
 
 struct Draft {
     /// The text the file on disk is known to hold.
     disk: String,
+    /// A successful save which the repository worker has yet to see.
+    saved: bool,
+    /// Reopened from a diff before its first working tree snapshot.
+    restoring: bool,
     /// The text that is not saved yet.
     unsaved: Option<String>,
 }
@@ -41,16 +48,20 @@ pub enum Ask {
     Changed(Vec<String>, Then),
     /// This would throw away changes for good.
     Discard(Op),
-    /// The first of these have conflict markers in them, and all were to be staged.
-    Markers(Vec<String>, Vec<String>),
+    /// Of the paths to stage, ask about marked conflicts and recheck the others.
+    Markers {
+        marked: Vec<String>,
+        paths: Vec<String>,
+        check: Vec<String>,
+    },
     /// The file at this path is in conflict as a whole. We and they may still have it.
-    Version(String, [bool; 2]),
+    Version(repo::ChangeStamp, [bool; 2]),
     /// This would throw away what was resolved so far.
-    Abort(Doing),
+    Abort(Doing, Vec<repo::ChangeStamp>),
     /// Going on has to wait for Git, which takes long.
     Busy(Then),
     /// Going on would end these programs in terminals.
-    Ends(Vec<String>, Then),
+    Ends(Vec<terminal::Job>, Then),
     Replace(Replace),
     Notice(&'static str, String),
 }
@@ -70,19 +81,45 @@ pub enum Then {
     Run(Op),
 }
 
+/// Only a writable working-copy change represents the contents of an editable file.
+/// Missing and unreadable files also have an empty "new" string.
+pub(crate) fn holds_text(c: &repo::Change) -> bool {
+    !c.staged && !c.binary && c.locked.is_none() && c.status != Status::Deleted
+}
+
 impl Edits {
     pub fn has_folder(&self) -> bool {
         !self.root.as_os_str().is_empty()
     }
 
+    pub fn ticket(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(self.transfer.get_or_init(Default::default))
+    }
+
+    pub fn revoke_transfer(&mut self) {
+        self.transfer.take();
+    }
+
     pub fn forget(&mut self, path: &str) {
+        self.revoke_transfer();
         self.drafts.remove(path);
+    }
+
+    pub fn would_displace(&self, old: &str, new: &str) -> bool {
+        self.unsaved()
+            .any(|p| crate::source::within(p, new) && !crate::source::within(p, old))
     }
 
     /// Follows a file or folder that is called `new` now.
     pub fn moved(&mut self, old: &str, new: &str) {
+        if old == new || self.would_displace(old, new) {
+            return;
+        }
+        self.revoke_transfer();
         let drafts = std::mem::take(&mut self.drafts);
-        let drafts = drafts.into_iter();
+        let drafts = drafts.into_iter().filter(|(p, d)| {
+            d.unsaved.is_some() || !crate::source::within(p, new) || crate::source::within(p, old)
+        });
         self.drafts = drafts
             .map(|(p, d)| (entries::after_move(&p, old, new).unwrap_or(p), d))
             .collect();
@@ -91,6 +128,35 @@ impl Edits {
     /// The unsaved text of the file at `path`.
     pub fn draft(&self, path: &str) -> Option<&str> {
         self.drafts.get(path)?.unsaved.as_deref()
+    }
+
+    pub fn overlay(&self, path: &str) -> Option<&str> {
+        let d = self.drafts.get(path)?;
+        d.unsaved
+            .as_deref()
+            .or_else(|| d.saved.then_some(d.disk.as_str()))
+    }
+
+    pub fn wait_for_diff(&mut self, path: &str) {
+        if let Some(d) = self.drafts.get_mut(path) {
+            d.restoring = d.unsaved.is_some();
+        }
+    }
+
+    pub fn waiting_for_diff(&self, path: &str) -> bool {
+        self.drafts
+            .get(path)
+            .is_some_and(|d| d.restoring && d.unsaved.is_some())
+    }
+
+    pub fn stop_waiting(&mut self) {
+        for d in self.drafts.values_mut() {
+            d.restoring = false;
+        }
+    }
+
+    pub fn awaiting_scan(&self) -> bool {
+        self.drafts.values().any(|d| d.saved)
     }
 
     pub fn is_unsaved(&self, path: &str) -> bool {
@@ -121,32 +187,102 @@ impl Edits {
 
     /// Takes in the files as they are on disk now, keeping what is unsaved.
     pub fn loaded(&mut self, snapshot: &Snapshot) {
-        for c in snapshot.changes.iter().filter(|c| !c.staged) {
-            // Something else wrote the same text.
-            if let Some(d) = self.drafts.get_mut(&c.path)
-                && d.unsaved.as_ref() == Some(&c.new)
-            {
-                d.disk = d.unsaved.take().unwrap_or_default();
+        let mut pending = std::collections::BTreeSet::new();
+        for c in snapshot.changes.iter().filter(|c| holds_text(c)) {
+            let Some(d) = self.drafts.get_mut(&c.path) else {
+                continue;
+            };
+            // Only go back to disk if this scan would drop a draft or contradict
+            // a recent save. A scan that began before Save can finish after Undo.
+            if d.unsaved.as_ref() != Some(&c.new) && (!d.saved || d.disk == c.new) {
+                continue;
+            }
+            if let Ok((text, None)) = repo::read(&self.root.join(&c.path)) {
+                if text == c.new && d.unsaved.as_ref() == Some(&text) {
+                    self.transfer.take();
+                    d.disk = d.unsaved.take().unwrap_or_default();
+                } else if d.saved && text == d.disk && c.new != d.disk {
+                    pending.insert(c.path.as_str());
+                }
             }
         }
-        self.drafts.retain(|_, d| d.unsaved.is_some());
+        self.drafts.retain(|path, d| {
+            d.restoring = false;
+            d.saved = d.saved && pending.contains(path.as_str());
+            d.saved || d.unsaved.is_some()
+        });
     }
 
     /// Notes the text on disk of a file about to be edited.
     pub fn opened(&mut self, path: &str, text: &str) {
-        if !self.is_unsaved(path) {
-            let draft = Draft {
-                disk: text.to_owned(),
-                unsaved: None,
-            };
-            self.drafts.insert(path.to_owned(), draft);
+        if let Some(draft) = self.drafts.get_mut(path) {
+            if draft.unsaved.is_none() && draft.disk.as_str() != text {
+                self.transfer.take();
+                draft.saved = false;
+                text.clone_into(&mut draft.disk);
+            }
+            return;
         }
+        let draft = Draft {
+            disk: text.to_owned(),
+            saved: false,
+            restoring: false,
+            unsaved: None,
+        };
+        self.revoke_transfer();
+        self.drafts.insert(path.to_owned(), draft);
     }
 
     pub fn changed(&mut self, path: &str, text: String) {
+        self.revoke_transfer();
         if let Some(draft) = self.drafts.get_mut(path) {
+            draft.restoring = false;
             draft.unsaved = (text != draft.disk).then_some(text);
         }
+    }
+
+    /// Notes borrowed `text` as the text of `path`, reusing the stored allocation when one is
+    /// unsaved. Says whether it was unsaved and is now what the file holds on disk.
+    #[cfg(test)]
+    pub fn changed_ref(&mut self, path: &str, text: &str) -> bool {
+        self.changed_lines(path, text, false)
+    }
+
+    /// Notes borrowed plain `text` as the text of `path`, with its line feeds ended by CRLF when
+    /// `crlf`. Reuses the unsaved allocation, without a converted copy on the way in. Says whether
+    /// it was unsaved and is now what the file holds on disk.
+    pub fn changed_lines(&mut self, path: &str, text: &str, crlf: bool) -> bool {
+        self.revoke_transfer();
+        let Some(draft) = self.drafts.get_mut(path) else {
+            return false;
+        };
+        draft.restoring = false;
+        let was_unsaved = draft.unsaved.is_some();
+        if !crlf {
+            if text == draft.disk {
+                draft.unsaved = None;
+                return was_unsaved;
+            }
+            text.clone_into(draft.unsaved.get_or_insert_with(String::new));
+            return false;
+        }
+        let out = draft.unsaved.get_or_insert_with(|| {
+            let breaks = text.bytes().filter(|&b| b == b'\n').count();
+            String::with_capacity(text.len().saturating_add(breaks))
+        });
+        out.clear();
+        let mut rest = text;
+        while let Some((line, next)) = rest.split_once('\n') {
+            out.push_str(line);
+            out.push_str("\r\n");
+            rest = next;
+        }
+        out.push_str(rest);
+        if *out == draft.disk {
+            draft.unsaved = None;
+            return was_unsaved;
+        }
+        false
     }
 
     pub fn refuse(&mut self, path: &str, why: &str) {
@@ -240,6 +376,19 @@ impl State {
             }
             DiffEdit::Changed => {
                 if let Some(text) = self.diff.edit_text() {
+                    let before = self.edits.is_unsaved(&path);
+                    if before
+                        && !self.edits.drafts.get(&path).is_some_and(|d| d.saved)
+                        && self.edits.disk(&path) == Some(text.as_str())
+                        && self.change(file).is_some_and(|c| c.new != text)
+                    {
+                        // Undo reached the original text while the disk already has a newer one.
+                        self.edits.changed(&path, text);
+                        self.diff.stop_edit();
+                        self.refresh();
+                        self.fill_diff();
+                        return;
+                    }
                     self.colors.edited(file, text.clone());
                     for b in panes::all(&mut self.buffers, &mut self.beside) {
                         if b.path == path {
@@ -283,6 +432,12 @@ impl State {
     /// With `over`, replaces files that changed on disk too.
     pub fn save(&mut self, paths: Vec<String>, over: bool, then: Then, tx: &mut Tx) {
         self.edits.ask = None;
+        // Only Discard edits continues a destructive conflict choice.
+        // Saving must never immediately replace the just-saved file.
+        let then = match then {
+            Then::Run(Op::Take(..) | Op::Abort(..)) => Then::Stay,
+            other => other,
+        };
         let (mut untitled, paths): (Vec<_>, Vec<_>) =
             paths.into_iter().partition(|p| is_untitled(p));
         untitled.retain(|p| self.edits.is_unsaved(p));
@@ -295,17 +450,29 @@ impl State {
                 continue;
             };
             let expected = (!over).then_some(draft.disk.as_str());
-            match repo::save(&self.edits.root.join(&path), expected, text) {
+            let file = self.edits.root.join(&path);
+            let mut result = repo::save(&file, expected, text);
+            if matches!(result, Err(SaveError::Changed)) && repo::already_saved(&file, text) {
+                result = Ok(());
+            }
+            match result {
                 Ok(()) => {
+                    draft.restoring = false;
+                    draft.saved = true;
                     draft.disk.clone_from(text);
                     draft.unsaved = None;
                     saved = true;
+                    // Overwriting can recreate a file removed since it was opened.
+                    if !self.explorer.contains(&path) {
+                        self.list_file(&path);
+                    }
                 }
                 Err(SaveError::Changed) => changed.push(path),
                 Err(SaveError::Io(e)) => failed.push(format!("{path}: {e}")),
             }
         }
         if saved {
+            self.edits.revoke_transfer();
             self.stale = true;
             self.after_save();
         }
@@ -342,7 +509,7 @@ impl State {
 
     /// Asks about all unsaved text if there is more than in `paths`: tabs may have come from a small
     /// window since the first question.
-    fn ask_again(&mut self, paths: &[String], then: &Then) -> bool {
+    pub(super) fn ask_again(&mut self, paths: &[String], then: &Then) -> bool {
         let unsaved: Vec<_> = self.edits.unsaved().map(str::to_owned).collect();
         let more = unsaved.iter().any(|p| !paths.contains(p));
         if more {
@@ -359,8 +526,12 @@ impl State {
         if leaves && self.ask_again(paths, &then) {
             return;
         }
+        self.edits.revoke_transfer();
         for path in paths {
-            self.edits.drafts.remove(path);
+            // Keep the baseline in case the file can no longer be read.
+            if let Some(draft) = self.edits.drafts.get_mut(path) {
+                draft.unsaved = None;
+            }
         }
         // The window may still stay.
         self.refresh();
@@ -554,9 +725,13 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 Then::Quit => "Quitting would lose your edits to:",
                 Then::Run(Op::Trash(_)) => "In the Trash, your edits to these would be missing:",
                 Then::Run(Op::Switch(..)) => "Save or discard these before switching branches:",
-                Then::Run(Op::Take(..) | Op::Continue(_) | Op::Abort(_)) => {
-                    "Save or discard these first:"
+                Then::Run(Op::Take(..)) => {
+                    "Saving cancels the version change. To replace these edits, discard them:"
                 }
+                Then::Run(Op::Abort(..)) => {
+                    "Saving cancels the abort. To proceed, discard these edits:"
+                }
+                Then::Run(Op::Continue(_)) => "Save or discard these first:",
                 Then::Run(_) => "The commit would not have your unsaved edits to:",
             };
             let without = if let Then::Run(Op::Commit(..)) = then {
@@ -588,13 +763,16 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
         }
         Ask::Discard(op) => {
             let mut message = Vec::new();
-            let (tracked, untracked): (Vec<_>, &[_]) = match op {
+            let (tracked, untracked): (Vec<_>, Vec<_>) = match op {
                 Op::Discard {
                     tracked, untracked, ..
-                } => (tracked.iter().map(|c| c.path.clone()).collect(), untracked),
+                } => (
+                    tracked.iter().map(|c| c.path.clone()).collect(),
+                    untracked.iter().map(|c| c.path.clone()).collect(),
+                ),
                 Op::Rewrite { path, .. } => {
                     message.push(format!("This change to {path} is lost for good."));
-                    (Vec::new(), &[])
+                    (Vec::new(), Vec::new())
                 }
                 _ => return layer,
             };
@@ -605,7 +783,7 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 ));
             }
             if !untracked.is_empty() {
-                message.push(format!("These go to the Trash:\n{}", some(untracked)));
+                message.push(format!("These go to the Trash:\n{}", some(&untracked)));
             }
             let then = Then::Run(op.clone());
             let go = button("Discard", ButtonVariant::Danger)
@@ -613,10 +791,21 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
             let buttons = buttons.child(cancel().build(k)).child(go.build(k));
             ("Discard changes?", message.join("\n\n"), buttons)
         }
-        Ask::Markers(marked, paths) => {
+        Ask::Markers {
+            marked,
+            paths,
+            check,
+        } => {
             let stage = |label: &str, variant, paths: Vec<String>| {
+                let check = check.clone();
                 button(label, variant).on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.go_on(Then::Run(Op::Stage(paths.clone())), tx);
+                    s.go_on(
+                        Then::Run(Op::Stage {
+                            paths: paths.clone(),
+                            check: check.clone(),
+                        }),
+                        tx,
+                    );
                 })
             };
             let rest = paths.iter().filter(|p| !marked.contains(p));
@@ -636,14 +825,14 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
             );
             ("Not resolved yet", message, buttons)
         }
-        Ask::Version(path, sides) => {
-            let (message, takes) = conflicts::versions(path, *sides, s.snapshot.doing);
+        Ask::Version(expected, sides) => {
+            let (message, takes) = conflicts::versions(&expected.path, *sides, s.snapshot.doing);
             let takes = takes.into_iter().map(|(label, ours)| {
-                let path = path.clone();
+                let expected = expected.clone();
                 let go = move |s: &mut State, tx: &mut Tx| {
                     s.edits.ask = None;
-                    let then = Then::Run(Op::Take(path.clone(), ours));
-                    s.leave(vec![path.clone()], then, tx);
+                    let then = Then::Run(Op::Take(expected.clone(), ours));
+                    s.leave(vec![expected.path.clone()], then, tx);
                 };
                 let variant = if label.starts_with("Delete") {
                     ButtonVariant::Danger
@@ -658,13 +847,14 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 .children(takes);
             ("Which version?", message, buttons)
         }
-        Ask::Abort(doing) => {
+        Ask::Abort(doing, expected) => {
             let doing = *doing;
+            let expected = expected.clone();
             let go = button("Abort", ButtonVariant::Danger).on_press(
                 move |s: &mut State, tx: &mut Tx| {
                     s.edits.ask = None;
                     let unsaved = s.edits.unsaved().map(str::to_owned).collect();
-                    s.leave(unsaved, Then::Run(Op::Abort(doing)), tx);
+                    s.leave(unsaved, Then::Run(Op::Abort(doing, expected.clone())), tx);
                 },
             );
             let buttons = buttons.child(cancel().build(k)).child(go.build(k));
@@ -698,19 +888,23 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
                 _ => ("Closing the window", "Close Anyway"),
             };
             let quits = matches!(then, Then::Quit);
+            let shown = programs.clone();
             let go =
                 button(label, ButtonVariant::Danger).on_press(move |s: &mut State, tx: &mut Tx| {
                     s.edits.ask = None;
                     if quits {
-                        terminal::agree(None);
+                        terminal::agree(&shown);
                         tx.request_quit();
                     } else {
-                        s.terminals.agree();
+                        s.terminals.agree(&shown);
                         s.close_window(tx);
                     }
                 });
             let buttons = buttons.child(cancel().build(k)).child(go.build(k));
-            let message = format!("{does} ends what runs in terminals:\n{}", some(programs));
+            let message = format!(
+                "{does} ends what runs in terminals:\n{}",
+                some(&terminal::names(programs))
+            );
             ("Programs are running", message, buttons)
         }
         Ask::Replace(replace) => {
@@ -755,4 +949,123 @@ pub fn dialog(s: &State, k: &Kit) -> Vec<El> {
         .footer_fill(hex(BG))
         .build(k, &mut layer);
     layer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_recovery_protects_text_from_late_move_notices() {
+        let mut s = State::load("late-move".into(), None);
+        for p in ["a", "b"] {
+            s.edits.opened(p, "base");
+            s.edits.changed(p, format!("mine {p}"));
+            s.buffers.adopt(p, &s.edits);
+        }
+        s.follow_move("a", "b");
+        assert_eq!(s.edits.draft("a"), Some("mine a"));
+        assert_eq!(s.edits.draft("b"), Some("mine b"));
+        assert_eq!(s.buffers.open.len(), 2);
+    }
+
+    #[test]
+    fn draft_recovery_recognizes_exact_disk_text_without_rewriting() {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let root = std::env::temp_dir().join(format!("beak-draft-match-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut s = State::load("match".into(), None);
+        s.edits.root.clone_from(&root);
+        s.edits.opened("a", "initial");
+        let p = root.join("a");
+        for text in ["saved elsewhere", ""] {
+            s.edits.changed("a", text.into());
+            fs::write(&p, text).unwrap();
+            let inode = fs::metadata(&p).unwrap().ino();
+            s.save_all(&mut Tx::default());
+            assert!(s.edits.ask.is_none());
+            assert!(!s.edits.is_unsaved("a"));
+            assert_eq!(inode, fs::metadata(&p).unwrap().ino());
+        }
+        s.edits.changed("a", "new".into());
+        fs::write(&p, "not").unwrap();
+        s.save_all(&mut Tx::default());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(s.edits.ask, Some(Ask::Changed(..))));
+        assert_eq!(s.edits.draft("a"), Some("new"));
+    }
+
+    #[test]
+    fn draft_recovery_drops_discarded_text_from_deleted_file() {
+        let root =
+            std::env::temp_dir().join(format!("beak-discard-recovery-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut s = State::load("discard".into(), None);
+        s.edits.root.clone_from(&root);
+        std::fs::write(root.join("a"), "base").unwrap();
+        s.load_tab("a", false).unwrap();
+        s.buffers.open[0].set_text("edited");
+        s.edits.changed("a", "edited".into());
+        std::fs::remove_file(root.join("a")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        s.discard(&["a".into()], Then::Stay, &mut Tx::default());
+        assert_eq!(s.edits.text("a"), Some("base"));
+        assert!(!s.edits.is_unsaved("a"));
+        assert_eq!(s.buffers.open[0].text(), "base");
+    }
+
+    #[test]
+    fn opened_keeps_unsaved_text_and_takes_a_new_disk_text() {
+        let mut edits = Edits::default();
+        edits.opened("a", "base\r\n");
+        assert_eq!(edits.disk("a"), Some("base\r\n"));
+        edits.changed("a", "typed\r\n".to_owned());
+        edits.opened("a", "other\r\n");
+        assert_eq!(edits.draft("a"), Some("typed\r\n"));
+        assert_eq!(edits.disk("a"), Some("base\r\n"));
+
+        edits.changed("a", "base\r\n".to_owned());
+        assert!(!edits.is_unsaved("a"));
+        edits.opened("a", "other\r\n");
+        assert_eq!(edits.disk("a"), Some("other\r\n"));
+        assert_eq!(edits.text("a"), Some("other\r\n"));
+    }
+
+    #[test]
+    fn borrowed_changes_reuse_the_unsaved_text_and_report_becoming_clean() {
+        let mut edits = Edits::default();
+        edits.opened("a", "one\n");
+        assert!(!edits.changed_ref("a", "one two\n"));
+        assert_eq!(edits.draft("a"), Some("one two\n"));
+        assert!(!edits.changed_ref("a", "one two three\n"));
+        assert_eq!(edits.draft("a"), Some("one two three\n"));
+        assert_eq!(edits.disk("a"), Some("one\n"));
+        assert!(edits.changed_ref("a", "one\n"));
+        assert!(!edits.is_unsaved("a"));
+        assert_eq!(edits.text("a"), Some("one\n"));
+    }
+
+    #[test]
+    fn crlf_changes_reuse_the_draft_and_match_disk_lines() {
+        let mut edits = Edits::default();
+        edits.opened("a", "one\r\ntwo\r\n");
+        assert!(!edits.changed_lines("a", "one\ntwo\n", true));
+        assert!(!edits.is_unsaved("a"));
+
+        // Inline and terminal edits keep every line feed as CRLF.
+        assert!(!edits.changed_lines("a", "one\n!two\n", true));
+        assert_eq!(edits.draft("a"), Some("one\r\n!two\r\n"));
+        let held = edits.draft("a").unwrap().as_ptr();
+        assert!(!edits.changed_lines("a", "one\n?two\n", true));
+        assert_eq!(edits.draft("a").unwrap().as_ptr(), held);
+        assert!(!edits.changed_lines("a", "one\n?two\n\n", true));
+        assert_eq!(edits.draft("a"), Some("one\r\n?two\r\n\r\n"));
+
+        // Mixed input is stored with CRLF just like `file_text`, and undo back to disk clears it.
+        assert!(!edits.changed_lines("a", "x\ry\n", true));
+        assert_eq!(edits.draft("a"), Some("x\ry\r\n"));
+        assert!(edits.changed_lines("a", "one\ntwo\n", true));
+        assert!(!edits.is_unsaved("a"));
+        assert_eq!(edits.text("a"), Some("one\r\ntwo\r\n"));
+    }
 }

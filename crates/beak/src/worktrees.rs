@@ -82,7 +82,7 @@ impl State {
         let mut here = self.as_kept();
         let mut aside = std::mem::take(&mut here.aside);
         let compared = self.compared_with.clone();
-        self.change_folder(path, tx);
+        self.replace_folder(path, true, tx);
         if self.edits.root == here.root {
             // That one can't be opened, which was said.
             self.aside = aside;
@@ -164,6 +164,22 @@ mod tests {
         s.commit("start");
         let other = s.worktree("other");
         (s, other)
+    }
+
+    #[test]
+    fn a_worktree_that_leads_to_this_one_keeps_its_tabs() {
+        let (mut s, other) = scene("worktrees-same-root");
+        let main = s.root.clone();
+        s.open("a");
+        s.open("b");
+        s.run(|s, _| s.source.message.text = "half a mess".to_owned());
+        let away = other.clone();
+        s.run(move |s, tx| s.go_to_worktree(&away, false, tx));
+        s.run(move |s, tx| s.go_to_worktree(&main, false, tx));
+        let before = serde_json::to_value(s.rt.state.as_kept()).unwrap();
+        let same = s.root.join(".");
+        s.run(move |s, tx| s.change_worktree(&same, tx));
+        assert_eq!(serde_json::to_value(s.rt.state.as_kept()).unwrap(), before);
     }
 
     #[test]

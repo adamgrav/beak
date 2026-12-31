@@ -27,12 +27,16 @@ const PATIENCE: Duration = Duration::from_millis(500);
 /// Something Git is asked to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    Stage(Vec<String>),
+    /// Only conflicts with no approved markers need a second check.
+    Stage {
+        paths: Vec<String>,
+        check: Vec<String>,
+    },
     Unstage(Vec<String>),
     Discard {
         /// As they were shown.
         tracked: Vec<Change>,
-        untracked: Vec<String>,
+        untracked: Vec<repo::ChangeStamp>,
         /// The text of these that was not saved when it was asked whether to discard them.
         unsaved: Vec<(String, String)>,
     },
@@ -61,11 +65,11 @@ pub enum Op {
     /// Makes a branch and checks it out.
     Branch(String),
     /// Settles the conflict in a file with our version of all of it, or else theirs.
-    Take(String, bool),
+    Take(repo::ChangeStamp, bool),
     /// Finishes what Git is in the middle of.
     Continue(Doing),
     /// Goes back to how it was before that.
-    Abort(Doing),
+    Abort(Doing, Vec<repo::ChangeStamp>),
     /// Stages the files first, if any.
     Commit(String, Vec<String>),
     /// Gives the last commit this message, and what is staged as well, if it still is this one.
@@ -79,7 +83,7 @@ impl Op {
     /// What it is called while it is done, and whether it is up to Git, which can be stopped.
     pub fn doing(&self) -> (&'static str, bool) {
         match self {
-            Op::Stage(_) | Op::Index { staged: false, .. } => ("Staging\u{2026}", true),
+            Op::Stage { .. } | Op::Index { staged: false, .. } => ("Staging\u{2026}", true),
             Op::Unstage(_) | Op::Index { staged: true, .. } => ("Unstaging\u{2026}", true),
             Op::Discard { .. } => ("Discarding\u{2026}", true),
             Op::Commit(..) | Op::Amend(..) => ("Committing\u{2026}", true),
@@ -87,7 +91,7 @@ impl Op {
             Op::FastForward => ("Pulling\u{2026}", true),
             Op::Take(..) => ("Resolving\u{2026}", true),
             Op::Continue(_) => ("Continuing\u{2026}", true),
-            Op::Abort(_) => ("Aborting\u{2026}", true),
+            Op::Abort(..) => ("Aborting\u{2026}", true),
             Op::Rewrite { .. } => ("Discarding\u{2026}", false),
             Op::Trash(_) => ("Moving to the Trash\u{2026}", false),
             Op::Copy(..) => ("Copying\u{2026}", false),
@@ -98,7 +102,18 @@ impl Op {
 
     fn run(&self, root: &Path) -> Result<(), String> {
         let done = match self {
-            Op::Stage(paths) => repo::git::stage(root, paths),
+            Op::Stage { paths, check } => {
+                for path in check {
+                    if let Ok((text, _)) = repo::read(&root.join(path))
+                        && crate::conflicts::has_markers(&text)
+                    {
+                        return Err(format!(
+                            "{path} has conflict markers again. Check the file before staging it."
+                        ));
+                    }
+                }
+                repo::git::stage(root, paths)
+            }
             Op::Unstage(paths) => repo::git::unstage(root, paths),
             Op::Discard {
                 tracked, untracked, ..
@@ -115,9 +130,14 @@ impl Op {
             },
             Op::Switch(name, remote) => repo::git::switch(root, name, remote.as_deref()),
             Op::Branch(name) => repo::git::create_branch(root, name),
-            Op::Take(path, ours) => repo::merge::take(root, path, *ours),
+            Op::Take(expected, ours) => repo::merge::take(root, expected, *ours),
             Op::Continue(doing) => repo::merge::go_on(root, *doing),
-            Op::Abort(doing) => repo::merge::abort(root, *doing),
+            Op::Abort(doing, expected) => repo::snapshot(root, Compare::Stages).and_then(|fresh| {
+                if fresh.doing != Some(*doing) || fresh.stamps() != *expected {
+                    return Err(repo::changed_meanwhile());
+                }
+                repo::merge::abort(root, *doing)
+            }),
             Op::Trash(paths) => repo::git::trash(root, paths),
             Op::Copy(from, folder) => return entries::copy_all(root, from, folder),
             Op::FastForward => repo::git::fast_forward(root),
@@ -470,15 +490,30 @@ impl Desk {
     }
 
     fn fresh(&self) -> io::Result<Fresh> {
-        let listing = repo::list(&self.root, self.git)?;
-        self.ignored.replace(listing.ignored.clone());
-        let mut snapshot = repo::snapshot(&self.root, Compare::Stages)?;
-        source::sort(&mut snapshot.changes);
-        let log = if self.git {
-            repo::git::log(&self.root, COMMITS)?
+        let root = &self.root;
+        let (listing, mut snapshot, log) = if self.git {
+            // Keep the post-watch listing. Changes between window creation and watching
+            // aren't covered by either the first listing or filesystem notifications.
+            let stop = &self.stop;
+            std::thread::scope(|scope| {
+                let listing = scope.spawn(|| stop.watch(|| repo::list(root, true)));
+                let log = scope.spawn(|| stop.watch(|| repo::git::log(root, COMMITS)));
+                let snapshot = repo::snapshot(root, Compare::Stages);
+                Ok::<_, io::Error>((
+                    listing.join().expect("no panic")?,
+                    snapshot?,
+                    log.join().expect("no panic")?,
+                ))
+            })?
         } else {
-            Vec::new()
+            (
+                repo::list(root, false)?,
+                repo::snapshot(root, Compare::Stages)?,
+                Vec::new(),
+            )
         };
+        self.ignored.replace(listing.ignored.clone());
+        source::sort(&mut snapshot.changes);
         Ok(Fresh {
             diffs: diffs(&snapshot.changes),
             snapshot,
@@ -620,7 +655,10 @@ mod tests {
         assert!(until(&ignored));
         std::fs::write(dir.join("out"), "y\n").unwrap();
         assert!(until(&|a| matches!(a, Answer::Touched)));
-        worker.run(Op::Stage(vec!["new".into()]));
+        worker.run(Op::Stage {
+            paths: vec!["new".into()],
+            check: vec![],
+        });
         assert!(until(&has("new", true)));
         assert!(until(&|a| matches!(a, Answer::Done(_, Ok(())))));
         worker.run(Op::Commit(String::new(), Vec::new()));

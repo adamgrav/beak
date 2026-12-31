@@ -3,7 +3,7 @@ use rune::{Cursor, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::Kit;
 
 use crate::buffers::{As, Buffer};
-use crate::markdown::{headings, is_markdown};
+use crate::markdown::is_markdown;
 use crate::source::action;
 use crate::theme::{BG, MUTED, SEPARATOR, TEXT, hex};
 use crate::{State, icons, live, settings};
@@ -53,7 +53,7 @@ pub fn view(s: &State, b: &Buffer, width: f32, k: &Kit) -> Option<El> {
     if !s.outline || width < LEAST_W || !is_markdown(&b.path) {
         return None;
     }
-    let all = headings(&b.edit.text);
+    let all = b.live.outline(&b.edit.text);
     let least = all.iter().map(|h| h.level).min().unwrap_or(1);
     // The one that the caret is under.
     let on = all.iter().rposition(|h| h.at <= b.edit.focus);
@@ -102,4 +102,19 @@ pub fn view(s: &State, b: &Buffer, width: f32, k: &Kit) -> Option<El> {
             .children(none)
             .children(rows),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn headings_follow_the_text_while_older_rows_are_still_visible() {
+        let cached = live::Cache::default();
+        let a = cached.outline("# One\n## Two\n");
+        assert!(std::rc::Rc::ptr_eq(&a, &cached.outline("# One\n## Two\n")));
+        let b = cached.outline("# One\n## Edited\n");
+        assert_eq!(a[1].title, "Two");
+        assert_eq!(b[1].title, "Edited");
+        assert!(cached.outline("").is_empty());
+    }
 }

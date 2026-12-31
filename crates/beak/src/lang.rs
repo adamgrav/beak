@@ -132,7 +132,7 @@ struct Line {
 
 /// The colours of line `n` of `text`, counted from 1, if it reads `line`.
 fn of_line(lines: &[Line], text: &str, n: u32, line: &str) -> Option<Vec<Highlight>> {
-    let found = lines.get(n as usize - 1)?;
+    let found = lines.get(n.checked_sub(1)? as usize)?;
     let same = text[found.start..].starts_with(line);
     same.then(|| {
         let within = found.colors.iter().filter(|h| h.0.end <= line.len());
@@ -161,12 +161,18 @@ fn lines(lang: &'static str, text: &str) -> Vec<Line> {
     let mut session = SyntaxSession::new(Some(lang), text);
     session.flush();
     let mut colors = Vec::new();
+    // In a live Rune session line_byte_offset(i) sums all i preceding lengths.
+    // Walk the original UTF-8 once. Rune treats CRLF as one ending and also
+    // accepts lone CR, including a final empty line after a terminator.
+    let breaks = text.match_indices(['\r', '\n']).filter_map(|(i, end)| {
+        (end != "\r" || text.as_bytes().get(i + 1) != Some(&b'\n')).then_some(i + 1)
+    });
+    let mut starts = std::iter::once(0).chain(breaks);
     (0..session.line_count())
         .map(|i| {
-            colors.clear();
             session.line_highlights_into(i, &mut colors);
             Line {
-                start: session.line_byte_offset(i).unwrap_or(text.len()),
+                start: starts.next().unwrap_or(text.len()),
                 colors: colors.as_slice().into(),
             }
         })
@@ -264,6 +270,36 @@ mod tests {
         for name in names.into_iter().chain(more).chain(rest).chain(programs) {
             let found = SyntaxSession::new(Some(name), "").lang_name();
             assert_ne!(found, "auto", "{name}");
+        }
+    }
+
+    #[test]
+    fn diff_offsets_and_highlights_match_rune_through_mixed_endings() {
+        for lang in ["rust", "markdown", "toml", "python"] {
+            for text in [
+                "",
+                "\r",
+                "\n",
+                "\r\n",
+                "a\r\n\r\n\r",
+                "a\rβ\n🪶\r\n\nend",
+                "/* wide\r\nλ */\nlet x = 1;\r// fin\r",
+                "\u{feff}title\n\n☃\r\n",
+                "\r\r\n\n\r\r🗺️\u{2028}a\u{2029}\0\n",
+            ] {
+                let mut reference = SyntaxSession::new(Some(lang), text);
+                reference.flush();
+                let actual = lines(lang, text);
+                assert_eq!(actual.len(), reference.line_count());
+                let mut expected = Vec::new();
+                for (i, line) in actual.iter().enumerate() {
+                    let start = reference.line_byte_offset(i).unwrap_or(text.len());
+                    assert_eq!(line.start, start, "{lang} {text:?} row {i}");
+                    reference.line_highlights_into(i, &mut expected);
+                    assert_eq!(line.colors.as_ref(), expected, "{lang} {text:?} row {i}");
+                }
+                assert!(of_line(&actual, text, 0, "").is_none());
+            }
         }
     }
 

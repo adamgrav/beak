@@ -38,6 +38,8 @@ pub struct Changes {
     locked: bool,
     /// What each file held when the open question was asked.
     seen: Texts,
+    /// The exact version approved in each queued discard, in worker order.
+    agreed: VecDeque<Texts>,
     /// The blocks that are to be staged or unstaged.
     asked: VecDeque<Swap>,
     /// The path and both texts of each change that is marked as reviewed.
@@ -185,7 +187,7 @@ impl Changes {
                     disk_then.insert(path.clone(), to.clone());
                 }
             }
-            Some(Op::Stage(paths)) => {
+            Some(Op::Stage { paths, .. }) => {
                 done = !self.locked;
                 for path in paths.iter().filter(|_| done) {
                     match disk.get(path) {
@@ -206,7 +208,8 @@ impl Changes {
             }) => {
                 // What nobody was asked about must not get lost.
                 let paths: Vec<_> = tracked.iter().map(|c| &c.path).collect();
-                let same = |p: &&String| disk.get(*p) == self.seen.get(*p);
+                let seen = self.agreed.pop_front().expect("the discard was confirmed");
+                let same = |p: &&String| disk.get(*p) == seen.get(*p);
                 done = !self.locked && paths.iter().all(same);
                 for path in paths.into_iter().filter(|_| done) {
                     disk_then.insert(path.clone(), index[path].clone());
@@ -368,6 +371,7 @@ impl Model for Changes {
             typed: [const { None }; 3],
             locked: false,
             seen: Texts::new(),
+            agreed: VecDeque::new(),
             asked: VecDeque::new(),
             marked: BTreeSet::new(),
         };
@@ -503,7 +507,7 @@ impl Model for Changes {
             Step::DiscardFile(n) => {
                 let c = &self.rt.state.snapshot.changes[n];
                 let path = c.path.clone();
-                self.seen.remove(&path);
+                self.seen.clear();
                 if c.status != Status::Deleted {
                     self.seen.insert(path.clone(), c.new.clone());
                 }
@@ -624,6 +628,14 @@ impl Model for Changes {
                     disk.get(name).map(String::as_str) == self.rt.state.edits.disk(name)
                 };
                 let same: Vec<bool> = about.iter().map(same).collect();
+                if matches!(button, Button::Lose)
+                    && matches!(
+                        self.rt.state.edits.ask,
+                        Some(Ask::Discard(Op::Discard { .. }))
+                    )
+                {
+                    self.agreed.push_back(std::mem::take(&mut self.seen));
+                }
                 button.press(&mut self.rt)?;
                 match button {
                     Button::Overwrite | Button::Save => {

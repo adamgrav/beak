@@ -50,7 +50,7 @@ pub enum Phase {
     Loading(u64),
     Ready,
     /// Programs that run in terminals would end.
-    Busy(Vec<String>),
+    Busy(Vec<terminal::Job>),
     /// All windows are asked whether they can close.
     Restarting,
     /// The new version has to be installed by hand, for this reason.
@@ -64,7 +64,7 @@ enum Event {
     Is(Phase),
     Found(String, Arc<MacPlatform>),
     /// Whether every window can close.
-    Decided(bool),
+    Decided(bool, Vec<terminal::Job>),
 }
 
 #[derive(Default)]
@@ -418,16 +418,18 @@ impl State {
             return;
         }
         self.pill.open = true;
-        let running = terminal::running();
-        if running.is_empty() {
-            self.restart_anyway();
-        } else {
-            set(Phase::Busy(running));
-        }
+        self.restart_anyway();
     }
 
     pub fn restart_anyway(&mut self) {
-        if !matches!(now(), Phase::Ready | Phase::Busy(_)) {
+        let shown = match now() {
+            Phase::Ready => Vec::new(),
+            Phase::Busy(jobs) => jobs,
+            _ => return,
+        };
+        let running = terminal::running();
+        if running.iter().any(|j| !shown.contains(j)) {
+            set(Phase::Busy(running));
             return;
         }
         let (Some(waker), Some(handle)) = (self.waker.clone(), self.handle.get()) else {
@@ -435,11 +437,11 @@ impl State {
             return;
         };
         set(Phase::Restarting);
-        terminal::agree(None);
+        terminal::agree(&running);
         let teller = teller(waker);
         // Any window may still ask about something, and be told not to go on.
         handle.request_quit_then(QuitReason::Update, move |yes| {
-            teller.tell(Event::Decided(yes));
+            teller.tell(Event::Decided(yes, running));
         });
     }
 
@@ -470,8 +472,17 @@ impl State {
                     });
                     set(Phase::Available);
                 }
-                Event::Decided(false) => set(Phase::Ready),
-                Event::Decided(true) => self.replace_app(tx),
+                Event::Decided(false, _) => set(Phase::Ready),
+                Event::Decided(true, shown) => {
+                    // A file or a Git operation may have delayed the restart.
+                    let running = terminal::running();
+                    if running.iter().any(|j| !shown.contains(j)) {
+                        set(Phase::Busy(running));
+                        self.pill.open = true;
+                    } else {
+                        self.replace_app(tx);
+                    }
+                }
             }
         }
         let changes = UPDATES.with_borrow(|u| u.changes);

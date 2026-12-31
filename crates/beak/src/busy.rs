@@ -135,10 +135,37 @@ mod tests {
     }
 
     #[test]
+    fn finishing_git_asks_about_text_typed_while_waiting_to_close() {
+        let mut scene = Scene::new("while-closing");
+        scene.write("a", "initial\n");
+        scene.run(|s, tx| {
+            s.open("a", None, true, tx);
+            s.run(Op::Stage {
+                paths: vec!["a".to_owned()],
+                check: vec![],
+            });
+            s.give_up(Then::CloseWindow, tx);
+            assert!(s.leaving.is_some());
+            s.buffers.current_mut().unwrap().edit.insert("later ");
+            s.typed();
+        });
+        scene.work();
+        assert_eq!(scene.rt.state.edits.draft("a"), Some("later initial\n"));
+        assert!(
+            matches!(scene.asks(), Some(Ask::Unsaved(paths, Then::CloseWindow)) if paths == &["a"])
+        );
+    }
+
+    #[test]
     fn quitting_waits_for_git_until_that_is_stopped() {
         let mut s = Scene::new("busy");
         s.write("a", "a\n");
-        s.run(|s, _| s.run(Op::Stage(vec!["a".to_owned()])));
+        s.run(|s, _| {
+            s.run(Op::Stage {
+                paths: vec!["a".to_owned()],
+                check: vec![],
+            })
+        });
         assert_eq!(s.quit(), QuitResponse::Defer);
         assert!(s.asks().is_none() && !s.shows("Stop"));
 
@@ -164,9 +191,11 @@ mod tests {
         s.run(|s, tx| s.new_terminal(tx));
         s.until(|s| s.terminals.any());
         s.rt.state.type_in_terminal("sleep 60\r");
-        s.until(|s| s.terminals.to_end() == ["sleep"]);
+        s.until(|s| crate::terminal::names(&s.terminals.to_end()) == ["sleep"]);
         assert_eq!(s.quit(), QuitResponse::Defer);
-        assert!(matches!(s.asks(), Some(Ask::Ends(all, _)) if *all == ["sleep"]));
+        assert!(
+            matches!(s.asks(), Some(Ask::Ends(all, _)) if crate::terminal::names(all) == ["sleep"])
+        );
         s.press(Button::Cancel);
         assert_eq!(s.quit(), QuitResponse::Defer);
         s.press(Button::QuitAnyway);

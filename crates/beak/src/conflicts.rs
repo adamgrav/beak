@@ -199,16 +199,20 @@ impl State {
 
     /// Saves the file at `path`, and tells Git that its conflicts are settled.
     fn mark_resolved(&mut self, path: &str, tx: &mut Tx) {
-        let then = Then::Run(Op::Stage(vec![path.to_owned()]));
+        let then = Then::Run(Op::Stage {
+            paths: vec![path.to_owned()],
+            check: vec![path.to_owned()],
+        });
         self.save(vec![path.to_owned()], false, then, tx);
     }
 
     /// Asks which side's version of the whole file at `path` to take.
     pub fn choose_version(&mut self, path: &str) {
         let mut changes = self.snapshot.changes.iter();
-        let sides = changes.find(|c| c.path == path && !c.staged);
-        if let Some(sides) = sides.and_then(|c| c.sides) {
-            self.edits.ask = Some(Ask::Version(path.to_owned(), sides));
+        if let Some(c) = changes.find(|c| c.path == path && !c.staged)
+            && let Some(sides) = c.sides
+        {
+            self.edits.ask = Some(Ask::Version(c.stamp(), sides));
         }
     }
 
@@ -348,7 +352,9 @@ pub fn banner(s: &State, k: &Kit) -> Option<El> {
     });
     let abort = link("abort", format!("Abort {name}"), k)
         .role("button")
-        .on_press(move |s: &mut State, _: &mut Tx| s.edits.ask = Some(Ask::Abort(doing)));
+        .on_press(move |s: &mut State, _: &mut Tx| {
+            s.edits.ask = Some(Ask::Abort(doing, s.snapshot.stamps()))
+        });
     Some(
         col()
             .key("doing")
@@ -472,7 +478,9 @@ mod tests {
     fn asks_before_it_stages_markers() {
         let mut s = merging("markers");
         s.run(|s, _| s.stage(false, ""));
-        assert!(matches!(&s.rt.state.edits.ask, Some(Ask::Markers(marked, _)) if *marked == ["a"]));
+        assert!(
+            matches!(&s.rt.state.edits.ask, Some(Ask::Markers { marked, .. }) if *marked == ["a"])
+        );
         s.press(Button::StageOthers);
         s.work();
         assert_eq!(
@@ -485,6 +493,21 @@ mod tests {
         s.press(Button::StageAnyway);
         s.work();
         assert_eq!(s.git(&["ls-files", "-u"]), "");
+    }
+
+    #[test]
+    fn refuses_markers_saved_while_staging_was_queued() {
+        let mut scene = merging("markers-queued");
+        let text = scene.text("a");
+        scene.write("a", "settled\n");
+        scene.run(|s, _| s.stage(false, ""));
+        assert!(scene.rt.state.edits.ask.is_none());
+        scene.write("a", &text);
+        scene.work();
+        assert!(!scene.git(&["ls-files", "-u", "--", "a"]).is_empty());
+        assert_eq!(scene.git(&["show", ":b"]), "b\n");
+        assert_eq!(scene.text("a"), text);
+        assert!(matches!(scene.rt.state.edits.ask, Some(Ask::Notice(..))));
     }
 
     #[test]

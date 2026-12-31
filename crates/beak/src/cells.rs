@@ -68,18 +68,28 @@ fn table_in(text: &str, block: &Range<usize>) -> Option<Table> {
     Table::parse(text.get(block.clone())?)
 }
 
-/// The source of a cell by itself, which is not to be read as a list or a heading.
-fn alone(cell: &str) -> String {
+/// Whether a cell would be read as a list or a heading by itself.
+fn block_mark(cell: &str) -> bool {
     let first = cell.split(' ').next().unwrap_or_default();
     let number = first.trim_end_matches(['.', ')']);
     let numbered = number != first && number.bytes().all(|b| b.is_ascii_digit());
-    let block = numbered
+    numbered
         || matches!(first, "-" | "*" | "+")
         || ["#", ">", "```", "~~~", "---", "***", "___", "==="]
             .iter()
-            .any(|s| cell.starts_with(s));
-    let mark = if block { "\u{200b}" } else { "" };
-    format!("{mark}{cell}")
+            .any(|s| cell.starts_with(s))
+}
+
+/// The source of a cell by itself, with the links by name, in one string.
+fn cell_source(cell: &str, names: &str) -> String {
+    let mut source = String::with_capacity(cell.len() + 5 + names.len());
+    if block_mark(cell) {
+        source.push('\u{200b}');
+    }
+    source.push_str(cell);
+    source.push_str("\n\n");
+    source.push_str(names);
+    source
 }
 
 pub struct Shown<'a> {
@@ -97,6 +107,17 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
     let editing = editing.filter(|c| c.holds(&b.edit.text));
     let (rows, columns) = (table.rows(), table.columns());
     let free = b.locked.is_none();
+    let body_font = TextStyle {
+        size: 14.0,
+        line_height: 23.0,
+        weight: 400.0,
+        ..k.ty.ui
+    };
+    let header_font = TextStyle {
+        weight: 600.0,
+        ..body_font
+    };
+    let header_style = markdown::style(k).body_font(header_font);
     let mut grid = col()
         .key("grid")
         .role("table")
@@ -108,23 +129,19 @@ pub fn view(s: &State, b: &Buffer, shown: &Shown, k: &Kit) -> Option<El> {
             let active = editing.filter(|e| (e.row, e.col) == (r, c));
             let key = format!("{}-{r}-{c}", shown.key);
             let source = table.cell(r, c);
-            let font = TextStyle {
-                size: 14.0,
-                line_height: 23.0,
-                weight: if r == 0 { 600.0 } else { 400.0 },
-                ..k.ty.ui
-            };
+            let font = if r == 0 { header_font } else { body_font };
             let inside = match active {
                 Some(e) => field(b.id, e, s.caret.blinks(), font, table.align(c), k),
                 None if source.is_empty() => row().h(font.line_height),
                 None => {
-                    let source = format!("{}\n\n{}", alone(&source), shown.names);
-                    let style = markdown::style(k).body_font(font);
-                    col().min_w(0.0).shrink().child(
-                        markdown::reader(s, &b.path, &source, k)
-                            .style(style)
-                            .build(k),
-                    )
+                    let source = cell_source(&source, shown.names);
+                    let reads = markdown::reader(s, &b.path, &source, k);
+                    let reads = if r == 0 {
+                        reads.style(header_style.clone())
+                    } else {
+                        reads
+                    };
+                    col().min_w(0.0).shrink().child(reads.build(k))
                 }
             };
             let sides = [
@@ -615,4 +632,19 @@ fn put(edit: &mut TextEdit, range: Range<usize>, new: &str) {
     edit.set_selection(range.start + gone.start, range.start + gone.end);
     edit.insert(&with);
     edit.set_caret(range.start);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_source_separates_lists_and_headings() {
+        assert_eq!(
+            cell_source("- item", "[a]: /x"),
+            "\u{200b}- item\n\n[a]: /x"
+        );
+        assert_eq!(cell_source("1. one", ""), "\u{200b}1. one\n\n");
+        assert_eq!(cell_source("plain", ""), "plain\n\n");
+    }
 }

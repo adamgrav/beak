@@ -110,9 +110,21 @@ pub fn recase(root: &Path, old: &str, new: &str) -> io::Result<()> {
 }
 
 /// Puts back what is staged, or else committed, in place of `tracked` files, and moves
-/// `untracked` ones to the Trash. Does nothing if one of `tracked` is no longer as it was read,
-/// as what is new in it would be lost unseen.
-pub fn discard(root: &Path, tracked: &[Change], untracked: &[String]) -> io::Result<()> {
+/// `untracked` ones to the Trash. Check both groups before modifying either.
+pub fn discard(
+    root: &Path,
+    tracked: &[Change],
+    untracked: &[crate::ChangeStamp],
+) -> io::Result<()> {
+    crate::check_paths(root, untracked)?;
+    // Binary changes without a preview don't retain their bytes. Check
+    // both sides again, together, before replacing anything.
+    let binary: Vec<_> = tracked
+        .iter()
+        .filter(|c| c.binary && c.pictures[1].is_none())
+        .map(Change::stamp)
+        .collect();
+    crate::check_paths(root, &binary)?;
     for change in tracked {
         if !crate::is_still(root, change)? {
             return Err(io::Error::other(format!(
@@ -123,7 +135,8 @@ pub fn discard(root: &Path, tracked: &[Change], untracked: &[String]) -> io::Res
     }
     let paths: Vec<_> = tracked.iter().map(|c| c.path.clone()).collect();
     run_on(root, &["restore", "--worktree"], &paths)?;
-    trash(root, untracked)
+    let files: Vec<_> = untracked.iter().map(|c| c.path.clone()).collect();
+    trash(root, &files)
 }
 
 /// Moves files and folders to the Trash.
@@ -699,6 +712,26 @@ mod tests {
     }
 
     #[test]
+    fn tree_order_does_not_invalidate_discard_or_abort() {
+        let dir = std::env::temp_dir().join(format!("repo-change-order-{}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        git_run(&dir, &["init", "-q", "-b", "trunk"]);
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "b\n").unwrap();
+        let mut before = snapshot(&dir, Compare::Stages).unwrap();
+        let expected = before.stamps();
+        assert_eq!(expected.len(), 2);
+        before.changes.reverse();
+        let shown: Vec<_> = before.changes.iter().map(Change::stamp).collect();
+        crate::check_paths(&dir, &shown).unwrap();
+        assert_eq!(before.stamps(), expected);
+        fs::write(dir.join("src/b.txt"), "later\n").unwrap();
+        assert!(crate::check_paths(&dir, &shown).is_err());
+        assert_ne!(snapshot(&dir, Compare::Stages).unwrap().stamps(), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn stages_commits_and_discards() {
         let dir = std::env::temp_dir().join(format!("repo-git-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -772,8 +805,34 @@ mod tests {
             ]
         );
         let before = unstaged(&dir);
+        let expected: Vec<_> = snapshot(&dir, Compare::Stages)
+            .unwrap()
+            .changes
+            .iter()
+            .filter(|c| c.status == Status::Untracked)
+            .map(Change::stamp)
+            .collect();
+        assert_eq!(expected.len(), 1);
+        crate::check_paths(&dir, &expected).unwrap();
+        write("a 1", "later\n");
+        assert!(crate::check_paths(&dir, &expected).is_err());
+        write("a 1", "other\n");
+        stage(&dir, &paths(&["a 1"])).unwrap();
+        assert!(crate::check_paths(&dir, &expected).is_err());
+        unstage(&dir, &paths(&["a 1"])).unwrap();
         write("a [1]", "four\n");
         assert!(discard(&dir, &before, &[]).is_err());
+        write("a [1]", "");
+        let empty = unstaged(&dir);
+        fs::remove_file(dir.join("a [1]")).unwrap();
+        assert!(discard(&dir, &empty, &[]).is_err());
+        assert!(!dir.join("a [1]").exists());
+        write("a [1]", "\0one");
+        let binary = unstaged(&dir);
+        assert!(binary[0].binary);
+        write("a [1]", "\0two");
+        assert!(discard(&dir, &binary, &[]).is_err());
+        assert_eq!(fs::read(dir.join("a [1]")).unwrap(), b"\0two");
         discard(&dir, &unstaged(&dir), &[]).unwrap();
         assert_eq!(fs::read_to_string(dir.join("a [1]")).unwrap(), "two\n");
         commit(&dir, "Second").unwrap();

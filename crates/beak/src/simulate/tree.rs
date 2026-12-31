@@ -636,6 +636,28 @@ fn a_file_that_takes_the_place_of_a_deleted_one_takes_its_tab() {
 }
 
 #[test]
+fn saving_a_deleted_draft_lists_it_before_the_next_scan() {
+    let mut t = Tree::start();
+    let i = t.disk().keys().position(|p| p == "d/b.txt").unwrap();
+    t.step(Step::Read).unwrap();
+    t.step(Step::Open(i)).unwrap();
+    t.step(Step::Type).unwrap();
+    let expected = shown(&t.rt.state);
+    t.step(Step::Removed(i)).unwrap();
+    t.step(Step::Read).unwrap();
+    assert!(!t.rt.state.explorer.contains("d/b.txt"));
+    t.step(Step::Save).unwrap();
+    assert!(!t.root.join("d/b.txt").exists());
+    t.step(Step::Press(Button::Overwrite)).unwrap();
+    assert_eq!(
+        fs::read_to_string(t.root.join("d/b.txt")).unwrap(),
+        expected
+    );
+    assert!(t.rt.state.explorer.contains("d/b.txt"));
+    t.verify().unwrap();
+}
+
+#[test]
 fn unsaved_text_of_a_deleted_file_keeps_its_place() {
     for coming in [None, Some("X")] {
         let (t, open) = takes_the_place(Some("Y"), coming);

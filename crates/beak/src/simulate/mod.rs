@@ -325,12 +325,14 @@ fn asked(s: &State) -> Option<(Vec<String>, Vec<Button>)> {
         Ask::Ends(_, Then::Quit) => (Vec::new(), vec![Button::QuitAnyway, Button::Cancel]),
         Ask::Ends(..) => (Vec::new(), vec![Button::CloseAnyway, Button::Cancel]),
         Ask::Busy(_) => (Vec::new(), vec![Button::StopIt, Button::Cancel]),
-        Ask::Markers(marked, all) => {
+        Ask::Markers {
+            marked, paths: all, ..
+        } => {
             let others = (marked.len() < all.len()).then_some(Button::StageOthers);
             let buttons = [Button::StageAnyway, Button::Cancel].into_iter();
             (Vec::new(), buttons.chain(others).collect())
         }
-        Ask::Abort(_) => (Vec::new(), vec![Button::Abort, Button::Cancel]),
+        Ask::Abort(..) => (Vec::new(), vec![Button::Abort, Button::Cancel]),
         Ask::Version(_, sides) => {
             let choices = match sides {
                 [true, true] => vec![Button::KeepOurs, Button::KeepTheirs, Button::Cancel],

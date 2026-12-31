@@ -4,7 +4,7 @@ mod links;
 mod screen;
 mod session;
 
-pub use session::{agree, running, to_end, users_shell};
+pub use session::{Job, agree, names, running, to_end, users_shell};
 
 use std::path::Path;
 
@@ -138,7 +138,7 @@ impl Terminals {
             }
             // Without that, each line would be sent off by itself.
             let whole = s.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-            whole && !session::running_in(&[s.shell]).is_empty()
+            whole && session::has_recipient(s.shell)
         })
     }
 
@@ -147,19 +147,19 @@ impl Terminals {
     }
 
     /// The programs in them that would end with the window, unless the user agreed to that.
-    pub fn to_end(&self) -> Vec<String> {
+    pub fn to_end(&self) -> Vec<Job> {
         #[cfg(test)]
         if !self.pretended.is_empty() {
-            return self.pretended.clone();
+            return self.pretended.iter().map(|n| Job::example(n)).collect();
         }
         session::to_end(Some(&self.shells()))
     }
 
     /// Notes that the user agreed to end them.
-    pub fn agree(&mut self) {
+    pub fn agree(&mut self, jobs: &[Job]) {
         #[cfg(test)]
         self.pretended.clear();
-        session::agree(Some(&self.shells()));
+        session::agree(jobs);
     }
 
     /// The height of the panel in a window that has room for `height`.
@@ -855,17 +855,60 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_warning_only_covers_the_jobs_that_were_shown() {
+        use crate::update::{self, Phase};
+
+        let mut s = Scene::terminal("restart-jobs");
+        s.rt.state.type_in_terminal("sleep 60\r");
+        s.until(|s| super::names(&s.terminals.to_end()) == ["sleep"]);
+        update::pretend(Phase::Ready);
+        s.rt.state.restart_updated();
+        let first = update::now();
+        assert_eq!(first, Phase::Busy(running()));
+        s.rt.state.type_in_terminal("\x03");
+        s.until(|_| running().is_empty());
+        s.rt.state.type_in_terminal("sleep 60\r");
+        s.until(|s| super::names(&s.terminals.to_end()) == ["sleep"]);
+        s.rt.state.restart_anyway();
+        assert_eq!(update::now(), Phase::Busy(running()));
+        assert_ne!(update::now(), first);
+        update::pretend(Phase::Idle);
+    }
+
+    #[test]
+    fn a_shell_started_inside_the_terminal_cannot_receive_review_notes() {
+        let mut s = Scene::terminal("nested-shell");
+        s.rt.state.type_in_terminal(
+            "/usr/bin/env -i HOME=/ PATH=/usr/bin:/bin ENV=/dev/null /bin/sh -i\r",
+        );
+        s.command("printf '\\033[?2004h'; echo nest''ready", "nestready");
+        let t = &s.rt.state.terminals;
+        assert_eq!(t.to_end().len(), 1);
+        assert!(
+            t.current()
+                .unwrap()
+                .term
+                .lock()
+                .mode()
+                .contains(TermMode::BRACKETED_PASTE)
+        );
+        assert_eq!(t.taker(|_| false), None);
+        s.rt.state.type_in_terminal("exit\r");
+        s.until(|s| s.terminals.to_end().is_empty());
+    }
+
+    #[test]
     fn hands_text_only_to_programs_that_take_it_whole() {
         let mut s = Scene::terminal("hands");
         s.run(|s, tx| assert!(!s.hand_to_program("rm\n", tx)));
         // This one runs, but would take each line by itself.
         s.rt.state.type_in_terminal("cat -v\r");
-        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.until(|s| super::names(&s.terminals.to_end()) == ["cat"]);
         s.run(|s, tx| assert!(!s.hand_to_program("rm\n", tx)));
         s.rt.state.type_in_terminal("\x03");
         s.until(|s| s.terminals.to_end().is_empty());
         s.command("printf '\\033[?2004h'; echo rea''dy; cat -v", "ready");
-        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.until(|s| super::names(&s.terminals.to_end()) == ["cat"]);
         s.run(|s, tx| s.hide_terminal(tx));
         s.run(|s, tx| assert!(s.hand_to_program("one\ntwo", tx)));
         assert!(s.rt.state.terminals.open);
@@ -892,7 +935,7 @@ mod tests {
         assert!(s.shows("Send 1 Note"), "it is still to be sent");
 
         s.command("printf '\\033[?2004h'; echo rea''dy; cat -v", "ready");
-        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.until(|s| super::names(&s.terminals.to_end()) == ["cat"]);
         s.run(State::send_notes);
         s.until(|s| s.terminals.current().unwrap().text().contains("Say more"));
         assert!(s.screen().contains("1. a.txt:2"));
@@ -909,13 +952,17 @@ mod tests {
             "printf '\\033[?2004h'; echo a.txt:2 rea''dy; cat -v",
             "ready",
         );
-        s.until(|s| s.terminals.to_end() == ["cat"]);
+        s.until(|s| super::names(&s.terminals.to_end()) == ["cat"]);
         let (at, root) = (s.place("a.txt:2"), s.root.clone());
 
         let there = other.clone();
         s.run(move |s, tx| s.go_to_worktree(&there, false, tx));
         assert_eq!(s.rt.state.edits.root, other);
-        assert_eq!(s.rt.state.terminals.to_end(), ["cat"], "it goes on");
+        assert_eq!(
+            super::names(&s.rt.state.terminals.to_end()),
+            ["cat"],
+            "it goes on"
+        );
         let name = root.file_name().unwrap().to_str().unwrap().to_owned();
         assert!(s.shows(&format!("sh \u{2014} {name}")));
         // It would look for the files in its own folder.

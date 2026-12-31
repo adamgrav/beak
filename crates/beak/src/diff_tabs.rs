@@ -54,6 +54,14 @@ impl View {
         }
     }
 
+    /// Whether `self` and `other` are the same view of the diff.
+    fn same(&self, other: &View) -> bool {
+        fn id(v: &View) -> Option<&str> {
+            v.commit.as_ref().map(|c| c.about.id.as_str())
+        }
+        self.file == other.file && id(self) == id(other)
+    }
+
     /// The path of its tab.
     pub fn key(&self) -> String {
         let of = match (&self.commit, &self.file) {
@@ -148,13 +156,13 @@ impl State {
     fn has_text(&self, b: &Buffer, path: &str) -> bool {
         let changed = || {
             let mut changes = self.snapshot.changes.iter();
-            changes.any(|c| !c.staged && c.path == path)
+            changes.any(|c| crate::edit::holds_text(c) && c.path == path)
         };
         match &b.diff {
             None => b.path == path,
             Some(View { commit: None, file }) => {
                 let is = |(staged, p): &(bool, String)| !staged && p == path;
-                file.as_ref().is_none_or(is) && changed()
+                file.as_ref().is_none_or(is) && (changed() || self.edits.waiting_for_diff(path))
             }
             Some(_) => false,
         }
@@ -169,6 +177,20 @@ impl State {
     /// Whether the tab `b` has text that is not saved.
     pub fn is_dirty(&self, b: &Buffer) -> bool {
         self.edits.unsaved().any(|path| self.has_text(b, path))
+    }
+
+    /// A preview of a deleted or unreadable file can gain the draft from a
+    /// regular tab when a scan makes the working file editable.
+    pub fn keep_dirty_previews(&mut self) {
+        let dirty = |p: &Buffers| p.open.iter().position(|b| b.preview && self.is_dirty(b));
+        let active = dirty(&self.buffers);
+        let other = self.beside.as_ref().and_then(dirty);
+        if let Some(i) = active {
+            self.buffers.open[i].preview = false;
+        }
+        if let (Some(p), Some(i)) = (&mut self.beside, other) {
+            p.open[i].preview = false;
+        }
     }
 
     /// The unsaved files that no tab would have any more without these of the side in use.
@@ -215,7 +237,9 @@ impl State {
     /// Goes to a change: in the page with all of them if that is in front, or else in a tab of its
     /// own.
     pub fn show_diff(&mut self, view: View, keep: bool, tx: &mut Tx) {
-        let of = |v: &View| v.commit.as_ref().map(|c| c.about.id.clone());
+        fn of(v: &View) -> Option<&str> {
+            v.commit.as_ref().map(|c| c.about.id.as_str())
+        }
         let front = self.front_diff().and_then(|b| b.diff.as_ref());
         let on_page = front.is_some_and(|f| f.file.is_none() && of(f) == of(&view));
         if let (true, false, Some((staged, path))) = (on_page, keep, &view.file) {
@@ -258,7 +282,7 @@ impl State {
         let comes = self.facing != Some(id);
         // A long page is not made again for each letter that is typed beside it.
         let typed = self.retyped && (view.file.is_some() || self.in_diff());
-        if self.view.as_ref().is_none_or(|v| v.key() != view.key()) {
+        if self.view.as_ref().is_none_or(|v| !v.same(&view)) {
             self.diff.stop_edit();
             self.view = Some(view);
             self.fill_diff();
@@ -275,8 +299,8 @@ impl State {
         let Some(b) = self.buffer_mut(id) else {
             return;
         };
-        let (was_open, y) = (std::mem::replace(&mut b.placed, true), b.scroll.get());
-        tx.scroll_to_instant(VIEWPORT, 0.0, y);
+        let was_open = std::mem::replace(&mut b.placed, true);
+        tx.scroll_to_instant(VIEWPORT, b.scroll_x.get(), b.scroll.get());
         if !was_open && self.one_file() {
             self.go_to_change(0, tx);
         }
@@ -294,7 +318,7 @@ impl State {
 
     /// The row in which each change of the only file starts.
     fn change_rows(&self) -> Rc<Vec<usize>> {
-        if !self.one_file() {
+        if !self.one_file() || self.blocks.first().is_none_or(Vec::is_empty) {
             return Rc::default();
         }
         let rev = self.diff.rev();
@@ -302,6 +326,9 @@ impl State {
         if known.0 != rev {
             let (mut rows, mut last) = (Vec::new(), None);
             for meta in (0..self.diff.row_count()).filter_map(|i| self.diff.row_meta(i)) {
+                if !matches!(meta.kind, DiffRowKind::Line) {
+                    continue;
+                }
                 let at = self.block_of(meta);
                 if at.is_some() && at != last {
                     rows.push(meta.index);
@@ -649,7 +676,7 @@ pub fn view(s: &State, p: &Buffers, b: &Buffer, [width, height]: [f32; 2], k: &K
             .key("diff-tab")
             .w_full()
             .h(height)
-            .child(changes::changes(s, width, &b.scroll, k))
+            .child(changes::changes(s, width, b, k))
             .children(marks(s, height))
             .children(in_use.then(|| find::bar(s, width, k)).flatten()),
     )
@@ -657,6 +684,8 @@ pub fn view(s: &State, p: &Buffers, b: &Buffer, [width, height]: [f32; 2], k: &K
 
 #[cfg(test)]
 mod tests {
+    use crate::simulate::Scene;
+
     use super::*;
 
     #[test]
@@ -671,9 +700,235 @@ mod tests {
             assert!(is_diff(&view.key()));
             assert_eq!(view.name(), name);
             let again = View::from_key(&view.key()).unwrap();
-            assert_eq!((again.key(), again.file), (view.key(), view.file.clone()));
+            assert_eq!(
+                (again.key(), again.file.clone()),
+                (view.key(), view.file.clone())
+            );
+            assert!(view.same(&again));
         }
+        assert!(!views[1].same(&views[2]));
+        assert!(!views[0].same(&views[1]));
         assert!(View::from_key("a/b.rs").is_none());
         assert!(View::from_key("\0a41f09c/b.rs").is_none());
+    }
+
+    fn changed(name: &str) -> Scene {
+        let mut s = Scene::new(name);
+        s.write("a.txt", "one\n");
+        s.write("b.txt", "one\n");
+        s.commit("start");
+        s.write("a.txt", "two\n");
+        s.git(&["add", "a.txt"]);
+        s.write("a.txt", "three\n");
+        s.write("b.txt", "two\n");
+        s.work();
+        s
+    }
+
+    fn change(s: &State, path: &str, staged: bool) -> repo::Change {
+        s.snapshot
+            .changes
+            .iter()
+            .find(|c| c.path == path && c.staged == staged)
+            .cloned()
+            .expect("the change is there")
+    }
+
+    #[test]
+    fn staged_and_unstaged_tabs_keep_their_own_place() {
+        let mut s = changed("diff-tabs-staged");
+        let staged = change(&s.rt.state, "a.txt", true);
+        s.run(move |s, tx| s.open_diff(View::of(None, &staged), true, tx));
+        assert!(s.rt.state.one_file());
+        assert_eq!(
+            s.rt.state.view.as_ref().unwrap().file,
+            Some((true, "a.txt".to_owned()))
+        );
+        let shown = s.rt.state.change(0).map(|c| (c.staged, c.new.as_str()));
+        assert_eq!(shown, Some((true, "two\n")));
+        assert!(s.shows("Go to change 1"));
+        let staged_key = s.rt.state.buffers.current().unwrap().path.clone();
+        assert_eq!(staged_key, format!("{DIFF}staged/a.txt"));
+        let rows = s.rt.state.change_rows();
+        assert!(!rows.is_empty());
+
+        let unstaged = change(&s.rt.state, "a.txt", false);
+        s.run(move |s, tx| s.open_diff(View::of(None, &unstaged), true, tx));
+        assert_eq!(
+            s.rt.state.view.as_ref().unwrap().file,
+            Some((false, "a.txt".to_owned()))
+        );
+        let shown = s.rt.state.change(0).map(|c| (c.staged, c.new.as_str()));
+        assert_eq!(shown, Some((false, "three\n")));
+        let unstaged_key = s.rt.state.buffers.current().unwrap().path.clone();
+        assert_eq!(unstaged_key, format!("{DIFF}changes/a.txt"));
+        let paths: Vec<_> =
+            s.rt.state
+                .buffers
+                .open
+                .iter()
+                .map(|b| b.path.clone())
+                .collect();
+        assert_eq!(paths, [staged_key.clone(), unstaged_key]);
+        assert!(!Rc::ptr_eq(&rows, &s.rt.state.change_rows()));
+
+        let at =
+            s.rt.state
+                .buffers
+                .open
+                .iter()
+                .position(|b| b.path == staged_key)
+                .unwrap();
+        s.run(move |s, tx| s.buffers.activate(at, tx));
+        assert_eq!(
+            s.rt.state.view.as_ref().unwrap().file,
+            Some((true, "a.txt".to_owned()))
+        );
+        let shown = s.rt.state.change(0).map(|c| (c.staged, c.new.as_str()));
+        assert_eq!(shown, Some((true, "two\n")));
+    }
+
+    #[test]
+    fn single_tab_and_aggregate_transition() {
+        let mut s = changed("diff-tabs-aggregate");
+        let staged = change(&s.rt.state, "a.txt", true);
+        s.run(move |s, tx| s.open_diff(View::of(None, &staged), true, tx));
+        let rows = s.rt.state.change_rows();
+        assert!(!rows.is_empty());
+
+        s.run(|s, tx| s.open_diff(View::all(None), true, tx));
+        assert!(!s.rt.state.one_file());
+        assert_eq!(s.rt.state.diff.files().len(), 3);
+        assert!(s.rt.state.change_rows().is_empty());
+        assert!(marks(&s.rt.state, 100.0).is_none());
+
+        // Going to a file from the aggregate page keeps the page and its staged mapping.
+        let staged = change(&s.rt.state, "a.txt", true);
+        s.run(move |s, tx| s.show_diff(View::of(None, &staged), false, tx));
+        assert!(!s.rt.state.one_file());
+        assert!(s.rt.state.view.as_ref().unwrap().file.is_none());
+        let at =
+            s.rt.state
+                .shown
+                .iter()
+                .position(|(_, staged, path)| *staged && path == "a.txt")
+                .unwrap();
+        assert_eq!(s.rt.state.change(at).map(|c| c.staged), Some(true));
+
+        let unstaged = change(&s.rt.state, "b.txt", false);
+        s.run(move |s, tx| s.open_diff(View::of(None, &unstaged), true, tx));
+        assert!(s.rt.state.one_file());
+        let next = s.rt.state.change_rows();
+        assert!(!next.is_empty());
+        assert!(!Rc::ptr_eq(&rows, &next));
+        assert_eq!(
+            s.rt.state.view.as_ref().unwrap().file,
+            Some((false, "b.txt".to_owned()))
+        );
+    }
+
+    #[test]
+    fn offscreen_diff_keeps_state_and_resumes() {
+        let mut s = changed("diff-tabs-offscreen");
+        let unstaged = change(&s.rt.state, "a.txt", false);
+        s.run(move |s, tx| s.open_diff(View::of(None, &unstaged), true, tx));
+        assert!(s.rt.state.one_file());
+        let rows = s.rt.state.change_rows();
+        let rev = s.rt.state.diff.rev();
+        let files = s.rt.state.diff.files_ptr();
+        let diff_id = s.rt.state.buffers.current().unwrap().id;
+        let diff_path = s.rt.state.buffers.current().unwrap().path.clone();
+        // Another tab in front leaves the diff filled where it was.
+        s.run(|s, tx| {
+            let b = s.buffers.current_mut().unwrap();
+            b.scroll.set(42.0);
+            b.placed = true;
+            s.open("b.txt", None, true, tx);
+        });
+        assert!(s.rt.state.front_diff().is_none());
+        assert_eq!(s.rt.state.facing, None);
+        assert_eq!(
+            s.rt.state.view.as_ref().unwrap().file,
+            Some((false, "a.txt".to_owned()))
+        );
+        assert_eq!(s.rt.state.diff.rev(), rev);
+        assert_eq!(s.rt.state.diff.files_ptr(), files);
+        assert!(Rc::ptr_eq(&rows, &s.rt.state.change_rows()));
+        let kept =
+            s.rt.state
+                .buffers
+                .open
+                .iter()
+                .find(|b| b.path == diff_path)
+                .unwrap();
+        assert_eq!((kept.scroll.get(), kept.placed), (42.0, true));
+
+        // A change while it is offscreen is read in, and going back shows it.
+        s.write("a.txt", "four\n");
+        s.work();
+        assert!(s.rt.state.front_diff().is_none());
+        assert_ne!(s.rt.state.diff.rev(), rev);
+        let shown = s.rt.state.change(0).map(|c| (c.staged, c.new.as_str()));
+        assert_eq!(shown, Some((false, "four\n")));
+
+        let at =
+            s.rt.state
+                .buffers
+                .open
+                .iter()
+                .position(|b| b.path == diff_path)
+                .unwrap();
+        s.run(move |s, tx| s.buffers.activate(at, tx));
+        assert_eq!(s.rt.state.front_diff().map(|b| b.id), Some(diff_id));
+        assert_eq!(s.rt.state.facing, Some(diff_id));
+        assert_eq!(
+            s.rt.state.view.as_ref().unwrap().file,
+            Some((false, "a.txt".to_owned()))
+        );
+        let rows = s.rt.state.change_rows();
+        assert!(!rows.is_empty());
+        let shown = s.rt.state.change(0).map(|c| (c.staged, c.new.as_str()));
+        assert_eq!(shown, Some((false, "four\n")));
+    }
+
+    #[test]
+    fn diff_scroll_keeps_both_axes_across_tabs() {
+        let mut s = changed("diff-tabs-scroll");
+        let wide = "x".repeat(400);
+        let long: String = (0..120).map(|i| format!("a {i} {wide}\n")).collect();
+        s.write("a.txt", &long);
+        s.work();
+        let a = change(&s.rt.state, "a.txt", false);
+        s.run(move |s, tx| s.open_diff(View::of(None, &a), true, tx));
+        s.frames();
+        let first = s.rt.state.buffers.current().unwrap().id;
+        s.run(|_, tx| {
+            tx.scroll_to_instant(VIEWPORT, 37.0, 53.0);
+        });
+        s.frames();
+        let b = s.rt.state.buffers.current().unwrap();
+        assert_eq!(
+            (b.id, b.scroll_x.get(), b.scroll.get()),
+            (first, 37.0, 53.0)
+        );
+
+        let other = change(&s.rt.state, "b.txt", false);
+        s.run(move |s, tx| s.open_diff(View::of(None, &other), true, tx));
+        let second = s.rt.state.buffers.current().unwrap();
+        assert_eq!(second.path, format!("{DIFF}changes/b.txt"));
+        assert_eq!(s.rt.state.facing, Some(second.id));
+
+        let at =
+            s.rt.state
+                .buffers
+                .open
+                .iter()
+                .position(|b| b.id == first)
+                .unwrap();
+        s.run(move |s, tx| s.buffers.activate(at, tx));
+        s.frames();
+        let b = s.rt.state.buffers.current().unwrap();
+        assert_eq!(b.id, first);
+        assert_eq!((b.scroll_x.get(), b.scroll.get()), (37.0, 53.0));
     }
 }

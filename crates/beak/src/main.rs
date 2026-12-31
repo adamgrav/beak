@@ -163,6 +163,7 @@ struct State {
     /// The commits of one file, in place of all.
     history: Option<history::History>,
     history_request: Latest<Result<history::History, String>>,
+    pending_history: Option<history::Pending>,
     blame: history::Blames,
     /// Whether the headings of Markdown files are listed beside them.
     outline: bool,
@@ -273,6 +274,7 @@ impl State {
             graph: Graph::default(),
             history: None,
             history_request: Latest::default(),
+            pending_history: None,
             blame: history::Blames::default(),
             outline: false,
             review: review::Review::default(),
@@ -378,10 +380,19 @@ impl State {
             self.leaving = Some(then);
         } else {
             self.leaving = None;
+            // Editing can continue while we wait for Git. A new quit request
+            // checks its journal, but closing or switching drops the buffers.
+            if matches!(
+                then,
+                Then::CloseWindow | Then::Folder(_) | Then::Worktree(_)
+            ) && self.ask_again(&[], &then)
+            {
+                return;
+            }
             match then {
                 // Asks the other windows too.
                 Then::Quit => tx.request_quit(),
-                Then::CloseWindow => tx.close_window(),
+                Then::CloseWindow if self.leave_note() => tx.close_window(),
                 Then::Folder(folder) => self.change_folder(&folder, tx),
                 Then::Worktree(folder) => self.change_worktree(&folder, tx),
                 _ => {}
@@ -816,12 +827,15 @@ fn app(key: String, folder: Option<PathBuf>, kept: Option<Kept>) -> App<State> {
             CloseResponse::Defer
         })
         .on_quit_request_with_reason(|s, why, tx| {
+            s.finish_return(tx);
             let unsaved: Vec<String> = s.edits.unsaved().map(str::to_owned).collect();
             let kept = s.keep(true);
             // What a restart would end was said before it.
             let asks = !why.is_session_end() && !why.is_update();
             if asks && s.asks_to_end(&Then::Quit) {
                 // Nothing is to be thrown away before that is settled.
+            } else if !kept && !s.leave_note() {
+                // A failed note write is still being edited in this window.
             } else if !unsaved.is_empty() && !kept {
                 s.edits.ask = Some(edit::Ask::Unsaved(unsaved, Then::Quit));
             } else if s.busy.any() {
@@ -882,6 +896,7 @@ fn main() {
     lost.into_iter().for_each(Found::forget);
     kept::sort(&mut found);
     let first = match &folder {
+        Some(_) if !found.iter().any(|f| !f.kept.is_small()) => None,
         Some(folder) => {
             let root = repo::env::hastily(|| repo::open(folder));
             let root = root.map(|(root, _)| root).ok();

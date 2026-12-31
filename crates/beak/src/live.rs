@@ -143,6 +143,7 @@ pub struct Page {
 #[derive(Clone, Default)]
 pub struct Cache {
     page: RefCell<Rc<Page>>,
+    outline: RefCell<(String, Rc<Vec<markdown::Heading>>)>,
     /// How high each source is when drawn. Rune takes long to find out.
     heights: Rc<RefCell<HashMap<String, f32>>>,
     /// The page as of the last move of the caret, and the key that made the one under way.
@@ -153,6 +154,16 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// The outline also appears while showing source, when there may be no page.
+    pub fn outline(&self, text: &str) -> Rc<Vec<markdown::Heading>> {
+        let mut last = self.outline.borrow_mut();
+        if last.0 != text {
+            text.clone_into(&mut last.0);
+            last.1 = Rc::new(markdown::headings(text));
+        }
+        last.1.clone()
+    }
+
     pub fn page(&self, text: &str, k: &Kit) -> Rc<Page> {
         if self.page.borrow().text != text {
             self.page.replace(Rc::new(Page::new(text, k)));
@@ -1339,30 +1350,142 @@ fn delete_back(edit: &mut TextEdit, page: &Page) -> bool {
     true
 }
 
+/// Keep tabs that fit in the requested indentation. A tab advances to the next
+/// four-column boundary, so its byte length alone cannot give the level.
+fn indent_prefix(line: &str, limit: usize) -> (usize, usize) {
+    let mut columns = 0;
+    for (i, b) in line.bytes().enumerate() {
+        let next = match b {
+            b' ' => columns + 1,
+            b'\t' => columns + 4 - columns % 4,
+            _ => return (i, columns),
+        };
+        if next > limit {
+            return (i, columns);
+        }
+        columns = next;
+    }
+    (line.len(), columns)
+}
+
+/// A child starts under the text of its parent, even when their markers differ.
+/// Skip earlier children and continuation lines, stopping at an unrelated block.
+fn list_column(before: &str, current: usize, m: &Marker, out: bool) -> usize {
+    if out && current == 0 {
+        return 0;
+    }
+    for line in before.lines().rev() {
+        let (at, col) = indent_prefix(line, usize::MAX);
+        if at == line.len() || col > current {
+            continue;
+        }
+        let Some(p) = marker(line) else {
+            if col == 0 {
+                break;
+            }
+            continue;
+        };
+        // Five or more spaces introduce indented code under the item.
+        let gap = p.end - p.at - p.len;
+        let gap = if gap > 4 || p.end == line.len() {
+            1
+        } else {
+            gap
+        };
+        let body = col + p.len + gap;
+        if out {
+            // A partly indented item can sit at the same level as the one before it. Only an
+            // item whose text starts before the current one encloses it.
+            if col < current && current >= body {
+                return col;
+            }
+        } else {
+            if body > current {
+                return body;
+            }
+            break;
+        }
+    }
+    if out { 0 } else { current + m.len + 1 }
+}
+
+/// Shift all selected lines together, using the first nonblank line's
+/// list level (or one tab stop in ordinary prose). Keep whole tabs.
+fn indent_lines(edit: &mut TextEdit, start: usize, until: usize, out: bool) {
+    let (mut anchor, mut focus) = (edit.anchor, edit.focus);
+    let mut shift = None;
+    let mut result = String::new();
+    let mut from = start;
+    for range in lines(&edit.text, start..until) {
+        let line = &edit.text[range.clone()];
+        let (bytes, current) = indent_prefix(line, usize::MAX);
+        if bytes == line.len() {
+            continue;
+        }
+        let by = *shift.get_or_insert_with(|| {
+            marker(line).map_or(4, |m| {
+                let col = list_column(&edit.text[..range.start], current, &m, out);
+                current.abs_diff(col)
+            })
+        });
+        if by == 0 {
+            return;
+        }
+        let target = if out {
+            current.saturating_sub(by)
+        } else {
+            current + by
+        };
+        if target == current {
+            continue;
+        }
+        let (keep, col) = indent_prefix(line, target);
+        result.push_str(&edit.text[from..range.start + keep]);
+        let at = start + result.len();
+        let add = target - col;
+        let less = bytes - keep;
+        for pos in [&mut anchor, &mut focus] {
+            if *pos >= at + less {
+                *pos = *pos - less + add;
+            } else if *pos > at {
+                *pos = at;
+            }
+        }
+        result.extend(std::iter::repeat_n(' ', add));
+        from = range.start + bytes;
+    }
+    if from != start || !result.is_empty() {
+        edit.undo_group(|edit| {
+            edit.set_selection(start, from);
+            edit.insert(&result);
+            edit.set_selection(anchor, focus);
+        });
+    }
+}
+
 /// Moves the list item at the caret in or out by a level.
 fn indent(edit: &mut TextEdit, out: bool) -> bool {
     let (a, b) = edit.range();
     let line = line_start(&edit.text, a)..line_end(&edit.text, a);
+    if b > line.end {
+        indent_lines(edit, line.start, b, out);
+        return true;
+    }
     let Some(m) = marker(&edit.text[line.clone()]) else {
         return false;
     };
-    if b > line.end {
-        return false;
+    let prefix = &edit.text[line.start..line.start + m.at];
+    let (_, current) = indent_prefix(prefix, usize::MAX);
+    let target = list_column(&edit.text[..line.start], current, &m, out);
+    if target == current {
+        return true;
     }
-    let width = m.len + 1;
-    if out {
-        let less = width.min(m.at);
-        if less > 0 {
-            edit.set_selection(line.start, line.start + less);
-            edit.insert("");
-        }
-        let back = |i: usize| i.saturating_sub(less).max(line.start);
-        edit.set_selection(back(a), back(b));
-    } else {
-        edit.set_caret(line.start);
-        edit.insert(&" ".repeat(width));
-        edit.set_selection(a + width, b + width);
-    }
+    let (keep, col) = indent_prefix(prefix, target);
+    let add = target - col;
+    edit.set_selection(line.start + keep, line.start + m.at);
+    edit.insert(&" ".repeat(add));
+    let shifted = |i: usize| i.saturating_sub(m.at - keep).max(line.start) + add;
+    edit.set_selection(shifted(a), shifted(b));
     true
 }
 
@@ -1744,6 +1867,105 @@ mod tests {
         assert_eq!(settle(list, 0, Some(&Key::Left)), 2);
         assert_eq!(settle("a\n\n- b", 3, Some(&Key::Left)), 1);
         assert_eq!(settle("```\n\n```", 4, None), 4);
+    }
+
+    #[test]
+    fn tab_nests_under_the_parent_marker() {
+        for (text, nested) in [
+            ("1. one\n- two", "1. one\n   - two"),
+            ("1. one\n\n- two", "1. one\n\n   - two"),
+            (
+                "10. [x] first\n- [ ] second",
+                "10. [x] first\n    - [ ] second",
+            ),
+            ("- first\n1. second", "- first\n  1. second"),
+            ("- a\n  1. one\n  - two", "- a\n  1. one\n     - two"),
+            ("- a\n  1. b\n  2. c\n- d", "- a\n  1. b\n  2. c\n  - d"),
+            ("-   a\n- b", "-   a\n    - b"),
+            ("1. a\n  continuation\n- b", "1. a\n  continuation\n   - b"),
+            ("1. a\n\ntext\n\n- b", "1. a\n\ntext\n\n  - b"),
+            ("- a\n  9. x\n  10. b", "- a\n  9. x\n     10. b"),
+            ("10. a\n\t- b\n\t1. c", "10. a\n\t- b\n\t  1. c"),
+        ] {
+            let mut edit = TextEdit::new(text);
+            let start = text.len() - 1;
+            edit.set_selection(start, text.len());
+            assert!(indent(&mut edit, false));
+            assert_eq!(edit.text, nested);
+            assert_eq!(edit.range(), (nested.len() - 1, nested.len()));
+            assert!(indent(&mut edit, true));
+            assert_eq!(edit.text, text);
+            assert_eq!(edit.range(), (start, text.len()));
+        }
+        let page = Page::new("1. one\n   - two", &theme::kit());
+        assert_eq!(page.lines[1].wrap_x, 2.0 * page.lines[0].wrap_x);
+        let mut edit = TextEdit::new("1. one\n   - a\n   - b");
+        edit.set_caret(edit.text.len());
+        assert!(indent(&mut edit, true));
+        assert_eq!(edit.text, "1. one\n   - a\n- b");
+    }
+
+    #[test]
+    fn tab_keeps_multiline_selections_and_list_children_together() {
+        for (before, words, moved, tail, offset) in [
+            (
+                "1. parent\n",
+                "- café\n  details\n\t- 二\n\n- c\n",
+                "   - café\n     details\n\t   - 二\n\n   - c\n",
+                "- last",
+                0,
+            ),
+            ("", "- a\n- b", "  - a\n  - b", "", 0),
+            (
+                "",
+                "\n\nplain\n\ttext\n",
+                "\n\n    plain\n\t    text\n",
+                "end",
+                0,
+            ),
+            ("", "- é\n- b", "  - é\n  - b", "", 2),
+        ] {
+            let text = format!("{before}{words}{tail}");
+            let shifted = format!("{before}{moved}{tail}");
+            let mut edit = TextEdit::new(text.as_str());
+            let (a, b) = (before.len() + offset, before.len() + words.len());
+            edit.set_selection(b, a);
+            assert!(indent(&mut edit, false));
+            assert_eq!(edit.text, shifted);
+            assert!(edit.focus < edit.anchor);
+            assert_eq!(edit.anchor, before.len() + moved.len());
+            edit.undo();
+            assert_eq!(edit.text, text);
+            assert_eq!((edit.anchor, edit.focus), (b, a));
+            edit.redo();
+            assert_eq!(edit.text, shifted);
+            assert!(indent(&mut edit, true));
+            assert_eq!(edit.text, text);
+            assert_eq!((edit.anchor, edit.focus), (b, a));
+        }
+    }
+
+    #[test]
+    fn shift_tab_outdents_to_the_enclosing_list() {
+        for (text, want) in [
+            ("- a\n  - b\n   - c", "- a\n  - b\n- c|"),
+            ("1. a\n   1. b\n    1. c", "1. a\n   1. b\n1. c|"),
+            ("- a\n  1. b\n    - c", "- a\n  1. b\n- c|"),
+            (
+                "- a\n  - b\n    - c\n     - d",
+                "- a\n  - b\n    - c\n  - d|",
+            ),
+            (
+                "1. a\n   - b\n     - c\n      - d",
+                "1. a\n   - b\n     - c\n   - d|",
+            ),
+            ("   - a", "- a|"),
+        ] {
+            assert_eq!(
+                typed(text, text.len(), |e| indent(e, true)).as_deref(),
+                Some(want)
+            );
+        }
     }
 
     #[test]

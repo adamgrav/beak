@@ -117,7 +117,7 @@ fn rename(root: &Path, old: &str, new: &str, git: bool) -> io::Result<()> {
 }
 
 /// Whether both are names of one file, as on a disk that doesn't tell `A` from `a`.
-fn same(a: &Path, b: &Path) -> bool {
+pub(crate) fn same(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -566,6 +566,9 @@ impl State {
 
     /// Closes the tabs of files that are at or in `paths`, and no longer there.
     pub fn drop_tabs(&mut self, paths: &[String]) {
+        if !paths.is_empty() {
+            self.edits.revoke_transfer();
+        }
         let gone = |p: &str| paths.iter().any(|g| after_move(p, g, "").is_some());
         self.buffers.recent.retain(|p| !gone(p));
         for pane in std::iter::once(&mut self.buffers).chain(&mut self.beside) {

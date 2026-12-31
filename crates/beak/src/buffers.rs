@@ -1,4 +1,5 @@
 //! Whole files open for editing, and their tabs.
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io;
 use std::ops::Range;
@@ -6,7 +7,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune::{El, Key, MultiCaretClick, ScrollPos, TextEdit, Tx, col, el, row, text};
+use rune::{El, Key, MultiCaretClick, ScrollPos, Tx, col, el, row, text};
+use rune_edit::TextEdit;
 use rune_kit::{CodeEditor, IndentStyle, Kit};
 
 use crate::diff_tabs::{self, View};
@@ -32,6 +34,8 @@ pub struct Buffer {
     pub locked: Option<&'static str>,
     /// Opened with one click: the next file opened that way takes its place.
     pub preview: bool,
+    /// The unwrapped source has its own horizontal viewport inside the vertical one.
+    pub scroll_x: Rc<Cell<f32>>,
     /// How far the source is scrolled down.
     pub scroll: Rc<Cell<f32>>,
     /// How the text differs from what is staged.
@@ -62,17 +66,46 @@ pub enum As {
 }
 
 impl Buffer {
+    /// One-line drafts do not encode a line separator. Use the saved baseline
+    /// even if the file was removed or changed in the meantime.
+    pub fn from_edit(
+        path: &str,
+        text: &str,
+        locked: Option<&'static str>,
+        preview: bool,
+        edits: &Edits,
+    ) -> Buffer {
+        let mut b = Self::new(path, text, locked, preview);
+        if edits.is_unsaved(path) && !text.contains('\n') {
+            b.crlf = edits.disk(path).is_some_and(|disk| disk.contains("\r\n"));
+        }
+        b
+    }
+
     pub fn new(path: &str, text: &str, locked: Option<&'static str>, preview: bool) -> Buffer {
-        let mut edit = TextEdit::new(text.replace("\r\n", "\n"));
+        let (crlf, plain) = plain_lines(text);
+        Self::from_plain(path, plain.into_owned(), crlf, locked, preview)
+    }
+
+    fn from_plain(
+        path: &str,
+        plain: String,
+        crlf: bool,
+        locked: Option<&'static str>,
+        preview: bool,
+    ) -> Buffer {
+        let indent = indent(&plain);
+        let mut edit = TextEdit::new(plain);
         edit.set_caret(0);
         Buffer {
             id: next_id(),
             path: path.to_owned(),
             edit,
-            crlf: text.contains("\r\n"),
-            indent: indent(text),
+            crlf,
+            indent,
             locked,
             preview,
+            scroll_x: Rc::default(),
             scroll: Rc::default(),
             since: gutter::Since::default(),
             shown: if markdown::is_markdown(path) {
@@ -125,22 +158,84 @@ impl Buffer {
     }
 
     /// The text as the file holds it.
-    pub fn text(&self) -> String {
+    fn file_text(&self) -> Cow<'_, str> {
         if self.crlf {
-            self.edit.text.replace('\n', "\r\n")
+            Cow::Owned(self.edit.text.replace('\n', "\r\n"))
         } else {
-            self.edit.text.clone()
+            Cow::Borrowed(&self.edit.text)
         }
+    }
+
+    fn read_disk(&mut self, text: &str, locked: Option<&'static str>) {
+        let (crlf, plain) = plain_lines(text);
+        // Saving a single line does not change how the next line will end.
+        if !self.crlf || text.contains('\n') || self.edit.text != text {
+            self.crlf = crlf;
+        }
+        self.locked = locked;
+        self.set_plain(&plain);
+    }
+
+    pub(crate) fn follow(&mut self, source: &Buffer) {
+        self.crlf = source.crlf;
+        self.locked = source.locked;
+        self.set_plain(&source.edit.text);
+        self.edit.clear_history();
+    }
+
+    fn read_draft(&mut self, edits: &Edits) -> bool {
+        if let Some(text) = edits.draft(&self.path) {
+            // The draft of a plain buffer may contain a literal CR at
+            // the end of a line. Only convert endings we encoded.
+            if self.crlf {
+                self.set_text(text);
+            } else {
+                self.set_plain(text);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Refresh just this tab, including a move onto an open, deleted destination.
+    pub fn refresh(&mut self, edits: &mut Edits) {
+        if self.read_draft(edits) {
+            return;
+        }
+        let full = edits.root.join(&self.path);
+        if !install::is_part(&full)
+            && let Ok((text, locked)) = repo::read(&full)
+        {
+            edits.opened(&self.path, &text);
+            self.read_disk(&text, locked);
+        } else if let Some(text) = edits.text(&self.path) {
+            self.set_text(text);
+        } else {
+            // Not on disk, or no more: what is typed from here on is unsaved.
+            let text = self.text();
+            edits.opened(&self.path, &text);
+            self.set_text(&text);
+        }
+    }
+
+    /// The text as the file holds it.
+    pub fn text(&self) -> String {
+        self.file_text().into_owned()
     }
 
     /// Takes in `text`, as an edit that can be undone.
     pub fn set_text(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n");
+        let (_, plain) = plain_lines(text);
+        self.set_plain(&plain);
+    }
+
+    /// Takes in `text`, with its lines already ending in line feeds, as an edit that can be undone.
+    pub(crate) fn set_plain(&mut self, text: &str) {
         if self.edit.text == text {
             return;
         }
+        let (range, with) = difference(&self.edit.text, text);
         let caret = self.edit.focus;
-        let (range, with) = difference(&self.edit.text, &text);
         // Past what differs, it stays with the text around it.
         let caret = if caret >= range.end {
             caret - range.len() + with.len()
@@ -149,14 +244,38 @@ impl Buffer {
         };
         self.edit.set_selection(range.start, range.end);
         self.edit.insert(with);
-        self.edit.set_caret(floor(&text, caret));
+        self.edit.set_caret(floor(text, caret));
+    }
+
+    /// Only the active side of a split owns undo and redo. Transfer on
+    /// pane changes, leaving model identity, IME and selections in place.
+    pub fn give_steps(&mut self, to: &mut Buffer) {
+        if self.edit.text != to.edit.text {
+            return;
+        }
+        let history = self
+            .edit
+            .history_json(self.edit.history_capacity(), usize::MAX);
+        to.edit.clear_history();
+        if let Some(history) = history
+            && to.edit.restore_history_json(&history)
+        {
+            self.edit.clear_history();
+        }
     }
 
     /// The same file once more, to be open beside this.
     pub fn again(&self) -> Buffer {
-        let mut b = Buffer::new(&self.path, &self.text(), self.locked, false);
+        let mut b = Buffer::from_plain(
+            &self.path,
+            self.edit.text.clone(),
+            self.crlf,
+            self.locked,
+            false,
+        );
         b.shown = self.shown;
         b.edit.set_caret(self.edit.focus);
+        b.scroll_x.set(self.scroll_x.get());
         b.scroll.set(self.scroll.get());
         b.live_scroll.set(self.live_scroll.get());
         b.since = self.since.again();
@@ -182,6 +301,7 @@ impl Buffer {
         self.edit.set_caret(self.line(line).start);
         // A few lines down from the top, for some context.
         let above = line.saturating_sub(6) as f32;
+        self.scroll_x.set(0.0);
         self.scroll.set(above * settings::line_h());
     }
 
@@ -210,8 +330,11 @@ impl Buffer {
         } else {
             0.0
         };
-        let key = format!("{}/body/scroll-x-scroll-area/scroll-x", self.scroll_key());
-        tx.scroll_to_instant(key, x, 0.0);
+        tx.scroll_to_instant(self.scroll_x_key(), x, 0.0);
+    }
+
+    fn scroll_x_key(&self) -> String {
+        format!("{}/{}", self.scroll_key(), HORIZONTAL.join("/"))
     }
 
     /// The editor's viewport, inside the box Rune puts around it for the scroll bar.
@@ -223,21 +346,36 @@ impl Buffer {
 /// Where Rune puts the viewport in an editor with a scroll bar.
 const VIEWPORT: [&str; 2] = ["scroll-scroll-area", "scroll"];
 
-/// Keeps how far the editor `code` is scrolled in `to`.
-///
-/// Rune's `layout_handle` tells this too, but goes through all lines for each letter that is typed
-/// to do so, and draws a second time when that made the longest line longer.
-fn scrolls(mut code: El, to: &Rc<Cell<f32>>) -> El {
-    let to = to.clone();
-    let viewport = VIEWPORT.iter().try_fold(&mut code, |at, key| {
-        at.children.iter_mut().find(|c| c.key_ref() == Some(key))
-    });
-    debug_assert!(viewport.is_some(), "Rune builds its editor differently");
-    if let Some(viewport) = viewport {
+const HORIZONTAL: [&str; 3] = ["body", "scroll-x-scroll-area", "scroll-x"];
+
+/// Keeps both offsets without measuring all lines or drawing twice as a line grows.
+fn scrolls(mut code: El, b: &Buffer) -> El {
+    let mut at = &mut code;
+    for (keys, offset, axis) in [
+        (VIEWPORT.as_slice(), &b.scroll, 1),
+        (HORIZONTAL.as_slice(), &b.scroll_x, 0),
+    ] {
+        let Some(viewport) = keys.iter().try_fold(at, |node, key| {
+            node.children.iter_mut().find(|c| c.key_ref() == Some(key))
+        }) else {
+            debug_assert!(false, "Rune builds its editor differently");
+            return code;
+        };
+        let to = offset.clone();
         *viewport = std::mem::replace(viewport, el())
-            .chain_scroll_offset(move |at: ScrollPos| to.set(at.offset[1].max(0.0)));
+            .chain_scroll_offset(move |pos: ScrollPos| to.set(pos.offset[axis].max(0.0)));
+        at = viewport;
     }
     code
+}
+
+/// The text with plain line feeds, and whether it ends any line with CRLF.
+fn plain_lines(text: &str) -> (bool, Cow<'_, str>) {
+    if text.contains("\r\n") {
+        (true, Cow::Owned(text.replace("\r\n", "\n")))
+    } else {
+        (false, Cow::Borrowed(text))
+    }
 }
 
 /// The last character boundary of `text` at or before `at`.
@@ -342,6 +480,7 @@ impl Buffers {
             }
             As::Source => {
                 tx.scroll_to_instant(b.scroll_key(), 0.0, b.scroll.get());
+                tx.scroll_to_instant(b.scroll_x_key(), b.scroll_x.get(), 0.0);
             }
         }
     }
@@ -376,27 +515,15 @@ impl Buffers {
     /// Opens a tab for an unsaved file that has none.
     pub fn adopt(&mut self, path: &str, edits: &Edits) {
         if let Some(text) = edits.text(path) {
-            self.open.push(Buffer::new(path, text, None, false));
+            self.open
+                .push(Buffer::from_edit(path, text, None, false, edits));
         }
     }
 
     /// Brings the open files up to date with `edits` and, where nothing is unsaved, the disk.
     pub fn refresh(&mut self, edits: &mut Edits) {
         for b in self.open.iter_mut().filter(|b| b.diff.is_none()) {
-            if !edits.is_unsaved(&b.path)
-                && let Ok((text, locked)) = repo::read(&edits.root.join(&b.path))
-                && !install::is_part(&edits.root.join(&b.path))
-            {
-                edits.opened(&b.path, &text);
-                b.crlf = text.contains("\r\n");
-                b.locked = locked;
-            } else if edits.text(&b.path).is_none() {
-                // Not on disk, or no more: what is typed from here on is unsaved.
-                edits.opened(&b.path, &b.text());
-            }
-            if let Some(text) = edits.text(&b.path) {
-                b.set_text(text);
-            }
+            b.refresh(edits);
         }
         self.mark();
     }
@@ -428,19 +555,38 @@ impl State {
             }
         };
         self.edits.opened(path, &disk);
-        let text = self.edits.text(path).unwrap_or(&disk);
-        let buffer = Buffer::new(path, text, locked, true);
+        // The disk baseline is now shared. Advance the older view from
+        // this same read before either pane can save against that baseline.
+        let other = self
+            .beside
+            .as_mut()
+            .and_then(|p| p.open.iter_mut().find(|b| b.path == path));
+        let buffer = if let Some(b) = other {
+            if !b.read_draft(&self.edits) {
+                b.read_disk(&disk, locked);
+            }
+            Buffer::from_plain(path, b.edit.text.clone(), b.crlf, b.locked, true)
+        } else {
+            let text = self.edits.text(path).unwrap_or(&disk);
+            Buffer::from_edit(path, text, locked, true, &self.edits)
+        };
         Some(self.put_tab(buffer, replace))
     }
 
     /// Puts a new tab in place of the preview if that is to be `replace`d, or else beside the one
     /// that shows. Returns where.
-    pub fn put_tab(&mut self, new: Buffer, replace: bool) -> usize {
+    pub fn put_tab(&mut self, mut new: Buffer, replace: bool) -> usize {
         let open = &self.buffers.open;
         let passing = |b: &Buffer| b.preview && !self.is_dirty(b);
         let at = open.iter().position(|b| replace && passing(b));
         let open = &mut self.buffers.open;
+        if let Some(other) = &mut self.beside {
+            other.give_steps(&mut new);
+        }
         if let Some(i) = at {
+            if let Some(other) = &mut self.beside {
+                other.receive_steps(&mut open[i]);
+            }
             open[i] = new;
             return i;
         }
@@ -495,24 +641,24 @@ impl State {
     }
 
     pub fn typed(&mut self) {
-        if let Some(b) = self.buffers.current_mut() {
-            b.preview = false;
-            let (path, text) = (b.path.clone(), b.text());
-            let before = self.edits.is_unsaved(&path);
-            self.edits.changed(&path, text);
-            if before && !self.edits.is_unsaved(&path) {
-                // It is what the file held once. Something else may have written it since.
-                self.refresh();
-            }
-            self.stale = true;
-            self.retyped = true;
-            self.peek = None;
-            self.show_beside();
-            self.keep_tabs_of(&path);
-            self.buffers.mark();
-            if self.screen == Screen::Search {
-                self.start_search();
-            }
+        let Some(b) = self.buffers.current_mut() else {
+            return;
+        };
+        b.preview = false;
+        let path = b.path.clone();
+        let became_clean = self.edits.changed_lines(&path, &b.edit.text, b.crlf);
+        if became_clean {
+            // It is what the file held once. Something else may have written it since.
+            self.refresh();
+        }
+        self.stale = true;
+        self.retyped = true;
+        self.peek = None;
+        self.show_beside();
+        self.keep_tabs_of(&path);
+        self.buffers.mark();
+        if self.screen == Screen::Search {
+            self.start_search();
         }
     }
 
@@ -631,7 +777,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
         top += conflicts::BAR_H;
         out = out.child(bar);
     }
-    let blame = history::blame_bar(s, p, b, k);
+    let blame = history::blame_bar(s, p, b, width, k);
     if blame.is_some() {
         height -= history::BAR_H;
     }
@@ -646,7 +792,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
                     As::Page => live::view(s, p, b, height, k),
                     As::Source => {
                         let code = code().height(height).build(k).key(b.key());
-                        let code = scrolls(code, &b.scroll);
+                        let code = scrolls(code, b);
                         if s.peek.is_some() {
                             // It would stay behind where it is.
                             code.on_wheel(|s: &mut State, _, _: &mut Tx| {
@@ -660,7 +806,7 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
                 })
                 .children(
                     (in_use && b.shown == As::Source)
-                        .then(|| gutter::peek(s, b, height, k))
+                        .then(|| gutter::peek(s, b, [width, height], k))
                         .flatten(),
                 )
                 .children(in_use.then(|| find::bar(s, width, k)).flatten()),
@@ -673,6 +819,24 @@ pub fn editor(s: &State, p: &Buffers, [width, height]: [f32; 2], k: &Kit) -> El 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_recovery_keeps_crlf_while_a_line_has_no_breaks() {
+        let mut b = Buffer::new("x", "a\r\nb\r\n", None, false);
+        b.set_text("x");
+        let mut split = b.again();
+        split.edit.set_caret(1);
+        split.edit.insert("\n");
+        assert_eq!(split.text(), "x\r\n");
+        let mut edits = Edits::default();
+        edits.opened("x", "a\r\nb\r\n");
+        edits.changed("x", "y".to_owned());
+        let mut pane = Buffers::default();
+        pane.adopt("x", &edits);
+        pane.open[0].edit.set_caret(1);
+        pane.open[0].edit.insert("\n");
+        assert_eq!(pane.open[0].text(), "y\r\n");
+    }
 
     #[test]
     fn keeps_the_line_breaks_of_the_file() {
@@ -689,6 +853,118 @@ mod tests {
     }
 
     #[test]
+    fn setting_the_same_crlf_text_keeps_undo() {
+        let mut b = Buffer::new("a", "a\r\nb\r\n", None, false);
+        b.edit.set_caret(0);
+        b.edit.insert("x");
+        b.set_text("xa\r\nb\r\n");
+        b.edit.undo();
+        assert_eq!(b.text(), "a\r\nb\r\n");
+    }
+
+    #[test]
+    fn refreshing_keeps_crlf_and_unsaved_text_until_it_matches_disk() {
+        use std::fs;
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "beak-crlf-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("a.txt");
+        fs::write(&path, "one\r\ntwo\r\n").unwrap();
+        let mut edits = Edits::default();
+        edits.root = root.clone();
+        edits.opened("a.txt", "one\r\ntwo\r\n");
+        let buffer = Buffer::new("a.txt", edits.text("a.txt").unwrap(), None, false);
+        let mut buffers = Buffers {
+            open: vec![buffer],
+            active: 0,
+            ..Default::default()
+        };
+        buffers.refresh(&mut edits);
+        assert!(buffers.open[0].crlf);
+        assert_eq!(buffers.open[0].text(), "one\r\ntwo\r\n");
+
+        // Something else changes the file on disk.
+        fs::write(&path, "one\r\nchanged\r\n").unwrap();
+        buffers.refresh(&mut edits);
+        assert_eq!(buffers.open[0].text(), "one\r\nchanged\r\n");
+        assert_eq!(edits.disk("a.txt"), Some("one\r\nchanged\r\n"));
+        assert!(!edits.is_unsaved("a.txt"));
+
+        // Typing keeps the old disk text and both sides of a file can stay clean.
+        buffers.open[0].edit.set_caret(0);
+        buffers.open[0].edit.insert("typed\n");
+        let typed = buffers.open[0].file_text().into_owned();
+        assert!(!edits.changed_ref("a.txt", &typed));
+        assert_eq!(edits.draft("a.txt"), Some(typed.as_str()));
+        fs::write(&path, "outside\r\n").unwrap();
+        buffers.refresh(&mut edits);
+        assert_eq!(buffers.open[0].text(), typed);
+        assert_eq!(edits.draft("a.txt"), Some(typed.as_str()));
+        assert_eq!(edits.disk("a.txt"), Some("one\r\nchanged\r\n"));
+
+        // Typing back to the disk text clears it and then takes the file as it is now.
+        buffers.open[0].set_text("one\r\nchanged\r\n");
+        let plain = buffers.open[0].file_text().into_owned();
+        assert!(edits.changed_ref("a.txt", &plain));
+        assert!(!edits.is_unsaved("a.txt"));
+        buffers.refresh(&mut edits);
+        assert_eq!(buffers.open[0].text(), "outside\r\n");
+        assert_eq!(edits.disk("a.txt"), Some("outside\r\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refreshing_a_split_leaves_no_side_stale() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root: PathBuf = std::env::temp_dir().join(format!(
+            "beak-split-refresh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("a.txt");
+        fs::write(&path, "one\n").unwrap();
+        let mut edits = Edits::default();
+        edits.root = root.clone();
+        edits.opened("a.txt", "one\n");
+        let mut left = Buffers {
+            open: vec![Buffer::new("a.txt", "one\n", None, false)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut right = Buffers {
+            open: vec![Buffer::new("a.txt", "one\n", None, false)],
+            active: 0,
+            ..Default::default()
+        };
+
+        fs::write(&path, "two\r\n").unwrap();
+        left.refresh(&mut edits);
+        assert_eq!(left.open[0].text(), "two\r\n");
+        assert_eq!(edits.disk("a.txt"), Some("two\r\n"));
+        // The draft already holds the new disk text; the other side still has to take it.
+        right.refresh(&mut edits);
+        assert_eq!(right.open[0].text(), "two\r\n");
+        assert!(right.open[0].crlf);
+
+        fs::write(&path, "three\n").unwrap();
+        left.refresh(&mut edits);
+        right.refresh(&mut edits);
+        assert_eq!(left.open[0].text(), "three\n");
+        assert_eq!(right.open[0].text(), "three\n");
+        assert!(!left.open[0].crlf && !right.open[0].crlf);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn goes_to_a_line() {
         let mut b = Buffer::new("a", "one\ntwo\nthree", None, false);
         for (line, at) in [(1, 0), (2, 4), (3, 8), (9, 13)] {
@@ -699,16 +975,50 @@ mod tests {
 
     #[test]
     fn keeps_how_far_a_file_is_scrolled() {
-        let view = |b: &Buffer, _: &mut rune::Cx<Buffer>| {
+        let view = |tabs: &Buffers, _: &mut rune::Cx<Buffers>| {
+            let b = tabs.current().unwrap();
             let code = CodeEditor::new(&b.edit).scroll_bar(true).height(100.0);
-            scrolls(code.build(&theme::kit()).key(b.key()), &b.scroll)
+            scrolls(code.build(&theme::kit()).key(b.key()), b)
         };
-        let b = Buffer::new("a", &"line\n".repeat(99), None, false);
-        let mut rt = rune::Runtime::new(b, view, (200.0, 100.0), rune::Env::new(true, 1.0));
+        let b = Buffer::new("a", &("line".repeat(60) + "\n").repeat(99), None, false);
+        let tabs = Buffers {
+            open: vec![b],
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(tabs, view, (200.0, 100.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        rt.update(|b, tx| tx.scroll_to_instant(b.scroll_key(), 0.0, 55.0));
+        let left = |rt: &rune::Runtime<Buffers>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.ends_with("/code-pane"))
+                .expect("editor body")
+                .rect[0]
+        };
+        let start = left(&rt);
+        rt.update(|tabs, tx| {
+            let b = tabs.current().unwrap();
+            tx.scroll_to_instant(b.scroll_key(), 0.0, 55.0);
+            tx.scroll_to_instant(b.scroll_x_key(), 157.0, 0.0);
+        });
         rt.frame(0.0);
-        assert_eq!(rt.state.scroll.get(), 55.0);
+        let b = rt.state.current().unwrap();
+        assert_eq!(b.scroll.get(), 55.0);
+        assert_eq!(b.scroll_x.get(), 157.0);
+        let saved = b.again();
+        assert_eq!(saved.scroll_x.get(), 157.0);
+        assert_eq!(start - left(&rt), 157.0);
+        rt.update(|tabs, tx| {
+            tx.scroll_to_instant(tabs.current().unwrap().scroll_x_key(), 0.0, 0.0);
+        });
+        rt.frame(0.0);
+        assert_eq!(left(&rt), start);
+        assert_eq!(saved.scroll_x.get(), 157.0);
+        rt.update(move |tabs, tx| {
+            tabs.current().unwrap().scroll_x.set(saved.scroll_x.get());
+            tabs.restore_scroll(tx);
+        });
+        rt.frame(0.0);
+        assert_eq!(start - left(&rt), 157.0);
     }
 
     #[test]

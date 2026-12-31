@@ -66,10 +66,7 @@ impl State {
                     self.look_in_ignored(None);
                 }
                 Answer::Failed(e) => {
-                    // The files can still be edited, whatever is wrong with the repository.
-                    self.loading = false;
-                    self.trouble = Some(e);
-                    self.count();
+                    self.scan_failed(e);
                 }
                 Answer::Done(op, result) => {
                     self.finished();
@@ -177,7 +174,7 @@ impl State {
             && e != repo::STOPPED
         {
             let title = match op {
-                Op::Stage(_) => "Couldn\u{2019}t stage",
+                Op::Stage { .. } => "Couldn\u{2019}t stage",
                 Op::Unstage(_) => "Couldn\u{2019}t unstage",
                 Op::Discard { .. } => "Couldn\u{2019}t discard",
                 Op::Amend(..) => "Couldn\u{2019}t change the commit",
@@ -191,7 +188,7 @@ impl State {
                 Op::Branch(_) => "Couldn\u{2019}t make the branch",
                 Op::Take(..) => "Couldn\u{2019}t take that version",
                 Op::Continue(_) => "Couldn\u{2019}t continue",
-                Op::Abort(_) => "Couldn\u{2019}t abort",
+                Op::Abort(..) => "Couldn\u{2019}t abort",
                 Op::FastForward => "Couldn\u{2019}t pull",
                 Op::Replace(_) => "Couldn\u{2019}t replace",
                 Op::Restore(_) => "Couldn\u{2019}t undo everything",
@@ -230,6 +227,14 @@ impl State {
         }
     }
 
+    fn scan_failed(&mut self, e: String) {
+        self.loading = false;
+        self.trouble = Some(e);
+        self.edits.stop_waiting();
+        self.adopt_lost();
+        self.count();
+    }
+
     /// Shows the repository as it is now. What is not saved yet stays, in the diff as well.
     fn take_in(&mut self, fresh: Fresh) {
         let Fresh {
@@ -252,14 +257,21 @@ impl State {
             self.read_history_again();
         }
         if changed {
+            self.keep_dirty_previews();
             self.diffs = Rc::new(diffs);
             self.statuses = Rc::new(statuses(&self.snapshot.changes));
             self.source.list(&self.snapshot.changes);
         }
         if changed || self.stale {
             self.refill();
-            // They may be on files that the diff doesn't show.
-            self.find_notes();
+            // A live fill has already placed the notes. A commit view
+            // stands still, but other files may have moved underneath it.
+            if self.viewed_commit().is_some() {
+                self.find_notes();
+            }
+        } else {
+            self.keep_inline();
+            self.adopt_lost();
         }
         self.compare_again();
         let ignored = self.hold_ignored(listing.ignored);
@@ -289,27 +301,44 @@ impl State {
         let of = commit.map(|c| c.about.id.clone());
         let all = commit.map_or(&self.diffs, |c| &c.diffs);
         let changes = self.viewed_changes();
-        let (places, mut diffs): (Vec<usize>, _) = match &self.view {
-            None => (Vec::new(), Rc::default()),
-            Some(View { file: None, .. }) => ((0..changes.len()).collect(), all.clone()),
+        let places: Vec<usize> = match &self.view {
+            None => Vec::new(),
+            Some(View { file: None, .. }) => (0..changes.len()).collect(),
             Some(View {
                 file: Some((staged, path)),
                 ..
-            }) => {
-                let mut changes = changes.iter();
-                let at = changes.position(|c| c.staged == *staged && c.path == *path);
-                let diff = at.map(|i| all[i].clone());
-                (at.into_iter().collect(), Rc::new(Vec::from_iter(diff)))
+            }) => changes
+                .iter()
+                .position(|c| c.staged == *staged && c.path == *path)
+                .into_iter()
+                .collect(),
+        };
+        let draft = |c: &Change| {
+            if of.is_none() && crate::edit::holds_text(c) {
+                self.edits.overlay(&c.path)
+            } else {
+                None
             }
         };
-        if of.is_none() {
-            for (file, c) in places.iter().map(|i| &changes[*i]).enumerate() {
-                if let (false, None, Some(text)) = (c.staged, c.locked, self.edits.draft(&c.path)) {
-                    // The first one copies them all.
-                    Rc::make_mut(&mut diffs)[file] = diff(c, Some(text));
-                }
-            }
-        }
+        let whole = self.view.as_ref().is_some_and(|v| v.file.is_none());
+        let diffs = if whole && !places.iter().any(|&i| draft(&changes[i]).is_some()) {
+            all.clone()
+        } else {
+            // Build drafted files directly. Copying all of them first would
+            // discard the biggest copies on the very next line.
+            Rc::new(
+                places
+                    .iter()
+                    .map(|&i| {
+                        let c = &changes[i];
+                        match draft(c) {
+                            Some(text) => diff(c, Some(text)),
+                            None => all[i].clone(),
+                        }
+                    })
+                    .collect(),
+            )
+        };
         self.shown = places
             .iter()
             .map(|i| &changes[*i])
@@ -331,20 +360,28 @@ impl State {
         self.keep_pages();
         self.fold_reviewed();
         self.find_notes();
-        // Rune goes on editing a file whose text came back the same, wherever it is now.
-        if let Some(file) = self.diff.editing() {
-            if !self.is_live(file) {
-                self.diff.stop_edit();
-            } else if let Some((path, text)) = self.change(file).map(|c| (&c.path, &c.new)) {
-                self.edits.opened(&path.clone(), &text.clone());
-            }
-        }
+        self.keep_inline();
         if of.is_none() {
-            self.stale = false;
+            self.stale = self.edits.awaiting_scan();
             self.retyped = false;
         }
         self.adopt_lost();
         self.count();
+    }
+
+    /// Re-register a surviving inline edit even if the snapshot did not change.
+    /// Edits::loaded has removed the clean disk copies, including this editor's base.
+    fn keep_inline(&mut self) {
+        let Some(file) = self.diff.editing() else {
+            return;
+        };
+        if !self.is_live(file) || !self.change(file).is_some_and(crate::edit::holds_text) {
+            self.diff.stop_edit();
+        } else if let Some(f) = self.diff.files().get(file)
+            && let Some(text) = f.text(rune_kit::diff::Side::New)
+        {
+            self.edits.opened(f.path(), text);
+        }
     }
 
     /// Opens a tab for each unsaved file that no tab shows any more.
@@ -443,11 +480,18 @@ impl State {
         }
         // The diff has the unsaved text too.
         let live = self.viewed_commit().is_none();
-        let live = |i: usize| self.places.iter().position(|p| live && *p == i);
-        let files = self.diffs.iter().enumerate();
-        let files = files.map(|(i, f)| live(i).map_or(f, |file| &self.diff.files()[file]));
-        let (added, removed) =
-            files.fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
+        // fill_diff records places in change order. Consume each at most once.
+        let mut shown = self.places.iter().zip(self.diff.files()).peekable();
+        let (mut added, mut removed) = (0, 0);
+        for (i, original) in self.diffs.iter().enumerate() {
+            let f = if live && let Some((_, f)) = shown.next_if(|(at, _)| **at == i) {
+                f
+            } else {
+                original
+            };
+            added += f.additions();
+            removed += f.deletions();
+        }
         let files = self.statuses.len();
         let noun = if files == 1 { "file" } else { "files" };
         self.summary = match files {
@@ -460,6 +504,301 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(text: &str) -> Change {
+        Change {
+            path: "a".into(),
+            old_path: None,
+            status: Status::Modified,
+            staged: false,
+            old: "before".into(),
+            new: text.into(),
+            binary: false,
+            pictures: [None, None],
+            locked: None,
+            print: 1,
+            sides: None,
+        }
+    }
+
+    fn update(change: Change) -> Fresh {
+        Fresh {
+            diffs: vec![diff(&change, None)],
+            snapshot: repo::Snapshot {
+                changes: vec![change],
+                ..repo::Snapshot::default()
+            },
+            listing: repo::Listing::default(),
+            log: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_preview_that_starts_showing_a_draft_stays_after_the_next_scan() {
+        let files = crate::simulate::Scene::new("draft-preview");
+        files.write("a", "on disk");
+        for restart in [false, true] {
+            let mut s = State::load("draft-preview".into(), Some(&files.root));
+            s.edits.git = true;
+            s.take_in(update(file("on disk")));
+            let tx = &mut rune::Tx::default();
+            s.open("a", None, true, tx);
+            s.edits.changed("a", "edited".into());
+            let mut deleted = file("");
+            deleted.status = Status::Deleted;
+            let view = View::of(None, &deleted);
+            s.take_in(update(deleted));
+            s.open_diff(view, false, tx);
+            let b = s.buffers.current().unwrap();
+            assert!(b.preview && !s.is_dirty(b));
+            if restart {
+                let kept = s.as_kept();
+                s = State::load("draft-preview".into(), Some(&files.root));
+                s.edits.git = true;
+                s.bring_back(kept);
+            }
+            s.take_in(update(file("on disk")));
+            let b = s.buffers.current().unwrap();
+            assert!(s.is_dirty(b));
+            assert!(!b.preview);
+            let mut other = file("c");
+            other.path = "c".into();
+            s.open_diff(View::of(None, &other), false, tx);
+            assert_eq!(s.buffers.open.len(), 3);
+            assert!(s.buffers.current().unwrap().preview);
+            assert_eq!(s.edits.draft("a"), Some("edited"));
+        }
+    }
+
+    #[test]
+    fn draft_safety_while_a_restored_diff_waits_for_the_first_scan() {
+        let files = crate::simulate::Scene::new("waiting-draft");
+        files.write("a", "on disk");
+        for all in [true, false] {
+            for mode in 0..4 {
+                let mut s = State::load("waiting-draft".into(), Some(&files.root));
+                s.edits.git = true;
+                s.take_in(update(file("on disk")));
+                let view = if all {
+                    View::all(None)
+                } else {
+                    View::of(None, &file("on disk"))
+                };
+                s.open_diff(view, true, &mut rune::Tx::default());
+                s.edits.opened("a", "on disk");
+                s.edits.changed("a", "edited".into());
+                assert!(s.is_held("a") && !s.has("a"));
+                let k = serde_json::from_value(serde_json::to_value(s.as_kept()).unwrap()).unwrap();
+                let mut fresh = State::load("waiting-draft".into(), Some(&files.root));
+                fresh.edits.git = mode != 3;
+                fresh.bring_back(k);
+                assert!(fresh.is_held("a"));
+                if mode != 3 {
+                    assert!(!fresh.has("a"));
+                    let diff = fresh.buffers.current().unwrap();
+                    assert!(fresh.is_dirty(diff));
+                    assert_eq!(fresh.lost_with(std::slice::from_ref(&diff.path)), ["a"]);
+                }
+                match mode {
+                    0 => fresh.take_in(update(file("on disk"))),
+                    1 => {
+                        let mut staged = file("on disk");
+                        staged.staged = true;
+                        fresh.take_in(update(staged));
+                    }
+                    2 => fresh.scan_failed("read failed".into()),
+                    _ => {}
+                }
+                assert!(fresh.is_held("a"));
+                assert_eq!(fresh.has("a"), mode != 0);
+                assert_eq!(fresh.edits.draft("a"), Some("edited"));
+                if mode != 0 {
+                    let tab = fresh.buffers.open.iter().find(|t| t.path == "a").unwrap();
+                    assert_eq!(tab.edit.text, "edited");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draft_safety_for_an_empty_draft_and_missing_text() {
+        let files = crate::simulate::Scene::new("empty-draft");
+        files.write("a", "");
+        for kind in 0..5 {
+            let mut change = file("");
+            match kind {
+                0 => change.status = Status::Deleted,
+                1 => change.binary = true,
+                2 => change.locked = Some("unreadable"),
+                3 => change.staged = true,
+                _ => {}
+            }
+            let mut s = State::load("empty".into(), Some(&files.root));
+            s.edits.opened("a", "base");
+            s.edits.changed("a", String::new());
+            s.edits.loaded(&update(change).snapshot);
+            assert_eq!(s.edits.draft("a"), (kind < 4).then_some(""), "case {kind}");
+        }
+    }
+
+    #[test]
+    fn draft_safety_for_a_scan_from_before_saving_and_undoing() {
+        let files = crate::simulate::Scene::new("stale-scan");
+        files.write("a", "a");
+        let mut s = State::load("scan".into(), Some(&files.root));
+        let tx = &mut rune::Tx::default();
+        s.open("a", None, true, tx);
+        let old = update(file("a"));
+        s.buffers.current_mut().unwrap().edit.insert("saved ");
+        s.typed();
+        s.save_current(tx);
+        assert_eq!(files.text("a"), "saved a");
+        s.buffers.current_mut().unwrap().edit.undo();
+        s.typed();
+        assert_eq!(s.edits.draft("a"), Some("a"));
+        s.take_in(old);
+        assert_eq!(s.edits.draft("a"), Some("a"));
+        assert_eq!(s.buffers.current().unwrap().text(), "a");
+        assert_eq!(s.edits.disk("a"), Some("saved a"));
+        files.write("a", "a");
+        s.take_in(update(file("a")));
+        assert!(!s.edits.is_unsaved("a"));
+        assert_eq!(s.buffers.current().unwrap().text(), "a");
+    }
+
+    #[test]
+    fn draft_safety_for_a_live_edit_across_identical_snapshots() {
+        let mut s = State::load("live".into(), None);
+        s.view = Some(View::all(None));
+        s.take_in(update(file("a")));
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.edits.opened("a", "a");
+        s.take_in(update(file("a")));
+        assert_eq!(s.diff.editing(), Some(0));
+        s.edits.changed("a", "typed a".to_owned());
+        assert_eq!(s.edits.draft("a"), Some("typed a"));
+    }
+
+    #[test]
+    fn draft_safety_for_replace_all_and_undo_replace_while_editing_inline() {
+        use rune_kit::diff::Side;
+        let mut s = State::load("inline-replace".into(), None);
+        s.view = Some(View::all(None));
+        s.take_in(update(file("a")));
+        s.edits.opened("a", "a");
+        s.edits.changed("a", "mine a".into());
+        s.fill_diff();
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.replace(crate::replace::Replace {
+            query: repo::search::Query {
+                text: "mine".into(),
+                ..Default::default()
+            },
+            with: "ours".into(),
+            files: vec![("a".into(), vec![(1, 0)])],
+        });
+        assert_eq!(s.edits.draft("a"), Some("ours a"));
+        assert_eq!(s.diff.files()[0].text(Side::New), Some("ours a"));
+        assert_eq!(s.diff.editing(), None);
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.undo_replace();
+        assert_eq!(s.edits.draft("a"), Some("mine a"));
+        assert_eq!(s.diff.files()[0].text(Side::New), Some("mine a"));
+        assert_eq!(s.diff.editing(), None);
+    }
+
+    #[test]
+    fn draft_safety_for_reopening_a_diff_before_the_save_reaches_the_worker() {
+        use rune_kit::diff::Side;
+        let files = crate::simulate::Scene::new("inline-save");
+        files.write("a", "a");
+        let mut s = State::load("inline-save".into(), Some(&files.root));
+        s.view = Some(View::all(None));
+        s.take_in(update(file("a")));
+        s.edits.opened("a", "a");
+        s.edits.changed("a", "mine a".into());
+        s.fill_diff();
+        let tx = &mut rune::Tx::default();
+        s.save(vec!["a".into()], false, crate::edit::Then::Stay, tx);
+        assert_eq!(files.text("a"), "mine a");
+        s.fill_diff();
+        assert_eq!(s.diff.files()[0].text(Side::New), Some("mine a"));
+        s.take_in(update(file("a")));
+        assert_eq!(s.diff.files()[0].text(Side::New), Some("mine a"));
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.on_edit(0, rune_kit::diff::DiffEdit::Started, tx);
+        s.edits.changed("a", "more mine a".into());
+        s.save(vec!["a".into()], false, crate::edit::Then::Stay, tx);
+        assert_eq!(files.text("a"), "more mine a");
+        assert!(!s.edits.is_unsaved("a"));
+        // A real external write back to the old value must still win.
+        files.write("a", "a");
+        s.take_in(update(file("a")));
+        assert_eq!(s.diff.files()[0].text(Side::New), Some("a"));
+        assert!(!s.stale && s.diff.editing().is_none());
+    }
+
+    #[test]
+    fn draft_safety_for_a_pending_external_change_on_undo() {
+        use rune_kit::diff::DiffEdit;
+        let mut s = State::load("undo".into(), None);
+        s.view = Some(View::all(None));
+        s.take_in(update(file("base")));
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.edits.opened("a", "base");
+        // The text field has undone back to "base", but the newly arrived snapshot on disk
+        // differs and the app still has the unsaved value from the previous event.
+        s.edits.changed("a", "typed".to_owned());
+        s.snapshot.changes[0].new = "external".into();
+        s.diffs = Rc::new(vec![diff(&s.snapshot.changes[0], None)]);
+        // Another file was saved while this draft survived.
+        s.stale = true;
+        s.on_edit(0, DiffEdit::Changed, &mut rune::Tx::default());
+        assert!(!s.edits.is_unsaved("a"));
+        assert_eq!(
+            s.diff.files()[0].text(rune_kit::diff::Side::New),
+            Some("external")
+        );
+        assert_eq!(s.diff.editing(), None);
+    }
+
+    #[test]
+    fn draft_safety_when_a_closed_file_takes_the_name_of_an_open_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "beak-destination-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = State::load("stale".into(), Some(&dir));
+        let path = dir.join("b");
+        std::fs::write(&path, "original").unwrap();
+        s.open("b", None, true, &mut rune::Tx::default());
+        std::fs::write(&path, "replacement").unwrap();
+        s.follow_move("a", "b");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(s.edits.text("b"), Some("replacement"));
+        assert_eq!(s.buffers.open[0].text(), "replacement");
+    }
+
+    #[test]
+    fn draft_safety_when_a_file_becomes_uneditable() {
+        let mut s = State::load("gone".into(), None);
+        s.edits.git = true;
+        s.view = Some(View::all(None));
+        s.take_in(update(file("a")));
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.edits.opened("a", "a");
+        s.edits.changed("a", String::new());
+        let mut gone = file("");
+        gone.status = Status::Deleted;
+        s.take_in(update(gone));
+        s.adopt_lost();
+        assert_eq!(s.diff.editing(), None);
+        assert!(s.has("a"));
+        assert_eq!(s.edits.draft("a"), Some(""));
+        assert!(s.is_taken_by_text("closed", "a"));
+    }
 
     #[test]
     fn one_status_for_a_file_on_both_sides() {
@@ -492,5 +831,71 @@ mod tests {
                 ("old", Status::Deleted)
             ]
         );
+    }
+    #[test]
+    fn filling_a_single_file_diff_applies_its_draft_without_losing_it() {
+        let mut s = State::load("single-draft".into(), None);
+        let c = file("base");
+        s.snapshot.changes = vec![c.clone()];
+        s.diffs = Rc::new(vec![diff(&c, None)]);
+        s.view = Some(View::of(None, &c));
+        s.fill_diff();
+        assert_eq!(s.diff.files().len(), 1);
+        assert_eq!(
+            s.diff.files()[0].text(rune_kit::diff::Side::New),
+            Some("base")
+        );
+
+        s.edits.opened("a", "base");
+        s.edits.changed("a", "typed".to_owned());
+        s.fill_diff();
+        assert_eq!(s.diff.files().len(), 1);
+        assert_eq!(
+            s.diff.files()[0].text(rune_kit::diff::Side::New),
+            Some("typed")
+        );
+        assert_eq!(s.edits.draft("a"), Some("typed"));
+
+        assert!(s.diff.start_edit(0, 1, crate::work::diff_options()));
+        s.fill_diff();
+        assert_eq!(s.diff.editing(), Some(0));
+        assert_eq!(
+            s.diff.files()[0].text(rune_kit::diff::Side::New),
+            Some("typed")
+        );
+    }
+
+    #[test]
+    fn count_uses_the_shown_diffs_for_live_files() {
+        let change = |path: &str, old: &str, new: &str| Change {
+            path: path.to_owned(),
+            old_path: None,
+            status: Status::Modified,
+            staged: false,
+            old: old.to_owned(),
+            new: new.to_owned(),
+            binary: false,
+            pictures: [None, None],
+            locked: None,
+            print: 1,
+            sides: None,
+        };
+        let a = change("a", "a\nold\n", "a\n");
+        let b = change("b", "b\n", "B\n");
+        let c = change("c", "c\n1\n2\n", "c\n");
+        let raw = vec![diff(&a, None), diff(&b, None), diff(&c, None)];
+        let shown = vec![diff(&a, Some("a\nmore\nnew\n")), diff(&c, Some("c\nnew\n"))];
+        let mut s = State::load("count".into(), None);
+        s.edits.git = true;
+        s.view = Some(View::all(None));
+        s.snapshot.changes = vec![a, b, c];
+        s.statuses = Rc::new(statuses(&s.snapshot.changes));
+        s.places = vec![0, 2];
+        let added = shown[0].additions() + raw[1].additions() + shown[1].additions();
+        let removed = shown[0].deletions() + raw[1].deletions() + shown[1].deletions();
+        s.diffs = Rc::new(raw);
+        s.diff.set_shared_files(Rc::new(shown));
+        s.count();
+        assert_eq!(s.summary, format!("3 files  +{added} \u{2212}{removed}"));
     }
 }

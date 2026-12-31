@@ -21,6 +21,9 @@ use crate::{State, commands, panes};
 #[derive(Clone)]
 pub enum Note {
     Open(PathBuf),
+    /// An empty window can adopt a project. Route the remaining files
+    /// after it has decided whether to use that window or a new one.
+    OpenProject(PathBuf, Vec<PathBuf>),
     /// Goes to the tab of this file, and to a line.
     Go(String, Option<u32>),
     /// Runs the command at this place among all.
@@ -28,8 +31,10 @@ pub enum Note {
     /// Does this with the file at this path.
     Tab(Act, String),
     Commit(String),
-    /// Takes these tabs, of which the one at this path shows.
-    Take(Vec<Taken>, Option<String>),
+    /// Considers the offer still held by this window.
+    Take(String),
+    Accepted(Place, Vec<(String, Option<String>)>),
+    Refused(String),
     /// Gives its tabs to the window that it belongs to.
     Return,
     /// The tabs that were to come stay where they are.
@@ -41,20 +46,27 @@ pub enum Note {
     Gone(Vec<String>),
 }
 
-/// A tab on its way to another window.
-pub struct Taken {
+/// Keep the tabs in the small window until the owner actually accepts.
+struct Offer {
+    ticket: std::sync::Weak<()>,
+    tabs: Vec<Taken>,
+    current: Option<String>,
+}
+
+struct Taken {
     tab: Buffer,
     disk: String,
     unsaved: Option<String>,
 }
 
-impl Clone for Taken {
-    fn clone(&self) -> Taken {
-        Taken {
-            tab: self.tab.again(),
-            disk: self.disk.clone(),
-            unsaved: self.unsaved.clone(),
-        }
+impl Offer {
+    fn still_current(&self, s: &State) -> bool {
+        self.tabs
+            .iter()
+            .all(|t| s.has(&t.tab.path) && s.edits.draft(&t.tab.path) == t.unsaved.as_deref())
+            && s.edits
+                .unsaved()
+                .all(|p| self.tabs.iter().any(|t| t.tab.path == p))
     }
 }
 
@@ -66,6 +78,10 @@ struct Window {
     waker: Waker,
     /// To do as soon as it wakes up.
     inbox: Vec<Note>,
+    /// A window registered by open_as can still be waiting for its first poll.
+    ready: bool,
+    finder_front: bool,
+    offer: Option<Offer>,
     /// The files that it has open, and those with unsaved text.
     open: Vec<String>,
     unsaved: Vec<String>,
@@ -109,6 +125,9 @@ thread_local! {
 pub fn shows(key: &str, place: Place, root: &Path, waker: Waker) {
     let before = WINDOWS.with_borrow_mut(|all| match all.iter_mut().find(|w| w.key == key) {
         Some(w) => {
+            if w.place != place || w.root != root {
+                w.offer = None;
+            }
             root.clone_into(&mut w.root);
             w.waker = waker;
             Some(std::mem::replace(&mut w.place, place).id)
@@ -120,6 +139,9 @@ pub fn shows(key: &str, place: Place, root: &Path, waker: Waker) {
                 root: root.to_owned(),
                 waker,
                 inbox: Vec::new(),
+                ready: false,
+                finder_front: false,
+                offer: None,
                 open: Vec::new(),
                 unsaved: Vec::new(),
             });
@@ -141,7 +163,13 @@ pub fn focused(key: &str) {
 }
 
 pub fn closed(key: &str) {
-    WINDOWS.with_borrow_mut(|all| all.retain(|w| w.key != key));
+    let owner = WINDOWS.with_borrow_mut(|all| {
+        let i = all.iter().position(|w| w.key == key)?;
+        all.remove(i).place.owner
+    });
+    if let Some(id) = owner {
+        wake(|w| w.place.id == id, None);
+    }
 }
 
 /// Wakes the windows that are `meant`, with something to do. Says whether there are any.
@@ -162,6 +190,50 @@ fn wake(meant: impl Fn(&Window) -> bool, note: Option<Note>) -> bool {
 pub fn go_to_folder(folder: &Path) -> bool {
     let shows = |w: &Window| w.place.owner.is_none() && w.root == folder;
     wake(shows, Some(Note::Open(folder.to_owned())))
+}
+
+/// Focus requests made in earlier windows can run again as their inboxes
+/// are drained. Remember the final destination until all windows have run.
+fn finder_front(path: &Path, folder: bool) {
+    WINDOWS.with_borrow_mut(|all| {
+        let mains: Vec<_> = all.iter().filter(|w| w.place.owner.is_none()).collect();
+        let roots: Vec<_> = mains.iter().map(|w| w.root.as_path()).collect();
+        let Some(at) = pick(&roots, path, folder) else {
+            return;
+        };
+        let main = mains[at];
+        let mut target = main;
+        if !folder {
+            let file = path_in(&main.root, path);
+            if let Some(owner) = all
+                .iter()
+                .find(|w| w.place.owner == Some(main.place.id) && w.open.contains(&file))
+            {
+                target = owner;
+            }
+        }
+        let key = target.key.clone();
+        let pending = all.iter().any(opening);
+        for w in all {
+            w.finder_front = pending && w.key == key;
+        }
+    });
+}
+
+fn opening(w: &Window) -> bool {
+    !w.ready
+        || w.inbox
+            .iter()
+            .any(|n| matches!(n, Note::Open(_) | Note::OpenProject(..) | Note::Go(..)))
+}
+
+fn take_finder_front(all: &mut [Window]) -> Option<String> {
+    let i = all.iter().position(|w| w.finder_front)?;
+    if all.iter().any(opening) {
+        return None;
+    }
+    all[i].finder_front = false;
+    Some(all[i].key.clone())
 }
 
 /// Has all windows look at what they share.
@@ -227,7 +299,24 @@ impl State {
 
     /// Opens `paths`, each in the window that suits it.
     pub fn open_from_outside(&mut self, paths: &[PathBuf], tx: &mut Tx) {
-        for path in paths {
+        // AppKit can send the next batch before a blank window has
+        // adopted its project. Finish that decision before picking roots
+        // again, including when the first batch was just the folder.
+        if WINDOWS.with_borrow_mut(|all| {
+            for w in all {
+                for note in &mut w.inbox {
+                    if let Note::OpenProject(_, rest) = note {
+                        rest.extend_from_slice(paths);
+                        return true;
+                    }
+                }
+            }
+            false
+        }) {
+            return;
+        }
+        let mut last = None;
+        for (i, path) in paths.iter().enumerate() {
             let folder = path.is_dir();
             let real = if folder {
                 repo::open(path).map(|(root, _)| root).ok()
@@ -235,16 +324,39 @@ impl State {
                 std::fs::canonicalize(path).ok()
             };
             let real = real.unwrap_or_else(|| path.clone());
-            let key = WINDOWS.with_borrow(|all| {
+            if i + 1 == paths.len() {
+                last = Some((real.clone(), folder));
+            }
+            let target = WINDOWS.with_borrow(|all| {
                 let all: Vec<_> = all.iter().filter(|w| w.place.owner.is_none()).collect();
                 let roots: Vec<&Path> = all.iter().map(|w| w.root.as_path()).collect();
-                pick(&roots, &real, folder).map(|at| all[at].key.clone())
+                let w = all[pick(&roots, &real, folder)?];
+                let new = folder && w.root != real;
+                Some((w.key.clone(), new, w.root.as_os_str().is_empty()))
             });
-            let there = key.filter(|key| *key != self.key);
-            let note = || Some(Note::Open(real.clone()));
-            if !there.is_some_and(|key| wake(|w| w.key == key, note())) {
+            let Some((key, new, empty)) = target.filter(|(key, ..)| *key != self.key) else {
                 self.open_here(&real, tx);
+                continue;
+            };
+            // Register a new root immediately. Deferring this to the last
+            // window's inbox could misroute files later in the same batch.
+            if new && !empty {
+                crate::open_window(Some(real));
+                continue;
             }
+            let note = if new {
+                Note::OpenProject(real.clone(), paths[i + 1..].to_vec())
+            } else {
+                Note::Open(real.clone())
+            };
+            if !wake(|w| w.key == key, Some(note)) {
+                self.open_here(&real, tx);
+            } else if new {
+                return;
+            }
+        }
+        if let Some((path, folder)) = last {
+            finder_front(&path, folder);
         }
     }
 
@@ -252,12 +364,18 @@ impl State {
     pub fn poll_windows(&mut self, tx: &mut Tx) -> bool {
         let notes = WINDOWS.with_borrow_mut(|all| {
             let window = all.iter_mut().find(|w| w.key == self.key);
-            window.map(|w| std::mem::take(&mut w.inbox))
+            window.map(|w| {
+                w.ready = true;
+                std::mem::take(&mut w.inbox)
+            })
         });
         let notes = notes.unwrap_or_default();
         let mut changed = !notes.is_empty();
         for note in notes {
             self.on_note(note, tx);
+        }
+        if let Some(key) = WINDOWS.with_borrow_mut(|all| take_finder_front(all)) {
+            tx.focus_window(key);
         }
         if let Some(owner) = self.place.owner
             && !any(|w| w.place.id == owner)
@@ -269,13 +387,23 @@ impl State {
             }
             changed = true;
         }
-        WINDOWS.with_borrow_mut(|all| {
+        let released = WINDOWS.with_borrow_mut(|all| {
             if let Some(w) = all.iter_mut().find(|w| w.key == self.key) {
+                if w.offer.as_ref().is_some_and(|o| !o.still_current(self)) {
+                    w.offer = None;
+                }
                 let open = self.panes().flat_map(|p| &p.open);
                 w.open = open.map(|b| b.path.clone()).collect();
+                let dirty = !w.unsaved.is_empty();
                 w.unsaved = self.edits.unsaved().map(str::to_owned).collect();
+                return dirty && w.unsaved.is_empty();
             }
+            false
         });
+        if released && let Some(id) = self.place.owner {
+            // The owner could be waiting to ask about all the drafts at once.
+            wake(|w| w.place.id == id, None);
+        }
         if self.closing && !self.waits_for_small() {
             self.closing = false;
             self.close_window(tx);
@@ -288,9 +416,29 @@ impl State {
         changed
     }
 
+    /// Quit can run between the owner's transfer and the next poll here.
+    /// Apply just its acknowledgement before writing the last snapshot.
+    pub fn finish_return(&mut self, tx: &mut Tx) {
+        let accepted = WINDOWS.with_borrow_mut(|all| {
+            let w = all.iter_mut().find(|w| w.key == self.key)?;
+            let i = w
+                .inbox
+                .iter()
+                .position(|n| matches!(n, Note::Accepted(..)))?;
+            Some(w.inbox.remove(i))
+        });
+        if let Some(note) = accepted {
+            self.on_note(note, tx);
+        }
+    }
+
     fn on_note(&mut self, note: Note, tx: &mut Tx) {
         match note {
             Note::Open(path) => return self.open_here(&path, tx),
+            Note::OpenProject(path, rest) => {
+                self.open_here(&path, tx);
+                return self.open_from_outside(&rest, tx);
+            }
             Note::Go(path, line) => {
                 self.use_pane_of(&path);
                 self.open_in_window(&path, line, true, tx);
@@ -298,7 +446,62 @@ impl State {
             Note::Run(at) => commands::run_for_other(at, self, tx),
             Note::Tab(act, path) => self.on_tab(act, &path, tx),
             Note::Commit(id) => self.go_to_commit(&id, tx),
-            Note::Take(tabs, current) => self.take_tabs(tabs, current, tx),
+            Note::Take(from) => {
+                let pending = WINDOWS.with_borrow_mut(|all| {
+                    let w = all.iter_mut().find(|w| w.key == from)?;
+                    if w.place.owner != Some(self.place.id) || w.root != self.edits.root {
+                        return None;
+                    }
+                    let offer = w.offer.take()?;
+                    offer.ticket.upgrade()?;
+                    Some((w.place, offer))
+                });
+                let Some((place, offer)) = pending else {
+                    self.closing = false;
+                    return;
+                };
+                for t in &offer.tabs {
+                    let path = &t.tab.path;
+                    if !is_untitled(path) && self.edits.is_unsaved(path) {
+                        self.closing = false;
+                        wake(|w| w.key == from, Some(Note::Refused(path.clone())));
+                        return;
+                    }
+                }
+                let paths = offer
+                    .tabs
+                    .iter()
+                    .map(|t| (t.tab.path.clone(), t.unsaved.clone()))
+                    .collect();
+                self.take_tabs(offer.tabs, offer.current, tx);
+                self.keep_with(from.clone(), crate::kept::Kept::default());
+                wake(|w| w.key == from, Some(Note::Accepted(place, paths)));
+            }
+            Note::Accepted(place, paths) => {
+                if self.place != place {
+                    return;
+                }
+                let mut released = Vec::new();
+                for (path, text) in paths {
+                    if self.edits.draft(&path) == text.as_deref() {
+                        self.edits.forget(&path);
+                        released.push(path);
+                    }
+                }
+                self.drop_tabs(&released);
+                if self.edits.unsaved().next().is_some() {
+                    let _ = self.keep(false);
+                    self.ask_owner(Note::Stay);
+                } else {
+                    self.edits.ask = None;
+                }
+                return;
+            }
+            Note::Refused(path) => {
+                let message =
+                    format!("{path} has other changes in the main window. Save them first.");
+                self.notice("Can\u{2019}t move back", message);
+            }
             Note::Return => return self.return_tabs(),
             Note::Stay => {
                 self.closing = false;
@@ -378,17 +581,6 @@ impl State {
         self.drop_tabs(&diffs);
         self.adopt_lost();
         let open = || self.panes().flat_map(|p| &p.open);
-        let owner = self.place.owner;
-        let taken = open().find(|b| {
-            let there = |w: &Window| Some(w.place.id) == owner && w.unsaved.contains(&b.path);
-            !is_untitled(&b.path) && any(there)
-        });
-        if let Some(path) = taken.map(|b| b.path.clone()) {
-            let message = format!("{path} has other changes in the main window. Save them first.");
-            self.ask_owner(Note::Stay);
-            self.notice("Can\u{2019}t move back", message);
-            return;
-        }
         // What is on both sides goes there once.
         let here = &self.buffers;
         let twice = |b: &&Buffer| here.has(&b.path) && !here.open.iter().any(|o| o.id == b.id);
@@ -398,16 +590,28 @@ impl State {
             unsaved: self.edits.draft(&b.path).map(str::to_owned),
         });
         let current = self.buffers.current().map(|b| b.path.clone());
-        if !self.ask_owner(Note::Take(tabs.collect(), current)) {
-            return;
+        let offer = Offer {
+            ticket: self.edits.ticket(),
+            tabs: tabs.collect(),
+            current,
+        };
+        let ready = WINDOWS.with_borrow_mut(|all| {
+            let Some(w) = all.iter_mut().find(|w| w.key == self.key) else {
+                return false;
+            };
+            if w.offer.is_some() || w.inbox.iter().any(|n| matches!(n, Note::Accepted(..))) {
+                return false;
+            }
+            w.offer = Some(offer);
+            true
+        });
+        if ready && !self.ask_owner(Note::Take(self.key.clone())) {
+            WINDOWS.with_borrow_mut(|all| {
+                if let Some(w) = all.iter_mut().find(|w| w.key == self.key) {
+                    w.offer = None;
+                }
+            });
         }
-        let open: Vec<_> = open().map(|b| b.path.clone()).collect();
-        for path in &open {
-            self.edits.forget(path);
-        }
-        // Whatever was asked about them no longer is for this window.
-        self.edits.ask = None;
-        self.drop_tabs(&open);
     }
 
     fn take_tabs(&mut self, tabs: Vec<Taken>, current: Option<String>, tx: &mut Tx) {
@@ -448,19 +652,16 @@ impl State {
     /// which is no longer on disk but may be the last there is of its text.
     pub fn is_taken_by_text(&self, old: &str, new: &str) -> bool {
         let family = self.place.family();
-        let mut open: Vec<String> = WINDOWS.with_borrow(|all| {
-            let others = all.iter();
-            let others = others.filter(|w| w.key != self.key && w.place.family() == family);
-            others.flat_map(|w| w.open.iter().cloned()).collect()
-        });
-        let own = self.panes().flat_map(|p| &p.open);
-        open.extend(own.map(|b| b.path.clone()));
-        let mut targets = open.iter().filter_map(|p| after_move(p, old, new));
-        // Nobody knows here what is unsaved in another window.
-        targets.any(|p| {
-            after_move(&p, old, new).is_none()
-                && (self.edits.is_unsaved(&p) || self.is_elsewhere(&p))
-        })
+        let replaced = |p: &str| crate::source::within(p, new) && !crate::source::within(p, old);
+        self.edits.would_displace(old, new)
+            || WINDOWS.with_borrow(|all| {
+                let others = all
+                    .iter()
+                    .filter(|w| w.key != self.key && w.place.family() == family);
+                others
+                    .flat_map(|w| w.open.iter().chain(&w.unsaved))
+                    .any(|p| replaced(p))
+            })
     }
 
     /// Closes the tabs of deleted files whose paths open ones get as `old` becomes `new`.
@@ -504,6 +705,10 @@ impl State {
 
     /// Has the tabs of what was `old` go by its new name.
     pub fn follow_move(&mut self, old: &str, new: &str) {
+        if self.edits.would_displace(old, new) {
+            self.notice("File moved", format!("{old} moved to {new} while you were editing. Your drafts still have their original names."));
+            return;
+        }
         self.make_way(old, new);
         let moved = |p: &mut String| {
             if let Some(new) = after_move(p, old, new) {
@@ -512,7 +717,14 @@ impl State {
         };
         self.edits.moved(old, new);
         self.move_notes(old, new);
+        self.move_history(old, new);
         for b in panes::all(&mut self.buffers, &mut self.beside) {
+            if b.diff.is_none()
+                && crate::source::within(&b.path, new)
+                && !crate::source::within(&b.path, old)
+            {
+                b.refresh(&mut self.edits);
+            }
             moved(&mut b.path);
             // One of a commit stays what it was.
             if let Some(View {
@@ -531,6 +743,171 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn participating(key: &str, owner: Option<u64>) -> State {
+        let mut s = State::load(key.into(), None);
+        s.place.owner = owner;
+        shows(key, s.place, &s.edits.root, std::sync::Arc::new(|| {}));
+        s
+    }
+
+    fn edit(s: &mut State, text: &str) {
+        s.edits.opened("a", "base");
+        s.edits.changed("a", text.into());
+        s.adopt_lost();
+    }
+
+    #[test]
+    fn quitting_between_acceptance_and_release_keeps_just_one_draft() {
+        let mut main = participating("main", None);
+        let mut one = participating("first", Some(main.place.id));
+        let tx = &mut Tx::default();
+        edit(&mut one, "unsaved");
+        one.return_tabs();
+        main.poll_windows(tx);
+        one.finish_return(tx);
+        assert!(one.edits.unsaved().next().is_none() && !one.has("a"));
+        assert_eq!(main.edits.draft("a"), Some("unsaved"));
+        closed("main");
+        closed("first");
+    }
+
+    #[test]
+    fn closing_owner_wakes_as_the_last_draft_returns() {
+        let mut main = participating("main", None);
+        let wakes = std::sync::Arc::new(AtomicU64::new(0));
+        let count = wakes.clone();
+        shows(
+            "main",
+            main.place,
+            &main.edits.root,
+            std::sync::Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let mut one = participating("first", Some(main.place.id));
+        let tx = &mut Tx::default();
+        edit(&mut one, "unsaved");
+        one.poll_windows(tx);
+        main.close_window(tx);
+        one.poll_windows(tx);
+        main.poll_windows(tx);
+        assert!(main.closing);
+        let before = wakes.load(Ordering::Relaxed);
+        one.poll_windows(tx);
+        assert!(wakes.load(Ordering::Relaxed) > before);
+        main.poll_windows(tx);
+        assert!(!main.closing && main.edits.ask.is_some());
+        assert_eq!(main.edits.draft("a"), Some("unsaved"));
+        closed("main");
+        closed("first");
+    }
+
+    #[test]
+    fn a_changed_offer_moves_no_tabs_even_before_the_source_polls() {
+        let mut main = participating("main", None);
+        let mut one = participating("first", Some(main.place.id));
+        let tx = &mut Tx::default();
+        edit(&mut one, "one");
+        one.edits.opened("b", "base");
+        one.edits.changed("b", "two".into());
+        one.adopt_lost();
+        one.poll_windows(tx);
+        one.return_tabs();
+        one.edits.changed_lines("b", "later", false);
+        main.poll_windows(tx);
+        one.poll_windows(tx);
+        assert!(main.edits.draft("a").is_none() && main.edits.draft("b").is_none());
+        assert_eq!(one.edits.draft("a"), Some("one"));
+        assert_eq!(one.edits.draft("b"), Some("later"));
+        closed("main");
+        closed("first");
+    }
+
+    #[test]
+    fn two_handoffs_during_close_do_not_overwrite_one_another() {
+        let mut main = participating("main", None);
+        let mut one = participating("first", Some(main.place.id));
+        let mut two = participating("second", Some(main.place.id));
+        let tx = &mut Tx::default();
+        edit(&mut one, "one");
+        edit(&mut two, "two");
+        one.poll_windows(tx);
+        two.poll_windows(tx);
+        main.close_window(tx);
+        for _ in 0..3 {
+            one.poll_windows(tx);
+            two.poll_windows(tx);
+            main.poll_windows(tx);
+        }
+        assert_eq!(main.edits.draft("a"), Some("one"));
+        assert_eq!(two.edits.draft("a"), Some("two"));
+        assert!(one.edits.draft("a").is_none());
+        assert!(!main.closing && two.edits.ask.is_some());
+        for key in ["main", "first", "second"] {
+            closed(key)
+        }
+    }
+
+    #[test]
+    fn a_handoff_requires_the_same_owner_and_the_same_text() {
+        let mut main = participating("main", None);
+        let mut one = participating("first", Some(main.place.id));
+        let tx = &mut Tx::default();
+        edit(&mut one, "draft");
+        one.return_tabs();
+        main.place = Place::new();
+        shows(
+            "main",
+            main.place,
+            &main.edits.root,
+            std::sync::Arc::new(|| {}),
+        );
+        main.poll_windows(tx);
+        one.poll_windows(tx);
+        assert!(main.edits.draft("a").is_none());
+        assert_eq!(one.edits.draft("a"), Some("draft"));
+        assert!(!one.is_small());
+        one.place.owner = Some(main.place.id);
+        shows(
+            "first",
+            one.place,
+            &one.edits.root,
+            std::sync::Arc::new(|| {}),
+        );
+        one.return_tabs();
+        main.poll_windows(tx);
+        edit(&mut one, "later");
+        one.poll_windows(tx);
+        assert_eq!(main.edits.draft("a"), Some("draft"));
+        assert_eq!(one.edits.draft("a"), Some("later"));
+        closed("main");
+        closed("first");
+    }
+
+    #[test]
+    fn finder_preserves_the_final_target_until_earlier_windows_are_ready() {
+        let base = Path::new("/test/main");
+        let project = base.join("project");
+        let wake = std::sync::Arc::new(|| {});
+        shows("main", Place::new(), base, wake.clone());
+        shows("incoming", Place::new(), &project, wake);
+        finder_front(&project, true);
+        finder_front(&base.join("selected.txt"), false);
+        WINDOWS.with_borrow_mut(|all| {
+            assert_eq!(all.len(), 2);
+            all[0].ready = true;
+            assert_eq!(take_finder_front(all), None);
+            all[1].ready = true;
+            all[1].inbox.push(Note::Open(project.join("other.txt")));
+            assert_eq!(take_finder_front(all), None);
+            all[1].inbox.clear();
+            assert_eq!(take_finder_front(all).as_deref(), Some("main"));
+            assert_eq!(take_finder_front(all), None);
+        });
+        closed("incoming");
+        closed("main");
+    }
 
     #[test]
     fn picks_the_window_that_shows_it_or_the_last() {

@@ -1,7 +1,6 @@
 //! The diffs, with the headers, fold bars and stripes of `@pierre/diffs`.
 use std::cell::Cell;
 use std::f32::consts::{PI, SQRT_2};
-use std::rc::Rc;
 use std::sync::LazyLock;
 
 use rune::{Anim, Cursor, El, Icon, Pixels, PixelsWrap, Span, Tx, col, icon, rich, row, text};
@@ -10,6 +9,7 @@ use rune_kit::diff::{
     DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FileStatus, FoldRow, Side,
 };
 
+use crate::buffers::Buffer;
 use crate::theme::{
     self, ADDED, BG, DELETED, EMPTY_GUTTER, FAINT, MODIFIED, MUTED, SEPARATOR, STRIPE, TEXT, hex,
 };
@@ -35,26 +35,40 @@ fn base(k: &Kit) -> DiffView<State> {
 
 /// The diffs, in a column of this width.
 ///
-/// Keeps how far it is scrolled down in `scroll`.
-pub fn changes(s: &State, width: f32, scroll: &Rc<Cell<f32>>, k: &Kit) -> El {
-    let scroll = scroll.clone();
+/// Each tab keeps its own position in the shared diff viewer.
+pub fn changes(s: &State, width: f32, b: &Buffer, k: &Kit) -> El {
+    let (x, y) = (b.scroll_x.clone(), b.scroll.clone());
     let (header_kit, row_kit) = (k.clone(), k.clone());
     let (find_kit, note_kit) = (k.clone(), k.clone());
+    // Consecutive rows generally belong to the same file.
+    let gutters = base(k);
+    let last = Cell::new((usize::MAX, 0.0));
+    let line_h = settings::line_h();
     base(k)
         .syntax_theme(theme::syntax(k))
         .fold_row(FoldRow::LineInfo)
         .scroll_bar(true)
-        .on_scroll_offset(move |at| scroll.set(at.offset[1].max(0.0)))
+        .on_scroll_offset(move |at| {
+            x.set(at.offset[0].max(0.0));
+            y.set(at.offset[1].max(0.0));
+        })
         .on_edit(State::on_edit)
         .on_comment(|s: &mut State, lines, _: &mut Tx| s.write_note(lines))
-        .annotation(move |s: &State, a| review::under(s, a, &note_kit))
+        .annotation(move |s: &State, a| review::under(s, a, width, &note_kit))
         .text_highlights(move |s: &State, file, at| {
             s.diff_find.highlights(&s.diff, file, at, &find_kit)
         })
         .file_header(move |s: &State, file, _| header(s, file, width, &header_kit))
         .decorate_row(move |s: &State, meta, el| match meta.kind {
             DiffRowKind::Gap(gap) => fold_bar(s, meta.file, gap, &row_kit),
-            DiffRowKind::Line => blocks::hovered(s, meta, line(s, meta, el, width, &row_kit)),
+            DiffRowKind::Line => {
+                let (file, mut gutter) = last.get();
+                if file != meta.file {
+                    gutter = gutters.annotation_gutter_w(&s.diff, meta.file);
+                    last.set((meta.file, gutter));
+                }
+                blocks::hovered(s, meta, line(s, meta, el, width, gutter, line_h))
+            }
             DiffRowKind::FileHeader if s.is_page(meta.file) && !s.is_folded(meta.file) => {
                 // As wide as the window, though lines of other files may be wider.
                 let page = pages::view(s, meta.file, &row_kit);
@@ -306,12 +320,11 @@ fn middle() -> El {
 
 /// A code line, parted from its line numbers and, in split mode, from the other side, which is
 /// striped where it has no such line. Each line in view has these parts, so they are as few as can be.
-fn line(s: &State, meta: DiffRowMeta, el: El, width: f32, k: &Kit) -> El {
-    let gutter = base(k).annotation_gutter_w(&s.diff, meta.file);
+fn line(s: &State, meta: DiffRowMeta, el: El, width: f32, gutter: f32, line_h: f32) -> El {
     let cursor = s.diff.cursor().filter(|c| c.file == meta.file);
     let part = |key: &str, x: f32, w: f32| {
         let part = row().key(key).absolute(x, 0.0).w(w);
-        part.h(settings::line_h()).a11y_hidden()
+        part.h(line_h).a11y_hidden()
     };
     // It makes way for the button for a note, which the pointed at and the selected line have.
     let edge = |key: &str, x: f32, old: Option<u32>, new: Option<u32>| {
@@ -342,7 +355,7 @@ fn line(s: &State, meta: DiffRowMeta, el: El, width: f32, k: &Kit) -> El {
             } else {
                 let room = (half - gutter).max(0.0);
                 over.child(part(keys[1], x, gutter - LINE).fill(hex(EMPTY_GUTTER)))
-                    .child(striped(part(keys[2], x + gutter, room), meta.index))
+                    .child(striped(part(keys[2], x + gutter, room), meta.index, line_h))
             };
         }
         // Where the two sides meet.
@@ -370,7 +383,7 @@ fn line(s: &State, meta: DiffRowMeta, el: El, width: f32, k: &Kit) -> El {
 }
 
 /// Draws diagonal stripes 8 points apart on `el`, which carry on from one line to the next.
-fn striped(el: El, index: usize) -> El {
+fn striped(el: El, index: usize, line_h: f32) -> El {
     const PITCH: f32 = 8.0;
     /// One picture that repeats, which is quicker than to draw each stripe. Two pixels a point.
     static TILE: LazyLock<Pixels> = LazyLock::new(|| {
@@ -380,7 +393,7 @@ fn striped(el: El, index: usize) -> El {
         let rgba = pixels.flat_map(|(x, y)| [255, 255, 255, alpha(x, y)]);
         Pixels::from_rgba(SIDE, SIDE, rgba.collect())
     });
-    let phase = (index as f32 * settings::line_h()) % PITCH;
+    let phase = (index as f32 * line_h) % PITCH;
     el.pixels_wrap(&TILE, [-phase, 0.0, PITCH, PITCH], PixelsWrap::Repeat)
         .pixels_tint(hex(STRIPE))
 }

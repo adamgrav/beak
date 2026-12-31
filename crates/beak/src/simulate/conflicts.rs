@@ -172,8 +172,12 @@ impl Conflicts {
         let (left, merged) = (self.left(), self.merges());
         let index = |s: &Self| FILES.map(|(name, _)| s.git(&["show", &format!(":{name}")]).1);
         let staged = index(self);
+        let working = FILES.map(|(name, _)| self.disk(name));
         let notice = |s: &Self| matches!(s.rt.state.edits.ask, Some(Ask::Notice(..)));
         let before = notice(self);
+        let shown = repo::snapshot(&self.root, repo::Compare::Stages)
+            .unwrap()
+            .stamps();
         let op = self.rt.state.worker.as_ref().unwrap().deliver();
         self.rt.frame(DT);
         self.rt.frame(DT);
@@ -182,9 +186,18 @@ impl Conflicts {
         let mut done = true;
         match &op {
             None => {}
-            Some(Op::Stage(paths)) => {
-                then.retain(|p| !paths.contains(p));
-                for (i, (name, _)) in FILES.iter().enumerate() {
+            Some(Op::Stage {
+                paths,
+                check: clean,
+            }) => {
+                done = !clean.iter().any(|p| {
+                    self.disk(p)
+                        .is_some_and(|text| crate::conflicts::has_markers(&text))
+                });
+                if done {
+                    then.retain(|p| !paths.contains(p));
+                }
+                for (i, (name, _)) in FILES.iter().enumerate().filter(|_| done) {
                     if paths.iter().any(|p| p == name) {
                         let (now, disk) = (&index(self)[i], self.disk(name));
                         let same = Some(now) == disk.as_ref();
@@ -192,8 +205,8 @@ impl Conflicts {
                     }
                 }
             }
-            Some(Op::Take(path, ours)) => {
-                done = then.remove(path);
+            Some(Op::Take(expected, ours)) => {
+                done = then.remove(&expected.path);
                 let there = self.disk(GONE.0).is_some();
                 check("takes", !done || there == *ours, || {
                     format!("there: {there}")
@@ -208,15 +221,37 @@ impl Conflicts {
                     check("commits", index(self) == staged, || format!("{staged:?}"))?;
                 }
             }
-            Some(Op::Abort(_)) => {
-                done = merged;
+            Some(Op::Abort(_, expected)) => {
+                // git merge --abort keeps unstaged changes where the index is
+                // already at HEAD. If it would have to overwrite a later save
+                // to a staged resolution, Git refuses the abort instead.
+                let blocked = FILES.iter().enumerate().any(|(i, (name, [_, ours, _]))| {
+                    !left.contains(*name)
+                        && staged[i] != *ours
+                        && working[i].as_ref() != Some(&staged[i])
+                });
+                done = merged && *expected == shown && !blocked;
+                let now = index(self);
                 if done {
                     then.clear();
-                    for (name, [_, ours, _]) in FILES {
-                        let disk = self.disk(name);
-                        let back = disk.as_deref() == Some(ours) && !self.merges();
-                        check("aborts", back, || format!("{name} is {disk:?}"))?;
-                    }
+                }
+                for (i, (name, [_, ours, _])) in FILES.into_iter().enumerate() {
+                    let disk = self.disk(name);
+                    let want = if done && staged[i] != ours {
+                        Some(ours)
+                    } else {
+                        working[i].as_deref()
+                    };
+                    let at = if done { ours } else { &staged[i] };
+                    let back = disk.as_deref() == want
+                        && now[i] == at
+                        && self.merges() == (merged && !done);
+                    check("aborts", back, || {
+                        format!(
+                            "{name} is {disk:?} expected {want:?}, index {:?} expected {at:?}",
+                            now[i]
+                        )
+                    })?;
                 }
             }
             Some(op) => return Err(Failure::assert("known", format!("{op:?}"))),
@@ -247,6 +282,143 @@ impl Drop for Conflicts {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn queued_version_never_deletes_an_edit_saved_after_the_question() {
+    let mut scene = Conflicts::start();
+    scene.step(Step::Version).unwrap();
+    scene.step(Step::Press(Button::DeleteFile)).unwrap();
+    fs::write(scene.root.join(GONE.0), "a later save\n").unwrap();
+    let op = scene.rt.state.worker.as_ref().unwrap().deliver();
+    assert!(matches!(op, Some(Op::Take(..))));
+    scene.rt.frame(DT);
+    scene.rt.frame(DT);
+    assert_eq!(scene.disk(GONE.0).as_deref(), Some("a later save\n"));
+    assert!(scene.left().contains(GONE.0));
+    assert!(matches!(scene.rt.state.edits.ask, Some(Ask::Notice(..))));
+}
+
+#[test]
+fn queued_abort_never_replaces_a_save_made_after_confirmation() {
+    let mut scene = Conflicts::start();
+    scene.step(Step::Abort).unwrap();
+    scene.step(Step::Press(Button::Abort)).unwrap();
+    fs::write(scene.root.join("a.txt"), "a later save\n").unwrap();
+    let op = scene.rt.state.worker.as_ref().unwrap().deliver();
+    assert!(matches!(op, Some(Op::Abort(..))));
+    scene.rt.frame(DT);
+    scene.rt.frame(DT);
+    assert_eq!(scene.disk("a.txt").as_deref(), Some("a later save\n"));
+    assert!(scene.merges());
+    assert!(matches!(scene.rt.state.edits.ask, Some(Ask::Notice(..))));
+}
+
+#[test]
+fn save_instead_of_discard_cancels_the_destructive_choice() {
+    for abort in [false, true] {
+        let mut scene = Conflicts::start();
+        scene.step(Step::Open(0)).unwrap();
+        scene.step(Step::Ours).unwrap();
+        let wanted = scene.texts[0].now.clone();
+        assert!(scene.rt.state.edits.is_unsaved("a.txt"));
+        if abort {
+            scene.step(Step::Abort).unwrap();
+            scene.step(Step::Press(Button::Abort)).unwrap();
+        } else {
+            scene.run(|s, _| s.choose_version("a.txt"));
+            scene.step(Step::Press(Button::KeepTheirs)).unwrap();
+        }
+        scene.step(Step::Press(Button::Save)).unwrap();
+        assert!(!scene.rt.state.busy.any());
+        assert!(scene.rt.state.worker.as_ref().unwrap().deliver().is_none());
+        assert_eq!(scene.disk("a.txt"), Some(wanted));
+        assert!(scene.merges() && scene.left().contains("a.txt"));
+    }
+}
+
+#[test]
+fn save_after_an_abort_compares_the_result_with_the_actual_draft() {
+    for (choice, matches) in [(Step::Ours, true), (Step::Theirs, false)] {
+        let mut scene = Conflicts::start();
+        for step in [
+            Step::Open(0),
+            Step::Abort,
+            Step::Press(Button::Abort),
+            choice,
+            Step::Work,
+        ] {
+            scene.step(step).unwrap();
+            scene.verify().unwrap();
+        }
+        let name = FILES[0].0;
+        let restored = scene.disk(name).unwrap();
+        assert_eq!(restored, FILES[0].1[1]);
+        let edits = &scene.rt.state.edits;
+        assert_ne!(edits.disk(name), Some(restored.as_str()));
+        let draft = edits.draft(name).unwrap().to_owned();
+        assert_eq!(draft == restored, matches);
+        scene.step(Step::Save).unwrap();
+        scene.verify().unwrap();
+        assert_eq!(scene.disk(name).unwrap(), restored);
+        let edits = &scene.rt.state.edits;
+        assert_eq!(edits.draft(name), (!matches).then_some(draft.as_str()));
+        assert_eq!(matches!(edits.ask, Some(Ask::Changed(..))), !matches);
+    }
+}
+
+#[test]
+fn abort_respects_edits_saved_after_staging_a_resolution() {
+    for choice in [Step::Ours, Step::Theirs] {
+        let mut scene = Conflicts::start();
+        for step in [
+            Step::Open(0),
+            choice,
+            Step::Resolved,
+            Step::Work,
+            Step::Work,
+            Step::Undo,
+            Step::Save,
+            Step::Work,
+        ] {
+            scene.step(step).unwrap();
+            scene.verify().unwrap();
+        }
+        let name = FILES[0].0;
+        let saved = scene.disk(name).unwrap();
+        assert!(saved.contains("<<<<<<< HEAD"));
+        assert!(!scene.left().contains(name));
+        for step in [Step::Abort, Step::Press(Button::Abort), Step::Work] {
+            scene.step(step).unwrap();
+            scene.verify().unwrap();
+        }
+        assert_eq!(scene.disk(name).unwrap(), saved);
+        assert_eq!(scene.merges(), matches!(choice, Step::Theirs));
+        assert_eq!(
+            matches!(scene.rt.state.edits.ask, Some(Ask::Notice(..))),
+            scene.merges()
+        );
+    }
+}
+
+#[test]
+fn undoing_the_last_choice_after_abort_refreshes_from_disk() {
+    let mut scene = Conflicts::start();
+    for step in [
+        Step::Abort,
+        Step::Press(Button::Abort),
+        Step::Open(0),
+        Step::Theirs,
+        Step::Work,
+        Step::Undo,
+    ] {
+        scene.step(step).unwrap();
+        scene.verify().unwrap();
+    }
+    assert_eq!(
+        scene.rt.state.buffers.current().unwrap().edit.text,
+        FILES[0].1[1]
+    );
 }
 
 impl Model for Conflicts {
@@ -358,18 +530,22 @@ impl Model for Conflicts {
             Step::Both => self.keep(Keep::Both),
             Step::Walk(forward) => self.run(move |s, tx| s.step_change(forward, tx)),
             Step::Undo => {
-                self.run(|s, _| {
+                // Undo can clear the draft. In that case typed() immediately
+                // shows a newer disk version (for example after an abort).
+                // Check the actual undo first, then model that refresh.
+                let (send, received) = std::sync::mpsc::channel();
+                self.run(move |s, _| {
                     let Some(b) = s.buffers.current_mut() else {
                         return;
                     };
                     let before = b.edit.text.clone();
                     b.edit.undo();
                     if b.edit.text != before {
+                        send.send(b.edit.text.clone()).unwrap();
                         s.typed();
                     }
                 });
-                if let Some(i) = self.front() {
-                    let now = self.rt.state.buffers.current().unwrap().edit.text.clone();
+                if let (Some(i), Ok(now)) = (self.front(), received.try_recv()) {
                     let text = &mut self.texts[i];
                     if now != text.now {
                         let at = text.before.iter().rposition(|t| *t == now);
@@ -379,6 +555,9 @@ impl Model for Conflicts {
                         text.before.truncate(at);
                         text.now = now;
                     }
+                    if !self.is_unsaved(i) {
+                        self.read();
+                    }
                 }
             }
             Step::Save => {
@@ -386,12 +565,24 @@ impl Model for Conflicts {
                     return Ok(());
                 };
                 let name = FILES[i].0;
-                let base = self.rt.state.edits.disk(name).map(str::to_owned);
-                let unsaved = self.is_unsaved(i);
-                let asks = unsaved && self.disk(name) != base;
+                let before = self.disk(name);
+                let edits = &self.rt.state.edits;
+                let draft = edits.draft(name).map(str::to_owned);
+                // After Abort, Git can already have written the chosen side.
+                // A third version still needs the user's decision.
+                let asks =
+                    draft.is_some() && before.as_deref() != edits.disk(name) && before != draft;
                 self.run(|s, tx| s.save_current(tx));
-                let is = self.rt.state.edits.ask.is_some();
+                let is = matches!(self.rt.state.edits.ask, Some(Ask::Changed(..)));
                 check("asks-first", is == asks, || format!("asks: {is}"))?;
+                let expected = if asks { before } else { draft.or(before) };
+                let disk = self.disk(name);
+                check("save", disk == expected, || {
+                    format!("{name} holds {disk:?}, expected {expected:?}")
+                })?;
+                check("keeps-draft", self.is_unsaved(i) == asks, || {
+                    format!("unsaved after Save: {}", self.is_unsaved(i))
+                })?;
             }
             Step::Resolved => {
                 let pressed = self.rt.try_click_by_role("button", "Mark as Resolved");
@@ -406,7 +597,7 @@ impl Model for Conflicts {
             Step::Version => self.run(|s, _| s.choose_version(GONE.0)),
             Step::Abort => self.run(|s, _| {
                 if let Some(doing) = s.snapshot.doing {
-                    s.edits.ask = Some(Ask::Abort(doing));
+                    s.edits.ask = Some(Ask::Abort(doing, s.snapshot.stamps()));
                 }
             }),
             Step::Work => self.work()?,

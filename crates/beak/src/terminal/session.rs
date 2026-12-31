@@ -18,6 +18,8 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Config;
 use alacritty_terminal::tty::{self, Shell};
 use rune::Waker;
+use rustix::process::{Pid, getpgid, getsid};
+use rustix::termios::tcgetpgrp;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Size {
@@ -93,72 +95,160 @@ thread_local! {
     static SHELLS: RefCell<Vec<Running>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The exact foreground job named in a close, quit or restart question.
+/// A later command can have the same title and run in the same shell.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Job {
+    shell: u32,
+    group: i32,
+    name: String,
+}
+
+#[cfg(test)]
+impl Job {
+    pub fn example(name: &str) -> Self {
+        Self {
+            shell: 0,
+            group: 0,
+            name: name.into(),
+        }
+    }
+}
+
+pub fn names(jobs: &[Job]) -> Vec<String> {
+    jobs.iter().map(|j| j.name.clone()).collect()
+}
+
 struct Running {
     shell: u32,
+    /// A duplicate scoped to the session, independent of the I/O thread.
+    master: std::fs::File,
     /// When the user agreed to end what runs in it.
-    agreed: Option<Instant>,
+    agreed: Option<(Job, Instant)>,
 }
 
 /// How long that holds: windows close and the app quits one after the other, but may also stay.
 const HOLDS: Duration = Duration::from_secs(20);
 
-/// Notes that what runs in `shells` may end, or in all of them.
-pub fn agree(shells: Option<&[u32]>) {
+/// Keep the answer through the other windows' questions. Use the jobs
+/// that were shown, even if a different one has started since.
+pub fn agree(jobs: &[Job]) {
     SHELLS.with_borrow_mut(|all| {
-        let meant = all.iter_mut();
-        for s in meant.filter(|s| shells.is_none_or(|of| of.contains(&s.shell))) {
-            s.agreed = Some(Instant::now());
+        for s in all {
+            if let Some(job) = jobs.iter().find(|job| job.shell == s.shell) {
+                s.agreed = Some((job.clone(), Instant::now()));
+            }
         }
     });
 }
 
+impl Running {
+    /// Alacritty starts a new session led by the shell. A job can receive
+    /// notes only while its leader still owns this terminal.
+    fn foreground(&self, ending: bool) -> Option<Job> {
+        let front = tcgetpgrp(&self.master).ok()?;
+        let shell = Pid::from_raw(self.shell.try_into().ok()?)?;
+        if front == shell || front.as_raw_pid() <= 1 {
+            return None;
+        }
+        let name = (getsid(Some(front)) == Ok(shell) && getpgid(Some(front)) == Ok(front))
+            .then(|| name_of(front))
+            .flatten();
+        if tcgetpgrp(&self.master) != Ok(front) {
+            return None;
+        }
+        // A foreground pipeline may still be running after its leader
+        // exits. Ask before closing, without offering it as a recipient.
+        let name = name.or_else(|| ending.then(|| "a program".to_owned()))?;
+        Some(Job {
+            shell: self.shell,
+            group: front.as_raw_pid(),
+            name,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn name_of(pid: Pid) -> Option<String> {
+    let mut name = [0u8; 128];
+    // SAFETY: proc_name writes at most the supplied length and borrows
+    // this live buffer only for the duration of the call.
+    let len = unsafe {
+        libc::proc_name(
+            pid.as_raw_pid(),
+            name.as_mut_ptr().cast(),
+            name.len() as u32,
+        )
+    };
+    let bytes = name.get(..usize::try_from(len).ok()?)?;
+    let name = String::from_utf8_lossy(bytes);
+    let name = name.trim_end_matches('\0').trim_start_matches('-');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn name_of(pid: Pid) -> Option<String> {
+    let name = Command::new("/bin/ps")
+        .args(["-p", &pid.as_raw_pid().to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&name.stdout);
+    let name = name.trim().rsplit('/').next()?.trim_start_matches('-');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// The programs that shells wait for, in all windows.
-pub fn running() -> Vec<String> {
-    running_in(&SHELLS.with_borrow(|all| all.iter().map(|s| s.shell).collect::<Vec<_>>()))
+pub fn running() -> Vec<Job> {
+    SHELLS.with_borrow(|all| all.iter().filter_map(|s| s.foreground(true)).collect())
 }
 
 /// Those in `shells`, or in all, that the user has not agreed to end.
-pub fn to_end(shells: Option<&[u32]>) -> Vec<String> {
-    let agreed = |s: &Running| s.agreed.is_some_and(|at| at.elapsed() < HOLDS);
-    let left: Vec<u32> = SHELLS.with_borrow(|all| {
-        let left = all.iter().filter(|s| !agreed(s)).map(|s| s.shell);
-        left.filter(|s| shells.is_none_or(|of| of.contains(s)))
+pub fn to_end(shells: Option<&[u32]>) -> Vec<Job> {
+    SHELLS.with_borrow(|all| {
+        all.iter()
+            .filter(|s| shells.is_none_or(|of| of.contains(&s.shell)))
+            .filter_map(|s| {
+                let job = s.foreground(true)?;
+                let allowed = s
+                    .agreed
+                    .as_ref()
+                    .is_some_and(|(shown, at)| *shown == job && at.elapsed() < HOLDS);
+                (!allowed).then_some(job)
+            })
             .collect()
-    });
-    running_in(&left)
+    })
 }
 
-/// Those that one of `shells` waits for.
-pub fn running_in(shells: &[u32]) -> Vec<String> {
-    if shells.is_empty() {
-        return Vec::new();
-    }
-    let mut ps = Command::new("/bin/ps");
-    let out = ps.args(["-axo", "pid=,pgid=,tpgid=,comm="]).output();
-    out.map_or_else(
-        |_| Vec::new(),
-        |out| in_front(&String::from_utf8_lossy(&out.stdout), shells),
+/// Subshells can be foreground jobs with bracketed paste enabled.
+fn shell_prompt(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "nu"
+            | "elvish"
+            | "xonsh"
+            | "yash"
+            | "pwsh"
+            | "rbash"
+            | "rksh"
     )
 }
 
-/// The names of the programs that have the terminals of `shells`, by what `ps` lists.
-fn in_front(listed: &str, shells: &[u32]) -> Vec<String> {
-    let all: Vec<(u32, i64, i64, &str)> = listed.lines().filter_map(parse_process).collect();
-    let of = |shell: &u32| {
-        let (.., group, front, _) = *all.iter().find(|p| p.0 == *shell)?;
-        let found = all.iter().find(|p| i64::from(p.0) == front)?;
-        let name = found.3.rsplit('/').next()?;
-        (front != group).then(|| name.trim_start_matches('-').to_owned())
-    };
-    shells.iter().filter_map(of).collect()
-}
-
-fn parse_process(line: &str) -> Option<(u32, i64, i64, &str)> {
-    let (pid, rest) = line.trim().split_once(' ')?;
-    let (group, rest) = rest.trim_start().split_once(' ')?;
-    let (front, name) = rest.trim_start().split_once(' ')?;
-    let numbers = (pid.parse().ok()?, group.parse().ok()?, front.parse().ok()?);
-    Some((numbers.0, numbers.1, numbers.2, name.trim()))
+pub fn has_recipient(shell: u32) -> bool {
+    SHELLS.with_borrow(|all| {
+        all.iter()
+            .find(|s| s.shell == shell)
+            .and_then(|s| s.foreground(false))
+            .is_some_and(|job| !shell_prompt(&job.name))
+    })
 }
 
 /// The user's shell. In a Nix development shell, `SHELL` is a bash made for running builds.
@@ -216,6 +306,7 @@ impl Session {
         };
         let pty = tty::new(&options, size.window(), 0)?;
         let shell_id = pty.child().id();
+        let master = pty.file().try_clone()?;
         let config = Config {
             // For programs that want to know Shift-Return from Return.
             kitty_keyboard: true,
@@ -229,6 +320,7 @@ impl Session {
         SHELLS.with_borrow_mut(|all| {
             all.push(Running {
                 shell: shell_id,
+                master,
                 agreed: None,
             });
         });
@@ -365,9 +457,35 @@ mod tests {
         // The shell may still be taking the terminal back.
         assert!(until(|| running().is_empty()));
         s.send(&b"sleep 60\r"[..]);
-        assert!(until(|| running() == ["sleep"]));
+        assert!(until(|| names(&running()) == ["sleep"]));
+        assert!(has_recipient(s.shell));
+        let other = start().unwrap();
+        assert!(!has_recipient(other.shell));
+        assert!(to_end(Some(&[other.shell])).is_empty());
+        assert_eq!(names(&to_end(None)), ["sleep"]);
+        let shown = to_end(Some(&[s.shell]));
+        agree(&shown);
+        assert!(to_end(None).is_empty());
+        assert_eq!(names(&running()), ["sleep"]);
+        other.send(&b"sleep 60\r"[..]);
+        // The group exists for an instant before the shell execs sleep.
+        assert!(until(|| names(&to_end(None)) == ["sleep"]));
+        assert!(has_recipient(other.shell));
+        other.send(&b"\x03"[..]);
+        assert!(until(|| !has_recipient(other.shell)));
+        assert!(to_end(None).is_empty());
+        drop(other);
+        // Cancelling the quit and starting a new job in this same tab
+        // does not give permission to end the second job.
+        s.send(&b"\x03"[..]);
+        assert!(until(|| running().is_empty()));
+        s.send(&b"sleep 60\r"[..]);
+        assert!(until(|| names(&running()) == ["sleep"]));
+        assert_eq!(to_end(None), running());
+        agree(&shown);
+        assert_eq!(names(&to_end(None)), ["sleep"]);
         drop(s);
-        assert_eq!(running(), Vec::<String>::new());
+        assert!(running().is_empty());
         assert!(until(|| !runs()));
 
         let s = start().unwrap();

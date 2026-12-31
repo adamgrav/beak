@@ -67,7 +67,7 @@ fn line(phase: &Phase) -> String {
         Phase::Available => "Update available",
         Phase::Loading(_) => "Downloading update",
         Phase::Ready => "Update ready",
-        Phase::Busy(programs) => return ends(programs),
+        Phase::Busy(programs) => return ends(&crate::terminal::names(programs)),
         Phase::Restarting => "Restarting\u{2026}",
         Phase::ByHand(why) => why,
         Phase::Failed(_) => "Couldn\u{2019}t update. Nothing has changed.",
@@ -79,7 +79,9 @@ fn line(phase: &Phase) -> String {
 fn more(phase: &Phase) -> Option<String> {
     match phase {
         Phase::Failed(why) => Some(why.clone()),
-        Phase::Busy(programs) if programs.len() > 1 => Some(programs.join(", ")),
+        Phase::Busy(programs) if programs.len() > 1 => {
+            Some(crate::terminal::names(programs).join(", "))
+        }
         _ => None,
     }
 }

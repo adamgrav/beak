@@ -179,6 +179,102 @@ impl Drop for Windows {
     }
 }
 
+#[test]
+fn finder_batches_match_the_project_opened_by_the_previous_path() {
+    use std::fs;
+
+    let mut scene = Windows::start();
+    let main = scene.files.root.clone();
+    let project = main.join("one");
+    let nested = project.join("two");
+    let last = main.join("three");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&last).unwrap();
+    for dir in [&project, &nested, &last] {
+        fs::write(dir.join("new.txt"), "hello").unwrap();
+    }
+    let paths = [
+        project.clone(),
+        project.join("new.txt"),
+        nested.clone(),
+        nested.join("new.txt"),
+        nested.clone(),
+        last.clone(),
+        last.join("new.txt"),
+        main.join("a.txt"),
+    ];
+    scene.run(0, move |s, tx| s.open_from_outside(&paths, tx));
+    scene.settle();
+    let occurrences = |dir: &std::path::Path| {
+        scene
+            .all
+            .iter()
+            .filter(|(_, rt)| rt.state.edits.root == dir)
+            .count()
+    };
+    for root in [&main, &project, &nested, &last] {
+        assert_eq!(occurrences(root), 1, "{root:?}");
+        let s = &scene
+            .all
+            .iter()
+            .find(|(_, rt)| rt.state.edits.root == *root)
+            .unwrap()
+            .1
+            .state;
+        assert_eq!(s.buffers.open.len(), 1);
+        assert!(s.has(if *root == main { "a.txt" } else { "new.txt" }));
+    }
+    assert_eq!(scene.all.len(), 4);
+}
+
+#[test]
+fn finder_lets_another_blank_window_adopt_the_nested_folder_first() {
+    let mut scene = Windows::start();
+    let nested = scene.files.root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("note");
+    std::fs::write(&file, "draft").unwrap();
+    let paths = [nested.clone(), file, nested.clone()];
+    open_as(None, |_| None);
+    scene.settle();
+    windows::focused(&scene.all[1].0);
+    scene.run(0, move |s, tx| s.open_from_outside(&paths, tx));
+    assert_eq!(scene.all.len(), 2);
+    assert!(scene.state(0).buffers.open.is_empty());
+    assert_eq!(scene.state(1).edits.root, nested);
+    assert!(scene.state(1).has("note"));
+}
+
+#[test]
+fn finder_waits_for_a_pending_project_across_separate_batches() {
+    for with_first_file in [false, true] {
+        let mut scene = Windows::start();
+        let nested = scene.files.root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut first = vec![nested.clone()];
+        if with_first_file {
+            let path = nested.join("first");
+            std::fs::write(&path, "first").unwrap();
+            first.push(path);
+        }
+        let second = [nested.join("second")];
+        std::fs::write(&second[0], "second").unwrap();
+        open_as(None, |_| None);
+        scene.settle();
+        windows::focused(&scene.all[1].0);
+        scene.run(0, move |s, tx| {
+            s.open_from_outside(&first, tx);
+            windows::focused(&s.key);
+            s.open_from_outside(&second, tx);
+        });
+        assert_eq!(scene.all.len(), 2);
+        assert!(scene.state(0).buffers.open.is_empty());
+        assert_eq!(scene.state(1).edits.root, nested);
+        assert_eq!(scene.state(1).has("first"), with_first_file);
+        assert!(scene.state(1).has("second"));
+    }
+}
+
 impl Model for Windows {
     const ID: &'static str = "windows";
     const ABOUT: &'static str = "Move tabs between a window and its small ones";

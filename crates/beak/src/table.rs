@@ -241,23 +241,43 @@ impl Table {
 
 /// What differs between two texts: where in `from`, and what is there in `to`.
 pub fn difference<'a>(from: &str, to: &'a str) -> (Range<usize>, &'a str) {
+    difference_inside(from, to, 0, 0)
+}
+
+/// The first head and last tail bytes are known equal. Search the prefix
+/// right through that suffix: repeated lines must be attributed exactly
+/// as in a fresh comparison.
+pub fn difference_inside<'a>(
+    from: &str,
+    to: &'a str,
+    head: usize,
+    tail: usize,
+) -> (Range<usize>, &'a str) {
     // It runs for each letter that is typed, so many bytes at a time.
     const BLOCK: usize = 64;
     let (a, b) = (from.as_bytes(), to.as_bytes());
-    let blocks = a.as_chunks::<BLOCK>().0.iter().zip(b.as_chunks().0);
-    let mut start = blocks.take_while(|(a, b)| a == b).count() * BLOCK;
+    let shortest = a.len().min(b.len());
+    let head = head.min(shortest);
+    let blocks = a[head..]
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(b[head..].as_chunks().0);
+    let mut start = head + blocks.take_while(|(a, b)| a == b).count() * BLOCK;
     let bytes = a[start..].iter().zip(&b[start..]);
     start += bytes.take_while(|(a, b)| a == b).count();
     while !from.is_char_boundary(start) {
         start -= 1;
     }
-    let (a, b) = (&a[start..], &b[start..]);
+    let tail = tail.min(shortest - start);
+    let (a, b) = (&a[start..a.len() - tail], &b[start..b.len() - tail]);
     let (ends, others) = (a.as_rchunks::<BLOCK>().1, b.as_rchunks().1);
     let blocks = ends.iter().rev().zip(others.iter().rev());
     let mut same = blocks.take_while(|(a, b)| a == b).count() * BLOCK;
     let rest = (&a[..a.len() - same], &b[..b.len() - same]);
     let bytes = rest.0.iter().rev().zip(rest.1.iter().rev());
     same += bytes.take_while(|(a, b)| a == b).count();
+    same += tail;
     while !from.is_char_boundary(from.len() - same) {
         same -= 1;
     }

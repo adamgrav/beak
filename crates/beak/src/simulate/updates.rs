@@ -44,7 +44,7 @@ fn says_what_there_is_and_can_be_sent_away() {
     assert!(!rt.state.pill.open);
     assert_eq!(update::now(), Phase::Available);
     // It does not end programs that nobody was told of, whichever window is asked next.
-    update::pretend(Phase::Busy(vec!["cargo".to_owned()]));
+    update::pretend(Phase::Busy(vec![crate::terminal::Job::example("cargo")]));
     rt.frame(DT);
     assert!(press(&mut rt, "Restart to update"));
     assert!(matches!(update::now(), Phase::Busy(_)));

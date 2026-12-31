@@ -36,6 +36,7 @@ pub enum Spot {
 
 /// A tab as it is dragged.
 pub struct Dragged {
+    ticket: std::sync::Weak<()>,
     window: String,
     side: u32,
     root: PathBuf,
@@ -44,9 +45,20 @@ pub struct Dragged {
     unsaved: Option<(String, String)>,
 }
 
+/// Keep the destination's snapshot until the drag is acknowledged by the
+/// source. Only that pair may retire the source copy of the draft.
+struct Accepted {
+    source: String,
+    root: PathBuf,
+    unsaved: Option<String>,
+    path: String,
+    side: u32,
+    dest: String,
+    window: Box<crate::kept::Kept>,
+}
+
 thread_local! {
-    /// Another window took the tab that is dragged.
-    static TAKEN: Cell<bool> = const { Cell::new(false) };
+    static TAKEN: Cell<Option<Accepted>> = const { Cell::new(None) };
 }
 
 /// The open files of both sides.
@@ -56,6 +68,20 @@ pub fn all<'a>(
 ) -> impl Iterator<Item = &'a mut Buffer> {
     let beside = beside.iter_mut().flat_map(|p| &mut p.open);
     here.open.iter_mut().chain(beside)
+}
+
+impl Buffers {
+    pub fn give_steps(&mut self, to: &mut Buffer) {
+        if let Some(b) = self.open.iter_mut().find(|b| b.path == to.path) {
+            b.give_steps(to);
+        }
+    }
+
+    pub fn receive_steps(&mut self, from: &mut Buffer) {
+        if let Some(b) = self.open.iter_mut().find(|b| b.path == from.path) {
+            from.give_steps(b);
+        }
+    }
 }
 
 impl State {
@@ -75,7 +101,14 @@ impl State {
     pub fn refresh(&mut self) {
         self.buffers.refresh(&mut self.edits);
         if let Some(beside) = &mut self.beside {
-            beside.refresh(&mut self.edits);
+            for b in &mut beside.open {
+                // Both panes must reflect one read even during an external write.
+                if let Some(source) = self.buffers.open.iter().find(|o| o.path == b.path) {
+                    b.follow(source);
+                } else {
+                    b.refresh(&mut self.edits);
+                }
+            }
         }
     }
 
@@ -86,14 +119,17 @@ impl State {
         };
         let mut open = self.beside.iter_mut().flat_map(|p| &mut p.open);
         if let Some(other) = open.find(|o| o.path == b.path) {
-            other.set_text(&b.edit.text);
+            other.follow(b);
             other.preview = false;
         }
     }
 
     /// Makes `new` the side in use, and returns the one that was.
-    fn replace_pane(&mut self, new: Buffers) -> Buffers {
+    fn replace_pane(&mut self, mut new: Buffers) -> Buffers {
         self.buffers.blur();
+        for b in &mut new.open {
+            self.buffers.give_steps(b);
+        }
         let mut old = std::mem::replace(&mut self.buffers, new);
         // Those are of the window.
         self.buffers.recent = std::mem::take(&mut old.recent);
@@ -144,7 +180,13 @@ impl State {
     }
 
     pub fn close_here(&mut self, paths: &[String], tx: &mut Tx) {
+        self.edits.revoke_transfer();
         for path in paths {
+            if let Some(other) = &mut self.beside
+                && let Some(b) = self.buffers.open.iter_mut().find(|b| b.path == *path)
+            {
+                other.receive_steps(b);
+            }
             self.buffers.close(path, tx);
         }
         self.settle();
@@ -189,9 +231,15 @@ impl State {
         }
         let open = &mut self.buffers.open;
         let at = if let Some(there) = open.iter().position(|b| b.path == path) {
+            if !copy {
+                tab.give_steps(&mut open[there]);
+            }
             open[there].preview = false;
             there
         } else {
+            if copy && let Some(other) = &mut self.beside {
+                other.give_steps(&mut tab);
+            }
             let at = at.unwrap_or(self.buffers.active + 1).min(open.len());
             open.insert(at, tab);
             at
@@ -233,12 +281,16 @@ impl State {
         };
         let kept = self.window_of(b, at);
         self.let_go(path, tx);
-        crate::open_as(kept.folder(), |_| Some(kept));
+        crate::open_as(kept.folder(), |key| {
+            self.keep_with(key.to_owned(), kept.clone());
+            Some(kept)
+        });
     }
 
     pub fn dragged(&self, side: u32, path: &str) -> Dragged {
         let mut unsaved = self.edits.drafts().filter(|(p, ..)| *p == path);
         Dragged {
+            ticket: self.edits.ticket(),
             window: self.key.clone(),
             side,
             root: self.edits.root.clone(),
@@ -254,9 +306,18 @@ impl State {
         self.spot = None;
         let taken = TAKEN.take();
         match how {
-            PayloadDragOutcome::Dropped if taken => {
-                self.use_pane(side);
-                self.let_go(path, tx);
+            PayloadDragOutcome::Dropped => {
+                if let Some(t) = taken
+                    && t.source == self.key
+                    && t.side == side
+                    && t.path == path
+                    && t.root == self.edits.root
+                    && t.unsaved.as_deref() == self.edits.draft(path)
+                {
+                    self.use_pane(side);
+                    self.let_go(path, tx);
+                    self.keep_with(t.dest, *t.window);
+                }
             }
             PayloadDragOutcome::ReleasedOutside { screen } => {
                 self.use_pane(side);
@@ -275,7 +336,7 @@ impl State {
             }
             return;
         }
-        if is_diff(&d.path) {
+        if is_diff(&d.path) || d.ticket.upgrade().is_none() {
             return;
         }
         let path = if is_untitled(&d.path) {
@@ -287,29 +348,53 @@ impl State {
         let Some(path) = path else {
             return;
         };
+        if d.unsaved.is_some() && self.edits.is_unsaved(&path) {
+            let message = format!("{path} has other changes in this window. Save them first.");
+            self.notice("Can\u{2019}t move it here", message);
+            return;
+        }
+        let empty = self.buffers.open.is_empty();
+        // A new editor must start with the draft. Installing it after
+        // opening the file would add an undo step for unrelated disk text.
+        let before = d
+            .unsaved
+            .as_ref()
+            .and_then(|_| self.edits.disk(&path).map(str::to_owned));
         if let Some((disk, text)) = &d.unsaved {
-            if self.edits.is_unsaved(&path) {
-                let message = format!("{path} has other changes in this window. Save them first.");
-                self.notice("Can\u{2019}t move it here", message);
-                return;
-            }
             self.edits.opened(&path, disk);
             self.edits.changed(&path, text.clone());
+        }
+        if !is_untitled(&path) && self.load_tab(&path, false).is_none() {
+            if d.unsaved.is_some() {
+                self.edits.forget(&path);
+                if let Some(disk) = before {
+                    self.edits.opened(&path, &disk);
+                }
+            }
+            return;
+        }
+        if d.unsaved.is_some() {
             self.refresh();
             self.stale = true;
         }
-        let empty = self.buffers.open.is_empty();
-        // It comes beside what is open, a preview included.
-        if !is_untitled(&path) && self.load_tab(&path, false).is_some() {
+        if !is_untitled(&path) {
             self.open_in_window(&path, None, true, tx);
         }
         if self.has(&path) {
-            TAKEN.set(true);
             let here = self.buffers.id;
             let to = if empty { Target::In(here, None) } else { to };
             if to != Target::In(here, None) {
                 self.send_tab(&path, here, to, false, tx);
             }
+            TAKEN.set(Some(Accepted {
+                source: d.window.clone(),
+                root: d.root.clone(),
+                unsaved: d.unsaved.as_ref().map(|(_, text)| text.clone()),
+                path: d.path.clone(),
+                side: d.side,
+                dest: self.key.clone(),
+                window: Box::new(self.as_kept()),
+            }));
             tx.focus_window(self.key.clone());
         }
     }
@@ -471,6 +556,50 @@ mod tests {
     }
 
     #[test]
+    fn failed_handoff_never_creates_a_second_draft() {
+        let missing = std::env::temp_dir().join(format!(
+            "beak-drag-{}-{}",
+            std::process::id(),
+            crate::kept::now()
+        ));
+        fs::create_dir(&missing).unwrap();
+        let root = fs::canonicalize(&missing).unwrap();
+        fs::write(root.join("a"), "a").unwrap();
+        let tx = &mut Tx::default();
+        let mut from = window("one", &root, &["a"], tx);
+        let mut to = window("two", &root, &[], tx);
+        from.edits.changed("a", "new a".into());
+        let d = from.dragged(from.buffers.id, "a");
+        fs::remove_file(root.join("a")).unwrap();
+        to.dropped(&d, Target::Side(true), tx);
+        assert!(TAKEN.take().is_none());
+        assert_eq!(from.edits.draft("a"), Some("new a"));
+        assert!(!to.edits.is_unsaved("a") && !to.has("a"));
+        assert!(to.edits.ask.is_some());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_late_handoff_cannot_retire_a_newer_edit() {
+        let tx = &mut Tx::default();
+        let mut from = State::load("one".into(), None);
+        let mut to = State::load("two".into(), None);
+        from.new_tab(tx);
+        from.buffers.current_mut().unwrap().edit.insert("first");
+        from.typed();
+        let side = from.buffers.id;
+        let path = from.buffers.current().unwrap().path.clone();
+        let d = from.dragged(side, &path);
+        from.buffers.current_mut().unwrap().edit.insert(" second");
+        from.typed();
+        to.dropped(&d, Target::Side(true), tx);
+        from.drag_ended(side, &path, PayloadDragOutcome::Dropped, tx);
+        assert_eq!(from.edits.draft(&path), Some("first second"));
+        assert!(from.has(&path));
+        assert!(to.edits.unsaved().next().is_none() && to.buffers.open.is_empty());
+    }
+
+    #[test]
     fn a_dropped_tab_replaces_no_preview() {
         let root = std::env::temp_dir().join(format!("beak-previews-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -492,6 +621,156 @@ mod tests {
         to.open("c", None, false, tx);
         assert_eq!(names(&to.buffers), ["c", "b"]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_split_copies_internal_cr_and_lf_without_normalizing_twice() {
+        let f = crate::simulate::Scene::new("split-cr");
+        f.write("a", "ab\nc");
+        let tx = &mut Tx::default();
+        let mut s = window("split-cr", &f.root, &["a"], tx);
+        let b = s.buffers.current_mut().unwrap();
+        b.edit.set_caret(1);
+        b.edit.insert("\r");
+        b.edit.insert("\n");
+        assert_eq!(b.text(), "a\r\nb\nc");
+        s.typed();
+        s.send_tab("a", s.buffers.id, Target::Side(true), true, tx);
+        for p in s.panes() {
+            assert_eq!(p.current().unwrap().text(), "a\r\nb\nc");
+            assert_eq!(p.current().unwrap().edit.focus, 3);
+        }
+        s.refresh();
+        for p in s.panes() {
+            assert_eq!(p.current().unwrap().text(), "a\r\nb\nc");
+        }
+        s.buffers.current_mut().unwrap().edit.insert("z");
+        s.typed();
+        for p in s.panes() {
+            assert_eq!(p.current().unwrap().text(), "a\r\nzb\nc");
+        }
+    }
+
+    #[test]
+    fn split_reopen_after_one_line_save_preserves_the_shared_line_endings() {
+        let f = crate::simulate::Scene::new("split-reopen");
+        f.write("a", "base\r\n");
+        f.write("b", "other");
+        let tx = &mut Tx::default();
+        let mut s = window("split-reopen", &f.root, &["a"], tx);
+        let left = s.buffers.id;
+        let b = s.buffers.current_mut().unwrap();
+        b.edit.set_selection(0, 5);
+        b.edit.insert("one");
+        s.typed();
+        s.save_current(tx);
+        assert_eq!(fs::read_to_string(f.root.join("a")).unwrap(), "one");
+
+        s.open("b", None, true, tx);
+        s.send_tab("b", left, Target::Side(true), false, tx);
+        let right = s.buffers.id;
+        assert_ne!(left, right);
+        s.open_in_window("a", None, true, tx);
+        s.use_pane(left);
+        s.buffers.current_mut().unwrap().edit.insert("\n");
+        s.typed();
+        assert_eq!(s.edits.draft("a"), Some("one\r\n"));
+        s.refresh();
+        for p in s.panes() {
+            assert_eq!(p.current().unwrap().edit.text, "one\n");
+            assert_eq!(p.current().unwrap().text(), "one\r\n");
+        }
+        s.use_pane(right);
+        s.buffers.current_mut().unwrap().edit.undo();
+        s.typed();
+        assert_eq!(s.edits.draft("a"), None);
+        for p in s.panes() {
+            assert_eq!(p.current().unwrap().edit.text, "one");
+        }
+    }
+
+    #[test]
+    fn opening_the_same_file_after_a_disk_edit_updates_both_panes_before_saving() {
+        let f = crate::simulate::Scene::new("split-new-disk");
+        f.write("a", "old\n");
+        f.write("b", "other");
+        let tx = &mut Tx::default();
+        let mut s = window("split-new-disk", &f.root, &["a", "b"], tx);
+        let left = s.buffers.id;
+        s.send_tab("b", left, Target::Side(true), false, tx);
+        f.write("a", "new\r\n");
+        s.open_in_window("a", None, true, tx);
+        s.use_pane(left);
+        let b = s.buffers.current_mut().unwrap();
+        b.edit.set_caret(0);
+        b.edit.insert("!");
+        s.typed();
+        s.save_current(tx);
+        assert_eq!(fs::read_to_string(f.root.join("a")).unwrap(), "!new\r\n");
+    }
+
+    #[test]
+    fn reopening_a_draft_does_not_decode_a_literal_cr_as_a_line_ending() {
+        let f = crate::simulate::Scene::new("split-literal");
+        f.write("a", "ab\nc");
+        f.write("b", "other");
+        let tx = &mut Tx::default();
+        let mut s = window("split-literal", &f.root, &["a"], tx);
+        let left = s.buffers.id;
+        let b = s.buffers.current_mut().unwrap();
+        b.edit.set_caret(1);
+        b.edit.insert("\r");
+        b.edit.insert("\n");
+        s.typed();
+        s.open("b", None, true, tx);
+        s.send_tab("b", left, Target::Side(true), false, tx);
+        s.open_in_window("a", None, true, tx);
+        s.refresh();
+        for p in s.panes() {
+            assert_eq!(p.current().unwrap().edit.text, "a\r\nb\nc");
+            assert_eq!(p.current().unwrap().text(), "a\r\nb\nc");
+        }
+    }
+
+    #[test]
+    fn undo_crosses_a_split_without_undoing_the_mirror() {
+        let f = crate::simulate::Scene::new("split-undo");
+        f.write("a", "base\r\n");
+        let tx = &mut Tx::default();
+        let mut s = window("split-undo", &f.root, &["a"], tx);
+        let left = s.buffers.id;
+        s.buffers.current_mut().unwrap().edit.set_caret(3);
+        s.send_tab("a", left, Target::Side(true), true, tx);
+        let right = s.buffers.id;
+        let check = |s: &State, plain: &str, draft: Option<&str>| {
+            for p in s.panes() {
+                assert_eq!(p.current().unwrap().edit.text, plain);
+            }
+            assert_eq!(s.edits.draft("a"), draft);
+        };
+
+        s.buffers.current_mut().unwrap().edit.set_caret(0);
+        s.buffers.current_mut().unwrap().edit.insert("ab");
+        s.typed();
+        check(&s, "abbase\n", Some("abbase\r\n"));
+        s.buffers.current_mut().unwrap().edit.undo();
+        s.typed();
+        check(&s, "base\n", None);
+        s.use_pane(left);
+        assert_eq!(s.buffers.current().unwrap().edit.focus, 3);
+
+        s.buffers.current_mut().unwrap().edit.undo();
+        s.typed();
+        check(&s, "base\n", None);
+        s.buffers.current_mut().unwrap().edit.redo();
+        s.typed();
+        check(&s, "abbase\n", Some("abbase\r\n"));
+        s.close_here(&["a".to_owned()], tx);
+        assert_eq!(s.buffers.id, right);
+        s.buffers.current_mut().unwrap().edit.undo();
+        s.typed();
+        check(&s, "base\n", None);
+        assert_eq!(fs::read_to_string(f.root.join("a")).unwrap(), "base\r\n");
     }
 
     #[test]
@@ -533,11 +812,11 @@ mod tests {
         let to = Target::Side(true);
         let dragged = s.dragged(second, "a");
         other.dropped(&dragged, to, tx);
-        assert!(TAKEN.take());
+        assert!(TAKEN.take().is_some());
         assert_eq!(names(&other.buffers), ["a"]);
         assert_eq!(other.edits.draft("a"), Some("new a"));
         other.dropped(&dragged, to, tx);
-        assert!(!TAKEN.take() && other.edits.ask.is_some());
+        assert!(TAKEN.take().is_none() && other.edits.ask.is_some());
 
         // This one gives it up on both sides, as the text is there now.
         s.let_go("a", tx);

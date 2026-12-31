@@ -395,6 +395,9 @@ fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
 
 /// Rewrites the HTML that Markdown files tend to hold as Markdown, since Rune leaves HTML out.
 fn html(text: &str) -> Vec<InputEdit> {
+    if !text.contains('<') {
+        return Vec::new();
+    }
     let mut edits = Vec::new();
     let mut links = Vec::new();
     // Up to here, a comment or tag that spans lines was dealt with.
@@ -412,6 +415,15 @@ fn html(text: &str) -> Vec<InputEdit> {
                 at += close.map_or(ticks, |i| 2 * ticks + i);
                 only_tags = false;
                 continue;
+            }
+            // The first word of a Markdown destination may itself be a tag name.
+            if rest.starts_with('<') {
+                let before = text[..at].trim_end();
+                if before.ends_with("](") || before.ends_with("]:") {
+                    only_tags = false;
+                    at += 1;
+                    continue;
+                }
             }
             let Some((name, attributes, length)) = tag(&text[at..]) else {
                 let c = rest.chars().next().map_or(1, char::len_utf8);
@@ -757,6 +769,9 @@ mod tests {
             "`<b>` Vec<T> <https://a> 1 < 2",
             "```\n<b>\n```\n",
             "<unknown>",
+            "[a](<a b.png>)",
+            "[b]: <b c.md>",
+            "![x](  <img file.jpg>)",
         ] {
             assert_eq!(without_html(same), same);
         }
