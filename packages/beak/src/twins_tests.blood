@@ -139,3 +139,53 @@ test "a split copies internal CR and LF boundaries without normalizing twice" {
     source.edit.mirror_from(target.edit, target.id)
     assert source.text() == "a\r\nzb\nc"
 }
+
+test "a detached window with a stale owner at another root keeps its own draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("owner-home", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let other = folder("owner-away", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(other) }
+        std.sys.Fs.write_atomic("$other/a", "other")?
+        let app = App.new(1)
+        let main = app.open(.Some(other.clone()), .None)
+        let id = app.windows[0].kin.id
+        let child = app.open(.Some(home.clone()), .Some(id))
+        let _ = app.step(child) { mut s, mut tx =>
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("mine ")
+            s.typed(mut tx)
+        }
+        assert !app.windows[1].is_small()
+        let _ = app.step(main) { mut s, mut tx => s.open("a", .None, true, mut tx) }
+        assert app.windows[0].has("a") && app.windows[0].pane.open[0].edit.text.same("other")
+        close_twins(mut app, main)
+        assert app.windows.len() == 1 && app.windows[0].key == child
+        assert app.windows[0].edits.draft("a") == .Some("mine a")
+        close_twins(mut app, child)
+    }
+}
+
+test "switching the owner to another worktree releases its detached tabs" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("owner-switch", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let other = folder("owner-new-tree", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(other) }
+        let app = App.new(1)
+        let main = app.open(.Some(home.clone()), .None)
+        let _ = app.step(main) { mut s, mut tx =>
+            s.open("b", .None, true, mut tx)
+            s.open("a", .None, true, mut tx)
+            s.pane.open[s.pane.active].edit.insert("mine ")
+            s.typed(mut tx)
+            s.run_command(.MoveTabToANewWindow, mut tx)
+        }
+        assert app.windows.len() == 2 && app.windows[1].is_small()
+        let _ = app.step(main) { mut s, mut tx => s.change_worktree(other, mut tx) }
+        assert !app.windows[1].is_small() && app.windows[1].edits.root == home
+        assert app.windows[1].edits.draft("a") == .Some("mine a")
+        let _ = app.step(main) { mut s, mut tx => s.open("a", .None, true, mut tx) }
+        assert app.windows[0].has("a") && app.windows[0].edits.draft("a") is .None
+    }
+}

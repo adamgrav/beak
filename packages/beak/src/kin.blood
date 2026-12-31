@@ -65,7 +65,10 @@ pub fn Window.is_small(s: Window) -> bool { s.kin.owner is .Some(_) }
 /// The window that this one belongs to.
 priv fn Window.owner(s: Window, tx: Tx) -> Option<u32> {
     let id = s.kin.owner?
-    for p in tx.peers { if p.kin.id == id { return .Some(p.key) } }
+    if id == 0 { return .None }
+    for p in tx.peers {
+        if p.kin.id == id && p.kin.owner is .None && p.root == s.edits.root { return .Some(p.key) }
+    }
     .None
 }
 
@@ -76,10 +79,19 @@ pub fn Window.ask_owner(s: Window, move note: Note, mut tx: Tx) -> bool {
     true
 }
 
+/// An owner can switch folders while its detached tabs keep the old root.
+fn Window.related(s: Window, p: Peer) -> bool {
+    p.key != s.key && p.root == s.edits.root && p.kin.family() == s.kin.family()
+}
+
+priv fn Window.owns(s: Window, p: Peer) -> bool {
+    !s.is_small() && p.kin.owner == .Some(s.kin.id) && s.related(p)
+}
+
 /// Tells the others that belong together with this one.
 pub fn Window.tell_family(s: Window, note: Note, mut tx: Tx) {
     let to: Vec<u32> = []
-    for p in tx.peers { if p.key != s.key && p.kin.family() == s.kin.family() { to.push(p.key) } }
+    for p in tx.peers { if s.related(p) { to.push(p.key) } }
     for win in to { tx.wish(.Tell { win, note: note.clone() }) }
 }
 
@@ -88,7 +100,7 @@ pub fn Window.tell_family(s: Window, note: Note, mut tx: Tx) {
 pub fn Window.elsewhere(s: Window, path: str, tx: Tx) -> Option<u32> {
     if is_untitled(path) { return .None }
     for p in tx.peers {
-        if p.key != s.key && p.kin.family() == s.kin.family() && p.open.contains(path) { return .Some(p.key) }
+        if s.related(p) && p.open.contains(path) { return .Some(p.key) }
     }
     .None
 }
@@ -166,7 +178,11 @@ pub fn Window.on_note(mut s: Window, move note: Note, mut tx: Tx) needs { Machin
         .Commit { id } => s.go_to_commit(id, mut tx)
         .Take { tabs, current } => s.take_tabs(move tabs, current, mut tx)
         .Offer { from, owner, root, tabs, current } => {
-            if s.kin.id != owner || s.edits.root != root { s.closing = false; return }
+            if s.is_small() || s.kin.id != owner || s.edits.root != root {
+                s.closing = false
+                tx.wish(.Tell { win: from, note: .Stay })
+                return
+            }
             let paths = tabs.map { t => t.tab.path.clone() }
             for path in paths {
                 if !is_untitled(path) && s.edits.is_unsaved(path) {
@@ -218,7 +234,7 @@ priv fn Window.open_here(mut s: Window, path: str, mut tx: Tx) needs { Machine }
 }
 
 /// Whether unsaved text in small windows is still to be brought here.
-priv fn Window.waits_for_small(s: Window, tx: Tx) -> bool { tx.peers.any { p => p.kin.owner == .Some(s.kin.id) && !p.unsaved.is_empty() } }
+priv fn Window.waits_for_small(s: Window, tx: Tx) -> bool { tx.peers.any { p => s.owns(p) && !p.unsaved.is_empty() } }
 
 /// Closes the window, after asking about what is not saved in it and those that belong to it.
 pub fn Window.close_window(mut s: Window, mut tx: Tx) needs { Machine } {
@@ -226,7 +242,7 @@ pub fn Window.close_window(mut s: Window, mut tx: Tx) needs { Machine } {
         // One question for all is asked here, once they gave their tabs back.
         s.closing = true
         let to: Vec<u32> = []
-        for p in tx.peers { if p.kin.owner == .Some(s.kin.id) && !p.unsaved.is_empty() { to.push(p.key) } }
+        for p in tx.peers { if s.owns(p) && !p.unsaved.is_empty() { to.push(p.key) } }
         for win in to { tx.wish(.Tell { win, note: .Return }) }
         return
     }
@@ -248,7 +264,7 @@ fn Window.after_programs(mut s: Window, move programs: Vec<terminal.Job>, mut tx
 /// Closes the small windows of this one, which has closed.
 pub fn Window.close_small(s: Window, mut tx: Tx) {
     let to: Vec<u32> = []
-    for p in tx.peers { if p.kin.owner == .Some(s.kin.id) { to.push(p.key) } }
+    for p in tx.peers { if s.owns(p) { to.push(p.key) } }
     for win in to { tx.wish(.Tell { win, note: .Close }) }
 }
 
