@@ -139,11 +139,17 @@ pub struct Page {
     names: String,
 }
 
+#[derive(Clone, Default)]
+struct Outline {
+    version: Option<(u64, u64, usize)>,
+    headings: Rc<Vec<markdown::Heading>>,
+}
+
 /// The page last drawn, for as long as the text stays the same.
 #[derive(Clone, Default)]
 pub struct Cache {
     page: RefCell<Rc<Page>>,
-    outline: RefCell<(String, Rc<Vec<markdown::Heading>>)>,
+    outline: RefCell<Outline>,
     /// How high each source is when drawn. Rune takes long to find out.
     heights: Rc<RefCell<HashMap<String, f32>>>,
     /// The page as of the last move of the caret, and the key that made the one under way.
@@ -155,13 +161,16 @@ pub struct Cache {
 
 impl Cache {
     /// The outline also appears while showing source, when there may be no page.
-    pub fn outline(&self, text: &str) -> Rc<Vec<markdown::Heading>> {
+    pub fn outline(&self, edit: &TextEdit) -> Rc<Vec<markdown::Heading>> {
+        // Like the gutter, this cache belongs to one buffer. All of its
+        // changes go through TextEdit, so no second copy of the file is needed.
+        let version = (edit.model_id(), edit.content_revision(), edit.text.len());
         let mut last = self.outline.borrow_mut();
-        if last.0 != text {
-            text.clone_into(&mut last.0);
-            last.1 = Rc::new(markdown::headings(text));
+        if last.version != Some(version) {
+            last.headings = Rc::new(markdown::headings(&edit.text));
+            last.version = Some(version);
         }
-        last.1.clone()
+        last.headings.clone()
     }
 
     pub fn page(&self, text: &str, k: &Kit) -> Rc<Page> {

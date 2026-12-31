@@ -53,7 +53,7 @@ pub fn view(s: &State, b: &Buffer, width: f32, k: &Kit) -> Option<El> {
     if !s.outline || width < LEAST_W || !is_markdown(&b.path) {
         return None;
     }
-    let all = b.live.outline(&b.edit.text);
+    let all = b.live.outline(&b.edit);
     let least = all.iter().map(|h| h.level).min().unwrap_or(1);
     // The one that the caret is under.
     let on = all.iter().rposition(|h| h.at <= b.edit.focus);
@@ -110,11 +110,22 @@ mod tests {
     #[test]
     fn headings_follow_the_text_while_older_rows_are_still_visible() {
         let cached = live::Cache::default();
-        let a = cached.outline("# One\n## Two\n");
-        assert!(std::rc::Rc::ptr_eq(&a, &cached.outline("# One\n## Two\n")));
-        let b = cached.outline("# One\n## Edited\n");
+        let mut edit = rune::TextEdit::new("# One\n## Two\n".to_owned());
+        let a = cached.outline(&edit);
+        edit.set_selection(9, 12);
+        assert!(std::rc::Rc::ptr_eq(&a, &cached.outline(&edit)));
+        edit.insert("Six");
+        let b = cached.outline(&edit);
         assert_eq!(a[1].title, "Two");
-        assert_eq!(b[1].title, "Edited");
-        assert!(cached.outline("").is_empty());
+        assert_eq!(b[1].title, "Six");
+        edit.undo();
+        assert_eq!(cached.outline(&edit)[1].title, "Two");
+        let other = rune::TextEdit::new("# One\n## Ten\n".to_owned());
+        assert_eq!(cached.outline(&other)[1].title, "Ten");
+        assert!(
+            cached
+                .outline(&rune::TextEdit::new(String::new()))
+                .is_empty()
+        );
     }
 }
