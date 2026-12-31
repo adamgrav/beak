@@ -636,6 +636,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_change_cannot_authorize_discard() {
+        let dir = std::env::temp_dir().join(format!("repo-unread-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        git_run(&dir, &["init", "-q", "-b", "trunk"]);
+        let path = dir.join("large");
+        let file = fs::File::create_new(&path).unwrap();
+        file.set_len(crate::MOST + 1).unwrap();
+        let shown = snapshot(&dir, Compare::Stages).unwrap().stamps();
+        assert_eq!(shown.len(), 1);
+        file.set_len(crate::MOST + 2).unwrap();
+        let result = crate::check_paths(&dir, &shown);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn follows_a_change_of_case() {
         let dir = std::env::temp_dir().join(format!("repo-case-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

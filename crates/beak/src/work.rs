@@ -133,6 +133,7 @@ impl Op {
             Op::Take(expected, ours) => repo::merge::take(root, expected, *ours),
             Op::Continue(doing) => repo::merge::go_on(root, *doing),
             Op::Abort(doing, expected) => repo::snapshot(root, Compare::Stages).and_then(|fresh| {
+                repo::require_known(expected)?;
                 if fresh.doing != Some(*doing) || fresh.stamps() != *expected {
                     return Err(repo::changed_meanwhile());
                 }

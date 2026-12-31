@@ -873,6 +873,61 @@ pub fn already_saved(path: &Path, text: &str) -> bool {
         && bytes == text.as_bytes()
 }
 
+/// Finish writing beside the destination before exposing any of the new text.
+/// Reserve our own name so that a left-over temporary file is never reused.
+fn write_whole(
+    path: &Path,
+    existing: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let (temp, file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".beak-{}-{n}.tmp", std::process::id()));
+        if temp == path {
+            continue;
+        }
+        match fs::File::create_new(&temp) {
+            Ok(f) => break (temp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let finish = || {
+        let mut f = if existing {
+            // Keep permissions and other attributes. Reopen with those permissions.
+            drop(file);
+            fs::copy(path, &temp)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&temp)?
+        } else {
+            file
+        };
+        write(&mut f)?;
+        sync(&f)?;
+        if existing {
+            fs::rename(&temp, path)
+        } else {
+            // A file may have appeared while the new one was being written.
+            Ok(renameat_with(
+                CWD,
+                &temp,
+                CWD,
+                path,
+                RenameFlags::NOREPLACE,
+            )?)
+        }
+    };
+    finish().inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
 /// Replaces the contents of the regular file at `path` with `new`, whole or not at all.
 ///
 /// With `expected`, fails with [`SaveError::Changed`] unless the file still holds that text.
@@ -883,7 +938,7 @@ pub fn save(path: &Path, expected: Option<&str>, new: &str) -> Result<(), SaveEr
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return match expected {
                 Some(_) => Err(SaveError::Changed),
-                None => Ok(fs::File::create_new(path)?.write_all(new.as_bytes())?),
+                None => Ok(write_whole(path, false, |f| f.write_all(new.as_bytes()))?),
             };
         }
         Err(e) => return Err(e.into()),
@@ -897,23 +952,7 @@ pub fn save(path: &Path, expected: Option<&str>, new: &str) -> Result<(), SaveEr
     {
         return Err(SaveError::Changed);
     }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let write = || {
-        // A copy first, to keep the file's permissions and other attributes.
-        fs::copy(path, &temp)?;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&temp)?;
-        f.write_all(new.as_bytes())?;
-        sync(&f)?;
-        fs::rename(&temp, path)
-    };
-    write().map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        SaveError::Io(e)
-    })
+    Ok(write_whole(path, true, |f| f.write_all(new.as_bytes()))?)
 }
 
 /// Has `file` written to the disk. On macOS the standard library asks the drive to empty its own
@@ -928,11 +967,24 @@ fn sync(file: &fs::File) -> io::Result<()> {
     })
 }
 
+/// An unread version has no content stamp. Two such versions can differ.
+pub fn require_known(changes: &[ChangeStamp]) -> io::Result<()> {
+    if let Some(c) = changes.iter().find(|c| c.print == 0) {
+        let why = c.locked.unwrap_or("the contents are unknown");
+        return Err(io::Error::other(format!(
+            "Beak cannot check {} for changes because {why}.",
+            c.path
+        )));
+    }
+    Ok(())
+}
+
 /// Check only selected unstaged files, normalizing the window's tree order to Git path order.
 fn check_paths(root: &Path, expected: &[ChangeStamp]) -> io::Result<()> {
     if expected.is_empty() {
         return Ok(());
     }
+    require_known(expected)?;
     let paths: BTreeSet<_> = expected.iter().map(|c| c.path.as_str()).collect();
     let fresh = snapshot_if(root, Compare::Stages, |e| paths.contains(e.path.as_str()))?;
     let mut ordered: Vec<_> = expected.iter().collect();
@@ -1326,6 +1378,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_never_publishes_partial_text() {
+        let dir = std::env::temp_dir().join(format!("repo-partial-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("buffer");
+        for existing in [false, true] {
+            if existing {
+                fs::write(&file, "original").unwrap();
+            }
+            let result = write_whole(&file, existing, |f| {
+                f.write_all(b"first bytes")?;
+                Err(io::Error::other("write interrupted"))
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), usize::from(existing));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        fs::remove_file(&file).unwrap();
+        let result = write_whole(&file, false, |f| {
+            fs::write(&file, "arrived meanwhile")?;
+            f.write_all(b"draft")
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "arrived meanwhile");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn saves_only_over_the_text_it_was_given() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("repo-save-{}", std::process::id()));
@@ -1524,10 +1604,12 @@ mod tests {
         assert_eq!((&*fine.old, &*fine.new), ("one\n", "two\n"));
         assert_eq!(fine.locked, None);
         assert!(changes.iter().all(|c| c.path != "pipe" || c.new.is_empty()));
-        // What can't be read can still be given up.
-        git::discard(&dir, &[of("closed").clone()], &[]).unwrap();
+        // One unread file prevents even a partial discard.
+        assert!(git::discard(&dir, &[fine.clone(), of("closed").clone()], &[]).is_err());
         close("closed", 0o600);
-        assert_eq!(fs::read_to_string(dir.join("closed")).unwrap(), "one\n");
+        for name in ["fine", "closed"] {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "two\n");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
