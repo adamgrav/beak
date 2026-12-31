@@ -141,7 +141,7 @@ fn duplicate(root: &Path, path: &str) -> io::Result<String> {
         n => format!("{stem} copy {n}{extension}"),
     });
     for name in names {
-        match copy(&root.join(path), &root.join(&name)) {
+        match copy_file(&root.join(path), &root.join(&name)) {
             Ok(()) => return Ok(name),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -181,12 +181,27 @@ fn copy_in(from: &Path, into: &Path) -> io::Result<()> {
     if is_dir && fs::canonicalize(into)?.starts_with(fs::canonicalize(from)?) {
         return Err(io::Error::other("a folder can\u{2019}t go into itself"));
     }
-    copy(from, &to)
+    // Delay read-only modes until every sibling has been copied. Otherwise
+    // an error in a later sibling could leave a folder we cannot remove.
+    let mut modes = Vec::new();
+    copy(from, &to, &mut modes)?;
+    for (i, (path, mode)) in modes.iter().enumerate() {
+        if let Err(e) = fs::set_permissions(path, mode.clone()) {
+            use std::os::unix::fs::PermissionsExt;
+            // Only directories just created by this copy, parents first.
+            for (p, _) in modes[..i].iter().rev() {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::remove_dir_all(&to);
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Copies a file, a link or a folder with all that is in it to `to`, where nothing may be. Takes
 /// away again what it made if that fails.
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
+fn copy(from: &Path, to: &Path, modes: &mut Vec<(PathBuf, fs::Permissions)>) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     if meta.is_symlink() {
         #[cfg(unix)]
@@ -197,17 +212,20 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
         let copied = fs::read_dir(from).and_then(|mut all| {
             all.try_for_each(|entry| {
                 let entry = entry?;
-                copy(&entry.path(), &to.join(entry.file_name()))
+                copy(&entry.path(), &to.join(entry.file_name()), modes)
             })
         });
-        // Not before, as nothing could be put in a folder that is read-only.
-        return copied
-            .and_then(|()| fs::set_permissions(to, meta.permissions()))
-            .inspect_err(|_| {
-                let _ = fs::remove_dir_all(to);
-            });
+        copied.inspect_err(|_| {
+            let _ = fs::remove_dir_all(to);
+        })?;
+        modes.push((to.to_owned(), meta.permissions()));
+        return Ok(());
     }
-    if !meta.is_file() {
+    copy_file(from, to)
+}
+
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    if !fs::metadata(from)?.is_file() {
         // Reading a pipe could wait forever.
         return Err(io::Error::other("it is no file or folder"));
     }
@@ -654,11 +672,26 @@ mod tests {
         // A folder that can't be copied whole leaves nothing behind.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            let nested = outside.join("d/empty");
+            fs::write(nested.join("child"), "keep").unwrap();
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
             let pipe = outside.join("d/pipe");
             assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
             fs::create_dir(open.join("other")).unwrap();
             assert!(copy_all(&open, &both[1..], "other").is_err());
             assert!(!open.join("other/d").exists());
+            assert_eq!(fs::read_to_string(nested.join("child")).unwrap(), "keep");
+            fs::remove_file(outside.join("d/pipe")).unwrap();
+            copy_all(&open, &both[1..], "other").unwrap();
+            let copied = open.join("other/d/empty");
+            assert_eq!(
+                fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            for dir in [copied, nested] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         fs::remove_dir_all(&root).unwrap();
     }
