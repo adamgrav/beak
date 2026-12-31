@@ -10,7 +10,8 @@ sources in the Nix store. This leaves Cargo's checkouts alone. Each set of
 sources gets its own Cargo build directory because files in the Nix store
 have fixed timestamps. After changing a patch, add any new files to Git
 and reload the development shell. `just check` checks that the shell still
-matches the checkout.
+matches the checkout. Use `cargo fmt` for Beak. `cargo fmt --all` also tries
+to format the read-only copy of Rune.
 
 - [editor.patch](editor.patch) reuses the storage of unreferenced syntax
   frames, bounds the spare and reuses line metrics after a verified edit on
@@ -28,7 +29,8 @@ matches the checkout.
 - [widgets.patch](widgets.patch) keeps line widgets such as Markdown Copy
   buttons anchored as text is replaced.
 - [sidebar.patch](sidebar.patch) makes the splitter start from its visible
-  width after a resize or zoom. Cancelling a drag restores the preference.
+  width after a resize or zoom. Cancelling a drag or bringing the splitter
+  back to its starting point restores the preferred width.
 - [input.patch](input.patch) distinguishes committing text from cancelling
   composition. It clears stale replacement ranges, keeps a character that
   follows a commit in the same event, and leaves deletion and Tab with the
