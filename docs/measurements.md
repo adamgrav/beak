@@ -1,5 +1,42 @@
 # Measurements
 
+## Typing, scrolling and opening Beak in 0.1.12
+
+On an M1 Max on 31 December 2026, peak memory while typing in 100,000 lines of Rust
+fell by 77% compared with 0.1.11. The CPU energy estimate for the process fell from
+5.30 to 1.44 joules. CPU time changed little. Scrolling the split diff used about 5% more
+instructions.
+
+Each cell goes from 0.1.11 to 0.1.12. Figures are medians of six runs of each version,
+with the order varied. Peak memory is the highest physical footprint since launch.
+Instructions and CPU time cover the input and the next 150 ms.
+
+| Task | Peak memory (MiB) | Instructions (billions) | CPU time (ms) |
+| --- | ---: | ---: | ---: |
+| Type in 100,000 lines of Rust | 956 → 223 | 28.88 → 10.28 | 3,530 → 3,491 |
+| Type in 1,800 lines of Rust | 60 → 57 | 2.05 → 1.89 | 2,262 → 2,257 |
+| Scroll in 1,800 lines of Rust | 56 → 56 | 0.399 → 0.397 | 547 → 539 |
+| Scroll a split diff of 25 files | 70 → 73 | 3.21 → 3.38 | 913 → 928 |
+| Scroll a Markdown page | 65 → 65 | 0.710 → 0.711 | 629 → 633 |
+
+A test driver was linked into each release build. Each run started a fresh copy of Beak
+with a window of 1,180 × 760 points at 1×. The driver typed 200 letters, one every 40 ms, or
+scrolled 200 steps of 24 points at 120 steps per second. We checked the draft and caret
+after typing, and the distance travelled after scrolling.
+
+Separately, we timed updates to Beak's window with ScreenCaptureKit on a virtual 60 Hz
+display. Over 24 launches of each version, the median time from starting the process to
+keyboard focus fell from 257 to 243 ms. The first window sample arrived after 331 and
+311 ms respectively. Both medians include a slow first launch. That first sample took
+785 ms in 0.1.11 and 977 ms in 0.1.12 on the first run.
+
+Scrolling looked much the same by this measure. The median of the 95th-percentile gaps
+between window updates went from 21.4 to 21.2 ms in code and from 19.9 to 20.0 ms in the
+diff, in six runs each. The timing includes capture setup at launch. The display gave
+no Metal presentation times, so we couldn't measure when pixels reached the screen.
+
+## Startup and memory in 0.1.2
+
 Release builds of 0.1.2, 24 December 2026, on an M3 Pro with a window of 1440×900.
 Memory is what it settles at, with SF Mono; JetBrains Mono with its icons adds about 12 MB.
 
