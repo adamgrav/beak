@@ -40,3 +40,30 @@ test "Save As requires the source to still have text when the sheet returns" {
         assert (try repo.read("$root/real")) is .Ok(read) && read.text == "real"
     }
 }
+
+test "Save As checks the loaded bytes at either name of the original file" {
+    provide { std.sys.Host, std.os.Libc, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-as-original", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("mine ")
+        s.typed(mut tx)
+        assert (try std.sys.Fs.write_atomic("$root/a", "external")) is .Ok(_)
+        assert (try std.os.link("$root/a", "$root/alias")) is .Ok(_)
+        for name in ["alias", "a"] {
+            s.edits.ask = .None
+            s.save_chosen("a", [], .Stay, .Some("$root/$name"), mut tx)
+            assert s.edits.ask is .Some(.Notice { message, .. }) && message.contains("changed on disk")
+            assert (try repo.read("$root/$name")) is .Ok(read) && read.text == "external"
+            assert s.edits.draft("a") == .Some("mine a") && s.pane.path() == .Some("a")
+        }
+        // The user can still make a new copy after finding out about the conflict.
+        s.edits.ask = .None
+        s.save_chosen("a", [], .Stay, .Some("$root/b"), mut tx)
+        assert s.edits.ask is .None && s.pane.path() == .Some("b")
+        assert (try repo.read("$root/b")) is .Ok(copy) && copy.text == "mine a"
+        assert (try repo.read("$root/a")) is .Ok(original) && original.text == "external"
+    }
+}
