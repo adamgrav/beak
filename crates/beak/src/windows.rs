@@ -814,6 +814,23 @@ mod tests {
     }
 
     #[test]
+    fn receiving_an_edit_before_the_reply_does_not_restore_the_earlier_copy() {
+        let mut main = participating("main", None);
+        let mut one = participating("first", Some(main.place.id));
+        let tx = &mut Tx::default();
+        edit(&mut one, "draft");
+        one.return_tabs();
+        main.poll_windows(tx);
+        assert_eq!(main.edits.draft("a"), Some("draft"));
+        edit(&mut main, "newer");
+        one.finish_return(tx);
+        assert!(!one.edits.is_unsaved("a"));
+        assert_eq!(main.edits.draft("a"), Some("newer"));
+        closed("main");
+        closed("first");
+    }
+
+    #[test]
     fn edits_in_both_windows_after_acceptance_are_both_kept() {
         let mut main = participating("main", None);
         let mut one = participating("first", Some(main.place.id));

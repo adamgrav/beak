@@ -473,16 +473,7 @@ impl State {
                     set(Phase::Available);
                 }
                 Event::Decided(false, _) => set(Phase::Ready),
-                Event::Decided(true, shown) => {
-                    // A file or a Git operation may have delayed the restart.
-                    let running = terminal::running();
-                    if running.iter().any(|j| !shown.contains(j)) {
-                        set(Phase::Busy(running));
-                        self.pill.open = true;
-                    } else {
-                        self.replace_app(tx);
-                    }
-                }
+                Event::Decided(true, shown) => self.finish_restart(&shown, terminal::running(), tx),
             }
         }
         let changes = UPDATES.with_borrow(|u| u.changes);
@@ -500,6 +491,23 @@ impl State {
             && handle.set_menu(commands::menu_items()).is_ok()
         {
             self.menu_shows = shows;
+        }
+    }
+
+    fn finish_restart(
+        &mut self,
+        shown: &[terminal::Job],
+        running: Vec<terminal::Job>,
+        tx: &mut Tx,
+    ) {
+        if running.iter().any(|j| !shown.contains(j)) {
+            // A file or Git operation delayed us. Withdraw approval before
+            // asking about another job, so a later Quit asks in its own right.
+            tx.cancel_quit();
+            set(Phase::Busy(running));
+            self.pill.open = true;
+        } else {
+            self.replace_app(tx);
         }
     }
 
@@ -615,6 +623,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_new_job_cancels_the_approved_update_quit() {
+        let mut state = State::load("main".into(), None);
+        let mut tx = Tx::default();
+        set(Phase::Restarting);
+        let shown = terminal::Job::example("cargo");
+        let new_job = terminal::Job::example("git");
+        state.finish_restart(&[shown], vec![new_job.clone()], &mut tx);
+        assert_eq!(now(), Phase::Busy(vec![new_job]));
+        assert!(state.pill.open);
+        let mut cancel = Tx::default();
+        cancel.cancel_quit();
+        assert_eq!(
+            tx.cold().unwrap().quit_consent,
+            cancel.cold().unwrap().quit_consent
+        );
+    }
 
     /// A copy of the app of version 0.1.0, and a folder with a release.
     struct Setup {
