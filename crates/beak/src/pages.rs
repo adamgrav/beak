@@ -44,6 +44,25 @@ struct Compared {
     new: Version,
     pairs: Vec<Pair>,
     shows: Vec<bool>,
+    details: HashMap<usize, Details>,
+}
+
+/// The layout estimate and the visible page must include the same removed rows.
+struct Details {
+    rows: Vec<Pair>,
+    columns: Vec<Pair>,
+}
+
+impl Details {
+    fn compare(old: &Body, new: &Body) -> Option<Details> {
+        let (columns, rows) = match (old, new) {
+            (Body::Prose(a), Body::Prose(b)) => (Vec::new(), prose::compare_lines(a, b)),
+            (Body::Table(_, a), Body::Table(_, b)) => prose::compare_tables(a, b),
+            (Body::Code(_, a), Body::Code(_, b)) => (Vec::new(), prose::compare_code(a, b)),
+            _ => return None,
+        };
+        Some(Self { rows, columns })
+    }
 }
 
 struct Version {
@@ -122,7 +141,8 @@ impl State {
     /// The text of `file` before and after.
     fn versions(&self, file: usize) -> Option<(&str, &str)> {
         let c = self.change(file).filter(|c| !c.binary)?;
-        let draft = (self.is_live(file) && c.locked.is_none()).then(|| self.edits.draft(&c.path));
+        let draft =
+            (self.is_live(file) && crate::edit::holds_text(c)).then(|| self.edits.overlay(&c.path));
         Some((&c.old, draft.flatten().unwrap_or(&c.new)))
     }
 
@@ -195,7 +215,19 @@ impl State {
         let (old, new) = (Version::new(old), Version::new(new));
         let pairs = prose::compare(&old.blocks, &new.blocks);
         let shows = shows(&pairs);
+        let details = pairs
+            .iter()
+            .enumerate()
+            .filter_map(|(at, pair)| {
+                let Pair::Changed(i, j) = *pair else {
+                    return None;
+                };
+                let rows = Details::compare(&old.blocks[i].body, &new.blocks[j].body)?;
+                Some((at, rows))
+            })
+            .collect();
         let compared = Rc::new(Compared {
+            details,
             old,
             new,
             pairs,
@@ -260,12 +292,11 @@ pub fn estimate(s: &State, file: usize) -> Option<f32> {
             Pair::Removed(i) => &c.old.blocks[i].body,
         };
         height += if n == 0 { 8.0 } else { above(body) };
-        let changed = matches!(pair, Pair::Changed(..));
+        let rows = c.details.get(&at).map(|d| d.rows.as_slice());
+        let count = |n| rows.map_or(n, <[Pair]>::len) as f32;
         height += match body {
-            Body::Prose(lines) => lines
-                .iter()
-                .enumerate()
-                .map(|(i, line)| {
+            Body::Prose(lines) => {
+                let measure = |i: usize, line: &prose::Line| {
                     let gap = if i == 0 {
                         0.0
                     } else if line.marker.is_some() {
@@ -278,16 +309,38 @@ pub fn estimate(s: &State, file: usize) -> Option<f32> {
                     } else {
                         markdown::HEADINGS[usize::from(line.level) - 1].1
                     };
-                    let rule = match (changed, line.level) {
+                    let rule = match (rows.is_some(), line.level) {
                         (false, 1) => 9.0,
                         (false, 2) => 7.0,
                         _ => 0.0,
                     };
                     gap + text + rule
-                })
-                .sum::<f32>(),
-            Body::Table(_, rows) => 2.0 + 35.0 * rows.len() as f32,
-            Body::Code(_, lines) => 20.0 + 19.0 * lines.len() as f32,
+                };
+                if let (Pair::Changed(i, _), Some(rows)) = (pair, rows)
+                    && let Body::Prose(old) = &c.old.blocks[i].body
+                {
+                    rows.iter()
+                        .enumerate()
+                        .map(|(n, pair)| {
+                            let line = match *pair {
+                                Pair::Removed(i) => &old[i],
+                                Pair::Same(_, j) | Pair::Added(j) | Pair::Changed(_, j) => {
+                                    &lines[j]
+                                }
+                            };
+                            measure(n, line)
+                        })
+                        .sum::<f32>()
+                } else {
+                    lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, line)| measure(i, line))
+                        .sum()
+                }
+            }
+            Body::Table(_, lines) => 2.0 + 35.0 * count(lines.len()),
+            Body::Code(_, lines) => 20.0 + 19.0 * count(lines.len()),
             Body::Other(source) => 23.0 * source.lines().count().max(1) as f32,
         };
     }
@@ -377,10 +430,10 @@ fn block(s: &State, file: usize, c: &Compared, at: usize, first: bool, k: &Kit) 
         Pair::Removed(i) => (&c.old.blocks[i].body, whole(&c.old, i)),
         Pair::Changed(i, j) => {
             let (a, b) = (&c.old.blocks[i].body, &c.new.blocks[j].body);
-            let inside = match (a, b) {
-                (Body::Prose(a), Body::Prose(b)) => lines(a, b, k),
-                (Body::Table(_, a), Body::Table(aligns, b)) => table(a, b, aligns, k),
-                (Body::Code(_, a), Body::Code(info, b)) => code(a, b, info, k),
+            let inside = match (a, b, c.details.get(&at)) {
+                (Body::Prose(a), Body::Prose(b), Some(d)) => lines(a, b, &d.rows, k),
+                (Body::Table(_, a), Body::Table(aligns, b), Some(d)) => table(a, b, aligns, d, k),
+                (Body::Code(_, a), Body::Code(info, b), Some(d)) => code(a, b, info, &d.rows, k),
                 _ => col()
                     .w_full()
                     .child(whole(&c.old, i))
@@ -536,11 +589,10 @@ fn tick(done: bool, fate: Fate, k: &Kit) -> El {
         .children(mark)
 }
 
-fn lines(a: &[prose::Line], b: &[prose::Line], k: &Kit) -> El {
-    let pairs = prose::compare_lines(a, b);
+fn lines(a: &[prose::Line], b: &[prose::Line], pairs: &[Pair], k: &Kit) -> El {
     let alone = b.len() == 1;
     let mut out = col().w_full();
-    for (n, pair) in pairs.into_iter().enumerate() {
+    for (n, &pair) in pairs.iter().enumerate() {
         let fate = Fate::of(pair);
         let (line, words) = match pair {
             Pair::Same(_, j) | Pair::Added(j) => (&b[j], all_same(&b[j].words)),
@@ -608,8 +660,8 @@ fn lines(a: &[prose::Line], b: &[prose::Line], k: &Kit) -> El {
     out
 }
 
-fn table(a: &[Vec<Words>], b: &[Vec<Words>], aligns: &[Align], k: &Kit) -> El {
-    let (columns, rows) = prose::compare_tables(a, b);
+fn table(a: &[Vec<Words>], b: &[Vec<Words>], aligns: &[Align], details: &Details, k: &Kit) -> El {
+    let Details { columns, rows } = details;
     let cell_of = |t: &[Vec<Words>], r: usize, c: usize| -> Words {
         t.get(r).and_then(|r| r.get(c)).cloned().unwrap_or_default()
     };
@@ -672,7 +724,7 @@ fn table(a: &[Vec<Words>], b: &[Vec<Words>], aligns: &[Align], k: &Kit) -> El {
     row().w_full().child(col().max_w(WIDTH).child(grid))
 }
 
-fn code(a: &[String], b: &[String], info: &str, k: &Kit) -> El {
+fn code(a: &[String], b: &[String], info: &str, pairs: &[Pair], k: &Kit) -> El {
     let font = TextStyle {
         size: 12.5,
         line_height: 19.0,
@@ -685,7 +737,7 @@ fn code(a: &[String], b: &[String], info: &str, k: &Kit) -> El {
         .radius(6.0)
         .fill(hex(PANEL))
         .border(1.0, hex(SEPARATOR));
-    for (n, pair) in prose::compare_code(a, b).into_iter().enumerate() {
+    for (n, &pair) in pairs.iter().enumerate() {
         let line = match pair {
             Pair::Same(_, j) | Pair::Added(j) | Pair::Changed(_, j) => &b[j],
             Pair::Removed(i) => &a[i],
@@ -715,6 +767,84 @@ fn code(a: &[String], b: &[String], info: &str, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unvisited_pages_count_removed_lines_too() {
+        let mut f = crate::simulate::Scene::new("page-removed");
+        f.write("a.md", "- a\n- b\n- c\n- d\n");
+        f.write("b.md", "~~~\nfoo\nbar\nbaz\n~~~\n");
+        f.write("c.md", "| Key |\n| --- |\n| first |\n| second |\n");
+        f.commit("base");
+        f.write("a.md", "- a\n- c\n- d\n");
+        f.write("b.md", "~~~\nfoo\nbaz\n~~~\n");
+        f.write("c.md", "| Key |\n| --- |\n| first |\n");
+        f.work();
+        f.run(|s, tx| {
+            s.open_diff(crate::diff_tabs::View::all(None), true, tx);
+            s.show_pages(true);
+            for i in 0..3 {
+                assert!(matches!(
+                    s.compared(i).unwrap().pairs[..],
+                    [Pair::Changed(0, 0)]
+                ));
+            }
+            assert_eq!(estimate(s, 0), Some(56.0 + 4.0 * 23.0 + 3.0 * 4.0));
+            assert_eq!(estimate(s, 1), Some(56.0 + 20.0 + 3.0 * 19.0));
+            assert_eq!(estimate(s, 2), Some(56.0 + 2.0 + 3.0 * 35.0));
+        });
+    }
+
+    #[test]
+    fn a_page_keeps_the_saved_version_while_waiting_for_git() {
+        let mut f = crate::simulate::Scene::new("page-saved");
+        f.write("a.md", "# Before\n");
+        f.commit("base");
+        f.write("a.md", "# On disk\n");
+        f.work();
+        f.run(|s, tx| {
+            s.open_diff(crate::diff_tabs::View::all(None), true, tx);
+            s.show_pages(true);
+            s.edits.opened("a.md", "# On disk\n");
+            s.edits.changed("a.md", "# My edit\n".into());
+            s.fill_diff();
+            assert_eq!(s.compared(0).unwrap().new.text, "# My edit\n");
+            s.save(vec!["a.md".into()], false, crate::edit::Then::Stay, tx);
+            assert!(s.edits.draft("a.md").is_none());
+            s.fill_diff();
+            assert_eq!(s.compared(0).unwrap().new.text, "# My edit\n");
+        });
+        assert_eq!(f.text("a.md"), "# My edit\n");
+    }
+
+    #[test]
+    fn opening_an_unchanged_run_reveals_every_block() {
+        let mut s = State::load("fold".into(), None);
+        let key = (None, false, "story.md".into());
+        s.shown.push(key.clone());
+        let pairs = vec![
+            Pair::Same(0, 0),
+            Pair::Same(1, 1),
+            Pair::Same(2, 2),
+            Pair::Same(3, 3),
+            Pair::Same(4, 4),
+            Pair::Changed(5, 5),
+        ];
+        let c = Compared {
+            old: Version::new(""),
+            new: Version::new(""),
+            shows: shows(&pairs),
+            details: HashMap::new(),
+            pairs,
+        };
+        assert!(matches!(entries(&s, 0, &c).next(), Some(Entry::Fold(0, 4))));
+        s.pages.opened.insert((key, 0));
+        assert!(
+            entries(&s, 0, &c)
+                .enumerate()
+                .all(|(i, e)| matches!(e, Entry::Block(j) if j == i))
+        );
+        assert_eq!(entries(&s, 0, &c).count(), 6);
+    }
 
     #[test]
     fn shows_changed_blocks_and_their_neighbours() {

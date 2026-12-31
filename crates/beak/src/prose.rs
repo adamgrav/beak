@@ -332,7 +332,7 @@ fn common<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
     let end = ends.take_while(|(a, b)| a == b).count();
     let mut out: Vec<_> = (0..start).map(|i| (i, i)).collect();
     let (x, y) = (&a[start..a.len() - end], &b[start..b.len() - end]);
-    if x.len() * y.len() <= MOST {
+    if !x.is_empty() && !y.is_empty() && x.len().saturating_mul(y.len()) <= MOST {
         let wide = y.len() + 1;
         let mut most = vec![0u32; (x.len() + 1) * wide];
         for i in (0..x.len()).rev() {
@@ -435,10 +435,13 @@ fn pairs<T>(
     let end = std::iter::once((a.len(), b.len()));
     for (to_i, to_j) in same.into_iter().chain(end) {
         let (n, m) = (to_i - i, to_j - j);
-        let mut score = vec![0.0f32; (n + 1) * (m + 1)];
-        let mut fits = vec![0.0f32; n * m];
-        let at = |x: usize, y: usize| x * (m + 1) + y;
-        if n * m <= MOST {
+        let (mut x, mut y) = (0, 0);
+        // Beyond the pairing limit the whole run is removed and added.
+        // Don't allocate a matrix for a comparison we won't make.
+        if n > 0 && m > 0 && n.saturating_mul(m) <= MOST {
+            let mut score = vec![0.0f32; (n + 1) * (m + 1)];
+            let mut fits = vec![0.0f32; n * m];
+            let at = |x: usize, y: usize| x * (m + 1) + y;
             for x in (0..n).rev() {
                 for y in (0..m).rev() {
                     let fit = alike(&a[i + x], &b[j + y]);
@@ -451,20 +454,19 @@ fn pairs<T>(
                     score[at(x, y)] = both.max(score[at(x + 1, y)]).max(score[at(x, y + 1)]);
                 }
             }
-        }
-        let (mut x, mut y) = (0, 0);
-        while x < n && y < m {
-            let fit = fits[x * m + y];
-            let best = score[at(x, y)];
-            if fit >= ENOUGH && best <= fit + score[at(x + 1, y + 1)] {
-                out.push(Pair::Changed(i + x, j + y));
-                (x, y) = (x + 1, y + 1);
-            } else if best <= score[at(x + 1, y)] {
-                out.push(Pair::Removed(i + x));
-                x += 1;
-            } else {
-                out.push(Pair::Added(j + y));
-                y += 1;
+            while x < n && y < m {
+                let fit = fits[x * m + y];
+                let best = score[at(x, y)];
+                if fit >= ENOUGH && best <= fit + score[at(x + 1, y + 1)] {
+                    out.push(Pair::Changed(i + x, j + y));
+                    (x, y) = (x + 1, y + 1);
+                } else if best <= score[at(x + 1, y)] {
+                    out.push(Pair::Removed(i + x));
+                    x += 1;
+                } else {
+                    out.push(Pair::Added(j + y));
+                    y += 1;
+                }
             }
         }
         out.extend((x..n).map(|x| Pair::Removed(i + x)));
@@ -647,6 +649,17 @@ mod tests {
         assert_eq!(shown("one two three", "one **two** three"), {
             "~ one [-two-]{+two+} three"
         });
+    }
+
+    #[test]
+    fn long_disjoint_runs_keep_their_order_without_scoring_pairs() {
+        let a = vec![0; 2100];
+        let b = vec![1; 2100];
+        let out = pairs(&a, &b, common(&a, &b), |_, _| panic!("over the limit"));
+        let expected = (0..a.len())
+            .map(Pair::Removed)
+            .chain((0..b.len()).map(Pair::Added));
+        assert!(out.into_iter().eq(expected));
     }
 
     #[test]
