@@ -268,8 +268,16 @@ impl State {
                 "this file has unsaved edits. Save or close it first.",
             ));
         }
+        // Saving back to this file (including another name for it) still needs
+        // the same disk check as Save. A missing file may be recreated here.
+        let expected =
+            if !is_untitled(path) && crate::entries::same(&self.edits.root.join(path), target) {
+                self.edits.disk(path)
+            } else {
+                None
+            };
         let text = text.to_owned();
-        repo::save(target, None, &text).map_err(|e| match e {
+        repo::save(target, expected, &text).map_err(|e| match e {
             repo::SaveError::Io(e) => e,
             repo::SaveError::Changed => io::Error::other("it changed on disk"),
         })?;
@@ -490,6 +498,27 @@ mod tests {
         assert_eq!(after["used"], placed["used"]);
         assert_eq!(after["message"], "");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn save_as_checks_for_external_edits_to_the_original_file() {
+        let f = crate::simulate::Scene::new("source-write-as");
+        f.write("a", "old");
+        let mut s = State::load("save-as".into(), None);
+        s.edits.root.clone_from(&f.root);
+        s.load_tab("a", false).unwrap();
+        s.edits.changed("a", "mine".into());
+        f.write("a", "external");
+        let target = f.root.join("a");
+        let alias = f.root.join("alias");
+        fs::hard_link(&target, &alias).unwrap();
+        let tx = &mut Tx::default();
+        assert!(s.write_as("a", &alias, tx).is_err());
+        assert_eq!(f.text("alias"), "external");
+        let result = s.write_as("a", &target, tx);
+        assert_eq!(f.text("a"), "external");
+        assert!(result.is_err());
+        assert_eq!(s.edits.draft("a"), Some("mine"));
     }
 
     #[test]

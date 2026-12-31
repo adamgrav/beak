@@ -196,8 +196,8 @@ impl State {
             &marks.matcher,
         ) {
             let with = matcher.replacement(with);
-            let (new, _) = matcher.replace(&b.edit.text, &with, None);
-            b.set_text(&new);
+            let (new, _) = matcher.replace_plain(&b.edit.text, &with, None);
+            b.set_plain(&new);
             self.typed();
         }
     }
@@ -395,6 +395,31 @@ fn replace_row(s: &State, narrow: bool, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_all_preserves_a_literal_carriage_return_in_an_lf_draft() {
+        let f = crate::simulate::Scene::new("literal-replace");
+        f.write("a", "ab\nc");
+        let tx = &mut Tx::default();
+        let mut s = State::load("before".to_owned(), Some(&f.root));
+        s.open("a", None, true, tx);
+        let b = s.buffers.current_mut().unwrap();
+        b.edit.set_caret(1);
+        b.edit.insert("\r");
+        b.edit.insert("\n");
+        s.typed();
+        s.buffers.marks.matcher = Some(
+            repo::search::Query {
+                text: "b".into(),
+                ..Default::default()
+            }
+            .matcher()
+            .unwrap(),
+        );
+        s.find.with.text = "B".into();
+        s.replace_all();
+        assert_eq!(s.edits.draft("a"), Some("a\r\nB\nc"));
+    }
 
     #[test]
     fn steps_through_matches_and_around() {

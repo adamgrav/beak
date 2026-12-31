@@ -77,7 +77,7 @@ impl Buffer {
         if !edits.is_unsaved(path) {
             return Self::new(path, text, locked, preview);
         }
-        let crlf = edits.disk(path).is_some_and(|disk| disk.contains("\r\n"));
+        let crlf = edits.disk(path).is_some_and(uses_crlf);
         let plain = if crlf {
             text.replace("\r\n", "\n")
         } else {
@@ -364,9 +364,18 @@ fn scrolls(mut code: El, b: &Buffer) -> El {
     code
 }
 
-/// The text with plain line feeds, and whether it ends any line with CRLF.
+// Converting a mixed file to one convention would change untouched lines
+// even in a read-only buffer. Keep its original bytes.
+fn uses_crlf(text: &str) -> bool {
+    text.contains("\r\n")
+        && text
+            .split_inclusive('\n')
+            .all(|line| !line.ends_with('\n') || line.ends_with("\r\n"))
+}
+
+/// The text as the editor holds it, and whether to write CRLF.
 fn plain_lines(text: &str) -> (bool, Cow<'_, str>) {
-    if text.contains("\r\n") {
+    if uses_crlf(text) {
         (true, Cow::Owned(text.replace("\r\n", "\n")))
     } else {
         (false, Cow::Borrowed(text))

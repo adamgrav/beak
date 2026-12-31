@@ -585,6 +585,11 @@ mod tests {
         assert_eq!(b.edit.text, expected);
         reopened.save_current(tx);
         assert_eq!(f.text("a"), expected);
+        reopened.refresh();
+        let b = reopened.buffers.current().unwrap();
+        assert_eq!(b.text(), expected);
+        // The on-disk file now has mixed endings and stays read-only.
+        assert!(b.locked.is_some());
     }
 
     #[test]

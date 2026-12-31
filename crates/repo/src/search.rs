@@ -159,10 +159,24 @@ impl Matcher {
         places: Option<&[Place]>,
     ) -> (String, usize) {
         let plain = plain_breaks(text);
+        let (mut out, count) = self.replace_plain(&plain, with, places);
+        if matches!(plain, Cow::Owned(_)) {
+            out = out.replace('\n', "\r\n");
+        }
+        (out, count)
+    }
+
+    /// The editor already uses LF. A CR next to a line break is part of the text.
+    pub fn replace_plain(
+        &self,
+        plain: &str,
+        with: &Replacement,
+        places: Option<&[Place]>,
+    ) -> (String, usize) {
         let (mut out, mut done, mut count) = (String::new(), 0, 0);
         let mut place = Counter::default();
-        for (range, new) in self.replacements(&plain, with) {
-            let here = place.of(&plain, range.start);
+        for (range, new) in self.replacements(plain, with) {
+            let here = place.of(plain, range.start);
             if places.is_some_and(|places| !places.contains(&here)) {
                 continue;
             }
@@ -172,9 +186,6 @@ impl Matcher {
             count += 1;
         }
         out.push_str(&plain[done..]);
-        if matches!(plain, Cow::Owned(_)) {
-            out = out.replace('\n', "\r\n");
-        }
         (out, count)
     }
 }
