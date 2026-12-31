@@ -154,6 +154,13 @@ impl State {
                     .filter(|h| h.path == path)
                     .and_then(|h| h.names.first().map(String::as_str))
             });
+        // A path may have been discarded and reused by an unrelated file.
+        let previous = previous.filter(|old| {
+            self.snapshot
+                .changes
+                .iter()
+                .any(|c| c.status == repo::Status::Deleted && c.path == *old)
+        });
         // Until a move reaches HEAD, --follow needs the name from before the move.
         let source = self
             .snapshot
@@ -177,25 +184,37 @@ impl State {
         self.history_request.request(source, read);
     }
 
+    /// Follow moves only while the original is gone and the new name is
+    /// still a change. A discard can undo the move without changing HEAD.
+    pub fn prune_history_moves(&mut self) -> bool {
+        if self.history_moves.is_empty() {
+            return false;
+        }
+        let mut added = std::collections::BTreeSet::new();
+        let mut gone = std::collections::BTreeSet::new();
+        for c in &self.snapshot.changes {
+            use repo::Status::{Added, Deleted, Renamed, Untracked};
+            match c.status {
+                Added | Untracked | Renamed => {
+                    added.insert(c.path.as_str());
+                    if let Some(old) = &c.old_path {
+                        gone.insert(old.as_str());
+                    }
+                }
+                Deleted => {
+                    gone.insert(c.path.as_str());
+                }
+                _ => {}
+            }
+        }
+        let before = self.history_moves.len();
+        self.history_moves
+            .retain(|path, old| added.contains(path.as_str()) && gone.contains(old.as_str()));
+        self.history_moves.len() != before
+    }
+
     /// A later request takes precedence over the history still on screen.
     pub fn read_history_again(&mut self) {
-        if !self.history_moves.is_empty() {
-            // Once the new name has reached HEAD, --follow starts there.
-            let new: std::collections::BTreeSet<_> = self
-                .snapshot
-                .changes
-                .iter()
-                .filter(|c| {
-                    matches!(
-                        c.status,
-                        repo::Status::Added | repo::Status::Untracked | repo::Status::Renamed
-                    )
-                })
-                .map(|c| c.path.as_str())
-                .collect();
-            self.history_moves
-                .retain(|path, _| new.contains(path.as_str()));
-        }
         if let Some(path) = self
             .pending_history
             .as_ref()
@@ -435,6 +454,38 @@ mod tests {
     }
 
     #[test]
+    fn history_does_not_follow_a_discarded_move_to_an_unrelated_file() {
+        for already_open in [false, true] {
+            let mut scene = crate::simulate::Scene::new("history-recreated");
+            scene.write("old", "first\n");
+            scene.commit("original");
+            scene.work();
+            std::fs::rename(scene.root.join("old"), scene.root.join("new")).unwrap();
+            scene.rt.state.follow_move("old", "new");
+            scene.work();
+            if already_open {
+                let s = &mut scene.rt.state;
+                s.ask_for_history("new");
+                finish_history(s);
+                assert!(s.history.is_some());
+            }
+            std::fs::remove_file(scene.root.join("new")).unwrap();
+            scene.git(&["restore", "old"]);
+            // The new file can appear before the next scan.
+            if !already_open {
+                scene.work();
+            }
+            scene.write("new", "unrelated\n");
+            scene.work();
+            let s = &mut scene.rt.state;
+            assert!(s.history_moves.is_empty());
+            s.ask_for_history("new");
+            finish_history(s);
+            assert!(s.history.is_none());
+        }
+    }
+
+    #[test]
     fn history_can_first_open_after_renaming_a_folder() {
         let mut scene = crate::simulate::Scene::new("history-aftermove");
         scene.write("old/a", "a\n");
@@ -487,6 +538,7 @@ mod tests {
         let refresh = |scene: &mut crate::simulate::Scene| {
             let state = &mut scene.rt.state;
             state.snapshot = repo::snapshot(&scene.root, repo::Compare::Stages).unwrap();
+            state.prune_history_moves();
             state.read_history_again();
             finish_history(state);
         };

@@ -252,8 +252,12 @@ impl State {
         self.edits.loaded(&self.snapshot);
         self.refresh();
         self.compare_open();
-        if log != self.graph.log {
+        let log_changed = log != self.graph.log;
+        let lost_move = changed && self.prune_history_moves();
+        if log_changed {
             self.graph = Graph::new(log);
+        }
+        if log_changed || lost_move {
             self.read_history_again();
         }
         if changed {
