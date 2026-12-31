@@ -230,12 +230,13 @@ impl State {
 
     pub fn stage(&mut self, staged: bool, path: &str) {
         let changes = self.changes_in(staged, path);
-        let paths = changes.flat_map(|c| [Some(&c.path), c.old_path.as_ref()]);
-        let paths = paths.flatten().cloned().collect();
         if staged {
-            self.run(Op::Unstage(paths));
+            let shown = changes.map(Change::stamp).collect();
+            self.run(Op::Unstage(shown));
             return;
         }
+        let paths = changes.flat_map(|c| [Some(&c.path), c.old_path.as_ref()]);
+        let paths = paths.flatten().cloned().collect();
         // To Git, a conflict is settled once the file is staged, whatever is in it.
         let conflicts = self.changes_in(false, path);
         let conflicts = conflicts.filter(|c| c.status == Status::Conflicted);

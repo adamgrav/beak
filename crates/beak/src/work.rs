@@ -32,7 +32,7 @@ pub enum Op {
         paths: Vec<String>,
         check: Vec<String>,
     },
-    Unstage(Vec<String>),
+    Unstage(Vec<repo::ChangeStamp>),
     Discard {
         /// As they were shown.
         tracked: Vec<Change>,
@@ -114,7 +114,7 @@ impl Op {
                 }
                 repo::git::stage(root, paths)
             }
-            Op::Unstage(paths) => repo::git::unstage(root, paths),
+            Op::Unstage(shown) => repo::git::unstage(root, shown),
             Op::Discard {
                 tracked, untracked, ..
             } => repo::git::discard(root, tracked, untracked),
@@ -135,7 +135,7 @@ impl Op {
             Op::Abort(doing, expected) => repo::snapshot(root, Compare::Stages).and_then(|fresh| {
                 repo::require_known(expected)?;
                 if fresh.doing != Some(*doing) || fresh.stamps() != *expected {
-                    return Err(repo::changed_meanwhile());
+                    return Err(std::io::Error::other("The repository has changed since Beak last checked. Review the changes and try again."));
                 }
                 repo::merge::abort(root, *doing)
             }),
@@ -682,7 +682,13 @@ mod tests {
             _ => false,
         }));
         assert!(!dir.join(".git/index.lock").exists());
-        worker.run(Op::Unstage(vec!["new".into()]));
+        let shown = repo::snapshot(&dir, Compare::Stages)
+            .unwrap()
+            .changes
+            .into_iter()
+            .find(|c| c.staged && c.path == "new")
+            .unwrap();
+        worker.run(Op::Unstage(vec![shown.stamp()]));
         assert!(until(&|a| matches!(
             a,
             Answer::Done(Op::Unstage(_), Ok(()))

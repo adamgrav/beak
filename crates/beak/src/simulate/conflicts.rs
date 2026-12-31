@@ -173,6 +173,12 @@ impl Conflicts {
         let index = |s: &Self| FILES.map(|(name, _)| s.git(&["show", &format!(":{name}")]).1);
         let staged = index(self);
         let working = FILES.map(|(name, _)| self.disk(name));
+        let gone_index = |s: &Self| {
+            let (present, text) = s.git(&["show", &format!(":{}", GONE.0)]);
+            present.then_some(text)
+        };
+        let gone_staged = gone_index(self);
+        let gone_working = self.disk(GONE.0);
         let notice = |s: &Self| matches!(s.rt.state.edits.ask, Some(Ask::Notice(..)));
         let before = notice(self);
         let shown = repo::snapshot(&self.root, repo::Compare::Stages)
@@ -230,11 +236,35 @@ impl Conflicts {
                         && staged[i] != *ours
                         && working[i].as_ref() != Some(&staged[i])
                 });
-                done = merged && *expected == shown && !blocked;
+                let gone_blocked = !left.contains(GONE.0)
+                    && gone_staged.as_deref() != Some(GONE.1)
+                    && gone_working != gone_staged;
+                done = merged && *expected == shown && !blocked && !gone_blocked;
                 let now = index(self);
                 if done {
                     then.clear();
                 }
+                let gone_on_disk = if done && gone_staged.as_deref() != Some(GONE.1) {
+                    Some(GONE.1)
+                } else {
+                    gone_working.as_deref()
+                };
+                let gone_at = if done {
+                    Some(GONE.1)
+                } else {
+                    gone_staged.as_deref()
+                };
+                let current = (self.disk(GONE.0), gone_index(self));
+                check(
+                    "aborts-deletion",
+                    (current.0.as_deref(), current.1.as_deref()) == (gone_on_disk, gone_at),
+                    || {
+                        format!(
+                            "{} has {current:?}, expected {gone_on_disk:?} and {gone_at:?}",
+                            GONE.0
+                        )
+                    },
+                )?;
                 for (i, (name, [_, ours, _])) in FILES.into_iter().enumerate() {
                     let disk = self.disk(name);
                     let want = if done && staged[i] != ours {
@@ -297,6 +327,29 @@ fn queued_version_never_deletes_an_edit_saved_after_the_question() {
     assert_eq!(scene.disk(GONE.0).as_deref(), Some("a later save\n"));
     assert!(scene.left().contains(GONE.0));
     assert!(matches!(scene.rt.state.edits.ask, Some(Ask::Notice(..))));
+}
+
+#[test]
+fn abort_restores_a_file_after_either_choice_on_a_deletion() {
+    for choice in [Button::KeepFile, Button::DeleteFile] {
+        let mut scene = Conflicts::start();
+        for step in [
+            Step::Version,
+            Step::Press(choice),
+            Step::Work,
+            Step::Abort,
+            Step::Press(Button::Abort),
+            Step::Work,
+        ] {
+            scene.step(step).unwrap();
+        }
+        assert!(!scene.merges());
+        assert_eq!(scene.disk(GONE.0).as_deref(), Some(GONE.1));
+        assert_eq!(
+            scene.git(&["show", &format!(":{}", GONE.0)]),
+            (true, GONE.1.to_owned())
+        );
+    }
 }
 
 #[test]

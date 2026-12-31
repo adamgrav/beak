@@ -59,14 +59,11 @@ fn everything_runs_the_users_git() {
     repo::list(&root, true).unwrap();
     repo::glance(&root).unwrap();
     git::stage(&root, &["a".to_owned()]).unwrap();
-    assert_eq!(
-        repo::snapshot(&root, Compare::Stages)
-            .unwrap()
-            .changes
-            .len(),
-        2
-    );
-    git::unstage(&root, &["a".to_owned()]).unwrap();
+    let shown = repo::snapshot(&root, Compare::Stages).unwrap();
+    assert_eq!(shown.changes.len(), 2);
+    let staged = shown.changes.iter().find(|c| c.staged).unwrap();
+    assert_eq!(staged.path, "a");
+    git::unstage(&root, &[staged.stamp()]).unwrap();
     assert!(git::ignores_all(&root, &["out".to_owned()]).unwrap());
     git::branches(&root).unwrap();
     git::log(&root, 9).unwrap();

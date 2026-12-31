@@ -40,6 +40,8 @@ pub struct Changes {
     seen: Texts,
     /// The exact version approved in each queued discard, in worker order.
     agreed: VecDeque<Texts>,
+    /// Index entry visible when the user asked to unstage a whole file.
+    staged: VecDeque<Option<String>>,
     /// The blocks that are to be staged or unstaged.
     asked: VecDeque<Swap>,
     /// The path and both texts of each change that is marked as reviewed.
@@ -196,9 +198,11 @@ impl Changes {
                     };
                 }
             }
-            Some(Op::Unstage(paths)) => {
-                done = !self.locked;
-                for path in paths.iter().filter(|_| done) {
+            Some(Op::Unstage(shown)) => {
+                let staged = self.staged.pop_front().expect("unstage was requested");
+                assert_eq!(shown.len(), 1);
+                done = !self.locked && index.get(&shown[0].path) == staged.as_ref();
+                for path in shown.iter().map(|c| &c.path).filter(|_| done) {
                     let (_, text) = FILES.iter().find(|(name, _)| name == path).unwrap();
                     index_then.insert(path.clone(), (*text).to_owned());
                 }
@@ -210,7 +214,9 @@ impl Changes {
                 let paths: Vec<_> = tracked.iter().map(|c| &c.path).collect();
                 let seen = self.agreed.pop_front().expect("the discard was confirmed");
                 let same = |p: &&String| disk.get(*p) == seen.get(*p);
-                done = !self.locked && paths.iter().all(same);
+                done = !self.locked
+                    && paths.iter().all(same)
+                    && tracked.iter().all(|c| index.get(&c.path) == Some(&c.old));
                 for path in paths.into_iter().filter(|_| done) {
                     disk_then.insert(path.clone(), index[path].clone());
                     if let Some(i) = FILES.iter().position(|(name, _)| name == path) {
@@ -372,6 +378,7 @@ impl Model for Changes {
             locked: false,
             seen: Texts::new(),
             agreed: VecDeque::new(),
+            staged: VecDeque::new(),
             asked: VecDeque::new(),
             marked: BTreeSet::new(),
         };
@@ -502,6 +509,10 @@ impl Model for Changes {
             Step::StageFile(n) => {
                 let c = &self.rt.state.snapshot.changes[n];
                 let (staged, path) = (c.staged, c.path.clone());
+                if staged {
+                    self.staged
+                        .push_back((c.status != Status::Deleted).then(|| c.new.clone()));
+                }
                 self.run(move |s, _| s.stage(staged, &path));
             }
             Step::DiscardFile(n) => {
@@ -601,6 +612,8 @@ impl Model for Changes {
                 self.rt = start(app("main".to_owned(), root, Some(kept)));
                 self.rt.state.worker = Some(Worker::hold(self.root.clone()));
                 self.asked.clear();
+                self.agreed.clear();
+                self.staged.clear();
                 self.marked.clear();
                 self.rt.frame(DT);
             }

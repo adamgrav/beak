@@ -55,8 +55,20 @@ pub fn stage(root: &Path, paths: &[String]) -> io::Result<()> {
     run_on(root, &["add", "-A"], paths)
 }
 
-pub fn unstage(root: &Path, paths: &[String]) -> io::Result<()> {
-    run_on(root, &["reset", "-q"], paths)
+/// Unstage only the versions that were shown. A later addition to the
+/// index may be the only copy of that text.
+pub fn unstage(root: &Path, shown: &[crate::ChangeStamp]) -> io::Result<()> {
+    if shown.iter().any(|c| !c.staged) {
+        return Err(crate::changed_meanwhile());
+    }
+    crate::check_paths(root, shown)?;
+    let paths: Vec<_> = shown
+        .iter()
+        .flat_map(|c| [Some(&c.path), c.before.as_ref()])
+        .flatten()
+        .cloned()
+        .collect();
+    run_on(root, &["reset", "-q"], &paths)
 }
 
 /// Stages `to` as the text of the file at `path`, whose staged text must still be `from`.
@@ -116,15 +128,13 @@ pub fn discard(
     tracked: &[Change],
     untracked: &[crate::ChangeStamp],
 ) -> io::Result<()> {
-    crate::check_paths(root, untracked)?;
-    // Binary changes without a preview don't retain their bytes. Check
-    // both sides again, together, before replacing anything.
-    let binary: Vec<_> = tracked
+    // Check both the working copies and the versions Git would restore.
+    let selected: Vec<_> = tracked
         .iter()
-        .filter(|c| c.binary && c.pictures[1].is_none())
         .map(Change::stamp)
+        .chain(untracked.iter().cloned())
         .collect();
-    crate::check_paths(root, &binary)?;
+    crate::check_paths(root, &selected)?;
     for change in tracked {
         if !crate::is_still(root, change)? {
             return Err(io::Error::other(format!(
@@ -635,6 +645,38 @@ mod tests {
         changes
     }
 
+    fn staged(dir: &Path) -> Vec<crate::ChangeStamp> {
+        snapshot(dir, Compare::Stages)
+            .unwrap()
+            .changes
+            .iter()
+            .filter(|c| c.staged)
+            .map(Change::stamp)
+            .collect()
+    }
+
+    #[test]
+    fn a_later_index_version_is_not_reset_or_restored_over_the_working_copy() {
+        let dir = std::env::temp_dir().join(format!("repo-later-index-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        git_run(&dir, &["init", "-q", "-b", "trunk"]);
+        let file = dir.join("a");
+        fs::write(&file, "first").unwrap();
+        stage(&dir, &["a".into()]).unwrap();
+        fs::write(&file, "working copy").unwrap();
+        let shown = staged(&dir);
+        let work = unstaged(&dir);
+        fs::write(&file, "only in the index").unwrap();
+        stage(&dir, &["a".into()]).unwrap();
+        fs::write(&file, "working copy").unwrap();
+
+        assert!(unstage(&dir, &shown).is_err());
+        assert!(discard(&dir, &work, &[]).is_err());
+        assert_eq!(output(&dir, &["show", ":a"]).unwrap(), b"only in the index");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "working copy");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_unread_change_cannot_authorize_discard() {
         let dir = std::env::temp_dir().join(format!("repo-unread-{}", std::process::id()));
@@ -771,7 +813,7 @@ mod tests {
         let untracked = row("a 1", false, Status::Untracked, "", "other\n");
         let added = row("a [1]", true, Status::Added, "", "one\n");
         assert_eq!(shown(&dir), [added, untracked.clone()]);
-        unstage(&dir, &paths(&["a [1]"])).unwrap();
+        unstage(&dir, &staged(&dir)).unwrap();
         assert_eq!(shown(&dir).iter().filter(|c| c.1).count(), 0);
         stage(&dir, &paths(&["a [1]"])).unwrap();
         commit(&dir, "First\n\n# not a comment\n").unwrap();
@@ -835,7 +877,14 @@ mod tests {
         write("a 1", "other\n");
         stage(&dir, &paths(&["a 1"])).unwrap();
         assert!(crate::check_paths(&dir, &expected).is_err());
-        unstage(&dir, &paths(&["a 1"])).unwrap();
+        unstage(
+            &dir,
+            &staged(&dir)
+                .into_iter()
+                .filter(|c| c.path == "a 1")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         write("a [1]", "four\n");
         assert!(discard(&dir, &before, &[]).is_err());
         write("a [1]", "");
@@ -856,7 +905,7 @@ mod tests {
         git_run(&dir, &["mv", "a [1]", "b"]);
         let moved = &shown(&dir)[0];
         assert_eq!((&*moved.0, moved.1, moved.2), ("b", true, Status::Renamed));
-        unstage(&dir, &paths(&["a [1]", "b"])).unwrap();
+        unstage(&dir, &staged(&dir)).unwrap();
         assert!(shown(&dir).iter().all(|c| !c.1));
         stage(&dir, &paths(&["a [1]", "b"])).unwrap();
         commit(&dir, "Third").unwrap();

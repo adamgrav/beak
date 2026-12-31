@@ -979,20 +979,33 @@ pub fn require_known(changes: &[ChangeStamp]) -> io::Result<()> {
     Ok(())
 }
 
-/// Check only selected unstaged files, normalizing the window's tree order to Git path order.
+/// Re-read just the selected side, normalizing tree order to Git path order.
 fn check_paths(root: &Path, expected: &[ChangeStamp]) -> io::Result<()> {
     if expected.is_empty() {
         return Ok(());
     }
     require_known(expected)?;
-    let paths: BTreeSet<_> = expected.iter().map(|c| c.path.as_str()).collect();
-    let fresh = snapshot_if(root, Compare::Stages, |e| paths.contains(e.path.as_str()))?;
+    let staged = expected[0].staged;
+    let paths: BTreeSet<_> = expected
+        .iter()
+        .flat_map(|c| [Some(c.path.as_str()), c.before.as_deref()])
+        .flatten()
+        .collect();
+    let fresh = snapshot_if(root, Compare::Stages, |e| {
+        // Unstaging a rename resets both names. A replacement path can
+        // itself be a directory of newly staged files.
+        paths.contains(e.path.as_str())
+            || (staged
+                && e.path
+                    .match_indices('/')
+                    .any(|(i, _)| paths.contains(&e.path[..i])))
+    })?;
     let mut ordered: Vec<_> = expected.iter().collect();
     ordered.sort_by_key(|c| &c.path);
     if fresh
         .changes
         .iter()
-        .filter(|c| !c.staged)
+        .filter(|c| c.staged == staged)
         .map(Change::stamp)
         .ne(ordered.into_iter().cloned())
     {
