@@ -40,6 +40,7 @@ test "history follows a move during the read and keeps commit paths" {
             if turn == 2 { assert git_says(root, ["commit", "-qm", "moved"]) is .Some(_) }
             let .Ok(snapshot) = (try repo.snapshot(root, .Stages)) else { assert false; return }
             s.snapshot = move snapshot
+            let _ = s.prune_history_moves()
             s.read_history_again(mut tx)
             read_requested_history(mut s, mut tx)
             assert s.history is .Some(h) && h.path == "new/a"
@@ -202,5 +203,71 @@ test "a failed comparison refresh closes it and a late answer cannot bring it ba
 
         request_answer(mut s, main, "later-base", "late", mut tx)
         assert s.compared_with is .None && s.comparison is .None && !s.in_diff() && s.pane.open.len() == 1
+    }
+}
+
+priv fn read_after_move(mut s: Window, move files: Vec<str>, mut tx: Tx) needs { Machine } {
+    let .Ok(snapshot) = (try repo.snapshot(s.edits.root, .Stages)) else { assert false; return }
+    let diffs = [Diff { file: diff_of(c, c.new) } for c in snapshot.changes]
+    s.take_in(repo.Fresh { snapshot, diffs, listing: repo.Listing { files }, log: [] }, mut tx)
+}
+
+test "path after a move can first open history before a scan and follow two moves" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("history-after-folder", ["old/a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "original"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        read_after_move(mut s, ["old/a"], mut tx)
+        for (old, new) in [("old", "new"), ("new", "other")] {
+            std.sys.Fs.rename("$root/$old", "$root/$new")?
+            s.follow_move(old, new)
+            let path = "$new/a"
+            s.open_history(path, mut tx)
+            assert s.history_asked == .Some("old/a")
+            read_requested_history(mut s, mut tx)
+            assert s.history is .Some(h) && h.path == path && h.names == ["old/a"]
+            s.close_history(mut tx)
+            read_after_move(mut s, [path.clone()], mut tx)
+            s.open_history(path, mut tx)
+            assert s.history_asked == .Some("old/a")
+            read_requested_history(mut s, mut tx)
+            s.close_history(mut tx)
+        }
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "moved"]) is .Some(_)
+        read_after_move(mut s, ["other/a"], mut tx)
+        s.open_history("other/a", mut tx)
+        assert s.history_asked == .Some("other/a")
+        read_requested_history(mut s, mut tx)
+        assert s.history is .Some(h) && h.names == ["other/a", "old/a"]
+    }
+}
+
+test "path after a move loses its history hint if the old file returns without a commit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("history-after-discard", ["old"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "original"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        read_after_move(mut s, ["old"], mut tx)
+        s.open_history("old", mut tx)
+        read_requested_history(mut s, mut tx)
+        std.sys.Fs.rename("$root/old", "$root/new")?
+        s.follow_move("old", "new")
+        read_after_move(mut s, ["new"], mut tx)
+        assert s.history is .Some(h) && h.path == "new" && h.names == ["old"]
+        assert git_says(root, ["restore", "old"]) is .Some(_)
+        std.sys.Fs.write_atomic("$root/new", "unrelated\n")?
+        read_after_move(mut s, ["new", "old"], mut tx)
+        assert s.history_asked == .Some("new")
+        read_requested_history(mut s, mut tx)
+        assert s.history is .None
     }
 }

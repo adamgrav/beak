@@ -121,6 +121,20 @@ pub fn Window.open_history(mut s: Window, path: str, mut tx: Tx) needs { Machine
 }
 
 fn Window.move_history(mut s: Window, old: str, new: str) {
+    // An unstaged rename looks like a deletion and an untracked file. Capture
+    // the original name even if the history pane has never been opened.
+    if s.edits.git {
+        let (start, _) = place_among(s.paths, old)
+        for i in start..s.paths.len() {
+            let path = s.paths[i]
+            if !path.starts_with(old) { break }
+            let .Some(target) = after_move(path, old, new) else { continue }
+            let known = s.history_moves.remove(path)
+            if known is .None && s.status(path) is .Some(.Added | .Untracked) { continue }
+            let source = known ?? path.clone()
+            if source != target { let _ = s.history_moves.insert(target, source) }
+        }
+    }
     if std.mem.take(mut s.history) is .Some(h) {
         if after_move(h.path, old, new) is .Some(path) { h.path = path }
         s.history = .Some(h)
@@ -130,17 +144,38 @@ fn Window.move_history(mut s: Window, old: str, new: str) {
     }
 }
 
+/// A discard can restore the old file without touching the commit log. A new
+/// file at the destination must never show the history of the previous one.
+fn Window.prune_history_moves(mut s: Window) -> bool {
+    if s.history_moves.is_empty() { return false }
+    let added: std.Set<str> = std.Set.new()
+    let gone: std.Set<str> = std.Set.new()
+    for c in s.snapshot.changes {
+        if c.status is .Added | .Untracked | .Renamed {
+            let _ = added.insert(c.path.clone())
+            if c.old_path is .Some(old) { let _ = gone.insert(old.clone()) }
+        } else if c.status is .Deleted { let _ = gone.insert(c.path.clone()) }
+    }
+    let before = s.history_moves.len()
+    s.history_moves.retain { path, old => added.contains(path) && gone.contains(old) }
+    before != s.history_moves.len()
+}
+
 /// Until a move reaches HEAD, --follow needs the name from before the move.
 priv fn Window.history_source(s: Window, path: str) -> str {
     for c in s.snapshot.changes {
         if c.path != path { continue }
         if c.status == .Renamed && c.old_path is .Some(old) { return old.clone() }
         if c.status is .Untracked | .Added {
-            if s.history_target is .Some(current) && current == path && s.history_asked is .Some(from) { return from.clone() }
-            if s.history is .Some(h) && h.path == path && !h.names.is_empty() { return h.names[0].clone() }
+            let previous: Option<str> = if s.history_target is .Some(target) && target == path { s.history_asked.clone() }
+                else if s.history is .Some(h) && h.path == path && !h.names.is_empty() { .Some(h.names[0].clone()) }
+                else { .None }
+            if previous is .Some(old) && s.snapshot.changes.any({ change => change.status == .Deleted && change.path == old }) {
+                return old.clone()
+            }
         }
     }
-    path.clone()
+    s.history_moves.get_cloned_str(path) ?? path.clone()
 }
 
 priv fn Window.ask_for_history(mut s: Window, path: str, mut tx: Tx) {
