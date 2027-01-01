@@ -32,7 +32,7 @@ frameworks and the [Blood UI and terminal packages](vendor/README.md).
 
 ## Private comparison
 
-This companion branch uses [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29).
+This companion branch uses [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
 The previous builds used 0.0.26 at `278f308` and 0.0.28 at `7d82f9c`. Review builds share the private
 Blood profile. For an independent trial, use one at a time in a separate test account or
 temporary home. The [toolchain comparison](scripts/comparison/README.md#compare-blood-releases)
@@ -87,7 +87,7 @@ just check
 - `packages/terminal`: the terminal and the shells in it.
 - `packages/kit`, `packages/widgets`, `packages/mac`: fonts and icons, lists and trees, and what only macOS has.
 - `packages/update-sign`: signs releases for the updater.
-- `vendor` contains [the UI renderer and terminal support](vendor/README.md) from Blood 0.0.29 with the Beak changes.
+- `vendor` contains [the UI renderer and terminal support](vendor/README.md) from Blood 0.0.30 with the Beak changes.
 - `scripts/icons`: `just icons` copies the icons from Pierre's packages again.
 - `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
 - `just release` makes the files of a release, and `docs/releases` has the notes for them.

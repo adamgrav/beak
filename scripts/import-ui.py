@@ -4,7 +4,7 @@ Use a new empty directory. Compare that with vendor/ to see Beak's changes.
 """
 from pathlib import Path
 import re, shutil, subprocess, sys
-REV = 'e81cbcb1b714fe58b5f7105029795fb684385674'
+REV = 'c28f09053cb2fdabfd3bd6ee6aa8222ad3614309'
 
 def copy_ui(src, dest):
     if dest.exists():

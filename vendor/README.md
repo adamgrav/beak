@@ -1,6 +1,6 @@
 # Blood’s macOS toolkit
 
-The baseline comes from [Blood 0.0.29](https://github.com/anomalyco/blood/tree/e81cbcb1b714fe58b5f7105029795fb684385674/pkg/ui) under the [MIT licence](LICENSE). It includes `ui`, its subpackages and `vt`. The workspace resolves the family together. Application code and the compiler use the same release.
+The baseline comes from [Blood 0.0.30](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/ui) under the [MIT licence](LICENSE). It includes `ui`, its subpackages and `vt`. The workspace resolves the family together. Application code and the compiler use the same release.
 
 To reproduce the baseline, run the following from the root of Beak with a clean checkout of Blood at the linked revision. The script creates the output directory, which must be new.
 
@@ -39,7 +39,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 ## Checking the changes
 
-Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.29 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. It checks the macOS image table size against the two pressure tests, which fill all 1,024 slots and force eviction or reuse. The suite also exercises the wheel easing, bidi and field stop changes, plus VT encoding, DCS, OSC and Kitty image handling. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
+Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.30 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. It checks the macOS image table size against the two pressure tests, which fill all 1,024 slots and force eviction or reuse. The suite also exercises the wheel easing, bidi and field stop changes, plus VT encoding, DCS, OSC and Kitty image handling. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
 
 - The mixed emoji test counts new shapes separately. A new weight must upload exactly the monochrome shapes. Another frame, a change in opacity or any recoloring of the emoji must upload none.
 - The polarity test allows light letters up to 16% heavier than black and expects near-white to be at least 10% heavier with font smoothing on. It retains the original 6% tolerance for the same grey on opposite backgrounds.

@@ -1,4 +1,4 @@
-"""Run upstream checks with Beak's vendored UI overlaid on Blood 0.0.29.
+"""Run upstream checks with Beak's vendored UI overlaid on Blood 0.0.30.
 
 All changes, including the test instrumentation, are confined to a temporary
 checkout. Use --stock-tests to see the original weight and input assumptions.
