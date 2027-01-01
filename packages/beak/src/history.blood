@@ -234,10 +234,21 @@ pub fn Window.ask_blame(mut s: Window, mut tx: Tx) {
     let version = s.edits.disk_version(path)
     if s.blame.path == path && s.blame.head == head && s.blame.version == version { return }
     if !s.lists(path) { return }
+    // Even for the same path the old line map is not valid while a new
+    // disk revision or commit is being read.
+    s.blame.found = .None
+    s.blame.aligned = .None
+    s.blame.of = ""
     s.blame.version = version
     s.blame.path = path.clone()
     s.blame.head = head.clone()
     tx.wish(.Ask { question: .Blame { root: s.edits.root.clone(), path: path.clone() } })
+}
+
+/// A failure is an answer with no line information. Don't immediately
+/// enqueue the same work from the reply handler on every failed read.
+fn Blames.retry_failed(mut b: Blames) {
+    if !b.of.is_empty() && b.found is .None { b.path = "" }
 }
 
 pub fn Window.blame_read(mut s: Window, move found: Option<repo.Blame>) {
@@ -341,9 +352,12 @@ pub fn Window.draw_blame(s: Window, mut v: ui.View<What>, side: u64, b: Buffer, 
         // The room for it, at least.
         if s.blame.of != b.path { return }
         let .Some(c) = s.blamed(b) else {
-            let label = bar_label(mut v, "Not committed yet", w - 2.0 * pad, font)
+            let message = if s.blame.found is .None && !(s.status(b.path) is .Some(.Added | .Untracked)) {
+                "Blame unavailable"
+            } else { "Not committed yet" }
+            let label = bar_label(mut v, message, w - 2.0 * pad, font)
             words(mut v, "none", label, kit.MUTED, font)
-            v.describe_label("Not committed yet")
+            v.describe_label(message)
             return
         }
         v.stack("icon", ui.Box { w: .Fixed(BLAME_ICON), h: .Fixed(BLAME_ICON) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, BLAME_ICON, kit.rgb(kit.MUTED)) }

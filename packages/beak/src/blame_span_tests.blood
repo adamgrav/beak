@@ -244,3 +244,35 @@ test "blame follows disk versions across typing, Save, transfer and reopen at th
         assert tx.wishes.len() == 5
     }
 }
+
+test "a waiting blame hides stale results and a failed one retries on demand" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("blame-again", ["a.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 1 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        s.edits.git = true
+        s.blame.on = true
+        s.ask_blame(mut tx)
+        s.blame_read(.Some(repo.Blame { text: "a.txt", lines: [.Some(0)], commits: [repo.Commit { id: "old" }] }))
+        assert s.blame.of == "a.txt" && s.blame.found is .Some(_)
+        tx.wishes.clear()
+        s.log = [repo.Commit { id: "new" }]
+        s.ask_blame(mut tx)
+        assert s.blame.of.is_empty() && s.blame.found is .None && tx.wishes.len() == 1
+        s.replied(.Blame, .Failed { why: "busy" }, mut tx)
+        tx.wishes.clear()
+        // A failed read must not start a self-sustaining reply loop.
+        for _ in 0..10u64 { s.ask_blame(mut tx) }
+        assert tx.wishes.is_empty()
+        s.run_command(.ShowOrHideBlame, mut tx)
+        s.run_command(.ShowOrHideBlame, mut tx)
+        s.ask_blame(mut tx)
+        assert tx.wishes.any { w => w is .Ask { question: .Blame { path: "a.txt", .. } } }
+        s.blame_read(.Some(repo.Blame { text: "a.txt", lines: [.None] }))
+        tx.wishes.clear()
+        s.ask_blame(mut tx)
+        assert tx.wishes.is_empty()
+    }
+}
