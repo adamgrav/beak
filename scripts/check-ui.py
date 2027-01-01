@@ -55,6 +55,21 @@ def check_image_limit(base):
             raise SystemExit('Run the image pressure tests at the Metal image limit')
 
 
+def check_native_input(folder):
+    """Call NSTextInputClient methods on a headless view, with no keyboard events."""
+    native = Path(folder) / 'ime-anchor'
+    mac = ROOT / 'vendor/ui/mac'
+    frameworks = ('Cocoa', 'Metal', 'QuartzCore', 'CoreText', 'ImageIO',
+                  'UniformTypeIdentifiers', 'Carbon', 'CoreVideo', 'IOSurface')
+    subprocess.run(['/usr/bin/clang', '-O2', '-std=c23', '-fobjc-arc', '-DUI_METAL_TEST',
+                    '-Wno-nullability-completeness',
+                    '-I', mac.parent, '-I', mac, ROOT / 'scripts/ime-anchor.m',
+                    mac / 'metal_mac.m', mac / 'a11y_mac.m',
+                    *(arg for item in frameworks for arg in ('-framework', item)),
+                    '-o', native], check=True)
+    subprocess.run([native], check=True)
+
+
 def verify(checkout, raw):
     with tempfile.TemporaryDirectory(prefix='beak-ui-') as tmp:
         base = Path(tmp) / 'baseline'
@@ -69,6 +84,8 @@ def verify(checkout, raw):
                         '-I', ROOT / 'vendor/ui/mac', ROOT / 'scripts/a11y-order.m',
                         '-o', order], check=True)
         subprocess.run([order], check=True)
+        if not raw:
+            check_native_input(tmp)
         work = Path(tmp) / 'blood'
         work.mkdir()
         with subprocess.Popen(['git', '-C', checkout, 'archive', 'HEAD'],

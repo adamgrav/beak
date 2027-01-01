@@ -12,6 +12,10 @@ priv struct Piece {
     wide: u32
     /// One byte per column everywhere in the piece, including the last line.
     plain: bool
+    /// Excess UTF-8 bytes over UTF-16 code units within and before
+    /// this piece. ASCII edits leave all later offsets unchanged.
+    extra: u64
+    before: u64 = 0
 }
 
 pub struct Text {
@@ -53,7 +57,8 @@ priv fn Piece.of(move text: str) -> Piece {
     let starts = if text.len <= PIECE * 2 { starts_in(text) } else { [] }
     let plain = std.text.is_ascii(text) && !text.contains("\t")
     let wide = widest(text, plain)
-    Piece { text: move text, starts: move starts, wide, plain }
+    let extra = if plain { 0 } else { text.len - std.text.utf16_count(text) }
+    Piece { text: move text, starts: move starts, wide, plain, extra }
 }
 
 priv fn widest(text: str, plain: bool) -> u32 {
@@ -123,11 +128,14 @@ pub fn Text.new(text: str = "") -> Text {
 priv fn Text.count_from(mut t: Text, from: u64) {
     let at: u64 = if from == 0 { 0 } else { t.at[from] }
     let line: u64 = if from == 0 { 0 } else { t.line[from] }
+    let before = if from == 0 { 0u64 } else { t.pieces[from - 1].before + t.pieces[from - 1].extra }
     t.at.truncate(from)
     t.line.truncate(from)
     t.at.reserve(t.pieces.len() + 1 - from)
     t.line.reserve(t.pieces.len() + 1 - from)
     for i in from..t.pieces.len() {
+        t.pieces[i].before = before
+        before += t.pieces[i].extra
         t.at.push(at)
         t.line.push(line)
         at += t.pieces[i].text.len
@@ -135,6 +143,19 @@ priv fn Text.count_from(mut t: Text, from: u64) {
     }
     t.at.push(at)
     t.line.push(line + 1)
+}
+
+/// Position for native text input. Inspect at most the shorter end of
+/// one mixed piece, even if the caret is deep inside a large document.
+fn Text.utf16_at(t: Text, at: u64) -> u64 requires at <= t.len() {
+    if at == 0 { return 0 }
+    let i = t.piece_of(at)
+    let p = t.pieces[i]
+    let n = at - t.at[i]
+    let start = t.at[i] - p.before
+    if p.extra == 0 || n == 0 { return start + n }
+    if n <= p.text.len / 2 { return start + std.text.utf16_count(p.text[..n]) }
+    start + p.text.len - p.extra - std.text.utf16_count(p.text[n..])
 }
 
 pub fn Text.len(t: Text) -> u64 { t.at[t.pieces.len()] }
@@ -312,6 +333,13 @@ pub fn Text.replace(mut t: Text, from: u64, to: u64, with: str) requires from <=
         let new_peak = fresh.wide
         let old = std.mem.replace(mut t.pieces[first], move fresh)
         if first == last {
+            t.pieces[first].before = old.before
+            let extra = t.pieces[first].extra
+            if extra != old.extra {
+                for j in first + 1..t.pieces.len() {
+                    t.pieces[j].before = t.pieces[j].before - old.extra + extra
+                }
+            }
             let more = t.pieces[first].ends()
             t.moved(first, old.text.len, old.ends(), t.pieces[first].text.len, more)
             t.rewide(old_peak, new_peak)
