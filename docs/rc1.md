@@ -27,31 +27,42 @@ important work and check unsaved buffers before switching.
 ## Optional one-time import from Rust 0.1.12
 
 Quit both apps. Keep the originals in place. In this worktree run the following
-with Python 3.9 or newer on macOS. Set `cfg` to the directory used by the apps
-if their environment differs from the terminal.
+with Python 3.9 or newer on macOS. The example uses the standard Finder
+locations. An `XDG_CONFIG_HOME` exported by a shell can differ from the
+environment of a Finder launch. If either app uses a custom absolute config
+directory, change its `rust_cfg` or `rc1_cfg` line below to match the app.
+You can set them separately.
 
 ```sh
 state="$HOME/Library/Application Support/Beak"
-cfg="$HOME/.config"
-case "${XDG_CONFIG_HOME-}" in /*) cfg="$XDG_CONFIG_HOME" ;; esac
+rust_cfg="$HOME/.config"
+rc1_cfg="$HOME/.config"
 args=("$state")
-if [ -f "$cfg/beak/settings.json" ]; then
-    args+=(--settings "$cfg/beak/settings.json")
+if [ -f "$rust_cfg/beak/settings.json" ]; then
+    args+=(--settings "$rust_cfg/beak/settings.json")
+    printf 'Reading settings from %s\n' "$rust_cfg/beak/settings.json"
+else
+    printf 'No settings found at %s. Checking state only.\n' "$rust_cfg/beak/settings.json"
 fi
+printf 'RC1 settings directory would be %s\n' "$rc1_cfg/beak-blood-rc1"
 python3 -B scripts/rc1_profile.py "${args[@]}"
 ```
 
 This checks the file formats and prints counts without copying anything.
-After reviewing those counts, in the same zsh or bash session run
+Check the paths and counts. If you expected settings and none were found,
+correct the path and repeat the check. To copy, use the same zsh or bash
+session and run
 
 ```sh
-python3 -B scripts/rc1_profile.py "${args[@]}" --copy-to-home "$HOME" --config-home "$cfg"
+python3 -B scripts/rc1_profile.py "${args[@]}" --copy-to-home "$HOME" --config-home "$rc1_cfg"
 ```
 
 The tool copies only recognized profile files, including window drafts and any
 pending transfer record. Each draft needs a path, disk baseline and edited text.
 Two drafts for the same path in one window stop the import. The same relative
-path in a different window or worktree is fine.
+path in a different window or worktree is fine. Older receipts stored as a
+list or drafts missing a disk baseline can open in Rust but fail this stricter
+import. Keep the originals and try RC1 with an empty profile in that case.
 
 The tool skips updater files and locks, verifies the bytes
 and requires fresh RC1 destinations. It checks active locks and rechecks the
