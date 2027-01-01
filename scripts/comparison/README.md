@@ -351,3 +351,46 @@ It calls each of nine Blood methods 1,000 times to warm up and then records
 and bytes from `malloc_zone_statistics`. The output under `first/trial.txt`
 retains every group, including any one-time cache growth. Confirm the result
 separately in a sustained app session with the actual editor and terminal.
+
+## Unattended editor and terminal test
+
+This is a durability check for the Blood app on Apple silicon. The regular
+`--headless-render` path paints to a Metal texture, with a final PNG of just
+that texture. It works without keyboard focus. It cannot measure display
+cadence, prove that the window stays visible or exercise AppKit keyboard
+delivery. Use the separate desktop trials for those questions.
+
+Build from the Blood root using the pinned toolchain for the revision. The
+destination must be new. Only the archived test copy of `beak.main` links the
+event generator. Do not distribute that executable.
+
+```sh
+nix develop --command python3 -B scripts/comparison/offscreen.py /tmp/beak-soak --build HEAD
+```
+
+Copy the resulting directory to the test Mac. Run in that directory with the
+machine awake and no concurrent benchmarks. Use a fresh name each time.
+
+```sh
+python3 -B offscreen.py . --live pilot --kind terminal --units 3
+python3 -B offscreen.py . --audit pilot
+python3 -B offscreen.py . --live mixed --kind terminal --units 2880
+python3 -B offscreen.py . --audit mixed
+```
+
+The `terminal` workload combines an editor and a real private PTY. Optional
+`editor` and `output` controls isolate each. Every ten seconds the driver
+posts one character and 65 wheel steps in each direction through Blood’s
+event queue. The PTY writes 1,200 numbered rows per cycle and verifies a
+cursor-position reply from Beak. The eight-hour run expects 2,880 edits,
+374,400 posted wheel events and 3,456,000 rows. Wheel posts count accepted
+inputs, not distinct displayed frames. The harness checks the final draft,
+caret, on-disk bytes, terminal progress, final colour bar and elapsed time.
+It samples live heap bytes and blocks, physical footprint, process CPU time
+and open file descriptors. Expect application caches and the growing draft
+to affect these counters.
+
+Keep the entire staged directory, including `input.json` and `endurance/`.
+Re-audit only your own trusted builds. The audit checks the build and
+fixture hashes, reads the saved session and uses the staged image verifier.
+A missing receipt, a skipped cycle or a mismatched reply fails the test.
