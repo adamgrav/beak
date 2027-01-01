@@ -129,6 +129,43 @@ an earlier frame from a later one during observer registration. The
 time from posting the key to seeing the sample includes registration
 and scheduling. It does not measure physical keyboard or display latency.
 
+## Migration and rollback on a spare desktop
+
+Use a fresh comparison stage with its own Rust control as above. Make a
+private RC1 app by running `nix develop --command just rc1` from the exact
+candidate checkout. Compile a separate driver beside a signed copy of that
+bundle. Keep the driver, executable and temporary projects together.
+
+```sh
+python3 -B "$scripts/recovery.py" "$lab/stage" --build "$PWD/target/rc1/Beak Blood RC1.app"
+```
+
+Only on the dedicated, unlocked test Mac, change into that staged copy
+and run the following. Choose a new name for each live trial.
+
+```sh
+python3 -B tools/recovery.py . --live first
+python3 -B tools/recovery.py . --audit first
+```
+
+The driver runs in the test copy of the app and removes its loader setting
+before starting children. All four launches have private homes and use the
+same disposable project. Window captures cover only the test app. The first
+Rust run edits a seeded draft. The script adds a synthetic, uncompleted
+`transfer-v1` receipt to that profile and copies it with `rc1_profile.py`.
+RC1 must restore the transfer, type another character and publish the new
+draft. Only then does the test kill that RC1 child. Restart must recover its
+new draft. A final Rust launch must independently recover its own version.
+The fixture file must remain byte-identical throughout. This exercises
+recovery after a completed checkpoint. A crash before it or a loss of power
+can still lose recent changes.
+
+Keep the whole `recovery/first` directory to recheck the two final
+profiles, the app and Rust digests, the logs, the four images and the
+project bytes with `--audit` on a copy of the stage. Rechecking does not open
+a window. Review the four images as well. A valid PNG alone says nothing
+about the text it shows.
+
 ## Historical comparison
 
 The earlier three builds are stock Rust 0.1.11 at `e6afd7f`, the Rust comparison
