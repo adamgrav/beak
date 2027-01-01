@@ -46,9 +46,13 @@ claims, tabs and frontmost window even when a read fails.
 The [Git listing](../packages/repo/src/list.blood) collects tracked,
 untracked and missing paths with a single [ls-files](https://git-scm.com/docs/git-ls-files) call. The first listing can use the
 process environment while the login shell starts. Subsequent commands
-use the login environment's Git. Check failure, retry and the effective
-executable as well as a large successful listing. A failed list should
-still leave the project and its drafts available.
+use the login environment's Git. The [shell merge](../packages/repo/src/shell.blood)
+preserves the launching process's choice of repository, working tree,
+index, object directory and discovery settings. A shell startup script
+can otherwise redirect a later read or write with [Git environment
+variables](https://git-scm.com/docs/git#_environment_variables). If Git
+finds a different root during a scan, the worker reports the change. A
+matching retry can recover a failed initial listing without losing drafts.
 
 The [generated icon font](../packages/kit/src/icons/font.blood) declares its
 symbols in the [OpenType metadata table](https://learn.microsoft.com/en-us/typography/opentype/spec/meta).

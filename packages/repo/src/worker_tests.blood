@@ -260,3 +260,44 @@ test "a held worker works when told to" {
         assert w.answer() is .Some(.Fresh { .. })
     }
 }
+
+test "the login shell cannot redirect a provisional folder or its index" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.tasks.PoolTasks } {
+        let dir = temp_folder("login-root")?
+        defer remove_folder(dir)
+        let a = "$dir/a"
+        let b = "$dir/b"
+        for root in [a.clone(), b.clone()] {
+            put("$root/file", root)?
+            git_run(root, ["init", "-q"])?
+        }
+        put("$dir/shell", "#!/bin/sh\necho --environment--\nprintf 'GIT_DIR=$b/.git\\0GIT_WORK_TREE=$b\\0GIT_INDEX_FILE=$b/.git/index\\0LANG=C\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let own = Shell.own()
+        provide { Shell.Login(move own, "$dir/shell") } {
+            assert open(a)? == (a.clone(), true)
+            let desk = Desk.new(a, true)
+            let reply: Answer<Size> = desk.read()
+            assert reply is .Fresh { fresh } && fresh.snapshot.root == a
+            assert var_in(Shell.full(), "LANG") == .Some("C")
+            stage(a, ["file"])?
+        }
+        assert snapshot(a, .Stages)?.changes.any { c => c.path == "file" && c.staged }
+        assert !snapshot(b, .Stages)?.changes.any { c => c.staged }
+    }
+}
+
+test "a Git worker reports a different tree instead of delivering a foreign snapshot" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.tasks.PoolTasks } {
+        let dir = temp_folder("fresh-roots")?
+        defer remove_folder(dir)
+        put("$dir/sub/a", "a")?
+        git_run(dir, ["init", "-q"])?
+        // The folder was a separate project when it was first opened.
+        let desk = Desk.new("$dir/sub", true)
+        let result: Answer<Size> = desk.read()
+        assert result is .Failed { why } && why.contains("reopen")
+    }
+}
