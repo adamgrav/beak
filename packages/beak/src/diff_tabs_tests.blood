@@ -265,3 +265,96 @@ test "only unheld drafts need new tabs among many open files, both panes and dif
         }
     }
 }
+
+priv fn handoff_diff(root: str, split: bool) -> App needs { Machine } {
+    let a = App.new(1)
+    let main = a.open(.Some(root.clone()), .None)
+    let _ = a.step(main, { mut s, mut tx => {
+        s.loading = false
+        s.edits.git = true
+        s.snapshot.changes = [repo.Change { path: "a", status: .Modified, old: "base", new: "a" }]
+        s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+        s.list_changes()
+        s.open("a", .None, true, mut tx)
+        if split {
+            s.open("b", .None, true, mut tx)
+            s.on_tab(.Split, "b", mut tx)
+        }
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        if split { s.use_pane(s.beside[0].id) }
+    } })
+    assert a.windows[0].changes.files[0].new.text == "a"
+    a
+}
+
+test "diff handoff stops editing when the background tab moves away" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-detach", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = handoff_diff(root, false)
+        let main = a.windows[0].key
+        let _ = a.step(main, { mut s, mut tx => {
+            s.toggle_diff_edit(mut tx)
+            s.paste_in_diff("mine ", mut tx)
+        } })
+        assert a.windows[0].edits.draft("a") == .Some("mine a")
+        let _ = a.step(main, { mut s, mut tx => s.on_tab(.Window, "a", mut tx) })
+        assert a.windows.len() == 2 && a.windows[1].edits.draft("a") == .Some("mine a")
+        assert a.windows[0].changes.d.editing.file is .None
+        assert a.windows[0].changes.files[0].new.text == "a"
+        let _ = a.step(main, { mut s, mut tx => s.toggle_diff_edit(mut tx) })
+        assert a.windows[0].changes.d.editing.file is .None
+        assert !a.windows[0].edits.is_unsaved("a")
+        assert a.windows[1].edits.draft("a") == .Some("mine a")
+    }
+}
+
+test "diff handoff refreshes a facing split when its draft returns" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-return", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = handoff_diff(root, true)
+        let main = a.windows[0].key
+        let _ = a.step(main, { mut s, mut tx => s.on_tab(.Window, "a", mut tx) })
+        assert a.windows.len() == 2 && a.windows[0].front_diff() is .Some(_)
+        let small = a.windows[1].key
+        let _ = a.step(small, { mut s, mut tx => {
+            s.pane.open[0].edit.set_caret(0)
+            s.pane.open[0].edit.insert("mine ")
+            s.typed(mut tx)
+        } })
+        let _ = a.step(small, { mut s, mut tx => s.return_tabs(mut tx) })
+        assert a.windows.len() == 1 && a.windows[0].edits.draft("a") == .Some("mine a")
+        assert a.windows[0].changes.files[0].new.text == "mine a"
+        let _ = a.step(main, { mut s, mut tx => {
+            s.use_pane(s.beside[0].id)
+            s.fit()
+            s.toggle_diff_edit(mut tx)
+            s.paste_in_diff("next ", mut tx)
+        } })
+        assert a.windows[0].edits.draft("a") == .Some("next mine a")
+        assert std.sys.Fs.read_text("$root/a")? == "a"
+    }
+}
+
+test "diff handoff refreshes the other split on a drop from another window" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-drop", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = handoff_diff(root, true)
+        let main = a.windows[0].key
+        let other = a.open(.Some(root.clone()), .None)
+        let _ = a.step(other, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("from there ")
+            s.typed(mut tx)
+        } })
+        let d = { let s = a.windows[1]; s.dragged(s.pane.id, "a") }
+        let _ = a.drop(d, main, .None)
+        assert !a.windows[1].edits.is_unsaved("a")
+        assert a.windows[0].edits.draft("a") == .Some("from there a")
+        assert a.windows[0].changes.files[0].new.text == "from there a"
+        assert a.windows[0].pane.current() is .Some(b) && b.edit.text.same("from there a")
+    }
+}
