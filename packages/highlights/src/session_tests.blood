@@ -286,3 +286,32 @@ test "ordinary LF and CRLF rows require no extra table" {
     assert s.lexer_line(8650) == 8650 && s.read_rows() == 0
     assert std.perf.heap_bytes() == before
 }
+
+test "edits during a long initial highlight agree with a fresh lexer on every settled row" {
+    let source = "let value = compute(23);\n".repeat(2400)
+    for name in ["rust", "html", "python"] {
+        let text = source.clone()
+        let s = highlights.Session.new(lang(name), text)
+        let _ = s.step(70)
+        for word in ["/*", "🌱", "*/\n", "<script>\n", "\"\"\"", "\r\n"] {
+            let at = if word == "🌱" { 2u64 } else { 0u64 }
+            text = changed(text, at, 0, word)
+            s.follow([highlights.Change { at, removed: 0, added: word.len }]) { from, to => text[from..to].clone() }
+            let _ = s.step(80, 112, 4096)
+            assert s.is_pending() && !s.is_lost()
+            let reference = highlights.Session.new(lang(name), text)
+            reference.finish()
+            let actual: Vec<highlights.Span> = []
+            let want: Vec<highlights.Span> = []
+            let read = s.next() ?? 0
+            assert read > 0
+            for line in 0..read {
+                assert s.spans(line, mut actual)
+                assert reference.spans(line, mut want)
+                assert actual == want
+            }
+        }
+        s.finish()
+        assert all(mut s) == fresh(name, text)
+    }
+}

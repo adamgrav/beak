@@ -324,3 +324,45 @@ test "three dialog answers keep room for their labels at every zoom" {
         }
     }
 }
+
+test "a long blame subject and both links stay inside a zoomed split" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("zoomed-blame", ["a.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 1 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        s.run_command(.SplitEditor, mut tx)
+        assert !s.beside.is_empty()
+        s.edits.git = true
+        s.blame.on = true
+        s.blame.path = "a.txt"
+        s.blame_read(.Some(repo.Blame {
+            text: "a.txt\n"
+            lines: [.Some(0)]
+            commits: [repo.Commit { id: "0123456789abcdef", author: "Test", subject: "very long subject without a break".repeat(12) }]
+        }))
+        for zoom in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            s.w = 700.0 / zoom
+            s.h = 900.0 / zoom
+            s.fit()
+            let scene = ui.Scene.open<What>(512u64, s.w, s.h)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { window, mut v => window.draw(mut v, true) })
+            let pane = "window/all/body/right/main/panes/pane-${s.pane.id}"
+            let outer = scene.rect_of(kit.id_of(pane)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            let right = outer.x
+            for part in ["icon", "info/who", "info/commit", "history"] {
+                let key = "$pane/below/buffer/blame/$part"
+                let .Some(box) = scene.rect_of(kit.id_of(key)) else { assert false; return }
+                if !layout_inside(box, outer) || box.x + 0.1 < right {
+                    std.sys.Stdio.eprintln("zoom $zoom, $key ${box.x} + ${box.w} outside ${outer.x} + ${outer.w}, after $right")
+                    assert false
+                }
+                if part == "history" || part == "info/commit" { assert box.w > 0.0 }
+                right = box.x + box.w
+            }
+        }
+    }
+}

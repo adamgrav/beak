@@ -271,9 +271,9 @@ priv fn blame_span(w: f32, history: f32, author: f32, subject: f32) -> (f32, f32
 }
 
 /// A link on the blame line, as wide as the line lets it be.
-priv fn blame_link(mut v: ui.View<What>, key: str, label: str, width: f32, move msg: What) {
+priv fn blame_link(mut v: ui.View<What>, key: str, label: str, width: f32, pad: f32, move msg: What) {
     let style = v.style(ui.Style {
-        pad: ui.Insets.xy(BLAME_LINK_PAD, 0.0), radius: 5.0, bg: .Some(ui.Color.clear()),
+        pad: ui.Insets.xy(pad, 0.0), radius: 5.0, bg: .Some(ui.Color.clear()),
         hover_bg: .Some(kit.rgb(kit.SEPARATOR)), color: .Some(kit.rgb(kit.TEXT)), font: kit.face(13.0)
     })
     v.button_box(key, label, .Fixed(width), .Fixed(20.0), style, move msg)
@@ -283,26 +283,42 @@ priv fn blame_link(mut v: ui.View<What>, key: str, label: str, width: f32, move 
 pub fn Window.draw_blame(s: Window, mut v: ui.View<What>, side: u64, b: Buffer, w: f32) {
     if !s.blames(side, b.path) { return }
     let font = kit.face(13.0)
-    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(BLAME_PAD, 0.0) })
-    v.row("blame", ui.Box { w: .Fixed(w), h: .Fixed(BLAME_H), gap: BLAME_GAP, align: .Center, style }) { mut v =>
+    let history = v.measure_text("File history", font)
+    // At high zoom a split can have less room than the links alone.
+    // Keep both targets inside the pane, including their accessible names.
+    let tight = w < BLAME_FIXED + history
+    let pad = if tight { 1.0 } else { BLAME_PAD }
+    let gap = if tight { 1.0 } else { BLAME_GAP }
+    let link_pad = if tight { 0.0 } else { BLAME_LINK_PAD }
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), pad: ui.Insets.xy(pad, 0.0) })
+    v.row("blame", ui.Box { w: .Fixed(w), h: .Fixed(BLAME_H), gap, align: .Center, style }) { mut v =>
         // The room for it, at least.
         if s.blame.of != b.path { return }
-        let .Some(c) = s.blamed(b) else { words(mut v, "none", "Not committed yet", kit.MUTED, font); return }
+        let .Some(c) = s.blamed(b) else {
+            let label = bar_label(mut v, "Not committed yet", w - 2.0 * pad, font)
+            words(mut v, "none", label, kit.MUTED, font)
+            v.describe_label("Not committed yet")
+            return
+        }
         v.stack("icon", ui.Box { w: .Fixed(BLAME_ICON), h: .Fixed(BLAME_ICON) }) { mut v => kit.icon(mut v, .Changes, 0.0, 0.0, BLAME_ICON, kit.rgb(kit.MUTED)) }
         let who = "${c.author}, ${repo.ago(s.clock - c.time)}"
         // Keep the icon, both link targets and the file history label visible. As space
         // runs out the subject shortens before the author.
-        let history = v.measure_text("File history", font)
         let (author_span, subject_span) = blame_span(w, history, v.measure_text(who, font), v.measure_text(c.subject, font))
+        let room = std.num.max(0.0, w - BLAME_ICON - 2.0 * pad - 3.0 * gap)
+        let commit_w = if tight { std.num.min(14.0, room / 2.0) } else { subject_span + 2.0 * link_pad }
+        let history_w = if tight { room - commit_w } else { history + 2.0 * link_pad }
         let who_style = v.style(ui.Style { color: .Some(kit.rgb(kit.MUTED)), font })
-        v.row("info", ui.Box { w: .Fill, gap: BLAME_GAP, align: .Center }) { mut v =>
+        v.row("info", ui.Box { w: .Fill, gap, align: .Center }) { mut v =>
             let by = bar_label(mut v, who, author_span, font)
             v.text_box("who", by, .Fixed(author_span), .Hug, who_style)
-            let subject = bar_label(mut v, c.subject, subject_span, font)
-            blame_link(mut v, "commit", subject, subject_span + 2.0 * BLAME_LINK_PAD, .Commit { id: c.id.clone() })
+            let subject = bar_label(mut v, c.subject, commit_w - 2.0 * link_pad, font)
+            blame_link(mut v, "commit", subject, commit_w, link_pad, .Commit { id: c.id.clone() })
             v.describe_label("Show the commit ${c.subject}")
         }
-        blame_link(mut v, "history", "File history", history + 2.0 * BLAME_LINK_PAD, .History { path: b.path.clone() })
+        let label = if tight { bar_label(mut v, "File history", history_w, font) } else { "File history" }
+        blame_link(mut v, "history", label, history_w, link_pad, .History { path: b.path.clone() })
+        v.describe_label("File history")
     }
 }
 
