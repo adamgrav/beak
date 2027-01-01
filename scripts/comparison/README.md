@@ -332,3 +332,22 @@ python3 -B "$scripts/summarize.py" series/upgrade
 The reader requires two distinct Blood releases and executables, the same driver
 and an equal number of trials in both orders. The change is relative to the build
 named `blood`. Both versions use the current Files header and scroll checks.
+
+## AppKit allocation checks
+
+Run the following from the Blood root using the Blood version pinned by each
+revision. Each build uses an archived tree and a separate compiler database.
+
+```sh
+nix develop --command python3 -B scripts/comparison/pools.py /tmp/before --build 11817ff
+nix develop --command python3 -B scripts/comparison/pools.py /tmp/after --build 39de1a3
+```
+
+Copy each directory to the spare Mac. In each, run
+`python3 -B pools.py . --measure first`. No activation, input or capture is
+needed. The probe creates an invisible AppKit window with a real UiMetalView.
+It calls each of nine Blood methods 1,000 times to warm up and then records
+20 groups of 1,000. It reports median changes in live process allocations
+and bytes from `malloc_zone_statistics`. The output under `first/trial.txt`
+retains every group, including any one-time cache growth. Confirm the result
+separately in a sustained app session with the actual editor and terminal.
