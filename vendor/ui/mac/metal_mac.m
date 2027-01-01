@@ -176,6 +176,9 @@ typedef struct {
     uint32_t atlas_size, count;
     float origin, scale;
     GlyphInst *glyphs;
+    bool bounded;
+    uint8_t rgba[4];
+    float left, top, right, bottom;
     FlatRun runs[];
 } FlatLine;
 typedef struct {
@@ -4059,9 +4062,22 @@ static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {
 }
 
 // Draws what emit_ct_line_glyphs would for the same line.
+// Conservative bounds of an unscaled flat run, relative to its baseline.
+// Only integer-positioned glyphs can use this proof. Rounded or shifted
+// clips and unsuccessful proofs fall back to the full per-glyph test.
+static bool flat_inside(FlatLine *f, float base, float scale, const ClipRect *box) {
+    if (!box || !f->bounded || !(scale >= 1e-4f) || !isfinite(scale) || box->radii[0] || box->radii[1] ||
+        box->radii[2] || box->radii[3]) return false;
+    double sc = (double)scale;
+    return f->left >= (double)box->rect[0] * sc &&
+           f->top + base >= (double)box->rect[1] * sc &&
+           f->right <= (double)(box->rect[0] + box->rect[2]) * sc &&
+           f->bottom + base <= (double)(box->rect[1] + box->rect[3]) * sc;
+}
+
 static bool emit_flat_line(
     UiMetal *m, FlatLine *f, float origin_x_pt, float baseline_y_pt, const float shift_px[2], float loose,
-    const _Float16 col[4], uint8_t weight, uint32_t clip_ix, InstanceBuffer *out_glyphs, uint32_t *out_count
+    const _Float16 col[4], uint8_t weight, uint32_t clip_ix, InstanceBuffer *out_glyphs, uint32_t *out_count, const uint8_t rgba[4]
 ) {
     float sc = m->scale;
     const FlatGlyph *g = (const FlatGlyph *)(f->runs + f->run_count);
@@ -4121,9 +4137,20 @@ static bool emit_flat_line(
         f->scale = sc;
         f->atlas_size = m->atlas_size;
         f->count = count;
+        memcpy(f->rgba, rgba, 4);
+        f->bounded = true;
+        f->left = f->top = FLT_MAX;
+        f->right = f->bottom = -FLT_MAX;
         for (uint32_t j = 0; j < count; j++) {
             f->glyphs[j] = ((GlyphInst *)out_glyphs->items)[start + j];
             f->glyphs[j].pos[1] -= base;
+            float x = f->glyphs[j].pos[0], y = f->glyphs[j].pos[1];
+            if (fabsf(x) >= 1048576.0f || fabsf(y) >= 1048576.0f ||
+                x != floorf(x) || y != floorf(y)) f->bounded = false;
+            f->left = fminf(f->left, x);
+            f->top = fminf(f->top, y);
+            f->right = fmaxf(f->right, x + ceilf((float)f->glyphs[j].size[0]));
+            f->bottom = fmaxf(f->bottom, y + ceilf((float)f->glyphs[j].size[1]));
         }
     }
     return true;
@@ -4356,6 +4383,35 @@ static uint32_t resolve_run_clip(
     return slot;
 }
 
+// A fully covered flat line at its original x needs only a new
+// baseline. The caller has matched the label, face and point size.
+static inline bool replay_label(
+    UiMetal *m, Label *l, const TextRun *tr, const ClipRect *box,
+    float asc, float desc, uint32_t pol, InstanceBuffer *glyphs, uint32_t *count
+) {
+    FlatLine *f = l->line_flat;
+    // Only trim-cap runs use the outline weight. Every other
+    // weight is a pure function of the matched RGBA bytes.
+    if (!f || !f->glyphs || !f->simple || f->weight == GLYPH_OUTLINE || !m->atlas_tex ||
+        f->origin != tr->rect[0] || f->scale != m->scale || f->atlas_size != m->atlas_size ||
+        m->last_font_id != f->runs[0].font_id || !m->last_font ||
+        (tr->rect[2] > 20.0f && l->width > tr->rect[2] + 1.0) ||
+        memcmp(f->rgba, tr->rgba, 4) || glyphs->capacity - *count < f->count) return false;
+    float ox, baseline;
+    single_line_origin(tr, false, 0, l->width, asc, desc, 0, &ox, &baseline);
+    float base = roundf(baseline * m->scale);
+    if (!(fabsf(base) < 1048576.0f) || !flat_inside(f, base, m->scale, box)) return false;
+    GlyphInst *out = (GlyphInst *)glyphs->items + *count;
+    memset(glyph_textures(glyphs) + *count, 0, f->count * sizeof(uint16_t));
+    for (uint32_t j = 0; j < f->count; j++) {
+        out[j] = f->glyphs[j];
+        out[j].pos[1] += base;
+        out[j].clip_ix = UI_GLYPH_CLIP_NONE | (pol << 30);
+    }
+    *count += f->count;
+    return true;
+}
+
 static bool shape_runs_to_glyphs(
     UiMetal *m,
     const TextRun *runs, uint32_t run_count,
@@ -4468,6 +4524,26 @@ static bool shape_runs_to_glyphs(
         if (!defer_vclip && !(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
               want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) continue;
         uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
+        // This subset necessarily takes the CTLine (features enabled),
+        // single-line, untruncated-or-checked path below. Borrow once so
+        // a partial hit can still use the ordinary clip and weight logic.
+        Label *ready = NULL;
+        if (cur_has_features && cur_font && tr->size_milli == cur_size && tr->face == cur_face &&
+            !trim_cap && (tr->align & 3u) == 0u && !shift_x && !shift_y && !loose && !pitch &&
+            !has_fade_y && ui_run_scale(tr) == 1.0f && ui_run_scale_y(tr, 1.0f) == 1.0f &&
+            !(m->font_id_count == FONT_ID_CAP && m->last_font_id != cur_font_id) &&
+            tr->byte_len <= LABEL_MAX_BYTES && tr->rect[3] <= (float)tr->size_milli / 64.0f * 2.2f) {
+            double width;
+            CTLineRef line = line_for_label(m, cur_font, cur_disable_kern, tr, text_bytes + tr->byte_off, &width, &ready);
+            if (!ready && line) CFRelease(line); // Cache allocation failed. Retry below.
+            if (ready && replay_label(m, ready, tr, &want_clip, cur_asc, cur_desc, pol,
+                                      out_glyphs, out_glyph_count)) {
+                if (__builtin_expect(m->trace.enabled, 0)) {
+                    if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
+                }
+                continue;
+            }
+        }
         uint32_t clip_ix = 0u; // Stamped after emission via resolve_run_clip.
 
         float a = (float)tr->rgba[3] / 255.0f;
@@ -4729,9 +4805,9 @@ static bool shape_runs_to_glyphs(
                                                   cur_system_mono, cur_is_mono, cur_has_color,
                                                   cur_asc, cur_desc, cur_cap, shift_px, loose, col, weight,
                                                   out_glyphs, out_glyph_count, &ok)) {
-                double tw = 0;
-                Label *slot = NULL;
-                CTLineRef line = line_for_label(m, font, cur_disable_kern, sl,
+                double tw = ready ? ready->width : 0;
+                Label *slot = ready;
+                CTLineRef line = ready ? ready->line : line_for_label(m, font, cur_disable_kern, sl,
                                             text_bytes + sl->byte_off, &tw, &slot);
                 if (line) {
                     CTLineRef draw_line = line, trunc = NULL;
@@ -4753,7 +4829,7 @@ static bool shape_runs_to_glyphs(
                     FlatLine **flat = !slot ? NULL : (draw_line == slot->line ? &slot->line_flat
                         : (draw_line == slot->trunc ? &slot->trunc_flat : NULL));
                     if (flat && (*flat || flatten_line(m, draw_line, flat))) {
-                        ok = emit_flat_line(m, *flat, ox, by, shift_px, loose, col, weight, clip_ix, out_glyphs, out_glyph_count);
+                        ok = emit_flat_line(m, *flat, ox, by, shift_px, loose, col, weight, clip_ix, out_glyphs, out_glyph_count, tr->rgba);
                     } else {
                         ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, weight, clip_ix, out_glyphs, out_glyph_count);
                     }

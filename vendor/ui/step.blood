@@ -277,6 +277,9 @@ pub struct Scene<Msg> {
     /// First hovered handler that needs a leave check on the next tick.
     input_pending_leave: Option<ui.engine.InputTarget> = .None
     priv probe_view: Option<View<Msg>> = .None
+    /// One same-point move and wheel after a paint-only wheel message.
+    priv wheel_target: u64 = 0u64
+    priv wheel_moved: bool = false
     priv has_staged_backup: bool = false
     priv staged_measure_dropped: bool = false
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
@@ -475,9 +478,16 @@ pub fn Scene.wants_frame<Msg>(w: ui.Scene<Msg>) -> bool {
 /// discarding any staged draft view and scheduling a `.Rebuild`.
 @budget(max_heap_allocs: 0)
 pub fn Scene.invalidate<Msg>(mut w: ui.Scene<Msg>) {
+    w.wheel_target = 0
     w.hover_only_paint = false
     w.staged = false
     w.pending = w.pending.join(.Rebuild { cause: .Msg })
+}
+
+fn Scene.invalidate_wheel<Msg>(mut w: ui.Scene<Msg>, key: u64) {
+    w.invalidate()
+    w.wheel_target = key
+    w.wheel_moved = false
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood):
@@ -933,6 +943,7 @@ fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
 }
 
 fn begin_draft<Msg>(mut w: Scene<Msg>) {
+    w.wheel_target = 0
     restore_staged_probe(mut w, false)
     w.hover_only_paint = false
     w.staged = false
@@ -1020,7 +1031,8 @@ fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
     w.probe_view = .None
 }
 
-priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bool) {
+priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bool, same_wheel: bool) {
+    w.wheel_target = 0
     let was_staged = w.staged
     w.hover_only_paint = false
     w.staged = false
@@ -1064,7 +1076,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
             .None => ()
         }
     } else if can_prune {
-        let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: _ })
+        let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: _ } && !same_wheel)
             || (w.slab.v.reads_hover && w.slab.v.hovered != w.eph.hover)
         if !stale {
             w.draft.seed_probe(w.slab.v.decl, target, include_self)
@@ -1083,13 +1095,13 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
 /// Starts a scratch field request draw without advancing or disturbing the live memo book.
 fn begin_request<Msg>(mut w: Scene<Msg>, move req: ui.engine.FieldRequest) {
     let target = ui.Id { bits: req.route.target.owner.key }
-    begin_probe_draw(mut w, target, false)
+    begin_probe_draw(mut w, target, false, false)
     w.draft.request = .Some(move req)
 }
 
 /// Starts a scratch drag request draw without advancing or disturbing the live memo book.
 fn begin_drag_request<Msg>(mut w: Scene<Msg>, req: ui.engine.DragRequest) {
-    begin_probe_draw(mut w, ui.Id { bits: req.key }, true)
+    begin_probe_draw(mut w, ui.Id { bits: req.key }, true, false)
     w.draft.drag_request = .Some(req)
 }
 
@@ -1111,7 +1123,17 @@ fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
 
 /// Starts a scratch `View.on_input` probe draw without advancing or disturbing the live memo book.
 fn begin_input_request<Msg>(mut w: Scene<Msg>, key: u64, move event: ui.InputEvent) {
-    begin_probe_draw(mut w, ui.Id { bits: key }, false)
+    // Only the handler that just guaranteed unchanged geometry may
+    // use its last trail during a pending redraw. A retry, another
+    // dispatch or any other probe consumes this permission.
+    let same = key != 0 && w.wheel_target == key && !w.staged && !w.has_staged_backup &&
+        w.pending is .Rebuild { cause: .Msg } &&
+        (event.kind is .Wheel { .. } || (event.kind is .Move && !w.wheel_moved))
+    begin_probe_draw(mut w, ui.Id { bits: key }, false, same)
+    if same && event.kind is .Move {
+        w.wheel_target = key
+        w.wheel_moved = true
+    }
     w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event })
 }
 
@@ -1149,7 +1171,7 @@ fn retry_unpruned_probe<Msg>(mut w: Scene<Msg>) -> bool {
     w.draft.rollback_simple_fields()
     let _ = reset_probe_draft(mut w)
     restore_staged_probe(mut w, true)
-    begin_probe_draw(mut w, ui.Id.none(), false)
+    begin_probe_draw(mut w, ui.Id.none(), false, false)
     w.draft.request = move saved_req
     w.draft.drag_request = saved_drag
     w.draft.input_request = move saved_input
@@ -2267,6 +2289,7 @@ priv fn drain_sink<Msg>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Effect<Msg>>) {
 
 /// Internal to `pkg/ui`: marks a rebuild and takes the reusable `Cmds` sink before calling `on`.
 fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
+    w.wheel_target = 0
     w.hover_only_paint = false
     w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
     let sink = move w.cmd_buf
@@ -2455,6 +2478,7 @@ priv enum HoverUndo {
 /// and `input_serial_with` across `draw` and `on` turns.
 struct InputDriver {
     wheel_paint: bool = false
+    wheel_owner: u64 = 0u64
     phase: InputPhase = .Done
     floor: u64 = 0u64
     need: ui.engine.FrameKind = ui.engine.FrameKind.Idle
@@ -2525,7 +2549,7 @@ fn InputDriver.defer_paint<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> boo
         w.draft.has_pending_measure() || !w.cmd_pending.is_empty() || w.eph.drag is .Some(_)
         || w.pending_focus is .Some(_) || w.eph.preedit is .Some(_) { return false }
     d.wheel_paint = true
-    w.invalidate()
+    w.invalidate_wheel(d.wheel_owner)
     true
 }
 
@@ -4174,6 +4198,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                         w.eph.pointer_x = x
                         w.eph.pointer_y = y
                         if reply is .Some(msg) {
+                            d.wheel_owner = owner.key
                             d.phase = .AfterDraw
                             return .On { msg: move msg }
                         }

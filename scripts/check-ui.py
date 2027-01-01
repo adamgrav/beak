@@ -159,17 +159,52 @@ def checked_glyphs(text):
     at = '        *out_count += f->count;'
     if text.count(at) != 1:
         raise ValueError('Check the glyph replay path against upstream')
-    return text.replace(at, '''        GlyphInst expected[32];
+    text = text.replace(at, '''        GlyphInst expected[32];
         if (!f->count || f->count > 32) abort();
         memcpy(expected, out, f->count * sizeof(*out));
         f->simple = false;
         bool ok = emit_flat_line(m, f, origin_x_pt, baseline_y_pt, shift_px, loose,
-                                 col, weight, clip_ix, out_glyphs, out_count);
+                                 col, weight, clip_ix, out_glyphs, out_count, rgba);
         f->simple = true;
         if (!ok || *out_count != start + f->count ||
             memcmp(expected, (GlyphInst *)out_glyphs->items + start, f->count * sizeof(*out))) abort();
         for (uint32_t j = start; j < *out_count; j++)
             if (glyph_textures(out_glyphs)[j] != 0u) abort();''')
+    # A fully covered label also skips clipping and color conversion.
+    # Record that answer then fall through to the entire normal path,
+    # including the uncached reference check above.
+    first = '    bool cur_has_features = false;'
+    hit = '''                if (__builtin_expect(m->trace.enabled, 0)) {
+                    if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
+                }
+                continue;'''
+    last = '            for (uint32_t gi = g_start; gi < g_end; gi++) g_items[gi].clip_ix = final_clip;'
+    done = '    if (cur_font) CFRelease(cur_font);\n    return true;'
+    if any(text.count(x) != 1 for x in [first, hit, last, done]):
+        raise ValueError('Check the full-label path against upstream')
+    text = text.replace(first, first + '''
+    GlyphInst replay[32];
+    uint32_t first_clip = 0, first_glyph = 0, n_replay = 0;''')
+    text = text.replace(hit, '''                if (n_replay) abort();
+#ifdef UI_METAL_TEST
+                m->test_full_labels++;
+#endif
+                n_replay = ready->line_flat->count;
+                if (!n_replay || n_replay > 32 || *out_glyph_count < n_replay) abort();
+                first_clip = *out_clip_count;
+                *out_glyph_count -= n_replay;
+                first_glyph = *out_glyph_count;
+                memcpy(replay, (GlyphInst *)out_glyphs->items + first_glyph, n_replay * sizeof(*replay));''')
+    text = text.replace(last, last + '''
+            if (n_replay) {
+                if (g_start != first_glyph || g_end - g_start != n_replay ||
+                    *out_clip_count != first_clip ||
+                    memcmp(replay, g_items + g_start, n_replay * sizeof(*replay))) abort();
+                for (uint32_t gi = g_start; gi < g_end; gi++)
+                    if (glyph_textures(out_glyphs)[gi]) abort();
+                n_replay = 0;
+            }''')
+    return text.replace(done, '    if (n_replay) abort();\n' + done)
 
 
 def check_weighted_letters(work):
@@ -178,16 +213,22 @@ def check_weighted_letters(work):
     metal = work / 'pkg/ui/mac/metal_mac.m'
     s = metal.read_text()
     s = s.replace('uint64_t                   glyph_uploads;',
-                  'uint64_t                   glyph_uploads;\n    uint64_t test_color_uploads;')
+                  'uint64_t                   glyph_uploads;\n    uint64_t test_color_uploads, test_full_labels;')
     s = s.replace('m->glyph_uploads++;',
                   'm->glyph_uploads++;\n    if (is_color) m->test_color_uploads++;')
     s = s.replace('uint64_t ui_metal_test_glyph_uploads(',
+                  'uint64_t beak_full_labels(UiMetal *m) { return m->test_full_labels; }\n'
                   'uint64_t beak_color_uploads(UiMetal *m) { return m->test_color_uploads; }\n'
                   'uint64_t ui_metal_test_glyph_uploads(')
     metal.write_text(checked_glyphs(s))
 
     smoke = work / 'pkg/ui/mac/smoke_mac.m'
     s = smoke.read_text()
+    label_test = 'static bool verify_label_cache(void) {'
+    if s.count(label_test) != 1:
+        raise SystemExit('Unexpected upstream label test')
+    s = s.replace(label_test, (ROOT / 'scripts/glyph-replay.m').read_text() + '\n' +
+                  label_test + '\n    if (!check_label_replay()) return false;')
     start = s.index('    // 3. Recolor the run')
     end = s.index('    if (ok) {', start)
     parts = s[start:end].split('ui_metal_test_glyph_uploads(m) == up1;')

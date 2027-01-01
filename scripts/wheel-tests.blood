@@ -10,7 +10,15 @@ priv fn paint_only_text(_n: u64, mut v: ui.View<TMsg>) {
     }
 }
 
-priv fn wheel_drafts(mode: u8) -> (u64, u64, u64) needs { ui.WindowHost } {
+priv fn answer_wheel(mut v: ui.View<TMsg>) -> bool {
+    v.answer_input(ui.Id.root().child("editor"), ui.InputMask.all()) { move ev =>
+        if ev.kind is .Wheel { .. } { .Send(.A) }
+        else if ev.kind is .Down { .. } { .Send(.B) }
+        else { .Pass }
+    }
+}
+
+priv fn wheel_drafts(mode: u8) -> (u64, u64, u64, u64) needs { ui.WindowHost } {
     let r = ui.app.Runner.open_headless<TWin, TMsg>()
     defer r.close()
     let seq = add_headless(mut r, .Main, "Main", ui.app.WindowSpec.standard(240.0, 160.0), false)
@@ -19,6 +27,7 @@ priv fn wheel_drafts(mode: u8) -> (u64, u64, u64) needs { ui.WindowHost } {
     let wheels: u64 = 0
     let presses: u64 = 0
     let draws: u64 = 0
+    let direct: u64 = 0
     let other = if mode == 4 { add_headless(mut r, .Aux, "Aux", ui.app.WindowSpec.standard(240.0, 160.0), false) } else { seq }
     for i in 0..4 {
         let ts = 20_000_000u64 + 11000u64 * i
@@ -36,6 +45,14 @@ priv fn wheel_drafts(mode: u8) -> (u64, u64, u64) needs { ui.WindowHost } {
         match p {
             .Draw { slot } => {
                 if !r.live[slot].session.scene.draft.is_probe { draws += 1 }
+                if mode >= 5 && wheels > 0 && wheels < 4 && r.live[slot].session.scene.draft.is_probe {
+                    if answer_wheel(mut r.live[slot].session.scene.draft) {
+                        direct += 1
+                        if mode == 6 { r.live[slot].session.scene.invalidate() }
+                        p = r.after_draw()
+                        continue
+                    }
+                }
                 paint_only_text(wheels, mut r.live[slot].session.scene.draft)
                 p = r.after_draw()
             }
@@ -54,23 +71,36 @@ priv fn wheel_drafts(mode: u8) -> (u64, u64, u64) needs { ui.WindowHost } {
         }
     }
     assert other >= seq
-    (wheels, presses, draws)
+    (wheels, presses, draws, direct)
 }
 
 test "prepared wheel rendering respects the next target, effects and a following click" {
     provide { ui.WindowHost } {
-        let (wheels, clicks, full) = wheel_drafts(0)
+        let (wheels, clicks, full, _) = wheel_drafts(0)
         assert wheels == 4
         assert clicks == 1
-        let (moved, pressed, shared) = wheel_drafts(1)
+        let (moved, pressed, shared, _) = wheel_drafts(1)
         assert moved == wheels
         assert pressed == clicks
         assert shared + 3 == full
         for mode in [2u8, 3u8, 4u8] {
-            let (w, c, draws) = wheel_drafts(mode)
+            let (w, c, draws, _) = wheel_drafts(mode)
             assert w == wheels
             assert c == clicks
             assert draws == full
         }
+    }
+}
+
+test "the same handler answers the next move and wheel only while its trail is still valid" {
+    provide { ui.WindowHost } {
+        let (wheels, clicks, draws, direct) = wheel_drafts(5)
+        assert wheels == 4 && clicks == 1
+        assert direct == 6
+        let (again, pressed, full, before) = wheel_drafts(6)
+        assert again == wheels && pressed == clicks && full == draws
+        // Invalidate after each move has already been answered.
+        // Each immediately following wheel must take the full path.
+        assert before == 3
     }
 }
