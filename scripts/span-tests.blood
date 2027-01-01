@@ -1,0 +1,82 @@
+
+// Appended to the disposable upstream paint tests alongside the general emitter.
+test "code spans preserve glyph clipping and draw order across styles" {
+    let decl = Decl.new(1)
+    let shown = Shown.new(1)
+    let id = ui.key("syntax")
+    decl.id.push(id)
+    decl.parent.push(ui.NO_NODE)
+    shown.id.push(id)
+    shown.kind.push(.Stack)
+    shown.presented.push(ui.Rect.new(5.25, 30.0, 360.0, 240.0))
+    shown.scales.push(1.0)
+    shown.scales_y.push(1.0)
+    shown.clip.push(ui.Rect.new(0.0, 0.0, 450.0, 600.0))
+    shown.clip_radii.push([0.0, 0.0, 0.0, 0.0])
+    shown.alpha.push(1.0)
+    shown.state.push(0)
+    shown.style.push(ui.Style {})
+    std.buf.push_str(mut decl.bytes.items, "let tide 🌱")
+    for i in 0u64..600u64 {
+        let t = PaintTextAt {
+            node: 0, byte_off: 4, byte_len: 4
+            x: (i % 20).to_f32() * 22.25 - 30.0
+            y: (i / 20).to_f32() * 16.0 - 20.25
+            w: 29.0, h: 16.0, shift_x: 0.0, shift_y: 0.0, fade_y: 0.0, scale: 1.0
+            size_pt: 13.25, run_style: 0, color_a: 1.0, ink_lin: 0.5
+            rgb: [200, 125, 70], face: ui.FACE_MONO, align: 0, flags: 0
+        }
+        if i % 17 == 0 { t.shift_y = -1.5; t.fade_y = 0.25 }
+        if i % 19 == 0 { t.color_a = 0.2; t.scale = 1.5 }
+        if i % 23 == 0 { t.byte_off = 9; t.size_pt = 18.0; t.face = 0 }
+        if i % 29 == 0 { t.flags = 1; t.align = 1 }
+        if i % 31 == 0 { t.run_style = ui.Font { tabular_digits: true }.run_style() }
+        if i % 37 == 0 { t.x = 1.0e38; t.w = 3.0e38 }
+        decl.paint_texts.push(t)
+    }
+    for trial in 0u32..6u32 {
+        let overlay = trial % 2 == 1
+        let band = trial * 51
+        shown.style[0] = ui.Style {
+            bg: .Some(ui.Color.srgb(240, 240, 240, 1.0))
+            clip_children: trial != 0, radius: if trial > 1 { 8.0 } else { 0.0 }, overlay
+        }
+        let a = FrameBuffers.new()
+        let b = FrameBuffers.new()
+        let x = DrawBands {}
+        let y = DrawBands {}
+        x.base.band = band
+        x.ov.band = band
+        y.base.band = band
+        y.ov.band = band
+        assert emit_paint_texts_at(decl, shown, .Dark, 0, 0, mut x, mut a) == 600
+        assert general_paint_texts_at(decl, shown, .Dark, 0, 0, mut y, mut b) == 600
+        assert a.glyph_layers == b.glyph_layers
+        assert a.clips.len() == b.clips.len()
+        for i in 0..a.clips.len() {
+            assert std.simd.f32x4.to_array(a.clips[i].rect) == std.simd.f32x4.to_array(b.clips[i].rect)
+            assert std.simd.f32x4.to_array(a.clips[i].radii) == std.simd.f32x4.to_array(b.clips[i].radii)
+        }
+        assert a.runs.len() > 200 && a.runs.len() == b.runs.len()
+        for i in 0..a.runs.len() {
+            let p = a.runs[i]
+            let q = b.runs[i]
+            assert p.byte_off == q.byte_off && p.byte_len == q.byte_len
+            assert p.size_milli == q.size_milli && p.face == q.face && p.align == q.align
+            assert p.rgba == q.rgba && p.loose == q.loose && p.fade_y == q.fade_y
+            assert std.simd.f32x2.to_array(p.shift) == std.simd.f32x2.to_array(q.shift)
+            for k in 0u64..4u64 {
+                assert std.simd.f32x4.to_array(p.rect)[k].to_bits() == std.simd.f32x4.to_array(q.rect)[k].to_bits()
+                assert std.simd.f32x4.to_array(p.clip)[k].to_bits() == std.simd.f32x4.to_array(q.clip)[k].to_bits()
+            }
+        }
+        let u = if overlay { x.ov } else { x.base }
+        let v = if overlay { y.ov } else { y.base }
+        assert u.count == v.count && u.last == v.last && u.band == v.band
+        for i in 0..u.count.to_u64() {
+            let p = u.boxes[i]
+            let q = v.boxes[i]
+            assert p.x0 == q.x0 && p.y0 == q.y0 && p.x1 == q.x1 && p.y1 == q.y1 && p.max_rank == q.max_rank
+        }
+    }
+}

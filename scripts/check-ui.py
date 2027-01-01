@@ -149,6 +149,19 @@ def check_group_clips(work):
                 matched_group_clip(std.simd.f32x4.to_array(encoded)[lane].to_bits() == std.simd.f32x4.to_array(again.clip)[lane].to_bits())
             }
             run.clip = encoded''')
+    # Build a second emitter without the shortcut, so the test can
+    # compare clips, overlap masks and every field of the paint runs.
+    emitter = text.index('priv fn emit_paint_texts_at(')
+    start = text.index('        if last_scale == 1.0', emitter)
+    end = text.index('        let a_u8 = alpha_u8(', start)
+    reference = (text[emitter:start] + text[end:]).replace(
+        'fn emit_paint_texts_at(', 'fn general_paint_texts_at(', 1)
+    if 'band_place_rect(' not in reference or 'fb.runs.push(out)' in reference:
+        raise ValueError('Check the translated text path against upstream')
+    spec = work / 'pkg/ui/gpu/paint_text_tests.blood'
+    with spec.open('a') as f:
+        f.write('\nnamespace ui.engine\n' + reference + '\n')
+        f.write((ROOT / 'scripts/span-tests.blood').read_text())
     src.write_text(text + '\npriv fn matched_group_clip(ok: bool) requires ok { () }\n')
 
 
