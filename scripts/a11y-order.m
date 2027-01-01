@@ -1,8 +1,38 @@
 // Compare incremental, reordered lists with an independent array model.
-// The host has no view. No native windows, notifications or event loop.
-#include "a11y_mac.m"
+// Capture the host's notification arguments without posting anything
+// to the system or needing an NSWindow or a running screen reader.
+#import <Cocoa/Cocoa.h>
 #include <assert.h>
 #include <stdio.h>
+static NSUInteger calls;
+static void capture(id target, NSString *name, NSDictionary *info) {
+    assert(target && [name isEqualToString:NSAccessibilityAnnouncementRequestedNotification]);
+    assert([info[NSAccessibilityAnnouncementKey] isEqualToString:@"Merge in progress. 1 file has conflicts."]);
+    assert([info[NSAccessibilityPriorityKey] integerValue] == NSAccessibilityPriorityMedium);
+    ++calls;
+}
+#define NSAccessibilityPostNotificationWithUserInfo capture
+#include "a11y_mac.m"
+#undef NSAccessibilityPostNotificationWithUserInfo
+
+@interface AnnouncementHost : NSObject
+@end
+@implementation AnnouncementHost
+- (id)window { return self; }
+@end
+
+static void check_announcement(void) {
+    const uint8_t message[] = "Merge in progress. 1 file has conflicts.";
+    UiMacA11y *a = ui_mac_a11y_create(NULL, NULL, NULL);
+    assert(!ui_mac_a11y_announce(a, message, sizeof(message) - 1, true));
+    assert(!calls);
+    AnnouncementHost *host = [[AnnouncementHost alloc] init];
+    store_of(a).hostView = (NSView *)(id)host;
+    assert(!ui_mac_a11y_announce(a, message, 0, true));
+    assert(ui_mac_a11y_announce(a, message, sizeof(message) - 1, true));
+    assert(calls == 1 && (id)store_of(a).hostView == host);
+    ui_mac_a11y_destroy(a);
+}
 
 static const uint64_t base = 0xfe582034b0000000ULL;
 enum { CAP = 64, BATCH = 48 };
@@ -15,6 +45,7 @@ static UiA11yNode item(uint64_t index, int position) {
 
 int main(void) {
     @autoreleasepool {
+        check_announcement();
         UiMacA11y *a = ui_mac_a11y_create(NULL, NULL, NULL);
         UiA11yStore *st = store_of(a);
         UiA11yNode parent = item(0, 0);
@@ -80,6 +111,6 @@ int main(void) {
             }
         }
         ui_mac_a11y_destroy(a);
-        puts("8192 incremental accessibility updates passed");
+        puts("Polite announcement and 8192 incremental accessibility updates passed");
     }
 }

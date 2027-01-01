@@ -122,6 +122,37 @@ fn Window.ime_cursor(s: Window, on: Place, rect: ui.Rect) -> ui.ImeCursor {
     ui.ImeCursor.at(rect, range.0, range.1)
 }
 
+struct Announced {
+    operation: Option<(u64, repo.Doing, u64)> = .None
+    update: Option<str> = .None
+}
+
+/// The macOS host needs an explicit announcement. Describe only the
+/// visible status, never a hidden error, program list or every percentage.
+fn Window.next_announcement(mut s: Window) -> Option<str> {
+    let banner = s.snapshot.doing is .Some(_) && s.screen is .Changes &&
+        s.edits.git && s.sidebar_open && s.has_side()
+    if !banner { s.announced.operation = .None }
+    if !s.pill.open { s.announced.update = .None }
+    if !s.key_window || s.edits.ask is .Some(_) || s.enlarged is .Some(_) { return .None }
+    let message: Option<str> = .None
+    if banner && s.snapshot.doing is .Some(doing) {
+        let state = (s.folder_epoch, doing, s.source.conflicts)
+        if s.announced.operation != .Some(state) {
+            s.announced.operation = .Some(state)
+            message = .Some(operation_label(doing, s.source.conflicts))
+        }
+    }
+    if s.pill.open {
+        let status = pill_line(s.updates.phase)
+        if !(s.announced.update is .Some(previous) && previous == status) {
+            s.announced.update = .Some(status.clone())
+            return .Some(if message is .Some(earlier) { "$earlier $status" } else { status })
+        }
+    }
+    message
+}
+
 /// Tells macOS where the caret is, once per turn: Blood takes that back whenever the focus moves.
 pub fn World.compose(mut w: World, mut r: ui.app.Runner<u32, Msg>) needs { ui.WindowHost } {
     // A different window may already be in front by the time the
@@ -147,6 +178,9 @@ priv fn World.compose_window(mut w: World, i: u64, mut r: ui.app.Runner<u32, Msg
         if w.app.windows[i].typing.ends(next) { let _ = window.set_ime_cursor(ui.ImeCursor.inactive()) }
         if next.active { let _ = window.set_ime_cursor(cursor) }
         w.app.windows[i].typing = next
+        if w.app.windows[i].next_announcement() is .Some(message) {
+            let _ = window.a11y_announce(message, true)
+        }
     }
 }
 
