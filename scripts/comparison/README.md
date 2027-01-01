@@ -361,11 +361,14 @@ cadence, prove that the window stays visible or exercise AppKit keyboard
 delivery. Use the separate desktop trials for those questions.
 
 Build from the Blood root using the pinned toolchain for the revision. The
-destination must be new. Only the archived test copy of `beak.main` links the
-event generator. Do not distribute that executable.
+destination must be new. Use `--rc1` for `beak.rc1.main`. The test then restores
+sessions and notes from RC1’s private directory in the temporary home and
+checks that the regular state directory stays empty. For the standard entry
+point or an older revision, omit that flag. Only the archived test copy links
+the event generator. Do not distribute that executable.
 
 ```sh
-nix develop --command python3 -B scripts/comparison/offscreen.py /tmp/beak-soak --build HEAD
+nix develop --command python3 -B scripts/comparison/offscreen.py /tmp/beak-soak --build HEAD --rc1
 ```
 
 Copy the resulting directory to the test Mac. Run in that directory with the

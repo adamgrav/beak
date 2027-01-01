@@ -95,10 +95,10 @@ def script(kind, units):
     return actions + "mark finish\nshot\nwait 900\nquit\n"
 
 
-def state(out):
+def state(out, folder="state"):
     (doc,) = [
         json.loads(p.read_bytes())
-        for p in (out / "state").rglob("*.json")
+        for p in (out / folder).rglob("*.json")
         if p.parent.parent.name == "windows" and p.name != "settings.json"
     ]
     return doc

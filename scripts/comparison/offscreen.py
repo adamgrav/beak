@@ -20,7 +20,7 @@ FILES = ("offscreen.py", "offscreen.c", "peer.c", "verify_tail.c", "projects.py"
          "build.py", "stress.py", "measure.py", "agent.py", "exercise.py")
 
 
-def build(dest, revision):
+def build(dest, revision, rc1=False):
     dest.mkdir(parents=True)
     for name in FILES:
         shutil.copyfile(HERE / name, dest / name)
@@ -54,8 +54,9 @@ def build(dest, revision):
             'frameworks: ["AppKit"] }'
         ))
         os.environ["BLOOD_DB"] = str(Path(tmp) / "db")
-        run(source, "blood", "build", "beak.main", "--release", "-o", dest / "blood")
-        info = dict(commit=commit, compiler=output(source, "blood", "--version"),
+        entry = "beak.rc1.main" if rc1 else "beak.main"
+        run(source, "blood", "build", entry, "--release", "-o", dest / "blood")
+        info = dict(commit=commit, entry=entry, compiler=output(source, "blood", "--version"),
                     terminal_command=terminal, review_command=review, files=hashes(dest))
         (dest / "input.json").write_text(json.dumps(info, indent=2) + "\n")
 
@@ -69,6 +70,18 @@ def open_input(dest):
     if meta["files"] != hashes(dest):
         raise ValueError("Build or driver has changed")
     return meta
+
+
+def profile(out, build):
+    """Select the entry point's real state tree inside the synthetic home."""
+    entry = build.get("entry", "beak.main")
+    if entry == "beak.main":
+        return Path("state")
+    if entry != "beak.rc1.main":
+        raise ValueError("Unknown entry point")
+    if any((out / "state").iterdir()):
+        raise ValueError("The private app touched the regular profile")
+    return Path("home/Library/Application Support/Beak Blood RC1")
 
 
 def initial(root):
@@ -90,7 +103,7 @@ def live(dest, tag, kind, units):
     verify(root)
     old = contents(root)
     env = environment(out, out)
-    prior = out / "state/windows/previous"
+    prior = out / profile(out, build) / "windows/previous"
     prior.mkdir(parents=True)
     (prior / "main.json").write_text(json.dumps(initial(root)))
     env["LAB_APP_SOAK"] = str(10 * units)
@@ -168,7 +181,7 @@ def validate(dest, tag):
     original = fixture("terminal")["tide.rs"]
     if contents(out / "Sources") != {"tide.rs": original.encode()}:
         raise ValueError("Wrong test file")
-    saved = state(out)
+    saved = state(out, profile(out, plan["build"]))
     tab, = saved["tabs"]
     if tab["path"] != "tide.rs" or saved["root"] != plan["root"] or saved["active"] != 0:
         raise ValueError("Unexpected session")
@@ -201,11 +214,14 @@ if __name__ == "__main__":
     op.add_argument("--live", help="fresh alphanumeric trial name")
     op.add_argument("--audit", help="recheck a trusted archived run without launching Beak")
     parser.add_argument("--kind", choices=("terminal", "editor", "output"), default="terminal")
+    parser.add_argument("--rc1", action="store_true", help="build the private RC1 entry point")
     parser.add_argument("--units", type=int, default=3, help="ten-second cycles")
     args = parser.parse_args()
     base = args.folder.resolve()
+    if args.rc1 and not args.build:
+        parser.error("--rc1 requires --build")
     if args.build:
-        build(base, args.build)
+        build(base, args.build, args.rc1)
     elif args.live:
         live(base, args.live, args.kind, args.units)
     else:

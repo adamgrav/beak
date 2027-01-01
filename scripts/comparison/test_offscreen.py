@@ -1,7 +1,24 @@
 """Incomplete edits, PTY exchanges and timing receipts must never pass as a soak."""
 
+from pathlib import Path
+import tempfile
 import unittest
-from offscreen import checkpoints
+from offscreen import checkpoints, profile
+
+
+class Profiles(unittest.TestCase):
+    def test_candidate_ignores_regular_profile(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "state").mkdir()
+            rc1 = {"entry": "beak.rc1.main"}
+            self.assertEqual(profile(root, {}), Path("state"))
+            self.assertEqual(profile(root, rc1), Path("home/Library/Application Support/Beak Blood RC1"))
+            with self.assertRaises(ValueError):
+                profile(root, {"entry": "other.main"})
+            (root / "state/changed").touch()
+            with self.assertRaises(ValueError):
+                profile(root, rc1)
 
 
 class Clocks(unittest.TestCase):

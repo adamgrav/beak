@@ -13,7 +13,7 @@ import re
 import subprocess as sp
 import time
 
-from offscreen import initial, open_input
+from offscreen import initial, open_input, profile
 from projects import code, contents, environment, make, verify
 from stress import state
 
@@ -86,10 +86,11 @@ def audit(dest, out):
         raise ValueError("The terminal peer failed")
     events = {step: json.loads((home / step).read_bytes()) for step in STEPS}
     validate_events(events, plan["turns"])
-    saved = state(out)
+    private = profile(out, plan["build"])
+    saved = state(out, private)
     if saved.get("drafts") or saved["root"] != plan["root"] or saved["tabs"][0]["path"] != "tide.rs":
         raise ValueError("Keystrokes affected the editor or opened the wrong project")
-    notes = out / "state/notes" / filename(plan["root"])
+    notes = out / private / "notes" / filename(plan["root"])
     note, = json.loads(notes.read_bytes())
     if (note["text"] != BODY or note["copied"] is not True or note["id"] != DOCUMENT["id"]
             or note["path"] != "tide.rs" or note["lines"] != [1, 1]):
@@ -171,10 +172,11 @@ def run(dest, out, turns):
     verify(root)
     env = environment(out, out)
     env.update(SHELL=str(dest / "exercise.py"), LAB_TUI=str(turns), LAB_APP_SOAK="0")
-    previous = out / "state/windows/previous"
+    private = profile(out, build)
+    previous = out / private / "windows/previous"
     previous.mkdir(parents=True)
     (previous / "main.json").write_text(json.dumps(initial(root)))
-    notes = out / "state/notes" / filename(root)
+    notes = out / private / "notes" / filename(root)
     notes.parent.mkdir()
     notes.write_text(json.dumps([DOCUMENT]))
     plan = dict(root=str(root), turns=turns, build=build)
