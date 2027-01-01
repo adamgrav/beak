@@ -367,7 +367,7 @@ priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmd
 }
 
 /// Quits unless a window has something that would be lost, which it then asks about.
-fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>, approved: Vec<Unkept> = []) needs { Around } {
     if !w.updating && !w.ending_session {
         let programs = benches.shells.to_end(.None, w.now)
         if !programs.is_empty() && !w.app.windows.is_empty() {
@@ -380,6 +380,7 @@ fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs 
             return
         }
     }
+    let lost: Vec<Unkept> = []
     for win in w.app.windows.map({ s => s.key }) {
         let .Some(at) = w.app.at(win) else { continue }
         let kept = w.keep(win, benches, true)
@@ -388,6 +389,7 @@ fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs 
             mac.focus(w.host(win))
             return
         }
+        if !kept { w.app.windows[at].unkept(mut lost) }
         if kept || w.app.windows[at].edits.unsaved().is_empty() {
             if w.app.windows[at].busy.any() {
                 w.app.windows[at].leaving = .Some(.Quit)
@@ -399,6 +401,13 @@ fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs 
         w.step(win, mut benches, mut cmds) { mut s, mut tx =>
             let paths = s.edits.unsaved()
             s.leave(move paths, .Quit, mut tx)
+            tx.wish(.FocusWindow)
+        }
+        return
+    }
+    if !lost.is_empty() && lost != approved {
+        w.step(lost[0].win, mut benches, mut cmds) { mut s, mut tx =>
+            s.edits.ask = .Some(.FailedKeep { lost: lost.clone() })
             tx.wish(.FocusWindow)
         }
         return
@@ -480,6 +489,7 @@ priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Bench
             }
             .PlaceTab { .. } => {} // Applied before the recovery snapshot.
             .Quit => w.quit(mut benches, mut cmds)
+            .QuitWithoutKeeping { lost } => w.quit(mut benches, mut cmds, lost)
             .CheckEnd { discard } => {
                 let programs = benches.shells.to_end(.Some(win), w.now)
                 w.step(win, mut benches, mut cmds) { mut s, mut tx => s.after_programs(programs.clone(), mut tx, discard.clone()) }

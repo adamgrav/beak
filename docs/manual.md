@@ -315,9 +315,9 @@ The panel below the editor runs your login shell in the open folder. Drag its to
 Cmd-K clears it. Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
 
 - Hidden terminals keep running when the window changes to another folder. Each terminal keeps
-  its original folder. Relative file links open from there.
-- Closing a window ends its terminals, and quitting ends all of them. Beak asks first if programs run
-  in them.
+  its original folder. Relative file links open from there, and its tab shows the folder name.
+- Closing a window ends its terminals, and quitting ends all of them. Beak asks about foreground
+  programs and checks them again after waiting. Jobs running in the background can end without a prompt.
 - Hold Cmd and click a path to open the file, at the line in `src/a.rs:42`, `src/a.rs#L42` or
   `a.ts(42,7)`, and an address to open it in the browser. A path from another folder than the open one works
   if only one file ends like that.
@@ -351,8 +351,11 @@ the windows, tabs, scroll positions and unsaved edits. After a crash the last se
 missing. Close a tab or window to put it away for good. Beak asks about unsaved files before closing.
 Terminals do not come back.
 
-- This is kept in `~/Library/Application Support/Beak Blood/windows`, unsaved text included, readable only
-  by you.
+- The regular Blood build keeps this in `~/Library/Application Support/Beak Blood/windows`. RC1 uses
+  `~/Library/Application Support/Beak Blood RC1/windows`. Both store unsaved text in private folders.
+- If the final session write fails, Beak asks before quitting with a commit message or work saved
+  only in another worktree’s session. Cancel to save a copy or fix the problem and retry. Closing a
+  window deliberately forgets its session.
 - If a file changed on disk meanwhile, saving asks which text to keep.
 - After an interrupted tab move, reopen the same build to finish recovery. The [RC1 guide](rc1.md)
   explains how to work with a copy of a Rust 0.1.12 profile and how to switch back.
