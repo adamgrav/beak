@@ -140,6 +140,9 @@ priv fn host_of(window: u64) -> u64 needs { Mac } {
 }
 
 /// The `NSWindow` that Blood calls `host`, or zero.
+/// AppKit builds temporary arrays for `windows` and `subviews`. Keep the lookup and
+/// all uses of its borrowed result inside a pool, including early exits. Calls from
+/// a Blood update happen outside the event pump's pool, often once per frame.
 priv fn window_of(host: u64) -> u64 needs { Mac } {
     if host == 0 { return 0 }
     let all = Mac.send(app(), Mac.selector(c"windows"))
@@ -423,10 +426,16 @@ priv fn place_lights(window: u64) needs { Mac } {
 }
 
 /// Adjust the position of the window buttons after AppKit has laid them out.
-pub fn dress(host: u64) needs { Mac } { place_lights(window_of(host)) }
+pub fn dress(host: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    place_lights(window_of(host))
+}
 
 /// Has the pointer, whose button is down, move the window.
 pub fn drag_window(host: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     if window == 0 || Mac.send(Mac.find_class(c"NSEvent"), Mac.selector(c"pressedMouseButtons")) & 1 == 0 { return }
     let event = Mac.send(app(), Mac.selector(c"currentEvent"))
@@ -435,6 +444,8 @@ pub fn drag_window(host: u64) needs { Mac } {
 
 /// Does what System Settings say that a double click on a title bar does.
 pub fn double_click(host: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     let defaults = Mac.send(Mac.find_class(c"NSUserDefaults"), Mac.selector(c"standardUserDefaults"))
     let said = Mac.send1(defaults, Mac.selector(c"stringForKey:"), native("AppleActionOnDoubleClick"))
@@ -485,6 +496,8 @@ priv fn display_of(window: u64, main: f64) -> Option<(i32, i32, u32, u32)> needs
 }
 
 pub fn placement(host: u64) -> Option<Placement> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     if window == 0 { return .None }
     let f = Mac.rect_of(window, Mac.selector(c"frame"))
@@ -523,6 +536,8 @@ fn should_zoom(p: Placement, zoomed: bool) -> bool {
 
 /// Puts the window where it was, unless too little of it would be on any screen.
 pub fn place(host: u64, p: Placement) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     if window == 0 { return }
     let main = main_height()
@@ -549,6 +564,8 @@ pub fn place(host: u64, p: Placement) needs { Mac } {
 
 /// The pointer, in points from the top left of the main screen.
 pub fn pointer() -> (f64, f64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let at = Mac.point_of(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseLocation"))
     (at.x, main_height() - at.y)
 }
@@ -560,6 +577,8 @@ pub fn keep_scroll_bars() -> bool needs { Mac } {
 
 /// A track click pages by default. Option reverses this preference.
 pub fn jump_scroll_bars() -> bool needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let defaults = Mac.send(Mac.find_class(c"NSUserDefaults"), Mac.selector(c"standardUserDefaults"))
     Mac.send1(defaults, Mac.selector(c"boolForKey:"), native("AppleScrollerPagingBehavior")) & 0xff != 0
 }
@@ -569,6 +588,8 @@ pub fn is_pressed() -> bool needs { Mac } { Mac.send(Mac.find_class(c"NSEvent"),
 
 /// The windows from front to back.
 pub fn stack() -> Vec<u64> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let out: Vec<u64> = []
     let all = Mac.send(app(), Mac.selector(c"orderedWindows"))
     for i in 0..Mac.send(all, Mac.selector(c"count")) {
@@ -580,6 +601,8 @@ pub fn stack() -> Vec<u64> needs { Mac } {
 
 /// Brings the window to the front, and the app with it.
 pub fn focus(host: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     if window == 0 { return }
     if Mac.send(window, Mac.selector(c"isMiniaturized")) & 0xff != 0 { let _ = Mac.send1(window, Mac.selector(c"deminiaturize:"), 0) }
@@ -952,6 +975,8 @@ pub fn composed_name(name: str) -> str needs { Mac } {
 /// Takes the file-drag events for the window with this host. Each event is one of `Enter`,
 /// `Update`, `Leave` or `Drop`; `Drop` carries paths from file URLs, never remote URLs.
 pub fn drops(host: u64) -> Vec<Drop> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let out: Vec<Drop> = []
     let window = window_of(host)
     if window == 0 { return out }
@@ -985,6 +1010,8 @@ pub fn drops(host: u64) -> Vec<Drop> needs { Mac } {
 
 /// Takes the pinch gestures for the window with this host.
 pub fn magnify(host: u64) -> Vec<Magnify> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let out: Vec<Magnify> = []
     let window = window_of(host)
     if window == 0 { return out }
@@ -1035,10 +1062,10 @@ priv fn record_magnify(event: u64) needs { Mac } {
 /// Register only the Files tree as a destination. Its logical rectangle changes
 /// with the window and the sidebar. A dialog or a closed sidebar disables it.
 pub fn file_target(host: u64, area: Option<Rect>) needs { Mac } {
-    let view = view_in(window_of(host))
-    if view == 0 { return }
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
+    let view = view_in(window_of(host))
+    if view == 0 { return }
     let key = Mac.selector(c"beakFileTarget")
     let .Some(box) = area else {
         Mac.associate(view, key, 0, 0x301)
@@ -1140,6 +1167,8 @@ pub fn double_click_time() -> f64 needs { Mac } { Mac.double_of(Mac.find_class(c
 /// Has the window think that a button of the mouse (0 left, 1 right) went down or up at a point
 /// from its top left.
 pub fn press(host: u64, button: u64, down: bool, x: f64, y: f64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     let height = Mac.rect_of(window, Mac.selector(c"frame")).h
     let kind: u64 = if button == 0 { if down { 1 } else { 2 } } else if down { 3 } else { 4 }
@@ -1150,6 +1179,8 @@ pub fn press(host: u64, button: u64, down: bool, x: f64, y: f64) needs { Mac } {
 
 /// Has the window think that a key was pressed and let go.
 pub fn type_key(host: u64, chars: str, code: u16, mods: u64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let number = Mac.send(window_of(host), Mac.selector(c"windowNumber"))
     for kind in [10u64, 11] {
         let event = Mac.key_event(Mac.find_class(c"NSEvent"), Mac.selector(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"), kind, 0.0, 0.0, mask(mods), 0.0, number, 0, native(chars), native(chars), 0, code)
@@ -1159,6 +1190,8 @@ pub fn type_key(host: u64, chars: str, code: u16, mods: u64) needs { Mac } {
 
 /// Does what an input method does: shows `text` as not yet settled, or puts it in.
 pub fn input(host: u64, text: str, settled: bool) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let view = view_in(window_of(host))
     let nowhere = 0x7fff_ffff_ffff_ffff
     if settled {
@@ -1170,6 +1203,8 @@ pub fn input(host: u64, text: str, settled: bool) needs { Mac } {
 
 /// Where an input method shows its choices, from the top left of the window.
 pub fn input_place(host: u64) -> Rect needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     let r = Mac.first_rect(view_in(window), Mac.selector(c"firstRectForCharacterRange:actualRange:"), 0, 0, 0)
     let f = Mac.rect_of(window, Mac.selector(c"frame"))
@@ -1178,6 +1213,8 @@ pub fn input_place(host: u64) -> Rect needs { Mac } {
 
 /// Has the window think that the mouse was moved, with the left button held if `held`.
 pub fn move_to(host: u64, held: bool, x: f64, y: f64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     let height = Mac.rect_of(window, Mac.selector(c"frame")).h
     let number = Mac.send(window, Mac.selector(c"windowNumber"))
@@ -1187,6 +1224,8 @@ pub fn move_to(host: u64, held: bool, x: f64, y: f64) needs { Mac } {
 
 /// Chooses the item with this number from the menu bar. Returns whether there is one.
 pub fn choose(id: u32) -> bool needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let bar = Mac.send(app(), Mac.selector(c"mainMenu"))
     for i in 0..Mac.send(bar, Mac.selector(c"numberOfItems")) {
         let menu = Mac.send(Mac.send1(bar, Mac.selector(c"itemAtIndex:"), i), Mac.selector(c"submenu"))
@@ -1201,6 +1240,8 @@ pub fn choose(id: u32) -> bool needs { Mac } {
 
 /// Where the button for closing the window is, from its top left.
 pub fn close_button(host: u64) -> Rect needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     let close = Mac.send1(window, Mac.selector(c"standardWindowButton:"), 0)
     let bar = Mac.rect_of(Mac.send(Mac.send(close, Mac.selector(c"superview")), Mac.selector(c"superview")), Mac.selector(c"frame"))
@@ -1212,6 +1253,8 @@ pub fn close_button(host: u64) -> Rect needs { Mac } {
 /// it, and takes only the clicks and keys that it gives itself. If `seen`, its window stays in
 /// view, as macOS spares any other some of the work.
 pub fn step_back(host: u64, seen: bool) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     if seen {
         let _ = Mac.send1(app(), Mac.selector(c"setActivationPolicy:"), 1)
         let _ = Mac.send(app(), Mac.selector(c"deactivate"))
@@ -1276,11 +1319,11 @@ pub struct Area {
 
 /// All of them, each before what is in it and before what covers it.
 pub fn areas(host: u64) -> Vec<Area> needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let out: Vec<Area> = []
     let window = window_of(host)
     if window == 0 { return out }
-    let pool = Mac.pool_push()
-    defer Mac.pool_pop(pool)
     let frame = Mac.rect_of(window, Mac.selector(c"frame"))
     let children = Mac.selector(c"accessibilityChildren")
     let (count, at) = (Mac.selector(c"count"), Mac.selector(c"objectAtIndex:"))
@@ -1314,6 +1357,8 @@ pub fn areas(host: u64) -> Vec<Area> needs { Mac } {
 
 /// Where the pointer is, in points from the top left of the window.
 pub fn pointer_in(host: u64) -> (f64, f64) needs { Mac } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
     let window = window_of(host)
     if window == 0 { return (-1.0, -1.0) }
     let at = Mac.point_of(Mac.find_class(c"NSEvent"), Mac.selector(c"mouseLocation"))
@@ -1327,10 +1372,10 @@ pub struct Tip { pub rect: Rect, pub text: str }
 
 /// Shows these from now on, and no others.
 pub fn set_tips(host: u64, tips: Vec<Tip>) needs { Mac } {
-    let window = window_of(host)
-    if window == 0 { return }
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
+    let window = window_of(host)
+    if window == 0 { return }
     let view = view_in(window)
     let _ = Mac.send(view, Mac.selector(c"removeAllToolTips"))
     // The view does not keep the words, so they are tied to it.
