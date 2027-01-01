@@ -33,6 +33,8 @@ check: platform
     # Warm the compiler's cache before testing the other packages in parallel.
     blood test packages/update-sign
     ls packages/*/src/*_tests.blood | cut -d/ -f1,2 | uniq | xargs -n1 -P3 blood test
+    # The lexer generator is a separate package with its own compiler store.
+    (cd packages/highlights/codegen && env -u BLOOD_DB blood test)
     /usr/bin/plutil -lint -s packages/beak/bundle/Info.plist packages/beak/bundle/entitlements.plist
     nixfmt --check flake.nix nix/*.nix
 

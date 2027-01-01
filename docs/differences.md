@@ -16,7 +16,7 @@ the command or applies updates. An absolute `XDG_CONFIG_HOME` replaces
 `~/.config`. The usual development and release paths are listed below.
 
 See [the 0.1.12 parity ledger](parity-0.1.12.md) for per-change evidence and
-[the earlier architecture review](architecture-0.1.11.md) for background.
+[the architecture review](architecture-0.1.12.md) for the runtime dependencies and performance work.
 
 ## What to try
 

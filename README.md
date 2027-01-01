@@ -8,7 +8,7 @@ connects each of the 19 changes since 0.1.11 to its checks and [remaining differ
 
 For a private trial, follow the [RC1 guide](docs/rc1.md). It covers the separate profile,
 optional import before first launch and how to return to Rust. See also the
-[benchmark instructions](scripts/comparison/README.md).
+[benchmark instructions](scripts/comparison/README.md) and [architecture review](docs/architecture-0.1.12.md).
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 

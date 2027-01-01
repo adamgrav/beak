@@ -106,6 +106,6 @@ python3 -B scripts/check-ui.py "$blood_source"
 ```
 
 See the [overlay notes](../vendor/README.md) for expectations that differ
-from upstream, the [architecture review](architecture-0.1.11.md) for the
-original design, and the [benchmark instructions](../scripts/comparison/README.md)
+from upstream, the [architecture review](architecture-0.1.12.md) for the
+current design, and the [benchmark instructions](../scripts/comparison/README.md)
 for workload definitions and measurement limits.

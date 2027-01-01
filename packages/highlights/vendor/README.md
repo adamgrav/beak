@@ -6,9 +6,9 @@
 Nothing loads the module when the app runs. The program in `../codegen` translates it to the Blood in `../src/lexers`, which is checked in:
 
     cd packages/highlights/codegen
-    blood run -- ../vendor/highlights.wasm ../src/lexers
-    blood test
+    env -u BLOOD_DB blood run -- ../vendor/highlights.wasm ../src/lexers
+    env -u BLOOD_DB blood test
 
-The test fails if what is checked in isn't what the module translates to. `src/lexers/runtime.blood` isn't generated: it's what the generated code calls.
+`just check` also runs this test. The generator is a standalone package, so it needs a separate Blood store when `BLOOD_DB` points at the main workspace. The test fails if what is checked in isn't what the module translates to. `src/lexers/runtime.blood` isn't generated: it's what the generated code calls.
 
 To update, replace `highlights.wasm`, run the above, and copy the package's `languages.js` (names and aliases) to `src/names.blood` and its `token-types.js` to `src/token.blood`, with their kinds in `src/kind.blood`. The translator refuses a module with instructions that it doesn't know, or with new names for the languages that `codegen/src/disabled.blood` takes out.
