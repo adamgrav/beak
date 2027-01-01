@@ -4061,9 +4061,9 @@ static bool emit_flat_line(
     return true;
 }
 
-// Return an owned, full-width line and, when it is cacheable, the slot that keeps it. Layout and
+// Borrow the line until the next lookup. When no slot is returned the caller owns it. Layout and
 // truncation stay separate: two views with different widths share this line, never its ellipsis.
-static CTLineRef copy_label(UiMetal *m, CTFontRef font, bool disable_kern, const TextRun *run,
+static CTLineRef line_for_label(UiMetal *m, CTFontRef font, bool disable_kern, const TextRun *run,
                             const uint8_t *text, double *width, Label **out_slot) {
     uint32_t len = run->byte_len;
     Label *slot = NULL;
@@ -4080,7 +4080,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, bool disable_kern, const
                 item->used = ++m->label_clock;
                 *width = item->width;
                 *out_slot = item;
-                return (CTLineRef)CFRetain(item->line);
+                return item->line;
             }
             if (item->used < slot->used) slot = item;
         }
@@ -4114,7 +4114,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, bool disable_kern, const
         free_flat(m, &slot->trunc_flat);
         if (slot->line) CFRelease(slot->line);
         if (slot->trunc) CFRelease(slot->trunc);
-        slot->line = (CTLineRef)CFRetain(line);
+        slot->line = line;
         slot->trunc = NULL;
         slot->trunc_w = 0.0f;
         slot->trunc_width = 0.0;
@@ -4129,13 +4129,13 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, bool disable_kern, const
     return line;
 }
 
-// `line` cut with a trailing "…" to `max_w` points: an owned line, or NULL to draw it whole. A
+// `line` cut with a trailing "…" to `max_w` points: borrowed if cached, or NULL to draw it whole. A
 // cached slot keeps the cut for its last width, so a static label never re-truncates.
-static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontRef font,
+static CTLineRef truncated_line(UiMetal *m, Label *slot, CTLineRef line, CTFontRef font,
                                 bool disable_kern, float max_w, double *width) {
     if (slot && slot->trunc && slot->trunc_w == max_w) {
         *width = slot->trunc_width;
-        return (CTLineRef)CFRetain(slot->trunc);
+        return slot->trunc;
     }
     CFStringRef ell_s = CFStringCreateWithCString(NULL, "\xE2\x80\xA6", kCFStringEncodingUTF8);
     CFDictionaryRef ea = ell_s ? font_attrs_for_ctfont(m, font, disable_kern) : NULL;
@@ -4154,7 +4154,7 @@ static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontR
     if (slot) {
         free_flat(m, &slot->trunc_flat);
         if (slot->trunc) CFRelease(slot->trunc);
-        slot->trunc = (CTLineRef)CFRetain(trunc);
+        slot->trunc = trunc;
         slot->trunc_w = max_w;
         slot->trunc_width = *width;
     }
@@ -4663,13 +4663,13 @@ static bool shape_runs_to_glyphs(
                                                   out_glyphs, out_glyph_count, &ok)) {
                 double tw = 0;
                 Label *slot = NULL;
-                CTLineRef line = copy_label(m, font, cur_disable_kern, sl,
+                CTLineRef line = line_for_label(m, font, cur_disable_kern, sl,
                                             text_bytes + sl->byte_off, &tw, &slot);
                 if (line) {
-                    CTLineRef draw_line = line;
+                    CTLineRef draw_line = line, trunc = NULL;
                     if (!self_clipped_scroll && tw > sl->rect[2] + 1.0 && sl->rect[2] > 20.0) {
                         double cut_w = tw;
-                        CTLineRef trunc = copy_truncated(m, slot, line, font, cur_disable_kern,
+                        trunc = truncated_line(m, slot, line, font, cur_disable_kern,
                                                          sl->rect[2], &cut_w);
                         if (trunc) { draw_line = trunc; tw = cut_w; }
                     }
@@ -4689,8 +4689,10 @@ static bool shape_runs_to_glyphs(
                     } else {
                         ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, weight, clip_ix, out_glyphs, out_glyph_count);
                     }
-                    if (draw_line != line) CFRelease(draw_line);
-                    CFRelease(line);
+                    if (!slot) {
+                        if (trunc) CFRelease(trunc);
+                        CFRelease(line);
+                    }
                 }
             }
         }
