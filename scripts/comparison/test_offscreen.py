@@ -1,9 +1,10 @@
 """Incomplete edits, PTY exchanges and timing receipts must never pass as a soak."""
 
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
-from offscreen import checkpoints, profile
+from offscreen import checkpoints, endpoints, growth, painted, profile
 
 
 class Profiles(unittest.TestCase):
@@ -53,6 +54,59 @@ frames: 323 paint, 1 relayout, 2 rebuild
         data = checkpoints(self.raw.replace(" 130 ", " 0 ").replace(" 260 ", " 0 "),
                            "output", 2, 40)
         self.assertEqual(data["wheels_posted"], 0)
+
+
+class Evidence(unittest.TestCase):
+    def test_completions_must_span_each_cycle(self):
+        raw = "METAL 0 10 0\nMETAL 1 50 0\nMETAL 2 120 0\n"
+        self.assertEqual(painted(raw, 2, "editor"), [10, 50, 120])
+        for bad in [raw.replace("50", "28"), raw.replace("50", "111"), raw[18:],
+                    raw.replace("120 0", "120 1")]:
+            with self.assertRaises(ValueError):
+                painted(bad, 2, "terminal")
+
+    def test_growth(self):
+        units = 2880
+        data = {k: [v] * (units+1) for k, v in
+                zip(("fds", "heap", "blocks", "footprint"), (30, 45_000_000, 78000, 62_000_000))}
+        self.assertIsNone(growth(data, 3))
+        data["heap"][0] = 4_000_000
+        data["fds"][-30:-29] = [32]
+        self.assertEqual(growth(data, units)["start"], 180)
+        for k, rate in [("fds", 1), ("heap", 4096), ("blocks", 6), ("footprint", 8192)]:
+            leaking = {**data, k: [v + i*rate for i, v in enumerate(data[k])]}
+            with self.assertRaisesRegex(ValueError, k):
+                growth(leaking, units)
+        data["fds"][1200:1320] = [36] * 120
+        with self.assertRaisesRegex(ValueError, "fds"):
+            growth(data, units)
+
+    def test_snapshots_and_pixels(self):
+        original = "q" * 355
+        base = hashlib.sha256(original.encode()).hexdigest()
+        observed, raw = "", ""
+        for i in [1, 2]:
+            want = original[:348] + "a" * i + original[348:]
+            draft = hashlib.sha256(want.encode()).hexdigest()
+            for phase, y in enumerate((1560, 0)):
+                observed += f"{i} {phase} 12 {y} {348+i} {base} {draft}\n"
+                raw += f"GUTTER {i} {phase} {i*10 + phase*3 + 2.55} {i*100 + 50*phase} 7\n"
+        down = (b"\xff\x00\x00\xff" + bytes(6)) * 240
+        up = (b"\xff" + bytes(9)) * 240
+        pictures = (down + up) * 2
+        args = ("OFFSCREEN 0 10\nOFFSCREEN 1 20\nOFFSCREEN 2 30\n" + raw,
+                observed, pictures, original, [50, 175, 275])
+        self.assertEqual(endpoints(*args)["endpoints"], 4)
+        for ix, bad in [
+            (0, args[0].replace("100 7", "60 7")), (1, observed.replace("1560", "1500")),
+            (1, observed.replace("349 ", "348 ")), (1, observed.replace(base, "a" * 64)),
+            (1, observed.replace(draft, base)), (2, down * 4), (2, pictures[:2400]),
+            (2, pictures[:-1] + b"\x01"), (2, (up + down) * 2),
+        ]:
+            changed = list(args)
+            changed[ix] = bad
+            with self.assertRaises(ValueError):
+                endpoints(*changed)
 
 
 if __name__ == "__main__":

@@ -396,11 +396,27 @@ posts one character and 65 wheel steps in each direction through Blood’s
 event queue. The PTY writes 1,200 numbered rows per cycle and verifies a
 cursor-position reply from Beak. The eight-hour run expects 2,880 edits,
 374,400 posted wheel events and 3,456,000 rows. Wheel posts count accepted
-inputs, not distinct displayed frames. The harness checks the final draft,
-caret, on-disk bytes, terminal progress, final colour bar and elapsed time.
-It samples live heap bytes and blocks, physical footprint, process CPU time
-and open file descriptors. Expect application caches and the growing draft
-to affect these counters.
+inputs. The test also checks each turn and return, independently of the
+event counter. At each stop it reads the published window state and checks
+the disk baseline, the full draft hash, the caret and vertical position
+(1,560 points down, then zero). A hook in the temporary source tree reads
+the first six line numbers from the completed 2× offscreen Metal texture.
+The two stops must show two digits and one digit respectively. All 80 × 240
+pixel masks at the same stop must agree. Each cycle needs new completed
+frames in both directions. The audit checks the final draft, caret, disk
+bytes, terminal progress, final colour bar and elapsed time. This exercises
+the private renderer without measuring presentation on a display.
+
+Trials of 90 cycles or longer also check sustained growth. Discard the
+first quarter, capped at 30 minutes. Use the first subsequent block of
+one eighth of the run (capped at 10 minutes) as a baseline. Compare its
+medians with every subsequent complete block and the last block ending
+at exit. The limits above baseline are one open descriptor, 12,000 live
+allocations, 6 MiB of live heap and 16 MiB of physical footprint. These
+are screening thresholds for this fixture. They allow for glyph caches,
+terminal history, the growing draft and allocator variation. Inspect
+smaller trends and individual peaks separately. The visible-window stress
+runs use different sampling and remain descriptive controls.
 
 Keep the entire staged directory, including `input.json` and `endurance/`.
 Re-audit only your own trusted builds. The audit checks the build and

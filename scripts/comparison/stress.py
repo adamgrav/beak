@@ -205,8 +205,9 @@ def readout(out, old, kind, units, build=None):
             data.update(draft_sha256=hashlib.sha256(want).hexdigest(),
                         caret=doc["tabs"][0]["caret"], scroll=doc["tabs"][0]["scroll"])
             if (draft["path"] != "tide.rs" or draft["text"].encode() != want
-                    or draft["disk"].encode() != raw or data["caret"] != 348 + units):
-                raise RuntimeError("Unexpected draft, caret or baseline")
+                    or draft["disk"].encode() != raw or data["caret"] != 348 + units
+                    or data["scroll"][1] != 0):
+                raise RuntimeError("Unexpected draft, caret, scroll or baseline")
         elif doc.get("drafts"):
             raise RuntimeError("Output-only test changed editor contents")
         if kind != "editor":
