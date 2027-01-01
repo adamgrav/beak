@@ -1,0 +1,154 @@
+/// Timelines: periods from left to right with their events below them, or from top to bottom when
+/// there are too many.
+namespace diagrams
+
+struct Period { time: str, events: Vec<str>, section: Option<u64> }
+
+struct Timeline {
+    title: Option<str>
+    sections: Vec<str>
+    periods: Vec<Period>
+    /// From top to bottom, however few there are.
+    down: bool
+}
+
+fn read_timeline(s: Source, most: u64) -> Timeline fails { Refusal } {
+    let way = trim(s.header.text)
+    let t = Timeline { title: .None, sections: [], periods: [], down: way == "TD" || way == "TB" }
+    let items: u64 = 0
+    let skipped = Skipped {}
+    for l in s.body {
+        if word(l.text, "title") is .Some(rest) { t.title = some_title(clean(rest)); continue }
+        if word(l.text, "section") is .Some(rest) {
+            items += 1
+            if items > most { fail .TooMany { limit: most, what: "items" } }
+            t.sections.push(clean(rest))
+            continue
+        }
+        if is_description(l.text) { continue }
+        let parts = [clean(p) for p in l.text.split(":")]
+        let events = [parts[i].clone() for i in 1..parts.len() if parts[i].len() > 0]
+        items += events.len() + (if parts[0].is_empty() { 0 } else { 1 })
+        if items > most { fail .TooMany { limit: most, what: "items" } }
+        if parts[0].len() > 0 {
+            t.periods.push(Period { time: parts[0].clone(), events, section: last_of(t.sections.len()) })
+        } else if t.periods.is_empty() {
+            skipped.add(l.number, l.text)
+        } else {
+            // Events on a line of their own belong to the period above.
+            let last = t.periods.len() - 1
+            for e in events { t.periods[last].events.push(e.clone()) }
+        }
+    }
+    if t.periods.is_empty() { fail skipped.refusal() }
+    t
+}
+
+priv const PERIOD_W: f32 = 136.0
+priv const PERIOD_GAP: f32 = 12.0
+priv const EVENT_PAD_X: f32 = 10.0
+priv const EVENT_PAD_Y: f32 = 7.0
+
+/// The hue of a period: that of its section, or its own without any.
+priv fn Timeline.hue(t: Timeline, i: u64) -> f32 { hue(t.periods[i].section ?? i) }
+
+fn Timeline.draw(t: Timeline, look: Look) -> Option<Scene> needs { Type } {
+    let n = t.periods.len().to_f32()
+    if t.down || n * PERIOD_W + (n - 1.0) * PERIOD_GAP > look.chart_room(0.0) / 0.75 { return t.draw_down(look) }
+    let head = look.font.bold()
+    let note = look.small()
+    let inner = PERIOD_W - 2.0 * EVENT_PAD_X
+    let times = [set_within(p.time, head, inner) for p in t.periods]
+    let titles = [set_within(s, head, 4.0 * PERIOD_W) for s in t.sections]
+
+    let c = Canvas.new()
+    let y: f32 = 0.0
+    if t.sections.len() > 0 {
+        let band = highest(titles) + 2.0 * EVENT_PAD_Y
+        c.bands(titles, [p.section for p in t.periods], PERIOD_W + PERIOD_GAP, PERIOD_W, 0.0, band, head, look)
+        y = band + 10.0
+    }
+    let low = y + (highest(times) + 2.0 * EVENT_PAD_Y)
+    let line = low + 18.0
+    for i in 0..t.periods.len() {
+        let h = t.hue(i)
+        let x = i.to_f32() * (PERIOD_W + PERIOD_GAP)
+        let middle = x + PERIOD_W / 2.0
+        let events = [set_within(e, note, inner) for e in t.periods[i].events]
+        // Where each event starts and how high it is.
+        let boxes: Vec<(f32, f32)> = []
+        let at = line + 18.0
+        for e in events {
+            boxes.push((at, e.size.h + 2.0 * EVENT_PAD_Y))
+            at += e.size.h + 2.0 * EVENT_PAD_Y + 8.0
+        }
+        let end = if boxes.is_empty() { line } else { boxes[boxes.len() - 1].0 + boxes[boxes.len() - 1].1 / 2.0 }
+        c.dashed([pt(middle, low), pt(middle, end)], 1.0, look.strong(h).alpha(0.6), 4.0, 3.0)
+        c.shape(rounded(Rect { x0: x, y0: y, x1: x + PERIOD_W, y1: low }, 6.0), look.soft(h), look.strong(h), 1.0)
+        c.label(times[i], pt(middle, y + (highest(times) + 2.0 * EVENT_PAD_Y) / 2.0), head, look.text, .Center)
+        for k in 0..events.len() {
+            let (from, high) = boxes[k]
+            let r = Rect { x0: x + 6.0, y0: from, x1: x + PERIOD_W - 6.0, y1: from + high }
+            c.shape(rounded(r, 5.0), look.node_fill, look.strong(h).alpha(0.55), 1.0)
+            c.label(events[k], pt(middle, from + high / 2.0), note, look.text, .Center)
+        }
+    }
+    let right = (t.periods.len() - 1).to_f32() * (PERIOD_W + PERIOD_GAP) + PERIOD_W + 14.0
+    c.line([pt(-6.0, line), pt(right - 8.0, line)], 2.0, look.line)
+    c.fill(arrowhead(pt(right, line), pt(1.0, 0.0), 10.0, 9.0), look.line)
+    c.finish(look.sound_fit())
+}
+
+/// Periods along a line on the left, each with its events in rows to the right of it.
+priv fn Timeline.draw_down(t: Timeline, look: Look) -> Option<Scene> needs { Type } {
+    let head = look.font.bold()
+    let note = look.small()
+    let times = [set_within(p.time, head, 140.0) for p in t.periods]
+    let spine = widest(times) + 18.0
+    let x0 = spine + 18.0
+    let x1 = look.chart_room(0.0).max(x0 + 160.0)
+    let c = Canvas.new()
+    let y: f32 = 0.0
+    let section: Option<u64> = .None
+    for i in 0..t.periods.len() {
+        let p = t.periods[i]
+        if p.section != section { if p.section is .Some(s) {
+            section = p.section
+            let title = set_within(t.sections[s], head, x1 - 2.0 * EVENT_PAD_X)
+            let band = title.size.h + 2.0 * EVENT_PAD_Y
+            let fill = look.solid(hue(s))
+            c.fill(rounded(Rect { x0: 0.0, y0: y, x1, y1: y + band }, 6.0), fill)
+            c.label_at(title, pt(EVENT_PAD_X, y + EVENT_PAD_Y), head, ink_on(fill), .Start)
+            y += band + 10.0
+        } }
+        let h = t.hue(i)
+        let chips = [set_within(e, note, (x1 - x0 - 2.0 * EVENT_PAD_X).max(24.0)) for e in p.events]
+        let places: Vec<Pt> = []
+        let at = pt(x0, y)
+        let row: f32 = 0.0
+        for chip in chips {
+            let w = chip.size.w + 2.0 * EVENT_PAD_X
+            if at.x > x0 && at.x + w > x1 {
+                at = pt(x0, at.y + (row + 6.0))
+                row = 0.0
+            }
+            places.push(at)
+            at.x += w + 6.0
+            row = row.max(chip.size.h + 2.0 * EVENT_PAD_Y)
+        }
+        let time = times[i]
+        let bottom = (at.y + row).max(y + time.size.h + 2.0 * EVENT_PAD_Y)
+        let mid = y + (time.size.h + 2.0 * EVENT_PAD_Y) / 2.0
+        c.label_at(time, pt(spine - 14.0 - time.size.w, mid - time.size.h / 2.0), head, look.text, .End)
+        c.line([pt(spine, y - 5.0), pt(spine, bottom + 5.0)], 2.0, look.line)
+        c.shape(ellipse(pt(spine, mid), 5.0, 5.0), look.solid(h), look.surface, 2.0)
+        for k in 0..chips.len() {
+            let a = places[k]
+            let r = Rect { x0: a.x, y0: a.y, x1: a.x + (chips[k].size.w + 2.0 * EVENT_PAD_X), y1: a.y + (chips[k].size.h + 2.0 * EVENT_PAD_Y) }
+            c.shape(rounded(r, 5.0), look.soft(h), look.strong(h).alpha(0.6), 1.0)
+            c.label_at(chips[k], a.shift(EVENT_PAD_X, EVENT_PAD_Y), note, look.text, .Start)
+        }
+        y = bottom + 10.0
+    }
+    c.finish_at(1.0, look)
+}

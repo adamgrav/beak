@@ -1,0 +1,283 @@
+/// Turns outlines into coverage: how much of every pixel a shape takes, by the exact area under its edges.
+///
+/// Edges are kept by the row in which they begin. Row by row, each active edge adds the area that it cuts off to
+/// one line of cells; the running sum over that line is the coverage. Only cells that an edge touched are visited,
+/// and what lies between two of them is one run, so wide shapes cost no more than narrow ones.
+namespace vector
+
+priv const NO_EDGE: u32 = 0xffff_ffff
+
+/// More edges than this in one shape are left out. No honest picture comes near.
+pub const MAX_EDGES: u64 = 2_097_152
+
+/// The widest and highest that a picture can be.
+pub const MAX_SIDE: u32 = 16_384
+
+/// An edge from its upper to its lower end, within the picture.
+@derive(Copy)
+priv struct Edge { x: f32, y: f32, slope: f32, end: f32, wind: f32, next: u32 }
+
+/// `len` pixels from `x` that are covered equally: 255 is all of a pixel.
+@derive(Copy, Eq, Show)
+pub struct Run { pub x: u32, pub len: u32, pub alpha: u32 }
+
+/// Edges on their way to coverage. One is used again and again, so that drawing doesn't allocate.
+pub struct Raster {
+    priv w: u32
+    priv h: u32
+    priv edges: Vec<Edge>
+    /// The first edge that begins in a row; the others hang on it.
+    priv heads: Vec<u32>
+    priv active: Vec<u32>
+    /// What each cell adds to the running sum.
+    priv cells: Vec<f32>
+    /// One bit for every cell that was touched in this row.
+    priv touched: Vec<u64>
+    priv first: u32
+    priv last: u32
+    /// Whether an edge had no place, because a number was none or beyond all bounds.
+    priv broken: bool
+    pub rule: Rule
+    /// Without antialiasing: a pixel is in or out.
+    pub crisp: bool
+    /// The row whose runs are in `runs`.
+    pub y: u32
+    pub runs: Vec<Run>
+}
+
+pub fn Raster.new() -> Raster {
+    Raster {
+        w: 0, h: 0, edges: [], heads: [], active: [], cells: [], touched: [], first: 0, last: 0, broken: false,
+        rule: .NonZero, crisp: false, y: 0, runs: []
+    }
+}
+
+/// Starts a shape in a picture of `w` by `h` pixels.
+pub fn Raster.start(mut r: Raster, w: u32, h: u32, rule: Rule) {
+    // Rows that were never read keep their edges.
+    for y in r.first..r.last { r.heads[y.to_u64()] = NO_EDGE }
+    r.w = std.num.min(w, MAX_SIDE)
+    r.h = std.num.min(h, MAX_SIDE)
+    let rows = r.h.to_u64()
+    if r.heads.len() < rows { r.heads = Vec.filled(rows, NO_EDGE) }
+    let cells = r.w.to_u64() + 3
+    if r.cells.len() < cells {
+        r.cells = Vec.filled(cells, 0.0)
+        r.touched = Vec.filled(cells / 64 + 1, 0)
+    }
+    r.edges.clear()
+    r.active.clear()
+    r.runs.clear()
+    r.first = r.h
+    r.last = 0
+    r.broken = false
+    r.rule = rule
+    r.crisp = false
+}
+
+/// Adds the edge from `p` to `q`, in pixels. Anything beyond the picture is cut off, except that what lies to
+/// the left still counts for the winding.
+@inline
+pub fn Raster.edge(mut r: Raster, p: Point, q: Point) {
+    if p.y == q.y { return }
+    let w = r.w.to_f32()
+    let h = r.h.to_f32()
+    let inside = p.x >= 0.0 && p.x <= w && q.x >= 0.0 && q.x <= w && p.y >= 0.0 && p.y <= h && q.y >= 0.0 && q.y <= h
+    if inside {
+        if p.y < q.y { push_edge(mut r, p.x, p.y, q.x, q.y, 1.0) } else { push_edge(mut r, q.x, q.y, p.x, p.y, -1.0) }
+    } else {
+        cut_edge(mut r, p, q)
+    }
+}
+
+/// The parts of an edge that matter to the picture.
+priv fn cut_edge(mut r: Raster, p: Point, q: Point) {
+    // Without one of its edges a shape would run out to the side, so it is not drawn at all.
+    if !p.is_finite() || !q.is_finite() { r.broken = true; return }
+    let (top, end, wind) = if p.y < q.y { (p, q, 1.0f32) } else { (q, p, -1.0f32) }
+    let w = r.w.to_f64()
+    let h = r.h.to_f64()
+    let (x0, y0, x1, y1) = (top.x.to_f64(), top.y.to_f64(), end.x.to_f64(), end.y.to_f64())
+    if y1 <= 0.0 || y0 >= h || (x0 >= w && x1 >= w) { return }
+    let slope = (x1 - x0) / (y1 - y0)
+    let from = std.f64.max(y0, 0.0)
+    let to = std.f64.min(y1, h)
+    if x0 <= 0.0 && x1 <= 0.0 { push_edge(mut r, 0.0, from.to_f32(), 0.0, to.to_f32(), wind); return }
+    // Where the edge crosses the left and the right side of the picture.
+    let left = std.f64.clamp(y0 - x0 / slope, from, to)
+    let right = std.f64.clamp(y0 + (w - x0) / slope, from, to)
+    if x0 <= x1 {
+        if left > from { push_edge(mut r, 0.0, from.to_f32(), 0.0, left.to_f32(), wind) }
+        cut_middle(mut r, x0, y0, slope, left, right, wind)
+    } else {
+        cut_middle(mut r, x0, y0, slope, right, left, wind)
+        if left < to { push_edge(mut r, 0.0, left.to_f32(), 0.0, to.to_f32(), wind) }
+    }
+}
+
+/// The part between the rows `from` and `to` of the line through (`x`, `y`).
+priv fn cut_middle(mut r: Raster, x: f64, y: f64, slope: f64, from: f64, to: f64, wind: f32) {
+    if !(to > from) { return }
+    let w = r.w.to_f64()
+    let a = std.f64.clamp(x + (from - y) * slope, 0.0, w)
+    let b = std.f64.clamp(x + (to - y) * slope, 0.0, w)
+    push_edge(mut r, a.to_f32(), from.to_f32(), b.to_f32(), to.to_f32(), wind)
+}
+
+/// `y0` is above `y1`, and both ends lie within the picture.
+@inline
+priv fn push_edge(mut r: Raster, x0: f32, y0: f32, x1: f32, y1: f32, wind: f32) {
+    if !(y0 < y1) || r.edges.len() >= MAX_EDGES { return }
+    let row = std.num.min(y0.to_u32(), r.h - 1)
+    let below = std.num.min(std.f32.ceil(y1).to_u32(), r.h)
+    let at = r.edges.len().to_u32()
+    let next = r.heads[row.to_u64()]
+    r.heads[row.to_u64()] = at
+    r.edges.push(Edge { x: x0, y: y0, slope: (x1 - x0) / (y1 - y0), end: y1, wind, next })
+    if row < r.first { r.first = row }
+    if below > r.last { r.last = below }
+}
+
+/// The rows that the shape reaches: the first, and the one after the last.
+pub fn Raster.rows(r: Raster) -> (u32, u32) { (r.first, r.last) }
+
+/// Goes on to the next row that has something in it and fills `runs`, from left to right. False at the end.
+pub fn Raster.next_row(mut r: Raster) -> bool {
+    if r.broken { return false }
+    while r.first < r.last {
+        let y = r.first
+        r.first += 1
+        r.y = y
+        r.runs.clear()
+        let e = r.heads[y.to_u64()]
+        r.heads[y.to_u64()] = NO_EDGE
+        while e != NO_EDGE {
+            r.active.push(e)
+            e = r.edges[e.to_u64()].next
+        }
+        if r.active.is_empty() { continue }
+        add_active(mut r, y)
+        collect(mut r)
+        if !r.runs.is_empty() { return true }
+    }
+    false
+}
+
+/// Adds every active edge's part of row `y` to the cells, and lets go of those that end here.
+@overflow(wrap)
+priv fn add_active(mut r: Raster, y: u32) {
+    let top = y.to_f32()
+    let bottom = top + 1.0
+    let limit = r.w.to_f32()
+    let kept: u64 = 0
+    let n = r.active.len()
+    let edges = r.edges.view_of()
+    let active = r.active.view_of_mut()
+    let cells = r.cells.view_of_mut()
+    let touched = r.touched.view_of_mut()
+    for i in 0..n {
+        let index = active[i]
+        let e = edges[index.to_u64()]
+        let from = if e.y > top { e.y } else { top }
+        let to = if e.end < bottom { e.end } else { bottom }
+        if to > from {
+            // Rounding must not carry an edge out of the picture.
+            let a = std.f32.min(std.f32.max(e.x + (from - e.y) * e.slope, 0.0), limit)
+            let b = std.f32.min(std.f32.max(e.x + (to - e.y) * e.slope, 0.0), limit)
+            if a <= b { add_part(mut cells, mut touched, a, b, (to - from) * e.wind) } else { add_part(mut cells, mut touched, b, a, (to - from) * e.wind) }
+        }
+        if e.end > bottom {
+            active[kept] = index
+            kept += 1
+        }
+    }
+    r.active.truncate(kept)
+}
+
+/// Spreads an edge's height `d` within one row over the cells from `a` to `b`. A cell gets what is covered to the
+/// right of the edge within it, and the next one the rest.
+@inline
+@overflow(wrap)
+priv fn add_part(mut cells: [f32], mut touched: [u64], a: f32, b: f32, d: f32) {
+    let first = a.to_u32()
+    let x = first.to_u64()
+    let base = first.to_f32()
+    if b <= base + 1.0 {
+        let right = d * ((a + b) * 0.5 - base)
+        cells[x] += d - right
+        cells[x + 1] += right
+        touched[x >> 6] |= 1u64 << (x & 63)
+        touched[(x + 1) >> 6] |= 1u64 << ((x + 1) & 63)
+        return
+    }
+    let per = 1.0 / (b - a)
+    let near = 1.0 - (a - base)
+    let end = std.f32.ceil(b)
+    let last = end.to_u64()
+    let far = b - end + 1.0
+    // The covered area of the first and of the last cell are triangles, and between them it grows evenly.
+    let head = 0.5 * per * near * near
+    let tail = 0.5 * per * far * far
+    cells[x] += d * head
+    if last == x + 2 {
+        cells[x + 1] += d * (1.0 - head - tail)
+    } else {
+        let second = per * (near + 0.5)
+        cells[x + 1] += d * (second - head)
+        for i in x + 2..last - 1 { cells[i] += d * per }
+        let before = second + (last - x - 3).to_f32() * per
+        cells[last - 1] += d * (1.0 - before - tail)
+    }
+    cells[last] += d * tail
+    for i in x..=last { touched[i >> 6] |= 1u64 << (i & 63) }
+}
+
+/// Sums the touched cells up into runs and leaves them empty for the next row.
+@overflow(wrap)
+priv fn collect(mut r: Raster) {
+    let w = r.w.to_u64()
+    let sum: f32 = 0.0
+    let before: u64 = 0
+    let alpha: u32 = 0
+    let nonzero = r.rule == .NonZero
+    let crisp = r.crisp
+    let words = (w + 2) / 64 + 1
+    let cells = r.cells.view_of_mut()
+    let touched = r.touched.view_of_mut()
+    for word in 0..words {
+        let bits = touched[word]
+        if bits == 0 { continue }
+        touched[word] = 0
+        while bits != 0 {
+            let x = word * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            if alpha != 0 && x > before { push_run(mut r.runs, before, std.num.min(x, w), alpha) }
+            sum += cells[x]
+            cells[x] = 0.0
+            let part = std.f32.abs(sum)
+            if nonzero {
+                if part > 1.0 { part = 1.0 }
+            } else {
+                part = part - 2.0 * std.f32.floor(part * 0.5)
+                if part > 1.0 { part = 2.0 - part }
+            }
+            alpha = if crisp { if part >= 0.5 { 255 } else { 0 } } else { (part * 255.0 + 0.5).to_u32() }
+            before = x
+        }
+    }
+    if alpha != 0 && w > before { push_run(mut r.runs, before, w, alpha) }
+}
+
+@inline
+priv fn push_run(mut runs: Vec<Run>, from: u64, to: u64, alpha: u32) {
+    if to <= from { return }
+    let n = runs.len()
+    if n > 0 {
+        let last = runs[n - 1]
+        if last.alpha == alpha && (last.x + last.len).to_u64() == from {
+            runs[n - 1].len = last.len + (to - from).to_u32()
+            return
+        }
+    }
+    runs.push(Run { x: from.to_u32(), len: (to - from).to_u32(), alpha })
+}

@@ -1,0 +1,212 @@
+/// Finds text in all files of a folder.
+namespace repo
+
+/// A match, or the part of it on its first line.
+@derive(Eq, Show)
+pub struct Hit {
+    /// Counted from 1.
+    pub line: u32,
+    /// Bytes into the line.
+    pub range: Span,
+    /// The line around the match, without its indentation and cut short if long.
+    pub excerpt: str,
+    /// The match in `excerpt`.
+    pub mark: Span,
+    /// What would take the place of the match, if that was asked for.
+    pub new: Option<str>,
+}
+
+/// The matches in one file.
+@derive(Eq, Show)
+pub struct FileHits {
+    pub path: str,
+    pub hits: Vec<Hit>,
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    /// The files with matches, sorted by path.
+    pub files: Vec<FileHits>,
+    /// There were more matches than asked for.
+    pub more: bool,
+}
+
+/// What a file is judged by: with a zero byte in its first ones it isn't text.
+priv const HEAD: u64 = 8000
+/// How much is read at a time after the first bytes, so a stop can be seen soon.
+priv const READ_CHUNK: u64 = 1_048_576
+
+/// Unsaved bytes by the buffer's line-ending convention. A literal CR in an
+/// LF buffer can sit directly before a newline, even at *every* newline.
+/// Keep the distinction without copying each draft again when looking it up.
+pub struct SearchDrafts {
+    plain: Map<str, str> = Map.new()
+    crlf: Map<str, str> = Map.new()
+}
+
+/// Add a draft once, at its unique path.
+pub fn SearchDrafts.add(mut d: SearchDrafts, path: str, move text: str, crlf: bool) {
+    if crlf { d.crlf.insert_str_view(path, move text) }
+    else { d.plain.insert_str_view(path, move text) }
+}
+
+/// Finds up to `limit` matches in the files that [[files]] lists, taking the text in `drafts` over
+/// what is on disk, and what `with` would make of each. Gives up soon after `stop` is set.
+pub fn search(
+    root: str,
+    git: bool,
+    matcher: Matcher,
+    with: Option<Replacement>,
+    drafts: SearchDrafts,
+    limit: u64,
+    stop: Stop,
+) -> Found needs { Machine, std.tasks.Tasks } fails { Fault } {
+    if stop.is_set() { return Found { files: [], more: false } }
+    let paths = files(root, git)?
+    if stop.is_set() || paths.is_empty() { return Found { files: Vec.new(), more: false } }
+    let cap = limit.saturating_add(1)
+    let next = std.sync.Atomic.new<u64>(0)
+    let count = std.sync.Atomic.new<u64>(0)
+    let workers = std.num.min(std.tasks.Tasks.width(), paths.len())
+    let shares = std.tasks.for_n_bounded(workers, workers) { _ =>
+        let found: Vec<FileHits> = Vec.new()
+        let scratch = matcher.scratch()
+        let bytes = std.bytes.Bytes.new()
+        while !stop.is_set() && count.load(.Relaxed) <= limit {
+            let at = next.fetch_add(1, .Relaxed)
+            if at >= paths.len() { break }
+            let path = paths[at]
+            let hits = if drafts.plain.get_view(path) is .Some(text) {
+                plain_hits(matcher, with, text, cap, mut scratch)
+            } else if drafts.crlf.get_view(path) is .Some(text) {
+                hits(matcher, with, text, cap, mut scratch)
+            } else {
+                if !read_head_first("$root/$path", stop, mut bytes) { continue }
+                // Take the buffer as text without copying the whole file again.
+                let text = std.bytes.Bytes.into_str(std.mem.replace(mut bytes, std.bytes.Bytes.new())) ?? continue
+                if stop.is_set() { break }
+                hits(matcher, with, text, cap, mut scratch)
+            }
+            if stop.is_set() { break }
+            if !hits.is_empty() {
+                count.fetch_add(hits.len(), .Relaxed)
+                found.push(FileHits { path: path.clone(), hits })
+            }
+        }
+        found
+    }
+    let files: Vec<FileHits> = Vec.new()
+    for share in move shares {
+        for file in move share { files.push(move file) }
+    }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let left = limit
+    for i in 0..files.len() {
+        files[i].hits.truncate(left)
+        left -= files[i].hits.len()
+    }
+    files.retain { f => !f.hits.is_empty() }
+    Found { files, more: count.load(.Relaxed) > limit }
+}
+
+/// Reads a regular file into `into`, unless it looks binary from its first bytes. Returns whether
+/// it did, or false if `stop` was set while reading.
+priv fn read_head_first(path: str, stop: Stop, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    into.clear()
+    let stat = std.sys.Fs.stat(path) ?? return false
+    if !(stat.kind is .File) { return false }
+    let fd = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    // Ask for one extra byte to notice EOF, including when the file grew
+    // after stat. Cap the size of a single read to bound cancellation latency.
+    loop {
+        if stop.is_set() { return false }
+        let first = into.is_empty()
+        let cap = if first { HEAD } else { READ_CHUNK }
+        let want = if into.len() <= stat.len { std.num.min(cap, stat.len - into.len() + 1) } else { HEAD }
+        let got = std.sys.Fs.read_at(fd, into.len(), want, mut into) ?? return false
+        if stop.is_set() { return false }
+        if first && std.bytes.find_byte_opt(into.view_of(), 0) is .Some(_) { return false }
+        if got < want { return true }
+    }
+}
+
+/// Up to `limit` matches in `text`, whose line breaks may be of either kind.
+priv fn hits(matcher: Matcher, with: Option<Replacement>, text: str, limit: u64, mut scratch: Scratch) -> Vec<Hit> {
+    // As the editor holds it, so that a search finds the same in a file as there.
+    if text.contains("\r\n") { return plain_hits(matcher, with, text.replace("\r\n", "\n"), limit, mut scratch) }
+    plain_hits(matcher, with, text, limit, mut scratch)
+}
+
+/// Where the last hit was, so several matches on one long line don't rescan its end each time.
+priv struct LineEnd {
+    line: u32,
+    end: u64,
+}
+
+priv fn plain_hits(matcher: Matcher, with: Option<Replacement>, text: str, limit: u64, mut scratch: Scratch) -> Vec<Hit> {
+    let out: Vec<Hit> = Vec.new()
+    let counter = Counter.new()
+    let end = LineEnd { line: 0, end: 0 }
+    if with is .Some(with) {
+        for swap in move matcher.replacements(text, with, limit, mut scratch) {
+            let Swap { at, new } = move swap
+            out.push(hit(text, at, .Some(move new), mut counter, mut end))
+        }
+    } else {
+        for found in matcher.find_with(text, limit, mut scratch) {
+            out.push(hit(text, found, .None, mut counter, mut end))
+        }
+    }
+    out
+}
+
+priv fn hit(text: str, found: Span, move new: Option<str>, mut counter: Counter, mut line_end: LineEnd) -> Hit {
+    let place = counter.of(text, found.start)
+    let start = found.start - place.byte
+    if place.line != line_end.line {
+        line_end.line = place.line
+        let rest: view str = text[found.start..]
+        line_end.end = if std.bytes.find_byte_opt(rest, 10) is .Some(i) { found.start + i } else { text.len }
+    }
+    let end = line_end.end
+    let range = Span { start: place.byte, end: std.num.min(found.end, end) - start }
+    let line: view str = text[start..end]
+    let (excerpt, mark) = excerpt(line, range)
+    Hit { line: place.line, range, excerpt, mark, new }
+}
+
+/// The part of `line` to show for a match at `range`, and where the match is in it.
+priv fn excerpt(line: view str, range: Span) -> (str, Span) {
+    let (before, length) = (16u64, 250u64)
+    let indent = line.len - std.text.trim_start_view(line).len
+    let from = std.num.min(indent, range.start)
+    let out = ""
+    if range.start - from > before {
+        from = char_floor(line, range.start - before)
+        out.push("\u{2026}")
+    }
+    let to = char_floor(line, std.num.min(from + length, line.len))
+    let shift = out.len
+    let mark = Span {
+        start: std.num.min(range.start, to) - from + shift,
+        end: std.num.min(range.end, to) - from + shift,
+    }
+    // Tabs would be drawn as wide as in the file.
+    let at = from
+    while at < to {
+        let next = std.bytes.find_byte(line, at, to, '\t')
+        out.push(line[at..next])
+        if next == to { break }
+        out.push(" ")
+        at = next + 1
+    }
+    (out, mark)
+}
+
+/// The start of the character that `at` is in.
+priv fn char_floor(text: view str, at: u64) -> u64 {
+    let start = at
+    while !text.is_char_boundary(start) { start -= 1 }
+    start
+}

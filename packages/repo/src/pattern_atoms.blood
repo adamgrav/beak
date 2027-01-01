@@ -1,0 +1,290 @@
+namespace repo
+
+/// The classes that have a name between `[:` and `:]`.
+priv const NAMED: [str; 14] = [
+    "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper",
+    "word", "xdigit",
+]
+
+/// Reads a backslash and what belongs to it. A letter is left to the caller to write.
+fn Reader.escape(mut r: Reader) -> Atom fails { Fault } {
+    r.at += 1
+    if r.ended() { fail Fault.new(CUT_ESCAPE) }
+    let c = r.here()
+    if is_digit(c) { fail Fault.new("backreferences are not supported") }
+    if c == 'x' || c == 'u' || c == 'U' { return r.hex(c)? }
+    if c == 'p' || c == 'P' {
+        r.property()?
+        return .Set
+    }
+    r.at += 1
+    if c == 'd' || c == 's' || c == 'w' || c == 'D' || c == 'S' || c == 'W' {
+        if !r.unicode && c < 97 { r.mean(BAD_BYTES) }
+        r.out.push("\\")
+        r.out.push_scalar(c)
+        return .Set
+    }
+    if c < 128 && !is_letter(c) && c != '<' && c != '>' { return .Letter { c, byte: false } }
+    let special: u32 = match c {
+        'a' => 7,
+        'f' => 12,
+        't' => 9,
+        'n' => 10,
+        'r' => 13,
+        'v' => 11,
+        _ => 0,
+    }
+    if special > 0 { return .Letter { c: special, byte: false } }
+    match c {
+        'A' => r.out.push("\\A"),
+        'z' => r.out.push("\\z"),
+        'B' => r.out.push("\\B"),
+        '<' => r.out.push("\\b{start}"),
+        '>' => r.out.push("\\b{end}"),
+        'b' => {
+            let kind = if r.here() == '{' { r.boundary()? } else { "" }
+            r.out.push("\\b")
+            r.out.push(kind)
+        },
+        _ => fail Fault.new("unrecognized escape sequence"),
+    }
+    .Place
+}
+
+/// The kind of a word boundary after `\b`, unless the brace begins a repetition.
+fn Reader.boundary(mut r: Reader) -> str fails { Fault } {
+    let start = r.at
+    if !r.next() {
+        fail Fault.new("found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace")
+    }
+    let kind = ""
+    while is_letter(r.here()) || r.here() == '-' {
+        kind.push_scalar(r.here())
+        r.next()
+    }
+    if kind.is_empty() {
+        r.at = start
+        return ""
+    }
+    if r.here() != '}' {
+        fail Fault.new("special word boundary assertion is either unclosed or contains an invalid character")
+    }
+    r.at += 1
+    if kind != "start" && kind != "end" && kind != "start-half" && kind != "end-half" {
+        fail Fault.new("unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half")
+    }
+    "{$kind}"
+}
+
+fn Reader.hex(mut r: Reader, kind: u32) -> Atom fails { Fault } {
+    if !r.next() { fail Fault.new(CUT_ESCAPE) }
+    let (value, digits) = (0u64, 0u32)
+    let brace = r.here() == '{'
+    if brace {
+        while r.next() && r.here() != '}' {
+            value = with_digit(value, r.here())?
+            digits += 1
+        }
+        if r.ended() { fail Fault.new(CUT_ESCAPE) }
+        if digits == 0 { fail Fault.new("hexadecimal literal empty") }
+    } else {
+        let wanted = match kind {
+            'x' => 2,
+            'u' => 4,
+            _ => 8,
+        }
+        while digits < wanted {
+            if digits > 0 && !r.next() { fail Fault.new(CUT_ESCAPE) }
+            value = with_digit(value, r.here())?
+            digits += 1
+        }
+    }
+    r.next()
+    if value > 0xffff_ffff || character(value.to_u32()) is .None {
+        fail Fault.new("hexadecimal literal is not a Unicode scalar value")
+    }
+    .Letter { c: value.to_u32(), byte: kind == 'x' && !brace }
+}
+
+/// Never grows past what a character can be by more than it takes to tell.
+priv fn with_digit(value: u64, c: u32) -> u64 fails { Fault } {
+    if !is_hex(c) { fail Fault.new("invalid hexadecimal digit") }
+    let digit = if is_digit(c) { c - 48 } else { (c | 32) - 87 }
+    std.num.min(value, 0xffff_ffff) * 16 + digit.to_u64()
+}
+
+/// Reads `\pL`, `\p{Greek}` or `\p{sc=Greek}`.
+fn Reader.property(mut r: Reader) fails { Fault } {
+    let negated = r.here() == 'P'
+    if !r.next() { fail Fault.new(CUT_ESCAPE) }
+    let name = ""
+    if r.here() == '{' {
+        while r.next() && r.here() != '}' { name.push_scalar(r.here()) }
+        if r.ended() { fail Fault.new(CUT_ESCAPE) }
+        r.at += 1
+    } else {
+        if r.here() == '\\' { fail Fault.new("invalid Unicode character class") }
+        name.push_scalar(r.here())
+        r.next()
+    }
+    if !r.unicode {
+        r.mean(NO_UNICODE)
+        return
+    }
+    let of = ""
+    for mark in ["!=", ":", "="] {
+        if (try std.text.split_once(name, mark)) is .Ok(parts) {
+            if mark == "!=" { negated = !negated }
+            of = parts.before
+            name = parts.after
+            break
+        }
+    }
+    let whole = if of.is_empty() { name } else { "$of=$name" }
+    if (try regex.parse_runtime("\\p{$whole}")) is .Err(_) {
+        r.mean(if has_values(of) { "Unicode property value not found" } else { "Unicode property not found" })
+        return
+    }
+    r.out.push(if negated { "\\P{" } else { "\\p{" })
+    r.out.push(whole)
+    r.out.push("}")
+}
+
+/// Whether this is a property that has values, so that it was the value that nobody knows.
+priv fn has_values(of: str) -> bool {
+    let name = std.text.ascii_lower_str(of).replace("_", "").replace("-", "").replace(" ", "")
+    let known = [
+        "gc", "generalcategory", "sc", "script", "scx", "scriptextensions", "age", "gcb", "graphemeclusterbreak",
+        "wb", "wordbreak", "sb", "sentencebreak",
+    ]
+    known.any { k => k == name }
+}
+
+/// An open class: the terms of its last operand, and how deep the operands before went.
+priv struct Class {
+    terms: u32,
+    tall: u32,
+    before: Option<u32>,
+    negated: bool,
+}
+
+fn Class.depth(c: Class) -> u32 {
+    let last = if c.terms > 1 { c.tall + 1 } else { c.tall }
+    if c.before is .Some(before) { std.num.max(before, last) + 1 } else { last }
+}
+
+/// Reads a class in brackets with those in it, and returns how deep they go.
+fn Reader.class(mut r: Reader) -> u32 fails { Fault } {
+    let open: Vec<Class> = Vec.new()
+    r.open_class(mut open)?
+    loop {
+        r.skip()
+        if r.ended() { fail Fault.new(CUT_CLASS) }
+        let last = open.len() - 1
+        let c = r.here()
+        if c == '[' {
+            if r.named() {
+                open[last].terms += 1
+            } else {
+                r.open_class(mut open)?
+            }
+        } else if c == ']' {
+            r.at += 1
+            r.out.push("]")
+            let Some(class) = open.try_pop() else { return 0 }
+            if class.negated && !r.unicode { r.mean(BAD_BYTES) }
+            let tall = class.depth() + 1
+            if last == 0 { return tall }
+            open[last - 1].terms += 1
+            open[last - 1].tall = std.num.max(open[last - 1].tall, tall)
+        } else if (c == '&' || c == '-' || c == '~') && r.ahead(1) == c {
+            r.at += 2
+            r.out.push_scalar(c)
+            r.out.push_scalar(c)
+            open[last].before = .Some(open[last].depth())
+            open[last].terms = 0
+            open[last].tall = 0
+        } else {
+            r.range()?
+            open[last].terms += 1
+        }
+    }
+}
+
+fn Reader.open_class(mut r: Reader, mut open: Vec<Class>) fails { Fault } {
+    let class = Class { terms: 0, tall: 0, before: .None, negated: false }
+    r.out.push("[")
+    if !r.next() { fail Fault.new(CUT_CLASS) }
+    if r.here() == '^' {
+        class.negated = true
+        r.out.push("^")
+        if !r.next() { fail Fault.new(CUT_CLASS) }
+    }
+    // Dashes and a bracket at the start stand for themselves.
+    while r.here() == '-' {
+        r.out.push("\\-")
+        class.terms += 1
+        if !r.next() { fail Fault.new(CUT_CLASS) }
+    }
+    if class.terms == 0 && r.here() == ']' {
+        r.out.push("\\]")
+        class.terms += 1
+        if !r.next() { fail Fault.new(CUT_CLASS) }
+    }
+    open.push(class)
+}
+
+/// Reads a class like `[:alpha:]`, if one with a known name comes next.
+fn Reader.named(mut r: Reader) -> bool {
+    if r.ahead(1) != ':' { return false }
+    let negated = r.ahead(2) == '^'
+    let at = if negated { 3 } else { 2 }
+    let name = ""
+    while is_letter(r.ahead(at)) {
+        name.push_scalar(r.ahead(at))
+        at += 1
+    }
+    if r.ahead(at) != ':' || r.ahead(at + 1) != ']' || !NAMED.any({ n => n == name }) { return false }
+    if negated && !r.unicode { r.mean(BAD_BYTES) }
+    r.out.push(if negated { "[:^" } else { "[:" })
+    r.out.push(name)
+    r.out.push(":]")
+    r.at += at + 2
+    true
+}
+
+/// Reads one term of a class: a letter, a set or a range.
+fn Reader.range(mut r: Reader) fails { Fault } {
+    let from = r.term()?
+    r.skip()
+    if r.ended() { fail Fault.new(CUT_CLASS) }
+    let ranges = r.here() == '-' && r.peek() != ']' && r.peek() != '-'
+    if !ranges {
+        match from {
+            .Letter { c, byte } => r.member(c, byte),
+            .Set => {},
+            .Place => fail Fault.new("invalid escape sequence found in character class"),
+        }
+        return
+    }
+    if !r.next() { fail Fault.new(CUT_CLASS) }
+    let to = r.term()?
+    let .Letter { c: low, byte: low_byte } = from else { fail Fault.new("invalid range boundary, must be a literal") }
+    let .Letter { c: high, byte: high_byte } = to else { fail Fault.new("invalid range boundary, must be a literal") }
+    if low > high { fail Fault.new("invalid character class range, the start must be <= the end") }
+    r.member(low, low_byte)
+    r.out.push("-")
+    r.member(high, high_byte)
+}
+
+fn Reader.term(mut r: Reader) -> Atom fails { Fault } {
+    if r.here() == '\\' { return r.escape()? }
+    let c = r.here()
+    r.at += 1
+    .Letter { c, byte: false }
+}
+
+fn Reader.member(mut r: Reader, c: u32, byte: bool) {
+    if !r.unicode && c > 127 { r.mean(if byte { BAD_BYTES } else { NO_UNICODE }) }
+    write_letter(mut r.out, c)
+}

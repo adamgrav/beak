@@ -1,0 +1,85 @@
+/// How long whole frames take with a large change. This says nothing unless the environment names a
+/// file for the numbers in `DIFF_SPEED`, and is only of use with `--release`.
+namespace diffview.tests
+
+fn time(mut out: str, name: str, many: u64, once: |u64| -> ()) needs { std.sys.Clock } {
+    let all: Vec<u64> = []
+    for i in 0..many {
+        let from = std.sys.Clock.now()
+        once(i)
+        all.push(std.sys.Clock.now() - from)
+    }
+    all.sort()
+    out.push("$name: median ${all[many / 2].to_f64() / 1e6} ms, slowest of twenty ${all[many * 19 / 20].to_f64() / 1e6} ms\n")
+}
+
+fn code_line(i: u64) -> str { "    let value_$i = compute(input[$i], \"some text\") + offset;" }
+
+/// A file of `many` lines, and the same with every `each`th line changed.
+fn big(many: u64, each: u64) -> (str, str) {
+    let old = ""
+    let new = ""
+    for i in 0..many {
+        let line = code_line(i)
+        old.push("$line\n")
+        if i % each == each / 2 { new.push("    let value_$i = compute(input[$i], \"other text\") - offset;\n") } else { new.push("$line\n") }
+    }
+    (old, new)
+}
+
+fn one(mut r: kit.Rig<Desk, Msg>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.run.with_window(1) { mut window => let _ = window.post_event(kind, mods, a, b) }
+    r.turn()
+}
+
+test "speed of frames" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let .Some(to) = std.sys.Env.var("DIFF_SPEED") else { return }
+        let out = ""
+        let (old, new) = big(100_000, 100)
+        time(mut out, "one file of 100,000 lines, 1,000 of them changed", 9) { _i => assert diffs.diff(.Some("a"), .Some("a"), old.clone(), new.clone()).hunks.len() == 1000 }
+        // Two hundred files with 106,000 changed lines.
+        let (a, b) = (big(530, 1), big(530, 2))
+        let files: Vec<diffs.FileDiff> = []
+        time(mut out, "200 files, 106,000 lines each side, half of them changed", 9) { _i =>
+            files = [file("folder/file_$i.rs", b.0, b.1) for i in 0..200u64]
+        }
+        let heap: u64 = 0
+        for f in files { heap += f.heap_bytes() }
+        out.push("they hold ${heap / 1024} KB, ${(b.0.len + b.1.len) * 200 / 1024} KB of it text\n")
+        assert a.1.len > 0
+        let r = desk(move files, 1440.0, 900.0, true)
+        r.s.tints = [kit.Tint { at: 4, len: 3, kind: .Keyword }, kit.Tint { at: 8, len: 7, kind: .Variable }, kit.Tint { at: 18, len: 7, kind: .Function }, kit.Tint { at: 35, len: 11, kind: .Text }]
+        r.s.d.looks = [diffview.Look { editable: true, blocks: .Unstaged, buttons: buttons(true, true) } for _ in 0..200u64]
+        refit(mut r)
+        for split in [true, false] {
+            let name = if split { "split" } else { "unified" }
+            r.s.d.set_split(r.s.files, !split)
+            time(mut out, "$name: all rows", 9) { i =>
+                r.s.d.rows.set_split(r.s.files, if i % 2 == 0 { split } else { !split })
+            }
+            r.s.d.set_split(r.s.files, split)
+            refit(mut r)
+            r.move_to(700.0, 450.0)
+            time(mut out, "$name: a frame, scrolling", 300) { _i => one(mut r, ui.engine.EV_SCROLL, 0x40_0000, 0, -37 * 16) }
+            time(mut out, "$name: a frame, the pointer moving", 100) { i => one(mut r, ui.engine.EV_MOVE, 0, 700 * 16, (100 + i.to_i32() * 7) * 16) }
+            assert r.s.d.scroll.y > 5000.0
+            let next: u32 = 0
+            time(mut out, "$name: folding a file, with its frame", 50) { _i =>
+                let _ = r.s.d.fold_file(r.s.files, next)
+                next += 1
+                r.run.invalidate_all()
+                r.turn()
+            }
+        }
+        r.close()
+        let r = desk([file("big.rs", old, new)], 1440.0, 900.0, true)
+        assert r.s.d.edit(r.s.files, 0, .Some(50_000))
+        refit(mut r)
+        r.click(1100.0, 450.0)
+        time(mut out, "a letter typed into the file of 100,000 lines, with its diff and frame", 30) { _i => one(mut r, ui.engine.EV_TEXT, 0, 0, 120) }
+        assert r.s.last() == .Changed { file: 0 }
+        r.close()
+        std.sys.Fs.write(to, std.bytes.of_str(out))?
+    }
+}

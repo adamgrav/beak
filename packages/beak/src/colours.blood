@@ -1,0 +1,217 @@
+/// The colours of an open file, read a little at a time so that typing never waits for them.
+namespace beak
+
+/// How much of a file is read in one step besides what shows, in bytes: a few milliseconds' worth.
+priv const SLICE: u64 = 131072
+/// How long until the next step, so that input comes first.
+priv const REST_NS: u64 = 1_000_000
+
+pub struct Colours {
+    session: Option<highlights.Session> = .None
+    /// Order of visits within the pane, for inactive lexer storage.
+    used: u64 = 0
+    /// Settled tints survive releasing an inactive lexer.
+    parked: bool = false
+    /// Estimate measured once, when this text becomes inactive.
+    inactive_bytes: Option<u64> = .None
+    /// The state of the text that the session knows.
+    rev: u64 = 0
+    /// The first line that shows, and what each from there on has.
+    first: u64 = 0
+    lines: Vec<Vec<kit.Tint>> = []
+    /// What they are of: the state of the text, where the showing ends and how much was read then.
+    of: Option<(u64, u64, u64)> = .None
+    /// The path whose language the session is for.
+    path: str = ""
+    named: Option<highlights.Lang> = .None
+    /// How many line tints were built, for tests.
+    built: u64 = 0
+}
+
+/// How a kind of code looks.
+pub fn look_of_kind(k: highlights.Kind) -> kit.Syntax {
+    match k {
+        .Plain => .Plain, .Keyword => .Keyword, .Text => .Text, .Number => .Number, .Comment => .Comment
+        .Type => .Type, .Function => .Function, .Property => .Property, .Punctuation => .Punctuation
+        .Inserted => .Inserted, .Deleted => .Deleted, .Parameter => .Parameter, .Heading => .Heading
+        .Link => .Link, .Operator => .Operator, .Regex => .Regex, .Attribute => .Attribute, .Variable => .Variable
+    }
+}
+
+/// Only scripts whose filename leaves the language open need to
+/// consult the first line again after a change.
+priv fn Buffer.language(b: Buffer) -> Option<highlights.Lang> {
+    let named = b.colours.named
+    if named is .Some(lang) && lang != highlights.AUTO { return named }
+    let first = b.edit.text.line(0)
+    if first.starts_with("#!") { highlights.Lang.of_file(b.path, first) } else { named }
+}
+
+priv fn Buffer.session_of(b: Buffer, lang: Option<highlights.Lang>) -> Option<highlights.Session> {
+    let .Some(kind) = lang else { return .None }
+    if kind == highlights.PLAIN { return .None }
+    let t = b.edit.text
+    .Some(highlights.Session.open(kind, t.len(), t.stretches()) { i => t.stretch(i) })
+}
+
+/// Brings the colours in step with the text, as far as shows, and reads on if there is more.
+pub fn Buffer.colour(mut b: Buffer) {
+    if b.shown is .Page { return }
+    let rev = b.edit.rev()
+    let returning = b.colours.parked && b.colours.rev == rev && b.colours.path == b.path
+    if returning && b.colours.of is .Some(old) {
+        let (first, end) = b.view.lines(b.edit)
+        if b.colours.first == first && old.1 == end && old.2 >= end { return }
+    }
+    let parked = b.colours.parked
+    b.colours.parked = false
+    b.colours.inactive_bytes = .None
+    let s = std.mem.take(mut b.colours.session)
+    let moved = b.colours.of is .Some(_) && b.colours.path != b.path
+    if moved || b.colours.of is .None { b.colours.named = highlights.Lang.of_file(b.path, "") }
+    let resolve = moved || parked || b.colours.of is .None || b.colours.rev != rev
+    let language: Option<highlights.Lang> = if resolve { b.language() } else { .None }
+    if moved || (resolve && s is .Some(known) && language != .Some(known.lang())) { s = .None }
+    let same = s is .Some(_) && b.colours.rev == rev && b.colours.of is .Some(_)
+    if s is .Some(_) && b.colours.rev != rev {
+        let .Some(known) = move s else { return }
+        let fits = false
+        if b.edit.since(b.colours.rev) is .Some(deltas) {
+            known.follow([highlights.Change { at: d.at, removed: d.removed, added: d.inserted } for d in deltas]) { from, to => b.edit.text.slice(from, to) }
+            fits = !known.is_lost()
+        }
+        s = if fits { .Some(known) } else { .None }
+    }
+    let fresh = moved || parked || (s is .None && (b.colours.of is .None || b.colours.rev != rev))
+    if fresh { s = b.session_of(language) }
+    b.colours.rev = rev
+    if b.colours.path != b.path { b.colours.path = b.path.clone() }
+    let .Some(known) = move s else {
+        b.colours.lines.clear()
+        b.colours.first = 0
+        b.colours.of = .Some((rev, 0, 0))
+        return
+    }
+    let (first, end) = b.view.lines(b.edit)
+    known.match_rows(b.edit.text.lines())
+    if known.is_pending() { let _ = known.step(known.lexer_line(end), std.u64.MAX, SLICE) }
+    if known.is_lost() {
+        b.colours.lines.clear()
+        b.colours.first = first
+        b.colours.of = .Some((rev, 0, 0))
+        b.colours.session = .Some(known)
+        return
+    }
+    let read = known.read_rows()
+    let old_first = b.colours.first
+    let old_len = b.colours.lines.len()
+    let prev_read: u64 = match b.colours.of { .Some(seen) => seen.2, .None => 0 }
+    // An unchanged viewport can overlap the last one while the newly
+    // created session is still catching up with a deep scroll position.
+    let keep = returning || same && read >= prev_read
+    let same_lines = keep && old_first == first && old_len == end - first
+    // A line that was read before is settled until the text changes. One that is still unread
+    // keeps the tints it had; only those that became read need building again.
+    let bad_from = std.num.max(prev_read, first)
+    let bad_to = std.num.min(read, end)
+    if !(same_lines && bad_from >= bad_to) {
+        let out: Vec<Vec<kit.Tint>> = Vec.with_capacity(end - first)
+        let spans: Vec<highlights.Span> = []
+        for i in first..end {
+            let reuse = keep && i >= old_first && i - old_first < old_len && (i < prev_read || i >= read)
+            if reuse {
+                out.push(std.mem.take(mut b.colours.lines[i - old_first]))
+            } else {
+                spans.clear()
+                known.row_spans(i, mut spans)
+                out.push([kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans])
+                b.colours.built += 1
+            }
+        }
+        b.colours.lines = out
+    }
+    b.colours.first = first
+    b.colours.of = .Some((rev, end, read))
+    b.colours.session = .Some(known)
+}
+
+/// The colours of a line that shows.
+pub fn Buffer.tints_of(b: Buffer, line: u64) -> [kit.Tint] {
+    let c = b.colours
+    if line < c.first || line - c.first >= c.lines.len() { return b.no_tints.view_of() }
+    c.lines[line - c.first].view_of()
+}
+
+pub fn Buffer.reads_on(b: Buffer) -> bool { b.colours.session is .Some(s) && s.is_pending() }
+
+/// Keep the current and most recent other lexer even if either file is
+/// large. Bound the total lexer storage for older tabs in this pane.
+priv const COLD_COLOURS: u64 = 16 * 1024 * 1024
+
+priv fn Pane.colour(mut p: Pane) {
+    if p.active >= p.open.len() { return }
+    let showing = (p.open[p.active].id, p.open.len())
+    // No tab scan on an edit, highlight continuation or scroll.
+    if p.last_coloured != .Some(showing) {
+        p.last_coloured = .Some(showing)
+        p.trim_colours()
+    }
+    p.open[p.active].colour()
+}
+
+fn Colours.park(mut c: Colours) {
+    // Limit the retained lines even on displays full of long, densely coloured code.
+    let count: u64 = 0
+    for line in c.lines {
+        count += line.cap()
+        if count > 4096 { break }
+    }
+    if count <= 4096 && c.of is .Some(last) && last.2 >= last.1 {
+        c.session = .None
+        c.parked = true
+    } else {
+        c = Colours {}
+    }
+}
+
+priv fn Pane.trim_colours(mut p: Pane) {
+    let order: Vec<(u64, u64, u64)> = []
+    let latest: u64 = 0
+    let total: u64 = 0
+    for i in 0..p.open.len() {
+        if i == p.active { continue }
+        let c = p.open[i].colours
+        if c.session is .Some(lexer) {
+            let bytes = c.inactive_bytes ?? lexer.memory()
+            latest = std.num.max(latest, c.used)
+            total = total.saturating_add(bytes)
+            order.push((c.used, i, bytes))
+            p.open[i].colours.inactive_bytes = .Some(bytes)
+        }
+    }
+    p.open[p.active].colours.used = latest.saturating_add(1)
+    if total <= COLD_COLOURS || order.len() < 2 { return }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    let left = COLD_COLOURS
+    for at in 1..order.len() {
+        let (_, i, bytes) = order[at]
+        if bytes <= left { left -= bytes } else {
+            // The edit, undo history, viewport and caret live on Buffer.
+            p.open[i].colours.park()
+        }
+    }
+}
+priv fn Pane.reads_on(p: Pane) -> bool { p.active < p.open.len() && p.open[p.active].reads_on() }
+
+/// Has the files that show coloured. To be called when it is known how much of them does.
+pub fn Window.colour(mut s: Window) {
+    if s.changes.facing is .Some(_) { s.changes.colour() }
+    s.pane.colour()
+    for p in mut s.beside { p.colour() }
+}
+
+/// When there is more of a file to be read for its colours.
+pub fn Window.colours_at(s: Window, now: u64) -> Option<u64> {
+    let more = s.changes.facing is .Some(_) && s.changes.reads_on() || s.pane.reads_on() || s.beside.any({ p => p.reads_on() })
+    if more { .Some(now + REST_NS) } else { .None }
+}

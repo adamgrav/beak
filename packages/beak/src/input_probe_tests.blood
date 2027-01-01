@@ -1,0 +1,245 @@
+namespace beak
+
+struct ProbeApp {
+    world: World
+    direct: bool = false
+    received: Vec<ui.InputEvent> = []
+}
+
+priv fn draw_probe(a: ProbeApp, mut v: ui.View<Msg>) {
+    if !a.direct && v.is_probe {
+        let s = a.world.app.windows[0]
+        v.scope("app", |move what: What| -> Msg { Msg { win: 1, act: .Did { what } } }, |mut v| { s.draw(mut v, true) })
+    } else { a.world.draw(1, mut v) }
+}
+
+priv fn listen(mut a: ProbeApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    assert msg.win == 1
+    let s = a.world.app.windows[0]
+    match msg.act {
+        .Did { what: .Field { on: .Start, e } } => a.received.push(e.clone())
+        .Did { what: .Text { side, e } } => {
+            assert side == s.pane.id && !s.in_diff()
+            a.received.push(e.clone())
+        }
+        .Did { what: .Diff { e: .Input { ev } } } => {
+            assert s.in_diff()
+            a.received.push(ev.clone())
+        }
+        _ => assert false
+    }
+    cmds
+}
+
+/// Replay the same events against a normal handler and the shortcut,
+/// letting the scene route them to the live target in both cases.
+priv fn check_editor_probes(move s: Window, on: Place) {
+    s.fit()
+    let id = s.element(on)
+    let a = ProbeApp { world: World { app: App.new(1) } }
+    a.world.app.windows.push(move s)
+    let expected: Vec<ui.InputEvent> = []
+    for direct in [false, true] {
+        a.direct = direct
+        a.received.clear()
+        let w = ui.Scene.open<Msg>(512u64, 1440.0, 900.0)
+        let shell = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(a, mut shell, ui.OutlineText {}, draw_probe)
+        let .Some(box) = w.rect_of(id) else { assert false; return }
+        let (x, y) = (box.x + 123.0, box.y + 105.0)
+        w.input_with(mut a, .Wheel { x, y, dx: 0.5, dy: 17.0, precise: true }, draw_probe, listen)
+        assert box.w > 123.0 && box.h > 105.0
+        assert !a.received.is_empty()
+        assert (w.last_probe_nodes == 0) == direct
+        w.input_with(mut a, .Move { x, y }, draw_probe, listen)
+        w.input_with(mut a, .Down { x, y }, draw_probe, listen)
+        w.input_with(mut a, .Up { x, y }, draw_probe, listen)
+        w.input_with(mut a, .Key { key: .Tab }, draw_probe, listen)
+        w.input_with(mut a, .Preedit { text: "世界", cursor_start: 3, cursor_end: 3 }, draw_probe, listen)
+        w.input_with(mut a, .Commit { text: "café 🎶", composed: true }, draw_probe, listen)
+        w.input_with(mut a, .Commit { text: "j" }, draw_probe, listen)
+        if direct {
+            assert a.received.len() == expected.len()
+            for i in 0..expected.len() { assert a.received[i] == expected[i] }
+        } else { expected = a.received.clone() }
+    }
+}
+
+test "editor input probes and registered handlers give the same replies" {
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+    s.pane.open.push(Buffer.new(1, "code.rs", std.text.repeat("let x = 1;\n", 120), .None, false))
+    check_editor_probes(move s, .Editor)
+    let p = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 7 } }
+    p.pane.open.push(Buffer.new(1, "a.md", std.text.repeat("# A page\n\n- [ ] task\n\n", 120), .None, false))
+    check_editor_probes(move p, .Editor)
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let c = repo.Change { path: "a", status: .Modified, old: std.text.repeat("before\n", 120), new: std.text.repeat("after\n", 120), print: 1 }
+        let d = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "fixture", git: true },
+            changes: Changes { tab: .Some(DiffTab.all(.None)) } }
+        d.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: [c.clone()] }
+        d.changes.read([diff_of(c, c.new)])
+        d.fill_diff()
+        d.changes.facing = .Some(1)
+        d.pane.open.push(Buffer.diff_tab(1, DiffTab.all(.None), false))
+        check_editor_probes(move d, .Diff)
+    }
+}
+
+test "a restored editor receives the first commit without a click" {
+    let a = ProbeApp { world: World { app: App.new(1) }, direct: true }
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+    s.pane.open.push(Buffer.new(1, "code.rs", "let value = 42;", .None, false))
+    s.pane.focus()
+    s.fit()
+    let id = s.element(.Editor)
+    let session = ui.Session.open<Msg>(512u64, 1440.0, 900.0)
+    s.focus_opened(mut session)
+    a.world.app.windows.push(move s)
+    let shell = ui.FakeShell {}
+    session.scene.prefer(.Instant)
+    let _ = session.scene.step_with(a, mut shell, ui.OutlineText {}, draw_probe)
+    assert session.scene.rect_of(id) is .Some(_)
+    assert session.scene.focused() == id
+    session.scene.input_with(mut a, .Commit { text: "é", composed: true }, draw_probe, listen)
+    assert a.received.any({ e => e.kind is .Text { text } && text == "é" })
+}
+
+test "a restored editor receives no input behind a question or on an unread page" {
+    for question in [false, true] {
+        let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+        if question {
+            s.pane.open.push(Buffer.new(1, "code.rs", "let value = 42;", .None, false))
+            s.notice("Restore", "File changed on disk")
+        } else {
+            s.pane.open.push(Buffer.new(1, "guide.md", "# Reading", .None, false))
+        }
+        s.pane.focus()
+        assert s.pane.open[0].focused == question
+        s.fit()
+        let session = ui.Session.open<Msg>(512u64, 1440.0, 900.0)
+        s.focus_opened(mut session)
+        let a = ProbeApp { world: World { app: App.new(1) }, direct: true }
+        a.world.app.windows.push(move s)
+        let shell = ui.FakeShell {}
+        session.scene.prefer(.Instant)
+        let _ = session.scene.step_with(a, mut shell, ui.OutlineText {}, draw_probe)
+        assert session.scene.focused().is_none()
+    }
+}
+
+priv fn pointer_or_preedit(mut b: Buffer, e: ui.InputEvent) {
+    let _ = b.view.handle(mut b.edit, e)
+}
+
+test "only a settled code viewport can share its next wheel refresh" {
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+    s.pane.open.push(Buffer.new(1, "code.rs", std.text.repeat("let value = 42;\n", 120), .None, false))
+    s.pane.focus()
+    s.fit()
+    let wheel = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: 20.0, precise: true },
+        x: 100.0, y: 80.0, time_ns: 600, rect: ui.Rect.new(0.0, 0.0, 600.0, 400.0), mods: ui.Mods {} }
+    let hover = ui.InputEvent { kind: .Move, ..wheel }
+    assert !s.scrolls_text_only(8, wheel)
+    pointer_or_preedit(mut s.pane.open[0], hover)
+    assert !s.scrolls_text_only(8, hover)
+    assert !s.scrolls_text_only(9, wheel)
+    assert s.scrolls_text_only(8, wheel)
+    s.find.open = true
+    assert !s.scrolls_text_only(8, wheel)
+    s.find.open = false
+    s.beside.push(Pane { id: 9 })
+    assert !s.scrolls_text_only(8, wheel)
+    s.beside.clear()
+    pointer_or_preedit(mut s.pane.open[0], ui.InputEvent { kind: .Composing { text: "水", caret: 3 }, ..wheel })
+    assert !s.scrolls_text_only(8, wheel)
+    s.pane.open[0].view.end_composing()
+    assert s.scrolls_text_only(8, wheel)
+    s.notice("Restore", "File changed on disk")
+    assert !s.scrolls_text_only(8, wheel)
+}
+
+priv fn same_wheel() -> ui.InputEvent {
+    ui.InputEvent { kind: .Wheel { dx: 0.0, dy: 28.0, precise: true },
+        x: 183.0, y: 145.0, time_ns: 600, rect: ui.Rect.new(0.0, 0.0, 600.0, 400.0), mods: ui.Mods {} }
+}
+
+test "a settled Markdown page can share wheel work until it needs a fresh layout or a preedit" {
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+    s.pane.open.push(Buffer.new(1, "a.md", std.text.repeat("# A page\n\n- [ ] task\n\nWords.\n\n", 120), .None, false))
+    let wheel = same_wheel()
+    let hover = ui.InputEvent { kind: .Move, ..wheel }
+    assert !s.scrolls_text_only(8, wheel)
+    s.pane.focus()
+    s.fit()
+    let _ = s.pane.open[0].page_event(mut s.shelf, hover)
+    assert !s.scrolls_text_only(8, hover)
+    assert !s.scrolls_text_only(9, wheel)
+    assert s.scrolls_text_only(8, wheel)
+    let top = s.pane.open[0].page.page.scroll.y
+    let _ = s.pane.open[0].page_event(mut s.shelf, wheel)
+    assert s.pane.open[0].page.page.scroll.y > top
+    let _ = s.pane.open[0].page_event(mut s.shelf, hover)
+    // A nonempty page starts in reading mode. Only a focused
+    // owner can receive marked text from the host.
+    let _ = s.pane.open[0].page_event(mut s.shelf, ui.InputEvent { kind: .Focus, ..wheel })
+    let composing = ui.InputEvent { kind: .Composing { text: "水", caret: 3 }, ..wheel }
+    let _ = s.pane.open[0].page_event(mut s.shelf, composing)
+    assert s.pane.open[0].page.is_composing()
+    assert !s.scrolls_text_only(8, wheel)
+    s.pane.open[0].page.stop_editing()
+    let _ = s.pane.open[0].page_event(mut s.shelf, hover)
+    assert s.scrolls_text_only(8, wheel)
+    s.pane.open[0].edit.typed("new title", true)
+    assert !s.scrolls_text_only(8, wheel)
+}
+
+test "only the diff itself may reuse the wheel target, never a note, a page or an inline edit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let c = repo.Change { path: "a", status: .Modified, old: std.text.repeat("before\n", 120), new: std.text.repeat("after\n", 120), print: 1 }
+        let s = look_diff_window([c.clone()], DiffTab.all(.None))
+        s.pane.open.push(Buffer.diff_tab(1, DiffTab.all(.None), false))
+        s.fit()
+        let wheel = same_wheel()
+        let hover = ui.InputEvent { kind: .Move, ..wheel }
+        assert !s.scrolls_diff_only(wheel)
+        let _ = s.changes.d.handle(s.changes.files, .Input { ev: hover.clone() })
+        assert !s.scrolls_diff_only(hover)
+        assert s.scrolls_diff_only(wheel)
+        let top = s.changes.d.scroll.y
+        let _ = s.changes.d.handle(s.changes.files, .Input { ev: wheel.clone() })
+        assert s.changes.d.scroll.y > top
+        assert s.scrolls_diff_only(wheel)
+        s.review.notes.push(index_note(1, "a", 1, "note"))
+        assert !s.scrolls_diff_only(wheel)
+        s.review.notes.clear()
+        s.review.draft = .Some(Drafted.new(index_note(2, "a", 1, ""), "start"))
+        assert !s.scrolls_diff_only(wheel)
+        s.review.draft = .None
+        s.changes.leaves.push(Leaf { key: "a" })
+        assert !s.scrolls_diff_only(wheel)
+        s.changes.leaves.clear()
+        assert s.scrolls_diff_only(wheel)
+        assert s.changes.d.edit(s.changes.files, 0)
+        let _ = s.changes.d.handle(s.changes.files, .Input { ev: hover })
+        assert !s.scrolls_diff_only(wheel)
+    }
+}
+
+test "the Start field receives the first commit before the first focus notification" {
+    let a = ProbeApp { world: World { app: App.new(1) }, direct: true }
+    let s = Window { key: 1, kin: Kin {}, edits: Edits {}, pane: Pane { id: 8 } }
+    s.fit()
+    assert s.is_blank()
+    let id = s.element(.Start)
+    let session = ui.Session.open<Msg>(512u64, 1440.0, 900.0)
+    s.focus_opened(mut session)
+    a.world.app.windows.push(move s)
+    let shell = ui.FakeShell {}
+    session.scene.prefer(.Instant)
+    let _ = session.scene.step_with(a, mut shell, ui.OutlineText {}, draw_probe)
+    assert session.scene.rect_of(id) is .Some(_)
+    session.scene.input_with(mut a, .Commit { text: "é", composed: true }, draw_probe, listen)
+    assert a.received.any({ e => e.kind is .Text { text } && text == "é" })
+    assert session.scene.focused() == id
+}

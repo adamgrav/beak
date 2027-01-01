@@ -1,0 +1,151 @@
+/// Colours a piece of code in one go.
+///
+/// For code that doesn't change and is short, such as a line on its own or a fence in a page;
+/// `Session` is for a text that is edited, or that is too long to wait for.
+namespace highlights
+
+/// `len` bytes from `at` are a `token`.
+@derive(Copy, Eq)
+pub struct Span { pub at: u32, pub len: u32, pub token: Token }
+
+pub fn Span.from(s: Span) -> u64 { s.at.to_u64() }
+pub fn Span.to(s: Span) -> u64 { s.at.to_u64() + s.len.to_u64() }
+
+pub fn Span.of(from: u64, to: u64, token: Token) -> Span { Span { at: from.to_u32(), len: (to - from).to_u32(), token } }
+
+/// The lexers and their memory, which stays from one call to the next.
+pub struct Highlighter { priv memory: highlights.lexers.Memory }
+
+/// The memory kept for the next call: 2 MiB. One long text shouldn't take its room forever.
+const KEEP: u64 = 32 * 65536
+
+/// The room that the lexers want after the text.
+const SLACK: u64 = 96
+
+/// Text beyond this isn't worth waiting for in one go.
+const MOST_AT_ONCE: u64 = 128 * 1024
+
+/// The part of `text` to colour where it's done in one go: all of it, or as many whole lines as are
+/// in the first 128 KiB, without the last line's end. A `Session` has no such limit.
+pub fn coloured_part(text: str) -> view str {
+    if text.len() <= MOST_AT_ONCE { return text[..] }
+    let to = MOST_AT_ONCE
+    while to > 0 && text.byte(to - 1) != '\n' { to -= 1 }
+    text[..if to == 0 { 0 } else { to - 1 }]
+}
+
+/// What the lexers write: for each piece of code its end in UTF-16 units and its token, and
+/// `NEXT_LINE` for a token where the next line starts.
+const RECORDS: u8 = 3
+const NEXT_LINE: u32 = 0xffff_ffff
+
+pub fn Highlighter.new() -> Highlighter { Highlighter { memory: highlights.lexers.Memory.none() } }
+
+/// Gives the memory back until the next call.
+pub fn Highlighter.rest(mut h: Highlighter) { h.memory = highlights.lexers.Memory.none() }
+
+/// How much memory the lexers hold.
+pub fn Highlighter.size(h: Highlighter) -> u64 { h.memory.bytes.cap() }
+
+/// The spans of `text` in order, without line ends and without text that is nothing special.
+pub fn Highlighter.highlight(mut h: Highlighter, lang: Lang, text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    h.highlight_into(lang, text, mut out)
+    out
+}
+
+/// `highlight` into `out`, whose old spans go.
+pub fn Highlighter.highlight_into(mut h: Highlighter, lang: Lang, text: str, mut out: Vec<Span>) {
+    out.clear()
+    if lang == PLAIN || is_disabled(lang.id) || text.is_empty() { return }
+    if lang == AUTO {
+        highlights.auto.highlight_into(text, mut out)
+        return
+    }
+    if h.memory.bytes.is_empty() { h.memory = highlights.lexers.Memory.new() }
+    if !run(mut h.memory, lang, text, mut out) || h.memory.bytes.len() > KEEP { h.rest() }
+}
+
+/// False, with nothing in `out`, if the lexer went wrong and its memory isn't to be trusted.
+priv fn run(mut m: highlights.lexers.Memory, lang: Lang, text: str, mut out: Vec<Span>) -> bool {
+    let input = m.input_ptr().to_u64()
+    let end = input + text.len() + SLACK
+    m.grow_to((end + 65535) / 65536)
+    m.bytes.copy_from_slice(input, text, 0, text.len())
+    m.bytes[input + text.len()] = 0
+    m.bytes[0] = lang.id
+    m.bytes[1] = RECORDS
+    m.bytes.put_u32_le(2, text.len().to_u32())
+    m.highlight()
+    let from = std.bytes.load_u32_le(m.bytes, 6).to_u64()
+    let size = std.bytes.load_u32_le(m.bytes, 10).to_u64()
+    if m.failed() || from + size > m.bytes.len() { return false }
+    push_spans(m.bytes.view_of()[from..from + size], text, mut out)
+    true
+}
+
+/// Adds the spans that `records` say, turned from UTF-16 units into bytes of `text`.
+priv fn push_spans(records: [u8], text: str, mut out: Vec<Span>) {
+    out.reserve(records.len() / 8)
+    let units = Units { byte: 0, unit: 0 }
+    let ascii = text.is_ascii()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 8 <= records.len() {
+        let end = std.bytes.load_u32_le(records, at).to_u64()
+        let token = std.bytes.load_u32_le(records, at + 4)
+        at += 8
+        let to = std.num.max(from, if ascii { std.num.min(end, text.len()) } else { units.byte_at(text, end) })
+        if token != NEXT_LINE && token != 0 && token.to_u64() < TOKENS.len() {
+            push_between_line_ends(text, from, to, Token { index: token.to_u8() }, mut out)
+        }
+        from = to
+    }
+}
+
+/// Adds the text from `from` to `to`, a span for each line of it.
+priv fn push_between_line_ends(text: str, from: u64, to: u64, token: Token, mut out: Vec<Span>) {
+    let start = from
+    while start < to {
+        let end = start + find_line_end(text[start..to])
+        if end > start { out.push(Span.of(start, end, token)) }
+        start = end + 1
+    }
+}
+
+/// Where the first `\n` or `\r` is, or the length if there is none.
+pub fn find_line_end(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at + 16 <= bytes.len() {
+        let v = std.simd.u8x16.load(bytes, at)
+        let found = (v == std.simd.u8x16.splat('\n')) | (v == std.simd.u8x16.splat('\r'))
+        if found.any() { return at + found.bitmask().trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < bytes.len() {
+        if bytes[at] == '\n' || bytes[at] == '\r' { return at }
+        at += 1
+    }
+    at
+}
+
+/// Goes forward through a text, counting its bytes and its UTF-16 units.
+@derive(Copy)
+pub struct Units { pub byte: u64, pub unit: u64 }
+
+/// The byte where unit `unit` is, or the first one after the character that it is inside of.
+pub fn Units.byte_at(mut u: Units, bytes: [u8], unit: u64) -> u64 {
+    while u.unit < unit && u.byte < bytes.len() {
+        if u.unit + 16 <= unit && u.byte + 16 <= bytes.len() {
+            if !(std.simd.u8x16.load(bytes, u.byte) >= std.simd.u8x16.splat(128)).any() {
+                u.byte += 16
+                u.unit += 16
+                continue
+            }
+        }
+        let b = bytes[u.byte]
+        u.byte += if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        u.unit += if b < 0xf0 { 1 } else { 2 }
+    }
+    u.byte
+}

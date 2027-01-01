@@ -1,0 +1,286 @@
+/// The header above the changes: Amend, the operation and the remote controls.
+namespace beak
+
+priv struct HeaderProbe { s: Window, heard: str = "" }
+
+impl ui.App<What> for HeaderProbe {
+    fn draw(a: HeaderProbe, mut v: ui.View<What>) {
+        v.col("root", ui.Box { w: .Fixed(280.0), h: .Fixed(500.0), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)) }) }) { mut v =>
+            a.s.draw_source(mut v, false)
+        }
+    }
+    fn on(mut s: HeaderProbe, msg: What, mut _cmds: ui.Cmds<What>) {
+        match msg {
+            .Press { what } => match what {
+                .Source { what } => match what {
+                    .Fetch => s.heard = "fetch"
+                    .Pull => s.heard = "pull"
+                    .Push => s.heard = "push"
+                    .StopSync => s.heard = "stop"
+                    .Amend => s.heard = "amend"
+                    .KeepCommit => s.heard = "keep"
+                    _ => {}
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn header_window(mut tx: Tx) -> Window needs { Machine } {
+    let s = Window.load(1, .None, mut tx)
+    s.w = 1440.0
+    s.h = 500.0
+    s.sidebar = 300.0
+    s.edits.git = true
+    s.loading = false
+    s.log = [repo.Commit { id: "abc" }]
+    s.fit()
+    s
+}
+
+priv fn probe(move s: Window) -> kit.Rig<HeaderProbe, What> needs { ui.WindowHost, kit.Fonts } {
+    let (w, h) = (s.w, s.h)
+    let r: kit.Rig<HeaderProbe, What> = kit.Rig.open(HeaderProbe { s: move s }, w, h)
+    kit.load_icons(mut r.run)
+    r.turn()
+    r
+}
+
+priv fn redraw(mut r: kit.Rig<HeaderProbe, What>) needs { ui.WindowHost } {
+    r.run.invalidate_all()
+    r.turn()
+}
+
+priv fn click_at(mut r: kit.Rig<HeaderProbe, What>, path: str) needs { ui.WindowHost } {
+    let .Some(box) = r.rect(path) else { assert false; return }
+    r.click(box.x + box.w / 2.0, box.y + box.h / 2.0)
+}
+
+test "Amend obeys the operation and stays when one starts while amending" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let r = probe(header_window(mut tx))
+        assert r.rect("root/source/changes/message/amend") is .Some(_)
+        click_at(mut r, "root/source/changes/message/amend")
+        assert r.s.heard == "amend"
+
+        for doing in [repo.Doing.Merge, .Rebase, .CherryPick, .Revert] {
+            r.s.s.snapshot.doing = .Some(doing)
+            redraw(mut r)
+            assert r.rect("root/source/changes/message/amend") is .None
+        }
+
+        r.s.s.snapshot.doing = .None
+        r.s.s.source.amending = .Some(Amending { id: "abc", typed: "before" })
+        redraw(mut r)
+        assert r.rect("root/source/changes/message/amend") is .Some(_)
+        r.s.heard = ""
+        click_at(mut r, "root/source/changes/message/amend")
+        assert r.s.heard == "keep"
+
+        r.s.s.snapshot.doing = .Some(.Rebase)
+        redraw(mut r)
+        assert r.rect("root/source/changes/message/amend") is .Some(_)
+        r.close()
+    }
+}
+
+test "remote sync keeps Stop in the remote row with a two point gap" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let r = probe(header_window(mut tx))
+        r.s.s.snapshot.link = .Upstream { name: "origin", ahead: 1, behind: 1, gone: false }
+        for sync in [repo.Sync.Fetch, .Pull, .Push, .Publish { remote: "origin" }] {
+            r.s.s.syncing = .Some(sync.clone())
+            redraw(mut r)
+            let .Some(group) = r.rect("root/source/title/remote") else { assert false; r.close(); return }
+            let .Some(doing) = r.rect("root/source/title/remote/doing") else { assert false; r.close(); return }
+            let .Some(stop) = r.rect("root/source/title/remote/Stop") else { assert false; r.close(); return }
+            assert group.h == 20.0
+            assert stop.w == 20.0 && stop.h == 20.0
+            assert r.rect("root/source/title/doing") is .None
+            assert r.rect("root/source/title/Stop") is .None
+            assert (stop.x - (doing.x + doing.w) - 2.0).abs() < 0.01
+        }
+        r.close()
+    }
+}
+
+test "remote controls follow the link and Stop replaces them while syncing" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let r = probe(header_window(mut tx))
+        r.s.s.snapshot.branch = "main"
+        r.s.s.snapshot.link = .Upstream { name: "origin", ahead: 1, behind: 2, gone: false }
+        redraw(mut r)
+        assert r.rect("root/source/title/remote/Fetch origin") is .Some(_)
+        assert r.rect("root/source/title/remote/Pull from origin") is .Some(_)
+        assert r.rect("root/source/title/remote/Push to origin") is .Some(_)
+        r.s.heard = ""
+        click_at(mut r, "root/source/title/remote/Fetch origin")
+        assert r.s.heard == "fetch"
+        r.s.heard = ""
+        click_at(mut r, "root/source/title/remote/Pull from origin")
+        assert r.s.heard == "pull"
+        r.s.heard = ""
+        click_at(mut r, "root/source/title/remote/Push to origin")
+        assert r.s.heard == "push"
+
+        r.s.s.snapshot.link = .Upstream { name: "origin", ahead: 0, behind: 0, gone: true }
+        redraw(mut r)
+        assert r.rect("root/source/title/remote/Fetch origin") is .Some(_)
+        assert r.rect("root/source/title/remote/Pull from origin") is .None
+        assert r.rect("root/source/title/remote/Push to origin") is .Some(_)
+
+        r.s.s.snapshot.link = .Remote { name: "origin" }
+        redraw(mut r)
+        assert r.rect("root/source/title/remote/Fetch origin") is .Some(_)
+        assert r.rect("root/source/title/remote/Pull from origin") is .None
+        assert r.rect("root/source/title/remote/Publish main to origin") is .Some(_)
+
+        r.s.s.snapshot.link = .None
+        redraw(mut r)
+        assert r.rect("root/source/title/remote") is .None
+
+        r.s.s.snapshot.link = .Upstream { name: "origin", ahead: 1, behind: 1, gone: false }
+        r.s.s.syncing = .Some(.Fetch)
+        redraw(mut r)
+        assert r.rect("root/source/title/remote/Fetch origin") is .None
+        assert r.rect("root/source/title/remote/Pull from origin") is .None
+        assert r.rect("root/source/title/remote/Push to origin") is .None
+        let .Some(stop) = r.rect("root/source/title/remote/Stop") else { assert false; r.close(); return }
+        assert stop.w == 20.0 && stop.h == 20.0
+        r.s.heard = ""
+        click_at(mut r, "root/source/title/remote/Stop")
+        assert r.s.heard == "stop"
+        r.close()
+    }
+}
+
+priv fn amending(mut tx: Tx) -> Window needs { Machine } {
+    let s = header_window(mut tx)
+    s.source.message.set("amend me")
+    s.source.amending = .Some(Amending { id: "abc", typed: "before" })
+    s
+}
+
+test "failed amend keeps the field for an edited retry and restores the prior message" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let r = probe(amending(mut tx))
+        assert r.speak("root/source/changes/message/commit").contains("Change Message")
+        assert r.speak("root/source/changes/message/amend").contains("Keep the last commit as it is")
+
+        r.s.s.source_press(.Commit, mut tx)
+        assert r.s.s.source.committing && r.s.s.busy.any()
+        assert tx.wishes.any { w => w is .Run { op: .Amend { message, id } } && message == "amend me" && id == "abc" }
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Committing")
+
+        // A second press while Git works does not start another amend.
+        tx.wishes.clear()
+        r.s.s.source_press(.Commit, mut tx)
+        assert !tx.wishes.any { w => w is .Run { .. } }
+        assert r.s.s.source.amending is .Some(_)
+
+        // Git refuses the amend: the edit stays, and so does the commit being amended.
+        r.s.s.answered(.Done { op: .Amend { message: "amend me", id: "abc" }, failed: .Some("a hook said no") }, mut tx)
+        assert !r.s.s.source.committing && !r.s.s.busy.any()
+        assert r.s.s.source.amending is .Some(a) && a.id == "abc" && a.typed == "before" && r.s.s.source.message.text() == "amend me"
+        assert r.s.s.edits.ask is .Some(.Notice { title, message }) && title == "Couldn’t change the commit" && message == "a hook said no"
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Change Message")
+        assert r.speak("root/source/changes/message/amend").contains("Keep the last commit as it is")
+
+        // Dismiss the notice, edit the message and retry: still the same commit.
+        r.s.s.answer(.Fine, mut tx)
+        tx.wishes.clear()
+        r.s.s.source.message.set("amended again")
+        r.s.s.source_press(.Commit, mut tx)
+        assert r.s.s.source.committing && tx.wishes.any { w => w is .Run { op: .Amend { message, id } } && message == "amended again" && id == "abc" }
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Committing")
+
+        // Success clears amending and restores the draft that was there before it began.
+        r.s.s.answered(.Done { op: .Amend { message: "amended again", id: "abc" }, failed: .None }, mut tx)
+        assert !r.s.s.source.committing && !r.s.s.busy.any() && r.s.s.source.amending is .None
+        assert r.s.s.source.message.text() == "before" && r.s.s.source.typed() == "before"
+        redraw(mut r)
+        assert r.speak("root/source/changes/message/commit").contains("Commit All")
+        assert r.speak("root/source/changes/message/amend").contains("Amend the last commit")
+
+        // With nothing staged and no amend in progress, pressing commit starts no Git operation.
+        tx.wishes.clear()
+        r.s.s.source_press(.Commit, mut tx)
+        assert !tx.wishes.any { w => w is .Run { .. } } && r.s.s.source.amending is .None
+        r.close()
+    }
+}
+
+test "typing after an amend starts is kept for the next commit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = amending(mut tx)
+        s.source_press(.Commit, mut tx)
+        s.source.message.set("next message")
+        s.answered(.Done { op: .Amend { message: "amend me", id: "abc" }, failed: .None }, mut tx)
+        assert s.source.amending is .None && s.source.message.text() == "next message" && s.source.typed() == "next message"
+        tx.wishes.clear()
+        s.source_press(.Commit, mut tx)
+        assert !tx.wishes.any { w => w is .Run { .. } }
+    }
+}
+
+test "Keep restores the message typed before amending after a failure" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = amending(mut tx)
+        s.source_press(.Commit, mut tx)
+        s.answered(.Done { op: .Amend { message: "amend me", id: "abc" }, failed: .Some("no") }, mut tx)
+        assert s.source.amending is .Some(_) && s.source.message.text() == "amend me"
+        s.answer(.Fine, mut tx)
+        s.source_press(.KeepCommit, mut tx)
+        assert s.source.amending is .None && s.source.message.text() == "before"
+    }
+}
+
+test "only new visible operation and update statuses are announced" {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo", git: true } }
+    s.snapshot.doing = .Some(.Rebase)
+    s.source.conflicts = 2
+    s.screen = .Changes
+    assert s.next_announcement() is .None
+    s.key_window = true
+    assert s.next_announcement() == .Some("Rebase in progress. 2 files have conflicts.")
+    assert s.next_announcement() is .None
+    s.key_window = false
+    s.source.conflicts = 1
+    assert s.next_announcement() is .None
+    s.key_window = true
+    assert s.next_announcement() == .Some("Rebase in progress. 1 file has conflicts.")
+    s.sidebar_open = false
+    s.source.conflicts = 0
+    assert s.next_announcement() is .None
+    s.sidebar_open = true
+    s.pill.open = true
+    s.updates.phase = .Checking
+    assert s.next_announcement() == .Some("Rebase in progress. All conflicts are resolved. Looking for updates…")
+    s.updates.phase = .Loading(1)
+    assert s.next_announcement() == .Some("Downloading update")
+    for n in 2..101u64 {
+        s.updates.phase = .Loading(n)
+        assert s.next_announcement() is .None
+    }
+    s.pill.open = false
+    s.updates.phase = .Ready
+    s.screen = .Files
+    assert s.next_announcement() is .None
+    s.pill.open = true
+    assert s.next_announcement() == .Some("Update ready")
+    s.key_window = false
+    assert s.next_announcement() is .None
+    s.key_window = true
+    assert s.next_announcement() is .None
+}

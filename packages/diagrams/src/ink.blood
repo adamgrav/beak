@@ -1,0 +1,96 @@
+/// Lines, outlines and arrowheads made opaque before they are drawn.
+///
+/// Where a translucent line crosses another, or runs under its own arrowhead, both would show.
+/// So every such colour becomes the one it would show over the fills beneath it. Areas keep
+/// theirs.
+///
+/// The colours blend as sRGB values, as they do on the screen.
+namespace diagrams
+
+/// Makes every line opaque, and every fill in the colour of one, such as arrowheads.
+fn make_opaque(mut shapes: Vec<Shape>, surface: Color) {
+    let inks: Vec<Color> = []
+    for s in shapes {
+        if s.pen is .Some(_) && is_translucent(s.color) && !inks.contains(s.color) { inks.push(s.color) }
+    }
+    if inks.is_empty() { return }
+    let areas: Vec<Area> = []
+    for i in 0..shapes.len() {
+        if shapes[i].pen is .None && !inks.contains(shapes[i].color) { areas.push(Area { shape: i, box: bounds_of(shapes[i].points) }) }
+    }
+    let colors: Vec<Color> = Vec.with_capacity(shapes.len())
+    for i in 0..shapes.len() {
+        let s = shapes[i]
+        let at: Option<Pt> = .None
+        let own = false
+        if s.pen is .Some(p) {
+            if is_translucent(s.color) {
+                own = p.closed
+                at = .Some(if p.closed { middle_of(s.points) } else { halfway(s.points) })
+            }
+        } else if inks.contains(s.color) {
+            at = .Some(middle_of(s.points))
+        }
+        colors.push(match at {
+            .Some(p) => over_encoded(s.color, color_under(p, i, own, areas, shapes, surface))
+            .None => s.color
+        })
+    }
+    for i in 0..shapes.len() { shapes[i].color = colors[i] }
+}
+
+/// A fill that is no ink, and the box around it.
+@derive(Copy)
+priv struct Area { shape: u64, box: Rect }
+
+/// What shows at `p` before shape `at` is drawn. With `own`, the fill of its own outline does not count.
+priv fn color_under(p: Pt, at: u64, own: bool, areas: Vec<Area>, shapes: Vec<Shape>, surface: Color) -> Color {
+    let out = surface
+    for a in areas {
+        if a.shape >= at { break }
+        if !a.box.holds(p) || !inside(shapes[a.shape].points, p) { continue }
+        if own && shapes[a.shape].points == shapes[at].points { continue }
+        out = over_encoded(shapes[a.shape].color, out)
+    }
+    out
+}
+
+/// Clear ink stays clear.
+priv fn is_translucent(c: Color) -> bool { c.a > 0.0 && c.a < 1.0 }
+
+/// `top` over `bottom`, blended as sRGB values.
+fn over_encoded(top: Color, bottom: Color) -> Color {
+    let rest = bottom.a * (1.0 - top.a)
+    let a = top.a + rest
+    if a <= 0.000001 { return CLEAR }
+    Color {
+        r: blend(top.r, top.a, bottom.r, bottom.a, a)
+        g: blend(top.g, top.a, bottom.g, bottom.a, a)
+        b: blend(top.b, top.a, bottom.b, bottom.a, a)
+        a
+    }
+}
+
+priv fn blend(top: f32, top_a: f32, bottom: f32, bottom_a: f32, a: f32) -> f32 {
+    let v = (encode_srgb(unit_range(top)) * top_a + encode_srgb(unit_range(bottom)) * bottom_a * (1.0 - top_a)) / a
+    decode_srgb(unit_range(v))
+}
+
+priv fn bounds_of(points: Vec<Pt>) -> Rect {
+    let r = NOWHERE
+    for p in points { r.add(p, 0.0) }
+    r
+}
+
+priv fn middle_of(points: Vec<Pt>) -> Pt {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for p in points { x += p.x; y += p.y }
+    let n = points.len().to_f32().max(1.0)
+    pt(x / n, y / n)
+}
+
+/// The point in the middle of a line's list, or between the two that are.
+priv fn halfway(points: Vec<Pt>) -> Pt {
+    let i = points.len() / 2
+    if points.len() % 2 == 0 { lerp(points[i - 1], points[i], 0.5) } else { points[i] }
+}

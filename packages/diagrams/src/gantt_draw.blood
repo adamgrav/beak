@@ -1,0 +1,122 @@
+/// Draws Gantt charts.
+namespace diagrams
+
+/// Hues of sections: those of series without the reds, which stand for critical tasks.
+priv const SECTION_HUES: [f32; 8] = [255.0, 150.0, 70.0, 305.0, 195.0, 110.0, 280.0, 225.0]
+priv const CRITICAL: f32 = 25.0
+priv const BAR_H: f32 = 22.0
+priv const BAR_PITCH: f32 = 28.0
+
+/// Where times lie on the axis.
+@derive(Copy)
+priv struct Scale { lo: f64, hi: f64, x0: f32, x1: f32 }
+
+priv fn Scale.x(s: Scale, t: f64) -> f32 { s.x0 + ((t - s.lo) / (s.hi - s.lo)).to_f32() * (s.x1 - s.x0) }
+
+fn Gantt.draw(g: Gantt, look: Look) -> Option<Scene> needs { Type } {
+    let small = look.small()
+    let bold = small.bold()
+    let w = look.chart_room(120.0)
+    let marks: Vec<u64> = [i for i in 0..g.tasks.len() if g.tasks[i].tags.upright]
+    let rows: Vec<u64> = [i for i in 0..g.tasks.len() if !g.tasks[i].tags.upright]
+    let side = (w * 0.28).floor()
+    let titles = [set_within(s, bold, (side - 16.0).max(24.0)) for s in g.sections]
+    let left: f32 = 0.0
+    for r in rows { if g.tasks[r].section is .Some(s) { left = left.max(titles[s].size.w + 16.0) } }
+    left = left.min(side)
+
+    let (lo, hi) = (std.f64.MAX, std.f64.MIN)
+    for t in g.tasks { lo = lo.min(t.start); hi = hi.max(t.end) }
+    if hi - lo < 1.0 { hi = lo + DAY }
+    let scale = Scale { lo, hi, x0: left + 4.0, x1: w - 4.0 }
+    let mark_names = [set_text(g.tasks[i].name, small) for i in marks]
+    let top = if marks.is_empty() { 0.0 } else { highest(mark_names) + 6.0 }
+    let bottom = top + rows.len().to_f32() * BAR_PITCH + 4.0
+
+    let c = Canvas.new()
+    let from: u64 = 0
+    while from < rows.len() {
+        let section = g.tasks[rows[from]].section
+        let to = from
+        while to < rows.len() && g.tasks[rows[to]].section == section { to += 1 }
+        let y0 = top + from.to_f32() * BAR_PITCH
+        let y1 = top + to.to_f32() * BAR_PITCH + (if to == rows.len() { 4.0 } else { 0.0 })
+        if section is .Some(s) {
+            c.fill(box_outline(Rect { x0: 0.0, y0, x1: scale.x1, y1 }), look.strong(SECTION_HUES[s % 8]).alpha(0.07))
+            c.label(titles[s], pt(left / 2.0, (y0 + y1) / 2.0), bold, look.text, .Center)
+        }
+        from = to
+    }
+    let first = (lo / DAY).floor().to_i64()
+    let end = (hi / DAY).ceil().to_i64()
+    if !g.off.is_empty() && end - first <= 400 {
+        for d in first..end {
+            if !g.off.has(d) { continue }
+            let x0 = scale.x(d.to_f64() * DAY).max(scale.x0)
+            let x1 = scale.x((d + 1).to_f64() * DAY).min(scale.x1)
+            c.fill(box_outline(Rect { x0, y0: top, x1, y1: bottom }), look.text.alpha(0.05))
+        }
+    }
+    let step = g.step ?? fitting_step(scale, set_text(moment_text(lo, g.axis), small).size.w + 16.0)
+    let ticks = [Tick { x: scale.x(t), label: set_text(moment_text(t, g.axis), small) } for t in step.ticks(lo, hi, 200)]
+    c.axis(ticks, Rect { x0: scale.x0, y0: top, x1: scale.x1, y1: bottom }, small, look)
+
+    // The marks lie under the bars, so that their text stays whole.
+    for i in 0..marks.len() {
+        let t = g.tasks[marks[i]]
+        let x = scale.x(t.start)
+        let color = if t.tags.critical { look.strong(CRITICAL) } else { look.muted }
+        c.dashed([pt(x, top - 2.0), pt(x, bottom)], 1.25, color, 4.0, 3.0)
+        let wide = mark_names[i].size.w
+        c.label_at(mark_names[i], pt(clamp(x - wide / 2.0, 0.0, (scale.x1 - wide).max(0.0)), 0.0), small, color, .Start)
+    }
+    for r in 0..rows.len() { c.bar(g.tasks[rows[r]], top + r.to_f32() * BAR_PITCH + (BAR_PITCH - BAR_H) / 2.0 + 2.0, scale, look) }
+    c.finish(look.sound_fit())
+}
+
+/// The finest step whose labels, `least` wide, have room.
+priv fn fitting_step(s: Scale, least: f32) -> Step {
+    let span = s.hi - s.lo
+    for i in 0..STEPS.len() {
+        let len = STEPS[i].length()
+        if len / span * (s.x1 - s.x0).to_f64() >= least.to_f64() && span / len <= 40.0 { return STEPS[i] }
+    }
+    .Months(60)
+}
+
+/// Draws a task, with its name on it or beside it.
+priv fn Canvas.bar(mut c: Canvas, t: Task, y: f32, scale: Scale, look: Look) needs { Type } {
+    let small = look.small()
+    let h = if t.tags.critical { CRITICAL } else { SECTION_HUES[(t.section ?? 0) % 8] }
+    let fill = look.soft(h)
+    let border = look.strong(h)
+    let width: f32 = 1.0
+    if t.tags.active {
+        fill = mix(fill, look.surface, 0.55)
+        width = 1.5
+    }
+    if t.tags.done {
+        fill = over(look.text.alpha(0.12), look.surface)
+        if !t.tags.critical { border = look.node_border }
+    }
+    let name = set_text(t.name, small)
+    let wide = name.size.w
+    let a = scale.x(t.start)
+    let b = scale.x(t.end).max(a + 2.0)
+    let mid = y + BAR_H / 2.0
+    let label_y = mid - name.size.h / 2.0
+    if t.tags.milestone {
+        let r = BAR_H / 2.0
+        c.shape([pt(a, mid - r), pt(a + r, mid), pt(a, mid + r), pt(a - r, mid)], fill, border, width)
+        let x = if a + r + 6.0 + wide <= scale.x1 { a + r + 6.0 } else { (a - r - 6.0 - wide).max(0.0) }
+        c.label_at(name, pt(x, label_y), small, look.text, .Start)
+        return
+    }
+    c.shape(rounded(Rect { x0: a, y0: y, x1: b, y1: y + BAR_H }, 3.0), fill, border, width)
+    if wide + 12.0 <= b - a {
+        c.label_at(name, pt((a + b - wide) / 2.0, label_y), small, ink_on(fill), .Start)
+    } else {
+        let x = if b + 6.0 + wide <= scale.x1 { b + 6.0 } else { (a - 6.0 - wide).max(0.0) }
+        c.label_at(name, pt(x, label_y), small, look.text, .Start)
+    }
+}

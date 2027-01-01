@@ -1,0 +1,203 @@
+/// Review marks on the changes, and what they do to the page.
+namespace beak
+
+priv fn Window.toggle_reviewed_at(mut s: Window, file: u64, at: u64) -> Option<bool> {
+    if !s.can_review(file) { return .None }
+    let on = !s.is_reviewed(file)
+    let print = s.change(file)?.print
+    s.reviewed.set(print, on, at)
+    .Some(on)
+}
+
+priv fn Window.count_seen(s: Window) -> u64 {
+    let seen = 0u64
+    for i in 0..s.changes.keys.len() {
+        if s.change(i) is .Some(c) && s.reviewed.has(c) { seen += 1 }
+    }
+    seen
+}
+
+
+priv fn check_side(staged: bool, path: str) -> Side { Side { staged, path: path.clone() } }
+
+priv fn check_change(path: str, staged: bool, print: u64, old: str = "one\n", new: str = "two\n") -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, staged, old: old.clone(), new: new.clone(), print }
+}
+
+priv fn check_window(move changes: Vec<repo.Change>) -> Window {
+    let keys: Vec<Side> = []
+    for c in changes { keys.push(check_side(c.staged, c.path.clone())) }
+    let places: Vec<u64> = []
+    for i in 0..keys.len() { places.push(i) }
+    let s = Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: "/repo", git: true }
+        changes: Changes { keys, places }
+        reviewed: repo.Reviewed {}
+    }
+    s.snapshot = repo.Snapshot { root: "/repo", git: true, name: "repo", changes }
+    s
+}
+
+test "marks follow content across grouped staged and unstaged keys" {
+    let staged = check_change("a", true, 11, "base\n", "one\n")
+    let unstaged = check_change("a", false, 12, "one\n", "work\n")
+    let s = check_window([staged.clone(), unstaged.clone()].to_vec())
+    // Each file remembers which change in the snapshot it represents.
+    s.changes.places = [1, 0]
+    s.snapshot.changes = [unstaged.clone(), staged.clone()].to_vec()
+    assert s.can_review(0) && s.can_review(1)
+    assert s.toggle_reviewed_at(0, 100) == .Some(true)
+    assert s.is_reviewed(0) && !s.is_reviewed(1)
+    assert s.count_seen() == 1
+    // Changed content is not what was seen; the same content again is.
+    s.snapshot.changes = [unstaged.clone(), check_change("a", true, 13, "base\n", "other\n")].to_vec()
+    assert !s.is_reviewed(0) && s.count_seen() == 0
+    s.snapshot.changes = [unstaged.clone(), staged.clone()].to_vec()
+    assert s.is_reviewed(0) && s.count_seen() == 1
+
+    // Staged and unstaged with the same path and contents are the same change.
+    let same_staged = check_change("b", true, 21, "base\n", "same\n")
+    let same_unstaged = check_change("b", false, 21, "base\n", "same\n")
+    let t = check_window([same_staged.clone(), same_unstaged.clone()].to_vec())
+    assert t.toggle_reviewed_at(0, 100) == .Some(true)
+    assert t.is_reviewed(0) && t.is_reviewed(1) && t.count_seen() == 2
+}
+
+test "cannot mark unread, unknown or unsaved text" {
+    let ok = check_change("a", false, 31, "one\n", "two\n")
+    let unread = repo.Change { unread: .Some("it can’t be read"), ..ok.clone() }
+    let unknown = repo.Change { print: 0, ..ok.clone() }
+    let s = check_window([ok.clone(), unread.clone(), unknown.clone()].to_vec())
+    assert s.can_review(0)
+    assert !s.can_review(1) && !s.can_review(2) && !s.can_review(3)
+    assert s.toggle_reviewed_at(1, 10) is .None
+    assert s.toggle_reviewed_at(2, 10) is .None
+    assert s.toggle_reviewed_at(3, 10) is .None
+    assert !s.is_reviewed(1) && !s.is_reviewed(2) && s.count_seen() == 0
+
+    assert s.toggle_reviewed_at(0, 10) == .Some(true)
+    s.edits.opened("a", "two\n")
+    s.edits.changed("a", "draft\n")
+    assert !s.can_review(0) && !s.is_reviewed(0)
+    assert s.toggle_reviewed_at(0, 20) is .None
+    assert s.count_seen() == 1
+    s.edits.changed("a", "two\n")
+    assert s.can_review(0) && s.is_reviewed(0)
+
+    // A staged change is not in the working tree, so unsaved text at its path does not disable it.
+    let staged = check_change("a", true, 32, "base\n", "two\n")
+    let u = check_window([staged.clone()].to_vec())
+    u.edits.opened("a", "two\n")
+    u.edits.changed("a", "draft\n")
+    assert u.can_review(0) && u.toggle_reviewed_at(0, 10) == .Some(true) && u.is_reviewed(0)
+}
+
+test "steps to the next unmarked file and wraps" {
+    let s = check_window([
+        check_change("a", false, 1)
+        check_change("b", false, 2)
+        check_change("c", false, 3)
+    ].to_vec())
+    assert s.next_unreviewed(.None) == .Some(0)
+    assert s.next_unreviewed(.Some(0)) == .Some(1)
+    assert s.toggle_reviewed_at(0, 10) == .Some(true)
+    assert s.next_unreviewed(.Some(0)) == .Some(1)
+    assert s.toggle_reviewed_at(1, 11) == .Some(true)
+    assert s.next_unreviewed(.Some(1)) == .Some(2)
+    assert s.toggle_reviewed_at(2, 12) == .Some(true)
+    assert s.next_unreviewed(.Some(2)) is .None
+    assert s.toggle_reviewed_at(1, 13) == .Some(false)
+    assert s.next_unreviewed(.Some(2)) == .Some(1)
+}
+
+test "comparison changes use their shown keys and can be marked" {
+    let c = check_change("a", false, 41, "base\n", "work\n")
+    let s = check_window([check_change("a", false, 99, "other\n", "work\n")].to_vec())
+    s.changes.of = .Some("compared:main".clone())
+    s.changes.keys = [check_side(false, "a")].to_vec()
+    let branch = repo.Branch { name: "main".clone(), remote: .None, current: false, time: 0 }
+    s.commit = .Some(Shown {
+        about: repo.Commit { id: "compared:main".clone(), subject: "Compared with main".clone() }
+        against: .Some(branch.clone())
+        changes: [c.clone()].to_vec()
+        diffs: []
+    })
+    assert s.can_review(0)
+    assert s.toggle_reviewed_at(0, 10) == .Some(true)
+    assert s.is_reviewed(0) && s.count_seen() == 1
+    // A comparison is not the working tree, so unsaved text there does not hide its mark.
+    s.edits.opened("a", "work\n")
+    s.edits.changed("a", "draft\n")
+    assert s.is_reviewed(0)
+    // Changed content of the comparison loses the mark.
+    s.commit = .Some(Shown {
+        about: repo.Commit { id: "compared:main".clone(), subject: "Compared with main".clone() }
+        against: .Some(branch)
+        changes: [check_change("a", false, 42, "base\n", "next\n")].to_vec()
+        diffs: []
+    })
+    assert !s.is_reviewed(0) && s.count_seen() == 0
+}
+
+test "folds marked files and opens unmarked ones" {
+    let s = check_window([check_change("a", false, 51, "one\n", "two\n")].to_vec())
+    s.changes.files = [diffs.diff(.Some("a"), .Some("a"), "one\n", "two\n")]
+    s.changes.d.rows.show(s.changes.files, ["k"].to_vec())
+    assert !s.changes.d.rows.files[0].collapsed
+    assert s.toggle_reviewed_at(0, 10) == .Some(true)
+    s.fold_reviewed()
+    assert s.changes.d.rows.files[0].collapsed
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+    s.fold_reviewed()
+    assert !s.changes.d.rows.files[0].collapsed
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, true)
+    assert s.toggle_reviewed_at(0, 20) == .Some(false)
+    s.fold_reviewed()
+    assert !s.changes.d.rows.files[0].collapsed
+}
+
+test "keeps marks under the state folder" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/beak-reviewed-${std.sys.Process.pid()}"
+        let state = "$base/state"
+        let root = "$base/repo"
+        let _ = try std.sys.Fs.remove_tree(base)
+        let _ = try std.sys.Fs.make_dir_all(state)
+        let _ = try std.sys.Fs.make_dir_all(root)
+        let c = check_change("a", false, 61, "one\n", "two\n")
+        let tx = Tx {}
+        let s = check_window([c.clone()].to_vec())
+        s.edits.root = root.clone()
+        s.dirs.state = .Some(state.clone())
+        s.toggle_reviewed(0, mut tx)
+        assert s.is_reviewed(0)
+        let t = check_window([c.clone()].to_vec())
+        t.edits.root = root.clone()
+        t.dirs.state = .Some(state.clone())
+        assert !t.is_reviewed(0)
+        t.read_reviewed()
+        assert t.is_reviewed(0) && t.count_seen() == 1
+        // Taking the last mark away removes the state file.
+        t.toggle_reviewed(0, mut tx)
+        assert !t.is_reviewed(0)
+        let u = check_window([c.clone()].to_vec())
+        u.edits.root = root.clone()
+        u.dirs.state = .Some(state.clone())
+        u.read_reviewed()
+        assert !u.is_reviewed(0)
+        assert !std.sys.Fs.exists(repo.reviewed_file(state, root))?
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+test "oldest marks expire when a file is marked" {
+    let s = check_window([check_change("a", false, 1)].to_vec())
+    for i in 2u64..5002u64 { s.reviewed.set(i, true, i) }
+    assert s.reviewed.marks.len() == 5000 && s.reviewed.marks.contains(2)
+    assert s.toggle_reviewed_at(0, 10) == .Some(true)
+    assert s.reviewed.marks.len() == 5000 && s.is_reviewed(0)
+    assert !s.reviewed.marks.contains(2)
+}

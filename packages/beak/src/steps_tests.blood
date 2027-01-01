@@ -1,0 +1,41 @@
+namespace beak
+
+test "the header goes to the next unreviewed change, then wraps and does not fold the only file" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let root = folder("review-steps", ["a", "b", "c"])
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.dirs.state = .Some("$root/local")
+        let _ = try std.sys.Fs.make_dir_all("$root/local")
+        s.loading = false
+        s.edits.git = true
+        for path in ["a", "b", "c"] {
+            s.snapshot.changes.push(repo.Change { path: path.clone(), old: "before", new: "after", status: .Modified, print: 10 + s.snapshot.changes.len() })
+        }
+        s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+        s.list_changes()
+        s.fit()
+        s.open_diff(DiffTab.of(.None, Side { path: "b", staged: false }), false, mut tx)
+        assert s.one_file() && s.changes.places == [1] && s.whole
+        assert s.changes.d.walk.marks.len() == 1
+        assert s.changes.d.looks[0].buttons.any { b => b.caption == "File 2 of 3" }
+        let .Some(review) = s.changes.d.looks[0].buttons.find_index({ b => b.label == "Mark b as reviewed" }) else { assert false; return }
+        s.on_diff(.Press { on: .Button { file: 0, at: review.to_u32() } }, mut tx)
+        assert s.changes.places == [2] && s.reviewed.has(s.snapshot.changes[1])
+        s.toggle_reviewed(0, mut tx)
+        assert s.changes.places == [0] && s.reviewed.has(s.snapshot.changes[2])
+        s.toggle_reviewed(0, mut tx)
+        assert s.changes.places == [0] && s.is_reviewed(0)
+        s.open_all(mut tx)
+        assert !s.one_file() && s.changes.d.rows.files.all { f => f.collapsed }
+        s.show_diff(DiffTab.of(.None, Side { path: "c", staged: false }), true, mut tx)
+        assert s.is_reviewed(0) && !s.changes.d.rows.files[0].collapsed
+        s.on_diff(.Press { on: .Header { file: 0 } }, mut tx)
+        assert !s.changes.d.rows.files[0].collapsed
+        assert s.steps(419.0) is .None
+        assert s.steps(420.0) is .Some(a) && !a.wide
+        assert s.steps(560.0) is .Some(a) && a.wide && !a.captions
+        assert s.steps(860.0) is .Some(a) && a.captions
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

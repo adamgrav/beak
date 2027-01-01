@@ -1,0 +1,152 @@
+/// Draws XY charts.
+namespace diagrams
+
+priv const PLOT_H: f32 = 240.0
+
+/// The area of the plot, in which places are given along the categories and up the values.
+@derive(Copy)
+priv struct Plot { area: Rect, lying: bool, values: Extent }
+
+/// `u` pixels along the categories and `v`, from 0 to 1, up the values.
+priv fn Plot.at(p: Plot, u: f32, v: f32) -> Pt {
+    let r = p.area
+    if p.lying { pt(r.x0 + v * (r.x1 - r.x0), r.y0 + u) } else { pt(r.x0 + u, r.y1 - v * (r.y1 - r.y0)) }
+}
+
+/// How far up the axis a value lies, from 0 to 1.
+priv fn Plot.share(p: Plot, v: f64) -> f32 {
+    let span = p.values.hi - p.values.lo
+    if span > 0.0 { ((v - p.values.lo) / span).max(0.0).min(1.0).to_f32() } else { 0.0 }
+}
+
+priv fn Plot.length(p: Plot) -> f32 { if p.lying { p.area.height() } else { p.area.width() } }
+
+/// What stands below each of `n` categories.
+priv fn XyChart.categories(x: XyChart, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n {
+        if x.names.len() > 0 {
+            out.push(if i < x.names.len() { x.names[i].clone() } else { "" })
+        } else if x.x_range is .Some(r) {
+            out.push(plain_number(r.lo + (r.hi - r.lo) * i.to_f64() / (std.num.max(n, 2) - 1).to_f64()))
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+fn XyChart.draw(x: XyChart, look: Look) -> Option<Scene> needs { Type } {
+    let note = look.small()
+    let n: u64 = 0
+    for s in x.series { n = std.num.max(n, s.values.len()) }
+    let values = x.values()
+    let names = x.categories(n)
+    let c = Canvas.new()
+    let top = c.legend(x.series, look)
+    let value_title = set_text(x.y_title, note)
+    let name_title = set_text(x.x_title, note)
+    let ticks = [set_text(plain_number(t), note) for t in values.ticks]
+    let room = look.chart_room(120.0)
+
+    let labels: Vec<Text> = []
+    let area = Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    if x.lying {
+        for t in names { labels.push(set_within(t, note, 120.0)) }
+        let high = (highest(labels) + 10.0).max(26.0)
+        if name_title.text.len() > 0 {
+            c.label_at(name_title, pt(0.0, top), note, look.muted, .Start)
+            top += name_title.size.h + 6.0
+        }
+        let left = if widest(labels) > 0.0 { widest(labels) + 10.0 } else { 0.0 }
+        area = Rect { x0: left, y0: top, x1: room.max(left + 200.0), y1: top + high * n.to_f32() }
+    } else {
+        if value_title.text.len() > 0 {
+            c.label_at(value_title, pt(0.0, top), note, look.muted, .Start)
+            top += value_title.size.h + 8.0
+        }
+        let left = widest(ticks) + 10.0
+        area = Rect { x0: left, y0: top, x1: room.max(left + 200.0), y1: top + PLOT_H }
+        for t in names { labels.push(set_within(t, note, (area.width() / n.to_f32() - 4.0).max(24.0))) }
+    }
+    let plot = Plot { area, lying: x.lying, values: values.span }
+    let band = plot.length() / n.to_f32()
+
+    if x.lying {
+        c.axis([Tick { x: plot.at(0.0, plot.share(values.ticks[i])).x, label: ticks[i].clone() } for i in 0..ticks.len()], area, note, look)
+        if value_title.text.len() > 0 {
+            let y = area.y1 + highest(ticks) + 14.0 + value_title.size.h / 2.0
+            c.label(value_title, pt((area.x0 + area.x1) / 2.0, y), note, look.muted, .Center)
+        }
+    } else {
+        for i in 0..ticks.len() {
+            let y = plot.at(0.0, plot.share(values.ticks[i])).y
+            c.line([pt(area.x0, y), pt(area.x1, y)], 1.0, look.text.alpha(0.08))
+            c.label_at(ticks[i], pt(area.x0 - 8.0 - ticks[i].size.w, y - ticks[i].size.h / 2.0), note, look.muted, .End)
+        }
+    }
+    let base = plot.share(0.0)
+    c.line([plot.at(0.0, base), plot.at(plot.length(), base)], 1.0, look.surface_border)
+
+    for i in 0..labels.len() {
+        let t = labels[i]
+        let mid = (i.to_f32() + 0.5) * band
+        if x.lying {
+            c.label_at(t, pt(area.x0 - 10.0 - t.size.w, area.y0 + mid - t.size.h / 2.0), note, look.muted, .End)
+        } else {
+            c.label_at(t, pt(area.x0 + mid - t.size.w / 2.0, area.y1 + 6.0), note, look.muted, .Center)
+        }
+    }
+    if !x.lying && name_title.text.len() > 0 {
+        let y = area.y1 + highest(labels) + 14.0 + name_title.size.h / 2.0
+        c.label(name_title, pt((area.x0 + area.x1) / 2.0, y), note, look.muted, .Center)
+    }
+    c.series(x.series, plot, band, look)
+    c.finish(look.sound_fit())
+}
+
+/// Draws the names of the series with their colours, if any has one. Returns where the rest starts.
+priv fn Canvas.legend(mut c: Canvas, series: Vec<Series>, look: Look) -> f32 needs { Type } {
+    let named = false
+    for s in series { if s.name.len() > 0 { named = true } }
+    if !named { return 0.0 }
+    let note = look.small()
+    let x: f32 = 0.0
+    let high: f32 = 0.0
+    for i in 0..series.len() {
+        let t = set_text(series[i].name, note)
+        c.fill(ellipse(pt(x + 5.0, t.size.h / 2.0), 5.0, 5.0), look.solid(hue(i)))
+        c.label_at(t, pt(x + 14.0, 0.0), note, look.muted, .Start)
+        x += 14.0 + t.size.w + 16.0
+        high = high.max(t.size.h)
+    }
+    high + 12.0
+}
+
+/// Draws bars side by side within a category, then lines over them.
+priv fn Canvas.series(mut c: Canvas, series: Vec<Series>, plot: Plot, band: f32, look: Look) {
+    let base = plot.share(0.0)
+    let bars: u64 = 0
+    for s in series { if s.bars { bars += 1 } }
+    let group = band * 0.72
+    let each = group / std.num.max(bars, 1).to_f32()
+    let k: u64 = 0
+    for i in 0..series.len() {
+        if !series[i].bars { continue }
+        for b in 0..series[i].values.len() {
+            let u = b.to_f32() * band + (band - group) / 2.0 + k.to_f32() * each + each * 0.06
+            let p = plot.at(u, base)
+            let q = plot.at(u + each * 0.88, plot.share(series[i].values[b].to_f64()))
+            c.fill(box_outline(Rect { x0: p.x.min(q.x), y0: p.y.min(q.y), x1: p.x.max(q.x), y1: p.y.max(q.y) }), look.solid(hue(i)))
+        }
+        k += 1
+    }
+    for i in 0..series.len() {
+        if series[i].bars { continue }
+        let color = look.solid(hue(i))
+        let values = series[i].values
+        let points = [plot.at((b.to_f32() + 0.5) * band, plot.share(values[b].to_f64())) for b in 0..values.len()]
+        c.line(points.clone(), 2.0, color)
+        for p in points { c.shape(ellipse(p, 3.0, 3.0), color, look.surface, 1.0) }
+    }
+}

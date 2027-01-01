@@ -1,0 +1,104 @@
+namespace codegen
+
+priv fn vendored() -> Module needs { std.sys.Fs } fails { std.sys.IoError, Unsupported } {
+    Module.read(std.sys.Fs.read("../vendor/highlights.wasm")?)?
+}
+
+test "what is checked in is what the module translates to" {
+    let m = provide { std.sys.SystemFs } { vendored()? }
+    disable(mut m)?
+    let files = translate(m)?
+    assert files.len() > 5
+    for file in files {
+        let there = provide { std.sys.SystemFs } { std.sys.Fs.read("../src/lexers/${file.name}")? }
+        // The name is only there to show which one.
+        let same = if std.bytes.eq(there, file.text) { "" } else { file.name }
+        assert same == ""
+    }
+}
+
+test "a language that hangs can't come back under a new name" {
+    let m = provide { std.sys.SystemFs } { vendored()? }
+    let at = table_at(m)?
+    // The first name of three letters gets the number of rst.
+    let first = at + std.bytes.load_u16_le(m.bytes, at + 6).to_u64()
+    assert m.bytes[first] != 143
+    m.bytes[first] = 143
+    let refused = try { disable(mut m)?; false } catch { Unsupported { .. } => true }
+    assert refused
+}
+
+test "disabling takes the number away and leaves the name" {
+    let m = provide { std.sys.SystemFs } { vendored()? }
+    let before = m.bytes.clone()
+    disable(mut m)?
+    let changed = [i for i in 0..before.len() if before[i] != m.bytes[i]]
+    assert changed.len() == 6
+    for i in changed { assert m.bytes[i] == 0 }
+}
+
+test "something that isn't a module is refused" {
+    let refused = try { let _ = Module.read(b"\x00asm\x02\x00\x00\x00".to_vec())?; false } catch { Unsupported { .. } => true }
+    assert refused
+}
+
+test "numbers are read in their short form" {
+    let r = Reader { at: 0 }
+    let count = r.count(b"\xe5\x8e\x26")?
+    assert count == 624485
+    r.at = 0
+    let signed = r.signed(b"\xc0\xbb\x78")?
+    assert signed == -123456
+}
+
+test "what follows a jump isn't reached" {
+    let jump: Vec<Stmt> = [.Jump(1)]
+    assert !runs_on(jump)
+    assert runs_on([.Block { label: 1, body: [.Jump(1)] }])
+    assert !runs_on([.Block { label: 2, body: [.Jump(1)] }])
+    assert !runs_on([.If { cond: "c", then: [.Jump(1)], other: [.Return("")] }])
+    assert runs_on([.If { cond: "c", then: [.Jump(1)], other: [] }])
+}
+
+test "a jump to where control gets anyway needs nothing" {
+    let last: Vec<Stmt> = [.Line("a"), .If { cond: "c", then: [.Jump(1)], other: [.Line("b")] }]
+    assert !needs_jump(last, 1, true)
+    let early: Vec<Stmt> = [.If { cond: "c", then: [.Jump(1)], other: [] }, .Line("b")]
+    assert needs_jump(early, 1, true)
+}
+
+priv fn printed(move body: Vec<Stmt>) -> str {
+    let out = std.bytes.Bytes.new()
+    let f = Function { locals: [], params: 0, changes: [], body: move body, read: Set.new(), indirect: [], stack: [], frames: [], names: 0, labels: 9 }
+    print(f, Signature { params: [], result: .None }, 7, mut out)
+    out.to_str() ?? ""
+}
+
+test "leaving two loops at once goes by way of a variable" {
+    let inner: Stmt = .Loop { label: 2, body: [.If { cond: "c", then: [.Jump(1)], other: [] }, .Line("inner"), .If { cond: "d", then: [.Jump(2)], other: [] }] }
+    let text = printed([.Block { label: 1, body: [.Loop { label: 3, body: [move inner] }, .Line("skipped")] }, .Line("after")])
+    assert text.contains("= 1\n")
+    assert text.contains("== 1 {")
+    let after = text.rfind("after")?
+    let skipped = text.rfind("skipped")?
+    assert skipped < after
+}
+
+test "a block that nothing jumps out of early is no loop" {
+    let text = printed([.Block { label: 1, body: [.If { cond: "c", then: [.Line("a"), .Jump(1)], other: [.Line("b")] }] }])
+    assert !text.contains("loop")
+    assert !text.contains("break")
+}
+
+test "a value that nothing reads goes, unless a call gave it" {
+    let f = Function { locals: [.I32, .I32], params: 0, changes: [true, true], read: Set.new(), indirect: [], stack: [], frames: [], names: 0, labels: 9, body: [
+        .Let { name: "t1", ty: "u32", value: "m.ld8(l1, 4)" }
+        .Set { name: "l0", value: "t1 + 1" }
+        .Let { name: "t2", ty: "u32", value: "f9(mut m, l1)" }
+        .If { cond: "c", then: [.Set { name: "l1", value: "7" }], other: [] }
+    ] }
+    sweep(mut f)
+    assert f.body.len() == 2
+    assert f.read.contains("l1") && !f.read.contains("l0") && !f.read.contains("t1")
+    assert f.body[0] is .Line(_)
+}

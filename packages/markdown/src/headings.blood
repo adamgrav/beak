@@ -1,0 +1,137 @@
+/// The headings of a text, for its outline and for links that lead to them.
+namespace markdown
+
+pub struct Heading {
+    /// From 1 to 6.
+    pub level: u64
+    pub title: str
+    /// Where its line starts.
+    pub at: u64
+    /// The name that links to it use.
+    pub slug: str
+}
+
+/// The lines of a text one by one, without those of code between fences.
+@derive(Copy)
+struct Prose { next: u64 = 0, mark: u8 = 0, run: u64 = 0 }
+
+/// The next line, with its line break, or nothing at the end.
+fn Prose.line(mut p: Prose, text: str) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    while p.next < b.len {
+        let from = p.next
+        let to = std.num.min(std.text.find_byte_in(text, from, b.len, 10) + 1, b.len)
+        p.next = to
+        let i = from
+        while i < to && is_space(b[i]) { i += 1 }
+        let mark: u8 = if i < to && (b[i] == '`' || b[i] == '~') { b[i] } else { 0 }
+        let run = i
+        while mark != 0 && run < to && b[run] == mark { run += 1 }
+        let n = run - i
+        if p.mark != 0 {
+            if mark == p.mark && n >= p.run && text[run..to].trim_view().len == 0 { p.mark = 0 }
+        } else if n >= 3 && !(mark == '`' && text[run..to].contains("`")) {
+            p.mark = mark
+            p.run = n
+        } else {
+            return .Some((from, to))
+        }
+    }
+    .None
+}
+
+/// The name that a link to the heading `text` uses, as GitHub makes it.
+pub fn slug(text: str) -> str {
+    let s: view str = text.trim_view()
+    let out = ""
+    let i = 0u64
+    while i < s.len {
+        let c = std.text.decode_char(s, i)
+        i += c.len
+        if c.c == ']' && i < s.len && s.byte(i) == '(' {
+            // Where a link leads is no part of its text.
+            i = std.num.min(std.text.find_byte_in(s, i, s.len, ')') + 1, s.len)
+        } else if c.c == 32 {
+            out.push("-")
+        } else if c.c == '-' || c.c == '_' {
+            out.push_scalar(c.c)
+        } else if std.text.is_alphanumeric(c.c) {
+            out.push(std.text.lower(std.text.from_scalar(c.c)))
+        }
+    }
+    out
+}
+
+/// What `text` reads as without the marks for bold, code and links.
+fn plain(text: str) -> str {
+    let s: view str = text.trim_view()
+    let b: [u8] = s
+    let out = ""
+    let (i, code) = (0u64, false)
+    while i < b.len {
+        let n = std.text.scalar_len(b[i])
+        let link = i + 1 < b.len && b[i] == ']' && b[i + 1] == '('
+        if b[i] == '`' {
+            code = !code
+        } else if !code && b[i] == '\\' {
+            i += 1
+            if i >= b.len { break }
+            n = std.text.scalar_len(b[i])
+            out.push(s[i..i + n])
+        } else if !code && link {
+            i = std.text.find_byte_in(s, i, b.len, ')')
+        } else if !code && (b[i] == '[' || b[i] == ']' || b[i] == '*' || (b[i] == '!' && i + 1 < b.len && b[i + 1] == '[')) {
+        } else {
+            out.push(s[i..i + n])
+        }
+        i += n
+    }
+    out
+}
+
+/// The headings in `text`, in order.
+pub fn headings(text: str) -> Vec<Heading> {
+    let b: [u8] = text
+    let out: Vec<Heading> = []
+    let seen: Map<str, u64> = Map.new()
+    // What a file says about itself at its top is no text.
+    let p = Prose {}
+    if text.starts_with("---\n") && std.text.find_sub_in(text, 4, b.len, "\n---\n") is .Some(end) { p.next = end + 5 }
+    // The line before, if a line of dashes under it would make it a heading.
+    let last: Option<(u64, u64, u64)> = .None
+    while p.line(text) is .Some((at, end)) {
+        let (from, to) = (at, end)
+        while from < to && is_space(b[from]) { from += 1 }
+        while to > from && is_space(b[to - 1]) { to -= 1 }
+        // Further in, it is code.
+        let in_code = b[at] == 9 || text[at..end].starts_with("    ")
+        let level = 0u64
+        while from + level < to && b[from + level] == '#' { level += 1 }
+        if level >= 1 && level <= 6 && !in_code && (from + level == to || is_gap(b[from + level])) {
+            let tail = to
+            while tail > from + level && b[tail - 1] == '#' { tail -= 1 }
+            add_heading(mut out, mut seen, at, level, text[from + level..tail])
+            last = .None
+            continue
+        }
+        let under = if from == to { 0 } else if line_of(b, from, to, '=') { 1u64 } else if line_of(b, from, to, '-') { 2 } else { 0 }
+        if under > 0 && last is .Some((start, x, y)) { add_heading(mut out, mut seen, start, under, text[x..y]) }
+        // A line under a list, a quote or a table makes no heading.
+        let c: u8 = if from < to { b[from] } else { 0 }
+        let other = in_code || c == '>' || c == '|' || (to > from + 1 && b[from + 1] == 32 && (c == '-' || c == '*' || c == '+'))
+        last = if from < to && under == 0 && !other { .Some((at, from, to)) } else { .None }
+    }
+    out
+}
+
+priv fn line_of(b: [u8], from: u64, to: u64, mark: u8) -> bool {
+    for i in from..to { if b[i] != mark { return false } }
+    true
+}
+
+priv fn add_heading(mut out: Vec<Heading>, mut seen: Map<str, u64>, at: u64, level: u64, title: str) {
+    let name = slug(title)
+    let n = seen.lookup(name) ?? 0
+    let _ = seen.insert(name.clone(), n + 1)
+    out.push(Heading { level, title: plain(title), at, slug: if n == 0 { name } else { "$name-$n" } })
+}

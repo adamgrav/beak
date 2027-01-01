@@ -1,0 +1,110 @@
+/// Exercise changes of root and comparison with deterministic answers.
+namespace beak
+
+test "worktrees ask about drafts before switching and keep each message and tab set on return" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("work-home", ["common", "one"])
+        let other = folder("work-away", ["common", "two"])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home.clone()), mut tx)
+        s.open("common", .None, true, mut tx)
+        s.open("one", .None, true, mut tx)
+        s.source.message.set("first commit")
+        s.pane.open[1].edit.insert("mine")
+        s.typed(mut tx)
+        s.go_to_worktree(other, false, mut tx)
+        assert s.edits.root == home && s.edits.ask is .Some(.Unsaved { then: .Worktree { path }, .. }) && path == other
+        s.answer(.Cancel, mut tx)
+        assert s.edits.is_unsaved("one") && s.aside.is_empty()
+        s.go_to_worktree(other, false, mut tx)
+        s.answer(.Save, mut tx)
+        assert s.edits.root == other
+        assert s.aside.len() == 1 && s.aside[0].root == home && s.aside[0].message == "first commit"
+        assert s.source.typed().is_empty() && s.has("common") && !s.has("one")
+        s.open("two", .None, true, mut tx)
+        s.source.message.set("another commit")
+        s.go_to_worktree(home, false, mut tx)
+        assert s.edits.root == home && s.source.typed() == "first commit"
+        assert s.has("common") && s.has("one") && !s.has("two")
+        assert s.pane.open[1].edit.text.same("mineone")
+        assert s.aside.len() == 1 && s.aside[0].message == "another commit"
+        s.go_to_worktree(other, false, mut tx)
+        assert s.source.typed() == "another commit" && s.has("two")
+        let _ = try std.sys.Fs.remove_tree(home)
+        let _ = try std.sys.Fs.remove_tree(other)
+    }
+}
+
+test "an open worktree is raised instead of opening a second copy, and a missing one is reported" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("existing-worktree", [])
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        tx.peers.push(Peer { kin: Kin { id: 2 }, key: 42, root: root.clone() })
+        s.go_to_worktree(root, true, mut tx)
+        assert tx.wishes.any { w => w is .Tell { win: 42, note: .Open { path } } && path == root }
+        let _ = try std.sys.Fs.remove_tree(root)
+        s.go_to_worktree(root, false, mut tx)
+        assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Can’t open"
+    }
+}
+
+priv fn answer_compare(mut s: Window, name: str, text: str, mut tx: Tx) needs { Machine } {
+    let c = repo.Change { path: "x", status: .Modified, old: "before", new: text.clone() }
+    let one = Diff { file: diff_of(c, c.new) }
+    let branch = repo.Branch { name: name.clone(), remote: .None, current: false, time: 0 }
+    s.take_comparison(branch, repo.Compared { since: "since", changes: [c] }, [one], mut tx)
+}
+
+test "comparisons refresh their open tabs, ignore old answers and close without closing other tabs" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("compare-branch", ["x"])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open("x", .None, true, mut tx)
+        let base = repo.Branch { name: "main", remote: .None, current: false, time: 0 }
+        s.compare_with(base, mut tx)
+        answer_compare(mut s, "another", "stale", mut tx)
+        assert !s.in_diff() && s.compare_wish is .Some(.All)
+        answer_compare(mut s, "main", "current", mut tx)
+        assert s.in_diff() && s.changes.files[0].new.text == "current"
+        assert !s.has_blocks(0) && !s.is_live(0) && !s.pane.open[1].preview
+        s.show_diff(DiffTab.of(.Some("compared:main"), Side { staged: false, path: "x" }), true, mut tx)
+        assert s.one_file() && s.pane.open.len() == 3
+        answer_compare(mut s, "main", "again", mut tx)
+        assert s.one_file() && s.changes.files[0].new.text == "again"
+        s.compare_with(repo.Branch { name: "absent", remote: .None, current: false, time: 0 }, mut tx)
+        s.compare_failed("missing", mut tx)
+        assert s.compared_with is .Some(b) && b.name == "main" && s.in_diff()
+        s.close_comparison(mut tx)
+        s.face_diff()
+        assert s.pane.open.len() == 1 && s.has("x") && !s.in_diff() && s.comparison is .None
+        answer_compare(mut s, "main", "stale", mut tx)
+        assert s.comparison is .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "creating nested empty folders in Files keeps the folder selected" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("make-entries", [])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.run_command(.NewFolder, mut tx)
+        let .Some(n) = std.mem.take(mut s.naming) else { assert false; return }
+        assert n.folder
+        n.name.set("group/leaf")
+        s.naming = .Some(n)
+        s.end_naming(true, mut tx)
+        assert is_folder("$root/group/leaf")
+        assert s.is_dir("group/leaf")
+        assert s.explorer.used() is .Some(path) && path == "group/leaf"
+        assert (try make_directory(root, "", ".git")) is .Err(_)
+        assert (try make_directory(root, "", "group/leaf")) is .Err(_)
+        s.run_command(.CollapseFolders, mut tx)
+        assert s.naming is .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

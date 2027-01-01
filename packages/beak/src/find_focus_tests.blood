@@ -1,0 +1,98 @@
+/// Focus and caret blinking across the find bar, search, and the terminal.
+namespace beak
+
+priv fn focus_event(time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+priv fn key_event(key: ui.KeyIn, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+priv fn text_event(text: str, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Text { text: text.clone() }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+priv fn editing_window() -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "/repo" } }
+    s.pane.open.push(Buffer.new(1, "a.txt", "one two", .None, false))
+    s.pane.active = 0
+    s
+}
+
+test "cmd-f escape then typing returns the caret blink to the editor" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = editing_window()
+        let side = s.pane.id
+        s.on(.Run { what: .Find }, mut tx)
+        assert s.find.open
+        s.on(.Field { on: .Find, e: focus_event(0) }, mut tx)
+        assert s.find.wanted.field.page.focused
+        s.on(.Field { on: .Find, e: text_event("zz", 250_000_000) }, mut tx)
+        assert s.find.wanted.field.text() == "zz"
+
+        // Escape closes a find bar whose field is gone before a blur event can arrive.
+        s.on(.Field { on: .Find, e: key_event(.Escape, 250_000_000) }, mut tx)
+        assert !s.find.open && !s.find.wanted.field.page.focused && s.pane.open[0].focused
+        s.on(.Text { side, e: focus_event(250_000_000) }, mut tx)
+        s.on(.Text { side, e: text_event("X", 750_000_000) }, mut tx)
+        assert s.pane.open[0].text() == "Xone two"
+        if s.blink() is .Some(b) {
+            assert b.is_shown(750_000_000)
+        } else { assert false }
+    }
+}
+
+test "switching focus between find and search keeps the active blink and terminal clears it" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = editing_window()
+        s.on(.Run { what: .Find }, mut tx)
+        s.on(.Field { on: .Find, e: focus_event(0) }, mut tx)
+        assert s.find.wanted.field.page.focused
+
+        s.on(.Run { what: .Search }, mut tx)
+        assert s.screen is .Search && s.sidebar_open
+        // Only the newly focused field blinks, even without a blur event from the old one.
+        s.on(.Field { on: .Search, e: focus_event(250_000_000) }, mut tx)
+        assert !s.find.wanted.field.page.focused && s.search.wanted.field.page.focused
+        if s.blink() is .Some(b) {
+            assert b.is_shown(500_000_000)
+        } else { assert false }
+
+        s.on(.Run { what: .Find }, mut tx)
+        s.on(.Field { on: .Find, e: focus_event(1_000_000_000) }, mut tx)
+        assert s.find.wanted.field.page.focused && !s.search.wanted.field.page.focused
+        if s.blink() is .Some(b) {
+            assert b.is_shown(1_000_000_000)
+        } else { assert false }
+
+        s.on(.Terminal { e: .Screen { e: focus_event(1_250_000_000) } }, mut tx)
+        assert s.terminals.focused
+        assert s.blink() is .None
+    }
+}
+
+test "Escape in code closes a change preview, then extra carets, then leaves the editor" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = editing_window()
+        let side = s.pane.id
+        s.on(.Text { side, e: focus_event(1) }, mut tx)
+        s.pane.open[0].edit.set_carets(editor.Carets { all: [editor.Caret.at(0), editor.Caret.at(4)] })
+        s.peek = .Some(Peek { path: "a.txt", line: 0 })
+        s.on(.Text { side, e: key_event(.Escape, 2) }, mut tx)
+        assert s.peek is .None && s.pane.open[0].edit.has_more_carets()
+        s.on(.Text { side, e: key_event(.Escape, 3) }, mut tx)
+        assert !s.pane.open[0].edit.has_more_carets()
+        assert s.pane.open[0].focused && s.pane.open[0].view.focused
+        assert !tx.wishes.any { w => w is .Focus { on: .Nowhere } }
+        s.on(.Text { side, e: key_event(.Escape, 4) }, mut tx)
+        assert !s.pane.open[0].focused && !s.pane.open[0].view.focused
+        assert tx.wishes.any { w => w is .Focus { on: .Nowhere } }
+        s.on(.Text { side, e: focus_event(6) }, mut tx)
+        s.on(.Text { side, e: text_event("!", 7) }, mut tx)
+        assert s.pane.open[0].text().len == 8
+    }
+}

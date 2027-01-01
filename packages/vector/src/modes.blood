@@ -1,0 +1,84 @@
+/// The ways in which one picture is mixed with another.
+namespace vector
+
+/// `mix-blend-mode`, as far as each channel is mixed on its own.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion
+}
+
+fn blend_of(name: str) -> Blend {
+    let low = std.text.ascii_lower_str(name)
+    match low {
+        "multiply" => .Multiply
+        "screen" => .Screen
+        "overlay" => .Overlay
+        "darken" => .Darken
+        "lighten" => .Lighten
+        "color-dodge" => .ColorDodge
+        "color-burn" => .ColorBurn
+        "hard-light" => .HardLight
+        "soft-light" => .SoftLight
+        "difference" => .Difference
+        "exclusion" => .Exclusion
+        _ => .Normal
+    }
+}
+
+/// One channel of `top` on `below`, both without their alpha and as parts of 1.
+@inline
+priv fn mix(below: f32, top: f32, how: Blend) -> f32 {
+    match how {
+        .Normal => top
+        .Multiply => below * top
+        .Screen => below + top - below * top
+        .Overlay => hard(top, below)
+        .Darken => below.min(top)
+        .Lighten => below.max(top)
+        .ColorDodge => if below <= 0.0 { 0.0 } else if top >= 1.0 { 1.0 } else { (below / (1.0 - top)).min(1.0) }
+        .ColorBurn => if below >= 1.0 { 1.0 } else if top <= 0.0 { 0.0 } else { 1.0 - ((1.0 - below) / top).min(1.0) }
+        .HardLight => hard(below, top)
+        .SoftLight => soft(below, top)
+        .Difference => (below - top).abs()
+        .Exclusion => below + top - 2.0 * below * top
+    }
+}
+
+@inline
+priv fn hard(below: f32, top: f32) -> f32 {
+    if top <= 0.5 { return below * 2.0 * top }
+    let s = 2.0 * top - 1.0
+    below + s - below * s
+}
+
+priv fn soft(below: f32, top: f32) -> f32 {
+    if top <= 0.5 { return below - (1.0 - 2.0 * top) * below * (1.0 - below) }
+    let d = if below <= 0.25 { ((16.0 * below - 12.0) * below + 4.0) * below } else { std.f32.sqrt(below) }
+    below + (2.0 * top - 1.0) * (d - below)
+}
+
+/// Channel `at` of a pixel, 0 for red, as a part of 1.
+@inline(always)
+@overflow(wrap)
+fn channel(px: u32, at: u32) -> f32 { ((px >> (at * 8)) & 255).to_f32() * (1.0 / 255.0) }
+
+/// A part of 1 as a byte.
+@inline(always)
+fn byte_from(v: f32) -> u32 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_u32() }
+
+/// `top` over `below`, mixed where both are.
+@overflow(wrap)
+fn blend_pixel(below: u32, top: u32, how: Blend) -> u32 {
+    if how == .Normal { return over(below, top) }
+    let (a, b) = (channel(top, 3), channel(below, 3))
+    if top >> 24 == 0 { return below }
+    if below >> 24 == 0 { return top }
+    let alpha = a + b - a * b
+    let out = byte_from(alpha) << 24
+    for i in 0u32..3u32 {
+        let (t, u) = (channel(top, i), channel(below, i))
+        let m = mix((u / b).min(1.0), (t / a).min(1.0), how)
+        out |= byte_from(((1.0 - b) * t + (1.0 - a) * u + a * b * m).min(alpha)) << (i * 8)
+    }
+    out
+}

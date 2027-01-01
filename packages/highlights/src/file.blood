@@ -1,0 +1,95 @@
+/// Which language a file is in, from its name and from what it says of itself.
+namespace highlights
+
+/// The language of the file at `path`, which holds `text`, or none if nothing says.
+pub fn Lang.of_file(path: str, text: str) -> Option<Lang> {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    let name = std.text.ascii_lower_str(path[from..].clone())
+    let known = Lang.of_name(name)
+    if known is .None { known = Lang.for_path(path) }
+    // `AUTO` is a guess at any language: what the file says of itself is better.
+    if known is .Some(lang) { if lang != AUTO { return known } }
+    let said = Lang.of_first_line(text)
+    if said is .Some(_) { said } else { known }
+}
+
+/// Files that `Lang.for_path` has no language for, or another one. `name` is in lower case.
+priv fn Lang.of_name(name: str) -> Option<Lang> {
+    for f in NAMED { if f.0 == name { return Lang.from_name(f.1) } }
+    let ending: view str = name[after_last_dot(name)..]
+    if name == ".env" || name.starts_with(".env.") || ending == "env" && name.len() > 3 { return Lang.from_name("dotenv") }
+    if name.starts_with("dockerfile.") { return Lang.from_name("docker") }
+    if ending.len() < name.len() { for e in ENDED { if e.0 == ending { return Lang.from_name(e.1) } } }
+    .None
+}
+
+const NAMED: [(str, str); 68] = [
+    ("justfile", "just"), (".justfile", "just"),
+    (".envrc", "bash"), (".profile", "bash"), (".bashrc", "bash"), (".bash_profile", "bash"),
+    (".bash_aliases", "bash"), (".bash_logout", "bash"), (".zshrc", "bash"), (".zshenv", "bash"),
+    (".zprofile", "bash"), (".zlogin", "bash"), (".zlogout", "bash"), (".xinitrc", "bash"), ("pkgbuild", "bash"),
+    ("cargo.lock", "toml"), ("poetry.lock", "toml"), ("uv.lock", "toml"), ("pdm.lock", "toml"), ("pipfile", "toml"),
+    ("flake.lock", "json"), ("composer.lock", "json"), ("deno.lock", "json"), ("bun.lock", "json"),
+    ("pipfile.lock", "json"), (".prettierrc", "json"), (".eslintrc", "json"), (".babelrc", "json"),
+    (".swcrc", "json"), (".jshintrc", "json"),
+    ("yarn.lock", "yaml"), (".clang-format", "yaml"), (".clang-tidy", "yaml"), (".clangd", "yaml"),
+    ("gemfile.lock", "yaml"), ("podfile.lock", "yaml"),
+    ("podfile", "ruby"), ("sconstruct", "python"), ("sconscript", "python"), ("tiltfile", "python"),
+    ("jenkinsfile", "groovy"), ("caddyfile", "nginx"), ("containerfile", "docker"), ("gnumakefile", "make"),
+    (".vimrc", "viml"), (".gvimrc", "viml"), (".luacheckrc", "lua"),
+    (".editorconfig", "ini"), (".gitconfig", "ini"), (".gitmodules", "ini"), (".npmrc", "ini"), (".hgrc", "ini"),
+    (".flake8", "ini"), (".pylintrc", "ini"), (".coveragerc", "ini"),
+    // A comment or a pattern on each line.
+    (".gitignore", "codeowners"), (".gitattributes", "codeowners"), (".dockerignore", "codeowners"),
+    (".npmignore", "codeowners"), (".prettierignore", "codeowners"), (".eslintignore", "codeowners"),
+    (".ignore", "codeowners"), (".rgignore", "codeowners"), (".fdignore", "codeowners"),
+    (".helmignore", "codeowners"), (".git-blame-ignore-revs", "codeowners"), (".mailmap", "codeowners"),
+    ("codeowners", "codeowners"),
+]
+
+const ENDED: [(str, str); 29] = [
+    ("just", "just"),
+    ("ini", "ini"), ("cfg", "ini"), ("conf", "ini"), ("properties", "ini"), ("desktop", "ini"), ("service", "ini"),
+    ("socket", "ini"), ("timer", "ini"), ("mount", "ini"), ("target", "ini"), ("network", "ini"), ("netdev", "ini"),
+    ("plist", "xml"), ("entitlements", "xml"), ("storyboard", "xml"), ("xib", "xml"), ("xcscheme", "xml"),
+    ("tmtheme", "xml"),
+    ("webmanifest", "json"), ("geojson", "json"), ("code-workspace", "json"), ("sublime-project", "json"),
+    ("ipynb", "json"),
+    ("csv", "csv"), ("tsv", "csv"),
+    ("sh", "bash"), ("bash", "bash"), ("zsh", "bash"),
+]
+
+/// The language of a script, from the program that its first line names.
+priv fn Lang.of_first_line(text: str) -> Option<Lang> {
+    if !text.starts_with("#!") { return .None }
+    let bytes: [u8] = text
+    let line: view str = text[2..2 + find_line_end(bytes[2..bytes.len()])]
+    // The last word that is a program: `env` and its options come before it, its own after.
+    let found: Option<Lang> = .None
+    let from: u64 = 0
+    while from < line.len() {
+        let to = from
+        while to < line.len() && line.byte(to) != ' ' && line.byte(to) != '\t' && line.byte(to) != '/' { to += 1 }
+        let word: view str = line[from..to]
+        if !word.starts_with("-") && !word.contains("=") { if program(word) is .Some(lang) { found = .Some(lang) } }
+        from = to + 1
+    }
+    found
+}
+
+/// `word` may end in a version.
+priv fn program(word: str) -> Option<Lang> {
+    let to = word.len()
+    while to > 0 && (std.text.is_ascii_digit(word.byte(to - 1)) || word.byte(to - 1) == '.') { to -= 1 }
+    let name: view str = word[..to]
+    for p in PROGRAMS { if p.0 == name { return Lang.from_name(p.1) } }
+    .None
+}
+
+const PROGRAMS: [(str, str); 17] = [
+    ("sh", "bash"), ("bash", "bash"), ("dash", "bash"), ("ksh", "bash"), ("zsh", "bash"), ("fish", "fish"),
+    ("nu", "nushell"), ("python", "python"), ("node", "javascript"), ("bun", "typescript"),
+    ("deno", "typescript"), ("ruby", "ruby"), ("perl", "perl"), ("lua", "lua"), ("php", "php"), ("awk", "awk"),
+    ("just", "just"),
+]

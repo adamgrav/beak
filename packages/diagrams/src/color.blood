@@ -1,0 +1,128 @@
+/// Colours while a diagram is being drawn: linear light, straight alpha. What leaves the package
+/// is packed as 0xRRGGBBAA in sRGB.
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+/// A colour in Oklab, where equal steps look equal.
+@derive(Copy)
+struct Lab { l: f32, a: f32, b: f32, alpha: f32 }
+
+pub const CLEAR: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+pub fn encode_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }
+}
+
+pub fn decode_srgb(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+fn unit_range(v: f32) -> f32 { v.max(0.0).min(1.0) }
+
+/// From 0xRRGGBBAA in sRGB.
+pub fn Color.packed(rgba: u32) -> Color {
+    Color {
+        r: decode_srgb(((rgba >> 24) & 255).to_f32() / 255.0)
+        g: decode_srgb(((rgba >> 16) & 255).to_f32() / 255.0)
+        b: decode_srgb(((rgba >> 8) & 255).to_f32() / 255.0)
+        a: (rgba & 255).to_f32() / 255.0
+    }
+}
+
+/// The colour as 0xRRGGBBAA in sRGB.
+pub fn Color.pack(c: Color) -> u32 {
+    byte_of(encode_srgb(unit_range(c.r))) << 24
+        | byte_of(encode_srgb(unit_range(c.g))) << 16
+        | byte_of(encode_srgb(unit_range(c.b))) << 8
+        | byte_of(unit_range(c.a))
+}
+
+fn byte_of(v: f32) -> u32 { (v * 255.0).round().to_u32() }
+
+pub fn Color.alpha(c: Color, a: f32) -> Color { Color { a, ..c } }
+
+/// The colour with its alpha times `k`.
+fn Color.faded(c: Color, k: f32) -> Color { Color { a: c.a * k, ..c } }
+
+fn Color.lab(c: Color) -> Lab {
+    let l = (0.41222147 * c.r + 0.53633255 * c.g + 0.051445995 * c.b).cbrt()
+    let m = (0.2119035 * c.r + 0.6806995 * c.g + 0.10739696 * c.b).cbrt()
+    let s = (0.08830246 * c.r + 0.28171885 * c.g + 0.6299787 * c.b).cbrt()
+    Lab {
+        l: 0.21045426 * l + 0.7936178 * m - 0.004072047 * s
+        a: 1.9779985 * l - 2.4285922 * m + 0.4505937 * s
+        b: 0.025904037 * l + 0.78277177 * m - 0.80867577 * s
+        alpha: c.a
+    }
+}
+
+fn Lab.color(c: Lab) -> Color {
+    let a = unit_range(c.alpha)
+    // Greys go straight through, as the matrices would tint them by a rounding error.
+    if c.a == 0.0 && c.b == 0.0 {
+        let y = unit_range(c.l * c.l * c.l)
+        return Color { r: y, g: y, b: y, a }
+    }
+    let l = c.l + 0.39633778 * c.a + 0.21580376 * c.b
+    let m = c.l - 0.105561346 * c.a - 0.06385417 * c.b
+    let s = c.l - 0.08948418 * c.a - 1.2914855 * c.b
+    let (l3, m3, s3) = (l * l * l, m * m * m, s * s * s)
+    Color {
+        r: unit_range(4.0767417 * l3 - 3.3077116 * m3 + 0.23096994 * s3)
+        g: unit_range(-1.268438 * l3 + 2.6097574 * m3 - 0.34131938 * s3)
+        b: unit_range(-0.0041960863 * l3 - 0.7034186 * m3 + 1.7076147 * s3)
+        a
+    }
+}
+
+/// How light the colour looks, 0 to 1.
+fn Color.lightness(c: Color) -> f32 { c.lab().l }
+
+/// From lightness, chroma and hue in degrees.
+pub fn Color.oklch(l: f32, chroma: f32, hue: f32) -> Color {
+    let (s, c) = (hue * (std.f32.PI / 180.0)).sin_cos()
+    Lab { l, a: chroma * c, b: chroma * s, alpha: 1.0 }.color()
+}
+
+/// `a` moved toward `b` by `t`, keeping `a`'s alpha.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (p, q) = (a.lab(), b.lab())
+    Lab { l: p.l + (q.l - p.l) * t, a: p.a + (q.a - p.a) * t, b: p.b + (q.b - p.b) * t, alpha: p.alpha }.color()
+}
+
+/// `top` over `bottom`, blended in linear light.
+fn over(top: Color, bottom: Color) -> Color {
+    let rest = bottom.a * (1.0 - top.a)
+    let a = top.a + rest
+    if a <= 0.000001 { return CLEAR }
+    Color {
+        r: (top.r * top.a + bottom.r * rest) / a
+        g: (top.g * top.a + bottom.g * rest) / a
+        b: (top.b * top.a + bottom.b * rest) / a
+        a
+    }
+}
+
+/// From `#rgb`, `#rrggbb` or `#rrggbbaa`.
+fn hex_color(s: str) -> Option<Color> {
+    let b: [u8] = s
+    if b.len == 0 || b[0] != 35 || b.len > 9 { return .None }
+    let n: u32 = 0
+    for i in 1..b.len {
+        if !std.text.is_ascii_hexdigit(b[i]) { return .None }
+        n = (n << 4) | hex_digit(b[i])
+    }
+    match b.len {
+        4 => .Some(Color.packed(((n >> 8) & 15) * 17 << 24 | ((n >> 4) & 15) * 17 << 16 | (n & 15) * 17 << 8 | 255))
+        7 => .Some(Color.packed(n << 8 | 255))
+        9 => .Some(Color.packed(n))
+        _ => .None
+    }
+}
+
+fn hex_digit(b: u8) -> u32 {
+    let c = b.to_u32()
+    if c <= 57 { c - 48 } else { (c & 95) - 55 }
+}

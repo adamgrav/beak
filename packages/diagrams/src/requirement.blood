@@ -1,0 +1,149 @@
+/// Requirement diagrams: requirements and elements with their fields, and how they relate.
+namespace diagrams
+
+struct Requirement {
+    name: str
+    /// Empty for one that is only named in relations.
+    kind: str = ""
+    fields: Vec<str> = []
+    style: NodeStyle = NodeStyle {}
+}
+
+struct Requirements { dir: Dir, nodes: Vec<Requirement>, edges: Vec<Edge> }
+
+priv struct RequirementReader { d: Requirements, ids: Map<str, u64>, styles: Sheet }
+
+fn read_requirements(s: Source, most: u64) -> Requirements fails { Refusal } {
+    let r = RequirementReader { d: Requirements { dir: .Down, nodes: [], edges: [] }, ids: Map.new(), styles: Sheet.new() }
+    let skipped = Skipped {}
+    let open: Option<u64> = .None
+    let fields: u64 = 0
+    for l in s.body {
+        if open is .Some(i) {
+            let end = before(l.text, "}")
+            let text = if end is .Some(t) { t.to_owned() } else { l.text.clone() }
+            if requirement_field(text) is .Some(row) {
+                fields += 1
+                if fields > most * 4 { fail .TooMany { limit: most * 4, what: "members" } }
+                r.d.nodes[i].fields.push(row)
+            }
+            if end is .Some(_) { open = .None }
+            continue
+        }
+        if requirement_kind(l.text) is .Some((kind, rest)) {
+            let name = trim(before(rest, "{") ?? "")
+            if name.is_empty() { skipped.add(l.number, l.text); continue }
+            let i = r.node(name)
+            r.d.nodes[i].kind = kind
+            open = .Some(i)
+        } else if !r.read(l.text) {
+            skipped.add(l.number, l.text)
+        }
+        if r.d.nodes.len() + r.d.edges.len() > most { fail .TooMany { limit: most, what: "items" } }
+    }
+    for i in 0..r.d.nodes.len() { r.d.nodes[i].style = r.styles.get(r.d.nodes[i].name) }
+    if r.d.nodes.is_empty() { fail skipped.refusal() }
+    r.d
+}
+
+/// The kind of requirement that a line begins, and what follows it.
+priv fn requirement_kind(s: str) -> Option<(str, view str)> {
+    let w = keyword(s)
+    let kind: view str = match w {
+        "requirement" => "Requirement"
+        "functionalRequirement" => "Functional Requirement"
+        "interfaceRequirement" => "Interface Requirement"
+        "performanceRequirement" => "Performance Requirement"
+        "physicalRequirement" => "Physical Requirement"
+        "designConstraint" => "Design Constraint"
+        "element" => "Element"
+        _ => return .None
+    }
+    if word(s, w) is .Some(rest) { .Some((kind.to_owned(), rest)) } else { .None }
+}
+
+/// `id: 1` as `ID: 1` and so on, or `None` for a field that is unknown.
+priv fn requirement_field(s: str) -> Option<str> {
+    let .Some(c) = cut(s, ":") else { return .None }
+    let value = clean_quoted(c.after)
+    match std.text.ascii_lower_str(trim(c.before).to_owned()) {
+        "id" => .Some("ID: $value")
+        "text" => .Some("Text: $value")
+        "risk" => .Some("Risk: ${capitalized(value)}")
+        "verifymethod" => .Some("Verification: ${capitalized(value)}")
+        "type" => .Some("Type: $value")
+        "docref" => .Some("Doc Ref: $value")
+        _ => .None
+    }
+}
+
+/// `s` with only its first letter large.
+priv fn capitalized(s: str) -> str {
+    if s.is_empty() { return "" }
+    let n = s.decode_char(0).len
+    std.text.upper(s[0..n].clone()).concat(std.text.lower(s[n..s.len].clone()))
+}
+
+/// Reads a line that begins no requirement. False when it makes no sense.
+priv fn RequirementReader.read(mut r: RequirementReader, s: str) -> bool {
+    if word(s, "direction") is .Some(rest) {
+        r.d.dir = read_dir(rest) ?? r.d.dir
+        return true
+    }
+    if word(s, "classDef") is .Some(rest) { let _ = r.styles.define(rest); return true }
+    if word(s, "class") is .Some(rest) {
+        if cut_space(rest) is .Some(c) { for n in listed(c.before) { r.styles.add_class(clean_quoted(n), trim(c.after)) } }
+        return true
+    }
+    if word(s, "style") is .Some(rest) {
+        if cut_space(rest) is .Some(c) { for n in listed(c.before) { r.styles.add_style(clean_quoted(n), node_style(c.after)) } }
+        return true
+    }
+    r.relate(s)
+}
+
+/// `a - satisfies -> b` or `b <- satisfies - a`.
+priv fn RequirementReader.relate(mut r: RequirementReader, s: str) -> bool {
+    let (from, how, to) = ("", "", "")
+    if cut(s, "->") is .Some(c) {
+        let .Some(d) = cut_last(c.before, "-") else { return false }
+        from = trim(d.before).to_owned()
+        how = d.after.to_owned()
+        to = trim(c.after).to_owned()
+    } else {
+        let .Some(c) = cut(s, "<-") else { return false }
+        let .Some(d) = cut(c.after, "-") else { return false }
+        from = trim(d.after).to_owned()
+        how = d.before.to_owned()
+        to = trim(c.before).to_owned()
+    }
+    let name = std.text.ascii_lower_str(trim(how).to_owned())
+    let known = name is "contains" | "copies" | "derives" | "satisfies" | "verifies" | "refines" | "traces"
+    if !known || from.is_empty() || to.is_empty() { return false }
+    let (a, b) = (r.node(from), r.node(to))
+    let holds = name == "contains"
+    r.d.edges.push(Edge {
+        from: a, to: b, label: .Some("«$name»"), line: if holds { .Solid } else { .Dotted }
+        start: if holds { .Contains } else { .None }, end: if holds { .None } else { .Arrow }
+    })
+    true
+}
+
+/// The place of the node that `text` names, maybe in quotes and with a `:::class`.
+priv fn RequirementReader.node(mut r: RequirementReader, text: str) -> u64 {
+    let c = cut(text, ":::") ?? Cut { before: text, after: "" }
+    let name = clean_quoted(c.before)
+    r.styles.add_class(name, trim(c.after))
+    let i = r.ids.lookup(name) ?? r.d.nodes.len()
+    if i == r.d.nodes.len() {
+        r.ids.insert(name.clone(), i)
+        r.d.nodes.push(Requirement { name })
+    }
+    i
+}
+
+fn Requirements.draw(d: Requirements, look: Look) -> Option<Scene> needs { Type } {
+    let figures: Vec<Figure> = []
+    for r in d.nodes { figures.push(class_figure(some_title(r.kind.clone()), r.name, [r.fields.clone()], .None, r.style, look)) }
+    Net { figures, edges: d.edges.clone(), zones: [], spacing: Spacing { node: 40.0, rank: 56.0, cluster: 16.0 } }.draw(d.dir, look)
+}

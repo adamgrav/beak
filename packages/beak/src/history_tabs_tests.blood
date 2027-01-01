@@ -1,0 +1,117 @@
+namespace beak
+
+priv fn send_commit(mut s: Window, id: str, mut tx: Tx) needs { Machine } {
+    let changes: Vec<repo.Change> = [
+        repo.Change { path: "a", status: .Modified, old: "a", new: "b" }
+        repo.Change { path: "c", status: .Modified, old: "c", new: "d" }
+    ]
+    let files = [Diff { file: diff_of(c, c.new) } for c in changes]
+    s.commit_read(repo.Commit { id: id.clone() }, move changes, move files, mut tx)
+}
+
+test "listing and closing a commit leave the current diff alone, and late answers cannot replace it" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let root = folder("show-commit", ["a", "c"])
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.source.graph = repo.Graph.new([repo.Commit { id: "one" }, repo.Commit { id: "two" }])
+        s.show(.Changes, mut tx)
+        s.show_commit("one", mut tx)
+        send_commit(mut s, "two", mut tx)
+        assert s.commit is .None
+        send_commit(mut s, "one", mut tx)
+        s.fit()
+        assert !s.in_diff() && s.graph_count() == 4 && s.graph_tip(2) == "c"
+        let down = widgets.ListEvent.Down { x: 25.0, y: 58.0, right: false, clicks: 2, mods: ui.Mods {} }
+        s.on_commits(down, mut tx)
+        assert s.in_diff() && s.one_file() && s.changes.of == .Some("one")
+        assert s.changes.places == [1] && s.changes.files[0].new.text == "d"
+        assert !s.has_blocks(0)
+        s.show_commit("one", mut tx)
+        assert s.graph_count() == 2 && s.archive.len() == 1
+        s.show_commit("two", mut tx)
+        send_commit(mut s, "two", mut tx)
+        assert s.changes.of == .Some("one") && s.graph_tip(2) == "a"
+        assert s.shown_commit() is .Some(c) && c.a == "one"
+        s.ask_for_commit("one", .All, mut tx)
+        assert s.commit_asked is .None && s.changes.files.len() == 2 && !s.one_file()
+        assert s.pane.open.len() == 2 && s.archive.len() == 0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "file history remembers earlier names and keeps the remaining files available" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let root = folder("file-history", ["renamed"])
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.history_asked = .Some("renamed")
+        s.history_read(repo.History { path: "renamed", graph: repo.Graph.new([repo.Commit { id: "prior" }]), names: ["c"] }, mut tx)
+        send_commit(mut s, "prior", mut tx)
+        assert s.graph_count() == 1 && s.one_file() && s.changes.keys[0].path == "c"
+        s.close_history(mut tx)
+        assert s.viewed_commit() is .Some(c) && c.changes.len() == 2
+        let path = s.pane.open[0].path.clone()
+        s.close_here([path], mut tx)
+        s.face_diff()
+        assert s.viewed_commit() is .None && s.archive.len() == 0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "diff switches do not inherit another tab's scrollbar hover or repeat" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("review-indicators", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.snapshot.changes = [repo.Change { path: path.clone(), status: .Modified, old: "old\n", new: "changed!\n".repeat(200) } for path in ["a", "b"]]
+        for path in ["a", "b", "a"] {
+            s.open_diff(DiffTab.of(.None, Side { path: path.clone(), staged: false }), true, mut tx)
+            s.face_diff()
+            s.fit()
+            assert s.changes.d.scroll.most_y() > 0.0
+            assert s.changes.d.scroll.repeat_at() is .None
+            assert !s.changes.d.scroll.near && !s.changes.d.scroll.over
+            assert s.changes.d.scroll.bars_due(kit.Bars { now: 100 }) is .None
+            s.changes.d.scroll.indicate(100, false, true)
+            s.changes.d.scroll.near = true
+            s.changes.d.scroll.over = true
+            let (w, h) = (s.changes.d.scroll.w, s.changes.d.scroll.h)
+            assert s.changes.d.scroll.grab(w - 3.0, h - 9.0, 0.0, false, 100)
+            assert s.changes.d.scroll.repeat_at() is .Some(_)
+        }
+    }
+}
+
+test "diff switches use only the first matching side for a single-file tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("review-duplicate", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Modified, old: "", new: "index", staged: true }
+            repo.Change { path: "a", status: .Modified, old: "index", new: "first" }
+            repo.Change { path: "a", status: .Modified, old: "index", new: "second" }
+        ]
+        s.open_diff(DiffTab.of(.None, Side { path: "a", staged: false }), true, mut tx)
+        s.face_diff()
+        assert s.changes.places == [1]
+        assert s.changes.files.len() == 1 && s.changes.files[0].new.text == "first"
+        s.open_diff(DiffTab.all(.None), true, mut tx)
+        s.face_diff()
+        assert s.changes.places == [0, 1, 2] && s.changes.files.len() == 3
+        s.open_diff(DiffTab.of(.None, Side { path: "a", staged: true }), true, mut tx)
+        s.face_diff()
+        assert s.changes.places == [0] && s.changes.files[0].new.text == "index"
+    }
+}

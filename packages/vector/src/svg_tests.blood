@@ -1,0 +1,272 @@
+namespace vector.tests
+
+/// Draws a file of `side` by `side` units, one pixel each, with `inside` in it.
+fn drawn(side: u32, inside: str) -> vector.Picture needs { vector.CoreText } {
+    let svg = whole(side, inside)
+    let .Some(p) = vector.render_svg(svg, side, side) else {
+        assert false
+        return vector.Picture { w: 0, h: 0, pixels: [] }
+    }
+    p
+}
+
+/// The file itself.
+fn whole(side: u32, inside: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"$side\" height=\"$side\">$inside</svg>"
+}
+
+fn base64(s: [u8]) -> str {
+    let out = Vec.filled(std.enc.base64_encoded_len(s.len, .Standard), 0u8)
+    std.enc.base64_encode_into(s, .Standard, mut out.view_of_mut())
+    text_of(out)
+}
+
+fn text_of(bytes: Vec<u8>) -> str { match try str.from_utf8(bytes) { .Ok(s) => s, .Err(_) => "" } }
+
+test "a mask goes by brightness, or by alpha alone" {
+    provide { vector.CoreText } {
+        let m = r##"maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><rect width="16" height="16" fill="#000"/></mask><rect width="16" height="16" fill="red" mask="url(#m)"/>"##
+        assert drawn(16, "<mask id=\"m\" style=\"mask-type:alpha\" $m").at(8, 8) == 0xff0000ff
+        assert drawn(16, "<mask id=\"m\" mask-type=\"luminance\" $m").at(8, 8) == 0
+    }
+}
+
+test "patterns, clips, masks, filters and uses go together" {
+    provide { vector.CoreText } {
+        let p = drawn(64, r##"<defs>
+            <clipPath id="c0"><rect x="2" y="2" width="60" height="60"/></clipPath>
+            <clipPath id="c1" clip-path="url(#c0)"><rect x="4" y="4" width="56" height="56"/></clipPath>
+            <pattern id="pat" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#1d4ed8"/></pattern>
+            <mask id="m0" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect x="6" y="6" width="52" height="52"/></mask>
+            <mask id="m1" mask-type="alpha" mask="url(#m0)" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect x="8" y="8" width="48" height="48"/></mask>
+            <rect id="el" x="12" y="12" width="40" height="40" fill="url(#pat)"/>
+            <filter id="f" color-interpolation-filters="sRGB"><feImage href="#el" result="i"/><feGaussianBlur in="i" stdDeviation=".5"/></filter>
+            <g id="u"><rect x="10" y="10" width="44" height="44" fill="url(#pat)"/></g></defs>
+            <g clip-path="url(#c1)" mask="url(#m1)" filter="url(#f)"><use href="#u"/></g>"##)
+        assert p.at(32, 32) == 0x1d4ed8ff
+        assert p.at(1, 1) == 0
+        assert p.at(9, 32) == 0
+    }
+}
+
+test "a filter works before the clip and the mask" {
+    provide { vector.CoreText } {
+        let p = drawn(32, r##"<filter id="b"><feGaussianBlur stdDeviation="3"/></filter>
+            <clipPath id="c"><rect x="10" y="10" width="12" height="12"/></clipPath>
+            <g filter="url(#b)" clip-path="url(#c)"><rect x="8" y="8" width="16" height="16" fill="red"/></g>"##)
+        assert p.at(16, 16) >> 24 > 200
+        assert p.at(8, 16) == 0
+        assert p.at(24, 16) == 0
+    }
+}
+
+test "the area of a mask may be given in parts of the box" {
+    provide { vector.CoreText } {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" opacity="0.5">
+            <mask id="m" x="0.25" y="0" width="0.5" height="1"><rect width="32" height="32" fill="#fff"/></mask>
+            <rect width="32" height="32" fill="red" mask="url(#m)"/></svg>"##
+        let .Some(p) = vector.render_svg(svg, 32, 32) else { assert false; return }
+        assert p.at(4, 16) == 0
+        assert p.at(28, 16) == 0
+        assert p.at(16, 16) == 0xff000080
+    }
+}
+
+test "clips cut each other, and their shapes add up" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<clipPath id="l"><rect width="8" height="16"/></clipPath>
+            <clipPath id="c"><rect width="16" height="8" clip-path="url(#l)"/><rect x="8" y="8" width="8" height="8"/></clipPath>
+            <rect width="16" height="16" fill="lime" clip-path="url(#c)"/>"##)
+        assert p.at(4, 4) == 0x00ff00ff
+        assert p.at(12, 12) == 0x00ff00ff
+        assert p.at(12, 4) == 0
+        assert p.at(4, 12) == 0
+        let q = drawn(16, r##"<clipPath id="l"><rect width="8" height="16"/></clipPath>
+            <clipPath id="c" clip-path="url(#l)"><rect width="16" height="8"/></clipPath>
+            <rect width="16" height="16" fill="lime" clip-path="url(#c)"/>"##)
+        assert q.at(4, 4) == 0x00ff00ff
+        assert q.at(12, 4) == 0
+        assert q.at(4, 12) == 0
+    }
+}
+
+test "a clip without shapes hides all, and one that does not exist hides nothing" {
+    provide { vector.CoreText } {
+        assert drawn(8, r##"<clipPath id="c"/><rect width="8" height="8" clip-path="url(#c)"/>"##).at(4, 4) == 0
+        assert drawn(8, r##"<rect width="8" height="8" clip-path="url(#c)"/>"##).at(4, 4) == 0xff
+    }
+}
+
+test "uses that go round in a clip are left out" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<defs><rect id="unit" width="4" height="4"/><use id="s" href="#s"/><use id="a" href="#b"/><use id="b" href="#a"/>
+            <clipPath id="c"><use href="#s"/><use href="#a"/><rect width="16" height="16" display="none"/><use href="#unit"/><use href="#unit" x="8"/></clipPath></defs>
+            <g clip-path="url(#c)"><rect width="16" height="16" fill="red"/></g>"##)
+        assert p.at(2, 2) == 0xff0000ff
+        assert p.at(10, 2) == 0xff0000ff
+        assert p.at(6, 2) == 0
+        assert p.at(2, 6) == 0
+    }
+}
+
+/// A line that ends in a marker of 10 by 10 at (20, 20), with this frame and these contents.
+fn marked(frame: str, inside: str) -> vector.Picture needs { vector.CoreText } {
+    drawn(40, "<marker id=\"m\" $frame markerWidth=\"10\" markerHeight=\"10\" markerUnits=\"userSpaceOnUse\">$inside</marker><path d=\"M10 20L20 20\" fill=\"none\" marker-end=\"url(#m)\"/>")
+}
+
+test "a marker shows what is in its frame, wherever that begins" {
+    provide { vector.CoreText } {
+        let p = marked(r##"viewBox="10 10 20 20" refX="20" refY="20""##,
+            r##"<rect x="10" y="10" width="20" height="20" fill="red"/><rect x="30" y="10" width="10" height="20" fill="lime"/>"##)
+        assert p.at(16, 16) == 0xff0000ff
+        assert p.at(23, 23) == 0xff0000ff
+        assert p.at(27, 20) == 0
+        let q = marked(r##"viewBox="-10 -10 20 20""##,
+            r##"<rect x="-10" y="-10" width="20" height="20" fill="blue"/><rect x="-20" y="-10" width="10" height="20" fill="lime"/>"##)
+        assert q.at(17, 17) == 0x0000ffff
+        assert q.at(23, 23) == 0x0000ffff
+        assert q.at(12, 20) == 0
+        let r = marked(r##"viewBox="0 0 20 20" refX="10" refY="10""##, r##"<rect width="50%" height="100%" fill="#f0f"/>"##)
+        assert r.at(17, 20) == 0xff00ffff
+        assert r.at(23, 20) == 0
+    }
+}
+
+test "one pattern may fill and outline, and one that holds itself goes without" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="red"/></pattern>
+            <rect x="2" y="2" width="12" height="12" fill="url(#p)" stroke="url(#p)" stroke-width="2"/>"##)
+        assert p.at(8, 8) == 0xff0000ff
+        assert p.at(1, 8) == 0xff0000ff
+        let q = drawn(16, r##"<pattern id="a" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#b)"/></pattern>
+            <pattern id="b" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#b)"/><rect width="4" height="4" fill="lime"/></pattern>
+            <rect x="2" y="2" width="12" height="12" fill="url(#a)" stroke="url(#b)" stroke-width="2"/>"##)
+        assert q.at(8, 8) == 0x00ff00ff
+        assert q.at(1, 8) == 0x00ff00ff
+    }
+}
+
+test "colours of gradients may be written in any way" {
+    provide { vector.CoreText } {
+        let p = drawn(8, r##"<linearGradient id="g"><stop stop-color="color(srgb .2 .4 .6 / 1)"/></linearGradient>
+            <rect width="4" height="8" fill="url(#g)"/><rect x="4" width="4" height="8" fill="color(srgb 1 0 0 / 50%)"/>"##)
+        assert p.at(1, 4) == 0x336699ff
+        assert p.at(6, 4) == 0xff000080
+        // Every element that uses it may give `currentColor` another meaning.
+        let q = drawn(8, r##"<linearGradient id="g"><stop stop-color="currentColor"/></linearGradient>
+            <rect color="red" width="4" height="8" fill="url(#g)"/><rect color="blue" x="4" width="4" height="8" fill="url(#g)"/>"##)
+        assert q.at(1, 4) == 0xff0000ff
+        assert q.at(6, 4) == 0x0000ffff
+    }
+}
+
+test "pictures inside of pictures are drawn, two deep" {
+    provide { vector.CoreText } {
+        let inner = whole(32, "<rect x=\"12\" y=\"12\" width=\"8\" height=\"8\" fill=\"white\"/>")
+        for color in [(8u32, 16u32, "lime"), (4u32, 24u32, "blue"), (0u32, 32u32, "red")] {
+            let (at, side, name) = color
+            let held = base64(inner)
+            inner = whole(32, "<rect x=\"$at\" y=\"$at\" width=\"$side\" height=\"$side\" fill=\"$name\"/><image width=\"32\" height=\"32\" href=\"data:image/svg+xml;base64,$held\"/>")
+        }
+        let .Some(p) = vector.render_svg(inner, 32, 32) else { assert false; return }
+        assert p.at(1, 1) == 0xff0000ff
+        assert p.at(6, 6) == 0x0000ffff
+        assert p.at(10, 10) == 0x00ff00ff
+        assert p.at(16, 16) == 0x00ff00ff
+    }
+}
+
+test "nothing outside of the file is ever read" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<image width="16" height="16" href="file:///etc/hosts"/><image width="16" height="16" href="https://example.com/a.png"/>
+            <image width="16" height="16" href="/etc/hosts"/><use href="other.svg#a"/><image width="16" height="16" href="data:text/plain;base64,PHN2Zy8+"/>"##)
+        assert p.at(8, 8) == 0
+    }
+}
+
+test "a picture in PNG is stretched over its place" {
+    provide { vector.CoreText } {
+        let png = image.png_encode(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 255] })?
+        let held = base64(png)
+        let p = drawn(16, "<image width=\"16\" height=\"16\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,$held\"/>")
+        assert p.at(1, 8) == 0xff0000ff
+        assert p.at(14, 8) == 0x0000ffff
+        // With its shape kept it stands in the middle.
+        let q = drawn(16, "<image width=\"16\" height=\"16\" href=\"data:image/png;base64,$held\"/>")
+        assert q.at(1, 1) == 0
+        assert q.at(1, 8) == 0xff0000ff
+    }
+}
+
+test "an own size comes from the sides, or from the frame" {
+    let start = "<svg xmlns=\"http://www.w3.org/2000/svg\""
+    assert vector.svg_size("$start width=\"20\" height=\"1in\"/>") == .Some(vector.SvgSize { w: 20.0, h: 96.0 })
+    assert vector.svg_size("$start viewBox=\"0 0 30 40\"/>") == .Some(vector.SvgSize { w: 30.0, h: 40.0 })
+    assert vector.svg_size("$start width=\"15\" viewBox=\"0 0 30 40\"/>") == .Some(vector.SvgSize { w: 15.0, h: 20.0 })
+    assert vector.svg_size("$start width=\"0\" height=\"5\"/>") is .None
+    assert vector.svg_size("<html/>") is .None
+    assert vector.svg_size("") is .None
+}
+
+test "a frame keeps its shape in room of another" {
+    provide { vector.CoreText } {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"##
+        let .Some(p) = vector.render_svg(svg, 40, 20) else { assert false; return }
+        assert p.at(8, 10) == 0
+        assert p.at(20, 10) == 0xff0000ff
+        assert p.at(31, 10) == 0
+    }
+}
+
+test "a picture that is only rounded to pixels has no bare edge" {
+    provide { vector.CoreText } {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 49.7"><rect width="300" height="49.7" fill="red"/></svg>"##
+        let .Some(p) = vector.render_svg(svg, 256, 42) else { assert false; return }
+        assert p.at(0, 0) == 0xff0000ff
+        assert p.at(255, 41) == 0xff0000ff
+    }
+}
+
+test "a drawing for the screen fits its room" {
+    provide { vector.CoreText } {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"##
+        let .Ok(a) = try vector.draw_svg_for(svg, 680.0, 2.0) else { assert false; return }
+        assert a.size == vector.SvgSize { w: 200.0, h: 100.0 }
+        assert a.picture.w == 400
+        let .Ok(b) = try vector.draw_svg_for(svg, 100.0, 2.0) else { assert false; return }
+        assert b.size == vector.SvgSize { w: 100.0, h: 50.0 }
+        assert b.picture.w == 200
+        assert b.picture.h == 100
+    }
+}
+
+test "a font may be given all at once" {
+    provide { vector.CoreText } {
+        let tall = drawn(64, r##"<style>text{font:700 60px/1.2 Helvetica, sans-serif}</style><text y="50">I</text>"##)
+        let small = drawn(64, r##"<text y="50" font-size="8">I</text>"##)
+        assert tall.at(10, 30) == 0xff
+        assert small.at(10, 30) == 0
+    }
+}
+
+test "text is anchored, moved and coloured" {
+    provide { vector.CoreText } {
+        let style = "font-family=\"Menlo\" font-size=\"20\" y=\"40\" fill=\"red\""
+        let (a, b) = ink_of(drawn(64, "<text x=\"32\" $style>HH</text>"))
+        let (c, d) = ink_of(drawn(64, "<text x=\"32\" text-anchor=\"middle\" $style>HH</text>"))
+        let (e, f) = ink_of(drawn(64, "<text x=\"32\" text-anchor=\"end\" $style>HH</text>"))
+        assert a >= 32
+        assert (c + d) / 2 >= 31 && (c + d) / 2 <= 32
+        assert f < 32
+        assert b - a == d - c && d - c == f - e
+        // An element without letters moves nothing, and white space at the ends is not there.
+        assert ink_of(drawn(64, "<text x=\"32\" text-anchor=\"middle\" $style>  <tspan x=\"0\"/>\n HH  </text>")) == (c, d)
+    }
+}
+
+/// The first and the last column with something in it.
+fn ink_of(p: vector.Picture) -> (u32, u32) {
+    let (l, r): (u32, u32) = (p.w, 0)
+    for x in 0..p.w { for y in 0..p.h { if p.at(x, y) & 255 > 128 { l = std.num.min(l, x); r = std.num.max(r, x) } } }
+    (l, r)
+}

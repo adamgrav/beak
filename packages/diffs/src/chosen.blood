@@ -1,0 +1,103 @@
+/// What is selected in a diff: whole lines, by their numbers, or a stretch of text on one side.
+namespace diffs
+
+/// Lines of one file from `from`, where the selection began, to `to`. They may be on different sides.
+@derive(Copy, Eq, Show)
+pub struct Lines { pub file: u32, pub from: LineRef, pub to: LineRef }
+
+pub fn Lines.one(file: u32, at: LineRef) -> Lines { Lines { file, from: at, to: at } }
+
+/// Where the upper and the lower end of the lines are, unless either is folded away.
+pub fn Rows.ends(r: Rows, l: Lines) -> Option<(Spot, Spot)> {
+    let .Some(a) = r.find(l.file, l.from) else { return .None }
+    let .Some(b) = r.find(l.file, l.to) else { return .None }
+    .Some(if b.is_before(a) { (b, a) } else { (a, b) })
+}
+
+/// Whether the lines include `at` of the same file.
+pub fn Rows.holds(r: Rows, l: Lines, at: LineRef) -> bool {
+    let .Some((a, b)) = r.ends(l) else { return false }
+    let .Some(s) = r.find(l.file, at) else { return false }
+    !s.is_before(a) && !b.is_before(s)
+}
+
+/// Goes through the lines that `side` has from `a` to `b`, both included.
+priv fn Rows.each_on(r: Rows, a: Spot, b: Spot, side: Side, each: |Spot, LineRef| -> ()) {
+    let s = a
+    while !b.is_before(s) {
+        let band = r.band(s)
+        let same = s.file == b.file && s.band == b.band
+        if band.kind.has(side) && band.kind != .Tail {
+            for k in s.k..(if same { b.k + 1 } else { band.n }) {
+                if band.line(k, side) is .Some(at) { each(Spot { file: s.file, band: s.band, k }, at) }
+            }
+        }
+        if same { return }
+        let .Some(next) = r.beside(s, true) else { return }
+        s = next
+    }
+}
+
+/// The selected lines as text, without what is folded between them. They are those of the side that
+/// the selection began on.
+pub fn Rows.text_of_lines(r: Rows, files: [FileDiff], l: Lines) -> Option<str> {
+    let .Some((a, b)) = r.ends(l) else { return .None }
+    let out = ""
+    let first = true
+    r.each_on(a, b, l.from.side) { _s, at =>
+        if !first { out.push("\n") }
+        first = false
+        if files[l.file.to_u64()].line(at) is .Some(line) { out.push(line) }
+    }
+    .Some(out)
+}
+
+/// A place in the text of a line, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Point { pub file: u32, pub at: LineRef, pub byte: u32 }
+
+/// Text selected from one place to another, across lines and files. Only what `side` has is in it.
+@derive(Copy, Eq, Show)
+pub struct Pick { pub from: Point, pub to: Point, pub side: Side }
+
+/// The two ends of a selection, the upper first.
+@derive(Copy, Eq, Show)
+pub struct Span { pub a: Spot, pub a_byte: u32, pub b: Spot, pub b_byte: u32, pub side: Side }
+
+/// Where a selection is in the rows, unless one of its ends is folded away.
+pub fn Rows.span(r: Rows, p: Pick) -> Option<Span> {
+    let .Some(a) = r.find(p.from.file, p.from.at) else { return .None }
+    let .Some(b) = r.find(p.to.file, p.to.at) else { return .None }
+    let upper = Span { a, a_byte: r.byte_on(p.from, a, p.side), b, b_byte: r.byte_on(p.to, b, p.side), side: p.side }
+    let turned = b.is_before(a) || a == b && upper.b_byte < upper.a_byte
+    .Some(if turned { Span { a: b, a_byte: upper.b_byte, b: a, b_byte: upper.a_byte, side: p.side } } else { upper })
+}
+
+/// The byte of an end counts in a line of the side, or in one that both sides have.
+priv fn Rows.byte_on(r: Rows, p: Point, s: Spot, side: Side) -> u32 {
+    if p.at.side == side || r.band(s).kind == .Same { p.byte } else { 0 }
+}
+
+pub fn Span.is_empty(s: Span) -> bool { s.a == s.b && s.a_byte == s.b_byte }
+
+/// The part of the line at `s`, which is `len` bytes long, that is selected.
+pub fn Span.part(p: Span, s: Spot, len: u32) -> Option<(u32, u32)> {
+    if s.is_before(p.a) || p.b.is_before(s) { return .None }
+    let from = if s == p.a { std.num.min(p.a_byte, len) } else { 0 }
+    let to = if s == p.b { std.num.min(p.b_byte, len) } else { len }
+    if from <= to { .Some((from, to)) } else { .None }
+}
+
+/// The selected text, without what is folded between.
+pub fn Rows.text_of(r: Rows, files: [FileDiff], p: Span) -> str {
+    let out = ""
+    let first = true
+    r.each_on(p.a, p.b, p.side) { s, at =>
+        if !first { out.push("\n") }
+        first = false
+        if files[s.file.to_u64()].line(at) is .Some(line) {
+            if p.part(s, line.len.to_u32()) is .Some((from, to)) { out.push(line[from.to_u64()..to.to_u64()]) }
+        }
+    }
+    out
+}

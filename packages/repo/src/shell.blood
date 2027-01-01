@@ -1,0 +1,169 @@
+/// The environment that Git runs in. The Finder and the Dock start apps with hardly any, where
+/// hooks and credential helpers would not find their programs, so that of a login shell is used.
+namespace repo
+
+const MARK: str = "--environment--"
+/// A shell may wait for something that never comes.
+const PATIENCE_NS: u64 = 5_000_000_000
+
+/// The variables that programs are run with, each as `NAME=value`.
+pub shareable service Shell {
+    /// Those this app was started with.
+    fn own() -> Vec<str>;
+    /// With what the user's shell sets on top.
+    fn full() -> Vec<str>;
+    /// Program used to load this environment. A fixed environment uses none.
+    fn login_path() -> Option<str>;
+    /// A window can try a read with its inherited environment until the
+    /// login shell has answered. Workers and writes always use full().
+    fn provisional() -> bool;
+    fn git_path(path: str) -> Option<str>;
+    /// Whether a worker's Git process may be interrupted.
+    fn watched() -> bool;
+    fn stopped() -> bool;
+    fn terminate(leader: i32);
+}
+
+/// Has Git run with `vars` and nothing else.
+pub layer Shell.Fixed(move vars: Vec<str>): Shell needs { std.sys.Fs } {
+    fn git_path(path: str) -> Option<str> { locate_git(path) }
+    fn watched() -> bool { false }
+    fn stopped() -> bool { false }
+    fn terminate(leader: i32) {}
+    fn own() -> Vec<str> { vars.clone() }
+    fn full() -> Vec<str> { vars.clone() }
+    fn login_path() -> Option<str> { .None }
+    fn provisional() -> bool { false }
+}
+
+/// The user's shell. In a Nix development shell, `SHELL` is a bash made for running builds.
+pub fn users_shell(vars: Vec<str>) -> str needs { std.sys.Process } {
+    if var_in(vars, "SHELL") is .Some(set) { if !set.is_empty() && var_in(vars, "IN_NIX_SHELL") is .None { return set } }
+    login_shell(vars) ?? "/bin/zsh"
+}
+
+/// What macOS starts when the user logs in.
+priv fn login_shell(vars: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let user = var_in(vars, "USER")?
+    let command = std.sys.Command {
+        args: [".", "-read", "/Users/$user", "UserShell"], timeout_ns: PATIENCE_NS
+        ..std.sys.command("/usr/bin/dscl")
+    }
+    let .Ok(out) = (try std.sys.run_bytes(command, 0)) else { return .None }
+    let said = std.text.from_utf8_lossy(out.stdout.view_of())
+    if !said.starts_with("UserShell:") { return .None }
+    let shell = said["UserShell:".len..].trim()
+    if shell.is_empty() { .None } else { .Some(shell) }
+}
+
+/// A Finder launch may need a directory-service lookup. Share just the
+/// program name with terminals so a login script never holds up a new tab.
+priv fn login_path_for(path: Shared<Mutex<str>>, hinted: str, own: Vec<str>) -> str needs { std.sys.Process } {
+    if !hinted.is_empty() { return hinted.clone() }
+    path.with_mutex { mut name =>
+        if name.is_empty() { name = users_shell(own) }
+        name.clone()
+    }
+}
+
+/// Run Git in the login environment. An empty program selects the user's
+/// login shell on demand, usually on a background repository worker.
+pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs { std.sys.Process, std.sys.Fs } {
+    fn git_path(path: str) -> Option<str> { locate_git(path) }
+    let selected: Shared<Mutex<str>> = Shared.new_mutex<str>("")
+    fn login_path() -> Option<str> { .Some(login_path_for(selected, program, own_vars)) }
+    let known: Shared<Mutex<Option<Vec<str>>>> = Shared.new_mutex<Option<Vec<str>>>(.None)
+    fn watched() -> bool { false }
+    fn stopped() -> bool { false }
+    fn terminate(leader: i32) {}
+    fn own() -> Vec<str> { own_vars.clone() }
+    fn provisional() -> bool {
+        // The worker may hold this lock for the entire login timeout.
+        let ready = known.try_with_mutex { mut cached => cached is .Some(_) }
+        ready != .Some(true)
+    }
+    fn full() -> Vec<str> {
+        known.with_mutex { mut known =>
+            if known is .Some(vars) { return vars.clone() }
+            let vars = own_vars.clone()
+            if ask(login_path_for(selected, program, own_vars), own_vars) is .Some(set) {
+                for (name, value) in set { vars = with_var(move vars, name, value) }
+            }
+            known = .Some(vars.clone())
+            vars
+        }
+    }
+}
+
+/// Only let the owner of this job interrupt the processes it started.
+layer Shell.Cancellable(flag: Shared<std.sync.Atomic<bool>>): Shell needs { Shell, std.sys.ProcSys } {
+    fn watched() -> bool { true }
+    fn provisional() -> bool { false }
+    fn stopped() -> bool { flag.with({ f => f.load(.Relaxed) }) }
+    fn terminate(leader: i32) {
+        if leader > 1 { let _ = std.sys.ProcSys.kill(0 - leader, std.os.SIGTERM) }
+    }
+    ..
+}
+
+// The macOS spawn call searches the parent process's PATH. Select Git
+// against the environment for this command instead. which considers only
+// absolute paths, so leave a relative PATH to env's ordinary lookup.
+priv fn locate_git(path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split_views(":") { if !dir.starts_with("/") { return .None } }
+    let map = std.sys.EnvMap.from([("PATH", path.clone())]) ?? return .None
+    provide { std.sys.Env.Fixed(move map) } { std.sys.which("git", .BinaryOnly) }
+}
+
+/// The value of `name` in `vars`.
+pub fn var_in(vars: Vec<str>, name: str) -> Option<str> {
+    let at = vars.find_index { v => names(v, name) }?
+    .Some(vars[at][name.len + 1..].clone())
+}
+
+/// This program's own variables.
+pub fn own_vars() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for e in std.sys.Env.snapshot().entries_bytes() {
+        let (name, value) = (std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of()))
+        out.push("$name=$value")
+    }
+    out
+}
+
+priv fn ask(program: str, vars: Vec<str>) -> Option<Vec<(str, str)>> needs { std.sys.Process } {
+    // Interactive, as many set their path only then.
+    let args: Vec<str> = ["-l", "-i", "-c", "echo; echo $MARK; /usr/bin/env -0"]
+    let command = std.sys.Command { env: .Some(vars.clone()), args, timeout_ns: PATIENCE_NS, ..std.sys.command(program) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch { std.sys.IoError { .. } => return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ended = try {
+        while child.read_stdout_some(mut out)? > 0 {}
+        true
+    } catch { std.sys.IoError { .. } => false }
+    child.abort()
+    if ended { parse_vars(out.into_str_lossy()) } else { .None }
+}
+
+/// What follows the mark: the shell's own settings may print something first.
+priv fn parse_vars(out: str) -> Option<Vec<(str, str)>> {
+    let start = "$MARK\n"
+    let at = out.find(start) ?? return .None
+    let vars: Vec<(str, str)> = Vec.new()
+    let rest = out[at + start.len..].clone()
+    for var in rest.split_views("\0") {
+        let .Some(equals) = std.bytes.find_byte_opt(var, '=') else { continue }
+        let name = var[0..equals].clone()
+        // These say how that shell ran, not what the user set.
+        if name.is_empty() || (name is "PWD" | "OLDPWD" | "SHLVL" | "TERM" | "_") { continue }
+        // Keep the repository selected by the opening process. A login
+        // script may export another project's worktree or index after
+        // the first listing. Its PATH and ordinary Git settings still apply.
+        if name is "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" | "GIT_INDEX_FILE" |
+            "GIT_OBJECT_DIRECTORY" | "GIT_CEILING_DIRECTORIES" | "GIT_DISCOVERY_ACROSS_FILESYSTEM" |
+            "GIT_IMPLICIT_WORK_TREE" { continue }
+        vars.push((name, var[equals + 1..].clone()))
+    }
+    .Some(vars)
+}

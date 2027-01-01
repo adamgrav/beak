@@ -1,0 +1,364 @@
+/// Links and pictures: what a closing bracket ends, and addresses without brackets.
+namespace markdown
+
+/// Where a link that is written in one piece leads, and where it ends.
+@derive(Copy)
+priv struct Written { from: u64, to: u64, title_from: u64 = 0, title_to: u64 = 0, end: u64 }
+
+/// Reads `(address "title")` at `at`.
+priv fn written_link(b: [u8], at: u64, to: u64, mut no: Missing) -> Option<Written> {
+    let i = at + 1
+    while i < to && is_space(b[i]) { i += 1 }
+    if i >= to { return .None }
+    if b[i] == ')' { return .Some(Written { from: i, to: i, end: i + 1 }) }
+    let .Some((from, dest_to, next)) = destination(b, i, to) else { return .None }
+    i = next
+    while i < to && is_space(b[i]) { i += 1 }
+    if i >= to { return .None }
+    if b[i] == ')' { return .Some(Written { from, to: dest_to, end: i + 1 }) }
+    if i == next || (b[i] != '"' && b[i] != '\'' && b[i] != '(') { return .None }
+    let close: u8 = if b[i] == '(' { ')' } else { b[i] }
+    if (close == '"' && no.title_double) || (close == '\'' && no.title_single) { return .None }
+    let k = i + 1
+    while k < to && b[k] != close {
+        if close == ')' && b[k] == '(' { return .None }
+        k += if b[k] == '\\' && k + 1 < to && is_mark(b[k + 1]) { 2 } else { 1 }
+    }
+    if k >= to {
+        if close == '"' { no.title_double = true } else if close == '\'' { no.title_single = true }
+        return .None
+    }
+    let end = k + 1
+    while end < to && is_space(b[end]) { end += 1 }
+    if end >= to || b[end] != ')' { return .None }
+    .Some(Written { from, to: dest_to, title_from: i + 1, title_to: k, end: end + 1 })
+}
+
+/// Where the label that starts with the bracket at `at` ends, or 0 if there is none.
+priv fn label_end(s: str, at: u64, to: u64) -> u64 {
+    let b: [u8] = s
+    let (i, n) = (at + 1, 0u64)
+    while i < to {
+        if b[i] == ']' { return i }
+        if b[i] == '[' { return 0 }
+        if b[i] == '\\' && i + 1 < to && is_mark(b[i + 1]) {
+            i += 2
+            n += 2
+        } else {
+            i += std.text.scalar_len(b[i])
+            n += 1
+        }
+        if n > LABEL_MOST { return 0 }
+    }
+    0
+}
+
+/// Whether a part has no brackets, so that it can be a label.
+priv fn may_be_label(s: str, from: u64, to: u64) -> bool {
+    if to - from > LABEL_MOST * 4 { return false }
+    let b: [u8] = s
+    let (i, n) = (from, 0u64)
+    while i < to {
+        if b[i] == '[' || b[i] == ']' { return false }
+        if b[i] == '\\' && i + 1 < to && is_mark(b[i + 1]) {
+            i += 2
+            n += 2
+        } else {
+            i += std.text.scalar_len(b[i])
+            n += 1
+        }
+    }
+    n <= LABEL_MOST
+}
+
+priv fn target_of(refs: Map<str, Target>, label: str) -> Option<Target> {
+    let .Some(key) = label_key(label) else { return .None }
+    refs.lookup(key)
+}
+
+/// Ends a link or picture with the bracket at `at` if there is one, and says where to read on.
+/// Brackets before `links_from` can't start a link, because one can't be in another.
+fn Inline.close_bracket(mut p: Inline, text: str, buf: str, at: u64, to: u64, refs: Map<str, Target>, next_id: u64, mut links_from: u64, mut doc: Doc) -> u64 {
+    let b: [u8] = buf
+    let after = at + 1
+    let plain = Tok { piece: .Text, a: at, b: after }
+    if p.brackets.is_empty() {
+        p.toks.push(plain)
+        return after
+    }
+    let open = p.brackets[p.brackets.len() - 1]
+    p.brackets.truncate(p.brackets.len() - 1)
+    if !open.image && open.id < links_from {
+        p.toks.push(plain)
+        return after
+    }
+    let (link, end): (Option<Link>, u64) = (.None, after)
+    if after < to && b[after] == '(' && written_link(b, after, to, mut p.missing) is .Some(w) {
+        let dest = p.words(text, buf, w.from, w.to, true, mut doc)
+        let title = p.words(text, buf, w.title_from, w.title_to, true, mut doc)
+        link = .Some(Link { kind: .Inline, dest, title })
+        end = w.end
+    }
+    if link is .None && refs.len() > 0 {
+        let e = if after < to && b[after] == '[' { label_end(buf, after, to) } else { 0 }
+        if e > after + 1 {
+            if target_of(refs, buf[after + 1..e]) is .Some(t) { link = .Some(Link { kind: .Reference, dest: t.dest, title: t.title }) }
+        } else if may_be_label(buf, open.to, at) && target_of(refs, buf[open.to..at]) is .Some(t) {
+            link = .Some(Link { kind: if e > 0 { .Collapsed } else { .Shortcut }, dest: t.dest, title: t.title })
+        }
+        if link.is_some() && e > 0 { end = e + 1 }
+    }
+    let .Some(l) = link else {
+        p.toks.push(plain)
+        return after
+    }
+    p.pair_runs(open.below)
+    p.drop_runs(open.below)
+    let (from, till) = p.span(open.from, end)
+    let ev = Event { what: .Start, tag: if open.image { .Image } else { .Link }, from, to: till, a: doc.links.len() }
+    doc.links.push(l)
+    p.toks[open.tok] = Tok { piece: .Open, a: open.from, b: open.to, x: p.ready.len() }
+    p.ready.push(ev)
+    p.toks.push(Tok { piece: .Close, a: at, b: end, x: p.ready.len() })
+    p.ready.push(Event { what: .End, ..ev })
+    if !open.image { links_from = next_id }
+    end
+}
+
+/// Turns the pieces into events.
+fn Inline.finish(mut p: Inline, text: str, buf: str, from: u64, mut doc: Doc) {
+    let w = Writer { bare: p.options.autolinks }
+    for i in 0..p.toks.len() {
+        let t = p.toks[i]
+        match t.piece {
+            .Text => p.write(mut w, text, buf, from, t.a, t.b, mut doc),
+            .Plain => {
+                p.flush(mut w, text, buf, from, mut doc)
+                p.put_text(text, t.a, t.b, mut doc)
+            },
+            .Ready => {
+                p.flush(mut w, text, buf, from, mut doc)
+                doc.events.push(p.ready[t.x])
+            },
+            .Open => {
+                if w.depth < DEEPEST {
+                    p.flush(mut w, text, buf, from, mut doc)
+                    if p.ready[t.x].tag == .Link { w.links += 1 }
+                    doc.events.push(p.ready[t.x])
+                    w.depth += 1
+                    p.kept.push(true)
+                } else {
+                    p.write(mut w, text, buf, from, t.a, t.b, mut doc)
+                    p.kept.push(false)
+                }
+            },
+            .Close => {
+                if p.kept.pop() ?? false {
+                    p.flush(mut w, text, buf, from, mut doc)
+                    if p.ready[t.x].tag == .Link { w.links -= 1 }
+                    doc.events.push(p.ready[t.x])
+                    w.depth -= 1
+                } else {
+                    p.write(mut w, text, buf, from, t.a, t.b, mut doc)
+                }
+            },
+            .Marks => {
+                let k = t.y
+                while k > 0 {
+                    let m = p.marks[k - 1]
+                    if p.kept.pop() ?? false {
+                        p.flush(mut w, text, buf, from, mut doc)
+                        let (x, y) = p.span(m.from, m.to)
+                        doc.events.push(Event { what: .End, tag: m.tag, from: x, to: y })
+                        w.depth -= 1
+                    } else {
+                        p.write(mut w, text, buf, from, m.a, m.b, mut doc)
+                    }
+                    k = m.next
+                }
+                p.write(mut w, text, buf, from, t.a, t.b, mut doc)
+                k = t.x
+                while k > 0 {
+                    let m = p.marks[k - 1]
+                    if w.depth < DEEPEST {
+                        p.flush(mut w, text, buf, from, mut doc)
+                        let (x, y) = p.span(m.from, m.to)
+                        doc.events.push(Event { what: .Start, tag: m.tag, from: x, to: y })
+                        w.depth += 1
+                        p.kept.push(true)
+                    } else {
+                        p.write(mut w, text, buf, from, m.a, m.b, mut doc)
+                        p.kept.push(false)
+                    }
+                    k = m.next
+                }
+            },
+        }
+    }
+    p.flush(mut w, text, buf, from, mut doc)
+}
+
+/// How deep links and emphasis can be in each other.
+const DEEPEST: u64 = 128
+
+/// Text that is held back while more may follow, because an address can go over several pieces.
+@derive(Copy)
+struct Writer {
+    bare: bool
+    from: u64 = 0
+    to: u64 = 0
+    depth: u64 = 0
+    links: u64 = 0
+    urls: Urls = Urls {}
+}
+
+priv fn Writer.finds_links(w: Writer) -> bool { w.bare && w.links == 0 && w.depth < DEEPEST }
+
+priv fn Inline.write(p: Inline, mut w: Writer, text: str, buf: str, start: u64, a: u64, b: u64, mut doc: Doc) {
+    if a >= b { return }
+    if w.from < w.to && w.to == a && w.finds_links() {
+        w.to = b
+        return
+    }
+    p.flush(mut w, text, buf, start, mut doc)
+    w.from = a
+    w.to = b
+    if !w.finds_links() { p.flush(mut w, text, buf, start, mut doc) }
+}
+
+/// Writes the text that was held back, with its addresses as links.
+priv fn Inline.flush(p: Inline, mut w: Writer, text: str, buf: str, start: u64, mut doc: Doc) {
+    if w.from >= w.to { return }
+    let (from, to) = (w.from, w.to)
+    w.to = from
+    if !w.finds_links() {
+        p.put_text(text, from, to, mut doc)
+        return
+    }
+    let b: [u8] = buf
+    let i = from
+    while i < to {
+        // Addresses start with http or www.
+        let c = b[i] | 32
+        if (c != 'h' && c != 'w') || i + 4 >= to {
+            i += 1
+            continue
+        }
+        let end = w.urls.end_at(b, start, i, to)
+        if end == 0 {
+            i += 1
+            continue
+        }
+        p.put_text(text, from, i, mut doc)
+        let (x, y) = p.span(i, end)
+        let dest = if c == 'w' { doc.keep("http://${replaced(buf[i..end], "\0", "\u{FFFD}")}") } else { p.words(text, buf, i, end, false, mut doc) }
+        let ev = Event { what: .Start, tag: .Link, from: x, to: y, a: doc.links.len() }
+        doc.links.push(Link { kind: .Autolink, dest, title: Words {} })
+        doc.events.push(ev)
+        p.put_text(text, i, end, mut doc)
+        doc.events.push(Event { what: .End, ..ev })
+        i = end
+        from = end
+    }
+    p.put_text(text, from, to, mut doc)
+}
+
+/// What is known about the word an address was looked for in, so that a long word isn't read again
+/// for each `www.` in it.
+@derive(Copy)
+priv struct Urls { limit: u64 = 0, word_end: u64 = 0, least: u64 = 0, bad_to: u64 = 0 }
+
+/// Where the address that starts at `at` ends, or 0 if there is none.
+priv fn Urls.end_at(mut u: Urls, b: [u8], start: u64, at: u64, to: u64) -> u64 {
+    if at > start {
+        let c = b[at - 1]
+        if !is_space(c) && c != '(' && c != '*' && c != '_' && c != '~' && c != '[' { return 0 }
+    }
+    let skip = if to - at > 8 && starts_loosely(b, at, to, "https://") {
+        8
+    } else if to - at > 7 && starts_loosely(b, at, to, "http://") {
+        7
+    } else if to - at > 4 && starts_loosely(b, at, to, "www.") {
+        4
+    } else {
+        return 0
+    }
+    let host = at + skip
+    if u.limit != to || at >= u.word_end {
+        let i = host
+        while i < to && !is_space(b[i]) && b[i] != '<' { i += 1 }
+        u = Urls { limit: to, word_end: i, least: url_tail(b, at, i, false) }
+    }
+    if host >= u.least || host < u.bad_to { return 0 }
+    let bad = bad_domain(b, host, u.least)
+    if bad > 0 {
+        u.bad_to = bad
+        return 0
+    }
+    let end = url_tail(b, at, u.word_end, true)
+    if end <= host { 0 } else { end }
+}
+
+/// Where an address ends without the punctuation after it. Closing brackets belong to it if they
+/// were opened in it, which is looked at only if `count`.
+priv fn url_tail(b: [u8], from: u64, to: u64, count: bool) -> u64 {
+    let end = to
+    let (round, square) = (0i64, 0i64)
+    if count {
+        for i in from..to {
+            match b[i] {
+                '(' => { round += 1 },
+                ')' => { round -= 1 },
+                '[' => { square += 1 },
+                ']' => { square -= 1 },
+                _ => {},
+            }
+        }
+    }
+    while end > from {
+        match b[end - 1] {
+            '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~' => { end -= 1 },
+            ')' => {
+                if count && round >= 0 { break }
+                round += 1
+                end -= 1
+            },
+            ']' => {
+                if count && square >= 0 { break }
+                square += 1
+                end -= 1
+            },
+            ';' => {
+                let k = end - 1
+                while k > from && is_alnum(b[k - 1]) { k -= 1 }
+                if k <= from || k == end - 1 || b[k - 1] != '&' { break }
+                end = k - 1
+            },
+            _ => break,
+        }
+    }
+    end
+}
+
+/// 0 if there is a domain with a dot in it at `at`, or else where it goes wrong.
+priv fn bad_domain(b: [u8], at: u64, to: u64) -> u64 {
+    let (parts, len, low, low_before, i) = (0u64, 0u64, false, false, at)
+    while i < to {
+        let c = b[i]
+        if c == '/' || c == '?' || c == '#' || c == ':' { break }
+        if c == '.' {
+            if len == 0 { return i }
+            parts += 1
+            low_before = low
+            low = false
+            len = 0
+        } else if c == '_' || c == '-' || c >= 128 || is_alnum(c) {
+            if c == '_' { low = true }
+            len += 1
+        } else {
+            return i
+        }
+        i += 1
+    }
+    if len == 0 || parts == 0 || low || low_before { i } else { 0 }
+}

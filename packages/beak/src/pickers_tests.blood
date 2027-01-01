@@ -1,0 +1,230 @@
+namespace beak
+
+priv fn picker_window(root: str) -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: root.clone(), git: true } }
+    s.clock = 10_000
+    s.dirs.home = .Some("/home/me")
+    s.snapshot = repo.Snapshot { root: root.clone(), git: true, name: repo.folder_name(root) }
+    s
+}
+
+priv fn pick_branch(name: str, remote: Option<str>, worktree: Option<str>, current: bool, time: i64) -> repo.Branch {
+    repo.Branch { name: name.clone(), remote: remote.clone(), worktree: worktree.clone(), current, time }
+}
+
+priv fn pick_worktree(path: str, branch: Option<str>, current: bool) -> repo.Worktree {
+    repo.Worktree { path: path.clone(), branch: branch.clone(), current }
+}
+
+priv fn type_picker(mut s: Window, typed: str) {
+    let .Some(p) = std.mem.take(mut s.palette) else { return }
+    p.field.set(typed)
+    s.palette = .Some(p)
+    s.fill_palette()
+}
+
+priv fn picker_rows(s: Window) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if s.palette is .Some(p) {
+        for r in p.rows { out.push((r.name.clone(), r.note.clone())) }
+    }
+    out
+}
+
+priv fn picked_branch(s: Window, at: u64) -> Option<repo.Branch> {
+    if s.palette is .Some(p) {
+        if at < p.rows.len() {
+            match p.rows[at].what {
+                .Branch(b) => return .Some(b.clone()),
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn picked_worktree(s: Window, at: u64) -> Option<str> {
+    if s.palette is .Some(p) {
+        if at < p.rows.len() {
+            match p.rows[at].what {
+                .Worktree { path } => return .Some(path.clone()),
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+test "worktree picker lists worktrees and takes glances" {
+    let s = picker_window("/home/me/work/main")
+    let main = "/home/me/work/main"
+    let other = "/home/me/work/other"
+    let tx = Tx {}
+    s.list_worktrees([
+        pick_worktree(main, .Some("main"), true)
+        pick_worktree(other, .Some("ai/login"), false)
+    ].to_vec(), mut tx)
+
+    if s.palette is .Some(p) {
+        assert p.label() == WORKTREE_TITLE
+        assert p.field.hint == WORKTREE_HINT
+    } else { assert false }
+    let expected: Vec<(str, str)> = [
+        ("~/work/other", "ai/login")
+        ("~/work/main", "main, current")
+    ].to_vec()
+    assert picker_rows(s) == expected
+    assert picked_worktree(s, 0) == .Some(other.clone())
+
+    // A glance fills in the count, and a selected row stays selected.
+    let .Some(p) = std.mem.take(mut s.palette) else { assert false; return }
+    p.at = 1
+    s.palette = .Some(p)
+    s.saw_worktree(other.clone(), .Some(repo.Glance { branch: .Some("ai/login"), changes: 2, ahead: 1 }))
+    let after: Vec<(str, str)> = [
+        ("~/work/other", "ai/login, 2 changes")
+        ("~/work/main", "main, current")
+    ].to_vec()
+    assert picker_rows(s) == after
+    if s.palette is .Some(p) { assert p.at == 1 } else { assert false }
+
+    // Typing a branch part finds its folder, without marks.
+    type_picker(mut s, "login")
+    let found: Vec<(str, str)> = [("~/work/other", "ai/login, 2 changes")].to_vec()
+    assert picker_rows(s) == found
+    if s.palette is .Some(p) {
+        assert p.rows[0].marks.is_empty()
+        assert !p.is_of_files() && !p.is_of_commands()
+    } else { assert false }
+
+    // ">" is not a command here.
+    type_picker(mut s, ">")
+    assert picker_rows(s).is_empty()
+    if s.palette is .Some(p) { assert !p.is_of_commands() } else { assert false }
+}
+
+test "bases keep remotes and do not offer a new branch" {
+    let s = picker_window("/repo")
+    let remote = pick_branch("feature/x", .Some("origin"), .None, false, 9_700)
+    let local = pick_branch("main", .None, .None, false, 9_400)
+    let tx = Tx {}
+    s.list_bases([remote.clone(), local.clone()].to_vec(), mut tx)
+
+    if s.palette is .Some(p) {
+        assert p.label() == "Compare with branch"
+        assert p.field.hint == "Type part of the name of the branch to compare with"
+        assert !p.is_of_files() && !p.is_of_commands()
+    } else { assert false }
+    let expected: Vec<(str, str)> = [
+        ("origin/feature/x", "5m")
+        ("main", "10m")
+    ].to_vec()
+    assert picker_rows(s) == expected
+    assert picked_branch(s, 0) == .Some(remote)
+
+    // A name that is not there is not made a branch here.
+    type_picker(mut s, "brand-new")
+    assert picker_rows(s).is_empty()
+
+    // ">" stays out of command mode too.
+    type_picker(mut s, ">")
+    assert picker_rows(s).is_empty()
+    if s.palette is .Some(p) { assert !p.is_of_commands() } else { assert false }
+}
+
+test "branches checked out elsewhere lead to that worktree" {
+    let s = picker_window("/home/me/work/main")
+    let other = "/home/me/work/other"
+    let branches = [
+        pick_branch("main", .None, .None, true, 10_000)
+        pick_branch("side", .None, .Some(other.clone()), false, 9_700)
+        pick_branch("feature", .Some("origin"), .None, false, 9_700)
+    ].to_vec()
+    let tx = Tx {}
+    s.list_branches(branches, mut tx)
+
+    let expected: Vec<(str, str)> = [
+        ("main", "current")
+        ("side", "in other, 5m")
+        ("feature", "origin, 5m")
+    ].to_vec()
+    assert picker_rows(s) == expected
+    if s.palette is .Some(p) { assert p.label() == "Switch branch" && p.field.hint == "Type part of a branch’s name, or a new one" } else { assert false }
+    let side = picked_branch(s, 1)
+    if side is .Some(b) {
+        assert b.worktree == .Some(other.clone())
+        assert b.remote is .None
+    } else { assert false }
+
+    // Only switching to a branch offers to make one.
+    type_picker(mut s, "brand-new")
+    let made: Vec<(str, str)> = [("brand-new", "new branch")].to_vec()
+    assert picker_rows(s) == made
+}
+
+test "choosing a base compares with its remote" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = picker_window("/repo")
+        let remote = pick_branch("feature/x", .Some("origin"), .None, false, 9_700)
+        let tx = Tx {}
+        s.list_bases([remote.clone()].to_vec(), mut tx)
+        assert s.palette_key(.Enter, ui.Mods {}, mut tx)
+        assert s.palette is .None
+        assert s.edits.ask is .None
+        let asked = false
+        for w in tx.wishes {
+            if w is .Ask { question: .Compare { base, .. } } {
+                let remote = base.remote.clone()
+                asked = remote == .Some("origin") && base.label() == "origin/feature/x"
+            }
+        }
+        assert asked
+    }
+}
+
+test "return chooses a worktree, and cmd-return opens another window" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let other = std.sys.Fs.resolve("/tmp") ?? "/tmp"
+
+        // Plain Return goes to the worktree in this window.
+        let s = picker_window(other.clone())
+        let tx = Tx {}
+        s.list_worktrees([pick_worktree(other.clone(), .Some("main"), true)].to_vec(), mut tx)
+        assert s.palette_key(.Enter, ui.Mods {}, mut tx)
+        assert s.palette is .None
+        assert !tx.wishes.any { w => w is .Open { .. } }
+
+        // Cmd-Return asks for it in a window of its own.
+        let s = picker_window("/repo")
+        let tx = Tx {}
+        s.list_worktrees([pick_worktree(other.clone(), .Some("other"), false)].to_vec(), mut tx)
+        let mods = ui.Mods { cmd: true }
+        assert s.palette_key(.Enter, mods, mut tx)
+        assert s.palette is .None
+        assert tx.wishes.any { w => w is .Open { folder: .Some(path), .. } && path == other }
+    }
+}
+
+test "the command palette follows whether an update is ready" {
+    let s = picker_window("/repo")
+    let tx = Tx {}
+    let idle = listed(false).len()
+    let ready = listed(true).len()
+    assert ready > idle
+
+    s.updates.phase = .Idle
+    s.open_palette(">", mut tx)
+    if s.palette is .Some(p) {
+        assert p.is_of_commands() && !p.is_of_files()
+        assert p.rows.len() == std.num.min(idle, widgets.SHOWN)
+    } else { assert false }
+
+    type_picker(mut s, ">Restart to Update")
+    assert s.palette is .Some(p) && p.rows.is_empty()
+    s.updates.phase = .Ready
+    s.fill_palette()
+    if s.palette is .Some(p) {
+        assert p.rows.len() == 1 && p.rows[0].name == "Restart to Update"
+        assert !p.is_of_files()
+    } else { assert false }
+}

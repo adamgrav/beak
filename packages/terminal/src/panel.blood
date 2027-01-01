@@ -1,0 +1,308 @@
+/// The terminals of a window, in the panel below its editor.
+namespace terminal
+
+pub const HEADER_H: f32 = 32.0
+/// How low the panel can be made.
+const LEAST_H: f32 = 100.0
+/// How much of the editor stays in sight.
+const REST_H: f32 = 120.0
+const PAD: f32 = 10.0
+
+/// What a window wants of the world for its terminals.
+@derive(Eq, Show)
+pub enum Ask {
+    /// For [[Shells.carry]].
+    Shell { id: u64, order: Order }
+    Copy { text: str }
+    /// Has the text on the clipboard put in with [[Panel.paste]].
+    Paste
+    /// Has the keyboard go to the terminal, or back to the editor.
+    Focus
+    Leave
+    /// To be shown in a dialog.
+    Failed { title: str, text: str }
+}
+
+@derive(Eq, Show)
+pub enum Order { Start { size: Size }, Send { bytes: str, reply: bool = false }, Resize { size: Size }, End }
+
+struct Tab {
+    id: u64
+    /// What the program calls itself.
+    title: str
+    screen: Screen
+    /// The folder the shell was started in.
+    folder: str = ""
+    /// It rang the bell when nobody was looking.
+    rang: bool = false
+}
+
+/// Plain data, to be kept with the window.
+pub struct Panel {
+    pub open: bool = false
+    /// The folder new terminals start in.
+    pub cwd: str = ""
+    /// Whether the terminal has the keyboard.
+    pub focused: bool = false
+    /// Another app is in front.
+    away: bool = false
+    pointing: Pointing = Pointing {}
+    height: f32 = 280.0
+    list: Vec<Tab> = []
+    active: u64 = 0
+    /// Start one as soon as it is known how large it is.
+    wanted: bool = false
+    size: Option<Size> = .None
+    code: kit.Code = kit.Code {}
+    /// The room for the panel, and how high it may be at most with the editor.
+    w: f32 = 0.0
+    room: f32 = 0.0
+    /// Scrolled, but by less than a line.
+    wheel: f32 = 0.0
+    /// What the input method is still putting together.
+    preedit: str = ""
+    /// The left button is down on the screen.
+    held: bool = false
+    /// Where the top was taken hold of, and how high the panel was.
+    grip: Option<(f32, f32)> = .None
+    /// How far the row of tabs is scrolled, and the tab whose cross the mouse is over.
+    tabs_x: f32 = 0.0
+    /// The tab in use is to be in sight.
+    follows: bool = true
+    over: Option<u64> = .None
+    next: u64 = 1
+    asks: Vec<Ask> = []
+}
+
+/// How high a line of a terminal is: low enough that lines drawn with characters meet.
+pub fn line_h(code: kit.Code) -> f32 { (code.size * 17.0 / 13.0).round() }
+
+/// The height of the panel, or nothing when it is hidden.
+pub fn Panel.height(p: Panel) -> f32 {
+    if !p.open { return 0.0 }
+    std.num.max(std.num.min(p.height, p.room - REST_H), LEAST_H).round()
+}
+
+/// Takes in how wide the panel is, and how high it and the editor are together. Starts the terminal
+/// that waits for that.
+pub fn Panel.fit(mut p: Panel, w: f32, room: f32, code: kit.Code) {
+    p.w = w
+    p.room = room
+    p.code = code
+    if !p.open || w <= 0.0 { return }
+    let size = Size {
+        columns: std.num.clamp(((w - 2.0 * PAD) / code.char_w).to_u64(), 2, MOST_CELLS)
+        lines: std.num.clamp((p.screen_h() / line_h(code)).to_u64(), 1, MOST_CELLS)
+    }
+    p.size = .Some(size)
+    for tab in mut p.list {
+        if tab.screen.size == size { continue }
+        tab.screen.resize(size)
+        p.asks.push(.Shell { id: tab.id, order: .Resize { size } })
+    }
+    if !std.mem.replace(mut p.wanted, false) { return }
+    let id = p.next
+    p.next += 1
+    let folder = p.cwd.clone()
+    p.list.push(Tab { id, title: "", screen: Screen.new(size), folder })
+    p.use_tab(p.list.len() - 1)
+    p.asks.push(.Shell { id, order: .Start { size } })
+}
+
+/// More would not make sense, and a pixel count would not fit in what programs are told.
+priv const MOST_CELLS: u64 = 3000
+
+fn Panel.screen_h(p: Panel) -> f32 { p.height() - HEADER_H - 1.0 }
+
+/// Shows the terminal with the keyboard in it, or hides it if it has the keyboard already.
+pub fn Panel.toggle(mut p: Panel) {
+    if p.open && p.focused { return p.hide() }
+    if p.list.is_empty() { p.wanted = true }
+    p.show()
+}
+
+/// Opens another terminal.
+pub fn Panel.add(mut p: Panel) {
+    p.wanted = true
+    p.show()
+}
+
+fn Panel.show(mut p: Panel) {
+    p.open = true
+    p.asks.push(.Focus)
+    let (w, room, code) = (p.w, p.room, p.code)
+    p.fit(w, room, code)
+}
+
+pub fn Panel.hide(mut p: Panel) {
+    p.preedit.clear()
+    p.open = false
+    p.pointing = Pointing {}
+    p.focused = false
+    p.held = false
+    p.grip = .None
+    p.asks.push(.Leave)
+}
+
+/// The titles of the terminals, and which one shows.
+pub fn Panel.has_sessions(p: Panel) -> bool { !p.list.is_empty() }
+
+pub fn Panel.titles(p: Panel) -> Vec<str> { p.list.map { t => t.title.clone() } }
+pub fn Panel.shown(p: Panel) -> u64 { p.active }
+
+/// Input belongs to a session even when two sessions share one screen.
+pub fn Panel.typing(p: Panel) -> Option<u64> {
+    if !p.open || p.active >= p.list.len() { return .None }
+    .Some(p.list[p.active].id)
+}
+pub fn Panel.is_composing(p: Panel) -> bool { !p.preedit.is_empty() }
+
+/// The folder the terminal at `at` was started in, or nothing when there is no such terminal.
+pub fn Panel.folder(p: Panel, at: u64) -> str { if at < p.list.len() { p.list[at].folder.clone() } else { "" } }
+
+/// The folder the terminal with this id was started in.
+pub fn Panel.folder_of(p: Panel, id: u64) -> str {
+    let .Some(at) = p.list.find_index { t => t.id == id } else { return "" }
+    p.list[at].folder.clone()
+}
+
+/// Whether the user looks at the terminal that is in front.
+priv fn Panel.is_watched(p: Panel) -> bool { p.open && p.focused && !p.away }
+
+/// Notes that whoever looks at a terminal has heard its bell.
+priv fn Panel.watched(mut p: Panel) {
+    if p.is_watched() && p.active < p.list.len() { p.list[p.active].rang = false }
+}
+
+/// Notes whether another app is in front.
+pub fn Panel.window_focused(mut p: Panel, on: bool) {
+    if !on { p.preedit.clear() }
+    p.away = !on
+    p.watched()
+}
+
+/// Whether the terminal in this place rang its bell while nobody looked at it.
+pub fn Panel.rang(p: Panel, at: u64) -> bool { at < p.list.len() && p.list[at].rang }
+
+/// Says that a terminal rang its bell while the panel is hidden, for the window header.
+pub fn Panel.bell(p: Panel) -> Option<str> {
+    if p.open { return .None }
+    let .Some(at) = p.list.find_index { t => t.rang } else { return .None }
+    .Some("${p.list[at].title} wants attention")
+}
+
+/// Shows the terminal that rang its bell.
+pub fn Panel.answer_bell(mut p: Panel) {
+    let .Some(at) = p.list.find_index { t => t.rang } else { return }
+    p.use_tab(at)
+    p.show()
+}
+
+fn Panel.use_tab(mut p: Panel, at: u64) {
+    if at >= p.list.len() { return }
+    p.active = at
+    p.pointing = Pointing {}
+    p.preedit.clear()
+    p.held = false
+    p.follows = true
+    p.watched()
+}
+
+/// Ends the terminal in this place.
+pub fn Panel.close(mut p: Panel, at: u64) {
+    if at >= p.list.len() { return }
+    p.asks.push(.Shell { id: p.list[at].id, order: .End })
+    p.remove(at)
+}
+
+priv fn Panel.remove(mut p: Panel, at: u64) {
+    let _ = p.list.try_remove(at)
+    if at < p.active || p.active == p.list.len() { p.active = if p.active > 0 { p.active - 1 } else { 0 } }
+    p.preedit.clear()
+    p.pointing = Pointing {}
+    p.held = false
+    p.over = .None
+    if p.list.is_empty() {
+        p.open = false
+        if std.mem.replace(mut p.focused, false) { p.asks.push(.Leave) }
+    } else {
+        p.watched()
+    }
+}
+
+priv fn Panel.find(p: Panel, id: u64) -> Option<u64> { p.list.find_index { t => t.id == id } }
+
+/// The shell runs, and is called this until it says otherwise.
+fn Panel.started(mut p: Panel, id: u64, name: str, folder: str = "") {
+    if p.find(id) is .Some(at) {
+        p.list[at].title = name.clone()
+        if !folder.is_empty() { p.list[at].folder = folder.clone() }
+    }
+}
+
+/// It could not be started.
+fn Panel.failed(mut p: Panel, id: u64) { if p.find(id) is .Some(at) { p.remove(at) } }
+
+/// The shell ended.
+fn Panel.ended(mut p: Panel, id: u64) { if p.find(id) is .Some(at) { p.remove(at) } }
+
+/// Takes in what the shell wrote.
+fn Panel.feed(mut p: Panel, id: u64, bytes: [u8], now: u64) {
+    let .Some(at) = p.find(id) else { return }
+    if at == p.active { p.pointing.link = .None }
+    let watched = p.is_watched() && at == p.active
+    let out = Outcome {}
+    p.list[at].screen.feed(bytes, now, mut out)
+    if out.title is .Some(title) { if !title.trim().is_empty() { p.list[at].title = title.clone() } }
+    if out.copied is .Some(text) { p.asks.push(.Copy { text: text.clone() }) }
+    if !out.replies.is_empty() { p.asks.push(.Shell { id, order: .Send { bytes: out.replies.clone(), reply: true } }) }
+    if out.rang && !watched { p.list[at].rang = true }
+}
+
+fn Panel.take_asks(mut p: Panel) -> Vec<Ask> { std.mem.take(mut p.asks) }
+
+/// Brings what shows up to date, at the time `now` in nanoseconds. Says whether anything has to be
+/// drawn. To be called before drawing.
+pub fn Panel.refresh(mut p: Panel, now: u64) -> bool {
+    if !p.open || p.active >= p.list.len() { return false }
+    p.watched()
+    let solid = p.focused && p.preedit.is_empty()
+    p.list[p.active].screen.set_solid(solid)
+    p.list[p.active].screen.refresh(now)
+}
+
+/// When to call [[Panel.refresh]] again even if nothing happens until then.
+pub fn Panel.due(p: Panel) -> Option<u64> {
+    if !p.open || p.active >= p.list.len() { .None } else { p.list[p.active].screen.due() }
+}
+
+/// Sends `bytes` to the program as they are.
+fn Panel.send(mut p: Panel, bytes: str) {
+    if bytes.is_empty() || p.active >= p.list.len() { return }
+    p.asks.push(.Shell { id: p.list[p.active].id, order: .Send { bytes: bytes.clone() } })
+}
+
+/// Sends what the user typed, and shows where it goes.
+fn Panel.typed(mut p: Panel, bytes: str) {
+    if p.active >= p.list.len() { return }
+    p.list[p.active].screen.unselect()
+    p.list[p.active].screen.scroll_down()
+    p.send(bytes)
+}
+
+/// Puts in what was on the clipboard.
+pub fn Panel.paste(mut p: Panel, text: str) {
+    if p.active < p.list.len() { p.typed(pasted(text, p.list[p.active].screen.modes())) }
+}
+
+/// The text that is selected, or nothing.
+pub fn Panel.selected(p: Panel) -> str { if p.active < p.list.len() { p.list[p.active].screen.selected() } else { "" } }
+
+/// All that shows, line by line, for tests and for whoever drives the app.
+pub fn Panel.text(p: Panel) -> str {
+    if p.active >= p.list.len() { return "" }
+    let s: view Screen = p.list[p.active].screen
+    let lines: Vec<str> = []
+    for i in 0..s.size.lines { lines.push(s.t.row_text(i)) }
+    std.text.join(lines, "\n")
+}

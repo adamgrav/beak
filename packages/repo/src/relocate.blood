@@ -1,0 +1,277 @@
+/// Moving, copying and duplicating files and folders of a folder on disk.
+namespace repo
+
+/// Where the file at `path` is once `old`, which it is or is in, is called `new`.
+pub fn after_move(path: str, old: str, new: str) -> Option<str> {
+    if !path.starts_with(old) { return .None }
+    let rest = path[old.len..]
+    if rest.is_empty() || rest.starts_with("/") { .Some("$new$rest") } else { .None }
+}
+
+/// Whether `path` is `folder` itself or inside it.
+priv fn entry_within(path: str, folder: str) -> bool {
+    if folder.is_empty() { return true }
+    if !path.starts_with(folder) { return false }
+    let rest = path[folder.len..]
+    rest.is_empty() || rest.starts_with("/")
+}
+
+/// Restrict tree operations to entries under the open folder. A symlink can be
+/// copied or renamed as such, but cannot stand in for a folder on the way.
+pub fn check_entry(root: str, path: str) needs { std.sys.Fs } fails { Fault } {
+    let dir = root.clone()
+    let parts = std.text.split(path, "/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part is "." | ".." || std.text.ascii_lower_str(part) == ".git" {
+            fail Fault.new("Choose a name inside this folder.")
+        }
+        if i + 1 == parts.len() { break }
+        dir = std.path.join(dir, part)
+        if look(dir)? is .Some(found) && !(found.kind is .Dir) {
+            fail Fault.new("it is not a folder")
+        }
+    }
+}
+
+/// The path of `old` once it is moved into `folder`, if that is possible and makes a difference.
+pub fn place_in(folder: str, old: str) -> Option<str> {
+    let slash = std.text.rfind(old, "/") ?? old.len
+    let from: view str = if slash < old.len { old[0..slash] } else { old[0..0] }
+    let name: view str = if slash < old.len { old[slash + 1..] } else { old[..] }
+    if from == folder || entry_within(folder, old) {
+        return .None
+    }
+    .Some(if folder.is_empty() { name.to_owned() } else { "$folder/$name" })
+}
+
+/// Whether both are names of one file, as on a disk that doesn't tell `A` from `a`.
+pub fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
+    match ((try std.sys.Fs.lstat(a)), (try std.sys.Fs.lstat(b))) {
+        (.Ok(left), .Ok(right)) => left.file_id() is .Some(x) && right.file_id() is .Some(y) && x == y
+        _ => false
+    }
+}
+
+/// Whether `path` is on `folder` itself or in a folder under it, by what the disk says as well as
+/// its name, so that `A` and `a` are one folder where the disk takes them so.
+priv fn within_entry(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let at = path.clone()
+    loop {
+        if same_entry(at, folder) { return true }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { return false }
+        at = up
+    }
+}
+
+/// Has the index call the file or folder at `old` what the disk does now, `new`, with all that is
+/// staged and not staged kept. Where case makes no difference, Git doesn't see that by itself.
+pub fn recase(root: str, old: str, new: str) needs { std.sys.Process, Shell } fails { Fault } {
+    let listed = answer(writing(root, ["ls-files", "-s", "-z", "--", old.clone()]), "")?
+    let data: [u8] = listed.view_of()
+    let old_bytes: [u8] = old
+    let new_bytes: [u8] = new
+    let gone: Vec<u8> = Vec.new()
+    let there: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, 0)
+        let entry = data[at..end]
+        at = end + 1
+        if entry.is_empty() { continue }
+        let tab = std.bytes.find_byte(entry, 0, entry.len, '\t')
+        if tab == entry.len { continue }
+        // A mode, id and stage, and the path.
+        let what = entry[0..tab]
+        let path = entry[tab + 1..]
+        if path.len < old_bytes.len || !std.bytes.eq(path[0..old_bytes.len], old_bytes) { continue }
+        let rest = path[old_bytes.len..]
+        let first_space = std.bytes.find_byte(what, 0, what.len, ' ')
+        let id_len = if first_space < what.len {
+            let after = what[first_space + 1..]
+            std.bytes.find_byte(after, 0, after.len, ' ')
+        } else { 0 }
+        gone.push_bytes("0 ")
+        for _ in 0..id_len { gone.push('0') }
+        gone.push_bytes("\t")
+        gone.push_bytes(path)
+        gone.push(0)
+        there.push_bytes(what)
+        there.push_bytes("\t")
+        there.push_bytes(new_bytes)
+        there.push_bytes(rest)
+        there.push(0)
+    }
+    if gone.is_empty() { return }
+    // The old names first, or they would be taken for the new ones.
+    gone.push_bytes(there.view_of())
+    tell(root, ["update-index", "-z", "--index-info"], gone.view_of())?
+}
+
+/// Moves `old` to `new` in `root`, unless something is there. With `git`, that is a repository.
+pub fn move_entry(root: str, old: str, new: str, git: bool) needs { std.sys.Fs, std.sys.Process, Shell, FileCalls } fails { Fault } {
+    check_entry(root, old)?
+    check_entry(root, new)?
+    let (from, to) = (std.path.join(root, old), std.path.join(root, new))
+    if old == new {
+        let _ = io(try std.sys.Fs.stat(from))?
+        return
+    }
+    let taken = look(to)? is .Some(_)
+    if taken && (!same_entry(from, to) || std.text.lower(old) != std.text.lower(new)) {
+        fail Fault.new("it exists already")
+    }
+    let parent = std.path.parent(to) ?? ""
+    // Found out later, it would have made folders on the way.
+    if is_folder(from) && (entry_within(new, old) || (!parent.is_empty() && within_entry(parent, from))) {
+        fail Fault.new("a folder can’t go into itself")
+    }
+    // A missing source fails before the folders on the way are made.
+    let _ = io(try std.sys.Fs.stat(from))?
+    if !parent.is_empty() { io(try std.sys.Fs.make_dir_all(parent))? }
+    if taken { io(try std.sys.Fs.rename(from, to))? } else { place_new(from, to)? }
+    // Two names of one file may also be links to it.
+    if git && taken {
+        let done = try recase(root, old, new)
+        if move done is .Err(why) {
+            let _ = try std.sys.Fs.rename(to, from)
+            fail why
+        }
+    }
+}
+
+/// Copies the file at `path` in `root` to a name beside it that is free, and returns that.
+pub fn duplicate_entry(root: str, path: str) -> str needs { std.sys.Fs, FileCalls } fails { Fault } {
+    check_entry(root, path)?
+    let slash = std.text.rfind(path, "/") ?? path.len
+    let start = if slash < path.len { slash + 1 } else { 0 }
+    // A name that starts with a dot is no extension.
+    let dot = std.text.rfind(path[start..], ".") ?? 0
+    let split = if dot > 0 { start + dot } else { path.len }
+    let n: u64 = 1
+    loop {
+        let name = if n == 1 {
+            "${path[0..split]} copy${path[split..]}"
+        } else {
+            "${path[0..split]} copy $n${path[split..]}"
+        }
+        let candidate = std.path.join(root, name)
+        if !is_there(candidate) {
+            let from = std.path.join(root, path)
+            copy_one(from, candidate, io(try std.sys.Fs.stat(from))?)?
+            return name
+        }
+        n += 1
+    }
+}
+
+/// Copies all of `from`, which may be anywhere, into `folder` in `root`. What can't be copied is
+/// left out, and told in the end.
+pub fn copy_entries(root: str, from: Vec<str>, folder: str) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    if !folder.is_empty() { check_entry(root, "$folder/_")? }
+    let into = std.path.join(root, folder)
+    let failed = ""
+    for source in from {
+        match (try copy_in(source, into)) {
+            .Ok(_) => {}
+            .Err(why) => {
+                if !failed.is_empty() { failed.push("\n") }
+                let name = std.path.file_name(source) ?? source.clone()
+                failed.push("$name: ${why.text}")
+            }
+        }
+    }
+    if !failed.is_empty() { fail Fault { text: failed } }
+}
+
+/// Copies `from` into the folder `into`, whole or not at all, unless its name is taken there.
+priv fn copy_in(from: str, into: str) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    let name = std.path.file_name(from) ?? fail Fault.new("it has no name")
+    let to = std.path.join(into, name)
+    if is_there(to) {
+        fail Fault.new("it exists already")
+    }
+    let meta = io(try std.sys.Fs.lstat(from))?
+    // There would be no end to it.
+    if meta.kind is .Dir {
+        let into_real = io(try std.sys.Fs.resolve(into))?
+        let from_real = io(try std.sys.Fs.resolve(from))?
+        if entry_within(into_real, from_real) || within_entry(into_real, from_real) {
+            fail Fault.new("a folder can’t go into itself")
+        }
+    }
+    copy_one(from, to, meta)?
+}
+
+/// Copies a file, a link or a folder with all that is in it to `to`, where nothing may be. Takes
+/// away again what it made if that fails.
+priv fn copy_one(from: str, to: str, meta: std.sys.Stat) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    let modes: Vec<(str, u16)> = []
+    copy_member(from, to, meta, mut modes)?
+    // Children precede their parents. Keep every folder writable until the
+    // last sibling is in place, so a failed copy can still remove its tree.
+    for i in 0..modes.len() {
+        let (path, mode) = modes[i]
+        if (try set_folder_mode(path, mode)) is .Err(why) {
+            let at = i
+            while at > 0 {
+                at -= 1
+                let _ = try set_folder_mode(modes[at].0, 0o700)
+            }
+            rollback_folder(to, why)?
+        }
+    }
+}
+
+priv fn rollback_folder(to: str, why: Fault) needs { std.sys.Fs } fails { Fault } {
+    if (try std.sys.Fs.remove_tree(to)) is .Err(_) {
+        fail Fault.new("${why.text}. Couldn’t remove the incomplete copy at $to")
+    }
+    fail why.clone()
+}
+
+priv fn copy_member(from: str, to: str, meta: std.sys.Stat, mut modes: Vec<(str, u16)>) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    if is_there(to) {
+        fail Fault.new("it exists already")
+    }
+    if meta.kind is .Symlink {
+        let target = io(try std.sys.Fs.read_link(from))?
+        io(try std.sys.Fs.symlink(target, to))?
+        return
+    }
+    if meta.kind is .Dir {
+        copy_folder(from, to, meta, mut modes)?
+        return
+    }
+    if !(meta.kind is .File) {
+        // Reading a pipe could wait forever.
+        fail Fault.new("it is no file or folder")
+    }
+    // COPYFILE_EXCL also protects a destination that appeared since is_there.
+    // On a collision it belongs to somebody else.
+    copy_as_is(from, to)?
+}
+
+/// Only roll back a destination that this operation created.
+priv fn copy_folder(from: str, to: str, meta: std.sys.Stat, mut modes: Vec<(str, u16)>) needs { std.sys.Fs, FileCalls } fails { Fault } {
+    io(try std.sys.Fs.create_dir_mode(to, 0o700))?
+    let copied = try {
+        for entry in io(try std.sys.Fs.list(from))? {
+            let source = std.path.join(from, entry.name)
+            let child = std.path.join(to, entry.name)
+            let child_meta = io(try std.sys.Fs.lstat(source))?
+            copy_member(source, child, child_meta, mut modes)?
+        }
+        modes.push((to.clone(), meta.mode))
+    }
+    if move copied is .Err(why) { rollback_folder(to, why)? }
+}
+
+/// Gives the folder at `path` the permission bits `mode`.
+priv fn set_folder_mode(path: str, mode: u16) needs { std.sys.Fs } fails { Fault } {
+    let fd = io(try std.sys.Fs.open(path, .Read))?
+    defer std.sys.Fs.close_quiet(move fd)
+    io(try std.sys.set_file_mode(fd, (mode & 0o7777).to_u32()))?
+}

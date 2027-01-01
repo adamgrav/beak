@@ -1,0 +1,191 @@
+namespace diffview.tests
+
+/// The keys that the diff gives its block, note and fold-word controls.
+const BLOCK_CONTROL: u64 = 281_474_976_710_656
+const NOTE_CONTROL: u64 = 562_949_953_421_312
+const WORDS_CONTROL: u64 = 3u64 << 48
+const FOLD_CONTROL: u64 = 4u64 << 48
+
+priv fn control_path(ix: u64) -> str { "root/diff/controls/#$ix/press" }
+
+priv fn row_no(r: kit.Rig<Desk, Msg>, file: u32, at: diffs.LineRef) -> u64 {
+    match r.s.d.rows.find(file, at) {
+        .Some(s) => r.s.d.rows.number(s).to_u64(),
+        .None => std.u64.MAX,
+    }
+}
+
+priv fn fold_spot(r: kit.Rig<Desk, Msg>, file: u32) -> Option<diffs.Spot> {
+    let bands = r.s.d.rows.files[file.to_u64()].bands
+    for i in 0..bands.len() {
+        if bands[i].kind is .Fold { gap: _ } { return .Some(diffs.Spot { file, band: i.to_u32() }) }
+    }
+    .None
+}
+
+test "diff controls have names and bounds for screen readers" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt")], 800.0, 600.0)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true), blocks: .Unstaged }]
+        r.s.d.cursor = cursor(0, new(12))
+        refit(mut r)
+        assert r.speak("root/diff/controls/#0/press") == "Collapse a.txt, button, expanded"
+        assert r.speak("root/diff/controls/#1/press") == "Open, button"
+        assert r.speak("root/diff/controls/#2/press") == "Edit, button"
+        let .Some(fold) = fold_spot(r, 0) else { assert false; return }
+        let fold_row = r.s.d.rows.number(fold).to_u64()
+        assert r.speak(control_path(FOLD_CONTROL + fold_row * 2)) == "Show 5 more lines above, button"
+        assert r.speak(control_path(WORDS_CONTROL + fold_row)) == "5 unmodified lines, button"
+        let .Some(words) = r.rect(control_path(WORDS_CONTROL + fold_row)) else { assert false; return }
+        let fy = (r.s.d.rows.y(fold) - r.s.d.scroll.y.to_f64()).to_f32()
+        assert words.x == 50.0 && (words.y - fy).abs() < 0.01 && words.h == 32.0 && words.w > 0.0
+        let blocks = r.s.files[0].blocks()
+        let b_row = row_no(r, 0, blocks[1].first())
+        let discard = control_path(BLOCK_CONTROL + b_row * 4)
+        let stage = control_path(BLOCK_CONTROL + b_row * 4 + 1)
+        assert r.speak(discard) == "Discard this block, button"
+        assert r.speak(stage) == "Stage this block, button"
+        let .Some(dr) = r.rect(discard) else { assert false; return }
+        let .Some(sr) = r.rect(stage) else { assert false; return }
+        let by = y_of(r, 0, new(31)) - 9.0
+        assert dr.x == 736.0 && (dr.y - by).abs() < 0.01 && dr.w == 22.0 && dr.h == 18.0
+        assert sr.x == 760.0 && (sr.y - by).abs() < 0.01 && sr.w == 22.0 && sr.h == 18.0
+        let plus_row = row_no(r, 0, new(12))
+        let plus = control_path(NOTE_CONTROL + plus_row * 2 + 1)
+        assert r.speak(plus) == "Comment on this line, button"
+        let .Some(pr) = r.rect(plus) else { assert false; return }
+        let py = y_of(r, 0, new(12)) - 10.0 + (r.s.d.grid.code.line_h - 16.0) / 2.0
+        assert pr.x == r.s.d.gutter_w(r.s.files, 0) - 10.0 && (pr.y - py).abs() < 0.01 && pr.w == 16.0 && pr.h == 16.0
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true), blocks: .Staged }]
+        refit(mut r)
+        assert r.rect(discard) is .None
+        assert r.speak(control_path(BLOCK_CONTROL + b_row * 4 + 2)) == "Unstage this block, button"
+        r.close()
+    }
+}
+
+test "diff controls press the events their mouse targets do" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt")], 800.0, 600.0)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true), blocks: .Unstaged }]
+        r.s.d.cursor = cursor(0, new(12))
+        refit(mut r)
+        let blocks = r.s.files[0].blocks()
+        // No pointer input is needed to find the block.
+        let b_row = row_no(r, 0, blocks[1].first())
+        assert press(mut r, control_path(BLOCK_CONTROL + b_row * 4))
+        assert r.s.last() == .Block { file: 0, block: blocks[1], deed: .Discard }
+        assert press(mut r, control_path(BLOCK_CONTROL + b_row * 4 + 1))
+        assert r.s.last() == .Block { file: 0, block: blocks[1], deed: .Stage }
+        let plus_row = row_no(r, 0, new(12))
+        assert press(mut r, control_path(NOTE_CONTROL + plus_row * 2 + 1))
+        assert r.s.last() == .Comment { lines: diffs.Lines.one(0, new(12)) }
+        let .Some(fold) = fold_spot(r, 0) else { assert false; return }
+        let fold_row = r.s.d.rows.number(fold).to_u64()
+        assert r.s.d.rows.find(0, new(1)) is .None
+        assert press(mut r, control_path(WORDS_CONTROL + fold_row))
+        assert r.s.d.rows.find(0, new(1)) is .Some(_)
+        r.close()
+    }
+}
+
+test "diff controls leave when disabled or clipped by scrolling" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt")], 800.0, 300.0)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true), blocks: .Unstaged }]
+        r.s.d.cursor = cursor(0, new(12))
+        refit(mut r)
+        let blocks = r.s.files[0].blocks()
+        let b_row = row_no(r, 0, blocks[0].first())
+        let block = control_path(BLOCK_CONTROL + b_row * 4 + 1)
+        let plus_row = row_no(r, 0, new(12))
+        let plus = control_path(NOTE_CONTROL + plus_row * 2 + 1)
+        let .Some(fold) = fold_spot(r, 0) else { assert false; return }
+        let fold_row = r.s.d.rows.number(fold).to_u64()
+        let fold_button = control_path(FOLD_CONTROL + fold_row * 2)
+        let words = control_path(WORDS_CONTROL + fold_row)
+        assert r.rect(block) is .Some(_) && r.rect(plus) is .Some(_) && r.rect(fold_button) is .Some(_) && r.rect(words) is .Some(_)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true), blocks: .None }]
+        refit(mut r)
+        assert r.rect(block) is .None && !press(mut r, block)
+        r.s.d.looks = [diffview.Look { buttons: buttons(true, true), blocks: .Unstaged }]
+        r.s.d.notes = false
+        refit(mut r)
+        assert r.rect(plus) is .None && !press(mut r, plus)
+        r.s.d.notes = true
+        refit(mut r)
+        assert r.rect(block) is .Some(_) && r.rect(plus) is .Some(_)
+        r.s.d.scroll_to(r.s.files, 600.0)
+        refit(mut r)
+        assert r.s.d.scroll.y == r.s.d.scroll.most_y() && r.s.d.scroll.y > 0.0
+        assert r.rect(block) is .None && r.rect(plus) is .None && r.rect(fold_button) is .None && r.rect(words) is .None
+        assert !press(mut r, block) && !press(mut r, plus) && !press(mut r, fold_button) && !press(mut r, words)
+        assert r.rect("root/diff/controls/#0/press") is .Some(_)
+        r.close()
+    }
+}
+
+test "diff controls follow split rows and describe the editable text" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        for split in [true, false] {
+            let r = desk([sample("a.txt")], 800.0, 600.0, split)
+            r.s.d.looks = [diffview.Look { blocks: .Staged }]
+            refit(mut r)
+            let block = r.s.files[0].blocks()[0]
+            let path = control_path(BLOCK_CONTROL + row_no(r, 0, block.first()) * 4 + 2)
+            assert press(mut r, path)
+            assert r.s.last() == .Block { file: 0, block, deed: .Unstage }
+            assert r.s.d.edit(r.s.files, 0, .Some(12))
+            refit(mut r)
+            assert r.speak("root/diff/input") == "a.txt, text field, line 12"
+            assert !press(mut r, path)
+            r.close()
+        }
+    }
+}
+
+test "diff controls refuse delayed presses after a change of state or a refresh" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt")], 800.0, 600.0)
+        let rev = r.s.d.rows.rev
+        let .Some(s) = r.s.d.rows.find(0, new(10)) else { assert false; return }
+        let .Some((chunk, block)) = r.s.files[0].block_at(r.s.d.rows.band(s).chunk) else { assert false; return }
+        let stage = diffview.Zone.Block { file: 0, chunk, rev, deed: .Stage }
+        let plus = diffview.Zone.Plus { file: 0, at: new(10), rev }
+        r.s.d.looks = [diffview.Look { blocks: .Staged }]
+        assert r.s.d.handle(r.s.files, .Press { on: stage }).did == .Nothing
+        r.s.d.looks = [diffview.Look { blocks: .Unstaged }]
+        assert r.s.d.handle(r.s.files, .Press { on: stage }).did == .Block { file: 0, block, deed: .Stage }
+        r.s.d.refresh(r.s.files, r.s.files, ["a.txt"])
+        assert r.s.d.rows.rev != rev
+        assert r.s.d.handle(r.s.files, .Press { on: stage }).did == .Nothing
+        assert r.s.d.handle(r.s.files, .Press { on: plus }).did == .Nothing
+        r.close()
+    }
+}
+
+test "the sticky header covers the next file's buttons until they scroll into view" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([sample("a.txt"), sample("b.txt")], 800.0, 250.0)
+        r.s.d.looks = [
+            diffview.Look { buttons: buttons(true, true) }
+            diffview.Look { buttons: buttons(true, true) }
+        ]
+        refit(mut r)
+        let top = r.s.d.rows.top(1).to_f32()
+        r.s.d.scroll_to(r.s.files, top - 10.0)
+        refit(mut r)
+        assert r.s.d.sticky() == .Some(0)
+        assert r.rect(control_path(1)) is .Some(_)
+        assert r.rect(control_path(101)) is .None && !press(mut r, control_path(101))
+        r.s.d.scroll_to(r.s.files, top - 20.0)
+        refit(mut r)
+        let .Some(box) = r.rect(control_path(101)) else { assert false; return }
+        assert box.y == diffview.HEADER_H && box.h == 10.0
+        r.s.d.scroll_to(r.s.files, top + 50.0)
+        refit(mut r)
+        assert r.s.d.sticky() == .Some(1) && r.rect(control_path(1)) is .None
+        assert r.speak(control_path(101)) == "Open, button"
+        r.close()
+    }
+}

@@ -1,0 +1,162 @@
+/// Paths and transforms as SVG writes them.
+namespace vector
+
+/// Appends the path that `d` describes. What cannot be read ends the path, and what came before stays.
+fn read_path(d: str, mut out: Path) {
+    let b: [u8] = d
+    let at: u64 = 0
+    // The command, in lower case, and whether it counts from the pen.
+    let (command, near): (u8, bool) = (0, false)
+    let pen = Point.at(0.0, 0.0)
+    let start = pen
+    // The control point before the pen, for the curves that go on smoothly, and which kind it was of.
+    let (control, kind): (Point, u8) = (pen, 0)
+    while true {
+        at = skip_commas(b, at)
+        if at >= b.len { break }
+        if std.text.is_ascii_alpha(b[at]) {
+            command = b[at] | 32
+            near = b[at] >= 97
+            at += 1
+        }
+        let from = if near { pen } else { Point.at(0.0, 0.0) }
+        if command == 122 {
+            out.close()
+            pen = start
+            kind = 0
+            command = 0
+            continue
+        }
+        if command == 97 {
+            let .Some(rx) = next_number(d, mut at) else { break }
+            let .Some(ry) = next_number(d, mut at) else { break }
+            let .Some(turn) = next_number(d, mut at) else { break }
+            let .Some(large) = next_flag(d, mut at) else { break }
+            let .Some(clockwise) = next_flag(d, mut at) else { break }
+            let .Some(to) = next_point(d, mut at, from) else { break }
+            out.arc_to(rx, ry, turn * (std.f32.PI / 180.0), large, clockwise, to.x, to.y)
+            pen = to
+            kind = 0
+            continue
+        }
+        if command == 104 {
+            let .Some(x) = next_number(d, mut at) else { break }
+            pen.x = from.x + x
+            out.line_to(pen.x, pen.y)
+            kind = 0
+            continue
+        }
+        if command == 118 {
+            let .Some(y) = next_number(d, mut at) else { break }
+            pen.y = from.y + y
+            out.line_to(pen.x, pen.y)
+            kind = 0
+            continue
+        }
+        if command != 109 && command != 108 && command != 99 && command != 115 && command != 113 && command != 116 { break }
+        let .Some(p) = next_point(d, mut at, from) else { break }
+        let mirrored = Point.at(2.0 * pen.x - control.x, 2.0 * pen.y - control.y)
+        if command == 109 {
+            out.move_to(p.x, p.y)
+            pen = p
+            start = p
+            kind = 0
+            // Further points are lines.
+            command = 108
+        } else if command == 108 {
+            out.line_to(p.x, p.y)
+            pen = p
+            kind = 0
+        } else if command == 116 {
+            control = if kind == 2 { mirrored } else { pen }
+            out.quad_to(control.x, control.y, p.x, p.y)
+            pen = p
+            kind = 2
+        } else {
+            let .Some(q) = next_point(d, mut at, from) else { break }
+            if command == 113 {
+                out.quad_to(p.x, p.y, q.x, q.y)
+                control = p
+                pen = q
+                kind = 2
+            } else if command == 115 {
+                let first = if kind == 3 { mirrored } else { pen }
+                out.cubic_to(first.x, first.y, p.x, p.y, q.x, q.y)
+                control = p
+                pen = q
+                kind = 3
+            } else {
+                let .Some(r) = next_point(d, mut at, from) else { break }
+                out.cubic_to(p.x, p.y, q.x, q.y, r.x, r.y)
+                control = q
+                pen = r
+                kind = 3
+            }
+        }
+    }
+}
+
+@inline
+priv fn next_point(d: str, mut at: u64, from: Point) -> Option<Point> {
+    let .Some(x) = next_number(d, mut at) else { return .None }
+    let .Some(y) = next_number(d, mut at) else { return .None }
+    .Some(Point.at(from.x + x, from.y + y))
+}
+
+/// Appends the corners that `points` lists. There have to be two of them.
+fn read_corners(points: str, closed: bool, mut out: Path) {
+    let at: u64 = 0
+    let zero = Point.at(0.0, 0.0)
+    let .Some(p) = next_point(points, mut at, zero) else { return }
+    let .Some(q) = next_point(points, mut at, zero) else { return }
+    out.move_to(p.x, p.y)
+    out.line_to(q.x, q.y)
+    while next_point(points, mut at, zero) is .Some(r) { out.line_to(r.x, r.y) }
+    if closed { out.close() }
+}
+
+/// The map that a list of transforms stands for. Unknown ones do nothing, and one with something else than numbers
+/// takes all of the list with it.
+fn read_transform(s: str) -> Matrix {
+    let b: [u8] = s
+    let all = Matrix.identity()
+    let i: u64 = 0
+    while true {
+        i = skip_commas(b, i)
+        let from = i
+        while i < b.len && std.text.is_ascii_alpha(b[i]) { i += 1 }
+        let name = s[from..i]
+        i = skip_space(b, i)
+        if i >= b.len || b[i] != 40 { break }
+        let end = std.bytes.find_byte(b, i, b.len, 41)
+        if end >= b.len { break }
+        let inside = s[i + 1..end]
+        i = end + 1
+        let n: [f32; 6] = [0.0; 6]
+        let (count, at): (u64, u64) = (0, 0)
+        while next_number(inside, mut at) is .Some(v) {
+            if count < 6 { n[count] = v }
+            count += 1
+        }
+        if skip_commas(inside, at) < inside.len { return Matrix.identity() }
+        let .Some(one) = transform_of(name, n, count) else { continue }
+        all = all.times(one)
+        if !all.is_finite() { return Matrix.identity() }
+    }
+    all
+}
+
+priv fn transform_of(name: str, n: [f32; 6], count: u64) -> Option<Matrix> {
+    let turn = n[0] * (std.f32.PI / 180.0)
+    match name {
+        "matrix" if count == 6 => .Some(Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] })
+        "translate" if count == 1 || count == 2 => .Some(Matrix.translate(n[0], n[1]))
+        "scale" if count == 1 => .Some(Matrix.scale(n[0], n[0]))
+        "scale" if count == 2 => .Some(Matrix.scale(n[0], n[1]))
+        "rotate" if count == 1 => .Some(Matrix.rotate(turn))
+        "rotate" if count == 3 => .Some(Matrix.translate(n[1], n[2]).times(Matrix.rotate(turn)).times(Matrix.translate(-n[1], -n[2])))
+        "skewX" if count == 1 => .Some(Matrix { c: std.f32.tan(turn) })
+        "skewY" if count == 1 => .Some(Matrix { b: std.f32.tan(turn) })
+        _ => .None
+    }
+}

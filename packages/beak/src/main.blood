@@ -1,0 +1,214 @@
+/// Where Beak starts.
+namespace beak
+
+fn draw_window(win: u32, w: World, mut v: ui.View<Msg>) { w.draw(win, mut v) }
+
+/// The loop of the interface, until the last window is closed.
+fn interface(mut w: World, mut benches: Benches) -> u8 needs { std.sys.Stdio, Around, kit.Fonts, std.sys.Env } {
+    let r = ui.app.Runner.open<u32, Msg>()
+    defer r.close()
+    r.share_events()
+    kit.load_icons(mut r)
+    code_fonts(mut r, "")
+    r.font(kit.FACE_ITALIC, ".AppleSystemUIFontItalic", 0)
+    r.font(kit.FACE_BOLD_ITALIC, ".AppleSystemUIFontEmphasizedItalic", 0)
+    benches.follow(w.app)
+    let told = false
+    let opening = true
+    let failures = 0u64
+    defer { if opening { mac.finish_launch() } }
+    while r.next_prepared(
+        mut w,
+        { w, mut sh => w.shell(mut sh) },
+        { mut w, mut windows => let _ = w.dress(mut windows, true) },
+        ui.app.Renderer { draw: draw_window },
+        { mut w, move msg, mut cmds => w.update(mut benches, move msg, mut cmds) },
+    ) {
+        if opening { mac.finish_launch(); opening = false }
+        // A failed Metal host leaves no window to receive Quit. Allow a
+        // transient retry, then end through the normal worker clean-up.
+        if r.open_error_count() > 0 && !w.app.windows.is_empty() {
+            failures += 1
+            if r.open_count() == 0 && failures >= 3 {
+                std.sys.Stdio.eprintln("Beak could not open a window. Check the display and Metal availability.")
+                return 2
+            }
+            if failures == 3 { std.sys.Stdio.eprintln("Beak could not open all windows. Retrying the remaining windows.") }
+        } else { failures = 0 }
+        w.keep_due(benches)
+        if w.dress(mut r) { r.invalidate_all() }
+        if !told && !w.app.dirs.review && !w.ready.is_empty() { told = true; repo.say_started(repo.own_vars()) }
+        w.compose(mut r)
+        w.play(mut r)
+        if w.script.due() is .None { w.point(mut r) }
+    }
+    0
+}
+
+fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>, fresh: std.sync.Channel<terminal.Fresh>, bells: terminal.Bells, orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) -> u8 needs { std.sys.Stdio, Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env } {
+    scope {
+        let work = fork { repo.serve(jobs) }
+        let hall = fork { terminal.serve(fresh, bells) }
+        let painters = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..PAINTERS { painters.push_linear(fork { paint_pictures(orders, made, wake) }) }
+        let status = interface(mut w, mut benches)
+        benches.stop()
+        std.tasks.Task.join_ok(move work)
+        std.tasks.Task.join_ok(move hall)
+        Vec.drain_with(move painters) { move one => one.join_ok() }
+        status
+    }
+}
+
+/// The folder to open, or the file to open with the folder it is in.
+fn asked_for(exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    // A bundle receives open requests from Finder. A command without a path
+    // opens the directory the user is standing in.
+    if repo.resources(exe) is .Some(_) { .None } else { repo.dir_from_args() }
+}
+
+/// Brings back the windows of the last run, and `folder` with them. The window in use is the last.
+fn open_first(seed: u64, dirs: Dirs, folder: Option<str>, tab_width: u64) -> (App, Vec<repo.Keeper>) needs { Machine, std.tasks.Tasks } {
+    let app = App.new(seed)
+    app.dirs = dirs.clone()
+    app.tab_width = tab_width
+    let keepers = Vec.new_linear<repo.Keeper>()
+    let found: Vec<repo.Ended> = []
+    // Without this, windows are not kept, and quitting asks about unsaved text.
+    if dirs.state is .Some(state) && move (try repo.Keeper.begin(state)) is .Ok((keeper, ended)) {
+        keepers.push_linear(move keeper)
+        found = ended
+    }
+    let useful: Vec<repo.Ended> = []
+    found.drain_with { move f => if f.is_useful() { useful.push(f) } else { f.forget() } }
+    repo.sort_ended(mut useful)
+    let root: Option<str> = .None
+    if !useful.is_empty() && folder is .Some(path) && (try repo.open(path)) is .Ok((at, _)) { root = .Some(at) }
+    let first: Option<u64> = .None
+    for i in 0..useful.len() {
+        let k = useful[i].kept
+        // The one used last, or the one with that folder.
+        if !k.is_small() && (folder is .None || root == .Some(k.root.clone())) && !(folder is .Some(_) && first is .Some(_)) { first = .Some(i) }
+    }
+    let last: Option<repo.Ended> = if first is .Some(i) { useful.try_remove(i) } else { .None }
+    let main = last is .Some(_)
+    let ordered: Vec<repo.Ended> = []
+    let small: Vec<repo.Ended> = []
+    // Owners precede their small windows. Keep the requested window on top.
+    useful.drain_with { move f => if f.kept.is_small() { small.push(f) } else { ordered.push(f) } }
+    ordered.append_move(small)
+    if move last is .Some(f) { ordered.push(f) }
+
+    // Only the independent folder reads run concurrently. Even when a
+    // listing fails, the journal and the tabs must keep their original order.
+    let reads = std.tasks.for_n_bounded(ordered.len(), 3) { i => read_folder(ordered[i].kept.folder()) }
+    let i: u64 = 0
+    ordered.drain_with { move f =>
+        let read = std.mem.take(mut reads[i])
+        i += 1
+        let kept = keepers[0].claim(f, "window-${app.keys + 1}")
+        let _ = app.open_read(move read, .None, .Some(kept))
+    }
+    if !main { let _ = app.open(folder, .None) }
+    (move app, move keepers)
+}
+
+/// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.
+pub fn start(move script: Script, feed: Option<str> = .None, profile: repo.Profile = .Regular) -> u8 needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env, std.sys.Stdio } {
+    mac.prepare()
+    let w = World { app: App.new(repo.now_ms() * 1000), script }
+    let vars = repo.own_vars()
+    let exe = std.os.self_path() ?? ""
+    let review = profile != .Regular
+    w.home = repo.Home.of(vars, profile)
+    w.app.dirs = Dirs { home: std.sys.Env.var("HOME"), exe: exe.clone(), review }
+    if w.home is .Some(home) {
+        w.app.dirs.state = .Some(home.state.clone())
+        w.app.dirs.settings = .Some(home.settings.clone())
+        if !review { w.site = .Some(site_for(exe, home, feed)) }
+        w.zoom = (repo.read_zoom(home.state) * 1000.0).round().to_u64()
+        w.daily = !review && repo.is_daily(home)
+    }
+    let made = try Benches.new()
+    match move made {
+        .Ok(benches) => {
+            w.wake = benches.wake.fd
+            w.shells = benches.shells.fd()
+            let settings_error = w.apply_settings()
+            let tab_width = w.app.tab_width
+            let seed = w.app.next
+            let dirs = w.app.dirs.clone()
+            let folder = asked_for(exe)
+            let (app, keepers) = scope {
+                let initial = fork { open_first(seed, dirs, folder, tab_width) }
+                mac.start_app()
+                initial.join_ok()
+            }
+            w.app = move app
+            keepers.drain_with { move k => benches.keeper.push_linear(move k) }
+            if settings_error is .Some(why) { w.bad_settings(why) }
+            if !review && w.home is .Some(home) && repo.take_updated(home, repo.APP_VERSION) {
+                w.updates.phase = .Updated
+                w.app.each(w.front()) { mut s => s.pill.open = true }
+            }
+            if w.site is .Some(site) && repo.failed_update(site) is .Some(why) {
+                w.app.each(w.front()) { mut s => s.notice("Beak couldn’t be updated", "This is still version ${repo.APP_VERSION}.\n$why") }
+            }
+            let now = repo.now_ms()
+            w.app.each(w.front()) { mut s => s.keeping.used = now }
+            w.tell_updates()
+            let jobs = benches.desks.jobs
+            let fresh = benches.hall.fresh
+            let bells = benches.hall.bells
+            let orders = benches.easel.orders
+            let made = benches.easel.made
+            let wake = benches.wake
+            let status = if benches.keeper.is_empty() { staffed(mut w, mut benches, jobs, fresh, bells, orders, made, wake) } else {
+                scope {
+                    let keep = benches.keeper[0].jobs
+                    let writer = fork { repo.write_kept(keep) }
+                    let code = staffed(mut w, mut benches, jobs, fresh, bells, orders, made, wake)
+                    std.tasks.Task.join_ok(move writer)
+                    code
+                }
+            }
+            benches.release()
+            status
+        }
+        .Err(why) => { std.sys.Stdio.eprintln("Beak can't start: ${why.text}"); 2u8 }
+    }
+}
+
+fn site_for(exe: str, home: repo.Home, feed: Option<str>) -> repo.Site needs { std.sys.Fs } {
+    let site = repo.Site.new(exe, repo.APP_VERSION, home)
+    let .Some(folder) = feed else { return site }
+    repo.Site { key: (std.sys.Fs.read_text("$folder/update.pub") ?? "").trim(), fetch: repo.Fetch.folder(folder), notarized: false, ..site }
+}
+
+/// Goes on as the program that replaces the app, if it was started for that.
+pub fn handed_over(feed: Option<str> = .None) -> Option<u8> needs { repo.Machine, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let args = std.os.args()
+    let apply = repo.is_handover(args)
+    let .Some(home) = repo.Home.of(repo.own_vars()) else { return if apply { .Some(2) } else { .None } }
+    let site = site_for(std.os.self_path() ?? "", home, feed)
+    if apply { return .Some(repo.replace_app(args, site).to_u8()) }
+    if repo.recover_update(site) { return .Some(0) }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, vector.CoreText, ui.WindowHost, ui.desktop.DesktopSys, mac.Mac, kit.Fonts, repo.WakePipe, repo.Trust, repo.Foundation, repo.FileCalls, pty.PtySys, terminal.JobControl, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { ui.desktop.Host.Live, repo.Trash.Finder } {
+            if repo.resources(std.os.self_path() ?? "") is .Some(_) {
+                // Started from the Finder, it has none of what the user's shell sets up.
+                let vars = repo.own_vars()
+                provide { repo.Shell.Login(vars, "") } {
+                    if handed_over() is .Some(code) { return code }
+                    start(Script {})
+                }
+            } else {
+                provide { repo.Shell.Fixed(repo.own_vars()) } { start(Script {}) }
+            }
+        }
+    }
+}

@@ -1,0 +1,110 @@
+/// Replace All from the sidebar against a real Git worktree, two dirty buffers and an ignored file.
+namespace beak
+
+priv fn run_replace(mut s: Window, mut tx: Tx, worker: repo.Worker<Diff>) needs { Ground } {
+    let wishes = std.mem.take(mut tx.wishes)
+    for w in wishes { if w is .Run { op } { worker.run(op.clone()) } }
+    assert worker.deliver() is .Some(_)
+    while worker.answer() is .Some(a) { s.answered(a, mut tx) }
+}
+
+test "search sidebar replace and undo skip only files changed in between" {
+    provide { std.sys.Host, repo.FileCalls, repo.WakePipe, std.tasks.PoolTasks, repo.Trash.Folder("/nowhere"), repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("sidebar-replace-undo", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a_disk = "one\r\na\r\n"
+        let a_draft = "one\r\na one\r\n"
+        let a_new = "two\r\na two\r\n"
+        let b_disk = "one\r\nb\r\n"
+        let b_draft = "one\r\nb one\r\n"
+        let b_new = "two\r\nb two\r\n"
+        let c_old = "one\r\nc\r\n"
+        let c_new = "two\r\nc\r\n"
+        let ignored_disk = "one\r\nignored\r\n"
+        let ignored_draft = "one\r\nignored one\r\n"
+        std.sys.Fs.write_atomic("$root/a", a_disk)?
+        std.sys.Fs.write_atomic("$root/b", b_disk)?
+        std.sys.Fs.write_atomic("$root/c", c_old)?
+        std.sys.Fs.write_atomic("$root/ignored", ignored_disk)?
+        assert git_says(root, ["init", "-q"]) is .Some(_)
+        std.sys.Fs.write_atomic("$root/.gitignore", "ignored\n")?
+        let wake = repo.Wake.new()?
+        defer wake.close()
+        let worker: repo.Worker<Diff> = repo.Worker.hold(root, true, wake)
+        defer worker.close()
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let .Some(ia) = s.pane.find("a") else { assert false; return }
+        s.pane.open[ia].edit.set_caret(5)
+        s.pane.open[ia].edit.insert(" one")
+        s.typed(mut tx)
+        s.open("b", .None, true, mut tx)
+        let .Some(ib) = s.pane.find("b") else { assert false; return }
+        s.pane.open[ib].edit.set_caret(5)
+        s.pane.open[ib].edit.insert(" one")
+        s.typed(mut tx)
+        // An ignored/outside file that the search did not include keeps its draft.
+        s.edits.opened("ignored", ignored_disk)
+        s.edits.changed("ignored", ignored_draft.clone())
+        assert s.edits.draft("a") == .Some(a_draft.clone()) && s.pane.open[ia].crlf
+        assert s.edits.draft("b") == .Some(b_draft.clone()) && s.pane.open[ib].crlf
+        assert s.edits.draft("ignored") == .Some(ignored_draft.clone())
+
+        s.open_search(mut tx)
+        s.search.wanted.field.set("one")
+        s.search.with.set("two")
+        s.on(.Press { what: .Replacing }, mut tx)
+        let stop = repo.Stop.new()
+        defer repo.Stop.release(move stop)
+        let .Ask { question: .Search { git, query, with: .Some(with), drafts, limit, .. } } = tx.wishes.pop()? else { assert false; return }
+        assert git && with == "two"
+        let matcher = query.matcher()?
+        let found = repo.search(root, git, matcher, .Some(matcher.replacement(with)), drafts, limit, stop)?
+        s.replied(.Search, .Found { found }, mut tx)
+        s.on(.Press { what: .ReplaceAll }, mut tx)
+        let .Some(ask) = s.asking() else { assert false; return }
+        assert ask.title == "Replace all?"
+        assert ask.message == "Replace 5 results in 3 files with “two”?\nFiles with unsaved edits stay unsaved."
+
+        tx.wishes.clear()
+        s.answer(.Replace, mut tx)
+        assert s.edits.draft("a") == .Some(a_new.clone()) && s.pane.open[ia].text() == a_new
+        assert s.edits.draft("b") == .Some(b_new.clone()) && s.pane.open[ib].text() == b_new
+        assert s.edits.draft("ignored") == .Some(ignored_draft.clone())
+        assert std.sys.Fs.read_text("$root/c")? == c_old
+        assert s.search.replaced is .Some(done) && done.count == 4 && done.drafts.len() == 2 && done.saved.is_empty()
+        assert tx.wishes.any { w =>
+            w is .Run { op: .Replace { what } } && what.files.len() == 1 && what.files[0].0 == "c" && what.with == "two"
+        }
+
+        run_replace(mut s, mut tx, worker)
+        assert std.sys.Fs.read_text("$root/c")? == c_new
+        assert s.search.replaced is .Some(done) && done.count == 5 && done.saved.len() == 1 && done.drafts.len() == 2
+
+        s.activate(ia)
+        s.pane.open[ia].edit.set_caret(0)
+        s.pane.open[ia].edit.insert("!")
+        s.typed(mut tx)
+        let a_changed = "!two\r\na two\r\n"
+        assert s.edits.draft("a") == .Some(a_changed.clone())
+
+        tx.wishes.clear()
+        s.on(.Press { what: .UndoReplace }, mut tx)
+        assert s.edits.draft("a") == .Some(a_changed.clone()) && s.pane.open[ia].text() == a_changed
+        assert s.edits.draft("b") == .Some(b_draft.clone()) && s.pane.open[ib].text() == b_draft
+        assert s.edits.draft("ignored") == .Some(ignored_draft.clone())
+        assert s.edits.ask is .Some(.Notice { title, message }) && title == "Couldn’t undo everything" && message == "a: it changed in the meantime"
+        assert s.search.replaced is .None && s.search.status == "Undoing…"
+        assert tx.wishes.any { w =>
+            w is .Run { op: .Restore { files } } && files.len() == 1 && files[0].path == "c" && files[0].old == c_old && files[0].new == c_new
+        }
+
+        run_replace(mut s, mut tx, worker)
+        assert std.sys.Fs.read_text("$root/c")? == c_old
+        assert s.edits.draft("a") == .Some(a_changed.clone()) && s.pane.open[ia].text() == a_changed
+        assert s.edits.draft("b") == .Some(b_draft.clone()) && s.pane.open[ib].text() == b_draft
+        assert s.edits.draft("ignored") == .Some(ignored_draft.clone())
+        assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Couldn’t undo everything"
+    }
+}

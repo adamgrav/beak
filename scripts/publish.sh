@@ -2,7 +2,8 @@
 # Publishes target/releases/VERSION on GitHub, where people download it and Beak looks for updates.
 set -eu
 cd "$(dirname "$0")/.."
-version=$(cargo pkgid -p beak | sed 's/.*[#@]//')
+version=$(sed -n 's/^    version: "\(.*\)"/\1/p' packages/beak/package.blood)
+test -n "$version"
 files=target/releases/$version
 notes=docs/releases/$version.md
 repo=adamgrav/beak

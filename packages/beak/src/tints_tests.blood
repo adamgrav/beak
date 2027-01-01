@@ -1,0 +1,375 @@
+/// The colours that show, kept as a file or a diff scrolls, and brought up to date when it changes.
+namespace beak
+
+priv fn tints_same(a: [kit.Tint], b: [kit.Tint]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn code_lines(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("let value_$i = compute(input[$i], \"some text\") + offset;\n") }
+    out
+}
+
+priv fn open_at(text: str, path: str, y: f32, h: f32) -> Buffer {
+    let b = Buffer.new(1, path, text, .None, false)
+    b.view.fit(b.edit, 400.0, h)
+    let _ = b.view.scroll.to(0.0, y)
+    b.view.fit(b.edit, 400.0, h)
+    b
+}
+
+priv fn cooked_at(text: str, path: str, y: f32, h: f32) -> Buffer {
+    let b = open_at(text, path, y, h)
+    b.colour()
+    while b.reads_on() { b.colour() }
+    b
+}
+
+priv fn assert_frame(b: Buffer, text: str, path: str, y: f32, h: f32) {
+    let fresh = cooked_at(text, path, y, h)
+    let (first, end) = b.view.lines(b.edit)
+    let (fresh_first, fresh_end) = fresh.view.lines(fresh.edit)
+    assert first == fresh_first && end == fresh_end
+    for i in first..end { assert tints_same(b.tints_of(i), fresh.tints_of(i)) }
+}
+
+test "a file scrolled a little keeps its overlapping colours" {
+    let text = code_lines(60)
+    let h: f32 = 100.0
+    let b = open_at(text, "a.rs", 0.0, h)
+    b.colour()
+    let (first, end) = b.view.lines(b.edit)
+    assert end > first + 1
+    let built = b.colours.built
+    assert built == end - first
+    assert_frame(b, text, "a.rs", 0.0, h)
+    // Looking again, and reading the rest of the file, builds none of the rows that show.
+    b.colour()
+    assert b.colours.built == built
+    let y = b.view.grid.code.line_h * 2.0
+    let _ = b.view.scroll.to(0.0, y)
+    b.view.fit(b.edit, 400.0, h)
+    b.colour()
+    let (next_first, next_end) = b.view.lines(b.edit)
+    assert next_first == first + 1 && next_end == end + 2
+    assert b.colours.built == built + 2
+    assert_frame(b, text, "a.rs", y, h)
+    // A large scroll matches a fresh render too.
+    let far = b.view.grid.code.line_h * 40.0
+    let _ = b.view.scroll.to(0.0, far)
+    b.view.fit(b.edit, 400.0, h)
+    b.colour()
+    assert_frame(b, text, "a.rs", far, h)
+}
+
+test "typing while a long file is being read changes what shows" {
+    let text = code_lines(3000)
+    let h: f32 = 100.0
+    let y = 2900.0 * 20.0
+    let b = open_at(text, "a.rs", y, h)
+    b.colour()
+    let (first, end) = b.view.lines(b.edit)
+    assert end > first
+    // Reading has not reached these lines yet, so they have no colours.
+    assert b.tints_of(first).len == 0
+    // Edit at the top while the rest is still unread, and type again before it catches up.
+    b.edit.set_caret(0)
+    b.edit.insert("/*")
+    b.colour()
+    b.edit.insert(" ")
+    b.colour()
+    while b.reads_on() { b.colour() }
+    let now = b.edit.text.all()
+    assert_frame(b, now, "a.rs", y, h)
+    assert b.tints_of(first).len > 0
+}
+
+test "a file whose path changes is coloured for its new language" {
+    let text = "fn main() { let value = 1; }\n"
+    let b = open_at(text, "a.txt", 0.0, 100.0)
+    b.colour()
+    assert b.tints_of(0).len == 0 && b.colours.path == "a.txt"
+    b.path = "a.rs"
+    b.colour()
+    let fresh = cooked_at(text, "a.rs", 0.0, 100.0)
+    assert b.tints_of(0).len > 0 && tints_same(b.tints_of(0), fresh.tints_of(0))
+    b.path = "a.txt"
+    b.colour()
+    assert b.tints_of(0).len == 0
+}
+
+/// Full colours of line `line` counted from 1, for a Rust text that is read to its end.
+priv fn expected_rust(text: str, line: u32) -> Vec<kit.Tint> {
+    let s = highlights.Session.new(highlights.Lang.from_tag("rust"), text)
+    s.finish()
+    let spans: Vec<highlights.Span> = []
+    if line >= 1 && (line - 1).to_u64() < s.lines() { let _ = s.spans((line - 1).to_u64(), mut spans) }
+    [kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans]
+}
+
+priv fn changes_at(old: str, new: str, w: f32, h: f32, y: f32) -> Changes {
+    let path = "a.rs"
+    let c = Changes {}
+    c.files = [diffs.diff(.Some(path.clone()), .Some(path.clone()), old.clone(), new.clone())]
+    let keys = [f.path().to_owned() for f in c.files]
+    c.d.show(c.files, move keys)
+    c.d.fit(c.files, w, h)
+    let _ = c.d.scroll.to(0.0, y)
+    c.d.fit(c.files, w, h)
+    c.colour()
+    c
+}
+
+priv fn shown_lines(c: Changes) -> Vec<(u32, diffs.LineRef)> {
+    let out: Vec<(u32, diffs.LineRef)> = []
+    c.d.lines_shown() { file, at => out.push((file, at)) }
+    out
+}
+
+priv fn has_line(lines: [(u32, diffs.LineRef)], file: u32, at: diffs.LineRef) -> bool {
+    for p in lines { if p.0 == file && p.1 == at { return true } }
+    false
+}
+
+priv fn built_in(c: Changes) -> u64 {
+    let n: u64 = 0
+    for k in c.inks { n += k.built }
+    n
+}
+
+priv fn assert_changes(c: Changes, lines: Vec<(u32, diffs.LineRef)>) {
+    for (file, at) in lines {
+        let exp = expected_rust(c.files[file.to_u64()].text(at.side).text, at.line)
+        assert tints_same(c.tints_of(file, at), exp.view_of())
+    }
+}
+
+test "a diff scrolled a little keeps its overlapping colours" {
+    let old = code_lines(80)
+    let new = old.replace("value", "other")
+    let c = changes_at(old, new, 800.0, 240.0, 0.0)
+    let first = shown_lines(c)
+    assert first.len() > 8
+    assert built_in(c) == first.len()
+    assert_changes(c, first)
+    // A line outside the view has no colours cached.
+    assert c.tints_of(0, diffs.LineRef { side: .New, line: 70 }).len == 0
+    let _ = c.d.scroll.to(0.0, 80.0)
+    c.d.fit(c.files, 800.0, 240.0)
+    c.colour()
+    let second = shown_lines(c)
+    let added: u64 = 0
+    for p in second { if !has_line(first.view_of(), p.0, p.1) { added += 1 } }
+    assert added > 0 && added < second.len()
+    assert built_in(c) == first.len() + added
+    assert_changes(c, second)
+}
+
+test "editing a diff while it is shown rebuilds its new colours" {
+    let old = code_lines(50)
+    let new = old.replace("value", "other")
+    let c = changes_at(old, new, 800.0, 240.0, 0.0)
+    assert c.d.edit(c.files, 0, .Some(1))
+    c.start_ink(0)
+    c.d.editing.edit.set_caret(0)
+    c.d.editing.edit.insert("// ")
+    let path = "a.rs"
+    let edited = c.d.editing.edit.text.all()
+    let old_text = c.files[0].old.text.clone()
+    c.files[0] = diffs.diff(.Some(path.clone()), .Some(path.clone()), old_text, edited)
+    c.d.changed(c.files, 0)
+    c.edit_ink(0)
+    c.colour()
+    let shown = shown_lines(c)
+    assert shown.len() > 0
+    assert_changes(c, shown)
+    for (file, at) in shown {
+        if at.side is .New && at.line == 1 { assert c.tints_of(file, at).len > 0 }
+    }
+}
+
+test "the interpreter of an extensionless script changes when its first line does" {
+    let source = "#!/usr/bin/env python\nprint(1)\n"
+    let path = "run"
+    let b = cooked_at(source, path, 0.0, 120.0)
+    assert b.colours.session is .Some(_)
+    for first in ["", "#!/bin/sh\n", "#!/usr/bin/env python\n", "#!/usr/bin/env node\n", ""] {
+        let text = "${first}print(1)\n"
+        b.set_text(text)
+        b.view.fit(b.edit, 400.0, 120.0)
+        b.colour()
+        while b.reads_on() { b.colour() }
+        assert_frame(b, text, path, 0.0, 120.0)
+    }
+}
+
+test "cold tabs leave room for recent colours without dropping edits or undo" {
+    let w = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {} }
+    let text = code_lines(2600)
+    let h: f32 = 200.0
+    for i in 0..22u64 {
+        let b = open_at(text, "file-$i.rs", 0.0, h)
+        b.id = i + 1
+        if i == 0 { b.edit.insert("// ") }
+        w.pane.open.push(b)
+        w.pane.active = i
+        w.colour()
+        while w.pane.open[i].reads_on() { w.colour() }
+    }
+    let bytes: u64 = 0
+    for i in 0..20u64 {
+        if w.pane.open[i].colours.session is .Some(s) { bytes += s.memory() }
+    }
+    assert bytes <= 16 * 1024 * 1024
+    assert w.pane.open[0].colours.session is .None
+    assert w.pane.open[20].colours.session is .Some(_)
+    assert w.pane.open[21].colours.session is .Some(_)
+    let old = w.pane.open[20].colours.built
+    w.pane.active = 20
+    w.colour()
+    assert w.pane.open[20].colours.built == old
+    w.pane.active = 0
+    w.colour()
+    assert w.pane.open[0].edit.text.all() == "// $text"
+    assert_frame(w.pane.open[0], "// $text", "file-0.rs", 0.0, h)
+    // Merely visiting this viewport should not allocate a new lexer.
+    assert w.pane.open[0].colours.session is .None
+    assert w.pane.open[0].edit.undo()
+    w.colour()
+    assert w.pane.open[0].edit.text.all() == text
+    assert_frame(w.pane.open[0], text, "file-0.rs", 0.0, h)
+}
+
+test "a cold tab keeps only the viewport that still matches its revision" {
+    let h: f32 = 160.0
+    let text = code_lines(6000)
+    let y: f32 = 85000.0
+    let b = cooked_at(text, "deep.rs", y, h)
+    let first = b.colours.first
+    assert first > 3000 && b.tints_of(first).len > 0
+    b.colours.park()
+    b.colour()
+    assert b.colours.session is .None
+    assert_frame(b, text, "deep.rs", y, h)
+    let _ = b.view.scroll.to(0.0, y + 30.0)
+    b.view.fit(b.edit, 400.0, h)
+    b.colour()
+    assert b.colours.session is .Some(_)
+    assert b.reads_on() && b.colours.first > first
+    let fresh = cooked_at(text, "deep.rs", y + 30.0, h)
+    assert tints_same(b.tints_of(b.colours.first), fresh.tints_of(b.colours.first))
+    while b.reads_on() { b.colour() }
+    assert_frame(b, text, "deep.rs", y + 30.0, h)
+    b.colours.park()
+    b.path = "deep.txt"
+    b.colour()
+    assert b.tints_of(b.colours.first).len == 0
+}
+
+/// A fresh lexer with every terminator expressed as LF is the reference.
+/// Translate token ranges back into the original display rows by hand.
+priv fn mixed_reference(path: str, text: str) -> Vec<Vec<kit.Tint>> {
+    let lang = highlights.Lang.of_file(path, text) ?? highlights.PLAIN
+    let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    let fresh = highlights.Session.new(lang, normalized)
+    fresh.finish()
+    let rows: Vec<Vec<kit.Tint>> = []
+    let spans: Vec<highlights.Span> = []
+    let i = 0u64
+    let offset = 0u64
+    let start = 0u64
+    let line: Vec<kit.Tint> = []
+    for at in 0..(text.len + 1) {
+        if at < text.len && text.byte(at) != '\r' && text.byte(at) != '\n' { continue }
+        if at < text.len && text.byte(at) == '\n' && at > 0 && text.byte(at - 1) == '\r' { continue }
+        let _ = fresh.spans(i, mut spans)
+        for p in spans { line.push(kit.Tint { at: offset.to_u32() + p.at, len: p.len, kind: look_of_kind(p.token.kind()) }) }
+        i += 1
+        if at == text.len || text.byte(at) == '\n' || (at + 1 < text.len && text.byte(at + 1) == '\n') {
+            rows.push(std.mem.take(mut line))
+            offset = 0
+            start = at + (if at < text.len && text.byte(at) == '\r' { 2u64 } else { 1u64 })
+        } else { offset = at + 1 - start }
+    }
+    rows
+}
+
+test "source colours follow displayed rows through literal carriage returns, CRLF and undo" {
+    let text = "/* λ */\r// β\rlet x = 1;\nfn head() {}\r\n// line\r\nlet y = 2;\r// fin\r\nfn tail() {}\r"
+    let b = open_at(text, "a.rs", 0.0, 620.0)
+    for i in 0..3 {
+        if i == 1 { b.edit.select(0, 9); b.edit.insert("new ") }
+        if i == 2 { assert b.edit.undo() }
+        b.colour()
+        while b.reads_on() { b.colour() }
+        let expected = mixed_reference("a.rs", b.edit.text.all())
+        assert expected.len() == b.edit.text.lines()
+        for row in 0..expected.len() { assert tints_same(b.tints_of(row), expected[row].view_of()) }
+    }
+}
+
+test "mixed line breaks keep diff highlights inside the displayed entries" {
+    for (path, text) in [
+        ("a.rs", "/* λ */\r// β\rlet x = 1;\nfn head() {}\r\n\nlet y = 2;\r// fin\r\nfn tail() {}\r"),
+        ("a.py", "# שלום\rdef hello():\n    return '🪶'\r\n# hi\rprint(hello())\n"),
+        ("a.md", "# hi\r**one**\n\n> a\r\n\r\n## Next\n"),
+        ("a.toml", "[one]\rname = '🍃'\r\nactive = false\n# hi\r")
+    ] {
+        let c = Changes {}
+        c.files = [diffs.diff(.Some(path.clone()), .Some(path.clone()), "", text.clone())]
+        c.d.show(c.files, [path.clone()])
+        c.d.fit(c.files, 780.0, 800.0)
+        c.colour()
+        while c.reads_on() { c.colour() }
+        let expected = mixed_reference(path, text)
+        let rows = shown_lines(c)
+        assert !rows.is_empty()
+        for (file, at) in rows {
+            assert at.side is .New && at.line > 0
+            assert tints_same(c.tints_of(file, at), expected[at.line.to_u64() - 1].view_of())
+        }
+    }
+}
+
+test "replacing a CRLF diff with one line retires the old lexer offsets" {
+    let c = changes_at("", "fn first() {}\r\n// 🪶\r\n/*z*/\r\n", 800.0, 360.0, 0.0)
+    assert c.d.edit(c.files, 0, .Some(1))
+    c.start_ink(0)
+    c.d.editing.edit.select(0, c.d.editing.edit.text.len())
+    let out = c.d.paste(c.files, "let x = 1;")
+    let .Some(now) = move out.now else { assert false; return }
+    c.files[0] = now
+    c.d.changed(c.files, 0)
+    c.edit_ink(0)
+    c.colour()
+    let shown = shown_lines(c)
+    assert shown.len() == 1
+    assert c.files[0].new.text == "let x = 1;"
+    let .Some(i) = c.inks.find_index({ k => k.file == 0 && k.side is .New }) else { assert false; return }
+    assert c.inks[i].session is .Some(s) && s.len() == c.files[0].new.text.len
+    assert_changes(c, shown)
+}
+
+test "a lost highlighter drops stale colours and recovers on the next revision" {
+    let b = cooked_at(code_lines(20), "a.rs", 0.0, 100.0)
+    assert b.tints_of(0).len > 0
+    // Reject a change outside the document, then deliver that failed
+    // session before another layout of the very same revision.
+    let .Some(s) = std.mem.take(mut b.colours.session) else { assert false; return }
+    s.edit(s.len() + 1, 0, "x")
+    assert s.is_lost()
+    b.colours.session = .Some(s)
+    for _ in 0..3 {
+        b.colour()
+        assert !b.reads_on() && b.tints_of(0).len == 0
+    }
+    b.edit.set_caret(0)
+    b.edit.insert("// ")
+    b.colour()
+    while b.reads_on() { b.colour() }
+    assert b.tints_of(0).len > 0
+    assert_frame(b, b.text(), "a.rs", 0.0, 100.0)
+}

@@ -1,0 +1,169 @@
+namespace editor.tests
+
+struct AxCode {
+    e: editor.Edit
+    c: editor.Code
+    tints: Vec<kit.Tint> = []
+    label: str = ""
+}
+
+priv fn AxCode.of(s: AxCode, _line: u64) -> [kit.Tint] { s.tints.view_of() }
+
+struct AxPage {
+    e: editor.Edit
+    p: editor.Page
+    hint: str = ""
+    label: str = ""
+}
+
+priv fn ax_code_draw(s: AxCode, mut v: ui.View<ui.InputEvent>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.c.draw(s.e, mut v, "code", true, { i => s.of(i) }, { move ev => ev }, s.label)
+    }
+}
+
+priv fn ax_page_draw(s: AxPage, mut v: ui.View<ui.InputEvent>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.p.draw(s.e, mut v, "page", true, s.hint, { mut _v, _i => {} }, { move ev => ev }, s.label)
+    }
+}
+
+priv fn ax_node(key: str) -> ui.Id { ui.key("root").child(key) }
+
+priv fn ax_code_scene(move e: editor.Edit, move c: editor.Code, label: str, w: f32, h: f32) -> ui.Scene<ui.InputEvent> {
+    let scene = ui.Scene.open<ui.InputEvent>(256u64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let app = AxCode { e: move e, c: move c, label: label.clone() }
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_code_draw)
+    scene
+}
+
+priv fn ax_page_scene(move e: editor.Edit, hint: str, label: str, w: f32, h: f32) -> ui.Scene<ui.InputEvent> {
+    let p = editor.Page {}
+    p.show(e, editor.Sheet { base: editor.Base { size: 10.0, line_h: 10.0 } }, w, h)
+    let scene = ui.Scene.open<ui.InputEvent>(256u64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let app = AxPage { e: move e, p: move p, hint: hint.clone(), label: label.clone() }
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_page_draw)
+    scene
+}
+
+priv fn ax_code() -> editor.Code {
+    let c = editor.Code {}
+    c.grid.code = kit.Code.of(13.0, 8.0, 4)
+    c
+}
+
+test "code exposes its label, text field role and current line or selection" {
+    let e = editor.Edit.new("fn main() {\n    let x = 1;\n")
+    e.set_caret(15)
+    let c = ax_code()
+    c.fit(e, 400.0, 200.0)
+    let w = ax_code_scene(e, c, "src/main.rs", 400.0, 200.0)
+    assert w.a11y.speak(ax_node("code")) == "src/main.rs, text field,     let x = 1;"
+    assert w.a11y.speak(ui.key("root")) == "group"
+
+    let e = editor.Edit.new("one two three")
+    e.select(4, 7)
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "selection.txt", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "selection.txt, text field, two"
+}
+
+test "page exposes its label, multiline text, selection and empty hint" {
+    let e = editor.Edit.new("alpha beta\ngamma", .Page)
+    e.set_caret(12)
+    let w = ax_page_scene(e, "", "docs/notes.md", 400.0, 200.0)
+    assert w.a11y.speak(ax_node("page")) == "docs/notes.md, text field, gamma"
+    assert w.a11y.speak(ui.key("root")) == "group"
+
+    let e = editor.Edit.new("alpha\nbeta", .Page)
+    e.select(2, 8)
+    let w = ax_page_scene(e, "", "doc.md", 400.0, 200.0)
+    assert w.a11y.speak(ax_node("page")) == "doc.md, text field, pha\nbe"
+
+    let e = editor.Edit.new("", .Page)
+    let w = ax_page_scene(e, "Write a note", "note", 300.0, 100.0)
+    assert w.a11y.speak(ax_node("page")) == "note, text field, Write a note"
+}
+
+test "locked page and code say read-only even when empty" {
+    let e = editor.Edit.new("one\ntwo", .Page)
+    e.locked = true
+    e.set_caret(4)
+    let w = ax_page_scene(e, "", "notes.md", 300.0, 100.0)
+    assert w.a11y.speak(ax_node("page")) == "notes.md, text field, two, read-only"
+
+    let e = editor.Edit.new("", .Page)
+    e.locked = true
+    let w = ax_page_scene(e, "Write a note", "note", 300.0, 100.0)
+    assert w.a11y.speak(ax_node("page")) == "note, text field, Write a note, read-only"
+
+    let e = editor.Edit.new("let x = 1;")
+    e.locked = true
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "src/lib.rs", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "src/lib.rs, text field, let x = 1;, read-only"
+
+    let e = editor.Edit.new("")
+    e.locked = true
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "empty.rs", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "empty.rs, text field, read-only"
+}
+
+test "long lines and selections stop at a thousand bytes" {
+    let e = editor.Edit.new(std.text.repeat("abcd", 500))
+    let expected = std.text.repeat("abcd", 250)
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "long.txt", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "long.txt, text field, $expected"
+
+    let e = editor.Edit.new(std.text.repeat("x", 1500), .Page)
+    let expected = std.text.repeat("x", 1000)
+    let w = ax_page_scene(e, "", "long.md", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("page")) == "long.md, text field, $expected"
+
+    let e = editor.Edit.new(std.text.repeat("0123456789", 300))
+    e.select(500, 2900)
+    let expected = e.text.slice(500, 1500)
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "selection.rs", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "selection.rs, text field, $expected"
+
+    // A selection across two pieces of the text takes the same bounded slice.
+    let e = editor.Edit.new(std.text.repeat("a\n", 5000))
+    e.select(4090, 9000)
+    let expected = e.text.slice(4090, 5090)
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "pieces.txt", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "pieces.txt, text field, $expected"
+}
+
+test "non-ASCII lines stop on a character boundary" {
+    let e = editor.Edit.new("a${std.text.repeat("漢", 400)}")
+    e.select(1, 1201)
+    let expected = std.text.repeat("漢", 333)
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let w = ax_code_scene(e, c, "unicode.rs", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "unicode.rs, text field, $expected"
+}
+
+test "a scrolled code view still describes its caret line" {
+    let e = editor.Edit.new("first\n${std.text.repeat("line\n", 200)}")
+    let c = ax_code()
+    c.fit(e, 400.0, 100.0)
+    let _ = c.scroll.by(0.0, 400.0)
+    assert c.scroll.y == 400.0 && c.lines(e).0 > 0
+    let w = ax_code_scene(e, c, "scrolled.rs", 400.0, 100.0)
+    assert w.a11y.speak(ax_node("code")) == "scrolled.rs, text field, first"
+}

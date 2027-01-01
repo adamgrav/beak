@@ -1,0 +1,160 @@
+/// Reading a text as Markdown.
+namespace markdown
+
+/// A block whose end is still to be written, and whether text in it stands without paragraphs.
+@derive(Copy)
+priv struct Around { id: u64, tight: bool, tag: Tag, a: u64, b: u64 }
+
+/// Reads `text`: all blocks and all that is in their text, in the order of the text.
+pub fn parse(text: str, options: Options) -> Doc {
+    let doc = Doc {}
+    let p = read_blocks(text, options, mut doc)
+    doc.aligns = std.mem.take(mut p.aligns)
+    let inl = Inline { options }
+    let around: Vec<Around> = []
+    let id = p.nodes[0].first
+    while true {
+        if id == 0 {
+            if around.is_empty() { break }
+            let o = around[around.len() - 1]
+            around.truncate(around.len() - 1)
+            let n = p.nodes[o.id]
+            doc.events.push(Event { what: .End, tag: o.tag, from: n.from, to: n.to, a: o.a, b: o.b })
+            id = n.next
+            continue
+        }
+        let n = p.nodes[id]
+        let ev = Event { what: .Start, from: n.from, to: n.to }
+        match n.kind {
+            .Quote | .List | .Item => {
+                let up = if around.len() > 0 { around[around.len() - 1].tight } else { false }
+                let o = match n.kind {
+                    .Quote => Around { id, tight: false, tag: .Quote, a: 0, b: 0 },
+                    .List => Around { id, tight: n.tight, tag: .List, a: n.n, b: if n.ordered { 1 } else { 0 } },
+                    _ => Around { id, tight: up, tag: .Item, a: 0, b: 0 },
+                }
+                doc.events.push(Event { tag: o.tag, a: o.a, b: o.b, ..ev })
+                around.push(o)
+                id = n.first
+                continue
+            },
+            .Heading => {
+                doc.events.push(Event { tag: .Heading, a: n.n, ..ev })
+                inl.read(text, p.lines[n.a..n.b], p.refs, mut doc)
+                doc.events.push(Event { what: .End, tag: .Heading, a: n.n, ..ev })
+            },
+            .Paragraph => p.write_paragraph(text, id, around, mut inl, mut doc),
+            .Fenced | .Indented => {
+                let w = if n.kind == .Fenced { doc.unescape(text, n.info_from, n.info_to) } else { Words {} }
+                doc.events.push(Event { tag: .Code, a: w.a, b: w.b, ..ev })
+                for i in n.a..n.b { write_line(text, p.lines[i], .Text, mut doc) }
+                doc.events.push(Event { what: .End, tag: .Code, a: w.a, b: w.b, ..ev })
+            },
+            .Html => {
+                doc.events.push(Event { tag: .Html, ..ev })
+                for i in n.a..n.b { write_line(text, p.lines[i], .HtmlText, mut doc) }
+                doc.events.push(Event { what: .End, tag: .Html, ..ev })
+            },
+            .Rule => { doc.events.push(Event { what: .Rule, from: n.from, to: n.to }) },
+            .Table => p.write_table(text, n, mut inl, mut doc),
+            .Page | .Gone => {},
+        }
+        id = n.next
+    }
+    doc
+}
+
+priv fn Blocks.write_paragraph(p: Blocks, text: str, id: u64, around: [Around], mut inl: Inline, mut doc: Doc) {
+    let n = p.nodes[id]
+    let b: [u8] = text
+    let up = if around.len > 0 { around[around.len - 1] } else { Around { id: 0, tight: false, tag: .Quote, a: 0, b: 0 } }
+    let ev = Event { what: .Start, tag: .Paragraph, from: n.from, to: n.to }
+    if !up.tight { doc.events.push(ev) }
+    let first = p.lines[n.a]
+    if p.options.tasks && up.tag == .Item && p.first_live(up.id) == id && task_at(b, first) is .Some(done) {
+        doc.events.push(Event { what: .Task, from: first.from, to: first.from + 3, a: if done { 1 } else { 0 } })
+        let at = first.from + 3
+        while at < first.to && is_space(b[at]) { at += 1 }
+        if at >= first.to {
+            inl.read(text, p.lines[n.a + 1..n.b], p.refs, mut doc)
+        } else {
+            let lines: Vec<Line> = p.lines[n.a..n.b].to_vec()
+            lines[0].from = at
+            inl.read(text, lines, p.refs, mut doc)
+        }
+    } else {
+        inl.read(text, p.lines[n.a..n.b], p.refs, mut doc)
+    }
+    if !up.tight { doc.events.push(Event { what: .End, ..ev }) }
+}
+
+/// The first block in another that is more than definitions.
+priv fn Blocks.first_live(p: Blocks, id: u64) -> u64 {
+    let c = p.nodes[id].first
+    while c > 0 && p.nodes[c].kind == .Gone { c = p.nodes[c].next }
+    c
+}
+
+/// Whether the task whose box starts a line is done, if there is a box.
+priv fn task_at(b: [u8], l: Line) -> Option<bool> {
+    let s = l.from
+    if l.to < s + 3 || b[s] != '[' || b[s + 2] != ']' { return .None }
+    if l.to > s + 3 && !is_space(b[s + 3]) { return .None }
+    match b[s + 1] { ' ' => .Some(false), 'x' | 'X' => .Some(true), _ => .None }
+}
+
+/// Adds a line of code or HTML with its line break, which is always one character.
+priv fn write_line(text: str, l: Line, what: What, mut doc: Doc) {
+    let b: [u8] = text
+    if l.pad > 0 {
+        let s = std.text.repeat(" ", l.pad)
+        s.push(replaced(text[l.from..l.to], "\0", "\u{FFFD}"))
+        if l.end > l.to { s.push("\n") }
+        let w = doc.keep(s)
+        doc.events.push(Event { what, from: l.from, to: l.end, a: w.a, b: w.b })
+        return
+    }
+    if l.end > l.to && b[l.to] == 13 {
+        if l.from < l.to {
+            let w = doc.part(text, l.from, l.to)
+            doc.events.push(Event { what, from: l.from, to: l.to, a: w.a, b: w.b })
+        }
+        let w = doc.keep("\n")
+        doc.events.push(Event { what, from: l.end - 1, to: l.end, a: w.a, b: w.b })
+    } else if l.from < l.end {
+        let w = doc.part(text, l.from, l.end)
+        doc.events.push(Event { what, from: l.from, to: l.end, a: w.a, b: w.b })
+    }
+}
+
+/// How many cells are added to rows that have too few.
+const PADDED_MOST: u64 = 262144
+
+priv fn Blocks.write_table(p: Blocks, text: str, n: Node, mut inl: Inline, mut doc: Doc) {
+    let ev = Event { what: .Start, tag: .Table, from: n.from, to: n.to, a: n.n, b: n.n + n.fence }
+    doc.events.push(ev)
+    let padded = 0u64
+    for i in n.a..n.b {
+        let r = p.rows[i]
+        let row = Event { what: .Start, tag: if i == n.a { .TableHead } else { .TableRow }, from: r.from, to: r.to }
+        doc.events.push(row)
+        for k in r.a..std.num.min(r.b, r.a + n.fence) {
+            let c = p.cells[k]
+            let cell = Event { what: .Start, tag: .TableCell, from: c.all_from, to: c.all_to }
+            doc.events.push(cell)
+            inl.read_cell(text, c, p.refs, mut doc)
+            doc.events.push(Event { what: .End, ..cell })
+        }
+        if p.options.pad_rows {
+            for _ in r.b - r.a..std.num.max(n.fence, r.b - r.a) {
+                if padded >= PADDED_MOST { break }
+                padded += 1
+                let cell = Event { what: .Start, tag: .TableCell, from: r.to, to: r.to }
+                doc.events.push(cell)
+                doc.events.push(Event { what: .End, ..cell })
+            }
+        }
+        doc.events.push(Event { what: .End, ..row })
+    }
+    doc.events.push(Event { what: .End, ..ev })
+}

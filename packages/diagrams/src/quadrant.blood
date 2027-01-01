@@ -1,0 +1,165 @@
+/// Quadrant charts: points between two axes, over four named quarters.
+namespace diagrams
+
+/// How a point is drawn, as far as the source says.
+@derive(Copy)
+struct PointStyle {
+    radius: Option<f32> = .None
+    color: Option<Color> = .None
+    stroke: Option<Color> = .None
+    width: Option<f32> = .None
+}
+
+/// `at` goes from 0 to 1 both ways, upwards.
+struct Spot { name: str, at: Pt, style: PointStyle }
+
+struct Quadrant {
+    title: Option<str>
+    /// The low and the high end of each axis. Without a high end, the low one names the whole axis.
+    x: Vec<str>
+    y: Vec<str>
+    /// From the top right against the clock.
+    names: Vec<str>
+    spots: Vec<Spot>
+}
+
+fn read_quadrant(s: Source, most: u64) -> Quadrant fails { Refusal } {
+    let q = Quadrant { title: .None, x: ["", ""], y: ["", ""], names: ["", "", "", ""], spots: [] }
+    let styles: Map<str, PointStyle> = Map.new()
+    // The class of each point. Classes may be defined after it.
+    let classes: Vec<Option<str>> = []
+    let any = false
+    let skipped = Skipped {}
+    for l in s.body {
+        if word(l.text, "title") is .Some(rest) { q.title = some_title(clean(rest)); continue }
+        if word(l.text, "x-axis") is .Some(rest) { q.x = axis_ends(rest); any = true; continue }
+        if word(l.text, "y-axis") is .Some(rest) { q.y = axis_ends(rest); any = true; continue }
+        if after(l.text, "quadrant-") is .Some(rest) {
+            if cut_space(rest) is .Some(c) {
+                let n = quarter(c.before)
+                if n > 0 { q.names[n - 1] = clean(c.after); any = true } else { skipped.add(l.number, l.text) }
+                continue
+            }
+        }
+        if word(l.text, "classDef") is .Some(rest) {
+            let c = cut_space(rest) ?? Cut { before: rest, after: "" }
+            styles.insert(c.before.to_owned(), point_style(c.after))
+            continue
+        }
+        let .Some((spot, class)) = read_spot(l.text) else { skipped.add(l.number, l.text); continue }
+        if q.spots.len() >= most { fail .TooMany { limit: most, what: "items" } }
+        q.spots.push(spot)
+        classes.push(class)
+    }
+    for i in 0..q.spots.len() {
+        let .Some(class) = classes[i] else { continue }
+        let .Some(base) = styles.lookup(class) else { continue }
+        let own = q.spots[i].style
+        q.spots[i].style = PointStyle {
+            radius: either(own.radius, base.radius), color: either(own.color, base.color)
+            stroke: either(own.stroke, base.stroke), width: either(own.width, base.width)
+        }
+    }
+    if !any && q.spots.is_empty() { fail skipped.refusal() }
+    q
+}
+
+/// 1 to 4, or 0 for anything else.
+priv fn quarter(s: str) -> u64 {
+    let n = after(s, "+") ?? s
+    while n.len > 1 && n.byte(0) == '0' { n = n[1..n.len] }
+    if n.len == 1 && n.byte(0) >= '1' && n.byte(0) <= '4' { (n.byte(0) - '0').to_u64() } else { 0 }
+}
+
+priv fn axis_ends(rest: str) -> Vec<str> {
+    let c = cut(rest, "-->") ?? Cut { before: rest, after: "" }
+    [clean(c.before), clean(c.after)]
+}
+
+/// `Name:::class: [x, y] radius: 5, …` as a point and its class.
+priv fn read_spot(l: str) -> Option<(Spot, Option<str>)> {
+    let .Some(open) = cut(l, "[") else { return .None }
+    let .Some(close) = cut(open.after, "]") else { return .None }
+    let .Some(head) = before(trim(open.before), ":") else { return .None }
+    let .Some(c) = cut(close.before, ",") else { return .None }
+    let .Some(x) = number(trim(c.before)) else { return .None }
+    let .Some(y) = number(trim(c.after)) else { return .None }
+    let class: Option<str> = .None
+    let name: view str = trim(head)
+    if cut(head, ":::") is .Some(n) {
+        name = trim(n.before)
+        class = .Some(trim(n.after).to_owned())
+    }
+    while name.len > 0 && name.byte(0) == '"' { name = name[1..name.len] }
+    while name.len > 0 && name.byte(name.len - 1) == '"' { name = name[0..name.len - 1] }
+    let at = pt(clamp(x, 0.0, 1.0), clamp(y, 0.0, 1.0))
+    .Some((Spot { name: clean(name), at, style: point_style(close.after) }, class))
+}
+
+priv fn point_style(s: str) -> PointStyle {
+    let out = PointStyle {}
+    for part in s.split(",") {
+        let .Some(c) = cut(part, ":") else { continue }
+        let v = trim(c.after)
+        match trim(c.before) {
+            "radius" => { out.radius = pixels(v, 1.0, 30.0) }
+            "color" => { out.color = color_of(v) }
+            "stroke-color" => { out.stroke = color_of(v) }
+            "stroke-width" => { out.width = pixels(v, 0.0, 8.0) }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv const QUARTER_HUE: f32 = 255.0
+
+fn Quadrant.draw(q: Quadrant, look: Look) -> Option<Scene> needs { Type } {
+    let note = look.small()
+    let head = look.font.bold()
+    let ys = [set_within(t, note, 96.0) for t in q.y]
+    let x0 = if widest(ys) > 0.0 { widest(ys) + 12.0 } else { 0.0 }
+    let side = clamp(look.chart_room(0.0) - x0, 220.0, 440.0)
+    let half = side / 2.0
+
+    let c = Canvas.new()
+    let corners: [Pt; 4] = [pt(x0 + half, 0.0), pt(x0, 0.0), pt(x0, half), pt(x0 + half, half)]
+    let tints: [f32; 4] = [0.95, 0.7, 0.45, 0.7]
+    for i in 0..4 {
+        let o = corners[i]
+        let fill = over(look.soft(QUARTER_HUE).alpha(tints[i]), look.surface)
+        c.fill(box_outline(Rect { x0: o.x, y0: o.y, x1: o.x + half, y1: o.y + half }), fill)
+    }
+    c.line([pt(x0 + half, 0.0), pt(x0 + half, side)], 2.0, look.surface)
+    c.line([pt(x0, half), pt(x0 + side, half)], 2.0, look.surface)
+    for i in 0..4 {
+        let t = set_within(q.names[i], head, half - 16.0)
+        // The names make room for points.
+        let y = corners[i].y + (if q.spots.is_empty() { half / 2.0 } else { 10.0 + t.size.h / 2.0 })
+        c.label(t, pt(corners[i].x + half / 2.0, y), head, look.text, .Center)
+    }
+    let xs = [set_within(t, note, half - 8.0) for t in q.x]
+    let whole = xs[1].text.is_empty()
+    for i in 0..2 {
+        if whole && i > 0 { break }
+        let mid = x0 + half * (if whole { 1.0 } else { i.to_f32() + 0.5 })
+        c.label_at(xs[i], pt(mid - xs[i].size.w / 2.0, side + 8.0), note, look.muted, .Center)
+    }
+    whole = ys[1].text.is_empty()
+    for i in 0..2 {
+        if whole && i > 0 { break }
+        let mid = half * (if whole { 1.0 } else if i == 0 { 1.5 } else { 0.5 })
+        c.label_at(ys[i], pt(x0 - 12.0 - ys[i].size.w, mid - ys[i].size.h / 2.0), note, look.muted, .End)
+    }
+    for p in q.spots {
+        let at = pt(x0 + p.at.x * side, side - p.at.y * side)
+        let r = p.style.radius ?? 5.0
+        let fill = p.style.color ?? look.strong(QUARTER_HUE)
+        let width = p.style.width ?? (if p.style.stroke is .Some(_) { 2.0 } else { 0.0 })
+        c.fill(ellipse(at, r, r), fill)
+        if width > 0.0 { c.outline(ellipse(at, r, r), width, p.style.stroke ?? fill) }
+        let name = set_text(p.name, note)
+        c.label_at(name, at.shift(-name.size.w / 2.0, r + 3.0), note, look.text, .Center)
+    }
+    c.finish(look.sound_fit())
+}

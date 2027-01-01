@@ -1,0 +1,138 @@
+namespace beak
+
+priv fn check_button(b: Button, answer: Answer, label: str, weight: Weight, left: bool = false) {
+    assert b.answer == answer
+    assert b.label == label
+    assert b.weight == weight
+    assert b.left == left
+}
+
+priv fn ask_change(path: str) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: "", new: "" }
+}
+
+test "notice has one OK button" {
+    let q = Asking.notice("Couldn’t start a terminal", "No shell.")
+    assert q.title == "Couldn’t start a terminal"
+    assert q.message == "No shell."
+    assert q.choices.len() == 1
+    check_button(q.choices[0], .Fine, "OK", .Submit)
+}
+
+test "ends asks before closing or quitting with running programs" {
+    let quit = Asking.ends(["sleep"].to_vec(), true)
+    assert quit.title == "Programs are running"
+    assert quit.message == "Quitting ends what runs in terminals:\nsleep"
+    assert quit.choices.len() == 2
+    check_button(quit.choices[0], .Cancel, "Cancel", .Neutral)
+    check_button(quit.choices[1], .QuitAnyway, "Quit Anyway", .Danger)
+    let close = Asking.ends(["vim", "npm run dev"].to_vec(), false)
+    assert close.title == "Programs are running"
+    assert close.message == "Closing the window ends what runs in terminals:\nvim\nnpm run dev"
+    assert close.choices.len() == 2
+    check_button(close.choices[0], .Cancel, "Cancel", .Neutral)
+    check_button(close.choices[1], .CloseAnyway, "Close Anyway", .Danger)
+}
+
+test "ends says how many more programs there are" {
+    let thirteen: Vec<str> = []
+    for i in 0..13u64 { thirteen.push("p$i") }
+    let one = Asking.ends(thirteen, true)
+    assert one.message.ends_with("\nand 1 more")
+    let fourteen: Vec<str> = []
+    for i in 0..14u64 { fourteen.push("p$i") }
+    let two = Asking.ends(fourteen, true)
+    assert two.message.ends_with("\nand 2 more")
+}
+
+test "abort names what Git is doing" {
+    for (doing, name) in [
+        (repo.Doing.Merge, "merge")
+        (repo.Doing.Rebase, "rebase")
+        (repo.Doing.CherryPick, "cherry-pick")
+        (repo.Doing.Revert, "revert")
+    ] {
+        let q = Asking.abort(doing)
+        assert q.title == "Abort?"
+        assert q.message == "Git goes back to how things were before the ${name}. What you resolved so far is lost."
+        assert q.choices.len() == 2
+        check_button(q.choices[0], .Cancel, "Cancel", .Neutral)
+        check_button(q.choices[1], .Abort, "Abort", .Danger)
+    }
+}
+
+test "markers warns and stages others only when there are any" {
+    let all: Vec<str> = ["a", "b", "c"]
+    let q = Asking.markers(["a", "b"].to_vec(), all)
+    assert q.title == "Not resolved yet"
+    assert q.message == "Git takes a conflict for settled once its file is staged. These still have both versions in them, between markers:\na\nb"
+    assert q.choices.len() == 3
+    check_button(q.choices[0], .StageAnyway, "Stage Anyway", .Danger, true)
+    check_button(q.choices[1], .Cancel, "Cancel", .Neutral)
+    check_button(q.choices[2], .StageOthers, "Stage the Others", .Submit)
+    let none = Asking.markers(["a"].to_vec(), ["a"].to_vec())
+    assert none.choices.len() == 2
+    check_button(none.choices[0], .StageAnyway, "Stage Anyway", .Danger, true)
+    check_button(none.choices[1], .Cancel, "Cancel", .Neutral)
+}
+
+test "version names the sides and removal, and notes a rebase" {
+    let both = Asking.version("a.txt", (true, true), .None)
+    assert both.title == "Which version?"
+    assert both.message == "Both sides changed a.txt, and Git can’t put them together."
+    assert both.choices.len() == 3
+    check_button(both.choices[0], .Cancel, "Cancel", .Neutral, true)
+    check_button(both.choices[1], .KeepOurs, "Keep Ours", .Submit)
+    check_button(both.choices[2], .KeepTheirs, "Keep Theirs", .Submit)
+
+    let ours = Asking.version("a.txt", (true, false), .Some(repo.Doing.Rebase))
+    assert ours.message == "Our side has a.txt. Theirs deleted or moved it. In a rebase, ours is the branch that your commits go on top of, and theirs is your commit."
+    assert ours.choices.len() == 3
+    check_button(ours.choices[0], .Cancel, "Cancel", .Neutral, true)
+    check_button(ours.choices[1], .DeleteFile, "Delete the File", .Danger)
+    check_button(ours.choices[2], .KeepFile, "Keep the File", .Submit)
+
+    let theirs = Asking.version("a.txt", (false, true), .Some(repo.Doing.Merge))
+    assert theirs.message == "Their side has a.txt. Ours deleted or moved it."
+    check_button(theirs.choices[1], .DeleteFile, "Delete the File", .Danger)
+    check_button(theirs.choices[2], .KeepFile, "Keep the File", .Submit)
+
+    let gone = Asking.version("a.txt", (false, false), .None)
+    assert gone.message == "Both sides deleted or moved a.txt."
+    assert gone.choices.len() == 2
+    check_button(gone.choices[0], .Cancel, "Cancel", .Neutral, true)
+    check_button(gone.choices[1], .DeleteFile, "Delete the File", .Danger)
+}
+
+test "busy names the work and offers to stop Git when it can" {
+    let stoppable = Asking.busy("Committing…", true)
+    assert stoppable.title == "Still working"
+    assert stoppable.message == "Committing…\nBeak goes on as soon as that is done. A hook or a prompt for a key may keep Git from it."
+    assert stoppable.choices.len() == 2
+    check_button(stoppable.choices[0], .StopIt, "Stop It", .Danger, true)
+    check_button(stoppable.choices[1], .Cancel, "Cancel", .Neutral)
+    let waiting = Asking.busy("Discarding…", false)
+    assert waiting.message == "Discarding…\nBeak goes on as soon as that is done."
+    assert waiting.choices.len() == 1
+    check_button(waiting.choices[0], .Cancel, "Cancel", .Neutral)
+}
+
+test "discard confirms changes and rewrites only" {
+    let tracked = [ask_change("a"), ask_change("b")].to_vec()
+    let ask = Asking.discard(repo.Op.Discard { tracked, untracked: [ask_change("c").stamp()], unsaved: [] })
+    let .Some(q) = ask else { assert false; return }
+    assert q.title == "Discard changes?"
+    assert q.message == "The changes to these are lost for good:\na\nb\n\nThese go to the Trash:\nc"
+    assert q.choices.len() == 2
+    check_button(q.choices[0], .Cancel, "Cancel", .Neutral)
+    check_button(q.choices[1], .Lose, "Discard", .Danger)
+    let rewrite = Asking.discard(repo.Op.Rewrite { path: "a", from: "old", to: "new" })
+    let .Some(back) = rewrite else { assert false; return }
+    assert back.title == "Discard changes?"
+    assert back.message == "This change to a is lost for good."
+    assert back.choices.len() == 2
+    check_button(back.choices[0], .Cancel, "Cancel", .Neutral)
+    check_button(back.choices[1], .Lose, "Discard", .Danger)
+    assert Asking.discard(repo.Op.Stage { paths: [] }) is .None
+    assert Asking.discard(repo.Op.FastForward) is .None
+}

@@ -1,0 +1,204 @@
+namespace beak
+
+test "a queue gives each operation a second before offering to stop Git" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.now = 93
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.run(.Restore { files: [] }, mut tx)
+        assert s.busy.due() == .Some(1_000_000_093)
+        s.give_up(.CloseWindow, mut tx)
+        s.now = 1_000_000_092
+        s.poll_busy()
+        assert !s.busy.long && s.edits.ask is .None
+        s.now += 1
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .CloseWindow })
+        assert s.asking() is .Some(a) && a.message.starts_with("Staging…") && a.choices[0].answer == .StopIt
+        s.answer(.StopIt, mut tx)
+        assert s.busy.stopping && s.leaving is .Some(.CloseWindow)
+        assert tx.wishes.any { w => w is .StopGit }
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .Some(repo.STOPPED) }, mut tx)
+        assert s.edits.ask is .None && !s.busy.stopping
+        assert s.busy.due() == .Some(2_000_000_093)
+        s.now += 1_000_000_000
+        s.poll_busy()
+        assert s.asking() is .Some(a) && a.message.starts_with("Undoing…") && a.choices.len() == 1
+        s.answer(.Cancel, mut tx)
+        s.answered(.Done { op: .Restore { files: [] }, failed: .None }, mut tx)
+        assert !s.busy.any() && !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "an operation may finish while the still working question is open" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.opened("draft", "base")
+        s.edits.changed("draft", "kept")
+        s.run(.Stage { paths: ["a"] }, mut tx)
+        s.give_up(.Quit, mut tx)
+        s.now = 2_000_000_000
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .Quit })
+        s.answered(.Done { op: .Stage { paths: ["a"] }, failed: .None }, mut tx)
+        assert s.edits.ask is .None && tx.wishes.any({ w => w is .Quit })
+        assert s.edits.draft("draft") == .Some("kept")
+        tx.wishes.clear()
+        s.run(.Stage { paths: ["b"] }, mut tx)
+        s.give_up(.Quit, mut tx)
+        s.answered(.Done { op: .Stage { paths: ["b"] }, failed: .Some("index locked") }, mut tx)
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message == "index locked"
+        assert !tx.wishes.any({ w => w is .Quit })
+    }
+}
+
+test "terminal consent precedes unsaved edits and is scoped to the requested close" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.opened("a", "base")
+        s.edits.changed("a", "unsaved")
+        s.fit()
+        s.terminals.add()
+        s.close_window(mut tx)
+        assert tx.wishes.any { w => w is .CheckEnd { .. } }
+        let sleep = terminal.Job { shell: 8, group: 18, name: "sleep" }
+        let top = terminal.Job { shell: 9, group: 26, name: "top" }
+        s.after_programs([sleep.clone()], mut tx)
+        assert s.edits.ask is .Some(.Ends { quitting: false, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.edits.ask is .None && s.edits.draft("a") == .Some("unsaved")
+        s.after_programs([top.clone()], mut tx)
+        s.answer(.CloseAnyway, mut tx)
+        assert tx.wishes.any { w => w is .AgreeEnd { quitting: false, programs } && programs == [top.clone()] }
+        s.after_programs([], mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.edits.draft("a") == .Some("unsaved")
+        s.edits.ask = .Some(.Ends { quitting: true, programs: [sleep.clone()] })
+        s.answer(.QuitAnyway, mut tx)
+        assert tx.wishes.any { w => w is .AgreeEnd { quitting: true, programs } && programs == [sleep.clone()] }
+    }
+}
+
+test "the toolbar stop cancels a stale close question rather than closing after Git stops" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.give_up(.CloseWindow, mut tx)
+        s.now = 2_000_000_000
+        s.poll_busy()
+        assert s.edits.ask is .Some(.Busy { then: .CloseWindow })
+        s.source_press(.StopGit, mut tx)
+        assert s.edits.ask is .None && s.leaving is .None
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .Some(repo.STOPPED) }, mut tx)
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "a queued snapshot from the previous folder cannot replace the new tree" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = folder("abandoned-listing", ["old"])
+        let new = folder("active-listing", ["new"])
+        defer { let _ = try std.sys.Fs.remove_tree(old); let _ = try std.sys.Fs.remove_tree(new) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(old.clone()), mut tx)
+        s.run(.Stage { paths: ["old"] }, mut tx)
+        s.give_up(.Folder { path: new.clone() }, mut tx)
+        assert s.edits.root == old && s.leaving is .Some(.Folder { .. })
+        s.answered(.Done { op: .Stage { paths: ["old"] }, failed: .None }, mut tx)
+        assert s.edits.root == new && s.paths == ["new"]
+        let fresh: repo.Fresh<Diff> = repo.Fresh { snapshot: repo.Snapshot { name: "old", root: old.clone(), git: true }, diffs: [], listing: repo.Listing { files: ["old"] }, log: [] }
+        s.answered(.Fresh { fresh }, mut tx)
+        assert s.edits.root == new && s.paths == ["new"] && s.loading
+        assert !s.explorer.contains("old")
+    }
+}
+
+test "finishing Git asks about text typed while waiting to close" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.give_up(.CloseWindow, mut tx)
+        s.edits.opened("a", "base")
+        s.edits.changed("a", "late")
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .None }, mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        assert s.edits.draft("a") == .Some("late")
+        assert !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "a directory warning cancels a pending quit after a successful rewrite" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        let op = repo.Op.Rewrite { path: "a", from: "old", to: "new" }
+        s.run(op.clone(), mut tx)
+        s.give_up(.Quit, mut tx)
+        assert s.leaving is .Some(.Quit)
+        s.answered(.Written { op, warning: "saved with a folder error" }, mut tx)
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message == "saved with a folder error"
+        assert tx.wishes.any({ w => w is .Stay }) && !tx.wishes.any({ w => w is .Quit })
+        assert s.leaving is .None && !s.busy.any()
+    }
+}
+
+test "window close checks jobs again after a busy wait" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.fit()
+        s.terminals.add()
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.after_programs([], mut tx)
+        assert s.leaving is .Some(.CloseWindow)
+        tx.wishes.clear()
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .None }, mut tx)
+        assert tx.wishes.any { w => w is .CheckEnd { .. } }
+        assert !tx.wishes.any { w => w is .CloseWindow }
+        let job = terminal.Job { shell: 8, group: 18, name: "new" }
+        s.after_programs([job], mut tx)
+        assert s.edits.ask is .Some(.Ends { quitting: false, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.leaving is .None && !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "window close checks jobs again before discarding a draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.opened("a", "base")
+        s.edits.changed("a", "keep until close")
+        s.fit()
+        s.terminals.add()
+        s.after_programs([], mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        tx.wishes.clear()
+        s.answer(.Discard, mut tx)
+        assert tx.wishes.any { w => w is .CheckEnd { discard } && discard == ["a"] }
+        assert !tx.wishes.any { w => w is .CloseWindow }
+        let job = terminal.Job { shell: 8, group: 18, name: "another" }
+        s.after_programs([job], mut tx, ["a"])
+        assert s.edits.ask is .Some(.Ends { quitting: false, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.edits.draft("a") == .Some("keep until close")
+        assert s.edits.ask is .None && !tx.wishes.any({ w => w is .CloseWindow })
+        tx.wishes.clear()
+        s.after_programs([], mut tx, ["a"])
+        assert tx.wishes.any { w => w is .CloseWindow }
+        assert !tx.wishes.any { w => w is .CheckEnd { .. } }
+        assert s.edits.draft("a") == .Some("keep until close")
+        tx.wishes.clear()
+        s.edits.opened("b", "base")
+        s.edits.changed("b", "late")
+        s.after_programs([], mut tx, ["a"])
+        assert s.edits.ask is .Some(.Unsaved { paths, .. }) && paths.contains("b")
+        assert !tx.wishes.any { w => w is .CloseWindow }
+    }
+}

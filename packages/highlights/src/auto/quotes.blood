@@ -1,0 +1,212 @@
+/// Strings, characters, what is escaped in them, and names that start with a single quote.
+namespace highlights.auto
+
+/// Goes on with a string that lines may end inside of. `state` says what closes it.
+priv fn scan_long_string(line: [u8], i: u64, state: State, mut out: Vec<highlights.Span>) -> Stop {
+    let quote: u8 = match state {
+        .TripleDouble => '"'
+        .TripleSingle => '\''
+        _ => '`'
+    }
+    let from = i
+    let end = i
+    while end < line.len() {
+        if line[end] == '\\' {
+            push(mut out, from, end, STRING)
+            from = escape_end(line, end)
+            push(mut out, end, from, STRING_ESCAPE)
+            end = from
+        } else if line[end] == quote && (state == .Backtick || at(line, end + 1) == quote && at(line, end + 2) == quote) {
+            end += if state == .Backtick { 1 } else { 3 }
+            push(mut out, from, end, STRING)
+            return Stop { at: end, state: .Code }
+        } else { end = find_either(line, end + 1, '\\', quote) }
+    }
+    push(mut out, from, line.len(), STRING)
+    Stop { at: line.len(), state }
+}
+
+/// Goes on with a string that only a quote and `hashes` times `#` close.
+priv fn scan_raw_string(line: [u8], i: u64, hashes: u8, mut out: Vec<highlights.Span>) -> Stop {
+    let end = i
+    while end < line.len() {
+        if line[end] != '"' {
+            end = find_either(line, end + 1, '"', '"')
+            continue
+        }
+        end += 1
+        let got: u64 = 0
+        while got < hashes.to_u64() && at(line, end) == '#' {
+            got += 1
+            end += 1
+        }
+        if got == hashes.to_u64() {
+            push(mut out, i, end, STRING)
+            return Stop { at: end, state: .Code }
+        }
+    }
+    push(mut out, i, line.len(), STRING)
+    Stop { at: line.len(), state: .Raw { hashes } }
+}
+
+/// Goes on with a `"` string from `i` to its end or the line's, whichever is first.
+priv fn scan_string(line: [u8], i: u64, mut out: Vec<highlights.Span>) -> u64 {
+    let from = i
+    let end = i
+    while end < line.len() {
+        if line[end] == '\\' {
+            push(mut out, from, end, STRING)
+            from = escape_end(line, end)
+            push(mut out, end, from, STRING_ESCAPE)
+            end = from
+        } else if line[end] == '"' {
+            push(mut out, from, end + 1, STRING)
+            return end + 1
+        } else { end = find_either(line, end + 1, '\\', '"') }
+    }
+    push(mut out, from, line.len(), STRING)
+    line.len()
+}
+
+/// Adds the string whose quotes are at `open` and `close`.
+priv fn push_quoted(line: [u8], open: u64, close: u64, mut out: Vec<highlights.Span>) -> u64 {
+    let from = open
+    let end = open + 1
+    while end < close {
+        if line[end] == '\\' {
+            push(mut out, from, end, STRING)
+            from = std.num.min(escape_end(line, end), close)
+            push(mut out, end, from, STRING_ESCAPE)
+            end = from
+        } else { end = std.num.min(find_either(line, end + 1, '\\', '\\'), close) }
+    }
+    push(mut out, from, close + 1, STRING)
+    close + 1
+}
+
+/// Where the escape whose `\` is at `i` ends.
+priv fn escape_end(line: [u8], i: u64) -> u64 {
+    if i + 1 >= line.len() { return i + 1 }
+    match line[i + 1] {
+        'u' if at(line, i + 2) == '{' => {
+            let end = i + 3
+            while end < i + 11 && (std.text.is_ascii_hexdigit(at(line, end)) || at(line, end) == '_') { end += 1 }
+            if end > i + 3 && at(line, end) == '}' { end + 1 } else { i + 2 }
+        }
+        'u' => digits_end(line, i + 2, 4)
+        'U' => digits_end(line, i + 2, 8)
+        'x' => digits_end(line, i + 2, 2)
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let end = i + 2
+            while end < i + 4 && at(line, end) >= '0' && at(line, end) <= '7' { end += 1 }
+            end
+        }
+        _ => i + 1 + char_at(line, i + 1).len
+    }
+}
+
+/// Past the `n` hexadecimal digits at `i`, or `i` if there are fewer.
+priv fn digits_end(line: [u8], i: u64, n: u64) -> u64 {
+    for k in i..i + n { if !std.text.is_ascii_hexdigit(at(line, k)) { return i } }
+    i + n
+}
+
+/// Past the literal of one character, `'x'` or `'\n'`, at `i`. 0 if there isn't one.
+priv fn char_literal_end(line: [u8], i: u64) -> u64 {
+    if at(line, i) != '\'' || i + 1 >= line.len() || line[i + 1] == '\'' { return 0 }
+    let end = if line[i + 1] == '\\' { escape_end(line, i + 1) } else { i + 1 + char_at(line, i + 1).len }
+    if at(line, end) == '\'' { end + 1 } else { 0 }
+}
+
+/// What starts with the single quote at `open`: a character, a string, or a name such as a
+/// lifetime. Returns where it ends.
+priv fn scan_single_quote(line: [u8], open: u64, mut c: Around, mut out: Vec<highlights.Span>) -> u64 {
+    if at(line, open + 1) == '\'' {
+        push(mut out, open, open + 2, STRING)
+        return open + 2
+    }
+    let literal = char_literal_end(line, open)
+    if literal > 0 { return push_quoted(line, open, literal - 1, mut out) }
+    let end = name_at(line, open + 1)
+    if end == open + 1 {
+        // Not a name, so a string if it's ever closed.
+        if c.no_quote { return open + 1 }
+        let close = if c.next_quote > open { c.next_quote } else { find_close(line, end, mut c) }
+        return if close < line.len() { push_quoted(line, open, close, mut out) } else { open + 1 }
+    }
+    if at(line, end) == '\'' {
+        push(mut out, open, end + 1, STRING)
+        return end + 1
+    }
+    let is_label = at(line, end) == ':' && at(line, end + 1) != ':' && !(at(line, end + 1) == '/' && at(line, end + 2) == '/')
+    let is_lifetime = c.in_lifetimes || c.before == '&' || c.before == '<'
+    if is_label || is_lifetime {
+        if c.before == '<' { c.in_lifetimes = true }
+    } else if !c.no_quote {
+        let known = c.next_quote > open
+        let close = if known { c.next_quote } else { find_close(line, end, mut c) }
+        if close < line.len() {
+            if !known {
+                c.next_quote = close
+                c.quote_opens = opens_literal(line, close)
+            }
+            let is_string = name_start_end(line, close + 1) == close + 1 && !c.quote_opens && c.last_code <= end
+            if is_string { return push_quoted(line, open, close, mut out) }
+        }
+    }
+    push(mut out, open, end, LABEL)
+    end
+}
+
+/// The next single quote from `i` on, or the line's length. Remembers in `c` if there's none,
+/// and the last place before it that hardly is inside of a string.
+priv fn find_close(line: [u8], i: u64, mut c: Around) -> u64 {
+    c.last_code = 0
+    let j = i
+    while j < line.len() {
+        let b = line[j]
+        if b == '\\' {
+            j = escape_end(line, j)
+            continue
+        }
+        if b == '\'' { return j }
+        let after_space = j > 0 && std.text.is_ascii_space(line[j - 1])
+        let is_code = match b {
+            '"' | '`' | '{' | '}' | ';' => true
+            '/' => at(line, j + 1) == '*' || after_space && at(line, j + 1) == '/'
+            '-' => after_space && at(line, j + 1) == '-'
+            '#' => after_space
+            _ => false
+        }
+        // One further, for 0 to mean that there's none.
+        if is_code { c.last_code = j + 1 }
+        j += 1
+    }
+    c.no_quote = true
+    line.len()
+}
+
+/// Whether the quote at `i` rather opens a literal of one character than closes a string: it
+/// makes one, and what comes after that isn't inside of a string either.
+priv fn opens_literal(line: [u8], i: u64) -> bool {
+    if name_start_end(line, i + 1) != i + 1 { return false }
+    let j = char_literal_end(line, i)
+    if j == 0 { return false }
+    if is_name_before(line, i) && !(line[i - 1] == 'b' && !is_name_before(line, i - 1)) { return false }
+    if at(line, j) == '\'' || at(line, j) == '\\' || j < line.len() && name_end(line, j) != j { return false }
+    let in_string = false
+    let after_quote = false
+    while j < line.len() {
+        let b = line[j]
+        if b == '\\' {
+            j = escape_end(line, j)
+            continue
+        }
+        if after_quote { if b == '\'' { return true } } else if in_string { if b == '"' { in_string = false } } else if b == '/' && (at(line, j + 1) == '/' || at(line, j + 1) == '*') { return true } else if b == '"' { in_string = true } else if b == '\'' {
+            if name_start_end(line, j + 1) != j + 1 { return true }
+            after_quote = true
+        }
+        j += 1
+    }
+    !after_quote
+}

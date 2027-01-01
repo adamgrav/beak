@@ -1,127 +1,126 @@
 # Measurements
 
-## Typing, scrolling and opening Beak in 0.1.12
+> Historical notes from the rewrite. For the current app, see the [Beak manual](manual.md).
 
-On an M1 Max on 31 December 2026, peak memory while typing in 100,000 lines of Rust
-fell by 77% compared with 0.1.11. The CPU energy estimate for the process fell from
-5.30 to 1.44 joules. CPU time changed little. Scrolling the split diff used about 5% more
-instructions.
+Beak in Blood next to Beak 0.1.2 in Rust, which this is a rewrite of. Release builds on an M3 Pro,
+25 December 2026, with a window of 1440×900 on a display with one pixel a point and 60 frames a second.
+Medians, with the two taking turns. Lower is better everywhere, and the better one is bold.
 
-Each cell goes from 0.1.11 to 0.1.12. Figures are medians of six runs of each version,
-with the order varied. Peak memory is the highest physical footprint since launch.
-Instructions and CPU time cover the input and the next 150 ms.
+In short: typing, long files, the diff and the size of the app got better. Scrolling a file or a page, startup
+and memory at rest got worse.
 
-| Task | Peak memory (MiB) | Instructions (billions) | CPU time (ms) |
+## The app
+
+| | Rust | Blood |
+| --- | ---: | ---: |
+| First frame, 4 files | **137 ms** | 199 ms |
+| First frame, 200 files, 106,000 lines | **135 ms** | 202 ms |
+| Memory five seconds later, 4 files | **36 MB** | 51 MB |
+| Memory five seconds later, 200 files | **73 MB** | 130 MB |
+| The program | 33.1 MB | **11.7 MB** |
+| Disk image | 14.0 MB | **5.6 MB** |
+
+Fifteen launches each.
+
+## At work
+
+What each app spends on the same input at the same times: 360 steps of the wheel in three seconds, or 105
+characters, one every 40 ms. Both windows are in view. Cycles are the ones to compare. A share of a core also
+depends on how fast macOS runs it, and it runs slower when there is less to do.
+
+| | Rust | | | | Blood | | | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| | Cycles | Power | Core | Memory | Cycles | Power | Core | Memory |
+| Typing in a file | 1,765 M | 36 mW | 26% | 157 MB | **622 M** | 11 mW | 12% | 153 MB |
+| Typing in a Markdown page | 2,321 M | 60 mW | 27% | 155 MB | **699 M** | 12 mW | 12% | 152 MB |
+| Typing in a file of 100,000 lines | 6,963 M | 1,448 mW | 47% | 617 MB | **1,964 M** | 324 mW | 20% | 291 MB |
+| Scrolling a file | **851 M** | 17 mW | 21% | 160 MB | 1,009 M | 22 mW | 28% | 217 MB |
+| Scrolling a Markdown page | **595 M** | 15 mW | 15% | 156 MB | 1,039 M | 24 mW | 27% | 153 MB |
+| Scrolling a file of 100,000 lines | **892 M** | 33 mW | 16% | 223 MB | 1,175 M | 46 mW | 16% | 249 MB |
+| Scrolling the diff of 200 files | 4,167 M | 1,207 mW | 39% | 216 MB | **2,233 M** | 99 mW | 39% | 293 MB |
+| Nothing, for three seconds | **3 M** | 0 mW | 0.1% | 37 MB | 5 M | 0 mW | 0.2% | 52 MB |
+
+- Medians of three rounds. Power is what macOS counts for the app's processor time, without the screen and
+  graphics. It varies by a third from round to round.
+- In the diff and the long file Rust needs the fast cores, which is where the power goes.
+- With one window at rest and its caret blinking Blood takes about 0.6% of a core, with two 1% and with four 1.5%.
+
+Blood's `ui` draws the whole window anew for each frame, where Rune keeps what only moves. [A changed copy of
+it](../vendor) does so for less. In millions of cycles, with the app otherwise the same:
+
+| | As released | Changed |
+| --- | ---: | ---: |
+| Scrolling a file | 1,586 | **1,009** |
+| Scrolling a Markdown page | 1,551 | **1,039** |
+| Scrolling a file of 100,000 lines | 1,801 | **1,175** |
+| Scrolling the diff of 200 files | 2,895 | **2,233** |
+
+The share of a core did not go down with it (25% and 28% for a file), nor did the power (17 and 22 mW): macOS
+runs the core slower instead.
+
+An earlier version of this page had 2,287 M instructions for scrolling a file and 60 M for doing nothing in
+Blood. Those were too many: the clock of the measurement itself had the app draw once more for each step, and
+its window was out of view.
+
+## Frames that come late
+
+What is above is only the processor's work. It didn't show that the diff stuttered in Blood where files with
+long gaps on one side came by. The lines that fill such a gap were triangles as high as the gap, and `ui` has the
+graphics chip look at every pixel in the box around a triangle. Now each line of code has its own short ones.
+
+Scrolling fast down and up a diff of 25 files for two seconds, three runs each, as Metal's own log has it:
+
+| | Rust | Blood before | Blood |
 | --- | ---: | ---: | ---: |
-| Type in 100,000 lines of Rust | 956 → 223 | 28.88 → 10.28 | 3,530 → 3,491 |
-| Type in 1,800 lines of Rust | 60 → 57 | 2.05 → 1.89 | 2,262 → 2,257 |
-| Scroll in 1,800 lines of Rust | 56 → 56 | 0.399 → 0.397 | 547 → 539 |
-| Scroll a split diff of 25 files | 70 → 73 | 3.21 → 3.38 | 913 → 928 |
-| Scroll a Markdown page | 65 → 65 | 0.710 → 0.711 | 629 → 633 |
+| Frames later than 18 ms | 5–7 | 9–20 | **1** |
+| Graphics, the slowest frame | **7 ms** | 84–107 ms | 7–9 ms |
+| Graphics, the slowest tenth | **4–5 ms** | 25–50 ms | 5 ms |
 
-A test driver was linked into each release build. Each run started a fresh copy of Beak
-with a window of 1,180 × 760 points at 1×. The driver typed 200 letters, one every 40 ms, or
-scrolled 200 steps of 24 points at 120 steps per second. We checked the draft and caret
-after typing, and the distance travelled after scrolling.
+The short triangles cost the processor more: 2,626 M instructions for the scroll through that diff, where it takes
+1,812 M without any such lines and Rust 11,116 M. The other numbers for the diff on this page are from before this.
 
-Separately, we timed updates to Beak's window with ScreenCaptureKit on a virtual 60 Hz
-display. Over 24 launches of each version, the median time from starting the process to
-keyboard focus fell from 257 to 243 ms. The first window sample arrived after 331 and
-311 ms respectively. Both medians include a slow first launch. That first sample took
-785 ms in 0.1.11 and 977 ms in 0.1.12 on the first run.
+## With Blood 0.0.23
 
-Scrolling looked much the same by this measure. The median of the 95th-percentile gaps
-between window updates went from 21.4 to 21.2 ms in code and from 19.9 to 20.0 ms in the
-diff, in six runs each. The timing includes capture setup at launch. The display gave
-no Metal presentation times, so we couldn't measure when pixels reached the screen.
+The numbers above and below are from Blood 0.0.22. With 0.0.23, which Beak uses now, it is about as fast. These
+are millions of instructions, as other work on the computer that day made cycles and times uneven:
 
-## Startup and memory in 0.1.2
-
-Release builds of 0.1.2, 24 December 2026, on an M3 Pro with a window of 1440×900.
-Memory is what it settles at, with SF Mono; JetBrains Mono with its icons adds about 12 MB.
-
-| | 0.1.1 | 0.1.2 |
+| | 0.0.22 | 0.0.23 |
 | --- | ---: | ---: |
-| Memory, 4 files | 106 MB | 67 MB |
-| Memory, 200 files, 106,000 lines | 195 MB | 125 MB |
-| First frame, either | 150 ms | 150 ms |
-| The program | 46.5 MB | 32.9 MB |
-| Disk image | 24.2 MB | 14.0 MB |
+| Typing in a file | **725** | 750 |
+| Typing in a Markdown page | **778** | 802 |
+| Typing in a file of 100,000 lines | **6,760** | 6,765 |
+| Scrolling a file | **1,124** | 1,189 |
+| Scrolling a Markdown page | **1,096** | 1,172 |
+| Scrolling a file of 100,000 lines | **1,024** | 1,069 |
+| Scrolling the diff of 200 files | **3,669** | 3,836 |
 
-- The column for 0.1.1 is from a Mac with JetBrains Mono, of which it loaded all 16 styles: 39 MB.
-- About 100 MB more is in use while anything is drawn, and for a second after: macOS sets it aside for
-  every app that draws with Metal. A blinking caret kept it there. It now stops after ten seconds.
-- Of the 67 MB, 40 are the two pictures of the window that Metal swaps. An empty window takes 18.
-- `Beak.app/Contents/MacOS/beak FOLDER` shows the opening screen, as macOS gives an app its folders in
-  another way. Measure the app with `open -a Beak FOLDER`, or run `target/release/beak FOLDER`.
+- Medians of three or four rounds, taking turns.
+- The first frame came as soon with both: after 336 and 325 ms with 4 files and 305 and 300 ms with 200, medians of
+  16 launches each. Rust took 212 and 213 ms on the same busy computer.
+- Memory did not change by more than 5%. The program went from 11.5 to 11.4 MB.
+- The benchmarks of `packages/editor` and `packages/markdown` were within 3%.
+- The changes to `ui` still help. As released it takes 1,932 M instructions to scroll a file.
 
-## Typing and scrolling in 0.1.3
+## Its parts
 
-What Beak spends on the same input, 25 December 2026: 105 letters, one every 40 ms, or 360 steps of the wheel in
-three seconds. Medians of three runs, one change after the other.
+Measured on their own while they were written, 24 and 25 December 2026, in milliseconds unless it says
+otherwise.
 
-| | Instructions | | Cycles | |
-| --- | ---: | ---: | ---: | ---: |
-| | Before | After | Before | After |
-| Typing in a file of 100,000 lines | 31.1 bn | 20.9 bn | 7.2 bn | 5.9 bn |
-| Typing in a file of 1,800 lines | 2.5 bn | 2.4 bn | 2.0 bn | 2.1 bn |
-| Scrolling the split diff of 25 files | 11.6 bn | 9.0 bn | 3.9 bn | 3.2 bn |
-
-Typing once more, with how far a file is scrolled kept by Beak and not by Rune's `layout_handle`:
-
-| 105 letters | Instructions | | Cycles | |
-| --- | ---: | ---: | ---: | ---: |
-| | Before | After | Before | After |
-| In a file of 100,000 lines | 20.6 bn | 13.8 bn | 5.7 bn | 4.1 bn |
-| On one long line, in a file of 1,800 lines | 2.4 bn | 2.1 bn | 1.5 bn | 1.3 bn |
-| On short lines, in the same file | 1.9 bn | 1.7 bn | 1.2 bn | 1.1 bn |
-
-- The handle went through all lines for each letter. It also had a second frame drawn for each letter that made the
-  longest line longer, with nothing new in it: 157 frames for 104 letters, and 101 now.
-- For the marks beside changed lines, each letter has the file compared with what it was. That is now done 64 bytes
-  at a time and not letter by letter.
-- With two sides, each line of a diff had seven to ten elements for the gaps and stripes, and the stripes were drawn
-  one by one. It has four or five now, and a picture that repeats for the stripes.
-- Without any of those elements the diff would take 7.2 bn instructions. The rest of it, and of typing in a long
-  file, is mostly Rune's.
-
-## Built for speed
-
-Beak was built for size (`opt-level = "s"`) up to 0.1.3, and is built for speed (`opt-level = 3`) since. The same
-input as above with Rust 1.101, 25 December 2026, but in a diff of 200 files. Medians of three runs.
-
-| | Instructions | | Cycles | |
-| --- | ---: | ---: | ---: | ---: |
-| | Size | Speed | Size | Speed |
-| Typing in a file of 1,800 lines | 2.0 bn | 1.7 bn | 1.7 bn | 1.6 bn |
-| Scrolling the split diff of 200 files | 9.8 bn | 8.6 bn | 2.5 bn | 2.2 bn |
-
-- Typing in a file of 100,000 lines takes about 13 or 19 bn instructions when built for size, and 10 or 14 bn when
-  built for speed. Which of the two a run takes changes from one to the next; why is not known.
-- The program is 39.4 MB instead of 33.0, and the disk image 16.4 MB.
-- The first frame comes as soon as before. With 200 files 0.1.4 takes 82 MB and 0.1.3 79, in eight launches of each.
-  0.1.4 is also the first with Rust 1.101, so which of the two it comes from is not known.
-- Those were on a screen that isn't Retina, where the two pictures of the window take about 30 MB less than in the
-  table at the top. Compare memory on the same kind of screen.
-- Building only the 15 busiest crates of Rune for speed gave half of it for half the size. `#[optimize(speed)]` on
-  Beak's own functions gave nothing, as nearly all of the work is in Rune.
-
-## Earlier
-
-Release builds, 23 December 2026. Medians of three or four launches.
-
-| | 4 files | 200 files, 106,000 lines |
+| | Rust | Blood |
 | --- | ---: | ---: |
-| First diff on screen | 135 ms | 1,622 ms |
-| Memory | 110 MB | 207 MB |
+| Changes of this repository | **93** | 95 |
+| Changes of Blood's repository | 333 | **308** |
+| Searching Blood's repository for `fn ` | **298** | 315 |
+| The same with a regular expression | 1,479 | **270** |
+| Comparing 1,270 files | 63–70 | **50–53** |
+| Colouring code, per second | 48 MB | **56 MB** |
+| Reading 1 MB of Markdown | 4.6–4.9 | **4.1–4.6** |
+| `cat` of 100 MB in the terminal | 730 | **470** |
+| Drawing an SVG picture, Firefox's logo | 10.2 | **3.6** |
+| Drawing an SVG picture, a key of a keyboard | **1.6** | 2.2 |
+| Laying out the largest flowchart | 7.6 | **5.9** |
+| Laying out a sequence diagram | **0.23** | 0.73 |
 
-- VS Code 1.150 with an empty profile and no extensions used 995 MB on the 4-file repository (one run).
-- Scrolling the large repository 36,000 px took 4.7 ms of CPU per frame at p95, measured offscreen.
-- The table is from when Beak opened on the diff. It now opens on the files, in about 130 ms for both
-  repositories, and reads the changes in the background. A change on disk takes one frame of about 65 ms on the
-  large one.
-- Showing the large diff for the first time took one frame of about 560 ms then. On 25 December, with a repository
-  made the same way, the slowest frame took 56 to 58 ms, and with 25 files 28 to 31 ms. 0.1.1 was as quick. What
-  made the difference is not known.
+The columns for Rust are what Beak in Rust uses for the same.
 
 `just bench ~/some/repo` measures startup and memory again.

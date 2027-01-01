@@ -1,0 +1,91 @@
+/// A background refresh must protect the file without dropping the inline draft.
+namespace beak
+
+test "a working copy locked mid-edit keeps the draft and refuses further edits" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for link in [false, true] {
+            let root = folder("locked-diff", ["a", "c"])
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let initial = "one\r\ntwo\r\n"
+            std.sys.Fs.write_atomic("$root/a", initial)?
+            let tx = Tx {}
+            let s = diff_window(root, mut tx)
+            s.snapshot.changes[1].new = initial.clone()
+            s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+            s.show_diff(of_file("a"), true, mut tx)
+            s.fit()
+            s.toggle_diff_edit(mut tx)
+            s.paste_in_diff("mine ", mut tx)
+            let draft = "mine $initial"
+            assert s.edits.draft("a") == .Some(draft.clone())
+
+            // The mixed text normalizes to the same lines as the draft.
+            let new = if link { "target" } else { "mine one\r\ntwo\n" }
+            let why = if link { "it is not a regular file" } else { "it mixes different line endings" }
+            if link {
+                std.sys.Fs.remove("$root/a")?
+                std.sys.Fs.write_atomic("$root/target", "target\n")?
+                std.sys.Fs.symlink("target", "$root/a")?
+            } else { std.sys.Fs.write_atomic("$root/a", new)? }
+            let fresh = diff_after_write(s)
+            fresh.snapshot.changes[1].new = new.clone()
+            fresh.snapshot.changes[1].locked = .Some(why.clone())
+            fresh.diffs[1].file = diff_of(fresh.snapshot.changes[1], new)
+            s.take_in(move fresh, mut tx)
+            assert s.changes.d.editing.file is .None && s.changes.files[0].new.text == new
+            assert s.edits.draft("a") == .Some(draft.clone()) && s.edits.disk("a") == .Some(initial)
+            s.toggle_diff_edit(mut tx)
+            assert s.changes.d.editing.file is .None
+            assert s.edits.ask is .Some(.Notice { title, message }) && title == "Can’t edit this file"
+                && message == "a is read-only here because $why."
+            s.edits.ask = .None
+            s.paste_in_diff("late ", mut tx)
+            s.adopt_lost(mut tx)
+            let .Some(at) = s.pane.find("a") else { assert false; return }
+            assert s.pane.open[at].edit.text.same("mine one\ntwo\n")
+            for from_tab in [false, true] {
+                if from_tab { s.pane.active = at }
+                s.edits.ask = .None
+                s.save_current(mut tx)
+                if link {
+                    assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Couldn’t save"
+                    assert std.sys.Fs.read_link("$root/a")? == "target"
+                    assert std.sys.Fs.read_text("$root/target")? == "target\n"
+                } else {
+                    assert s.edits.ask is .Some(.Changed { paths, .. }) && paths == ["a"]
+                    assert std.sys.Fs.read_text("$root/a")? == new
+                }
+                assert s.edits.draft("a") == .Some(draft.clone())
+            }
+        }
+    }
+}
+
+test "read-only banner reason and height match Rust after refresh" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("locked-diff-banner", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let plain = "one\ntwo\n"
+        std.sys.Fs.write_atomic("$root/a", plain)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        assert s.pane.open[0].locked is .None && !s.pane.open[0].edit.locked
+        assert s.find_layout().top == TABS_H + 8.0
+
+        std.sys.Fs.write_atomic("$root/a", "one\r\ntwo\n")?
+        s.refresh()
+        assert s.pane.open[0].locked == .Some("it mixes different line endings")
+        assert s.pane.open[0].edit.locked
+        assert s.find_layout().top == TABS_H + NOTE_H + 8.0
+
+        std.sys.Fs.remove("$root/a")?
+        std.sys.Fs.write_atomic("$root/source", plain)?
+        std.sys.Fs.symlink("source", "$root/a")?
+        s.refresh()
+        assert s.pane.open[0].locked == .Some("it is a symbolic link")
+        assert s.pane.open[0].edit.locked
+        assert s.find_layout().top == TABS_H + NOTE_H + 8.0
+        assert s.pane.open[0].edit.text.same(plain)
+    }
+}

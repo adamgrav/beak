@@ -1,0 +1,188 @@
+namespace beak
+
+priv fn delivery_note(id: u64, path: str, text: str) -> repo.Note {
+    repo.Note { id, path: path.clone(), lines: repo.pair(1, 1), code: ["line"], text: text.clone() }
+}
+
+priv fn delivery_window(root: str, state: str) -> Window {
+    Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: root.clone(), git: true }
+        dirs: Dirs { state: .Some(state.clone()) }
+    }
+}
+
+test "pending delivery keeps notes edited or added before it lands pending" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("pending-edits", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        let a = delivery_note(1, "src/a.rs", "Rename it")
+        let b = delivery_note(2, "src/b.rs", "Remove it")
+        let s = delivery_window(root, state)
+        s.review.notes = [a.clone(), b.clone()]
+        repo.write_notes(file, s.review.notes)?
+
+        let tx = Tx {}
+        s.send_notes(mut tx)
+        assert tx.wishes.any { w => w is .SendReview { text, notes } && notes.len() == 2 && notes[0].id == 1 && notes[1].id == 2 && text.contains("src/a.rs:1") && text.contains("src/b.rs:1") }
+
+        // Another window edits one note and adds another while delivery is pending.
+        let changed: Vec<repo.Note> = [a.clone(), b.clone()]
+        repo.keep_note(mut changed, a.clone(), "Rename it carefully")
+        repo.keep_note(mut changed, delivery_note(3, "src/c.rs", "Keep it"), "Keep it")
+        repo.write_notes(file, changed)?
+
+        // The original snapshot was delivered; only the unchanged note is passed on.
+        s.notes_sent([a, b])
+        let kept = repo.read_notes(file)?
+        let ia: u64 = kept.find_index({ n => n.id == 1 }) ?? 99
+        let ib: u64 = kept.find_index({ n => n.id == 2 }) ?? 99
+        let ic: u64 = kept.find_index({ n => n.id == 3 }) ?? 99
+        assert kept.len() == 3 && ia < 3 && ib < 3 && ic < 3
+        assert kept[ia].text == "Rename it carefully" && !kept[ia].copied
+        assert kept[ib].text == "Remove it" && kept[ib].copied
+        assert kept[ic].text == "Keep it" && !kept[ic].copied
+        assert uncopied(s.review.notes) == 2 && uncopied(kept) == 2
+    }
+}
+
+test "pending delivery does not bring back a note removed before it lands" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("pending-remove", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        let a = delivery_note(1, "src/a.rs", "Rename it")
+        let b = delivery_note(2, "src/b.rs", "Remove it")
+        let s = delivery_window(root, state)
+        s.review.notes = [a.clone(), b.clone()]
+        repo.write_notes(file, s.review.notes)?
+
+        let tx = Tx {}
+        s.send_notes(mut tx)
+        assert tx.wishes.any { w => w is .SendReview { notes, .. } && notes.len() == 2 }
+
+        // Another window removes the first note while the message is pending.
+        repo.write_notes(file, [b.clone()])?
+        s.notes_sent([a, b])
+        let kept = repo.read_notes(file)?
+        assert kept.len() == 1 && kept[0].id == 2 && kept[0].copied
+        assert s.review.notes.len() == 1 && s.review.notes[0].id == 2 && s.review.notes[0].copied
+    }
+}
+
+test "pending resend of passed notes does not mark one edited meanwhile as passed" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("pending-resend", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        let a = repo.Note { copied: true, ..delivery_note(1, "src/a.rs", "Rename it") }
+        let b = repo.Note { copied: true, ..delivery_note(2, "src/b.rs", "Remove it") }
+        let s = delivery_window(root, state)
+        s.review.notes = [a.clone(), b.clone()]
+        repo.write_notes(file, s.review.notes)?
+
+        let tx = Tx {}
+        s.send_notes(mut tx)
+        assert tx.wishes.any { w => w is .SendReview { text, notes } && notes.len() == 2 && notes[0].id == 1 && notes[1].id == 2 && text.contains("src/a.rs:1") && text.contains("src/b.rs:1") }
+
+        // When everything was passed on, sending again takes all notes. An edit meanwhile makes
+        // that note new again, so the older snapshot must not mark it passed.
+        let changed: Vec<repo.Note> = [a.clone(), b.clone()]
+        repo.keep_note(mut changed, a.clone(), "Changed after send began")
+        repo.write_notes(file, changed)?
+        s.notes_sent([a, b])
+        let kept = repo.read_notes(file)?
+        let ia: u64 = kept.find_index({ n => n.id == 1 }) ?? 99
+        let ib: u64 = kept.find_index({ n => n.id == 2 }) ?? 99
+        assert kept.len() == 2 && ia < 2 && ib < 2
+        assert kept[ia].text == "Changed after send began" && !kept[ia].copied
+        assert kept[ib].text == "Remove it" && kept[ib].copied
+        assert uncopied(s.review.notes) == 1 && uncopied(kept) == 1
+    }
+}
+
+test "sending saves a draft immediately and marks it copied only after delivery" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("pending-draft", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        let a = delivery_note(1, "src/a.rs", "Rename it")
+        let s = delivery_window(root, state)
+        s.review.notes = [a.clone()]
+        repo.write_notes(file, s.review.notes)?
+        s.review.go_on(.Some(repo.Writing { note: delivery_note(2, "src/b.rs", ""), text: "Draft note" }))
+
+        let tx = Tx {}
+        s.send_notes(mut tx)
+        assert s.review.draft is .None
+        assert tx.wishes.any { w => w is .SendReview { text, notes } && notes.len() == 2 && notes[0].id == 1 && notes[1].id == 2 && notes[1].text == "Draft note" && text.contains("Draft note") }
+        assert uncopied(repo.read_notes(file)?) == 2
+        let pending = s.review.notes.clone()
+        s.notes_sent(pending)
+        let kept = repo.read_notes(file)?
+        assert kept.len() == 2 && kept.all({ n => n.copied })
+        assert uncopied(s.review.notes) == 0
+    }
+}
+
+test "closing a window keeps a draft review note before releasing the journal" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("close-draft", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        let a = App.new(1)
+        let s = delivery_window(root, state)
+        s.review.go_on(.Some(repo.Writing { note: delivery_note(2, "a.rs", ""), text: "Draft note" }))
+        a.windows.push(s)
+        let asks = a.step(1) { mut s, mut tx => s.give_up(.CloseWindow, mut tx) }
+        assert asks.any({ w => w.wish is .Forget }) && a.windows.is_empty()
+        let kept = repo.read_notes(file)?
+        assert kept.len() == 1 && kept[0].text == "Draft note" && !kept[0].copied
+    }
+}
+
+test "a bad notes file stops closing and keeps both texts" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let base = folder("keep-draft", [])
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/repo"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(state)?
+        let file = repo.notes_file(state, root)
+        repo.write_notes(file, [delivery_note(1, "b.rs", "earlier")])?
+        std.sys.Fs.write_atomic(file, "[broken")?
+        let a = App.new(1)
+        let s = delivery_window(root, state)
+        s.review.go_on(.Some(repo.Writing { note: delivery_note(2, "a.rs", ""), text: "Draft note" }))
+        a.windows.push(s)
+        let asks = a.step(1) { mut s, mut tx => s.give_up(.CloseWindow, mut tx) }
+        assert !asks.any({ w => w.wish is .Forget }) && a.windows.len() == 1
+        assert a.windows[0].edits.ask is .Some(.Notice { .. })
+        assert a.windows[0].review.draft is .Some(d) && d.field.text() == "Draft note"
+        assert std.sys.Fs.read_text(file)? == "[broken"
+    }
+}

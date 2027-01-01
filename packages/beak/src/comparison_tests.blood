@@ -1,0 +1,117 @@
+namespace beak
+
+priv fn branch(name: str, move remote: Option<str>) -> repo.Branch {
+    repo.Branch { name: name.clone(), remote, current: false, time: 0 }
+}
+
+priv fn compared_change(path: str, status: repo.Status, old_path: Option<str>, old: str, new: str) -> repo.Change {
+    repo.Change { path: path.clone(), old_path: old_path.clone(), status, old: old.clone(), new: new.clone() }
+}
+
+priv fn worker_diff(old_path: Option<str>, new_path: Option<str>, old: str, new: str) -> Diff {
+    Diff { file: diffs.diff(old_path.clone(), new_path.clone(), old.clone(), new.clone()) }
+}
+
+test "comparison ids keep labels and slashes" {
+    let local = branch("feature/one/two", .None)
+    assert local.label() == "feature/one/two"
+    assert compared_id(local.clone()) == "compared:feature/one/two"
+    assert is_compared(compared_id(local))
+    assert branch_of("compared:feature/one/two") == .Some("feature/one/two")
+
+    let remote = branch("far/away", .Some("origin"))
+    assert remote.label() == "origin/far/away"
+    let id = compared_id(remote.clone())
+    assert id == "compared:origin/far/away"
+    assert branch_of(id) == .Some("origin/far/away")
+    assert branch_of("compared:") == .Some("")
+    assert branch_of("abc") is .None
+    assert branch_of("xcompared:main") is .None
+    assert !is_compared("a41f09c")
+    assert !is_compared("")
+}
+
+test "makes the commit and title a comparison stands for" {
+    let b = branch("feature/compare", .Some("origin"))
+    let c = compared_commit(b.clone(), "abc123")
+    assert c.id == "compared:origin/feature/compare"
+    assert c.parents == ["abc123"]
+    assert c.refs.is_empty()
+    assert c.author == "" && c.time == 0
+    assert c.subject == "Compared with origin/feature/compare"
+    assert compared_subject(b.clone()) == c.subject
+    assert branch_of(c.id) == .Some("origin/feature/compare")
+
+    let other = compared_commit(branch("feature/compare", .None), "abc123")
+    assert other.id == "compared:feature/compare"
+    assert other != c
+    let later = compared_commit(b, "def456")
+    assert later.parents == ["def456"]
+    assert later != c
+}
+
+test "converts compared changes and their diffs with missing paths" {
+    let compared = repo.Compared {
+        since: "base123"
+        changes: [
+            compared_change("src/a.txt", .Modified, .None, "one\n", "two\n")
+            compared_change("gone.txt", .Deleted, .None, "gone\n", "")
+            compared_change("new.txt", .Renamed, .Some("old.txt"), "same\n", "same\n")
+        ].to_vec()
+    }
+    let diffs: Vec<Diff> = [
+        worker_diff(.Some("src/a.txt"), .Some("src/a.txt"), "one\n", "two\n")
+        worker_diff(.Some("gone.txt"), .None, "gone\n", "")
+        worker_diff(.Some("old.txt"), .Some("new.txt"), "same\n", "same\n")
+    ].to_vec()
+    let b = branch("feature/compare", .Some("origin"))
+    let shown = to_shown(compared.clone(), diffs, b.clone())
+    assert shown.about.id == "compared:origin/feature/compare"
+    assert shown.about.subject == "Compared with origin/feature/compare"
+    assert shown.about.parents == ["base123"]
+    assert shown.changes == compared.changes
+    assert shown.diffs.len() == shown.changes.len()
+
+    // The missing side of a deleted file keeps its path, and a rename keeps both.
+    assert shown.diffs[0].path() == "src/a.txt"
+    assert shown.diffs[1].path() == "gone.txt" && shown.diffs[1].new_path is .None
+    assert shown.diffs[1].new.text.is_empty() && shown.diffs[1].old.text == "gone\n"
+    assert shown.diffs[2].old_path == .Some("old.txt") && shown.diffs[2].new_path == .Some("new.txt")
+
+    assert same_comparison(shown.clone(), compared.clone(), b.clone())
+    let other_since = repo.Compared { since: "other", changes: compared.changes.clone() }
+    assert !same_comparison(shown.clone(), other_since, b.clone())
+    let other_branch = branch("feature/compare", .None)
+    assert !same_comparison(shown.clone(), compared.clone(), other_branch)
+    let changed = repo.Compared {
+        since: compared.since.clone()
+        changes: [compared_change("src/a.txt", .Modified, .None, "one\n", "three\n")].to_vec()
+    }
+    assert !same_comparison(shown.clone(), changed, b)
+}
+
+test "notes on the new side of a comparison belong to the file" {
+    let compared = repo.pair("compared:origin/feature/x", "Compared with origin/feature/x")
+    let commit = repo.pair("a41f09c", "work")
+
+    let old_note = repo.Note { path: "src/a.txt", old: true, commit: .Some(compared.clone()) }
+    let old_file_note = repo.Note { path: "src/a.txt", old: true, commit: .None }
+    let new_note = repo.Note { path: "src/a.txt", old: false, commit: .None }
+
+    assert note_belongs(.None, new_note.clone())
+    assert note_belongs(.None, old_file_note.clone())
+    assert !note_belongs(.None, old_note.clone())
+    assert !note_belongs(.None, repo.Note { path: "src/a.txt", commit: .Some(commit.clone()) })
+    assert note_belongs(.Some("compared:origin/feature/x"), new_note.clone())
+    assert note_belongs(.Some("compared:origin/feature/x"), old_note.clone())
+    assert note_belongs(.Some("a41f09c"), repo.Note { path: "src/a.txt", commit: .Some(commit.clone()) })
+    assert !note_belongs(.Some("a41f09c"), new_note.clone())
+    assert !note_belongs(.Some("a41f09c"), old_note.clone())
+    assert !note_belongs(.Some("compared:origin/feature/x"), old_file_note)
+
+    assert note_commit(.None, true) is .None
+    assert note_commit(.Some(commit.clone()), false) == .Some(commit.clone())
+    assert note_commit(.Some(commit.clone()), true) == .Some(commit.clone())
+    assert note_commit(.Some(compared.clone()), false) is .None
+    assert note_commit(.Some(compared.clone()), true) == .Some(compared)
+}

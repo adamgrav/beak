@@ -1,0 +1,278 @@
+/// The widths and gaps of the blame line.
+namespace beak
+
+test "blame gives the subject the room before the author" {
+    assert BLAME_FIXED == 72.0
+    let history: f32 = 80.0
+    let author: f32 = 100.0
+    let subject: f32 = 200.0
+    let full = BLAME_FIXED + history
+    assert blame_span(full + 300.0, history, author, subject) == (author, subject)
+    let (a1, s1) = blame_span(full + 250.0, history, author, subject)
+    assert a1 == author && s1 == 150.0
+    let (a2, s2) = blame_span(full + 100.0, history, author, subject)
+    assert a2 == author && s2 == 0.0
+    let (a3, s3) = blame_span(full + 60.0, history, author, subject)
+    assert a3 == 60.0 && s3 == 0.0
+    let (a4, s4) = blame_span(10.0, history, author, subject)
+    assert a4 == 0.0 && s4 == 0.0
+    // Long unbroken strings clip to the same spans.
+    let (a5, s5) = blame_span(full + 3000.0, history, 900.0, 4000.0)
+    assert a5 == 900.0 && s5 == 2100.0
+    let (a6, s6) = blame_span(full + 300.0, history, 900.0, 4000.0)
+    assert a6 == 300.0 && s6 == 0.0
+}
+
+priv struct BlameProbe { s: Window, b: Buffer, w: f32 }
+
+impl ui.App<What> for BlameProbe {
+    fn draw(a: BlameProbe, mut v: ui.View<What>) {
+        v.col("root", ui.Box { w: .Fixed(a.w), h: .Fixed(BLAME_H) }) { mut v =>
+            a.s.draw_blame(mut v, 1, a.b, a.w)
+        }
+    }
+    fn on(mut _a: BlameProbe, _msg: What, mut _cmds: ui.Cmds<What>) {}
+}
+
+priv fn blame_rig(w: f32, author: str, subject: str, text: str) -> kit.Rig<BlameProbe, What> needs { ui.WindowHost, kit.Fonts } {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo", git: true } }
+    s.paths.push("a.txt")
+    s.blame.on = true
+    s.blame.path = "a.txt"
+    s.blame.of = "a.txt"
+    s.clock = 7_200
+    s.blame.found = .Some(repo.Blame {
+        text: text.clone()
+        lines: [.Some(0)]
+        commits: [repo.Commit { id: "0123456789abcdef", author: author.clone(), subject: subject.clone(), time: 0 }]
+    })
+    let b = Buffer.new(1, "a.txt", text, .None, false)
+    let r: kit.Rig<BlameProbe, What> = kit.Rig.open(BlameProbe { s, b, w }, w, BLAME_H)
+    kit.load_icons(mut r.run)
+    r.turn()
+    r
+}
+
+priv fn blame_rect(mut r: kit.Rig<BlameProbe, What>, path: str) -> ui.Rect {
+    r.rect(path) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+priv fn blame_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+
+test "wide and narrow blame keep their gaps and shorten the subject first" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let wide = blame_rig(1000.0, "Ada", "Refactor the narrow blame bar", "one\n")
+        let blame = blame_rect(mut wide, "root/blame")
+        let icon = blame_rect(mut wide, "root/blame/icon")
+        let who = blame_rect(mut wide, "root/blame/info/who")
+        let commit = blame_rect(mut wide, "root/blame/info/commit")
+        let history = blame_rect(mut wide, "root/blame/history")
+        assert blame.w == 1000.0 && blame.h == BLAME_H
+        assert blame_near(icon.x, 8.0) && icon.w == BLAME_ICON && blame_near(icon.y, 6.0) && icon.h == BLAME_ICON
+        assert blame_near(who.x, icon.x + icon.w + BLAME_GAP)
+        assert blame_near(commit.x, who.x + who.w + BLAME_GAP)
+        assert commit.h == 20.0 && blame_near(commit.y, 3.0)
+        assert history.h == 20.0 && blame_near(history.y, 3.0)
+        assert blame_near(history.x + history.w, 1000.0 - BLAME_PAD)
+        assert history.x - (commit.x + commit.w) >= BLAME_GAP - 0.02
+        let (author_w, subject_w) = (who.w, commit.w - 2.0 * BLAME_LINK_PAD)
+        let history_w = history.w - 2.0 * BLAME_LINK_PAD
+        assert author_w > 0.0 && subject_w > 0.0 && history_w > 0.0
+        wide.close()
+
+        // A narrower line keeps the author whole and cuts only the subject.
+        let room_subject = author_w + subject_w / 2.0
+        let width_subject = BLAME_FIXED + history_w + room_subject
+        let narrow = blame_rig(width_subject, "Ada", "Refactor the narrow blame bar", "one\n")
+        let nicon = blame_rect(mut narrow, "root/blame/icon")
+        let nwho = blame_rect(mut narrow, "root/blame/info/who")
+        let ncommit = blame_rect(mut narrow, "root/blame/info/commit")
+        let nhistory = blame_rect(mut narrow, "root/blame/history")
+        assert blame_near(nwho.w, author_w)
+        assert blame_near(ncommit.w, subject_w / 2.0 + 2.0 * BLAME_LINK_PAD)
+        assert blame_near(nwho.x, nicon.x + nicon.w + BLAME_GAP)
+        assert blame_near(ncommit.x, nwho.x + nwho.w + BLAME_GAP)
+        assert blame_near(nhistory.x + nhistory.w, width_subject - BLAME_PAD)
+        assert blame_near(nhistory.x - (ncommit.x + ncommit.w), BLAME_GAP)
+        narrow.close()
+
+        // Narrower still, the subject has only its link padding and the author shortens.
+        let room_author = author_w / 2.0
+        let width_author = BLAME_FIXED + history_w + room_author
+        let tiny = blame_rig(width_author, "Ada", "Refactor the narrow blame bar", "one\n")
+        let ticon = blame_rect(mut tiny, "root/blame/icon")
+        let twho = blame_rect(mut tiny, "root/blame/info/who")
+        let tcommit = blame_rect(mut tiny, "root/blame/info/commit")
+        let thistory = blame_rect(mut tiny, "root/blame/history")
+        assert blame_near(twho.w, room_author)
+        assert blame_near(tcommit.w, 2.0 * BLAME_LINK_PAD)
+        assert blame_near(twho.x, ticon.x + ticon.w + BLAME_GAP)
+        assert blame_near(tcommit.x, twho.x + twho.w + BLAME_GAP)
+        assert blame_near(thistory.x + thistory.w, width_author - BLAME_PAD)
+        assert blame_near(thistory.x - (tcommit.x + tcommit.w), BLAME_GAP)
+        tiny.close()
+    }
+}
+
+test "long words clip inside the blame spans without moving the gaps" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let subject_word = std.text.repeat("SubjectWithoutSpaces", 16)
+        let author_word = std.text.repeat("AuthorWithoutSpaces", 12)
+        let both = blame_rig(320.0, author_word, subject_word, "one\n")
+        let bicon = blame_rect(mut both, "root/blame/icon")
+        let bwho = blame_rect(mut both, "root/blame/info/who")
+        let bcommit = blame_rect(mut both, "root/blame/info/commit")
+        let bhistory = blame_rect(mut both, "root/blame/history")
+        let bhistory_w = bhistory.w - 2.0 * BLAME_LINK_PAD
+        let b_room = 320.0 - BLAME_FIXED - bhistory_w
+        assert b_room > 0.0
+        assert blame_near(bwho.w, b_room) && blame_near(bcommit.w, 2.0 * BLAME_LINK_PAD)
+        assert blame_near(bwho.x, bicon.x + bicon.w + BLAME_GAP)
+        assert blame_near(bcommit.x, bwho.x + bwho.w + BLAME_GAP)
+        assert blame_near(bhistory.x + bhistory.w, 320.0 - BLAME_PAD)
+        assert blame_near(bhistory.x - (bcommit.x + bcommit.w), BLAME_GAP)
+        both.close()
+
+        let one = blame_rig(300.0, "Ada", subject_word, "one\n")
+        let oicon = blame_rect(mut one, "root/blame/icon")
+        let owho = blame_rect(mut one, "root/blame/info/who")
+        let ocommit = blame_rect(mut one, "root/blame/info/commit")
+        let ohistory = blame_rect(mut one, "root/blame/history")
+        let ohistory_w = ohistory.w - 2.0 * BLAME_LINK_PAD
+        let o_room = 300.0 - BLAME_FIXED - ohistory_w
+        assert o_room > 0.0
+        assert owho.w > 0.0 && ocommit.w > 2.0 * BLAME_LINK_PAD && ocommit.w < o_room + 2.0 * BLAME_LINK_PAD
+        assert blame_near(owho.w + ocommit.w - 2.0 * BLAME_LINK_PAD, o_room)
+        assert blame_near(owho.x, oicon.x + oicon.w + BLAME_GAP)
+        assert blame_near(ocommit.x, owho.x + owho.w + BLAME_GAP)
+        assert blame_near(ohistory.x + ohistory.w, 300.0 - BLAME_PAD)
+        assert blame_near(ohistory.x - (ocommit.x + ocommit.w), BLAME_GAP)
+        one.close()
+    }
+}
+
+test "the blame span matches a flat-file comparison at every character boundary" {
+    for old in ["", "one", "one\n", "one\nsecond\nthird\n", "💡\n💡\n", "a\n\nthird\n", "é\r\nline"] {
+        let git = old.replace("\r\n", "\n")
+        for now in ["", "first\n", "one", "one\n", "one\n2\nmore\nthird\n", "💡\n🍎", "a\nthird\n", "é\nline\n"] {
+            let b = Buffer.new(4, "a.txt", now, .None, false)
+            let map = blame_lines(b, git)
+            let then = if git.ends_with("\n") && !now.ends_with("\n") { git[..git.len - 1].clone() } else { git.clone() }
+            for at in 0..now.len + 1 {
+                if !now.is_char_boundary(at) { continue }
+                assert map.row(b.edit.text, at) == repo.line_before(then, now, at)
+            }
+        }
+    }
+}
+
+test "a fresh blame answer and the next edit each replace the previous line alignment" {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo", git: true } }
+    s.paths.push("a.txt")
+    s.blame.on = true
+    s.blame.path = "a.txt"
+    s.pane.open.push(Buffer.new(1, "a.txt", "one\ntwo\n", .None, false))
+    for name in ["first", "next"] {
+        s.blame_read(.Some(repo.Blame {
+            text: "one\r\ntwo\r\n"
+            lines: [.Some(0), .Some(1)]
+            commits: [repo.Commit { id: name.clone() }, repo.Commit { id: "last" }]
+        }))
+        assert s.blame.aligned is .None
+        s.fit_blame()
+        assert s.blamed(s.pane.open[0]) is .Some(c) && c.id == name
+        s.pane.open[0].edit.insert("X")
+        assert s.blamed(s.pane.open[0]) is .None
+        s.fit_blame()
+        assert s.blamed(s.pane.open[0]) is .None
+        assert s.pane.open[0].edit.undo()
+        s.fit_blame()
+        assert s.blamed(s.pane.open[0]) is .Some(c) && c.id == name
+    }
+}
+
+test "blame follows both ends after large edits without flattening later frames" {
+    let source = "let a = 1;\n".repeat(12_000)
+    let b = Buffer.new(8, "wide.rs", source, .None, false)
+    for off in [0u64, 41_639, 48_001, 105_777] {
+        b.edit.select(off, off + 120)
+        b.edit.insert("new λ\n")
+        let current = b.edit.text.all()
+        let map = blame_lines(b, source)
+        for at in [0u64, off, off + 6, off + 7, off + 12, 114_077, current.len] {
+            assert map.row(b.edit.text, at) == repo.line_before(source, current, at)
+        }
+    }
+}
+
+test "blame follows disk versions across typing, Save, transfer and reopen at the same path" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("blame-disk", ["a.txt", "b.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 1 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        s.edits.git = true
+        s.blame.on = true
+        tx.wishes.clear()
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 1
+        let first = s.edits.disk_version("a.txt")
+        assert first is .Some(_)
+        s.edits.opened("a.txt", "a.txt")
+        s.edits.opened("b.txt", "other")
+        s.edits.changed("a.txt", "updated")
+        s.ask_blame(mut tx)
+        assert s.edits.disk_version("a.txt") == first && tx.wishes.len() == 1
+        assert s.edits.write(["a.txt"], false).written == ["a.txt"]
+        assert s.edits.disk_version("a.txt") != first
+        s.ask_blame(mut tx)
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 2
+        s.edits.received("a.txt", "another baseline", .Some("draft"))
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 3
+        s.edits.received("a.txt", "ignored", .None)
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 3 && s.edits.disk("a.txt") is .Some(t) && t == "another baseline"
+        s.edits.forget("a.txt")
+        s.edits.opened("a.txt", "back")
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 4
+        s.edits.moved("b.txt", "a.txt")
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 5
+    }
+}
+
+test "a waiting blame hides stale results and a failed one retries on demand" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("blame-again", ["a.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 1 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        s.edits.git = true
+        s.blame.on = true
+        s.ask_blame(mut tx)
+        s.blame_read(.Some(repo.Blame { text: "a.txt", lines: [.Some(0)], commits: [repo.Commit { id: "old" }] }))
+        assert s.blame.of == "a.txt" && s.blame.found is .Some(_)
+        tx.wishes.clear()
+        s.log = [repo.Commit { id: "new" }]
+        s.ask_blame(mut tx)
+        assert s.blame.of.is_empty() && s.blame.found is .None && tx.wishes.len() == 1
+        s.replied(.Blame, .Failed { why: "busy" }, mut tx)
+        tx.wishes.clear()
+        // A failed read must not start a self-sustaining reply loop.
+        for _ in 0..10u64 { s.ask_blame(mut tx) }
+        assert tx.wishes.is_empty()
+        s.run_command(.ShowOrHideBlame, mut tx)
+        s.run_command(.ShowOrHideBlame, mut tx)
+        s.ask_blame(mut tx)
+        assert tx.wishes.any { w => w is .Ask { question: .Blame { path: "a.txt", .. } } }
+        s.blame_read(.Some(repo.Blame { text: "a.txt", lines: [.None] }))
+        tx.wishes.clear()
+        s.ask_blame(mut tx)
+        assert tx.wishes.is_empty()
+    }
+}

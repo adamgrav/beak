@@ -1,0 +1,166 @@
+/// The first step of the layout: a rank for every node, and points for edges over several ranks.
+namespace diagrams
+
+/// The most points that long edges may add.
+priv const MOST_POINTS: u64 = 3000
+
+/// A node, or a point where an edge crosses a rank.
+@derive(Copy)
+struct Point {
+    /// The edge, for a point of one.
+    edge: Option<u64>
+    /// Whether the label of the edge stands here.
+    labelled: bool
+    rank: u64
+    size: Size
+    cluster: Option<u64>
+}
+
+/// The graph with ranks. Its points are the nodes, with the same numbers, and then those of edges.
+struct Ranks {
+    count: u64
+    points: Vec<Point>
+    /// The points that lead to each one, and those it leads to.
+    before: Vec<Vec<u64>>
+    after: Vec<Vec<u64>>
+    /// Which edges were turned around, to have no circles.
+    flipped: Vec<bool>
+    /// The points of each edge from its upper to its lower end. None for one from a node to itself.
+    ways: Vec<Vec<u64>>
+}
+
+/// Whether something is seen at a point, other than a line.
+fn Ranks.is_drawn(r: Ranks, v: u64) -> bool { r.points[v].edge is .None || r.points[v].labelled }
+
+/// An edge from its upper to its lower end.
+@derive(Copy)
+priv struct Hop { up: u64, down: u64, edge: u64, span: u64 }
+
+fn Graph.ranked(g: Graph, nest: Nest) -> Option<Ranks> {
+    let n = g.sizes.len()
+    let flipped = g.back_edges()
+    // Ranks are doubled, so that every edge has a rank in its middle for its label.
+    let links = [
+        Hop {
+            up: if flipped[i] { g.edges[i].to } else { g.edges[i].from }, down: if flipped[i] { g.edges[i].from } else { g.edges[i].to }
+            edge: i, span: 2 * std.num.max(std.num.min(g.edges[i].ranks, MOST_RANKS), 1)
+        }
+        for i in 0..g.edges.len() if g.edges[i].from != g.edges[i].to
+    ]
+    let rank = g.ranks(nest, links)
+
+    let total: u64 = 0
+    for l in links { total += rank[l.down] - rank[l.up] - 1 }
+    if total > MOST_POINTS { return .None }
+    let points: Vec<Point> = Vec.with_capacity(n + total)
+    for v in 0..n { points.push(Point { edge: .None, labelled: false, rank: rank[v], size: g.sizes[v], cluster: g.cluster_of[v] }) }
+    let ways: Vec<Vec<u64>> = Vec.filled(g.edges.len(), [])
+    let before: Vec<Vec<u64>> = Vec.filled(n + total, [])
+    let after: Vec<Vec<u64>> = Vec.filled(n + total, [])
+    for l in links {
+        let (a, b) = (rank[l.up], rank[l.down])
+        let (from, to) = (g.cluster_of[l.up], g.cluster_of[l.down])
+        let shared = nest.shared(from, to)
+        let cluster: Option<u64> = .None
+        if shared > 0 { if from is .Some(c) { cluster = .Some(nest.chains[c][shared - 1]) } }
+        let way: Vec<u64> = [l.up]
+        for k in a + 1..b {
+            let label: Option<Size> = if k == a + (b - a) / 2 { g.edges[l.edge].label } else { .None }
+            way.push(points.len())
+            points.push(Point { edge: .Some(l.edge), labelled: label is .Some(_), rank: k, size: label ?? size(0.0, 0.0), cluster })
+        }
+        way.push(l.down)
+        for i in 1..way.len() {
+            after[way[i - 1]].push(way[i])
+            before[way[i]].push(way[i - 1])
+        }
+        ways[l.edge] = way
+    }
+    let count: u64 = 0
+    for k in rank { count = std.num.max(count, k + 1) }
+    .Some(Ranks { count, points, before, after, flipped, ways })
+}
+
+/// The edges that lead back to a node on the way to them, walking from every node in order.
+priv fn Graph.back_edges(g: Graph) -> Vec<bool> {
+    let n = g.sizes.len()
+    let out: Vec<Vec<u64>> = Vec.filled(n, [])
+    for i in 0..g.edges.len() { if g.edges[i].from != g.edges[i].to { out[g.edges[i].from].push(i) } }
+    let back: Vec<bool> = Vec.filled(g.edges.len(), false)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let on_way: Vec<bool> = Vec.filled(n, false)
+    // The way to the current node, each with the number of edges already followed.
+    let way: Vec<(u64, u64)> = []
+    for root in 0..n {
+        if seen[root] { continue }
+        way.push((root, 0))
+        seen[root] = true
+        on_way[root] = true
+        while way.len() > 0 {
+            let top = way.len() - 1
+            let (v, k) = way[top]
+            if k == out[v].len() {
+                on_way[v] = false
+                way.truncate(top)
+                continue
+            }
+            way[top] = (v, k + 1)
+            let to = g.edges[out[v][k]].to
+            if on_way[to] {
+                back[out[v][k]] = true
+            } else if !seen[to] {
+                seen[to] = true
+                on_way[to] = true
+                way.push((to, 0))
+            }
+        }
+    }
+    back
+}
+
+/// The rank of each node: as high as what leads to it allows.
+priv fn Graph.ranks(g: Graph, nest: Nest, links: Vec<Hop>) -> Vec<u64> {
+    let n = g.sizes.len()
+    let into: Vec<Vec<Hop>> = Vec.filled(n, [])
+    let from: Vec<Vec<Hop>> = Vec.filled(n, [])
+    for l in links { into[l.down].push(l); from[l.up].push(l) }
+    // The nodes, each after all that lead to it.
+    let sorted: Vec<u64> = [v for v in 0..n if into[v].is_empty()]
+    let missing: Vec<u64> = [into[v].len() for v in 0..n]
+    let next: u64 = 0
+    while next < sorted.len() {
+        for l in from[sorted[next]] {
+            missing[l.down] -= 1
+            if missing[l.down] == 0 { sorted.push(l.down) }
+        }
+        next += 1
+    }
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    for v in sorted { for l in into[v] { rank[v] = std.num.max(rank[v], rank[l.up] + l.span) } }
+    // A node that nothing leads to stands right above the first that it leads to.
+    for v in 0..n {
+        if into[v].len() > 0 || from[v].is_empty() { continue }
+        let best = rank[from[v][0].down] - from[v][0].span
+        for l in from[v] { best = std.num.min(best, rank[l.down] - l.span) }
+        rank[v] = best
+    }
+    if g.clusters.is_empty() { return rank }
+
+    // A cluster starts where it is entered: its nodes that nothing leads to are not above the
+    // first one that an edge from outside reaches.
+    let entry: Vec<Option<u64>> = Vec.filled(g.clusters.len(), .None)
+    for l in links {
+        let .Some(inner) = g.cluster_of[l.down] else { continue }
+        for c in nest.chains[inner] {
+            if nest.holds(c, g.cluster_of[l.up]) { continue }
+            entry[c] = .Some(std.num.min(entry[c] ?? rank[l.down], rank[l.down]))
+        }
+    }
+    for v in 0..n {
+        if into[v].len() > 0 { continue }
+        let .Some(inner) = g.cluster_of[v] else { continue }
+        for c in nest.chains[inner] { rank[v] = std.num.max(rank[v], entry[c] ?? 0) }
+    }
+    for v in sorted { for l in into[v] { rank[v] = std.num.max(rank[v], rank[l.up] + l.span) } }
+    rank
+}

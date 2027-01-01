@@ -1,0 +1,181 @@
+/// Puts blocks into their rows and columns and draws them.
+namespace diagrams
+
+priv const BLOCK_GAP: f32 = 10.0
+priv const GROUP_PAD: f32 = 10.0
+/// Between rows when there are edges, so that an arrow and its label fit.
+priv const EDGE_ROOM: f32 = 40.0
+
+/// A block and the column that it starts in.
+@derive(Copy)
+priv struct BlockCell { block: u64, column: u64 }
+
+priv struct Blocks {
+    labels: Vec<Text>
+    /// The rows of each group, and how many columns it has.
+    rows: Vec<Vec<Vec<BlockCell>>>
+    columns: Vec<u64>
+    /// How large each block has to be.
+    sizes: Vec<Size>
+    rects: Vec<Rect>
+    row_gap: f32
+}
+
+fn BlockDiagram.draw(d: BlockDiagram, look: Look) -> Option<Scene> needs { Type } {
+    let n = d.blocks.len()
+    let b = Blocks {
+        labels: [set_within(b.label, look.font, 180.0) for b in d.blocks], rows: [], columns: []
+        sizes: Vec.filled(n, size(0.0, 0.0)), rects: Vec.filled(n, NO_RECT), row_gap: if d.edges.is_empty() { BLOCK_GAP } else { EDGE_ROOM }
+    }
+    for i in 0..n { b.set_rows(d, i) }
+    b.measure(d, 0)
+    b.place(d, 0, Rect { x0: 0.0, y0: 0.0, x1: b.sizes[0].w, y1: b.sizes[0].h })
+
+    let c = Canvas.new()
+    for i in 1..n {
+        if d.blocks[i].kind != .Group { continue }
+        let style = d.blocks[i].style
+        let fill = if style.fill is .Some(_) { style.paint(look).fill } else { look.cluster_fill }
+        c.shape(rounded(b.rects[i], 6.0), fill, look.group_border(), 1.0)
+    }
+    for e in d.edges { c.block_edge(d, b, e, look) }
+    for i in 1..n {
+        let block = d.blocks[i]
+        let (at, s) = b.frame(d, i)
+        let paint = block.style.paint(look)
+        if block.kind == .Node {
+            c.node(block.form, b.labels[i], at, s, paint, look, RECT_RADIUS)
+        } else if block.kind == .Arrow {
+            c.shape(block_arrow(block.point, at, s), paint.fill, paint.border, 1.0)
+            c.label(b.labels[i], at, look.font, paint.text, .Center)
+        }
+    }
+    c.finish(look)
+}
+
+/// Breaks the blocks of a group into rows.
+priv fn Blocks.set_rows(mut b: Blocks, d: BlockDiagram, i: u64) {
+    let group = d.blocks[i]
+    let all: u64 = 0
+    for k in group.children { all += d.blocks[k].span }
+    let columns = std.num.max(group.columns ?? all, 1)
+    let rows: Vec<Vec<BlockCell>> = []
+    let row: Vec<BlockCell> = []
+    let at: u64 = 0
+    for k in group.children {
+        let span = std.num.min(d.blocks[k].span, columns)
+        if at > 0 && at + span > columns {
+            rows.push(std.mem.take(mut row))
+            at = 0
+        }
+        row.push(BlockCell { block: k, column: at })
+        at += span
+    }
+    rows.push(row)
+    b.rows.push(rows)
+    b.columns.push(columns)
+}
+
+/// Finds out how large block `i` has to be, and all blocks in it.
+priv fn Blocks.measure(mut b: Blocks, d: BlockDiagram, i: u64) {
+    let block = d.blocks[i]
+    let label = b.labels[i].size
+    let upright = block.point == .Up || block.point == .Down || block.point == .Upright
+    b.sizes[i] = match block.kind {
+        .Space => size(0.0, 0.0)
+        .Node => block.form.size(label)
+        .Arrow => if upright { size(label.w + 40.0, label.h + 56.0) } else { size(label.w + 64.0, label.h + 36.0) }
+        .Group => {
+            let columns = b.columns[i].to_f32()
+            let (cell, height): (f32, f32) = (0.0, 0.0)
+            for row in 0..b.rows[i].len() {
+                let tall: f32 = 0.0
+                for k in 0..b.rows[i][row].len() {
+                    let inner = b.rows[i][row][k].block
+                    b.measure(d, inner)
+                    let span = std.num.min(d.blocks[inner].span, b.columns[i]).to_f32()
+                    cell = cell.max((b.sizes[inner].w - (span - 1.0) * BLOCK_GAP) / span)
+                    tall = tall.max(b.sizes[inner].h)
+                }
+                height += tall
+            }
+            let pad = group_pad(i)
+            let gaps = (b.rows[i].len() - 1).to_f32() * b.row_gap
+            size(columns * cell + (columns - 1.0) * BLOCK_GAP + 2.0 * pad, height + gaps + 2.0 * pad)
+        }
+    }
+}
+
+priv fn group_pad(i: u64) -> f32 { if i == 0 { 0.0 } else { GROUP_PAD } }
+
+/// Gives block `i` the place `r` and spreads the blocks in it over that.
+priv fn Blocks.place(mut b: Blocks, d: BlockDiagram, i: u64, r: Rect) {
+    b.rects[i] = r
+    if d.blocks[i].kind != .Group { return }
+    let columns = b.columns[i].to_f32()
+    let pad = group_pad(i)
+    let cell = (r.width() - 2.0 * pad - (columns - 1.0) * BLOCK_GAP) / columns
+    let y = r.y0 + pad + (r.height() - b.sizes[i].h).max(0.0) / 2.0
+    for row in 0..b.rows[i].len() {
+        let tall: f32 = 0.0
+        for c in b.rows[i][row] { tall = tall.max(b.sizes[c.block].h) }
+        for k in 0..b.rows[i][row].len() {
+            let c = b.rows[i][row][k]
+            let span = std.num.min(d.blocks[c.block].span, b.columns[i]).to_f32()
+            let x = r.x0 + pad + c.column.to_f32() * (cell + BLOCK_GAP)
+            b.place(d, c.block, Rect { x0: x, y0: y, x1: x + span * cell + (span - 1.0) * BLOCK_GAP, y1: y + tall })
+        }
+        y += tall + b.row_gap
+    }
+}
+
+/// The middle and the size of a block as it is drawn.
+priv fn Blocks.frame(b: Blocks, d: BlockDiagram, i: u64) -> (Pt, Size) {
+    let r = b.rects[i]
+    let own = b.sizes[i]
+    let block = d.blocks[i]
+    let s = if block.kind == .Group {
+        size(r.width(), r.height())
+    } else if block.kind == .Arrow || block.form == .Circle || block.form == .DoubleCircle {
+        own
+    } else {
+        size(r.width(), own.h)
+    }
+    (r.center(), s)
+}
+
+priv fn Canvas.block_edge(mut c: Canvas, d: BlockDiagram, b: Blocks, e: Edge, look: Look) needs { Type } {
+    let ((from, from_size), (to, to_size)) = (b.frame(d, e.from), b.frame(d, e.to))
+    let start = block_form(d.blocks[e.from]).border(from, from_size, to)
+    let end = block_form(d.blocks[e.to]).border(to, to_size, from)
+    let u = unit(start, end)
+    let (i, k) = (e.start.inset(), e.end.inset())
+    let line: Vec<Pt> = [start.shift(u.x * i, u.y * i), end.shift(-u.x * k, -u.y * k)]
+    c.connect(e, [line], start, pt(-u.x, -u.y), end, u, look)
+    if e.label is .Some(text) {
+        let t = set_within(text, look.small(), 160.0)
+        let mid = pt((start.x + end.x) / 2.0, (start.y + end.y) / 2.0)
+        c.fill(rounded(label_room(t).around(mid), 4.0), look.surface)
+        c.label(t, mid, look.small(), look.text, .Center)
+    }
+}
+
+/// The form that edges meet.
+priv fn block_form(b: Block) -> Form { if b.kind == .Node { b.form } else { .Rect } }
+
+/// The outline of a block arrow: a shaft with a head at one end or at both.
+priv fn block_arrow(p: BlockWay, at: Pt, s: Size) -> Vec<Pt> {
+    let upright = p == .Up || p == .Down || p == .Upright
+    let both = p == .Across || p == .Upright
+    let (len, thick) = if upright { (s.h, s.w) } else { (s.w, s.h) }
+    let (l, t) = (len / 2.0, thick / 2.0)
+    let head = (thick * 0.55).min(len * 0.4)
+    let shaft = t * 0.62
+    let back = if both { head - l } else { -l }
+    let line: Vec<Pt> = [
+        pt(back, -shaft), pt(l - head, -shaft), pt(l - head, -t), pt(l, 0.0), pt(l - head, t), pt(l - head, shaft), pt(back, shaft)
+    ]
+    if both { for q in [pt(back, t), pt(-l, 0.0), pt(back, -t)] { line.push(q) } }
+    let way: f32 = if p == .Left || p == .Up { -1.0 } else { 1.0 }
+    [if upright { pt(at.x + q.y, at.y + q.x * way) } else { pt(at.x + q.x * way, at.y + q.y) } for q in line]
+}

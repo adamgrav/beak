@@ -1,0 +1,555 @@
+/// Text and edits checked against a plain string, with combining marks, several UTF-8 bytes, CRLF
+/// and the steps that can be taken back and put in again.
+namespace editor.tests
+
+/// Multiplies the mixed-change rounds for a longer stress run; one is the routine bound.
+priv const SEQUENCE_STRESS: u64 = 10
+
+priv const MODEL_BITS: [str; 10] = ["a", "é", "e\u{301}", "a\u{301}\u{300}", "漢字", "👍🏽", "x\ny", " ", "é\n漢", "z"]
+priv const MODEL_RAWS: [str; 8] = ["\r\n", "x\r\ny", "e\u{301}\r\n", "漢字\r\n", "a\r\nb\r\n", "👍🏽", "z", " \r\n"]
+
+priv fn model_normalized(s: str) -> str {
+    if s.contains("\r\n") { s.replace("\r\n", "\n") } else { s.clone() }
+}
+
+priv fn model_boundary(s: str, at: u64) -> u64 {
+    std.text.floor_char_boundary(s, std.num.min(at, s.len))
+}
+
+priv fn model_replace(all: str, from: u64, to: u64, with: str) -> str {
+    let out = ""
+    out.push(all[..from])
+    out.push(with)
+    out.push(all[to..])
+    out
+}
+
+priv fn model_changes(all: str, changes: Vec<editor.Change>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in changes {
+        out.push(all[at..c.from])
+        out.push(c.with)
+        at = c.to
+    }
+    out.push(all[at..])
+    out
+}
+
+priv fn model_line_of(s: str, at: u64) -> u64 {
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < at {
+        if s.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+    line
+}
+
+priv fn model_text(t: editor.Text, all: str) {
+    assert t.len() == all.len && t.is_empty() == all.is_empty()
+    assert t.all() == all && t.same(all)
+    let start: u64 = 0
+    let line: u64 = 0
+    loop {
+        let end = std.text.find_byte_in(all, start, all.len, 10)
+        assert t.line(line) == all[start..end]
+        assert t.line_start(line) == start && t.line_end(line) == end
+        assert t.line_of(start) == line && t.line_of(end) == line
+        line += 1
+        if end >= all.len { break }
+        start = end + 1
+    }
+    assert t.lines() == line
+    let at: u64 = 0
+    for i in 0..t.stretches() {
+        assert t.stretch_start(i) == at && t.stretch_of(at) == i
+        let s = t.stretch(i)
+        at += s.len
+        assert i + 1 == t.stretches() || s.ends_with("\n")
+    }
+    assert at == all.len
+    let stride = std.num.max(all.len / 24, 1)
+    let pos: u64 = 0
+    loop {
+        assert t.floor(pos) == std.text.floor_char_boundary(all, pos)
+        assert t.line_of(pos) == model_line_of(all, pos)
+        if pos < all.len { assert t.byte(pos) == .Some(all.byte(pos)) } else { assert t.byte(pos) is .None }
+        if pos >= all.len { break }
+        pos = std.num.min(pos + stride, all.len)
+    }
+    assert t.slice(0, all.len) == all
+    if all.len > 0 {
+        let from = t.floor(all.len / 2)
+        let to = t.floor(std.num.min(all.len, from + 11))
+        assert t.slice(from, to) == all[from..to]
+        assert t.has(from, all[from..to])
+        if from < to { assert t.find(all[from..to], 0) is .Some(_) }
+    }
+}
+
+priv fn model_carets(e: editor.Edit, all: str) {
+    let many = e.carets().all.len()
+    let last: u64 = 0
+    for i in 0..many {
+        let c = e.carets().all[i]
+        assert c.anchor <= all.len && c.focus <= all.len
+        assert all.is_char_boundary(c.anchor) && all.is_char_boundary(c.focus)
+        assert i == 0 || c.from() >= last
+        last = c.to()
+    }
+}
+
+priv fn model_step(mut undo: Vec<str>, mut redo: Vec<str>, old: str) {
+    undo.push(old.clone())
+    if undo.len() > 128 { let _ = undo.remove(0) ?? "" }
+    redo.clear()
+}
+
+priv fn model_span(all: str, mut rng: std.rand.Rng) -> (u64, u64) {
+    let a = model_boundary(all, rng.below(all.len + 1))
+    let b = model_boundary(all, rng.below(all.len + 1))
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+priv fn model_nonempty_span(all: str, mut rng: std.rand.Rng, most: u64) -> (u64, u64) {
+    let from = model_boundary(all, rng.below(all.len))
+    let to = model_boundary(all, std.num.min(from + 1 + rng.below(most), all.len))
+    if to == from { (from, from + std.text.decode_char(all, from).len) } else { (from, to) }
+}
+
+priv fn model_change_list(all: str, mut rng: std.rand.Rng) -> Vec<editor.Change> {
+    let out: Vec<editor.Change> = []
+    let many = 1 + rng.below(3)
+    let cursor: u64 = 0
+    for _ in 0..many {
+        if cursor > all.len { break }
+        let room = all.len - cursor
+        let gap = if room == 0 { 0 } else { rng.below(std.num.min(room, 8) + 1) }
+        let from = model_boundary(all, cursor + gap)
+        let to = model_boundary(all, from + rng.below(6))
+        let with: str = if rng.below(4) == 0 { "" } else { MODEL_BITS[rng.below(MODEL_BITS.len())].clone() }
+        if with.is_empty() && from == to { with = "x" }
+        out.push(editor.Change { from, to, with })
+        if to < all.len {
+            cursor = to + std.text.decode_char(all, to).len
+        } else {
+            cursor = all.len + 1
+        }
+    }
+    out
+}
+
+priv fn model_difference(t: editor.Text, old: str, next: str) {
+    let (from, to, a, b) = t.difference(next)
+    assert from <= to && to <= old.len && a <= b && b <= next.len
+    assert old.is_char_boundary(from) && old.is_char_boundary(to)
+    assert next.is_char_boundary(a) && next.is_char_boundary(b)
+    assert model_replace(old, from, to, next[a..b]) == next
+}
+
+test "line breaks enter an edit as line feeds, with marks kept" {
+    let e = editor.Edit.new("a\r\ne\u{301} 漢字\r\n")
+    assert e.text.same("a\ne\u{301} 漢字\n")
+    assert e.text.lines() == 3 && e.text.line(1) == "e\u{301} 漢字"
+    assert !e.can_undo()
+
+    let t = editor.Edit.new("x", .Page)
+    t.set_caret(1)
+    t.typed("\r\ne\u{301}\r\n")
+    assert t.text.same("x\ne\u{301}\n")
+    assert t.undo() && t.text.same("x") && t.caret().focus == 1
+
+    let line = editor.Edit.new("ab", .Line)
+    line.set_caret(1)
+    line.paste("\r\nq\u{301}\r\n")
+    assert line.text.same("aq\u{301}b")
+    assert line.undo() && line.text.same("ab")
+
+    let many = editor.Edit.new("abcd", .Page)
+    many.set_carets(editor.Carets { all: [editor.Caret.at(0), editor.Caret.at(2)] })
+    many.paste("x\r\ne\u{301}")
+    assert many.text.same("xabe\u{301}cd")
+    assert many.undo() && many.text.same("abcd") && many.carets().all.len() == 2
+
+    let r = editor.Edit.new("one é", .Page)
+    r.set_caret(5)
+    assert r.replace_all("one\r\ne\u{301}!")
+    assert r.text.same("one\ne\u{301}!")
+    let rev = r.rev()
+    assert !r.replace_all("one\ne\u{301}!")
+    assert !r.replace_all("one\r\ne\u{301}!") && r.rev() == rev
+    assert r.undo() && r.text.same("one é")
+    assert r.redo() && r.text.same("one\ne\u{301}!")
+}
+
+test "text keeps bytes, marks and pieces in agreement" {
+    let unit = "aé e\u{301} 漢字\r\n"
+    let small = "${unit}x"
+    let t = editor.Text.new(small)
+    assert t.lines() == 2 && t.line(0) == "aé e\u{301} 漢字\r" && t.line(1) == "x"
+    for offset in 0..=small.len {
+        assert t.floor(offset) == std.text.floor_char_boundary(small, offset)
+        assert t.line_of(offset) == model_line_of(small, offset)
+        if offset < small.len { assert t.byte(offset) == .Some(small.byte(offset)) } else { assert t.byte(offset) is .None }
+    }
+    let marked = "e\u{301}"
+    let mark = small.find(marked) ?? 0
+    assert t.slice(mark, mark + marked.len) == marked
+    assert t.find(marked, 0) == .Some(mark)
+    assert t.find("士", 0) is .None
+
+    let long = std.text.repeat(unit, 700)
+    let big = editor.Text.new(long)
+    assert big.stretches() > 1
+    model_text(big, long)
+    let needle = "漢字\r\naé e\u{301}"
+    assert big.find(needle, 0) == .Some(8)
+    assert big.find(needle, 9) == .Some(8 + unit.len)
+    assert big.find(needle, long.len) is .None
+    model_difference(big, long, model_replace(long, 8, 11, "字\u{301}"))
+    model_difference(big, long, model_replace(long, 24, 24, "a\u{301}\u{300}"))
+    model_difference(big, long, "${long}é")
+    model_difference(big, long, long[unit.len..].clone())
+    let at = big.stretch_start(1)
+    assert at > 0 && at < long.len
+    let from = big.floor(at - 3)
+    let to = big.floor(at + 5)
+    assert from < to
+    let with = "e\u{301}\r\n漢字"
+    let next = model_replace(long, from, to, with)
+    big.replace(from, to, with)
+    assert big.same(next)
+    model_text(big, next)
+}
+
+test "edit and text agree with a string through mixed changes and undo" {
+    let rng = std.rand.seeded(20_261_229)
+    let e = editor.Edit.new("one\r\ntwo e\u{301} 漢字\r\n\r\nlast\n")
+    let all = "one\ntwo e\u{301} 漢字\n\nlast\n"
+    assert e.text.same(all)
+    model_text(e.text, all)
+    let undo: Vec<str> = []
+    let redo: Vec<str> = []
+    for _cycle in 0..16 * SEQUENCE_STRESS {
+        for slot in 0..13u64 {
+            let op = if slot == 11 { 10 } else if slot == 12 { 11 } else if slot == 10 {
+                if rng.below(2) == 0 { 10 } else { 11 }
+            } else { rng.below(10) }
+            if op < 2 {
+                let (from, to) = model_span(all, mut rng)
+                let with: str = MODEL_BITS[rng.below(MODEL_BITS.len())].clone()
+                let next = model_replace(all, from, to, with)
+                e.select(from, to)
+                e.insert(with)
+                assert e.text.same(next)
+                model_step(mut undo, mut redo, all)
+                all = next
+            } else if op == 2 || op == 3 {
+                let (from, to) = model_span(all, mut rng)
+                let raw: str = MODEL_RAWS[rng.below(MODEL_RAWS.len())].clone()
+                let with = model_normalized(raw)
+                let next = model_replace(all, from, to, with)
+                e.select(from, to)
+                if op == 2 { e.typed(raw) } else { e.paste(raw) }
+                assert e.text.same(next)
+                model_step(mut undo, mut redo, all)
+                all = next
+            } else if op == 4 {
+                if all.len > 0 {
+                    let (from, to) = model_nonempty_span(all, mut rng, 12)
+                    let next = model_replace(all, from, to, "")
+                    e.select(from, to)
+                    e.insert("")
+                    assert e.text.same(next)
+                    model_step(mut undo, mut redo, all)
+                    all = next
+                }
+            } else if op == 5 || op == 6 {
+                let changes = model_change_list(all, mut rng)
+                let next = model_changes(all, changes)
+                e.set_caret(model_boundary(all, rng.below(all.len + 1)))
+                e.change(move changes, .None)
+                assert e.text.same(next)
+                model_step(mut undo, mut redo, all)
+                all = next
+            } else if op == 7 || op == 8 || op == 9 {
+                let (from, to) = model_span(all, mut rng)
+                let raw_with: str = MODEL_RAWS[rng.below(MODEL_RAWS.len())].clone()
+                let raw_next = model_replace(all, from, to, raw_with)
+                let next = model_normalized(raw_next)
+                let was = e.rev()
+                let changed = e.replace_all(raw_next)
+                if next == all {
+                    assert !changed && e.rev() == was
+                } else {
+                    assert changed
+                    model_step(mut undo, mut redo, all)
+                    all = next
+                }
+            } else if op == 10 {
+                if undo.is_empty() {
+                    assert !e.can_undo() && !e.undo()
+                } else {
+                    assert e.can_undo() && e.undo()
+                    redo.push(all.clone())
+                    all = undo.pop() catch { NotFound => "" }
+                }
+            } else {
+                if redo.is_empty() {
+                    assert !e.can_redo() && !e.redo()
+                } else {
+                    assert e.can_redo() && e.redo()
+                    undo.push(all.clone())
+                    all = redo.pop() catch { NotFound => "" }
+                }
+            }
+            assert !all.contains("\r\n")
+            assert e.text.same(all)
+            model_text(e.text, all)
+            model_carets(e, all)
+            assert e.can_undo() == !undo.is_empty()
+            assert e.can_redo() == !redo.is_empty()
+        }
+    }
+    let back = undo.len()
+    for _ in 0..back {
+        assert e.undo()
+        redo.push(all.clone())
+        all = undo.pop() catch { NotFound => "" }
+        model_text(e.text, all)
+        model_carets(e, all)
+    }
+    assert !e.can_undo() && !e.undo()
+    let forward = redo.len()
+    for _ in 0..forward {
+        assert e.redo()
+        undo.push(all.clone())
+        all = redo.pop() catch { NotFound => "" }
+        model_text(e.text, all)
+        model_carets(e, all)
+    }
+    assert !e.can_redo() && !e.redo()
+    assert e.text.same(all)
+    assert e.can_undo() == !undo.is_empty()
+}
+
+/// One counted turn changes the text. Repositioning, copying to the
+/// second pane and rejected no-ops do not contribute to the total.
+test "1024 effective edits agree with a plain string in both panes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let all = "one é 漢字 e\u{301} and 🐦\n".repeat(240)
+    let e = editor.Edit.new(all)
+    let id = 1u64
+    let other = e.another(id)
+    let undo: Vec<str> = []
+    let redo: Vec<str> = []
+    let handoffs = 0u64
+    for i in 0..1024u64 {
+        if rng.below(5) == 0 {
+            e.give_steps(mut other)
+            std.mem.swap(mut e, mut other)
+            id = 3 - id
+            handoffs += 1
+        }
+        let was = all.clone()
+        let op = rng.below(12)
+        if op == 0 && !undo.is_empty() {
+            assert e.undo()
+            redo.push(all.clone())
+            all = undo.pop() catch { NotFound => "" }
+        } else if (op == 1 || op == 2) && !redo.is_empty() {
+            assert e.redo()
+            undo.push(all.clone())
+            all = redo.pop() catch { NotFound => "" }
+        } else {
+            model_step(mut undo, mut redo, all)
+            let at = model_boundary(all, rng.below(all.len + 1))
+            if op == 3 {
+                let list = model_change_list(all, mut rng)
+                let next = model_changes(all, list)
+                if next != all {
+                    e.set_caret(at)
+                    e.change(move list, .None)
+                    all = next
+                } else {
+                    e.set_caret(at)
+                    e.insert("*")
+                    all = model_replace(all, at, at, "*")
+                }
+            } else if op == 4 && !all.is_empty() {
+                let (from, to) = model_nonempty_span(all, mut rng, 16)
+                e.select(to, from)
+                e.insert("")
+                all = model_replace(all, from, to, "")
+                assert e.caret().focus == from
+            } else {
+                let to = if op == 5 || op == 6 {
+                    model_boundary(all, std.num.min(at + rng.below(18), all.len))
+                } else { at }
+                let raw = if op == 7 || op == 8 {
+                    MODEL_RAWS[rng.below(MODEL_RAWS.len())].clone()
+                } else { MODEL_BITS[rng.below(MODEL_BITS.len())].clone() }
+                if all[at..to] == model_normalized(raw) { raw.push("+") }
+                let with = model_normalized(raw)
+                e.select(at, to)
+                if op == 7 { e.paste(raw) } else { e.typed(raw) }
+                all = model_replace(all, at, to, with)
+                assert e.caret().focus == at + with.len()
+            }
+        }
+        assert was != all
+        assert e.text.all() == all
+        assert e.can_undo() == !undo.is_empty() && e.can_redo() == !redo.is_empty()
+        // Buffer.follow makes the active pane the sole owner of history.
+        other.mirror_from(e, id)
+        other.forget_steps()
+        assert other.text.all() == all
+        assert !other.can_undo() && !other.can_redo()
+        model_carets(e, all)
+        model_carets(other, all)
+        if i % 64 == 63 { model_text(other.text, all) }
+    }
+    assert handoffs > 0
+}
+
+test "mirrored editor stays identical to a whole replacement across unequal pieces" {
+    let rng = std.rand.seeded(904339)
+    let baseline = "e\u{301} and 漢字, 🐦 one two\n".repeat(1200)
+    let whole = editor.Edit.new(baseline)
+    let mirrored = editor.Edit.new(baseline)
+    let origin = editor.Text.new(baseline)
+    let old = baseline.clone()
+    for iteration in 0u64..640 {
+        let c = model_boundary(old, rng.below(old.len + 1))
+        let d = model_boundary(old, rng.below(old.len + 1))
+        mirrored.select(c, d)
+        whole.select(c, d)
+        let from = model_boundary(old, rng.below(old.len + 1))
+        let to = model_boundary(old, from + rng.below(19))
+        let with = MODEL_BITS[rng.below(MODEL_BITS.len())]
+        origin.replace(from, to, with)
+        let next = model_replace(old, from, to, with)
+        if iteration % 61 == 0 { origin = editor.Text.new(next) }
+        let changed = whole.replace_all(next)
+        mirrored.mirror(origin)
+        assert mirrored.text.same(next)
+        assert mirrored.caret().is_same(whole.caret())
+        assert mirrored.rev() == whole.rev()
+        if changed && iteration % 7 == 0 {
+            assert mirrored.undo() && whole.undo()
+            assert mirrored.text.same(old) && mirrored.caret().is_same(whole.caret())
+            assert mirrored.redo() && whole.redo()
+            assert mirrored.text.same(next) && mirrored.caret().is_same(whole.caret())
+        }
+        old = next
+    }
+    for next in ["", "", "ü", "ô", "ľ", "þ", "a".repeat(8193), "a".repeat(8192), "a".repeat(8193), "", "é\n"] {
+        let _ = whole.replace_all(next)
+        mirrored.mirror(editor.Text.new(next))
+        assert mirrored.text.same(next) && mirrored.rev() == whole.rev()
+        assert mirrored.caret().is_same(whole.caret())
+    }
+}
+
+test "revision based mirrors agree with full comparisons through edits, undo, refresh and peer changes" {
+    let rng = std.rand.seeded(320419)
+    let seed = "a".repeat(9000)
+    seed.push("\n")
+    seed.push("éê😀🍐漢字a\n".repeat(2400))
+    let a = editor.Edit.new(seed)
+    let b = editor.Edit.new(seed)
+    let fast = a.another(15)
+    let full = editor.Edit.new(seed)
+    let bits: [str; 11] = ["", "aa", "a", "😀", "😀\n", "e\u{301}", "✏", "\r", "\n", "漢字", "êé"]
+    for i in 0u64..768 {
+        let switched = i % 23 < 4
+        if i % 17 == 0 {
+            // A local edit (e.g. disk refresh) breaks the equality proof.
+            let at = fast.text.floor(rng.below(fast.text.len() + 1))
+            fast.set_caret(at)
+            full.set_caret(at)
+            fast.insert("alien")
+            full.insert("alien")
+        }
+        let start = fast.text.floor(rng.below(fast.text.len() + 1))
+        let stop = fast.text.floor(rng.below(fast.text.len() + 1))
+        fast.select(start, stop)
+        full.select(start, stop)
+        for _ in 0..(1 + rng.below(4)) {
+            let mode = rng.below(11)
+            if mode == 0 { let _ = a.undo() }
+            else if mode == 1 { let _ = a.redo() }
+            else {
+                let x = a.text.floor(rng.below(a.text.len() + 1))
+                let y = a.text.floor(std.num.min(a.text.len(), x + rng.below(11)))
+                a.select(x, y)
+                a.insert(bits[rng.below(bits.len())])
+            }
+            if switched { b.set_caret(3); b.insert("a") }
+        }
+        if switched {
+            fast.mirror_from(b, 23)
+            full.mirror(b.text)
+            assert fast.text.same(b.text.all())
+        } else {
+            fast.mirror_from(a, 15)
+            full.mirror(a.text)
+            assert fast.text.same(a.text.all())
+        }
+        assert fast.caret().is_same(full.caret()) && fast.rev() == full.rev()
+        assert fast.text.same(full.text.all())
+    }
+    // A long gap without a mirror overflows the delta log.
+    fast.mirror_from(a, 15)
+    full.mirror(a.text)
+    for _ in 0..2200 { a.insert("a") }
+    fast.mirror_from(a, 15)
+    full.mirror(a.text)
+    assert fast.text.same(a.text.all()) && fast.caret().is_same(full.caret())
+}
+
+test "revision based mirrors prefer a common prefix when an edit may slide to the end" {
+    for repeat in ["a", "é", "漢", "😀", "\n"] {
+        let a = editor.Edit.new(repeat.repeat(4100))
+        let b = a.another(4)
+        b.select(repeat.len, 100 * repeat.len)
+        a.set_caret(0)
+        a.insert(repeat)
+        b.mirror_from(a, 4)
+        assert b.text.same(a.text.all())
+        assert b.range() == (repeat.len, 100 * repeat.len)
+        assert a.undo()
+        b.mirror_from(a, 4)
+        assert b.text.same(a.text.all())
+        assert b.range() == (repeat.len, 100 * repeat.len)
+    }
+}
+
+test "a deletion in the other pane takes only the covered part of a selection" {
+    let a = editor.Edit.new("0123456789")
+    let b = a.another(1)
+    b.select(3, 6)
+    a.select(2, 4)
+    a.insert("")
+    b.mirror_from(a, 1)
+    assert b.range() == (2, 4) && b.selected() == "45"
+    assert b.undo() && b.range() == (3, 6)
+    assert b.redo() && b.range() == (2, 4)
+}
+
+test "a reversed selection across a mirrored Unicode change retains its direction" {
+    let a = editor.Edit.new("prefix 日本語 abc 🌿 suffix")
+    let b = a.another(7)
+    b.select(20, 10)
+    a.select(7, 16)
+    a.insert("⛵")
+    b.mirror_from(a, 7)
+    assert b.caret().focus == 7 && b.caret().anchor == 14
+    assert b.selected() == "⛵ abc"
+    b.select(7, 7)
+    a.select(7, 7)
+    a.insert("Sea ")
+    b.mirror_from(a, 7)
+    assert b.caret().focus == 11
+}

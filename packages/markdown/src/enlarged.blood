@@ -1,0 +1,516 @@
+/// A picture as large as the window allows, over everything else. It can be made larger still, and
+/// moved then.
+namespace markdown
+
+/// The room of the bar at the bottom, which is left free at the top as well.
+priv const BAND: f32 = 44.0
+priv const EDGE: f32 = 12.0
+priv const STEP: f32 = 1.4142135
+/// The most that a pixel of the picture is enlarged.
+priv const MOST: f32 = 8.0
+priv const KEY_W: f32 = 28.0
+priv const LEVEL_W: f32 = 68.0
+/// Zoom out, the level, zoom in, a line and close, with 2 between and around them.
+priv const BAR_WIDE: f32 = KEY_W * 3.0 + LEVEL_W + 5.0 + 12.0
+priv const BAR_HIGH: f32 = KEY_W + 4.0
+
+/// Stable control IDs used by the app and accessibility tests.
+pub const CONTROLS_KEY: str = "image-preview-controls"
+pub const ZOOM_OUT_KEY: str = "image-preview-zoom-out"
+pub const ZOOM_LEVEL_KEY: str = "image-preview-zoom-level"
+pub const ZOOM_IN_KEY: str = "image-preview-zoom-in"
+pub const DIVIDER_KEY: str = "image-preview-divider"
+pub const CLOSE_KEY: str = "image-preview-close"
+
+/// Buttons have explicit actions separate from text and input method events.
+pub enum PreviewEvent { Input { ev: ui.InputEvent }, Out, Fit, In, Close }
+
+pub fn Enlarged.respond(mut z: Enlarged, event: PreviewEvent) -> bool {
+    match event {
+        .Input { ev } => return z.handle(ev)
+        .Out => z.step(1.0 / STEP)
+        .Fit => z.all()
+        .In => z.step(STEP)
+        .Close => return true
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Knob { None, Out, Fit, In, Close, Bar }
+
+pub struct Enlarged {
+    /// The picture of the shelf, and what it shows in words.
+    pub picture: u64
+    pub alt: str
+    /// How much larger than fits, and how far its middle is from that of the window.
+    scale: f32 = 1.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Its size in points if it isn't made larger or smaller.
+    own_w: f32 = 0.0
+    own_h: f32 = 0.0
+    over: Knob = .None
+    pressed: Knob = .None
+    /// Where the pointer was while the picture is dragged.
+    held: Option<(f32, f32)> = .None
+    moved: bool = false
+    /// The press was beside the picture.
+    beside: bool = false
+    /// The eased view: what shows and where an eased zoom is going.
+    glide_scale: Spring = Spring { value: 1.0, target: 1.0, velocity: 0.0 }
+    glide_x: Spring = Spring { value: 0.0, target: 0.0, velocity: 0.0 }
+    glide_y: Spring = Spring { value: 0.0, target: 0.0, velocity: 0.0 }
+    gliding: bool = false
+}
+
+pub fn Enlarged.new(picture: u64, alt: str) -> Enlarged { Enlarged { picture, alt: copied(alt) } }
+
+/// The identity of a control inside the preview rooted at `root`.
+pub fn Enlarged.control_id(root: ui.Id, control: str) -> ui.Id {
+    root.child("controls").child(CONTROLS_KEY).child(control)
+}
+
+/// The identity of the close button, which takes focus when the preview opens.
+pub fn Enlarged.close_id(root: ui.Id) -> ui.Id {
+    Enlarged.control_id(root, CLOSE_KEY)
+}
+
+/// Takes the size of the window. The app calls this before it draws.
+pub fn Enlarged.fit(mut z: Enlarged, shelf: Shelf, w: f32, h: f32) {
+    let was = (z.w, z.h, z.own_w, z.own_h)
+    z.w = if std.f32.is_finite(w) && w > 0.0 { w } else { 0.0 }
+    z.h = if std.f32.is_finite(h) && h > 0.0 { h } else { 0.0 }
+    if shelf.see(z.picture) is .Ready { w: pw, h: ph } {
+        z.own_w = pw
+        z.own_h = ph
+    }
+    if was != (z.w, z.h, z.own_w, z.own_h) { z.hold() }
+}
+
+/// The room of the picture: its corner and size.
+priv fn Enlarged.body(z: Enlarged) -> (f32, f32, f32, f32) {
+    let (ww, wh) = (z.w, z.h)
+    let side = std.num.clamp(ww * 0.03, 8.0, 36.0)
+    (side, BAND, std.num.max(ww - 2.0 * side, 1.0), std.num.max(wh - 2.0 * BAND, 1.0))
+}
+
+priv fn Enlarged.win_w(z: Enlarged) -> f64 { z.w.to_f64() }
+priv fn Enlarged.win_h(z: Enlarged) -> f64 { z.h.to_f64() }
+
+/// How much smaller the picture is if all of it shows.
+priv fn Enlarged.ratio(z: Enlarged) -> f32 {
+    let (_, _, w, h) = z.body()
+    let (pw, ph) = (z.own_w, z.own_h)
+    if !std.f32.is_finite(pw) || !std.f32.is_finite(ph) || pw <= 0.0 || ph <= 0.0 { return 1.0 }
+    let kw = std.num.max(w - 2.0 * EDGE, 1.0) / pw
+    let kh = std.num.max(h - 2.0 * EDGE, 1.0) / ph
+    std.num.min(std.num.min(kw, kh), 1.0)
+}
+
+/// The largest fit-relative scale, given how far the picture is shrunk from its own size.
+priv fn Enlarged.most(z: Enlarged) -> f64 {
+    let k = z.ratio().to_f64()
+    if !std.f64.is_finite(k) || k <= 0.0 { return 1.0 }
+    let cap = std.f32.MAX.to_f64()
+    let m = std.f64.min(MOST.to_f64() / k, cap)
+    if m > 1.0 { m } else { 1.0 }
+}
+
+/// Clamps a scale, anchor pan and viewport bounds as the reference zoom does.
+priv fn Enlarged.clamp_view(z: Enlarged, scale: f64, x: f64, y: f64) -> (f64, f64, f64) {
+    let max = z.most()
+    let s = if std.f64.is_nan(scale) { 1.0 } else if scale < 1.0 { 1.0 } else if scale > max { max } else { scale }
+    let k = z.ratio().to_f64()
+    let nw = zoom_nonneg(z.own_w.to_f64())
+    let nh = zoom_nonneg(z.own_h.to_f64())
+    let (_, _, bw, bh) = z.body()
+    let (xlo, xhi) = zoom_axis_range64(nw * k * s, bw.to_f64())
+    let (ylo, yhi) = zoom_axis_range64(nh * k * s, bh.to_f64())
+    (s, zoom_clamp_offset(x, xlo, xhi), zoom_clamp_offset(y, ylo, yhi))
+}
+
+/// Copies the shown spring values into the fields that draw and report the view.
+priv fn Enlarged.pull(mut z: Enlarged) {
+    let (s, x, y) = z.clamp_view(z.glide_scale.value, z.glide_x.value, z.glide_y.value)
+    z.scale = s.to_f32()
+    z.x = x.to_f32()
+    z.y = y.to_f32()
+}
+
+/// Clamps both the shown and goal view after the window or picture changed size.
+priv fn Enlarged.hold(mut z: Enlarged) {
+    let max = z.most()
+    z.glide_scale = z.glide_scale.bound(1.0, max, 1.0, max, 1.0)
+    let k = z.ratio().to_f64()
+    let nw = zoom_nonneg(z.own_w.to_f64())
+    let nh = zoom_nonneg(z.own_h.to_f64())
+    let (_, _, bw, bh) = z.body()
+    let shown_scale = z.glide_scale.value
+    let goal_scale = z.glide_scale.target
+    let (xlo_s, xhi_s) = zoom_axis_range64(nw * k * shown_scale, bw.to_f64())
+    let (xlo_g, xhi_g) = zoom_axis_range64(nw * k * goal_scale, bw.to_f64())
+    let (ylo_s, yhi_s) = zoom_axis_range64(nh * k * shown_scale, bh.to_f64())
+    let (ylo_g, yhi_g) = zoom_axis_range64(nh * k * goal_scale, bh.to_f64())
+    z.glide_x = z.glide_x.bound(xlo_s, xhi_s, xlo_g, xhi_g, 0.0)
+    z.glide_y = z.glide_y.bound(ylo_s, yhi_s, ylo_g, yhi_g, 0.0)
+    z.pull()
+}
+
+/// Moves directly to a view at once, taking over from any glide.
+priv fn Enlarged.follow(mut z: Enlarged, scale: f64, x: f64, y: f64) {
+    let (s, nx, ny) = z.clamp_view(scale, x, y)
+    z.glide_scale = Spring.at(s)
+    z.glide_x = Spring.at(nx)
+    z.glide_y = Spring.at(ny)
+    z.gliding = false
+    z.pull()
+}
+
+/// Aims at a view on the springs, keeping the velocity of a glide already under way.
+priv fn Enlarged.ease_view(mut z: Enlarged, scale: f64, x: f64, y: f64) {
+    let (s, nx, ny) = z.clamp_view(scale, x, y)
+    z.glide_scale.target = s
+    z.glide_x.target = nx
+    z.glide_y.target = ny
+    z.gliding = true
+    z.held = .None
+}
+
+/// Aims at a scale anchored at `x`, `y` of the window, from a given view.
+priv fn Enlarged.aim_from(z: Enlarged, view_scale: f64, vx: f64, vy: f64, scale: f64, x: f32, y: f32) -> (f64, f64, f64) {
+    let max = z.most()
+    let cur = if std.f64.is_finite(view_scale) && view_scale > 0.0 { view_scale } else { 1.0 }
+    let next = zoom_scale_in(scale, cur, max)
+    let ratio = next / cur
+    let ax = if std.f32.is_finite(x) { x.to_f64() - z.win_w() * 0.5 } else { 0.0 }
+    let ay = if std.f32.is_finite(y) { y.to_f64() - z.win_h() * 0.5 } else { 0.0 }
+    let tx = ax - (ax - vx) * ratio
+    let ty = ay - (ay - vy) * ratio
+    z.clamp_view(next, tx, ty)
+}
+
+/// Zooms directly to `scale` about the window point `x`, `y`, following the hand.
+priv fn Enlarged.zoom_to(mut z: Enlarged, scale: f64, x: f32, y: f32) {
+    let (vscale, vx, vy) = z.clamp_view(z.scale.to_f64(), z.x.to_f64(), z.y.to_f64())
+    let (s, tx, ty) = z.aim_from(vscale, vx, vy, scale, x, y)
+    z.follow(s, tx, ty)
+}
+
+/// Pans directly by a window delta, clamped to the edges.
+priv fn Enlarged.pan_by(mut z: Enlarged, dx: f32, dy: f32) {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) { return }
+    let (vscale, vx, vy) = z.clamp_view(z.scale.to_f64(), z.x.to_f64(), z.y.to_f64())
+    z.follow(vscale, vx + dx.to_f64(), vy + dy.to_f64())
+    if z.scale <= 1.0 { z.held = .None }
+}
+
+/// Steps to another size about the middle, building on where the glide is going.
+priv fn Enlarged.step(mut z: Enlarged, factor: f32) {
+    let (gs, gx, gy) = z.clamp_view(z.glide_scale.target, z.glide_x.target, z.glide_y.target)
+    let next = gs.to_f32() * factor
+    let (cx, cy) = ((z.win_w() * 0.5).to_f32(), (z.win_h() * 0.5).to_f32())
+    let (s, tx, ty) = z.aim_from(gs, gx, gy, next.to_f64(), cx, cy)
+    z.ease_view(s, tx, ty)
+}
+
+/// Goes back to fit, on the springs.
+priv fn Enlarged.all(mut z: Enlarged) { z.ease_view(1.0, 0.0, 0.0) }
+
+/// A double click at `x`, `y`: 100% about the pointer, or back to fit.
+priv fn Enlarged.detail(mut z: Enlarged, x: f32, y: f32) {
+    let (gs, gx, gy) = z.clamp_view(z.glide_scale.target, z.glide_x.target, z.glide_y.target)
+    if gs > 1.0 { z.all(); return }
+    let k = z.ratio().to_f64()
+    let actual = if std.f64.is_finite(k) && k > 0.0 {
+        std.f64.min(1.0 / k, std.f32.MAX.to_f64())
+    } else {
+        2.0
+    }
+    let detail = if actual >= 1.5 { actual } else { 2.0 }
+    let (s, tx, ty) = z.aim_from(gs, gx, gy, detail, x, y)
+    z.ease_view(s, tx, ty)
+}
+
+/// Pointer magnify about `x`, `y` of the window, following the hand directly.
+pub fn Enlarged.magnify(mut z: Enlarged, delta: f32, x: f32, y: f32) {
+    if !std.f32.is_finite(delta) || !std.f32.is_finite(x) || !std.f32.is_finite(y) { return }
+    let base = std.f32.max(1.0 + delta, 0.01)
+    let delta_y = 0.0 - 100.0 * std.f32.ln(base)
+    let factor = zoom_wheel_factor(delta_y)
+    let (vscale, _, _) = z.clamp_view(z.scale.to_f64(), z.x.to_f64(), z.y.to_f64())
+    let cur = vscale.to_f32()
+    z.zoom_to((cur * factor).to_f64(), x, y)
+}
+
+/// Whether a glide is still running.
+pub fn Enlarged.is_gliding(z: Enlarged) -> bool { z.gliding }
+
+/// Steps a glide by `seconds`; true while another frame is still needed.
+pub fn Enlarged.tick(mut z: Enlarged, seconds: f32) -> bool {
+    if !z.gliding { return false }
+    if !std.f32.is_finite(seconds) { return false }
+    let dt = seconds.to_f64()
+    z.glide_scale.step(dt, 1.0)
+    z.glide_x.step(dt, 0.0)
+    z.glide_y.step(dt, 0.0)
+    z.pull()
+    if z.glide_scale.resting() && z.glide_x.resting() && z.glide_y.resting() {
+        let (ts, tx, ty) = (z.glide_scale.target, z.glide_x.target, z.glide_y.target)
+        z.glide_scale = Spring.at(ts)
+        z.glide_x = Spring.at(tx)
+        z.glide_y = Spring.at(ty)
+        z.gliding = false
+        z.pull()
+    }
+    z.gliding
+}
+
+/// Whether the pointer is over a button.
+pub fn Enlarged.is_over_button(z: Enlarged) -> bool { z.over != .None && z.over != .Bar }
+
+/// How large the picture shows, in hundredths of its own size.
+pub fn Enlarged.level(z: Enlarged) -> u64 {
+    let s = if std.f32.is_finite(z.scale) && z.scale > 0.0 { z.scale.to_f64() } else { 0.0 }
+    let k = z.ratio().to_f64()
+    let v = std.f64.round(s * k * 100.0)
+    if !std.f64.is_finite(v) || v <= 0.0 { 0 } else if v >= 4_294_967_295.0 { 4_294_967_295 } else { v.to_u64() }
+}
+
+/// Where the picture is: its corner and size.
+priv fn Enlarged.place(z: Enlarged) -> (f32, f32, f32, f32) {
+    let k = z.ratio().to_f64()
+    let s = if std.f32.is_finite(z.scale) && z.scale > 0.0 { z.scale.to_f64() } else { 1.0 }
+    let ww = zoom_nonneg(z.own_w.to_f64()) * k * s
+    let wh = zoom_nonneg(z.own_h.to_f64()) * k * s
+    let w = zoom_clamp_f32(ww)
+    let h = zoom_clamp_f32(wh)
+    let x = zoom_clamp_f32((z.win_w() - ww) * 0.5 + z.x.to_f64())
+    let y = zoom_clamp_f32((z.win_h() - wh) * 0.5 + z.y.to_f64())
+    (x, y, w, h)
+}
+
+priv fn Enlarged.bar(z: Enlarged) -> (f32, f32) { (((z.w - BAR_WIDE) / 2.0).floor(), z.h - EDGE - BAR_HIGH) }
+
+priv fn Enlarged.knob_at(z: Enlarged, x: f32, y: f32) -> Knob {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return .None }
+    let (left, top) = z.bar()
+    let (dx, dy) = (x - left, y - top)
+    if dx < 0.0 || dy < 0.0 || dx >= BAR_WIDE || dy >= BAR_HIGH { return .None }
+    if dy < 2.0 || dy >= 2.0 + KEY_W { return .Bar }
+    let at: f32 = 2.0
+    for (k, w) in [(Knob.Out, KEY_W), (Knob.Fit, LEVEL_W), (Knob.In, KEY_W), (Knob.Bar, 5.0), (Knob.Close, KEY_W)] {
+        if dx >= at && dx < at + w { return k }
+        at += w + 2.0
+    }
+    .Bar
+}
+
+/// Does what an event asks for. Says whether the picture is to go.
+pub fn Enlarged.handle(mut z: Enlarged, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button != .Left { return false }
+            if !std.f32.is_finite(ev.x) || !std.f32.is_finite(ev.y) { return false }
+            z.pressed = z.knob_at(ev.x, ev.y)
+            z.moved = false
+            z.beside = false
+            if z.pressed != .None { return false }
+            let (bx, by, bw, bh) = z.body()
+            let on_body = ev.x >= bx && ev.x < bx + bw && ev.y >= by && ev.y < by + bh
+            let (x, y, w, h) = z.place()
+            let on = on_body && ev.x >= x && ev.y >= y && ev.x < x + w && ev.y < y + h
+            z.beside = !on
+            if on && clicks == 2 {
+                z.detail(ev.x, ev.y)
+                return false
+            }
+            if on_body && z.scale > 1.0 { z.held = .Some((ev.x, ev.y)) }
+        },
+        .Move => {
+            if !std.f32.is_finite(ev.x) || !std.f32.is_finite(ev.y) { return false }
+            z.over = z.knob_at(ev.x, ev.y)
+            if z.held is .Some((x, y)) {
+                let dx = zoom_difference(ev.x, x)
+                let dy = zoom_difference(ev.y, y)
+                if dx != 0.0 || dy != 0.0 {
+                    z.moved = true
+                    z.pan_by(dx, dy)
+                    if z.scale > 1.0 { z.held = .Some((ev.x, ev.y)) }
+                }
+            }
+        },
+        .Up { .. } => {
+            let on = z.pressed
+            let finite = std.f32.is_finite(ev.x) && std.f32.is_finite(ev.y)
+            let close = z.beside && !z.moved && finite
+            z.pressed = .None
+            z.held = .None
+            z.beside = false
+            if on == .None { return close }
+            if !finite || z.knob_at(ev.x, ev.y) != on { return false }
+            match on {
+                .Out => z.step(1.0 / STEP),
+                .In => z.step(STEP),
+                .Fit => z.all(),
+                .Close => return true,
+                _ => {},
+            }
+        },
+        .Cancel => {
+            z.pressed = .None
+            z.held = .None
+            z.beside = false
+            z.moved = false
+        },
+        .Leave => { z.over = .None },
+        .Wheel { dx, dy, .. } => {
+            let pinch = (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.opt
+            if pinch {
+                if std.f32.is_finite(dy) && std.f32.is_finite(ev.x) && std.f32.is_finite(ev.y) {
+                    let (vscale, _, _) = z.clamp_view(z.scale.to_f64(), z.x.to_f64(), z.y.to_f64())
+                    let cur = vscale.to_f32()
+                    let factor = zoom_wheel_factor(dy)
+                    z.zoom_to((cur * factor).to_f64(), ev.x, ev.y)
+                }
+            } else if std.f32.is_finite(dx) && std.f32.is_finite(dy) {
+                z.pan_by(0.0 - dx, 0.0 - dy)
+            }
+        },
+        .Key { key, .. } => return z.key(key, ev.mods),
+        .Text { text } => {
+            if text == "0" { z.all() }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Does what a key asks for. The app hands its keys to this while a picture is shown large, so that
+/// they work without a press first. Says whether the picture is to go.
+pub fn Enlarged.key(mut z: Enlarged, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let far: f32 = 40.0
+    match key {
+        .Escape => {
+            let (gs, _, _) = z.clamp_view(z.glide_scale.target, z.glide_x.target, z.glide_y.target)
+            if gs <= 1.0 { return true }
+            z.all()
+        },
+        .Left => z.pan_by(far, 0.0),
+        .Right => z.pan_by(0.0 - far, 0.0),
+        .Up => z.pan_by(0.0, far),
+        .Down => z.pan_by(0.0, 0.0 - far),
+        .Char { ch } => {
+            if mods.opt || mods.ctrl { return false }
+            if ch == '0' { z.all() }
+            else if mods.cmd && (ch == '=' || ch == '+') { z.step(STEP) }
+            else if mods.cmd && (ch == '-' || ch == '_') { z.step(1.0 / STEP) }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Draws it into a container that fills the window, above everything else in it.
+pub fn Enlarged.draw<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, shelf: Shelf, send: |move PreviewEvent| -> Msg) {
+    // Blood mixes light, so this is what 0.92 of the values comes out as.
+    let ground = v.style(ui.Style {
+        bg: .Some(kit.rgba(kit.BG, 0.99))
+        clip_children: true
+        overlay: true
+        blocks_input: true
+    })
+    let (left, _) = z.bar()
+    let place = ui.Insets { left, top: 0.0, right: 0.0, bottom: EDGE }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        let (bx, by, bw, bh) = z.body()
+        let (x, y, w, h) = z.place()
+        let around = v.style(ui.Style { pad: ui.Insets { left: bx, top: by, right: 0.0, bottom: 0.0 } })
+        if shelf.image(z.picture) is .Some(id) {
+            v.col("body", ui.Box { w: .Hug, h: .Hug, style: around }) { mut v =>
+                let cut = v.style(ui.Style { clip_children: true })
+                v.stack("clip", ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: cut }) { mut v =>
+                    picture_at(mut v, "enlarged picture", id, x - bx, y - by, w, h, 0.0, z.alt)
+                }
+            }
+        }
+        v.col("controls", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: place
+            justify: .End
+            align: .Start
+        }) { mut v => z.paint_bar(mut v, send) }
+        z.draw_keys(mut v, send)
+    }
+    v.describe_dialog()
+    v.describe_label(if std.text.trim_view(z.alt).len == 0 { "Preview" } else { z.alt.clone() })
+    v.on_input() { move ev =>
+        if ev.kind is .Key { key: .Tab, .. } { .Pass }
+        else if ev.kind == .Move && z.held is .None && z.knob_at(ev.x, ev.y) == z.over { .Take }
+        else { .Send(send(.Input { ev: move ev })) }
+    }
+}
+
+/// Keeps the preview's keys working when one of its controls holds focus.
+priv fn Enlarged.draw_keys<Msg>(z: Enlarged, mut v: ui.View<Msg>, send: |move PreviewEvent| -> Msg) {
+    let rect = ui.Rect.new(0.0, 0.0, z.w, z.h)
+    z.bind_key(mut v, .Escape, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Left, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Right, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Up, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Down, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Char { ch: '0' }, ui.Mods {}, rect, send)
+    z.bind_key(mut v, .Char { ch: '0' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '=' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '+' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '-' }, ui.Mods { cmd: true }, rect, send)
+    z.bind_key(mut v, .Char { ch: '_' }, ui.Mods { cmd: true }, rect, send)
+}
+
+priv fn Enlarged.bind_key<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, rect: ui.Rect, send: |move PreviewEvent| -> Msg) {
+    let _ = z
+    v.key(key, mods, send(.Input { ev: ui.InputEvent {
+        kind: .Key { key, repeat: false }
+        x: 0.0
+        y: 0.0
+        rect
+        mods
+        time_ns: 0
+    } }))
+}
+
+priv fn Enlarged.paint_bar<Msg>(z: Enlarged, mut v: ui.View<Msg>, send: |move PreviewEvent| -> Msg) {
+    let style = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 8.0 })
+    v.row(CONTROLS_KEY, ui.Box {
+        w: .Fixed(BAR_WIDE), h: .Fixed(BAR_HIGH), gap: 2.0, pad: ui.Insets.all(2.0), style
+    }) { mut v =>
+        z.control_button(mut v, ZOOM_OUT_KEY, "Zoom out", KEY_W, .Out, send)
+        z.control_button(mut v, ZOOM_LEVEL_KEY, "Zoom to fit", LEVEL_W, .Fit, send)
+        z.control_button(mut v, ZOOM_IN_KEY, "Zoom in", KEY_W, .In, send)
+        v.stack(DIVIDER_KEY, ui.Box { w: .Fixed(5.0), h: .Fixed(KEY_W) }) { mut v =>
+            v.decorative()
+            kit.fill(mut v, 2.0, 6.0, 1.0, 16.0, kit.rgb(kit.SEPARATOR))
+        }
+        z.control_button(mut v, CLOSE_KEY, "Close", KEY_W, .Close, send)
+    }
+}
+
+priv fn Enlarged.control_button<Msg>(z: Enlarged, mut v: ui.View<Msg>, key: str, label: str, w: f32, action: PreviewEvent, send: |move PreviewEvent| -> Msg) {
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style { radius: 6.0, focus_for: id, hover_bg: .Some(kit.rgb(kit.SEPARATOR)) })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(KEY_W), style }) { mut v =>
+        v.on_click(send(action.clone()))
+        v.describe_label(label)
+        let color = kit.rgb(kit.MUTED)
+        match action {
+            .Out => kit.icon(mut v, .Minus, 6.0, 6.0, 16.0, color)
+            .In => kit.icon(mut v, .Plus, 6.0, 6.0, 16.0, color)
+            .Close => kit.icon(mut v, .Close, 6.0, 6.0, 16.0, color)
+            .Fit => centred(mut v, "${z.level()}%", 0.0, 0.0, w, KEY_W)
+            .Input { .. } => {}
+        }
+    }
+}

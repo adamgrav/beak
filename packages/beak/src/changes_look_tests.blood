@@ -1,0 +1,149 @@
+/// What the diff reuses when it is fitted again, and when that has to be given up.
+namespace beak
+
+priv fn look_diff_text(first: str, last: str) -> str {
+    let out = ""
+    for i in 1..41u64 {
+        if i == 1 { out.push("$first\n") } else if i == 40 { out.push("$last\n") } else { out.push("line $i\n") }
+    }
+    out
+}
+
+priv fn look_diff_change(path: str, print: u64, old: str, new: str) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: old.clone(), new: new.clone(), print }
+}
+
+priv fn look_diff_window(move changes: Vec<repo.Change>, move tab: DiffTab) -> Window needs { Machine } {
+    let s = Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: "fixture", git: true }
+        changes: Changes { tab: .Some(tab) }
+        reviewed: repo.Reviewed {}
+    }
+    s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: changes.clone() }
+    let files: Vec<diffs.FileDiff> = []
+    for c in changes { files.push(diff_of(c, c.new)) }
+    s.changes.read(move files)
+    s.fill_diff()
+    s.changes.facing = .Some(1)
+    s.sidebar_open = false
+    s
+}
+
+test "a changed step updates its caption without moving the notes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = look_diff_text("line 1", "line 40")
+        let new = look_diff_text("changed 1", "changed 40")
+        let c = look_diff_change("a", 11, old, new)
+        let s = look_diff_window([c.clone()], DiffTab.of(.None, Side { staged: false, path: "a".clone() }))
+        s.w = 1100.0
+        s.h = 360.0
+        s.review.notes = [repo.Note { id: 1, path: "a".clone(), lines: repo.pair(1, 1), code: ["changed 1".clone()], text: "Explain it".clone() }]
+        s.fit_diff()
+        assert s.changes.d.walk.rows.len() == 2
+        let rev = s.changes.d.rows.rev
+        assert s.review.cards.len() == 1
+
+        // Scrolling within one change changes nothing that has to be laid out again.
+        s.changes.d.scroll.y = 10.0
+        for _ in 0..3u64 { s.fit_diff() }
+        assert s.changes.d.rows.rev == rev && s.review.cards.len() == 1
+
+        // Another change updates the step buttons, but neither the indentation nor the notes.
+        let _ = s.changes.d.scroll.to(0.0, s.changes.d.scroll.most_y())
+        s.fit_diff()
+        assert s.changes.steps is .Some(info) && info.change == 1
+        assert s.changes.d.looks[0].buttons.any { b => b.caption == "Change 2 of 2" }
+        assert s.changes.d.rows.rev == rev
+    }
+}
+
+test "review path and width changes invalidate the marks and looks" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = look_diff_text("line 1", "line 40")
+        let new = look_diff_text("changed 1", "changed 40")
+        let c = look_diff_change("a", 11, old.clone(), new.clone())
+        let s = look_diff_window([c.clone()], DiffTab.of(.None, Side { staged: false, path: "a".clone() }))
+        s.w = 900.0
+        s.h = 360.0
+        s.review.notes = [repo.Note { id: 1, path: "a".clone(), lines: repo.pair(1, 1), text: "Explain it".clone() }]
+        s.fit_diff()
+        let initial = s.changes.marks[0]
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "Mark a as reviewed" }
+
+        // A mark changes the button without changing the files or their indentation.
+        s.reviewed.set(c.print, true, 1)
+        s.fit_diff()
+        assert s.changes.marks[0] != initial
+
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "a is reviewed: take the mark away" }
+        s.reviewed.set(c.print, false, 2)
+        s.fit_diff()
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "Mark a as reviewed" }
+
+        // The same change under another path gets new labels and indentation.
+        let renamed = look_diff_change("renamed", 11, old, new)
+        s.snapshot.changes = [renamed.clone()]
+        s.changes.tab = .Some(DiffTab.of(.None, Side { staged: false, path: "renamed".clone() }))
+        s.changes.read([diff_of(renamed, renamed.new)])
+        s.fill_diff()
+        s.changes.facing = .Some(1)
+        s.fit_diff()
+
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "Mark renamed as reviewed" }
+
+        // Narrowing the pane drops the whole-file control from the single-file header.
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "Fold what did not change" }
+        let before = s.changes.steps
+        s.w = 500.0
+        s.fit_diff()
+        assert s.changes.steps != before
+        assert !s.changes.d.looks[0].buttons.any { b => b.label == "Fold what did not change" }
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "Previous change" }
+        assert s.changes.d.looks[0].buttons.any { b => b.label == "Next change" }
+    }
+}
+
+test "notes survive a refit, draft, resize or split change" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let old = look_diff_text("line 1", "line 40")
+        let new = look_diff_text("changed 1", "changed 40")
+        let c = look_diff_change("a", 11, old, new)
+        let s = look_diff_window([c], DiffTab.all(.None))
+        s.w = 900.0
+        s.h = 360.0
+        s.fit_diff()
+        let no_notes = s.changes.d.rows.rev
+        s.fit_diff()
+        assert s.changes.d.rows.rev == no_notes
+
+        let n = repo.Note { id: 1, path: "a".clone(), lines: repo.pair(1, 1), text: "Explain it".clone() }
+        s.review.notes = [n.clone()]
+        s.fit_diff()
+        let with_note = s.changes.d.rows.rev
+        assert with_note != no_notes && s.review.cards[0].text == "Explain it"
+        s.fit_diff()
+        assert s.changes.d.rows.rev == with_note
+
+        s.review.notes = [repo.Note { text: "Explain it more".clone(), ..n.clone() }]
+        s.fit_diff()
+        assert s.review.cards[0].text == "Explain it more"
+        s.review.draft = .Some(Drafted.new(n, ""))
+        s.fit_diff()
+        assert s.review.cards.is_empty()
+        s.review.draft = .None
+        s.fit_diff()
+        assert s.review.cards.len() == 1
+        let before = s.review.cards[0].w
+
+        // Width and split changes need the cards laid out again.
+        s.w = 700.0
+        s.fit_diff()
+        assert s.review.cards[0].w < before
+        s.split_diff = false
+        s.fit_diff()
+        assert !s.changes.d.rows.split && s.review.cards[0].text == "Explain it more"
+    }
+}

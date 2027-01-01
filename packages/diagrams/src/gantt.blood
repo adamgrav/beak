@@ -1,0 +1,248 @@
+/// Gantt charts: sections of tasks as bars along an axis of time.
+namespace diagrams
+
+@derive(Copy, Eq)
+struct Tags {
+    done: bool = false
+    active: bool = false
+    critical: bool = false
+    milestone: bool = false
+    /// A line across the chart rather than a bar.
+    upright: bool = false
+}
+
+struct Task { name: str, section: Option<u64>, start: f64, end: f64, tags: Tags }
+
+struct Gantt {
+    title: Option<str>
+    sections: Vec<str>
+    tasks: Vec<Task>
+    /// How the axis shows its times, and how often.
+    axis: str
+    step: Option<Step>
+    off: DaysOff
+}
+
+/// Days that do not count toward how long a task takes. They are shaded.
+struct DaysOff { weekdays: [bool; 7], days: Set<i64> }
+
+fn DaysOff.is_empty(o: DaysOff) -> bool {
+    for w in o.weekdays { if w { return false } }
+    o.days.is_empty()
+}
+
+fn DaysOff.has(o: DaysOff, day: i64) -> bool { o.weekdays[floor_mod(day + 4, 7).to_u64()] || o.days.contains(day) }
+
+/// `end` moved a day for each day off between it and `start`.
+priv fn DaysOff.stretch(o: DaysOff, start: f64, end: f64) -> f64 {
+    let out = end
+    if o.is_empty() { return out }
+    let day = (start / DAY).floor().to_i64()
+    // Ten years are enough, even when every day is off.
+    for _ in 0..3660 {
+        if day.to_f64() * DAY >= out { break }
+        if o.has(day) { out += DAY }
+        day += 1
+    }
+    out
+}
+
+priv enum Start { Next, At(f64), After(Vec<str>) }
+priv enum End { At(f64), Lasts(Lapse), Until(Vec<str>) }
+priv struct Planned { name: str, section: Option<u64>, tags: Tags, id: Option<str>, start: Start, end: End }
+
+fn read_gantt(s: Source, most: u64) -> Gantt fails { Refusal } {
+    let g = Gantt {
+        title: .None, sections: [], tasks: [], axis: "%Y-%m-%d", step: .None
+        off: DaysOff { weekdays: [false; 7], days: Set.new() }
+    }
+    let format = "YYYY-MM-DD"
+    let (whole_days, weekends, from_friday) = (false, false, false)
+    // The format of dates holds for all tasks, wherever it stands, so they are read after it.
+    let later: Vec<Said> = []
+    for said in s.said() {
+        let c = cut_space(said.text) ?? Cut { before: said.text, after: "" }
+        let rest = trim(c.after)
+        match c.before {
+            "dateFormat" if rest.len() > 0 => { format = rest.to_owned() }
+            "axisFormat" if rest.len() > 0 => { g.axis = rest.to_owned() }
+            "tickInterval" => { g.step = either(read_step(rest), g.step) }
+            "inclusiveEndDates" => { whole_days = true }
+            "weekend" => { from_friday = rest.len() == 6 && starts_with_any_case(rest, 0, "friday") }
+            "title" => { g.title = some_title(clean_quoted(rest)) }
+            "excludes" => {
+                let dates = false
+                for part in excluded(rest) {
+                    if part.len() == 8 && starts_with_any_case(part, 0, "weekends") {
+                        weekends = true
+                    } else if weekday(part) is .Some(d) {
+                        g.off.weekdays[d] = true
+                    } else {
+                        dates = true
+                    }
+                }
+                if dates { later.push(said.clone()) }
+            }
+            "includes" | "todayMarker" | "topAxis" | "weekday" | "displayMode" | "click" | "accTitle" | "accDescr" => {}
+            _ => { later.push(said.clone()) }
+        }
+    }
+    if weekends {
+        g.off.weekdays[6] = true
+        if from_friday { g.off.weekdays[5] = true } else { g.off.weekdays[0] = true }
+    }
+    let skipped = Skipped {}
+    let plan: Vec<Planned> = []
+    for said in later {
+        if after(said.text, "excludes") is .Some(rest) {
+            for part in excluded(rest) {
+                if read_moment(part, format) is .Some(t) { let _ = g.off.days.insert((t / DAY).floor().to_i64()) }
+            }
+            continue
+        }
+        if after(said.text, "section") is .Some(rest) {
+            if g.sections.len() + plan.len() >= most { fail .TooMany { limit: most, what: "items" } }
+            g.sections.push(clean(rest))
+            continue
+        }
+        let task: Option<Planned> = .None
+        if cut(said.text, ":") is .Some(c) { task = read_task(clean(c.before), last_of(g.sections.len()), c.after, format, whole_days) }
+        let .Some(t) = task else { skipped.add(said.line, said.text); continue }
+        if g.sections.len() + plan.len() >= most { fail .TooMany { limit: most, what: "items" } }
+        plan.push(t)
+    }
+    g.tasks = resolve(plan, g.off)
+    if g.tasks.is_empty() { fail skipped.refusal() }
+    g
+}
+
+/// What is between commas and spaces.
+priv fn excluded(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in listed(s) { for w in part.split(" ") { let t = trim(w); if t.len > 0 { out.push(t.to_owned()) } } }
+    out
+}
+
+/// `crit, active, id, after a b, 3d` and what is shorter.
+priv fn read_task(move name: str, section: Option<u64>, meta: str, format: str, whole_days: bool) -> Option<Planned> {
+    let parts: Vec<str> = [trim(p).to_owned() for p in meta.split(",")]
+    let tags = Tags {}
+    let from: u64 = 0
+    while from < parts.len() {
+        match parts[from] {
+            "done" => { tags.done = true }
+            "active" => { tags.active = true }
+            "crit" => { tags.critical = true }
+            "milestone" => { tags.milestone = true }
+            "vert" => { tags.upright = true }
+            _ => { break }
+        }
+        from += 1
+    }
+    let n = parts.len() - from
+    if n < 1 || n > 3 { return .None }
+    let id: Option<str> = .None
+    if n == 3 && parts[from].len() > 0 { id = .Some(parts[from].clone()) }
+    let start: Start = .Next
+    if n > 1 {
+        let .Some(at) = read_start(parts[from + n - 2], format) else { return .None }
+        start = at
+    }
+    let .Some(end) = read_end(parts[from + n - 1], format, whole_days) else { return .None }
+    .Some(Planned { name, section, tags, id, start, end })
+}
+
+priv fn read_start(s: str, format: str) -> Option<Start> {
+    if after(s, "after ") is .Some(ids) { return .Some(.After(words(ids))) }
+    let .Some(t) = read_moment(s, format) else { return .None }
+    .Some(.At(t))
+}
+
+priv fn read_end(s: str, format: str, whole_days: bool) -> Option<End> {
+    if after(s, "until ") is .Some(ids) { return .Some(.Until(words(ids))) }
+    if read_lapse(s) is .Some(l) { return .Some(.Lasts(l)) }
+    let .Some(t) = read_moment(s, format) else { return .None }
+    // An end date may be the last day of the task instead of the one after it.
+    .Some(.At(t + (if whole_days { DAY } else { 0.0 })))
+}
+
+@derive(Copy)
+priv struct Times { start: f64, end: f64 }
+
+/// The tasks with their times, following links in any order. One whose links lead nowhere, or in
+/// a circle, is left out.
+priv fn resolve(plan: Vec<Planned>, off: DaysOff) -> Vec<Task> {
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..plan.len() { if plan[i].id is .Some(id) { ids.insert(id.clone(), i) } }
+    // Who waits for each task, and for how many each still waits.
+    let waiting: Vec<Vec<u64>> = Vec.filled(plan.len(), [])
+    let missing: Vec<u64> = Vec.filled(plan.len(), 0)
+    let ready: Vec<u64> = []
+    for i in 0..plan.len() {
+        let needed: Vec<u64> = []
+        let possible = true
+        match plan[i].start {
+            .At(_) => {}
+            .Next => { if i > 0 { needed.push(i - 1) } else { possible = false } }
+            .After(names) => { possible = push_known(mut needed, names, ids) }
+        }
+        if plan[i].end is .Until(names) { if possible { possible = push_known(mut needed, names, ids) } }
+        for k in needed { waiting[k].push(i) }
+        // One that never comes keeps the impossible ones waiting.
+        missing[i] = needed.len() + (if possible { 0 } else { 1 })
+        if missing[i] == 0 { ready.push(i) }
+    }
+    let times: Vec<Option<Times>> = Vec.filled(plan.len(), .None)
+    let next: u64 = 0
+    while next < ready.len() {
+        let i = ready[next]
+        next += 1
+        let start = match plan[i].start {
+            .At(t) => t
+            .Next => if times[i - 1] is .Some(t) { t.end } else { 0.0 }
+            .After(names) => latest_end(names, ids, times)
+        }
+        let end = match plan[i].end {
+            .At(t) => t
+            .Lasts(l) => off.stretch(start, l.after(start))
+            .Until(names) => earliest_start(names, ids, times)
+        }
+        times[i] = .Some(Times { start, end: end.max(start) })
+        for k in waiting[i] {
+            missing[k] -= 1
+            if missing[k] == 0 { ready.push(k) }
+        }
+    }
+    let out: Vec<Task> = []
+    for i in 0..plan.len() {
+        if times[i] is .Some(t) {
+            out.push(Task { name: plan[i].name.clone(), section: plan[i].section, start: t.start, end: t.end, tags: plan[i].tags })
+        }
+    }
+    out
+}
+
+/// Appends the tasks that `names` stand for. False when there are none.
+priv fn push_known(mut out: Vec<u64>, names: Vec<str>, ids: Map<str, u64>) -> bool {
+    let n = out.len()
+    for name in names { if ids.lookup(name) is .Some(i) { out.push(i) } }
+    out.len() > n
+}
+
+priv fn latest_end(names: Vec<str>, ids: Map<str, u64>, times: Vec<Option<Times>>) -> f64 {
+    let best: Option<f64> = .None
+    for name in names {
+        let .Some(i) = ids.lookup(name) else { continue }
+        if times[i] is .Some(t) { best = .Some(t.end.max(best ?? t.end)) }
+    }
+    best ?? 0.0
+}
+
+priv fn earliest_start(names: Vec<str>, ids: Map<str, u64>, times: Vec<Option<Times>>) -> f64 {
+    let best: Option<f64> = .None
+    for name in names {
+        let .Some(i) = ids.lookup(name) else { continue }
+        if times[i] is .Some(t) { best = .Some(t.start.min(best ?? t.start)) }
+    }
+    best ?? 0.0
+}

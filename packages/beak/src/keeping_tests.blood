@@ -1,0 +1,322 @@
+/// Keeping and bringing back windows, Markdown page scroll and source scroll apart.
+namespace beak
+
+priv fn scroll_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = folder("keeping-$name", [])
+    let md = "# Notes\n\n"
+    for i in 0..40u64 { md.push("Paragraph $i of the page.\n\n") }
+    let _ = try std.sys.Fs.write_atomic("$root/notes.md", md)
+    let _ = try std.sys.Fs.write_atomic("$root/other.md", "other\n\n${md}")
+    let _ = try std.sys.Fs.write_atomic("$root/code.rs", "fn main() {}\n")
+    std.sys.Fs.resolve(root) ?? root
+}
+
+test "an unreadable Git index keeps the restored root, error and relative draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("broken-index")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        let kept = s.as_kept()
+        assert kept.drafts.len() == 1
+        assert (try std.sys.Fs.write_atomic("$root/.git/index", "truncated")) is .Ok(_)
+        let again = Window.load(2, .Some(root.clone()), mut tx)
+        assert again.edits.git && again.error is .Some(_)
+        again.bring_back(kept, mut tx)
+        assert again.edits.root == root && again.error is .Some(_)
+        let back = again.as_kept()
+        assert back.drafts.len() == 1 && back.drafts[0].path == "code.rs"
+        assert back.drafts[0].text == kept.drafts[0].text
+        assert back.tabs.len() == 1 && back.tabs[0].path == "code.rs"
+    }
+}
+
+test "keeps Markdown page scroll and source scroll apart across a split" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("split")
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.open("other.md", .None, true, mut tx)
+
+        // notes.md has unsaved text, and both scrolls are kept apart.
+        s.activate(0)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        s.pane.open[0].page.page.scroll.y = 321.5
+        s.pane.open[0].view.scroll.x = 7.0
+        s.pane.open[0].view.scroll.y = 89.0
+        s.pane.open[2].page.page.scroll.y = 77.5
+
+        // code.rs moves to the right, leaving notes.md and other.md in order on the left.
+        let first = s.pane.id
+        s.send_tab("code.rs", first, .Side { right: true }, false, mut tx)
+        let code = s.pane.active
+        s.pane.open[code].view.scroll.x = 2.0
+        s.pane.open[code].view.scroll.y = 42.5
+        let kept = s.as_kept()
+
+        assert kept.tabs.len() == 1 && kept.tabs[0].path == "code.rs"
+        assert kept.tabs[0].scroll == repo.pair(2.0, 42.5)
+        assert kept.active == 0
+        let .Some(side) = kept.beside.clone() else { assert false; return }
+        assert side.tabs.len() == 2 && side.tabs[0].path == "notes.md" && side.tabs[1].path == "other.md"
+        assert side.tabs[0].page_scroll == 321.5
+        assert side.tabs[0].scroll == repo.pair(7.0, 89.0)
+        assert side.tabs[1].page_scroll == 77.5
+        assert side.active == 0 && !side.right
+        assert kept.drafts.any({ d => d.path == "notes.md" && d.text.starts_with("draft ") })
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.pane.open.len() == 1 && there.pane.open[0].path == "code.rs"
+        assert there.pane.open[0].view.scroll.x == 2.0 && there.pane.open[0].view.scroll.y == 42.5
+        assert there.pane.active == 0 && there.right
+        assert there.beside.len() == 1
+        let left = there.beside[0]
+        assert left.open.len() == 2 && left.open[0].path == "notes.md" && left.open[1].path == "other.md"
+        assert left.active == 0
+        assert left.open[0].page.page.scroll.y == 321.5
+        assert left.open[0].view.scroll.x == 7.0 && left.open[0].view.scroll.y == 89.0
+        assert left.open[1].page.page.scroll.y == 77.5
+        assert left.open[0].edit.text.all().starts_with("draft ")
+        assert (there.edits.draft("notes.md") ?? "").starts_with("draft ")
+        assert there.as_kept() == kept
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "keeps the active Markdown tab and its scroll when an earlier file is gone" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("active")
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("other.md", .None, true, mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.activate(1)
+        s.pane.open[1].page.page.scroll.y = 211.0
+        s.pane.open[1].view.scroll.y = 19.0
+        s.pane.open[2].view.scroll.y = 33.0
+        let kept = s.as_kept()
+        assert kept.active == 1
+
+        let _ = try std.sys.Fs.remove("$root/other.md")
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept, mut tx)
+        assert there.pane.open.len() == 2
+        assert there.pane.open[0].path == "notes.md" && there.pane.open[1].path == "code.rs"
+        assert there.pane.active == 0
+        assert there.pane.open[0].page.page.scroll.y == 211.0
+        assert there.pane.open[0].view.scroll.y == 19.0
+        assert there.pane.open[1].view.scroll.y == 33.0
+        there.w = 800.0
+        there.h = 400.0
+        there.fit()
+        assert there.pane.open[0].page.page.scroll.y == 211.0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "brings back diff tabs from escaped NUL keys and keeps other worktrees" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("old-diff")
+        let tx = Tx {}
+        let json = std.text.join([
+            "{\"root\":\"$root\",",
+            "\"tabs\":[{\"path\":\"\\u0000staged/dir/a b.rs\",\"preview\":true,\"scroll\":[1.5,22.5],\"page_scroll\":7.0},",
+            "{\"path\":\"\\u0000changes\",\"source\":true}],",
+            "\"active\":1,\"aside\":[{\"root\":\"/other\",\"message\":\"keep\"}]}"
+        ], "")
+        let kept = std.json.decode<repo.Kept>(json) ?? repo.Kept {}
+        assert kept.root == root && kept.tabs.len() == 2
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.edits.git = true
+        there.bring_back(kept.clone(), mut tx)
+        assert there.aside.len() == 1 && there.aside[0].root == "/other" && there.aside[0].message == "keep"
+        assert there.pane.open.len() == 2 && there.pane.active == 1
+        let first = there.pane.open[0]
+        assert first.path == "\0staged/dir/a b.rs" && is_diff(first.path)
+        assert first.diff == Option.Some(DiffTab { commit: .None, file: .Some(Side { staged: true, path: "dir/a b.rs" }) })
+        assert first.preview && first.edit.text.is_empty() && first.locked is .Some(_) && first.shown is .Source
+        assert first.view.scroll.x == 1.5 && first.view.scroll.y == 22.5 && first.page.page.scroll.y == 7.0
+        assert there.pane.open[1].path == "\0changes"
+        assert there.pane.open[1].diff == Option.Some(DiffTab.all(.None))
+        assert there.pane.open[1].locked is .Some(_)
+
+        // A diff is never opened as a real file outside a repository.
+        let gone = Window.load(3, .None, mut tx)
+        gone.bring_back(kept, mut tx)
+        assert gone.pane.open.is_empty()
+        assert gone.aside.len() == 1 && gone.aside[0].root == "/other"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "keeps diff tabs and active tabs across a split and skips commits" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("diff-split")
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.edits.git = true
+        s.open("code.rs", .None, true, mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("code.rs", first, .Side { right: true }, false, mut tx)
+
+        s.pane.open.push(Buffer.diff_tab(tx.number(), DiffTab.all(.Some("abc1234")), false))
+        let all = Buffer.diff_tab(tx.number(), DiffTab.all(.None), true)
+        all.page.page.scroll.y = 45.5
+        all.view.scroll.x = 3.0
+        all.view.scroll.y = 88.0
+        s.pane.open.push(all)
+        s.activate(2)
+
+        s.beside[0].open.push(Buffer.diff_tab(tx.number(), DiffTab.all(.Some("abc1234")), true))
+        let one = Buffer.diff_tab(tx.number(), DiffTab.of(.None, Side { staged: true, path: "notes.md" }), false)
+        one.page.page.scroll.y = 13.5
+        one.view.scroll.x = 1.5
+        one.view.scroll.y = 40.0
+        s.beside[0].open.push(one)
+        s.beside[0].active = 2
+
+        s.aside.push(repo.Kept { root: "/elsewhere", used: 12, message: "wip" })
+        let kept = s.as_kept()
+        assert kept.active == 1 && kept.tabs.len() == 2
+        assert kept.tabs[0].path == "code.rs" && kept.tabs[1].path == "\0changes"
+        let .Some(side) = kept.beside.clone() else { assert false; return }
+        assert side.tabs.len() == 2 && side.active == 1
+        assert side.tabs[0].path == "notes.md" && side.tabs[1].path == "\0staged/notes.md"
+        assert kept.aside.len() == 1 && kept.aside[0].root == "/elsewhere" && kept.aside[0].message == "wip"
+
+        let json = std.json.encode(kept)
+        let kept = std.json.decode<repo.Kept>(json) ?? repo.Kept {}
+        assert kept.tabs.len() == 2 && kept.tabs[1].path == "\0changes"
+        assert kept.aside.len() == 1 && kept.aside[0].message == "wip"
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.edits.git = true
+        there.bring_back(kept.clone(), mut tx)
+        assert there.aside == kept.aside
+        assert there.pane.open.len() == 2 && there.pane.active == 1
+        let all = there.pane.open[1]
+        assert all.path == "\0changes" && all.diff == Option.Some(DiffTab.all(.None))
+        assert all.preview && all.locked is .Some(_) && all.edit.text.is_empty() && all.shown is .Source
+        assert all.view.scroll.x == 3.0 && all.view.scroll.y == 88.0 && all.page.page.scroll.y == 45.5
+        assert there.beside.len() == 1
+        assert there.beside[0].open.len() == 2 && there.beside[0].active == 1
+        let one = there.beside[0].open[1]
+        assert one.path == "\0staged/notes.md"
+        assert one.diff == Option.Some(DiffTab.of(.None, Side { staged: true, path: "notes.md" }))
+        assert !one.preview && one.locked is .Some(_) && one.edit.text.is_empty() && one.shown is .Source
+        assert one.view.scroll.x == 1.5 && one.view.scroll.y == 40.0 && one.page.page.scroll.y == 13.5
+        assert there.as_kept() == kept
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "an incomplete fullscreen frame is ignored during restore" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for size in [repo.pair(0u32, 800u32), repo.pair(600u32, 0u32)] {
+            let tx = Tx {}
+            let s = Window.load(1, .None, mut tx)
+            let kept = repo.Kept { frame: .Some(repo.Frame { content_size: size, full_screen: true }) }
+            s.bring_back(kept, mut tx)
+            assert s.keeping.frame is .None
+        }
+    }
+}
+
+test "the first restored buffer uses the configured tab width" {
+    provide { std.sys.Host, std.tasks.PoolTasks, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = scroll_folder("indent")
+        let state = folder("state-indent", [])
+        defer { let _ = try std.sys.Fs.remove_tree(state); let _ = try std.sys.Fs.remove_tree(root) }
+        let settings = "$state/settings.json"
+        std.sys.Fs.write_atomic(settings, "{\"tabWidth\":2}")?
+        let (k, _) = repo.Keeper.begin(state)?
+        let kept = repo.Kept { root: root.clone(), tabs: [repo.KeptTab { path: "code.rs" }] }
+        let save = repo.Keeping.new("main")
+        let sent = save.keep(k, move kept, false)
+        k.end()
+        repo.write_kept(k.jobs)
+        k.release()
+        assert sent
+        let home = repo.Home { settings: settings.clone(), state: state.clone() }
+        let w = World { app: App.new(1), home: .Some(home) }
+        assert w.apply_settings() is .None
+        let dirs = Dirs { state: .Some(state.clone()), settings: .Some(settings) }
+        let (a, keepers) = open_first(1, dirs, .None, w.app.tab_width)
+        Vec.drain_with(move keepers) { move one => one.release() }
+        assert a.windows.len() == 1 && a.windows[0].pane.open.len() == 1
+        assert a.windows[0].pane.open[0].edit.indent == (.Spaces { n: 2 })
+    }
+}
+
+test "several recovered windows keep their journals, folder data and front order" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), std.tasks.PoolTasks } {
+        let state = folder("state-many", [])
+        let root = scroll_folder("first-many")
+        let other = scroll_folder("second-many")
+        defer {
+            let _ = try std.sys.Fs.remove_tree(state)
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(other)
+        }
+        let _ = try std.sys.Fs.write_atomic("$root/a.txt", "a")
+        let _ = try std.sys.Fs.write_atomic("$other/b.txt", "b")
+        assert git_says(root, ["init", "-q"]) is .Some(_)
+        let (k, _) = repo.Keeper.begin(state)?
+        let sent = true
+        for i in 0..4u64 {
+            let path = if i == 1 { "other.md" } else { "code.rs" }
+            let kept = repo.Kept {
+                id: 101 + i, used: 100 + i
+                root: if i == 0 || i == 1 { root.clone() } else if i == 2 { "" } else { other.clone() }
+                owner: if i == 1 { .Some(101) } else { .None }
+                tabs: if i == 2 { [] } else { [repo.KeptTab { path: path.clone() }] }
+                drafts: if i == 2 { [] } else { [repo.KeptDraft { path: path.clone(), text: "draft $i" }] }
+                message: "window $i"
+            }
+            let save = repo.Keeping.new("prior-$i")
+            if !save.keep(k, move kept, false) { sent = false }
+        }
+        k.end()
+        repo.write_kept(k.jobs)
+        k.release()
+        assert sent
+
+        for requested in [false, true] {
+            let dirs = Dirs { state: .Some(state.clone()) }
+            let first: Option<str> = if requested { .Some(root.clone()) } else { .None }
+            let (app, keepers) = open_first(500, dirs, first, 4)
+            Vec.drain_with(move keepers) { move one => one.release() }
+            assert app.windows.len() == 4
+            let expected: Vec<u64> = if requested { [103, 104, 102, 101] } else { [101, 103, 102, 104] }
+            assert app.windows[0].kin.id == expected[0]
+            assert app.windows[3].kin.id == expected[3]
+            for i in 0..4u64 {
+                let w = app.windows[i]
+                assert w.key == i.to_u32() + 1 && w.kin.id == expected[i]
+                let n = w.kin.id - 101
+                assert w.as_kept().message == "window $n"
+                if n == 2 { assert w.edits.root == "" && w.pane.open.is_empty(); continue }
+                assert w.pane.open[0].edit.text.all() == "draft $n"
+                if n == 1 { assert w.kin.owner == .Some(101) }
+                if n == 3 {
+                    assert !w.edits.git && w.edits.root == other
+                    assert w.lists("b.txt") && !w.lists("a.txt")
+                } else {
+                    assert w.edits.git && w.edits.root == root
+                    assert w.lists("a.txt") && !w.lists("b.txt")
+                }
+            }
+        }
+    }
+}

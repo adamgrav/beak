@@ -1,0 +1,133 @@
+namespace markdown.tests
+
+/// A laid out page, enough to test what is in sight without a window.
+fn drawn_live(text: str, w: f32 = 700.0, h: f32 = 260.0) -> markdown.Live {
+    let e = editor.Edit.new(text, .Page)
+    let shelf = markdown.Shelf {}
+    let l = markdown.Live {}
+    l.fit(e, mut shelf, "a.md", w, h)
+    l
+}
+
+/// What the rooms that overlap `sight` are, by drawing every one of them.
+fn rooms_wanted(l: markdown.Live, sight: (f32, f32)) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..l.rooms.len() {
+        let at = l.page.room(n)
+        if at.y < sight.1 && at.y + at.h > sight.0 { out.push(n) }
+    }
+    out
+}
+
+fn check_rooms(l: markdown.Live, sight: (f32, f32)) {
+    let want = rooms_wanted(l, sight)
+    let (from, end) = l.rooms_in_sight(sight)
+    assert end >= from
+    assert end - from == want.len()
+    for i in 0..want.len() { assert from + i == want[i] }
+}
+
+test "rooms in sight skip offscreen geometry and keep edge overlaps" {
+    let text = "# One\n\nsome words\n\n- [ ] task\n\n| a | b |\n| --- | --- |\n| c | d |\n\n```rust\nlet x = 1;\n```\n\n> quote\n\n\n\nlast\n"
+    let l = drawn_live(std.text.repeat("$text\n", 12))
+    assert l.rooms.len() > 4
+    let sights: [(f32, f32); 6] = [(-100.0, 0.0), (0.0, 1.0), (10.0, 40.0), (120.0, 180.0), (0.0, 260.0), (850.0, 950.0)]
+    for (a, b) in sights {
+        check_rooms(l, (a, b))
+    }
+    for i in 0..l.rooms.len() {
+        let at = l.page.room(i)
+        let (a0, a1) = l.rooms_in_sight((at.y, at.y + at.h))
+        assert a0 <= i && i < a1
+        // A room that only touches an edge is not in sight.
+        let (b0, b1) = l.rooms_in_sight((at.y + at.h, at.y + at.h + 20.0))
+        assert i < b0 || i >= b1
+        let (c0, c1) = l.rooms_in_sight((at.y - 20.0, at.y))
+        assert i < c0 || i >= c1
+        // A room that overlaps by a little is.
+        let (d0, d1) = l.rooms_in_sight((at.y - 0.5, at.y + at.h + 0.5))
+        assert d0 <= i && i < d1
+    }
+    // A shifted viewport moves the rooms and still keeps exactly those that overlap.
+    let y = l.page.room(0).y
+    l.page.scroll.y = 80.0
+    assert (l.page.room(0).y - (y - 80.0)).abs() < 0.01
+    check_rooms(l, (0.0, 260.0))
+    check_rooms(l, (40.0, 120.0))
+}
+
+test "tasks and code in sight keep edge overlaps" {
+    let text = "- [ ] one\n- [x] two\n\n```rust\nlet a = 1;\n```\n\ntext\n\n```rust\nlet b = 2;\n```\n"
+    let l = drawn_live(text, 600.0, 300.0)
+    assert l.plan.tasks.len() == 2 && l.plan.code.len() == 2
+    for i in 0..l.plan.tasks.len() {
+        let at = l.plan.tasks[i].from
+        let (a, b) = l.tasks_in_sight(at, at)
+        assert a <= i && i < b
+        let (a, b) = l.tasks_in_sight(at + 1, at + 100)
+        assert i < a || i >= b
+        if at > 0 {
+            let (a, b) = l.tasks_in_sight(at.saturating_sub(50), at - 1)
+            assert i < a || i >= b
+        }
+    }
+    for i in 0..l.plan.code.len() {
+        let c = l.plan.code[i]
+        let (a, b) = l.code_in_sight(c.to, c.to)
+        assert a <= i && i < b
+        let (a, b) = l.code_in_sight(c.from, c.from)
+        assert a <= i && i < b
+        let (a, b) = l.code_in_sight(c.to + 1, c.to + 50)
+        assert i < a || i >= b
+        if c.from > 0 {
+            let (a, b) = l.code_in_sight(c.from.saturating_sub(50), c.from - 1)
+            assert i < a || i >= b
+        }
+    }
+}
+
+test "copy buttons occupy half a point below each opening fence" {
+    let l = drawn_live("```rust\nlet a = 1;\n```\n\n```rust\nlet a = 2;\n```\n")
+    assert l.plan.code.len() == 2 && l.rooms.len() == 2
+    for i in 0..2 {
+        let (_, y, h) = l.page.place(editor.Caret.at(l.plan.code[i].from - 1))
+        let button = l.copy_at(i)
+        let slot = l.page.room(i)
+        assert slot.h == 0.5 && (slot.y - y - h).abs() < 0.01
+        assert (button.y + 20.0 - slot.y).abs() < 0.01
+    }
+}
+
+test "the page keeps a track press out of the text and follows the system paging delay" {
+    let e = editor.Edit.new(std.text.repeat("A long page.\n\n", 180), .Page)
+    let shelf = markdown.Shelf {}
+    let l = markdown.Live {}
+    l.fit(e, mut shelf, "column.md", 720.0, 360.0)
+    assert l.page.scroll.most_y() > 2000.0
+    let range = e.range()
+    let down = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 716.0, y: 285.0, rect: ui.Rect.new(0.0, 0.0, 720.0, 360.0), mods: ui.Mods {}, time_ns: 7 }
+    let out = l.handle(mut e, mut shelf, down)
+    assert l.page.scroll.y == 324.0
+    assert out.again && l.page.scroll.repeat_at() == .Some(300_000_007)
+    assert l.tick(mut e, mut shelf, 0.3, 300_000_006)
+    assert l.page.scroll.y == 324.0
+    assert l.tick(mut e, mut shelf, 0.3, 300_000_007)
+    assert l.page.scroll.y == 648.0
+    let up = ui.InputEvent { kind: .Up { button: .Left }, time_ns: 310_000_007, ..down }
+    let done = l.handle(mut e, mut shelf, up)
+    assert !done.again && l.page.scroll.repeat_at() is .None
+    assert l.page.scroll.bars_due(kit.Bars { now: up.time_ns }) == .Some(1_060_000_007)
+    assert e.range() == range && !e.has_selection()
+    let _ = l.handle(mut e, mut shelf, ui.InputEvent { mods: ui.Mods { opt: true }, time_ns: 400_000_000, ..down })
+    assert l.page.scroll.y > 2000.0 && l.page.scroll.repeat_at() is .None
+    let _ = l.handle(mut e, mut shelf, ui.InputEvent { kind: .Cancel, time_ns: 500_000_000, ..down })
+    assert !l.page.scroll.is_held()
+    assert e.range() == range && !e.has_selection()
+    let _ = l.handle(mut e, mut shelf, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, y: 30.0, time_ns: 600_000_000, ..down })
+    assert l.page.scroll.repeat_at() is .Some(_)
+    let before = l.page.scroll.y
+    l.focus(false)
+    assert l.page.scroll.repeat_at() is .None
+    assert !l.tick(mut e, mut shelf, 1.0, 1_600_000_000)
+    assert l.page.scroll.y == before
+}

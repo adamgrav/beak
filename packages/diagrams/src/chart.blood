@@ -1,0 +1,110 @@
+/// What charts share: the colours of their series, bands of sections, and an axis.
+namespace diagrams
+
+/// The room for a chart when the look gives none that makes sense.
+priv const USUAL_ROOM: f32 = 646.0
+priv const MOST_ROOM: f32 = 1000000.0
+
+/// The room for a chart, at least `least`.
+fn Look.chart_room(look: Look, least: f32) -> f32 {
+    let r = look.room()
+    if r.is_finite() { clamp(r, least, MOST_ROOM) } else { USUAL_ROOM.max(least) }
+}
+
+/// The look with a width and a scale that a chart can be fitted to.
+fn Look.sound_fit(look: Look) -> Look {
+    let w = look.max_width
+    Look {
+        max_width: if w.is_finite() { clamp(w, 36.0, MOST_ROOM + 34.0) } else if w == std.f32.INFINITY { w } else { 680.0 }
+        min_scale: if look.min_scale.is_finite() { clamp(look.min_scale, 0.001, 1.0) } else { 0.75 }
+        ..look
+    }
+}
+
+/// Hues of series, spread so that neighbours never look alike.
+priv const HUES: [f32; 12] = [255.0, 25.0, 150.0, 70.0, 305.0, 195.0, 350.0, 110.0, 280.0, 170.0, 45.0, 225.0]
+
+fn hue(i: u64) -> f32 { HUES[i % 12] }
+
+fn Look.is_dark(look: Look) -> bool { look.surface.lightness() < 0.5 }
+
+/// A series' full colour: slices, lines, swatches.
+fn Look.solid(look: Look, h: f32) -> Color { Color.oklch(if look.is_dark() { 0.62 } else { 0.72 }, 0.12, h) }
+
+/// A series' quiet fill, for bars that carry text.
+fn Look.soft(look: Look, h: f32) -> Color {
+    if look.is_dark() { Color.oklch(0.38, 0.07, h) } else { Color.oklch(0.9, 0.05, h) }
+}
+
+/// The outline of a quiet fill.
+fn Look.strong(look: Look, h: f32) -> Color {
+    if look.is_dark() { Color.oklch(0.7, 0.12, h) } else { Color.oklch(0.56, 0.13, h) }
+}
+
+/// The colour of text that reads on `fill`.
+fn ink_on(fill: Color) -> Color {
+    if fill.lightness() > 0.6 { Color.oklch(0.22, 0.01, 260.0) } else { Color.oklch(0.97, 0.005, 260.0) }
+}
+
+/// A curve from `a` to `b` that leaves and arrives level, or upright.
+fn s_curve(a: Pt, b: Pt, upright: bool) -> Vec<Pt> {
+    let (x, y) = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+    let c1 = if upright { pt(a.x, y) } else { pt(x, a.y) }
+    let c2 = if upright { pt(b.x, y) } else { pt(x, b.y) }
+    [bezier(a, c1, c2, b, i.to_f32() / 20.0) for i in 0..=20]
+}
+
+/// A strip above the columns of a chart, with one band for each section from its first column to
+/// its last. Column `i` belongs to `of[i]` and starts `i * pitch` from the left.
+fn Canvas.bands(
+    mut c: Canvas, titles: Vec<Text>, of: Vec<Option<u64>>, pitch: f32, wide: f32, y: f32, high: f32, font: Font, look: Look
+) {
+    let ends: Vec<Option<(u64, u64)>> = Vec.filled(titles.len(), .None)
+    for i in 0..of.len() {
+        let .Some(s) = of[i] else { continue }
+        ends[s] = .Some(if ends[s] is .Some(e) { (e.0, i) } else { (i, i) })
+    }
+    for s in 0..titles.len() {
+        let .Some((from, to)) = ends[s] else { continue }
+        let fill = look.solid(hue(s))
+        let r = Rect { x0: from.to_f32() * pitch, y0: y, x1: to.to_f32() * pitch + wide, y1: y + high }
+        c.fill(rounded(r, 6.0), fill)
+        c.label(titles[s], r.center(), font, ink_on(fill), .Center)
+    }
+}
+
+/// A mark on an axis.
+struct Tick { x: f32, label: Text }
+
+/// A level axis at the lower edge of `plot`, with a line up from every tick. Labels stay between
+/// its ends, and one that would run into the one before it is left out.
+fn Canvas.axis(mut c: Canvas, ticks: Vec<Tick>, plot: Rect, font: Font, look: Look) {
+    let Rect { x0, y0, x1, y1 } = plot
+    c.line([pt(x0, y1), pt(x1, y1)], 1.0, look.surface_border)
+    let right = std.f32.MIN
+    for t in ticks {
+        if t.x < x0 - 0.5 || t.x > x1 + 0.5 { continue }
+        c.line([pt(t.x, y0), pt(t.x, y1)], 1.0, look.text.alpha(0.08))
+        c.line([pt(t.x, y1), pt(t.x, y1 + 4.0)], 1.0, look.surface_border)
+        let left = clamp(t.x - t.label.size.w / 2.0, x0, (x1 - t.label.size.w).max(x0))
+        if left < right + 8.0 { continue }
+        c.label_at(t.label, pt(left, y1 + 6.0), font, look.muted, .Start)
+        right = left + t.label.size.w
+    }
+}
+
+/// The height of the highest text; 0 without any.
+fn highest(all: Vec<Text>) -> f32 {
+    let h: f32 = 0.0
+    for t in all { h = h.max(t.size.h) }
+    h
+}
+
+fn widest(all: Vec<Text>) -> f32 {
+    let w: f32 = 0.0
+    for t in all { w = w.max(t.size.w) }
+    w
+}
+
+/// Which of two finite numbers comes first.
+fn order(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

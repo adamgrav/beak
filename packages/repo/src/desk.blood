@@ -1,0 +1,431 @@
+/// Reads a repository and works on it, one thing at a time, and again whenever something changes on
+/// disk.
+namespace repo
+
+/// How many commits the graph shows.
+const COMMITS: u64 = 500
+/// How long nothing must happen on disk before the files are read again.
+const QUIET_NS: u64 = 80_000_000
+/// And how long to wait for that.
+const TOUCHED_FOR_NS: u64 = 500_000_000
+/// How long to leave the disk alone at most after reading.
+const REST_NS: u64 = 5_000_000_000
+/// How long the watcher waits for a change before checking whether it should stop, in whole
+/// milliseconds as `watch.Watch.next_batch` takes. A change wakes it at once; the bound keeps
+/// shutdown prompt.
+const LOOK_MS: u64 = 100
+
+/// What the window shows of a change, made on other threads.
+pub trait Diffed {
+    /// Applies the view's order before work is split between threads, keeping each diff
+    /// at the same index as its change.
+    fn arrange(mut changes: Vec<Change>);
+    fn of_change(c: Change) -> Self from {};
+}
+
+/// The repository as it is now.
+pub struct Fresh<D> {
+    pub snapshot: Snapshot
+    /// One for each change.
+    pub diffs: Vec<D>
+    /// Every file and folder on disk, and what Git ignores.
+    pub listing: Listing
+    pub log: Vec<Commit>
+}
+
+pub enum Answer<D> {
+    Fresh { fresh: Fresh<D> }
+    /// Only files that Git ignores changed.
+    Touched
+    Failed { why: str }
+    Done { op: Op, failed: Option<str> }
+    Written { op: Op, warning: str }
+    Synced { sync: Sync, failed: Option<str> }
+    Replaced { what: Replaced, failed: Option<str> }
+}
+
+enum Ask {
+    /// Watching has begun, or can't: then files are only read again on request.
+    Watching { works: bool }
+    Read
+    /// A file was saved, which a watcher sees by itself.
+    Saved
+    /// These changed. None at all when it is not known which.
+    Touched { paths: Vec<str> }
+    Run { op: Op }
+    /// Only asked of a worker that is held.
+    Sync { sync: Sync }
+}
+
+/// What the work on a folder needs of the machine.
+pub bundle Office = {
+    Machine, Trash, WakePipe, Trust, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, std.sys.Threads
+}
+
+/// A folder to work on.
+struct Desk {
+    root: str
+    git: bool
+    /// Where Git keeps what it knows of the folder.
+    git_dirs: Vec<str>
+}
+
+fn Desk.new(root: str, git: bool) -> Desk needs { Machine } {
+    let none: Vec<str> = []
+    Desk { root: root.clone(), git, git_dirs: if git { git_dirs(root) ?? none } else { none } }
+}
+
+/// The end that answers are sent from.
+linear struct Outbox<D> {
+    answers: std.sync.Sink<Answer<D>>
+    wake: Wake
+    // A fetch can run alongside staging or reading. Stopping either leaves the other alone.
+    active: Stop
+    network: Stop
+}
+
+fn Outbox.share<D: Diffed + std.Portable + std.Storable>(o: Outbox<D>) -> Outbox<D> {
+    Outbox { answers: o.answers.share(), wake: o.wake, active: o.active.share(), network: o.network.share() }
+}
+
+/// Whether anybody still listens.
+fn Outbox.send<D: Diffed + std.Portable + std.Storable>(o: Outbox<D>, move answer: Answer<D>) -> bool needs { WakePipe } {
+    let sent = o.answers.send(move answer) is .Ok(_)
+    if sent { o.wake.wake() }
+    sent
+}
+
+fn Outbox.release<D: Diffed + std.Portable + std.Storable>(move o: Outbox<D>) {
+    let Outbox { answers, wake: _, active, network } = move o
+    active.release()
+    network.release()
+    std.sync.Sink.release(move answers)
+}
+
+/// Works until nobody listens, or nobody asks any more.
+fn Desk.work<D: Diffed + std.Portable + std.Storable>(desk: Desk, inbox: std.sync.Channel<Ask>, out: Outbox<D>) needs { Office } {
+    let watched = false
+    // Reading takes longer in a large repository, and must not take up all of the time while
+    // something writes to it.
+    let rest_until = 0u64
+    let next: Option<Ask> = .None
+    // What Git ignored when the repository was read last.
+    let known = Paths {}
+    loop {
+        let ask = match std.mem.take(mut next) {
+            .Some(ask) => ask
+            .None => inbox.recv() ?? return
+        }
+        if inbox.is_closed() { return }
+        let reads = true
+        match move ask {
+            // The first reading waits for this, so that no change after it goes unseen.
+            .Watching { works } => watched = works
+            .Read => {}
+            .Saved => reads = !watched
+            .Run { op } => {
+                out.active.reset()
+                if inbox.is_closed() { return }
+                let done = desk.run(move op)
+                out.active.reset()
+                if inbox.is_closed() { return }
+                // The new state first, so that no one sees the old one as the outcome.
+                let fresh = desk.read()
+                match ignored_of(fresh) {
+                    .Some(ignored) => known = ignored,
+                    .None => {}
+                }
+                if !out.send(move fresh) || !out.send(move done) { return }
+                reads = false
+            }
+            .Sync { sync } => {
+                if !out.send(synced(desk.root, sync)) { return }
+                reads = false
+            }
+            .Touched { paths } => {
+                let patience = std.num.max(std.sys.Clock.now() + TOUCHED_FOR_NS, rest_until)
+                let missed = paths.is_empty()
+                loop {
+                    let now = std.sys.Clock.now()
+                    let quiet = std.num.max(std.num.min(now + QUIET_NS, patience), rest_until)
+                    let ended = false
+                    let got: Option<Ask> = match move inbox.recv_timeout(quiet - now) {
+                        .Ok(ask) => .Some(ask)
+                        .Err(why) => {
+                            ended = !(why is .Timeout)
+                            .None
+                        }
+                    }
+                    if ended { return }
+                    let .Some(ask) = got else { break }
+                    if !(ask is .Touched { .. }) {
+                        next = .Some(ask)
+                        break
+                    }
+                    if move ask is .Touched { paths: more } {
+                        missed = missed || more.is_empty()
+                        paths.append_move(move more)
+                    }
+                    if std.sys.Clock.now() >= patience { break }
+                }
+                if !missed && !matters_with(desk, known, move paths) {
+                    reads = false
+                    if !out.send(.Touched) { return }
+                }
+            }
+        }
+        if !reads { continue }
+        out.active.reset()
+        if inbox.is_closed() { return }
+        let start = std.sys.Clock.now()
+        let fresh = desk.read()
+        let end = std.sys.Clock.now()
+        rest_until = end + std.num.min((end - start) * 4, REST_NS)
+        match ignored_of(fresh) {
+            .Some(ignored) => known = ignored,
+            .None => {}
+        }
+        if !out.send(move fresh) { return }
+    }
+}
+
+fn Desk.run<D>(desk: Desk, move op: Op) -> Answer<D> needs { Machine, Trash, std.tasks.Tasks } {
+    if op is .Replace { what } {
+        let (replaced, failed) = what.run(desk.root)
+        return .Replaced { what: replaced, failed }
+    }
+    match (try op.run(desk.root)) {
+        .Ok(.Some(warning)) => .Written { op, warning }
+        .Ok(.None) => .Done { op, failed: .None }
+        .Err(e) => .Done { op, failed: .Some(e.text.clone()) }
+    }
+}
+
+fn synced<D>(root: str, sync: Sync) -> Answer<D> needs { std.sys.Process, Shell } {
+    let failed = reason(try sync.run(root))
+    .Synced { sync: sync.clone(), failed }
+}
+
+/// What Git ignored when `answer` read the repository, if it did.
+priv fn ignored_of<D>(answer: Answer<D>) -> Option<Paths> {
+    if answer is .Fresh { fresh } { .Some(fresh.listing.ignored.clone()) } else { .None }
+}
+
+priv fn reason(done: Result<(), Fault>) -> Option<str> { if done is .Err(e) { .Some(e.text.clone()) } else { .None } }
+
+/// The files in `paths` under `root` that may show, or none when Git's own state changed.
+priv fn affected_files(desk: Desk, move paths: Vec<str>) -> Option<Vec<str>> {
+    paths.sort()
+    paths.dedup()
+    let files: Vec<str> = []
+    for path in paths {
+        let gits: Option<str> = .None
+        for dir in desk.git_dirs {
+            if gits is .None { gits = within(path, dir) }
+        }
+        if gits is .Some(inside) {
+            if state_of_git(inside) { return .None }
+        } else if within(path, desk.root) is .Some(file) {
+            if folder_name(file) != ".DS_Store" { files.push(file) }
+        }
+    }
+    .Some(files)
+}
+
+/// Whether a change of `paths` may change what the window shows.
+fn Desk.matters(desk: Desk, move paths: Vec<str>) -> bool needs { std.sys.Process, Shell } {
+    let .Some(files) = affected_files(desk, move paths) else { return true }
+    if files.is_empty() { return false }
+    !desk.git || files.any({ file => ignore_rules(file) }) || !(ignores_all(desk.root, files) ?? false)
+}
+
+/// Git still reads a .gitignore that ignores itself.
+priv fn ignore_rules(path: str) -> bool { path == ".gitignore" || path.ends_with("/.gitignore") }
+
+/// Whether a change of `paths` may change what the window shows, knowing what Git ignored when it
+/// was last read.
+priv fn matters_with(desk: Desk, known: Paths, move paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, Shell } {
+    let .Some(files) = affected_files(desk, move paths) else { return true }
+    if files.is_empty() { return false }
+    if !desk.git { return true }
+    let folders: [str] = known.folders.view_of()
+    let ignored_files: [str] = known.files.view_of()
+    // A build writes any number of files into one of these, without a change to the list.
+    files.retain { file => !under_known_folder(folders, file) }
+    if files.is_empty() { return false }
+    if files.any({ file => ignore_rules(file) }) { return true }
+    // The others are shown, so one that came or went does matter.
+    let came_or_went = files.any { file =>
+        let is_known = sorted_has(ignored_files, file) || sorted_has(folders, file)
+        let exists = match (try std.sys.Fs.stat(std.path.join(desk.root, file))) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        is_known != exists
+    }
+    came_or_went || !(ignores_all(desk.root, files) ?? false)
+}
+
+/// Whether `file` is inside one of the sorted ignored `folders`.
+priv fn under_known_folder(folders: [str], file: str) -> bool {
+    let found = false
+    let at: u64 = 0
+    while at < file.len {
+        let end = std.bytes.find_byte(file, at, file.len, '/')
+        if end == file.len { break }
+        if sorted_has(folders, file[..end]) {
+            found = true
+            break
+        }
+        at = end + 1
+    }
+    found
+}
+
+/// Whether `path` is one of `all`, which is sorted.
+priv fn sorted_has(all: [str], path: str) -> bool {
+    let low: u64 = 0
+    let high = all.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        match all[mid].cmp(path) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+/// Where `path` is in the folder `dir`, if it is.
+priv fn within(path: str, dir: str) -> Option<str> {
+    if path.len < dir.len || !path.starts_with(dir) { return .None }
+    if path.len == dir.len { return .Some("") }
+    if dir.ends_with("/") { return .Some(path[dir.len..].clone()) }
+    if path.byte(dir.len) == '/' { .Some(path[dir.len + 1..].clone()) } else { .None }
+}
+
+/// Whether the file at `path` in Git's own folder says what is checked out, staged or committed.
+fn state_of_git(path: str) -> bool {
+    if path.ends_with(".lock") || path.starts_with("logs/") || path.contains("/logs/") { return false }
+    // Refs of a linked worktree, or of a submodule, are further down.
+    if path == "refs" || path.starts_with("refs/") || path.ends_with("/refs") || path.contains("/refs/") {
+        return true
+    }
+    // What it is in the middle of.
+    (folder_name(path) is "HEAD" | "index" | "packed-refs" | "config" | "exclude"
+        | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "rebase-merge" | "rebase-apply")
+}
+
+fn Desk.read<D: Diffed + std.Portable + std.Storable>(desk: Desk) -> Answer<D> needs { Machine, std.tasks.Tasks } {
+    try { .Fresh { fresh: desk.fresh()? } } catch { Fault { text } => .Failed { why: text } }
+}
+
+fn Desk.fresh<D: Diffed + std.Portable + std.Storable>(desk: Desk) -> Fresh<D> needs { Machine, std.tasks.Tasks } fails { Fault } {
+    let root = desk.root
+    // Each waits for a Git of its own.
+    let read = all {
+        list(root, desk.git)?,
+        snapshot(root, .Stages)?,
+        if desk.git { log(root, COMMITS)? } else { Vec.new<Commit>() },
+    }
+    let (listing, snapshot, log) = move read
+    // A folder can join a different working tree while open. A foreign
+    // answer would be dropped as stale, leaving the window waiting forever.
+    if snapshot.root != root {
+        fail Fault { text: "The project root changed. Please reopen the folder." }
+    }
+    Diffed.arrange<D>(mut snapshot.changes)
+    let diffs = std.tasks.par_map(snapshot.changes) { c => Diffed.of_change<D>(c) }
+    Fresh { snapshot, diffs, listing, log }
+}
+
+/// Tells `asks` what changes in the folder until `ended`.
+fn Desk.watch(desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag, dedicated: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    try { desk.watch_until(asks, ended, dedicated)? } catch {
+        // Without it, the files are still read again on request.
+        std.sys.IoError { .. } => { let _ = asks.send(.Watching { works: false }) }
+    }
+}
+
+/// The event stream can spell the directory differently than Git or the user.
+struct WatchedRoot {
+    path: str
+    canonical: str = ""
+    id: Option<u32> = .None
+}
+
+priv fn WatchedRoot.attach(mut root: WatchedRoot, mut w: watch.Watch) -> bool needs { std.sys.Fs, std.os.Libc } {
+    root.id = w.attach(root.path)
+    if root.id is .None { return false }
+    // Match watch.DarwinWatch, including normalization and on-disk case.
+    root.canonical = if std.os.target() is .MacOs {
+        std.sys.pal_watch_darwin_canonical(root.path) ?? root.path.clone()
+    } else { std.sys.Fs.resolve(root.path) ?? root.path.clone() }
+    true
+}
+
+priv fn watched_path(roots: Vec<WatchedRoot>, move path: str) -> str {
+    for root in roots {
+        if root.id is .None || root.path == root.canonical { continue }
+        if within(path, root.canonical) is .Some(rel) {
+            if rel.is_empty() { return root.path.clone() }
+            return std.path.join(root.path, rel)
+        }
+    }
+    path
+}
+
+priv fn Desk.watch_until(
+    desk: Desk, asks: std.sync.Sink<Ask>, ended: std.sync.WaitFlag, dedicated: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let w = watch.Watch.open(watch.Config { ignore: [], coalesce_ms: 0, gitignore: false })?
+    defer watch.Watch.close(move w)
+    let roots: Vec<WatchedRoot> = [WatchedRoot { path: desk.root.clone() }]
+    for dir in desk.git_dirs {
+        if within(dir, desk.root) is .None { roots.push(WatchedRoot { path: dir.clone() }) }
+    }
+    for root in mut roots { let _ = root.attach(mut w) }
+    let works = roots[0].id is .Some(_)
+    if !(asks.send(.Watching { works }) is .Ok(_)) || !works { return }
+    let (events, lost): (Vec<watch.Event>, Vec<watch.Overflow>) = ([], [])
+    let delay = 200_000_000u64
+    let retry_at = if roots.any({ r => r.id is .None }) { std.sys.Clock.now() + delay } else { 0u64 }
+    while !ended.is_set() {
+        // With no stream left there is no descriptor that can wake us.
+        let park = !dedicated || w.count() == 0
+        if park && ended.wait_timeout(LOOK_MS * 1_000_000) { return }
+        if w.count() > 0 { let _ = w.next_batch(mut events, if park { 0 } else { LOOK_MS })? }
+        if ended.is_set() { return }
+
+        // FSEvents retires the stream when the directory itself moves.
+        // On ordinary overflow attach is idempotent and keeps its root ID.
+        let rescan = w.take_overflow(mut lost) > 0
+        if rescan {
+            for root in mut roots {
+                if lost.any({ o => root.id == .Some(o.root_id) }) { root.id = .None }
+            }
+            lost.clear()
+            delay = 200_000_000
+        }
+        // Reattach missing roots with backoff. Healthy roots need no polling.
+        if rescan || (retry_at > 0 && std.sys.Clock.now() >= retry_at) {
+            let missing = false
+            for root in mut roots {
+                if root.id is .Some(_) { continue }
+                if root.attach(mut w) { rescan = true } else { missing = true }
+            }
+            retry_at = if missing { std.sys.Clock.now() + delay } else { 0u64 }
+            delay = std.num.min(delay * 2, 5_000_000_000)
+        }
+        if rescan {
+            events.clear()
+            if !(asks.send(.Touched { paths: [] }) is .Ok(_)) { return }
+        }
+        if events.is_empty() { continue }
+        let paths: Vec<str> = Vec.with_capacity(events.len())
+        for e in mut events { paths.push(watched_path(roots, std.mem.take(mut e.path))) }
+        events.clear()
+        if !(asks.send(.Touched { paths }) is .Ok(_)) { return }
+    }
+}

@@ -1,0 +1,190 @@
+/// Going from change to change in a single file, and where its marks are.
+namespace diffview.tests
+
+priv fn walk_lines(from: u32, to: u32) -> str {
+    let out = ""
+    for i in from..to + 1 { out.push("line $i\n") }
+    out
+}
+
+priv fn walk_file(path: str, old: str, new: str) -> diffs.FileDiff {
+    diffs.diff(.Some(path.clone()), .Some(path.clone()), old.clone(), new.clone())
+}
+
+priv fn walk_new(line: u32) -> diffs.LineRef { diffs.LineRef { side: .New, line } }
+priv fn walk_old(line: u32) -> diffs.LineRef { diffs.LineRef { side: .Old, line } }
+
+priv fn walk_diff(files: [diffs.FileDiff], split: bool, w: f32, h: f32) -> diffview.Diff {
+    let keys = [f.path().to_owned() for f in files]
+    let d = diffview.Diff {}
+    d.rows.split = split
+    d.show(files, move keys)
+    d.fit(files, w, h)
+    d
+}
+
+test "change rows map blocks through hunks, split and folds" {
+    let old = walk_lines(1, 40)
+    let new = "${walk_lines(1, 4)}four\n${walk_lines(6, 29)}thirty\n${walk_lines(31, 40)}"
+    let files = [walk_file("a.txt", old, new)]
+    let d = walk_diff(files, false, 640.0, 400.0)
+    let rows = d.change_rows(files)
+    assert rows.len() == 2 && rows[0] < rows[1]
+    assert d.row_line(0, rows[0]) == .Some(walk_old(5))
+    assert d.row_line(0, rows[1]) == .Some(walk_old(30))
+    assert d.row_of_line(0, walk_old(5)) == .Some(rows[0])
+    assert d.row_of_line(0, walk_new(5)) == .Some(rows[0] + 1)
+    assert d.block_row(files, 0, 0) == .Some(rows[0])
+    assert d.block_row(files, 0, 1) == .Some(rows[1])
+    assert d.block_row(files, 0, 2) is .None
+    // Split rows pair the removed and added line, so later changes start higher.
+    let split = walk_diff(files, true, 640.0, 400.0)
+    let paired = split.change_rows(files)
+    assert paired.len() == 2 && paired[1] < rows[1]
+    assert split.row_line(0, paired[0]) == .Some(walk_new(5))
+    assert split.row_line(0, paired[1]) == .Some(walk_new(30))
+    assert split.go_to_change(files, 1)
+    assert split.change_at(paired) == .Some(1)
+    assert split.step_in_changes(files, false)
+    assert split.change_at(paired) == .Some(0)
+    // Opening the folds moves later changes down; collapsing hides all their rows.
+    for g in 0..files[0].gaps() { d.rows.open(files, 0, g, .All) }
+    let open = d.change_rows(files)
+    assert open.len() == 2 && open[1] > rows[1]
+    assert d.row_line(0, open[1]) == .Some(walk_old(30))
+    d.rows.set_collapsed(files, 0, true)
+    assert d.change_rows(files).is_empty()
+    assert d.change_at(d.change_rows(files)) == .None
+    assert !d.go_to_change(files, 0)
+    assert d.change_marks(files, 400.0).is_empty()
+}
+
+test "deleted and added files keep their old and new lines" {
+    let gone = diffs.diff(.Some("gone.txt"), .None, walk_lines(1, 6), "")
+    let files = [gone]
+    let d = walk_diff(files, true, 800.0, 300.0)
+    assert !d.rows.is_split(0)
+    let rows = d.change_rows(files)
+    assert rows.len() == 1
+    assert d.row_line(0, rows[0]) == .Some(walk_old(1))
+    assert d.row_of_line(0, walk_old(6)) is .Some(_)
+    assert d.row_of_line(0, walk_new(1)) is .None
+    assert d.block_row(files, 0, 0) == .Some(rows[0])
+    assert d.go_to_change(files, 0)
+    assert d.change_at(rows) == .Some(0)
+    assert !d.step_in_changes(files, true) && !d.step_in_changes(files, false)
+    let marks = d.change_marks(files, 300.0)
+    assert marks.len() == 1 && marks[0].block.old == 0 && marks[0].block.old_to == 6
+    assert marks[0].color == kit.DELETED
+    let added = [diffs.diff(.None, .Some("new.txt"), "", walk_lines(1, 3))]
+    let by = walk_diff(added, true, 800.0, 300.0)
+    let arows = by.change_rows(added)
+    assert arows.len() == 1 && by.row_line(0, arows[0]) == .Some(walk_new(1))
+    assert by.row_of_line(0, walk_old(1)) is .None
+    let amarks = by.change_marks(added, 300.0)
+    assert amarks.len() == 1 && amarks[0].color == kit.ADDED && amarks[0].block.new_to == 3
+    assert amarks[0].block.old_to == 0
+}
+
+test "changes step both ways with three lines of context in sight" {
+    let old = walk_lines(1, 140)
+    let new = "${walk_lines(1, 9)}ten\n${walk_lines(11, 59)}sixty\n${walk_lines(61, 99)}hundred\n${walk_lines(101, 140)}"
+    let files = [walk_file("long.txt", old, new)]
+    let d = walk_diff(files, false, 640.0, 220.0)
+    let rows = d.change_rows(files)
+    assert rows.len() == 3
+    assert d.row_line(0, rows[0]) == .Some(walk_old(10))
+    assert d.row_line(0, rows[1]) == .Some(walk_old(60))
+    assert d.row_line(0, rows[2]) == .Some(walk_old(100))
+    d.scroll_to(files, 0.0)
+    assert d.step_in_changes(files, true)
+    assert d.change_at(rows) == .Some(0)
+    assert d.step_in_changes(files, true)
+    assert d.change_at(rows) == .Some(1)
+    let before = d.rows.find(0, walk_new(57)) ?? diffs.Spot { file: 0, band: 0 }
+    let change = d.rows.find(0, walk_old(60)) ?? diffs.Spot { file: 0, band: 0 }
+    let (y57, y60) = (d.rows.y(before) - d.scroll.y.to_f64(), d.rows.y(change) - d.scroll.y.to_f64())
+    let line_h = d.rows.heights.line.to_f64()
+    assert y57 >= 44.0 - 0.01 && y57 < 220.0
+    assert (y60 - y57 - 3.0 * line_h).abs() < 0.01 && y60 < 220.0
+    assert d.step_in_changes(files, true)
+    assert d.change_at(rows) == .Some(2)
+    assert !d.step_in_changes(files, true)
+    assert d.change_at(rows) == .Some(2)
+    assert d.step_in_changes(files, false)
+    assert d.change_at(rows) == .Some(1)
+    assert d.step_in_changes(files, false)
+    assert d.change_at(rows) == .Some(0)
+    assert !d.step_in_changes(files, false)
+    assert d.change_at(rows) == .Some(0)
+    // Scrolled into a long unchanged gap, with no change in sight, the last above counts.
+    d.rows.open(files, 0, 1, .All)
+    let opened = d.change_rows(files)
+    let middle = d.rows.find(0, walk_new(30)) ?? diffs.Spot { file: 0, band: 0 }
+    d.scroll_to(files, (d.rows.y(middle) - 54.0).to_f32())
+    assert d.change_at(opened) == .Some(0)
+}
+
+test "change marks follow the lane geometry and clickable range" {
+    let old = walk_lines(1, 40)
+    let new = "${walk_lines(1, 4)}four\n${walk_lines(6, 29)}thirty\n${walk_lines(31, 40)}"
+    let files = [walk_file("a.txt", old, new)]
+    let d = walk_diff(files, false, 640.0, 400.0)
+    let rows = d.change_rows(files)
+    let height = 200.0f32
+    let walk = diffview.Walk {}
+    walk.fit(d, files, height)
+    assert walk.rows == rows
+    let marks = walk.marks
+    assert marks.len() == 2
+    let blocks = files[0].blocks()
+    let count = d.row_count()
+    let line_h = d.rows.heights.line
+    let whole = std.num.max(diffview.HEADER_H + count.to_f32() * line_h, height)
+    for i in 0..2u64 {
+        let m = marks[i]
+        let b = blocks[i]
+        assert m.index == i.to_u32() && m.row == rows[i] && m.block == b && m.color == kit.MODIFIED
+        let lines = std.num.max(b.old_to - b.old, b.new_to - b.new)
+        let y0 = (diffview.HEADER_H + (m.row.to_f32() - 1.0) * line_h) / whole * height
+        let y1 = (diffview.HEADER_H + ((m.row + lines).to_f32() - 1.0) * line_h) / whole * height
+        let h = std.num.max(y1 - y0, 3.0)
+        let top = std.num.min(y0, height - h)
+        assert (m.y - top).abs() < 0.001 && (m.h - h).abs() < 0.001
+        assert m.holds(m.y + 0.1) && !m.holds(m.y - 0.1) && !m.holds(m.y + m.h)
+    }
+    assert diffview.mark_at(marks, marks[0].y + 0.5) == .Some(0)
+    assert diffview.mark_at(marks, marks[1].y + 0.5) == .Some(1)
+    assert diffview.mark_at(marks, height + 1.0) == .None
+    assert diffview.mark_at(marks, -1.0) == .None
+    assert d.change_marks(files, 0.0).is_empty()
+    assert d.change_marks(files, height, 3).is_empty()
+}
+
+test "walking an empty, unchanged or binary diff does nothing" {
+    let none: Vec<diffs.FileDiff> = []
+    let keys: Vec<str> = []
+    let d = diffview.Diff {}
+    d.show(none, move keys)
+    d.fit(none, 640.0, 300.0)
+    assert d.row_count() == 0
+    assert d.change_rows(none).is_empty()
+    assert d.change_at(d.change_rows(none)) == .None
+    assert !d.go_to_change(none, 0)
+    assert !d.step_in_changes(none, true) && !d.step_in_changes(none, false)
+    assert d.change_marks(none, 300.0).is_empty()
+    assert d.row_line(0, 0) is .None
+    assert d.block_row(none, 0, 0) is .None
+    assert d.row_of_line(0, walk_new(1)) is .None
+    let same = [diffs.diff(.Some("same.txt"), .Some("same.txt"), "a\n", "a\n")]
+    let s = walk_diff(same, false, 640.0, 300.0)
+    assert s.change_rows(same).is_empty()
+    assert s.change_at(s.change_rows(same)) == .None
+    assert !s.go_to_change(same, 0) && !s.step_in_changes(same, true)
+    assert s.change_marks(same, 300.0).is_empty()
+    let binary = [diffs.without_lines(.Some("b.bin"), .Some("b.bin"))]
+    let b = walk_diff(binary, false, 640.0, 300.0)
+    assert b.change_rows(binary).is_empty()
+    assert b.change_marks(binary, 300.0).is_empty()
+    assert b.change_rows(binary, 4).is_empty()
+}

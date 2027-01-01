@@ -1,0 +1,95 @@
+/// What is asked of macOS to turn text into shapes. Nothing here touches a window, so any thread may use it.
+namespace vector
+
+@repr(C)
+@derive(Copy)
+struct Range { from: i64, count: i64 }
+
+@repr(C)
+@derive(Copy)
+struct Spot { x: f64, y: f64 }
+
+@repr(C)
+@derive(Copy)
+struct Frame4 { x: f64, y: f64, w: f64, h: f64 }
+
+/// One step of a path, as CoreGraphics hands it over.
+@repr(C)
+@derive(Copy)
+struct PathElement { kind: i32, points: std.ffi.Ptr<Spot> }
+
+/// How many steps one call collects.
+const MOST_ELEMENTS: u64 = 512
+
+/// Collects the steps of a path, as many as it has room for from `skip` on.
+@repr(C)
+struct Collector { skip: u32, seen: u32, kept: u32, kinds: [u32; 512], spots: [Spot; 1536] }
+
+/// CoreText and what it takes to speak with it. Whoever draws text needs this, and `main` provides it.
+pub shareable extern service CoreText {
+    fn release(object: u64) = "CFRelease";
+    fn symbol(library: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn pool() -> u64 = "objc_autoreleasePoolPush";
+    fn drain(pool: u64) = "objc_autoreleasePoolPop";
+    fn string(allocator: u64, bytes: [u8], encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    fn number(allocator: u64, kind: i64, mut value: f64) -> u64 = "CFNumberCreate";
+    fn dictionary(allocator: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, of_keys: u64, of_values: u64) -> u64 = "CFDictionaryCreate";
+    fn look_up(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    fn set(allocator: u64, @ptr values: [u64], count: i64, callbacks: u64) -> u64 = "CFSetCreate";
+    fn count(array: u64) -> i64 = "CFArrayGetCount";
+    fn at(array: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    fn styled(allocator: u64, text: u64, attributes: u64) -> u64 = "CFAttributedStringCreate";
+
+    fn system_font(kind: u32, size: f64, language: u64) -> u64 = "CTFontCreateUIFontForLanguage";
+    fn font_named(name: u64, size: f64, matrix: u64) -> u64 = "CTFontCreateWithName";
+    fn font_of(descriptor: u64, size: f64, matrix: u64) -> u64 = "CTFontCreateWithFontDescriptor";
+    fn font_like(font: u64, size: f64, matrix: u64, descriptor: u64) -> u64 = "CTFontCreateCopyWithAttributes";
+    fn font_with_traits(font: u64, size: f64, matrix: u64, value: u32, mask: u32) -> u64 = "CTFontCreateCopyWithSymbolicTraits";
+    fn descriptor(attributes: u64) -> u64 = "CTFontDescriptorCreateWithAttributes";
+    fn matching(descriptor: u64, mandatory: u64) -> u64 = "CTFontDescriptorCreateMatchingFontDescriptor";
+    fn traits(font: u64) -> u32 = "CTFontGetSymbolicTraits";
+    fn ascent(font: u64) -> f64 = "CTFontGetAscent";
+    fn descent(font: u64) -> f64 = "CTFontGetDescent";
+    fn leading(font: u64) -> f64 = "CTFontGetLeading";
+    fn outline(font: u64, glyph: u16, matrix: u64) -> u64 = "CTFontCreatePathForGlyph";
+    fn frames(font: u64, orientation: u32, @ptr glyphs: [u16], @ptr mut each: [Frame4], count: i64) -> Frame4 = "CTFontGetBoundingRectsForGlyphs";
+    fn paint_glyphs(font: u64, @ptr glyphs: [u16], @ptr places: [Spot], count: u64, context: u64) = "CTFontDrawGlyphs";
+
+    fn line(text: u64) -> u64 = "CTLineCreateWithAttributedString";
+    fn width(line: u64, mut ascent: f64, mut descent: f64, mut leading: f64) -> f64 = "CTLineGetTypographicBounds";
+    fn runs(line: u64) -> u64 = "CTLineGetGlyphRuns";
+    fn glyph_count(run: u64) -> i64 = "CTRunGetGlyphCount";
+    fn glyphs(run: u64, move range: Range, @ptr mut out: [u16]) = "CTRunGetGlyphs";
+    fn places(run: u64, move range: Range, @ptr mut out: [Spot]) = "CTRunGetPositions";
+    fn attributes(run: u64) -> u64 = "CTRunGetAttributes";
+
+    fn each_element(path: u64, mut into: Collector, with: std.ffi.CFn<fn(mut Collector, PathElement) -> ()>) = "CGPathApply";
+    @c_symbol("beak_vector_collect")
+    fn collector() -> std.ffi.CFn<fn(mut Collector, PathElement) -> ()>;
+
+    fn color_space(name: u64) -> u64 = "CGColorSpaceCreateWithName";
+    fn bitmap(data: u64, w: u64, h: u64, bits: u64, stride: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate";
+    fn scale(context: u64, x: f64, y: f64) = "CGContextScaleCTM";
+    fn picture(context: u64) -> u64 = "CGBitmapContextCreateImage";
+    fn provider(picture: u64) -> u64 = "CGImageGetDataProvider";
+    fn stride(picture: u64) -> u64 = "CGImageGetBytesPerRow";
+    fn data(provider: u64) -> u64 = "CGDataProviderCopyData";
+    fn data_size(data: u64) -> i64 = "CFDataGetLength";
+    fn copy_data(data: u64, move range: Range, @ptr mut out: [u8]) = "CFDataGetBytes";
+}
+
+/// Called by CoreGraphics for every step of a path.
+@c_fn("beak_vector_collect")
+pub fn collect_element(mut into: Collector, e: PathElement) {
+    let i = into.seen
+    into.seen += 1
+    if i < into.skip || into.kept.to_u64() >= MOST_ELEMENTS { return }
+    let to = into.kept.to_u64()
+    into.kept += 1
+    into.kinds[to] = e.kind.to_u32()
+    let n: u64 = match e.kind { 0 | 1 => 1, 2 => 2, 3 => 3, _ => 0 }
+    provide { std.Unsafe } {
+        for k in 0..n { into.spots[to * 3 + k] = e.points.read_at(k) }
+    }
+}
+

@@ -1,0 +1,210 @@
+/// Conflict edits through the window, with undo, save, split copies and the sidebar.
+namespace beak
+
+priv fn conflict_key(key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns }
+}
+
+test "a conflict action can be undone, redone and saved from the window" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("undo-window-conflict", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> side\nend\n"
+        std.sys.Fs.write_atomic("$root/a", text)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted)]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Conflicted, old: "", new: text.clone(), sides: .Some((true, true)) }
+        ]
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        let side = s.pane.id
+        assert s.pane.open[0].text() == text && s.pane.open[0].conflict.all.len() == 1
+
+        s.on(.Press { what: .Resolve { how: .Choose { keep: .Both } } }, mut tx)
+        let resolved = "top\nour\ntheir\nend\n"
+        assert s.pane.open[0].text() == resolved
+        assert (s.edits.draft("a") ?? "") == resolved && s.edits.is_unsaved("a")
+        assert s.is_dirty(s.pane.open[0])
+        assert !s.pane.open[0].conflict.markers && s.pane.open[0].conflict.all.is_empty()
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 1) }, mut tx)
+        assert s.pane.open[0].text() == text
+        assert s.edits.draft("a") is .None && !s.edits.is_unsaved("a")
+        assert s.pane.open[0].conflict.markers && s.pane.open[0].conflict.all.len() == 1
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == text
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, 2) }, mut tx)
+        assert s.pane.open[0].text() == resolved
+        assert (s.edits.draft("a") ?? "") == resolved && !s.pane.open[0].conflict.markers
+
+        s.on(.Run { what: .Save }, mut tx)
+        assert s.edits.ask is .None && !s.edits.is_unsaved("a")
+        assert (s.edits.disk("a") ?? "") == resolved
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == resolved
+
+        // Undo after saving brings the markers back unsaved; redo makes it clean again.
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 3) }, mut tx)
+        assert s.pane.open[0].text() == text
+        assert (s.edits.draft("a") ?? "") == text
+        assert (s.edits.disk("a") ?? "") == resolved
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == resolved
+        assert s.pane.open[0].conflict.all.len() == 1
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, 4) }, mut tx)
+        assert s.pane.open[0].text() == resolved
+        assert s.edits.draft("a") is .None && !s.edits.is_unsaved("a")
+        assert (s.edits.disk("a") ?? "") == resolved
+        assert !s.pane.open[0].conflict.markers
+    }
+}
+
+test "undo and save stay with the conflict tab while another open tab keeps its draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("undo-local-undo", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> side\nend\n"
+        std.sys.Fs.write_atomic("$root/a", text)?
+        std.sys.Fs.write_atomic("$root/b", "beta\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted), ("b", .Modified)]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Conflicted, old: "", new: text.clone(), sides: .Some((true, true)) }
+            repo.Change { path: "b", status: .Modified, old: "beta\n", new: "beta\n" }
+        ]
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        s.on(.Run { what: .SplitEditor }, mut tx)
+        assert s.beside.len() == 1 && s.beside[0].find("a") is .Some(_)
+        let side = s.pane.id
+        s.open("b", .None, true, mut tx)
+        s.on(.Text {
+            side
+            e: ui.InputEvent { kind: .Text { text: "changed " }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+        }, mut tx)
+        assert s.pane.open[s.pane.active].text() == "changed beta\n"
+        assert (s.edits.draft("b") ?? "") == "changed beta\n"
+
+        let ai = s.pane.find("a") ?? 0
+        let bi = s.pane.find("b") ?? 0
+        s.activate(ai)
+        s.on(.Press { what: .Resolve { how: .Choose { keep: .Ours } } }, mut tx)
+        let resolved = "top\nour\nend\n"
+        assert s.pane.open[ai].text() == resolved && s.beside[0].open[0].text() == resolved
+        assert (s.edits.draft("a") ?? "") == resolved
+        assert s.edits.unsaved() == ["a", "b"]
+        assert s.pane.open[bi].text() == "changed beta\n" && s.is_dirty(s.pane.open[bi])
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 2) }, mut tx)
+        assert s.pane.open[ai].text() == text && s.beside[0].open[0].text() == text
+        assert s.edits.draft("a") is .None && s.edits.unsaved() == ["b"]
+        assert s.pane.open[bi].text() == "changed beta\n"
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, 3) }, mut tx)
+        assert s.pane.open[ai].text() == resolved && s.beside[0].open[0].text() == resolved
+        assert s.edits.unsaved() == ["a", "b"]
+
+        s.on(.Run { what: .Save }, mut tx)
+        assert s.edits.unsaved() == ["b"]
+        assert (s.edits.disk("a") ?? "") == resolved && (s.edits.disk("b") ?? "") == "beta\n"
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == resolved
+        assert (std.sys.Fs.read_text("$root/b") ?? "") == "beta\n"
+        assert !s.is_dirty(s.pane.open[ai]) && s.is_dirty(s.pane.open[bi])
+
+        // Undoing the other tab's typing touches only that tab and its draft.
+        s.activate(bi)
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 4) }, mut tx)
+        assert s.pane.open[bi].text() == "beta\n" && s.edits.unsaved().is_empty()
+        assert s.edits.draft("b") is .None && (s.edits.disk("b") ?? "") == "beta\n"
+        assert s.pane.open[ai].text() == resolved && s.beside[0].open[0].text() == resolved
+        assert (s.edits.disk("a") ?? "") == resolved
+    }
+}
+
+test "the sidebar diff follows conflict edits and undo before save" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("undo-sidebar-diff", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> side\nend\n"
+        std.sys.Fs.write_atomic("$root/a", text)?
+        std.sys.Fs.write_atomic("$root/b", "beta\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.statuses = [("a", .Conflicted), ("b", .Modified)]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Conflicted, old: "top\n", new: text.clone(), sides: .Some((true, true)) }
+            repo.Change { path: "b", status: .Modified, old: "beta\n", new: "beta\n" }
+        ]
+        s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+        s.list_changes()
+        s.show(.Changes, mut tx)
+        s.open_all(mut tx)
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        let side = s.pane.id
+
+        s.on(.Press { what: .Resolve { how: .Choose { keep: .Theirs } } }, mut tx)
+        let resolved = "top\ntheir\nend\n"
+        s.fill_diff()
+        assert s.changes.files[0].new.text == resolved
+        assert s.changes.files[1].new.text == "beta\n"
+        assert s.edits.unsaved() == ["a"]
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 1) }, mut tx)
+        s.fill_diff()
+        assert s.changes.files[0].new.text == text
+        assert s.edits.unsaved().is_empty()
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, 2) }, mut tx)
+        s.fill_diff()
+        assert s.changes.files[0].new.text == resolved
+        assert s.edits.unsaved() == ["a"]
+
+        s.on(.Run { what: .Save }, mut tx)
+        assert s.edits.unsaved().is_empty() && !s.is_dirty(s.pane.open[s.pane.active])
+        assert (s.edits.disk("a") ?? "") == resolved
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == resolved
+        assert (std.sys.Fs.read_text("$root/b") ?? "") == "beta\n"
+    }
+}
+
+test "undoing a conflict edit after an outside write shows the file on disk now" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("undo-outside-write", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> side\nend\n"
+        std.sys.Fs.write_atomic("$root/a", text)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted)]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Conflicted, old: "", new: text.clone(), sides: .Some((true, true)) }
+        ]
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        let side = s.pane.id
+        s.on(.Press { what: .Resolve { how: .Choose { keep: .Ours } } }, mut tx)
+        let resolved = "top\nour\nend\n"
+        assert (s.edits.draft("a") ?? "") == resolved
+
+        let outside = "written elsewhere\n"
+        std.sys.Fs.write_atomic("$root/a", outside)?
+        s.on(.Run { what: .Save }, mut tx)
+        assert s.edits.ask is .Some(.Changed { paths, .. }) && paths == ["a"]
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == outside
+        assert (s.edits.draft("a") ?? "") == resolved && (s.edits.disk("a") ?? "") == text
+        s.answer(.Cancel, mut tx)
+        assert s.edits.ask is .None
+
+        s.on(.Text { side, e: conflict_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 1) }, mut tx)
+        assert s.pane.open[0].text() == outside
+        assert s.edits.draft("a") is .None && !s.edits.is_unsaved("a")
+        assert (s.edits.disk("a") ?? "") == outside
+        assert s.pane.open[0].conflict.all.is_empty() && !s.pane.open[0].conflict.markers
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == outside
+    }
+}

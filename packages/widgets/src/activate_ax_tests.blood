@@ -1,0 +1,188 @@
+namespace widgets.tests
+
+struct AxTreeApp {
+    tree: widgets.Tree
+    heard: u64 = 0
+    last: widgets.Picked = .Nothing
+}
+
+priv fn ax_tree_look(_r: widgets.Row) -> widgets.Look { widgets.Look {} }
+
+priv fn ax_tree_draw(s: AxTreeApp, mut v: ui.View<widgets.TreeEvent>) {
+    s.tree.draw(mut v, "Files", .None, ax_tree_look)
+}
+
+impl ui.App<widgets.TreeEvent> for AxTreeApp {
+    fn draw(s: AxTreeApp, mut v: ui.View<widgets.TreeEvent>) { ax_tree_draw(s, mut v) }
+    fn on(mut s: AxTreeApp, msg: widgets.TreeEvent, mut _cmds: ui.Cmds<widgets.TreeEvent>) {
+        s.heard += 1
+        let out = s.tree.handle(msg.clone())
+        if out != .Nothing { s.last = out }
+    }
+}
+
+priv fn ax_tree_row(i: u64) -> ui.Id { ui.key("rows").index(i) }
+
+priv fn ax_tree_scene(app: AxTreeApp) -> ui.Scene<widgets.TreeEvent> {
+    let scene = ui.Scene.open<widgets.TreeEvent>(256u64, 240.0, 48.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_tree_draw)
+    scene
+}
+
+priv fn ax_tree_send(mut scene: ui.Scene<widgets.TreeEvent>, mut app: AxTreeApp, ev: ui.Input) {
+    scene.input(mut app, ev)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_tree_draw)
+}
+
+priv fn ax_wheel(x: f32, y: f32, dy: f32) -> ui.Input {
+    ui.Input.Wheel {
+        x, y, dy
+        dx: 0.0
+        phase: ui.ScrollPhase.None
+        momentum_phase: ui.ScrollPhase.None
+        precise: false
+    }
+}
+
+test "tree rows activate with AXPress only while visible" {
+    let tree = widgets.Tree.new(["a/one.rs", "a/two.rs", "root.txt"])
+    tree.set_open("a", true)
+    tree.fit(240.0, 48.0)
+    assert tree.len() == 4
+    let app = AxTreeApp { tree }
+    let scene = ax_tree_scene(app)
+    assert scene.a11y.node(ax_tree_row(0)) is .Some(_)
+    assert scene.a11y.node(ax_tree_row(1)) is .Some(_)
+    assert scene.a11y.node(ax_tree_row(2)) is .None
+    assert scene.a11y.node(ax_tree_row(3)) is .None
+
+    // A row outside the viewport has no route to press.
+    ax_tree_send(mut scene, mut app, ui.Input.Activate { id: ax_tree_row(2) })
+    assert app.heard == 0
+    assert app.tree.used() is .None
+
+    // A visible row activates once, without pointer hover or keyboard focus.
+    ax_tree_send(mut scene, mut app, ui.Input.Activate { id: ax_tree_row(1) })
+    assert app.heard == 1
+    assert app.last == .Chosen { id: "a/one.rs", stepping: false }
+    assert app.tree.used() is .Some(id) && id == "a/one.rs"
+    assert app.tree.over is .None
+    assert !app.tree.focused
+    assert scene.hovered() == ui.Id.none()
+    assert scene.focused() == ui.Id.none()
+
+    // Tab still does not visit the rows, and the wheel still scrolls the tree.
+    ax_tree_send(mut scene, mut app, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods {} })
+    assert app.heard == 2 && app.tree.focused
+    assert scene.focused() == ui.key("rows")
+    ax_tree_send(mut scene, mut app, ax_wheel(20.0, 20.0, 24.0))
+    assert app.heard == 3
+    assert app.tree.scroll.y == 24.0
+    assert app.tree.used() is .Some(id) && id == "a/one.rs"
+    assert app.tree.over is .None
+    assert scene.a11y.node(ax_tree_row(0)) is .None
+    assert scene.a11y.node(ax_tree_row(2)) is .Some(_)
+
+    // Activation follows the rows now in sight.
+    ax_tree_send(mut scene, mut app, ui.Input.Activate { id: ax_tree_row(0) })
+    assert app.heard == 3
+    assert app.tree.used() is .Some(id) && id == "a/one.rs"
+    ax_tree_send(mut scene, mut app, ui.Input.Activate { id: ax_tree_row(2) })
+    assert app.heard == 4
+    assert app.last == .Chosen { id: "a/two.rs", stepping: false }
+    assert app.tree.used() is .Some(id) && id == "a/two.rs"
+    assert app.tree.scroll.y == 24.0
+}
+
+struct AxListApp {
+    list: widgets.List
+    heard: u64 = 0
+    last: Option<widgets.Pressed> = .None
+}
+
+priv fn activate_list_meta(i: u64) -> widgets.RowMeta {
+    widgets.RowMeta { label: "row $i" }
+}
+
+priv fn activate_list_paint(mut v: ui.View<widgets.ListEvent>, _i: u64, y: f32) {
+    kit.fill(mut v, 0.0, y, 200.0, 24.0, kit.rgb(kit.PANEL))
+}
+
+priv fn activate_list_draw(s: AxListApp, mut v: ui.View<widgets.ListEvent>) {
+    s.list.draw_roles(mut v, "rows", "Rows", activate_list_meta) { mut v, i, y => activate_list_paint(mut v, i, y) }
+}
+
+impl ui.App<widgets.ListEvent> for AxListApp {
+    fn draw(s: AxListApp, mut v: ui.View<widgets.ListEvent>) { activate_list_draw(s, mut v) }
+    fn on(mut s: AxListApp, msg: widgets.ListEvent, mut _cmds: ui.Cmds<widgets.ListEvent>) {
+        s.heard += 1
+        if s.list.handle(msg) is .Some(p) { s.last = .Some(p) }
+    }
+}
+
+priv fn activate_list_row(i: u64) -> ui.Id { ui.key("rows").index(i) }
+
+priv fn activate_list_scene(app: AxListApp) -> ui.Scene<widgets.ListEvent> {
+    let scene = ui.Scene.open<widgets.ListEvent>(256u64, 200.0, 48.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, activate_list_draw)
+    scene
+}
+
+priv fn activate_list_send(mut scene: ui.Scene<widgets.ListEvent>, mut app: AxListApp, ev: ui.Input) {
+    scene.input(mut app, ev)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, activate_list_draw)
+}
+
+test "list rows activate with AXPress only while visible" {
+    let list = widgets.List { len: 6, row_h: 24.0 }
+    list.fit(200.0, 48.0)
+    let app = AxListApp { list }
+    let scene = activate_list_scene(app)
+    assert scene.a11y.node(activate_list_row(0)) is .Some(_)
+    assert scene.a11y.node(activate_list_row(1)) is .Some(_)
+    assert scene.a11y.node(activate_list_row(2)) is .None
+
+    // A row outside the viewport has no route to press.
+    activate_list_send(mut scene, mut app, ui.Input.Activate { id: activate_list_row(2) })
+    assert app.heard == 0
+    assert app.last is .None
+
+    // A visible row reports one plain press, leaving hover and focus alone.
+    activate_list_send(mut scene, mut app, ui.Input.Activate { id: activate_list_row(1) })
+    assert app.heard == 1
+    assert app.last is .Some(p) && p.row == .Some(1) && !p.right && p.clicks == 1 && !p.pointer
+    assert app.list.over is .None
+    assert app.list.scroll.y == 0.0
+    assert scene.hovered() == ui.Id.none()
+    assert scene.focused() == ui.Id.none()
+
+    // Tab still does not visit the rows, and the wheel still scrolls the list.
+    activate_list_send(mut scene, mut app, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods {} })
+    assert app.heard == 1
+    assert scene.focused() == ui.key("rows")
+    activate_list_send(mut scene, mut app, ax_wheel(20.0, 20.0, 24.0))
+    assert app.heard == 2
+    assert app.list.scroll.y == 24.0
+    assert scene.a11y.node(activate_list_row(0)) is .None
+    assert scene.a11y.node(activate_list_row(2)) is .Some(_)
+
+    // Activation follows the rows now in sight.
+    activate_list_send(mut scene, mut app, ui.Input.Activate { id: activate_list_row(0) })
+    assert app.heard == 2
+    activate_list_send(mut scene, mut app, ui.Input.Activate { id: activate_list_row(2) })
+    assert app.heard == 3
+    assert app.last is .Some(p) && p.row == .Some(2) && !p.right && p.clicks == 1
+    assert app.list.scroll.y == 24.0
+
+    // Ordinary pointer press still reports the row under the mouse.
+    activate_list_send(mut scene, mut app, ui.Input.Move { x: 20.0, y: 36.0 })
+    activate_list_send(mut scene, mut app, ui.Input.Down { x: 20.0, y: 36.0 })
+    assert app.last is .Some(p) && p.row == .Some(2) && p.pointer && p.x == 20.0 && p.y == 36.0
+    activate_list_send(mut scene, mut app, ui.Input.Up { x: 20.0, y: 36.0 })
+}

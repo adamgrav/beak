@@ -1,0 +1,179 @@
+/// How the window is divided, and what has to fit where.
+namespace beak
+
+pub const BAR_H: f32 = 40.0
+pub const RAIL_W: f32 = 44.0
+priv const NOTE_H: f32 = 28.0
+/// How narrow a side of a split editor can be.
+pub const LEAST_W: f32 = 160.0
+/// The saved width is independent of the window size and zoom.
+const SIDEBAR_LEAST: f32 = 160.0
+const SIDEBAR_MOST: f32 = 600.0
+const SIDEBAR_DEFAULT: f32 = 300.0
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Sidebar, Split, Commits }
+
+/// Something that is dragged to divide the window otherwise: what it was at first, and where the
+/// mouse took hold of it.
+@derive(Copy)
+pub struct Grip {
+    pub edge: Edge
+    pub was: f32
+    pub from: f32
+    /// The stored width can exceed the grip's starting position at high zoom.
+    pub restore_sidebar: f32
+}
+
+/// Nothing is open and no folder either.
+pub fn Window.is_blank(s: Window) -> bool { !s.edits.has_folder() && s.pane.open.is_empty() && s.beside.is_empty() && !s.is_small() && s.error is .None }
+
+pub fn Window.has_side(s: Window) -> bool { !s.is_blank() && !s.is_small() }
+
+/// Clip the displayed width to the content area. A resize or a change
+/// of zoom must not narrow the stored pane or shift a restored split.
+pub fn Window.sidebar_bounds(s: Window) -> (f32, f32) {
+    // Even the minimum window at double zoom must leave a usable editor.
+    let most = std.num.clamp(s.w - RAIL_W - 96.0, 1.0, SIDEBAR_MOST)
+    let least = std.num.min(SIDEBAR_LEAST, most)
+    (least, most)
+}
+
+/// How wide the sidebar shows, within the room that the window has.
+pub fn Window.sidebar_w(s: Window) -> f32 {
+    let (least, most) = s.sidebar_bounds()
+    std.num.clamp(s.sidebar.round(), least, most)
+}
+
+/// How much of the width stands left of the editor.
+pub fn Window.side_w(s: Window) -> f32 {
+    if !s.has_side() { return 0.0 }
+    let side = if s.sidebar_open { RAIL_W + s.sidebar_w() } else { RAIL_W }
+    std.num.min(side, std.num.max(s.w, 0.0))
+}
+
+/// The room of the editor or the diff.
+pub fn Window.main_size(s: Window) -> (f32, f32) { (std.num.max(s.w - s.side_w(), 0.0), std.num.max(s.h - BAR_H - s.terminals.height(), 0.0)) }
+
+/// The least and most width of the left side of the split editor.
+pub fn Window.split_bounds(s: Window) -> (f32, f32) {
+    let (w, _) = s.main_size()
+    let room = std.num.max(w - 1.0, 0.0)
+    let least = std.num.min(LEAST_W, room / 2.0)
+    let most = std.num.max(room - least, least)
+    (least, most)
+}
+
+/// How wide the left side of the split editor is, with one point for the line between them.
+pub fn Window.left_w(s: Window) -> f32 {
+    let (w, _) = s.main_size()
+    let room = std.num.max(w - 1.0, 0.0)
+    let (least, most) = s.split_bounds()
+    std.num.clamp(room * s.share, least, most).round()
+}
+
+/// The share of the split editor that puts the line between the sides at `x`.
+pub fn Window.split_share(s: Window, x: f32) -> f32 {
+    let (w, _) = s.main_size()
+    let room = std.num.max(w - 1.0, 0.0)
+    if room <= 0.0 { return 0.5 }
+    let (least, most) = s.split_bounds()
+    std.num.clamp(std.num.clamp(x, least, most) / room, 0.0, 1.0)
+}
+
+/// How wide the side in use is, or the other one.
+pub fn Window.pane_w(s: Window, used: bool) -> f32 {
+    let (w, _) = s.main_size()
+    if s.beside.is_empty() { return w }
+    if used == s.right { std.num.max(w - 1.0 - s.left_w(), 0.0) } else { s.left_w() }
+}
+
+/// Takes in the size of the window, and all that changes how much room there is. To be called after
+/// each step.
+pub fn Window.fit(mut s: Window) {
+    s.shelf.begin_layout()
+    let code = s.code
+    s.terminals.fit(std.num.max(s.w - s.side_w(), 0.0), std.num.max(s.h - BAR_H, 0.0), code)
+    let (_, main_h) = s.main_size()
+    let h = std.num.max(s.h - BAR_H, 0.0)
+    s.explorer.fit(std.num.max(s.sidebar_w() - 20.0, 0.0), std.num.max(0.0, h - 2.0 - FILES_BAR_H))
+    s.fit_naming()
+    s.fit_search(h - 2.0)
+    s.fit_source(h - 2.0)
+    s.fit_find()
+    s.fit_blame()
+    s.fit_palette()
+    if s.is_blank() { s.fit_start() }
+    let (here, there) = (s.pane_w(true), s.pane_w(false))
+    let host = s.host
+    let conflict = s.conflict_width(s.pane)
+    let other = if s.beside.is_empty() { 0u64 } else { s.conflict_width(s.beside[0]) }
+    let bar = if conflict > 0 && s.pane.current() is .Some(b) && b.locked is .None { CONFLICT_H } else { 0.0 }
+    let below = bar + match s.pane.current() { .Some(b) => s.blame_h(s.pane, b), .None => 0.0 }
+    let outline = s.outline
+    let finds = s.find.open && !s.marks.hits.is_empty()
+    s.pane.fit(outline, here, main_h - TABS_H - below, code, host, mut s.shelf, finds, conflict)
+    s.fit_peek(if s.pane.outline.shown { here - OUTLINE_W } else { here }, main_h - TABS_H - below)
+    for p in mut s.beside { p.fit(outline, there, main_h - TABS_H, code, host, mut s.shelf, false, other) }
+    s.fit_diff()
+    s.fit_pictures()
+    s.colour()
+}
+
+priv fn Pane.fit(mut p: Pane, outline: bool, w: f32, h: f32, code: kit.Code, host: u64, mut shelf: markdown.Shelf, finds: bool, conflict: u64) {
+    if p.active >= p.open.len() { return }
+    if p.open[p.active].diff is .Some(_) { p.outline.shown = false; return }
+    p.open[p.active].fit_conflicts(conflict > 0, conflict)
+    let taken = p.fit_outline(outline, w, h)
+    p.open[p.active].fit(w - taken, h, code, host, mut shelf, finds)
+}
+
+priv fn Buffer.settle_code(mut b: Buffer) -> bool needs { ui.WindowHost } {
+    b.view.settle(b.edit)
+}
+
+priv fn Buffer.fit(mut b: Buffer, w: f32, h: f32, code: kit.Code, host: u64, mut shelf: markdown.Shelf, finds: bool) {
+    if b.view.grid.ruler.host() != host || b.view.grid.code != code {
+        b.view.grid.ruler.follow(host)
+        b.view.grid.code = code
+        b.page.follow(host)
+    }
+    if b.is_picture() {
+        b.picture = shelf.want(.File { path: b.path.clone() })
+        return
+    }
+    b.compare()
+    if b.is_page() {
+        b.jump = .None
+        b.fit_page(mut shelf, w, if b.locked is .Some(_) { h - NOTE_H } else { h }, finds)
+        return
+    }
+    if b.sight is .Some((from, to)) { b.sight = .None; b.view.reveal_range(b.edit, from, to) }
+    b.view.fit(b.edit, w, if b.locked is .Some(_) { h - NOTE_H } else { h })
+    if std.mem.take(mut b.jump) is .Some(line) {
+        let _ = b.view.scroll.to(0.0, line.to_f32() * code.line_h)
+        b.view.fit(b.edit, w, if b.locked is .Some(_) { h - NOTE_H } else { h })
+    }
+}
+
+/// Measures what is not known yet of what shows. The app's loop calls this after each step.
+pub fn Window.settle_text(mut s: Window) -> bool needs { ui.WindowHost } {
+    let repaint = false
+    let host = s.host
+    for on in [Place.Palette, .Find, .With, .Search, .SearchWith, .Message, .Start, .Name, .Note] {
+        s.with_field(on) { mut f =>
+            if f.page.ruler.host() != host { f.page.ruler.follow(host) }
+            if f.settle() { repaint = true }
+        }
+    }
+    if s.changes.facing is .Some(_) {
+        let wider = s.changes.d.settle()
+        if s.settle_notes() || wider { s.fit_diff(); repaint = true }
+    }
+    if s.pane.active < s.pane.open.len() && s.pane.open[s.pane.active].settle_code() { repaint = true }
+    s.settle_peek()
+    for p in mut s.beside {
+        if p.active < p.open.len() && p.open[p.active].settle_code() { repaint = true }
+    }
+    repaint
+}

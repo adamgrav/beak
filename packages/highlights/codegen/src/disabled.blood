@@ -1,0 +1,46 @@
+/// Takes the languages out that the lexers must never be given.
+///
+/// On some texts these four never return: `asciidoc` and `rst` on a line that starts with a
+/// vertical tab or a form feed, `imba` on `<[----`, `marko` on `<a ==` and a form feed. The
+/// package doesn't offer them, but Markdown can name them in a fence, which the module looks up
+/// in a table of its own. That table's entries lose their language here.
+namespace codegen
+
+/// Where in the memory the table is, and how long it is.
+const TABLE: u64 = 6976
+const TABLE_LEN: u64 = 2698
+/// Names are grouped by length, from 0 to one less than this.
+const LENGTHS: u64 = 19
+
+const DISABLED: [(u8, str); 6] = [
+    (9, "adoc"), (9, "asciidoc"), (80, "imba"), (105, "marko"), (143, "rst"), (143, "restructuredtext"),
+]
+
+/// Fails if the table isn't as expected, so that a new module can't slip through unread.
+pub fn disable(mut m: Module) fails { Unsupported } {
+    let table = table_at(m)?
+    let found: u64 = 0
+    for len in 0..LENGTHS {
+        let from = std.bytes.load_u16_le(m.bytes, table + len * 2).to_u64()
+        let to = std.bytes.load_u16_le(m.bytes, table + len * 2 + 2).to_u64()
+        if to < from || to > TABLE_LEN || (to - from) % (len + 1) != 0 { fail Unsupported { what: "the table of names", at: table } }
+        let at = table + from
+        while at < table + to {
+            let id = m.bytes[at]
+            if DISABLED.any({ d => d.0 == id }) {
+                let name: [u8] = m.bytes.view_of()[at + 1..at + 1 + len]
+                if !DISABLED.any({ d => d.0 == id && std.bytes.eq(d.1, name) }) { fail Unsupported { what: "a new name of a language that hangs", at } }
+                found += 1
+                m.bytes[at] = 0
+            }
+            at += len + 1
+        }
+    }
+    if found != DISABLED.len() { fail Unsupported { what: "$found names of languages that hang", at: table } }
+}
+
+/// Where the table is in the module's file.
+priv fn table_at(m: Module) -> u64 fails { Unsupported } {
+    for d in m.data { if d.at <= TABLE && TABLE + TABLE_LEN <= d.at + d.to - d.from { return d.from + TABLE - d.at } }
+    fail Unsupported { what: "a table of names in pieces", at: 0 }
+}

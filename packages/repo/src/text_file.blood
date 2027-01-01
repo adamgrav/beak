@@ -1,0 +1,134 @@
+/// Reads and saves one file of text.
+namespace repo
+
+@derive(Eq, Show)
+pub struct TextFile {
+    pub text: str
+    /// Why it must not be edited, if so.
+    pub locked: Option<str> = .None
+}
+
+/// The text of the file at `path`.
+pub fn read(path: str) -> TextFile needs { std.sys.Fs } fails { Fault } {
+    let link = io(try std.sys.Fs.stat(path))?.kind is .Symlink
+    let there = io(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)))?
+    if !(there.kind is .File) { fail Fault.new("it is not a regular file") }
+    let .Some(text) = into_text(io(try std.sys.Fs.read(path))?) else { fail Fault.new("it is not UTF-8 text") }
+    let locked: Option<str> = if link {
+        .Some("it is a symbolic link")
+    } else { line_ending_lock(text) }
+    TextFile { text, locked }
+}
+
+@derive(Eq, Show)
+pub enum SaveError {
+    /// The file no longer holds the text it was loaded with, or is gone.
+    Changed
+    Failed { why: Fault }
+}
+
+/// Replaces the contents of the regular file at `path` with `new`, whole or not at all.
+///
+/// With `expected`, fails with [[SaveError.Changed]] unless the file still holds that text. Without it, a
+/// file that is gone is made again. A successful rename updates the baseline even if
+/// the subsequent directory flush returns a warning. Only pre-publication errors fail.
+pub fn save(path: str, expected: Option<str>, new: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError } {
+    try { save_now(path, expected, new)? } catch {
+        SaveError.Changed => fail SaveError.Changed
+        SaveError.Failed { why } => fail SaveError.Failed { why }
+        Fault { text } => fail SaveError.Failed { why: Fault { text } }
+    }
+}
+
+priv fn save_now(path: str, expected: Option<str>, new: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError, Fault } {
+    let before = look(path)?
+    if before is .Some(stat) {
+        if !(stat.kind is .File) { fail Fault.new("not a regular file") }
+        if expected is .Some(text) {
+            if stat.len != text.len { fail SaveError.Changed }
+            let bytes = io(try std.sys.Fs.read_regular_bounded_nofollow(path, text.len))?
+            if !std.bytes.eq(bytes.view_of(), text) { fail SaveError.Changed }
+        }
+    } else if expected is .Some(_) { fail SaveError.Changed }
+
+    let folder = std.path.parent(path) ?? "."
+    let (pid, seed) = std.sys.Fs.temp_seed("beak")
+    for attempt: u64 in 0..64 {
+        // Keep this name short even when the file's own name is at the limit.
+        let temp = std.os.temp_name(folder, "beak", pid, std.u64.wrapping_add(seed, attempt))
+        if before is .Some(_) {
+            // Preserve permissions, access lists and extended attributes.
+            if !copy_new(path, temp)? { continue }
+        } else {
+            let file = try { std.sys.Fs.open(temp, .CreateNew)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => continue
+                e => fail Fault.io(e)
+            }
+            std.sys.Fs.close_quiet(move file)
+        }
+        let installed = false
+        defer { if !installed { let _ = try std.sys.Fs.remove(temp) } }
+        install_text(temp, path, before, new)?
+        installed = true
+        return match (try sync_folder(folder)) {
+            .Ok(_) => .None
+            .Err(e) => .Some("The file was saved, but its folder could not be synced. ${e.text}")
+        }
+    }
+    fail Fault.os(std.os.EEXIST)
+}
+
+/// Write only our own temporary file. Recheck the destination after the potentially slow flush.
+priv fn install_text(
+    temp: str, path: str, before: Option<std.sys.Stat>, new: str,
+) needs { std.sys.Fs, FileCalls } fails { Fault, SaveError } {
+    let file = io(try std.sys.Fs.open(temp, .WriteOnlyNoFollow))?
+    let wrote = try {
+        std.sys.Fs.truncate(file, 0)?
+        std.sys.Fs.write_all(file, new)?
+        sync_file(file)?
+    }
+    let closed = try std.sys.Fs.close(move file)
+    io(move wrote)?
+    io(move closed)?
+    if before is .None {
+        place_new(temp, path)?
+    } else {
+        if look(path)? != before { fail SaveError.Changed }
+        io(try std.sys.Fs.rename(temp, path))?
+    }
+}
+
+/// Blood already uses fsync when F_FULLFSYNC fails with EINVAL or ENOTSUP.
+/// Some network volumes report ENOTTY or Darwin's distinct EOPNOTSUPP instead.
+priv fn sync_file(file: std.os.Fd) needs { std.sys.Fs, FileCalls } fails { std.sys.IoError } {
+    try { std.sys.Fs.sync(file, .Stable)? } catch {
+        e => if !sync_error_unsupported(e.kind) { fail e } else {
+            loop {
+                try {
+                    let _ = FileCalls.fsync(file.borrow().raw_fd())?
+                    break
+                } catch {
+                    std.os.Errno { code } => if code != std.os.EINTR { fail std.sys.io_of(code, "") }
+                }
+            }
+        }
+    }
+}
+
+/// Flush the parent after the rename where the volume supports it.
+priv fn sync_folder(folder: str) needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? } catch {
+        e => if !sync_dir_unsupported(e.kind) { fail Fault.io(e) }
+    }
+}
+
+priv fn sync_error_unsupported(kind: std.sys.IoKind) -> bool {
+    sync_dir_unsupported(kind) || (kind is .Other { code } && code == std.os.ENOTTY)
+}
+
+const DARWIN_EOPNOTSUPP: i32 = 102
+
+priv fn sync_dir_unsupported(kind: std.sys.IoKind) -> bool {
+    kind is .Invalid || (kind is .Other { code } && (std.os.full_sync_unsupported(code) || code == DARWIN_EOPNOTSUPP))
+}

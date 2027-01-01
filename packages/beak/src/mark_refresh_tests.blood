@@ -1,0 +1,117 @@
+/// Regressions for reviewed marks, stale hashes, manual folds and reordered diffs.
+namespace beak
+
+priv fn review_sample_change(path: str, print: u64, new: str = "two\n", staged: bool = false) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, staged: staged, old: "one\n", new: new.clone(), print }
+}
+
+priv fn review_sample_window() -> Window {
+    let s = Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: "fixture", git: true }
+        changes: Changes { tab: .Some(DiffTab.all(.None)) }
+        reviewed: repo.Reviewed {}
+    }
+    s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo" }
+    s
+}
+
+priv fn review_sample_show(mut s: Window, move changes: Vec<repo.Change>) needs { Machine } {
+    s.snapshot.changes = changes.clone()
+    let files: Vec<diffs.FileDiff> = []
+    for c in changes { files.push(diff_of(c, c.new)) }
+    s.changes.read(move files)
+    s.fill_diff()
+}
+
+test "reordered refresh keeps manual folds and drops a stale mark" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let a = review_sample_change("a", 11)
+        let b = review_sample_change("b", 12)
+        let c = review_sample_change("c", 13)
+        let s = review_sample_window()
+        review_sample_show(mut s, [a.clone(), b.clone(), c.clone()])
+        s.toggle_reviewed(0, mut tx)
+        s.toggle_reviewed(2, mut tx)
+        assert s.is_reviewed(0) && s.is_reviewed(2)
+        assert s.changes.d.rows.files[0].collapsed && s.changes.d.rows.files[2].collapsed
+
+        // Opening a marked file and folding an unmarked one by hand both stick.
+        s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+        s.changes.d.rows.set_collapsed(s.changes.files, 1, true)
+        s.fold_reviewed()
+        assert !s.changes.d.rows.files[0].collapsed && s.changes.d.rows.files[1].collapsed
+
+        // A new first file shifts positions; c no longer has the seen contents.
+        let z = review_sample_change("0", 10)
+        let stale = review_sample_change("c", 23, "three\n")
+        review_sample_show(mut s, [z, stale, a, b])
+        assert s.changes.keys[0].path == "0" && s.changes.keys[1].path == "c"
+        assert s.changes.keys[2].path == "a" && s.changes.keys[3].path == "b"
+        assert !s.is_reviewed(0) && !s.changes.d.rows.files[0].collapsed
+        assert !s.is_reviewed(1) && !s.changes.d.rows.files[1].collapsed
+        assert s.is_reviewed(2) && !s.changes.d.rows.files[2].collapsed
+        assert !s.is_reviewed(3) && s.changes.d.rows.files[3].collapsed
+    }
+}
+
+test "review navigation after a refresh follows the reordered list and stale hashes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let a = review_sample_change("a", 1)
+        let b = review_sample_change("b", 2)
+        let c = review_sample_change("c", 3)
+        let d = review_sample_change("d", 4)
+        let f = review_sample_change("f", 5)
+        let s = review_sample_window()
+        review_sample_show(mut s, [a.clone(), b.clone(), c.clone(), d.clone(), f.clone()])
+        s.toggle_reviewed(0, mut tx)
+        s.toggle_reviewed(1, mut tx)
+        s.toggle_reviewed(2, mut tx)
+
+        // Open d by itself, then reorder and change c's contents so its old mark is stale.
+        s.changes.tab = .Some(DiffTab.of(.None, Side { staged: false, path: "d".clone() }))
+        review_sample_show(mut s, [a.clone(), b.clone(), c.clone(), d.clone(), f.clone()])
+        assert s.changes.places == [3]
+        let stale_c = review_sample_change("c", 33, "three\n")
+        review_sample_show(mut s, [a.clone(), f.clone(), d.clone(), stale_c.clone(), b.clone()])
+        assert s.changes.places == [2] && !s.reviewed.has(stale_c.clone())
+
+        // Marking d goes to c at its new place, not f, because c's mark went stale.
+        s.toggle_reviewed(0, mut tx)
+        assert s.reviewed.has(d.clone())
+        assert s.changes.tab == .Some(DiffTab.of(.None, Side { staged: false, path: "c".clone() }))
+        assert s.changes.places == [3] && s.changes.files[0].new.text == "three\n"
+    }
+}
+
+test "reordered staged and unstaged sides keep their own marks and manual folds" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let staged = review_sample_change("a", 41, "two\n", true)
+        let unstaged = review_sample_change("a", 42)
+        let b = review_sample_change("b", 43)
+        let s = review_sample_window()
+        review_sample_show(mut s, [staged.clone(), unstaged.clone(), b.clone()])
+        s.toggle_reviewed(0, mut tx)
+        s.toggle_reviewed(2, mut tx)
+        assert s.is_reviewed(0) && !s.is_reviewed(1) && s.is_reviewed(2)
+
+        // Open staged a by hand, and fold unstaged a by hand.
+        s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+        s.changes.d.rows.set_collapsed(s.changes.files, 1, true)
+        s.fold_reviewed()
+        assert !s.changes.d.rows.files[0].collapsed && s.changes.d.rows.files[1].collapsed
+
+        // The same path moves sides in the list without mixing up their folds or marks.
+        review_sample_show(mut s, [unstaged, staged, b])
+        assert s.changes.keys[0].path == "a" && !s.changes.keys[0].staged
+        assert s.changes.keys[1].path == "a" && s.changes.keys[1].staged
+        assert !s.is_reviewed(0) && s.changes.d.rows.files[0].collapsed
+        assert s.is_reviewed(1) && !s.changes.d.rows.files[1].collapsed
+        assert s.is_reviewed(2) && s.changes.d.rows.files[2].collapsed
+    }
+}

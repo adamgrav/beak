@@ -1,0 +1,75 @@
+/// Draft comparisons and whole copies from stored parts.
+namespace beak
+
+test "draft slices compare and build parts without a whole copy" {
+    let bodies: [str; 4] = ["", "one\ntwo\nthree\n", "élève\r\n短い🌱\r\nlast\r\n", "a\r\nb\nc\r\n"]
+    for disk in bodies {
+        let b = Buffer.new(41, "file", disk, .None, false)
+        b.edit.insert("é")
+        let .Some(w) = writing(.None, b, disk) else { assert false; return }
+        let text = b.text()
+        assert w is .Parts { .. }
+        assert w.same(disk, text)
+        assert w.text(disk) == text
+        assert !w.same(disk, "x${text}")
+        assert !w.same(disk, "${text}x")
+        assert !w.same(disk, std.text.replace(text, "é", "e"))
+        let whole: Writing = .Whole { text: text.clone() }
+        assert whole.same(disk, text) && whole.text(disk) == text
+        assert !whole.same(disk, "${text}x")
+    }
+}
+
+test "loaded compares parts in place and drafts keep whole text" {
+    let bodies: [str; 3] = ["", "one\ntwo\nthree\n", "élève\r\n短い🌱\r\n"]
+    for disk in bodies {
+        let b = Buffer.new(42, "a", disk, .None, false)
+        b.edit.insert("é")
+        let text = b.text()
+        let keep = Edits {}
+        keep.opened("a", disk)
+        keep.typed(b)
+        let other = repo.Change { path: "a", status: .Modified, old: disk.clone(), new: std.text.replace(text, "é", "e") }
+        keep.loaded_if(repo.Snapshot { root: "", git: true, name: "test", changes: [move other] }) { _, _ => true }
+        let kept = keep.drafts()
+        assert keep.is_unsaved("a") && keep.draft_is("a", text) && !keep.draft_is("a", disk)
+        assert keep.text_is("a", text) && (keep.disk("a") ?? "") == disk
+        assert kept.len() == 1 && kept[0].path == "a" && kept[0].disk == disk && kept[0].text == text
+        let clear = Edits {}
+        clear.opened("a", disk)
+        clear.typed(b)
+        let same = repo.Change { path: "a", status: .Modified, old: disk.clone(), new: text.clone() }
+        clear.loaded_if(repo.Snapshot { root: "", git: true, name: "test", changes: [move same] }) { _, _ => true }
+        assert !clear.is_unsaved("a") && clear.drafts().is_empty() && clear.disk("a") is .None
+        assert clear.text("a") is .None && !clear.draft_is("a", text) && !clear.text_is("a", text)
+        let clean = Edits {}
+        clean.opened("a", text)
+        assert clean.text_is("a", text) && !clean.text_is("a", disk) && !clean.draft_is("a", text)
+    }
+}
+
+test "comparing a large CRLF draft does not allocate and saving builds one copy" {
+    let disk = std.text.repeat("one\r\ntwo\r\n", 100000)
+    let b = Buffer.new(143, "a", disk, .None, false)
+    let e = Edits {}
+    e.opened("a", disk)
+    b.edit.insert("é\n")
+    e.typed(b)
+    b.edit.set_caret(b.edit.text.len() - 3)
+    b.edit.insert("🧁")
+    e.typed(b)
+    let text = b.text()
+    let fresh = repo.Change { path: "a", status: .Modified, old: "", new: text.clone() }
+    let snapshot = repo.Snapshot { root: "", git: true, name: "test", changes: [move fresh] }
+    let before = std.perf.heap_bytes()
+    assert e.text_is("a", text) && e.draft_is("a", text)
+    assert !e.text_is("a", disk)
+    let checked = std.perf.heap_bytes()
+    assert checked == before
+    let .Some(saved) = e.draft("a") else { assert false; return }
+    let made = std.perf.heap_bytes()
+    assert saved == text && made - checked < text.len + 4096
+    e.loaded_if(snapshot) { _, _ => true }
+    assert std.perf.heap_bytes() == made
+    assert !e.is_unsaved("a")
+}

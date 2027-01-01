@@ -1,0 +1,140 @@
+/// A draft can have less information than its last known contents on disk.
+namespace beak
+
+test "draft recovery keeps CRLF when a one-line edit is split or restored" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("crlf-recovery", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "a\r\nb\r\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.select(0, 4)
+        s.pane.open[0].edit.insert("x")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("x")
+        let split = s.pane.open[0].again(tx.number())
+        split.edit.insert("\n")
+        assert split.text() == "x\r\n"
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(s.as_kept(), mut tx)
+        there.pane.open[0].edit.insert("\n")
+        there.typed(mut tx)
+        assert there.edits.draft("a") == .Some("x\r\n")
+    }
+}
+
+test "draft recovery drops discarded text even when the file is gone" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("discard-recovery", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        std.sys.Fs.remove("$root/a")?
+        s.discard(["a"], .Stay, mut tx)
+        assert s.edits.text("a") == .Some("a")
+        assert !s.edits.is_unsaved("a")
+        assert s.pane.open[0].text() == "a"
+    }
+}
+
+test "draft recovery never overwrites a newer edit when a move arrives late" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("late-move", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for file in ["a", "b"] {
+            s.open(file, .None, true, mut tx)
+            s.pane.open[s.pane.active].edit.insert("mine ")
+            s.typed(mut tx)
+        }
+        s.follow_move("a", "b")
+        assert s.edits.draft("a") == .Some("mine a")
+        assert s.edits.draft("b") == .Some("mine b")
+        assert s.has("a") && s.has("b")
+    }
+}
+
+test "draft recovery accepts identical disk text without replacing it" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("same-draft", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let e = Edits { root: root.clone() }
+        e.opened("a", "a")
+        for text in ["saved elsewhere", ""] {
+            e.changed("a", text.clone())
+            std.sys.Fs.write_atomic("$root/a", text)?
+            let before = std.sys.Fs.stat("$root/a")?
+            let out = e.write(["a"], false)
+            assert out.written == ["a"] && out.changed.is_empty() && out.failed.is_empty()
+            assert !e.is_unsaved("a")
+            assert std.sys.Fs.stat("$root/a")? == before
+        }
+        e.changed("a", "new")
+        std.sys.Fs.write_atomic("$root/a", "not")?
+        let out = e.write(["a"], false)
+        assert out.written.is_empty() && out.changed == ["a"]
+        assert e.draft("a") == .Some("new")
+    }
+}
+
+test "saving a deleted draft lists it before the next scan" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-missing", ["文档/a.txt", "b.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let path = "文档/a.txt"
+        s.edits.opened(path, path)
+        s.edits.changed(path, "mine")
+        s.edits.opened("b.txt", "b.txt")
+        s.edits.changed("b.txt", "also mine")
+        for p in [path.clone(), "b.txt"] { std.sys.Fs.remove("$root/$p")? }
+        s.list_files([])
+        s.save_all(mut tx)
+        assert !s.explorer.contains(path)
+        assert s.edits.ask is .Some(.Changed { .. })
+        s.answer(.Overwrite, mut tx)
+        assert s.edits.ask is .None
+        assert s.edits.unsaved().is_empty()
+        assert s.explorer.contains(path) && s.lists(path)
+        assert s.explorer.contains("b.txt") && s.lists("b.txt")
+    }
+}
+
+test "ending fidelity on restoring literal carriage returns from a draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("draft-returns", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.set_caret(1)
+        s.pane.open[0].edit.insert("\r")
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("a\r\nb\nc")
+        let again = Window.load(2, .Some(root.clone()), mut tx)
+        again.bring_back(s.as_kept(), mut tx)
+        assert !again.pane.open[0].crlf
+        assert again.pane.open[0].edit.text.same("a\r\nb\nc")
+        assert again.pane.open[0].text() == "a\r\nb\nc"
+    }
+}
+
+test "reopening takes a new baseline only after the open draft becomes clean" {
+    let e = Edits {}
+    e.opened("a", "base\r\n")
+    e.changed("a", "typed\r\n")
+    e.opened("a", "other\r\n")
+    assert e.disk("a") == .Some("base\r\n") && e.draft("a") == .Some("typed\r\n")
+    e.changed("a", "base\r\n")
+    assert !e.is_unsaved("a")
+    e.opened("a", "other\r\n")
+    assert e.disk("a") == .Some("other\r\n") && !e.is_unsaved("a")
+}

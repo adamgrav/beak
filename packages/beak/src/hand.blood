@@ -1,0 +1,352 @@
+/// What follows from the mouse and the keys.
+namespace beak
+
+pub fn Window.on(mut s: Window, move what: What, mut tx: Tx) needs { Machine, std.sys.Env } {
+    s.dispatch(move what, mut tx)
+    s.fit()
+}
+
+/// The native loop fits after settling the request in World.step.
+fn Window.dispatch(mut s: Window, move what: What, mut tx: Tx) needs { Machine, std.sys.Env } {
+    let moving = match what {
+        .Nothing => true
+        .Text { e, .. } | .Leaf { e, .. } => e.kind is .Move
+        _ => false
+    }
+    if !moving { s.pointed_at(.None) }
+    match move what {
+        .Nothing => {}
+        .Size { w, h } => { s.w = w; s.h = h }
+        .Run { what } => s.run_command(what, mut tx)
+        .Go { screen } => s.go_to(screen, mut tx)
+        .Bar { twice } => tx.wish(if twice { .BarTwice } else { .DragWindow })
+        .Tree { e } => s.on_tree(e, mut tx)
+        .Changes { e } => s.on_changes(e, mut tx)
+        .Commit { id } => s.go_to_commit(id, mut tx)
+        .History { path } => s.open_history(path, mut tx)
+        .Tabs { side, e } => s.on_tabs(side, e, mut tx)
+        .Text { side, e } => s.on_text(side, e, mut tx)
+        .PageControl { side, id, action } => s.on_page_control(side, id, action, mut tx)
+        .Diff { e } => s.on_diff(e, mut tx)
+        .Bell => s.terminals.answer_bell()
+        .Terminal { e } => s.on_terminal(e, mut tx)
+        .Card { id, e } => s.on_card(id, e, mut tx)
+        .Grab { edge, x } => s.grip = .Some(Grip { edge, restore_sidebar: s.sidebar, was: match edge { .Sidebar => s.sidebar_w(), .Split => s.left_w(), .Commits => s.changes_h(s.h - BAR_H - 2.0) }, from: x })
+        .Pull { x } => s.move_edge(x)
+        .LetGo => s.grip = .None
+        .CancelGrip => {
+            if std.mem.take(mut s.grip) is .Some(g) && g.edge == .Sidebar {
+                s.sidebar = g.restore_sidebar
+                s.sidebar_open = true
+            }
+        }
+        .ResetSidebar => { s.grip = .None; s.sidebar = SIDEBAR_DEFAULT; s.sidebar_open = true }
+        .ResizeSidebar { change } => s.adjust_sidebar(change)
+        .Show { how } => s.show_as(how, mut tx)
+        .Pages { on } => s.show_pages(on)
+        .Leaf { file, e } => s.on_leaf(file, e, mut tx)
+        .Enlarge { at, label } => s.enlarge(at, mut tx, label)
+        .Enlarged { e } => s.on_enlarged(e, mut tx)
+        .Modes { split } => s.split_diff = split
+        .Pill { action } => s.on_pill(action, mut tx)
+        .Answer { answer } => s.answer(answer, mut tx)
+        .Field { on, e } => s.on_field(on, e, mut tx)
+        .List { on, e } => match on {
+            .Palette => s.on_palette(e, mut tx)
+            .Search => s.on_results(e, mut tx)
+            .Commits => s.on_commits(e, mut tx)
+            .Compared => s.on_compared(e, mut tx)
+            .Start => s.on_folders(e, mut tx)
+            .Note => s.on_notes(e, mut tx)
+            .Peek => s.on_peek(e)
+            _ => {}
+        }
+        .Press { what } => s.on_press(what, mut tx)
+        .Outline { side, e } => s.on_outline(side, e, mut tx)
+        .Pasted { on, text } => s.pasted(on, text, mut tx)
+    }
+}
+
+priv fn Window.on_press(mut s: Window, what: Press, mut tx: Tx) needs { Machine } {
+    match what {
+        .Match { on, how } => if on is .Find { s.find.wanted.flip(how); s.find_changed() } else { s.search.wanted.flip(how); s.start_search(mut tx) }
+        .Find { what } => s.find_press(what, mut tx)
+        .AddFile => s.add_entry(mut tx, false)
+        .Source { what } => s.source_press(what, mut tx)
+        .Resolve { how } => s.resolve(how, mut tx)
+        .Revert => s.revert_block(mut tx)
+        .ClosePeek => s.close_peek()
+        .Note { what } => s.note_press(what, mut tx)
+        .WholeCommit => if s.changes.of is .Some(id) { let tab = DiffTab.all(.Some(id.clone())); s.open_diff(move tab, true, mut tx) }
+        .CloseCommit => s.close_commit()
+        .ClosePalette => s.close_palette(mut tx)
+        .Replacing => { s.search.replacing = !s.search.replacing; s.start_search(mut tx) }
+        .ReplaceAll => s.ask_to_replace()
+        .UndoReplace => s.undo_replace(mut tx)
+    }
+}
+
+fn Window.adjust_sidebar(mut s: Window, change: ui.Adjustment) {
+    if s.has_side() && s.sidebar_open && s.grip is .None {
+        let (least, most) = s.sidebar_bounds()
+        let current = s.sidebar_w()
+        let width = match change {
+            .Increase => current + 8.0
+            .Decrease => current - 8.0
+            .Set { points } => points.to_f32()
+        }
+        let next = std.num.clamp(width.round(), least, most)
+        if current != next { s.sidebar = next }
+    }
+}
+
+priv fn Window.move_edge(mut s: Window, x: f32) {
+    let .Some(g) = s.grip else { return }
+    let now = g.was + x - g.from
+    match g.edge {
+        .Sidebar => {
+            // The drag owns the grip until release even while collapsed.
+            // Reopening then restores the last width that was actually shown.
+            let (least, most) = s.sidebar_bounds()
+            s.sidebar_open = now >= least / 2.0
+            if s.sidebar_open {
+                let shown = std.num.clamp(now.round(), least, most)
+                // Returning to the original edge leaves a clipped preference intact.
+                s.sidebar = if shown == g.was { g.restore_sidebar } else { shown }
+            }
+        }
+        .Commits => {
+            let room = s.h - BAR_H - 3.0
+            s.source.share = std.num.clamp(now / room, 0.0, 1.0)
+        }
+        .Split => s.share = s.split_share(now)
+    }
+}
+
+priv fn Window.on_tree(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) needs { Machine } {
+    if e is .Down { .. } { s.finish_preedit(mut tx); s.pane.blur() }
+    if s.file_gesture(e, mut tx) { return }
+    s.tree_action(move e, mut tx)
+}
+
+fn Window.tree_action(mut s: Window, move e: widgets.TreeEvent, mut tx: Tx) needs { Machine } {
+    // It would open the file, which clicks do.
+    if e is .Key { step: .Enter } { if s.row_in_use() is .Some(id) { s.on_deed(.Rename, id, mut tx) }; return }
+    let right = e is .Key { step: .Right }
+    let chosen = right || e is .Down { .. } | .Letters { .. } | .Key { .. }
+    if chosen { s.ignored.reveal = .None }
+    let picked = s.explorer.handle(move e)
+    if picked is .Chosen { .. } | .Open { .. } { s.file_part = .None }
+    if (right || picked is .Chosen { stepping: false, .. }) && s.explorer.used() is .Some(id) && s.ignored.holds(id) && s.explorer.is_open(id) {
+        s.look_ignored(mut tx)
+    }
+    match move picked {
+        .Nothing => {}
+        .Chosen { id, stepping } => {
+            // Going past a file with the arrow keys brings no other window to the front.
+            if s.is_dir(id) || (stepping && s.elsewhere(id, tx) is .Some(_)) { return }
+            s.open(id, .None, false, mut tx)
+        }
+        .Open { id } => if !s.is_dir(id) { s.open(id, .None, true, mut tx) }
+        .Menu { id } => s.tree_menu(id, mut tx)
+        .Erase { .. } => if s.chosen_entry() is .Some(id) { s.on_deed(.Trash, id, mut tx) }
+        .Part { id, at } => {
+            let .Some(row) = s.explorer.row_of(id) else { return }
+            s.file_part = s.explorer.part_path(row, at)
+            s.explorer.press(row)
+            if s.ignored.holds(id) && s.explorer.is_open(id) { s.look_ignored(mut tx) }
+        }
+        .Act { .. } => {}
+    }
+}
+
+/// How far the mouse goes with a tab before it is taken along.
+priv const DRAG_FROM: f32 = 5.0
+
+priv fn Window.select_in_strip(mut s: Window, tab: u64, mut tx: Tx) needs { Machine } {
+    s.activate(tab)
+    s.pane.focus()
+    if s.pane.path() is .Some(path) { s.show_entry(path, false, mut tx) }
+    tx.wish(.Focus { on: if s.in_diff() { .Diff } else { .Editor } })
+}
+
+priv fn Window.on_tabs(mut s: Window, side: u64, move e: TabEvent, mut tx: Tx) needs { Machine } {
+    if e is .Down { .. } | .Activate { .. } | .Close { .. } | .Menu { .. } { s.finish_preedit(mut tx) }
+    match move e {
+        .Down { tab, x, y, clicks } => {
+            s.clear_tab_drag()
+            s.use_pane(side)
+            if s.pane.id != side || tab >= s.pane.open.len() { return }
+            s.pane.strip.held = .Some((s.pane.open[tab].id, x, y))
+            if clicks == 2 { s.pane.open[tab].preview = false; return }
+            s.select_in_strip(tab, mut tx)
+        }
+        .Activate { tab } => {
+            s.use_pane(side)
+            if s.pane.id == side && tab < s.pane.open.len() { s.select_in_strip(tab, mut tx) }
+        }
+        .Close { tab } => {
+            s.use_pane(side)
+            if tab < s.pane.open.len() { let path = s.pane.open[tab].path.clone(); s.close_tab(path, mut tx) }
+        }
+        .Menu { tab } => {
+            s.use_pane(side)
+            if tab < s.pane.open.len() { let path = s.pane.open[tab].path.clone(); s.tab_menu(path, mut tx) }
+        }
+        .Over { tab, close, x, y } => {
+            if s.pane.strip.held is .Some((_, from_x, from_y)) {
+                if side != s.pane.id || (x - from_x).abs() > DRAG_FROM || (y - from_y).abs() > DRAG_FROM { s.pane.strip.dragging = true }
+                if s.pane.strip.dragging { tx.wish(.Drag { side: s.pane.id, dropped: false }) }
+                return
+            }
+            s.strip_of(side) { mut strip => strip.over = tab; strip.over_close = close }
+        }
+        .Up { .. } => {
+            if s.pane.strip.dragging && s.pane.held_path() is .Some(_) {
+                tx.wish(.Drag { side: s.pane.id, dropped: true })
+            } else { s.cancel_tab_drag(mut tx) }
+        }
+        .Cancel => s.cancel_tab_drag(mut tx)
+        .Leave => s.strip_of(side) { mut strip => strip.over = .None; strip.over_close = false }
+        .Wheel { to } => s.strip_of(side) { mut strip => strip.x = std.num.max(to, 0.0); strip.follows = false }
+    }
+}
+
+fn Pane.held_path(p: Pane) -> Option<str> {
+    let .Some((id, _, _)) = p.strip.held else { return .None }
+    let i = p.open.find_index({ b => b.id == id })?
+    .Some(p.open[i].path.clone())
+}
+
+fn Window.clear_tab_drag(mut s: Window) {
+    s.pane.strip.held = .None
+    s.pane.strip.dragging = false
+    for other in mut s.beside { other.strip.held = .None; other.strip.dragging = false }
+    s.spot = .None
+}
+
+priv fn Window.cancel_tab_drag(mut s: Window, mut tx: Tx) {
+    let dragging = s.pane.strip.dragging || s.beside.any { p => p.strip.dragging }
+    s.clear_tab_drag()
+    // Clear the drop indicator in any other window as well.
+    if dragging { tx.wish(.Drag { side: s.pane.id, dropped: false }) }
+}
+
+priv fn Window.strip_of(mut s: Window, side: u64, f: |mut Strip|) {
+    if s.pane.id == side { f(mut s.pane.strip) }
+    for p in mut s.beside { if p.id == side { f(mut p.strip) } }
+}
+
+/// As in the Rust editor, a press or loss of focus finishes the marked text
+/// in its original buffer. A cleared preedit has already been cancelled.
+fn Window.finish_preedit(mut s: Window, mut tx: Tx) needs { Machine } {
+    s.finish_field(s.typing.place, mut tx)
+    if !s.changes.d.preedit().is_empty() {
+        let ev = preedit_commit(s.changes.d.preedit().to_owned(), s.now)
+        let out = s.changes.d.handle(s.changes.files, .Input { ev })
+        s.diff_did(move out, mut tx)
+    }
+    let i = s.pane.active
+    if i >= s.pane.open.len() || !s.pane.open[i].focused || s.pane.open[i].edit.locked { return }
+    if !s.pane.open[i].is_composing() { return }
+    let text = if s.pane.open[i].is_page() { s.pane.open[i].page.preedit() } else { s.pane.open[i].view.preedit().to_owned() }
+    let e = preedit_commit(move text, s.now)
+    if s.pane.open[i].is_page() { s.on_page(e, mut tx) }
+    else if s.pane.open[i].handle(e).changed { s.typed(mut tx) }
+}
+
+priv fn preedit_commit(move text: str, now: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Text { text: move text }, composed: true, x: 0.0, y: 0.0,
+        rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: now }
+}
+
+priv fn Window.on_text(mut s: Window, side: u64, move e: ui.InputEvent, mut tx: Tx) needs { Machine } {
+    if e.kind is .Down { .. } || (e.kind is .Blur && s.pane.id == side) || (e.kind is .Focus && s.pane.id != side) {
+        s.finish_preedit(mut tx)
+    }
+    if e.kind is .Down { .. } | .Focus { s.use_pane(side) }
+    if s.pane.id != side {
+        // Keyboard events queued for an editor that lost focus must not
+        // change its private text behind the active pane's undo history.
+        if e.kind is .Key { .. } | .KeyUp { .. } | .Text { .. } | .Composing { .. } { return }
+        // Turning the wheel over the other side leaves this one in use.
+        let target: Option<markdown.DiagramTarget> = .None
+        for p in mut s.beside {
+            if p.id != side || p.active >= p.open.len() { continue }
+            let i = p.active
+            if p.open[i].is_page() {
+                let _ = p.open[i].page_event(mut s.shelf, e)
+                if e.kind is .Move { target = p.open[i].page.over_diagram() }
+            } else { let _ = p.open[i].handle(e) }
+        }
+        if e.kind is .Move { s.pointed_at(target) }
+        return
+    }
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    if s.pane.open[i].is_page() { s.on_page(e, mut tx); return }
+    if e.kind is .Move { s.pointed_at(.None) }
+    if e.kind is .Key { key: .Escape, .. } && s.peek is .Some(_) {
+        s.close_peek()
+        return
+    }
+    if e.kind is .Wheel { .. } { s.close_peek() }
+    let bars = s.bars()
+    let out = s.pane.open[i].handle(e, bars)
+    s.rolls = out.again
+    if out.pressed is .Some(line) {
+        s.press_mark(line)
+    } else if e.kind is .Down { .. } && e.x < s.pane.open[i].view.gutter(s.pane.open[i].edit) {
+        s.close_peek()
+    }
+    if e.kind is .Focus { s.pane.open[i].focused = true }
+    if e.kind is .Blur { s.pane.open[i].focused = false }
+    if out.did.leave {
+        s.pane.open[i].focused = false
+        s.pane.open[i].view.focused = false
+        tx.wish(.Focus { on: .Nowhere })
+    }
+    if out.did.copy is .Some(text) { tx.wish(.Copy { text: "$text" }) }
+    if out.did.paste { tx.wish(.Paste { on: .Editor }) }
+    if out.changed { s.typed(mut tx) } else { s.mark() }
+}
+
+/// Puts what was on the clipboard where the keyboard is.
+priv fn Window.pasted(mut s: Window, on: Place, text: str, mut tx: Tx) needs { Machine } {
+    if on is .Editor && s.pane.active < s.pane.open.len() {
+        let i = s.pane.active
+        if s.pane.open[i].is_page() { s.pane.open[i].paste_in_page(mut s.shelf, text) } else {
+            s.pane.open[i].edit.paste(text)
+            s.pane.open[i].view.reveal(s.pane.open[i].edit)
+        }
+        s.typed(mut tx)
+        return
+    }
+    if on is .Terminal { s.terminals.paste(text); return }
+    if on is .Diff { s.paste_in_diff(text, mut tx); return }
+    let any = false
+    s.with_field(on) { mut f =>
+        let before = f.edit.rev()
+        f.edit.paste(text)
+        f.page.reveal(f.edit)
+        any = f.edit.rev() != before
+    }
+    if any { s.field_changed(on, mut tx) }
+}
+
+priv fn Buffer.handle(mut b: Buffer, e: ui.InputEvent, bars: kit.Bars = kit.Bars {}) -> editor.Outcome { b.view.handle(mut b.edit, e, bars) }
+priv fn Buffer.paste_in_page(mut b: Buffer, mut shelf: markdown.Shelf, text: str) { b.page.paste(mut b.edit, mut shelf, text) }
+
+priv fn Window.on_terminal(mut s: Window, move event: terminal.Event, mut tx: Tx) needs { Machine, std.sys.Env } {
+    if event is .Screen { e } {
+        if e.kind is .Focus { s.finish_preedit(mut tx); s.pane.blur() }
+        if move s.terminals.follow(e, s.edits.root, s.paths.view_of()) is .Some(link) {
+            match move link {
+                .Web { url } => tx.wish(.OpenUrl { url })
+                .File { path, line } => s.open(path, line, true, mut tx)
+            }
+            return
+        }
+    }
+    s.terminals.handle(event)
+}

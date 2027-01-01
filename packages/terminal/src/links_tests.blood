@@ -1,0 +1,176 @@
+namespace terminal.tests
+
+priv fn link_screen(columns: u64, lines: u64, text: str) -> terminal.Screen {
+    let s = terminal.Screen.new(terminal.Size { columns, lines })
+    s.feed(text, 0, mut terminal.Outcome {})
+    s
+}
+
+priv fn link_columns(text: str, from: u64, to: u64) -> str {
+    let out = ""
+    let col = 0u64
+    for c: u32 in text.chars() {
+        if col >= from && col < to { std.text.push_scalar(mut out, c) }
+        col += 1
+    }
+    out
+}
+
+/// What is found where `text` has a `^`, by its words.
+priv fn link_found(text: str) -> Vec<(str, terminal.Link)> {
+    let clean = ""
+    let caret: u64 = 0
+    let before: u64 = 0
+    for c: u32 in text.chars() {
+        if c == '^' {
+            caret = before
+        } else {
+            std.text.push_scalar(mut clean, c)
+            before += 1
+        }
+    }
+    let s = link_screen(80, 4, clean)
+    let at = s.place(caret, 0)
+    let out: Vec<(str, terminal.Link)> = []
+    for (range, link) in move s.links_at(at) {
+        out.push((link_columns(clean, range.first.column, range.last.column + 1), link))
+    }
+    out
+}
+
+priv fn link_file_at(path: str, line: u64) -> terminal.Link {
+    terminal.Link.File { path: path.clone(), line: if line > 0 { .Some(line) } else { .None } }
+}
+
+test "finds paths as programs write them" {
+    let cases: [(str, str, terminal.Link); 9] = [
+        ("see s^rc/a.rs:42", "src/a.rs:42", link_file_at("src/a.rs", 42)),
+        ("  --> src/a.rs:4:1^2", "src/a.rs:4:12", link_file_at("src/a.rs", 4)),
+        ("s^rc/a.rs:42:fn main()", "src/a.rs:42", link_file_at("src/a.rs", 42)),
+        ("lines s^rc/a.rs:4-9.", "src/a.rs:4-9", link_file_at("src/a.rs", 4)),
+        ("a.t^s(12,5): error", "a.ts(12,5)", link_file_at("a.ts", 12)),
+        ("a.m^d#L7", "a.md#L7", link_file_at("a.md", 7)),
+        ("\"é/^a.rs\"", "é/a.rs", link_file_at("é/a.rs", 0)),
+        ("@s^rc/a.rs,", "src/a.rs", link_file_at("src/a.rs", 0)),
+        ("│s^rc/a.rs│", "src/a.rs", link_file_at("src/a.rs", 0)),
+    ]
+    for (text, said, link) in cases {
+        let all = link_found(text)
+        assert all.len() > 0
+        assert all[0].0 == said
+        assert all[0].1 == link
+    }
+    // In brackets, or with brackets.
+    let all = link_found("Update(s^rc/a.rs)")
+    assert all.contains(("src/a.rs", link_file_at("src/a.rs", 0)))
+    let all = link_found("app/(x)/[i^d]/page.tsx:3")
+    assert all.len() > 0
+    assert all[0].1 == link_file_at("app/(x)/[id]/page.tsx", 3)
+    assert link_found("a ^ b").is_empty()
+    // Beside the line number, there is something else.
+    assert link_found("src/a.rs:42:f^n").is_empty()
+}
+
+test "finds addresses" {
+    let cases: [(str, str); 2] = [
+        ("(https://a.b/c^_(d)).", "https://a.b/c_(d)"),
+        ("at http://localhost:30^00/", "http://localhost:3000/"),
+    ]
+    for (text, url) in cases {
+        let all = link_found(text)
+        assert all.len() == 1
+        assert all[0].0 == url
+        assert all[0].1 == .Web { url: url.clone() }
+    }
+}
+
+test "a program can name what a link leads to" {
+    let s = link_screen(40, 2, "see \x1b]8;;https://example.com/a\x1b\\here\x1b]8;;\x1b\\ now")
+    let all = s.links_at(s.place(4, 0))
+    assert all.len() == 1
+    assert all[0].0 == terminal.Range { first: terminal.Place { line: 0, column: 4 }, last: terminal.Place { line: 0, column: 7 } }
+    assert all[0].1 == .Web { url: "https://example.com/a" }
+    // A scheme that the app does not open is not a link.
+    let bad = link_screen(20, 1, "\x1b]8;;javascript:alert(1)\x1b\\x\x1b]8;;\x1b\\")
+    assert bad.links_at(bad.place(0, 0)).is_empty()
+    // A file address is decoded, with its line.
+    let file = link_screen(20, 1, "\x1b]8;;file://host/a%20b.rs#L3\x1b\\x\x1b]8;;\x1b\\")
+    let found = file.links_at(file.place(0, 0))
+    assert found.len() == 1
+    assert found[0].1 == link_file_at("/a b.rs", 3)
+    // Neighbouring links stay apart.
+    let apart = link_screen(20, 1, "\x1b]8;;https://a\x1b\\ab\x1b]8;;https://b\x1b\\cd\x1b]8;;\x1b\\")
+    let first = apart.links_at(apart.place(0, 0))
+    let second = apart.links_at(apart.place(2, 0))
+    assert first.len() == 1
+    assert first[0].0 == terminal.Range { first: terminal.Place { line: 0, column: 0 }, last: terminal.Place { line: 0, column: 1 } }
+    assert first[0].1 == .Web { url: "https://a" }
+    assert second.len() == 1
+    assert second[0].0 == terminal.Range { first: terminal.Place { line: 0, column: 2 }, last: terminal.Place { line: 0, column: 3 } }
+    assert second[0].1 == .Web { url: "https://b" }
+}
+
+test "an address goes on in the next line" {
+    let s = link_screen(10, 2, "https://a.b/cdefgh")
+    let all = s.links_at(s.place(2, 1))
+    assert all.len() == 1
+    assert all[0].0 == terminal.Range { first: terminal.Place { line: 0, column: 0 }, last: terminal.Place { line: 1, column: 7 } }
+    assert all[0].1 == .Web { url: "https://a.b/cdefgh" }
+    // Not a link away from it.
+    assert s.links_at(s.place(0, 0)).len() == 1
+}
+
+priv fn link_tree(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/beak-links-$name-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all("$root/x/src")
+    for f in ["a.rs", "x/src/a.rs", "x/src/one.rs"] { let _ = try std.sys.Fs.write_atomic("$root/$f", "") }
+    std.sys.Fs.resolve(root) ?? root
+}
+
+test "knows which file is meant" {
+    provide { std.sys.Host } {
+        let root = link_tree("links")
+        let paths: Vec<str> = ["a.rs", "x/src/a.rs", "x/src/one.rs"]
+        let whole = std.path.join(root, "x/src/one.rs")
+        let cases: [(str, str); 11] = [
+            ("a.rs", "a.rs"),
+            ("./a.rs", "a.rs"),
+            ("b/x/src/a.rs", "x/src/a.rs"),
+            ("src/one.rs", "x/src/one.rs"),
+            ("../src/one.rs", "x/src/one.rs"),
+            ("x/../a.rs", "a.rs"),
+            (whole.clone(), "x/src/one.rs"),
+            ("e.rs", ""),
+            ("x/src", ""),
+            ("", ""),
+            (".", ""),
+        ]
+        for (path, want) in cases {
+            let expected: Option<str> = if want.is_empty() { .None } else { .Some(want.clone()) }
+            assert terminal.file(root, paths.view_of(), path) == expected
+        }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "Command highlights and opens the same link, with or without a mouse protocol" {
+    provide { std.sys.Host } {
+        let p = terminal.Panel {}
+        p.fit(620.0, 500.0, kit.Code { char_w: 8.0 })
+        p.toggle()
+        p.feed(p.list[0].id, "\x1b[?1000hsee https://example.com/\r\nunknown.rs:2", 0)
+        let e = ui.InputEvent { x: 70.0, y: 1.0, rect: ui.Rect.new(0.0, 0.0, 620.0, 248.0), mods: ui.Mods {}, kind: .Move, time_ns: 1 }
+        assert p.follow(e, "", []) is .None && !p.is_over_link()
+        e.mods.cmd = true
+        e.kind = .Mods
+        assert p.follow(e, "", []) is .None && p.is_over_link()
+        e.kind = .Down { button: .Left, clicks: 1 }
+        assert p.follow(e, "", []) == .Some(terminal.Link.Web { url: "https://example.com/" })
+        e.y = 22.0
+        assert p.follow(e, "", []) is .None && !p.is_over_link()
+        assert p.follow(e, "", ["src/unknown.rs"]) == .Some(terminal.Link.File { path: "src/unknown.rs", line: .Some(2) })
+        e.kind = .Leave
+        assert p.follow(e, "", []) is .None && !p.is_over_link()
+    }
+}

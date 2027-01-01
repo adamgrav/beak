@@ -1,0 +1,187 @@
+namespace repo
+
+test "names what operations do and whether they can be stopped" {
+    let cases: Vec<(Op, str, bool)> = [
+        (Op.Stage { paths: [] }, "Staging…", true),
+        (Op.Unstage { shown: [] }, "Unstaging…", true),
+        (Op.Discard { tracked: [], untracked: [], unsaved: [] }, "Discarding…", true),
+        (Op.Index { path: "a", from: "", to: "", staged: false }, "Staging…", true),
+        (Op.Index { path: "a", from: "", to: "", staged: true }, "Unstaging…", true),
+        (Op.Rewrite { path: "a", from: "", to: "" }, "Discarding…", false),
+        (Op.Trash { paths: [] }, "Moving to the Trash…", false),
+        (Op.Copy { from: [], folder: "" }, "Copying…", false),
+        (Op.FastForward, "Pulling…", true),
+        (Op.Switch { name: "a", remote: .None }, "Switching branches…", true),
+        (Op.Branch { name: "a" }, "Switching branches…", true),
+        (Op.Take { expected: Change { path: "a", status: .Conflicted, old: "", new: "" }.stamp(), ours: true }, "Resolving…", true),
+        (Op.GoOn { doing: .Merge }, "Continuing…", true),
+        (Op.Abort { doing: .Merge, expected: [] }, "Aborting…", true),
+        (Op.Commit { message: "", paths: [] }, "Committing…", true),
+        (Op.Amend { message: "", id: "a" }, "Committing…", true),
+        (Op.Replace { what: Replace { query: Query { text: "" }, with: "", files: [] } }, "Replacing…", false),
+        (Op.Restore { files: [] }, "Undoing…", false),
+    ]
+    for (op, label, stops) in cases {
+        let (said, can) = op.doing()
+        assert said == label && can == stops
+    }
+}
+
+test "copies files and keeps every error" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("op-copy")?
+        defer remove_folder(dir)
+        let open = "$dir/open"
+        let outside = "$dir/outside"
+        put("$outside/a.txt", "new")?
+        put("$outside/d/b.txt", "b")?
+        put("$open/a.txt", "old")?
+        let from: Vec<str> = ["$outside/a.txt", "$outside/d"]
+
+        // What can be copied is, and what can't is told.
+        let failed = why(try Op.run(.Copy { from: from.clone(), folder: "" }, open.clone()))
+        assert failed == "a.txt: it exists already"
+        assert text_at("$open/a.txt")? == "old"
+        assert text_at("$open/d/b.txt")? == "b"
+        let failed = why(try Op.run(.Copy { from: from.clone(), folder: "" }, open.clone()))
+        assert failed == "a.txt: it exists already\nd: it exists already"
+
+        std.sys.Fs.make_dir_all("$open/sub")?
+        Op.run(.Copy { from, folder: "sub" }, open.clone())?
+        assert text_at("$open/sub/a.txt")? == "new"
+        assert text_at("$open/sub/d/b.txt")? == "b"
+    }
+}
+
+test "takes either side of a conflict through an operation" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let base = temp_folder("op-take")?
+        defer remove_folder(base)
+        for ours in [true, false] {
+            let dir = if ours { "$base/ours" } else { "$base/theirs" }
+            std.sys.Fs.make_dir_all(dir)?
+            git_run(dir, ["init", "-q", "-b", "trunk"])?
+            merge_commit(dir, "a", "start\n", "start")?
+            git_run(dir, ["checkout", "-qb", "side"])?
+            merge_commit(dir, "a", "theirs\n", "theirs")?
+            git_run(dir, ["checkout", "-q", "trunk"])?
+            merge_commit(dir, "a", "ours\n", "ours")?
+            merge_stop(dir, ["merge", "side"])?
+
+            let expected = snapshot(dir, .Stages)?.changes[0].stamp()
+            Op.run(.Take { expected: expected.clone(), ours }, dir.clone())?
+            let want = if ours { "ours\n" } else { "theirs\n" }
+            assert text_at("$dir/a")? == want
+            let state = merge_state(dir)?
+            assert state.0 == .Some(Doing.Merge) && state.1.is_empty()
+            let again = why(try Op.run(.Take { expected, ours }, dir.clone()))
+            assert again == Fault.changed_meanwhile().text
+        }
+    }
+}
+
+test "goes on with and aborts what Git is doing" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = merge_parted("op-go-on")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+
+        // A stop for another conflict is not a failure of the operation.
+        Op.run(.GoOn { doing: .Merge }, dir.clone())?
+        let state = merge_state(dir)?
+        assert state.0 == .Some(Doing.Merge) && state.1 == ["a"]
+
+        put("$dir/a", "both\n")?
+        Op.run(.Stage { paths: ["a"] }, dir.clone())?
+        Op.run(.GoOn { doing: .Merge }, dir.clone())?
+        let state = merge_state(dir)?
+        assert state.0 is .None && state.1.is_empty()
+        assert text_at("$dir/a")? == "both\n"
+        let failed = why(try Op.run(.GoOn { doing: .Merge }, dir.clone()))
+        assert !failed.is_empty()
+
+        let aborted = merge_parted("op-abort")?
+        defer remove_folder(aborted)
+        merge_stop(aborted, ["merge", "side"])?
+        let expected = snapshot(aborted, .Stages)?.stamps()
+        Op.run(.Abort { doing: .Merge, expected: expected.clone() }, aborted.clone())?
+        let state = merge_state(aborted)?
+        assert state.0 is .None && state.1.is_empty()
+        assert text_at("$aborted/a")? == "ours\n"
+        let failed = why(try Op.run(.Abort { doing: .Merge, expected }, aborted.clone()))
+        assert !failed.is_empty()
+    }
+}
+
+test "rewrites files and keeps restore errors" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("op-rewrite")?
+        defer remove_folder(dir)
+        put("$dir/a", "old\n")?
+        Op.run(.Rewrite { path: "a", from: "old\n", to: "new\n" }, dir.clone())?
+        assert text_at("$dir/a")? == "new\n"
+        let changed = why(try Op.run(.Rewrite { path: "a", from: "old\n", to: "lost\n" }, dir.clone()))
+        assert changed == Fault.changed_meanwhile().text
+        assert text_at("$dir/a")? == "new\n"
+
+        put("$dir/b", "after\n")?
+        let files: Vec<Rewrite> = [
+            Rewrite { path: "a", old: "old\n", new: "new\n" },
+            Rewrite { path: "b", old: "one\n", new: "two\n" },
+        ]
+        let failed = why(try Op.run(.Restore { files }, dir.clone()))
+        assert failed == "b: it changed in the meantime"
+        assert text_at("$dir/a")? == "old\n"
+        assert text_at("$dir/b")? == "after\n"
+    }
+}
+
+test "an unread conflict cannot authorize side selection or abort" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = merge_parted("oversized-conflict")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+        std.sys.Fs.remove("$dir/a")?
+        let file = io(try std.sys.Fs.open("$dir/a", .CreateNew))?
+        let large = (50u64 << 20) + 1
+        let resized = try std.sys.Fs.truncate(file, large)
+        std.sys.Fs.close_quiet(move file)
+        io(move resized)?
+        let expected = snapshot(dir, .Stages)?.stamps()
+        assert expected.len() == 1
+        for op in [Op.Take { expected: expected[0].clone(), ours: true }, Op.Abort { doing: .Merge, expected }] {
+            let failed = why(try Op.run(op.clone(), dir.clone()))
+            assert failed.contains("it is too large to show")
+            assert std.sys.Fs.stat("$dir/a")?.len == large
+            assert merge_state(dir)?.0 == .Some(Doing.Merge)
+        }
+    }
+}
+
+test "abort merge leaves an unrelated untracked folder and large file alone" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = merge_parted("unrelated-folder")?
+        defer remove_folder(dir)
+        merge_stop(dir, ["merge", "side"])?
+        std.sys.Fs.make_dir_all("$dir/other")?
+        new_repo("$dir/other")?
+        save_as("$dir/other", "x", "private", "Start")?
+        let file = std.sys.Fs.open("$dir/large", .CreateNew)?
+        let large = (50u64 << 20) + 1
+        let resized = try std.sys.Fs.truncate(file, large)
+        std.sys.Fs.close_quiet(move file)
+        io(move resized)?
+        let expected = snapshot(dir, .Stages)?.stamps()
+        assert expected.len() == 3
+        Op.run(.Abort { doing: .Merge, expected }, dir.clone())?
+        assert text_at("$dir/a")? == "ours\n" && text_at("$dir/other/x")? == "private"
+        assert std.sys.Fs.stat("$dir/large")?.len == large
+        assert merge_state(dir)?.0 is .None
+    }
+}

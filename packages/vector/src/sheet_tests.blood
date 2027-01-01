@@ -1,0 +1,113 @@
+/// Style sheets: how they are read, whom they mean, and what wins.
+namespace vector.tests
+
+/// What `name` is for the element `id` of a picture with this inside. The elements of a chain are its ancestors.
+fn styled(inside: str, id: str, name: str) -> str {
+    styled_within(inside, id, name, 4_000_000) catch { vector.Refused { why } => return "refused" }
+}
+
+fn styled_within(inside: str, id: str, name: str, work: u64) -> str fails { vector.Refused } {
+    let b = vector.Budget { most_css: work }
+    let d = vector.read_doc("<svg xmlns='http://www.w3.org/2000/svg'>$inside</svg>", 1 << 20, 512, mut b)?
+    let sheet = vector.read_sheet(mut d)?
+    let m = vector.Matching.new()
+    let p = vector.Props.none()
+    for i in 0..d.nodes.len() {
+        if (d.attr(i.to_u32(), "id") ?? "") != id { continue }
+        let chain: Vec<u32> = []
+        let at = i.to_u32()
+        while at != vector.NONE { chain.push(at); at = d.node(at).parent }
+        chain.reverse()
+        sheet.resolve(d, chain, mut m, mut b, mut p)?
+        let .Some(prop) = vector.prop_of(name) else { return "no property" }
+        return if p.get(prop) is .Some(v) { d.of(v).to_owned() } else { "" }
+    }
+    "no element"
+}
+
+test "what wins: attribute, sheet, style, and important ones" {
+    let css = "<style>.a{fill:sheet;stroke:sheet !important;color:sheet!IMPORTANT}</style>"
+    assert styled("$css<g id='x' fill='attr'/>", "x", "fill") == "attr"
+    assert styled("$css<g id='x' class='a' fill='attr'/>", "x", "fill") == "sheet"
+    assert styled("$css<g id='x' class='a' style='fill:own;stroke:own'/>", "x", "fill") == "own"
+    assert styled("$css<g id='x' class='a' style='fill:own;stroke:own'/>", "x", "stroke") == "sheet"
+    assert styled("$css<g id='x' class='a' style='color:own ! important;color:later'/>", "x", "color") == "own"
+    assert styled("<g id='x' style='FILL : a ; *stroke: b; fill:; : c; color'/>", "x", "fill") == "a"
+    assert styled("<g id='x' style='FILL : a ; *stroke: b'/>", "x", "stroke") == "b"
+}
+
+test "ids weigh more than classes, those more than names, and later rules win" {
+    let css = r##"<style>
+        * { fill: #000; stroke: #000; opacity: 0.1; color: #000; }
+        #hero { fill: #f00; }
+        #hero#other { fill: #999; }
+        .c1 { fill: #0f0; stroke: #111; color: #111; }
+        .c2 { stroke: #222; }
+        rect { fill: #00f; stroke: #00f; opacity: 0.5; }
+        .c1 { color: #333; }
+        [data-k="v"] { visibility: hidden; }
+    </style><rect id="hero" class="c2 c1" data-k="v"/><rect id="plain"/><circle id="other"/>"##
+    assert styled(css, "hero", "fill") == "#f00" && styled(css, "hero", "stroke") == "#222"
+    assert styled(css, "hero", "color") == "#333" && styled(css, "hero", "opacity") == "0.5"
+    assert styled(css, "hero", "visibility") == "hidden"
+    assert styled(css, "plain", "fill") == "#00f" && styled(css, "plain", "color") == "#000" && styled(css, "plain", "visibility") == ""
+    assert styled(css, "other", "fill") == "#000" && styled(css, "other", "opacity") == "0.1"
+}
+
+/// Whether `selector` means the element `t` in a small tree.
+fn means(selector: str) -> bool {
+    let tree = "<g class='p q'><g id='mid' lang='en-GB'><path/>text<rect id='s1' class='one'/><rect id='s2' class='two'/>more<rect id='t' class='a  b' data-n='x y' title='hello world'/>end</g></g>"
+    styled("<style>$selector{fill:yes}</style>$tree", "t", "fill") == "yes"
+}
+
+test "selectors, one by one" {
+    for s in ["rect", "*", "#t", ".a", ".b", ".a.b", "rect.b#t", "g rect", "svg rect", ".p rect", ".p > #mid > .a", "g g rect", "svg > g > g > rect", ".two + rect", ".one ~ .a", ".one + .two + rect", ".one ~ rect ~ #t", "path ~ rect", "[title]", "[title='hello world']", "[title=\"hello world\"]", "[data-n~=y]", "[title^=hel]", "[title$=rld]", "[title*='o w']", "[lang|=en] > rect", "rect:last-child", "path:first-child ~ rect", ":last-child", "x, rect", "g , .a", ".q path + rect ~ .a"] {
+        if !means(s.replace("<", "&lt;")) { assert s == "" }
+    }
+    for s in ["Rect", ".A", "#T", ".c", ".a.c", "path rect", "g > g > g > rect", ".one + rect", "rect + .one ~ .a > *", ".a ~ rect", "[titel]", "[title='hello']", "[data-n~=z]", "[title^='']", "[title*='']", "[lang|=e] > rect", "rect:first-child", "rect:hover", "rect::before", "rect:nth-child(4)", ":not(.c)", "g:last-child > path:last-child ~ rect", "rect >", "> rect", "rect..a", "rect#", "", ".p > rect", "[=x]", "[title!=x]"] {
+        if means(s) { assert s == "" }
+    }
+}
+
+test "searching among ancestors goes back when it has to" {
+    let deep = "<g class='x'><g class='y'><g class='x'><g class='z'><g class='y'><a id='t'/></g></g></g></g></g>"
+    assert styled("<style>.x > .y a{fill:yes}</style>$deep", "t", "fill") == "yes"
+    assert styled("<style>.x > .y .z a{fill:yes}</style>$deep", "t", "fill") == "yes"
+    assert styled("<style>.y > .z .y a{fill:yes}</style>$deep", "t", "fill") == ""
+}
+
+test "comments, quotes, at-rules and blocks" {
+    let t = "<rect id='t' class='a'/>"
+    assert styled("<style>/* é */ .a/**/{ fill: /* } */ red /* open</style>$t", "t", "fill") == "red"
+    assert styled("<style>.a{stroke:\"/* } ; */\";fill:red}</style>$t", "t", "fill") == "red"
+    assert styled("<style>@import url(x);@media print{.a{fill:no}}@charset 'a;b';.a{fill:red}</style>$t", "t", "fill") == "red"
+    assert styled("<style>} .a{fill:red}</style>$t", "t", "fill") == "red"
+    assert styled("<style>.a{fill:url(a;b)}</style>$t", "t", "fill") == "url(a;b)"
+    assert styled("<style>.a{fill:red</style>$t", "t", "fill") == "red"
+    assert styled("<style type='text/less'>.a{fill:red}</style>$t", "t", "fill") == ""
+    assert styled("<style type=' TEXT/CSS '><![CDATA[.a{fill:red}]]></style>$t", "t", "fill") == "red"
+    assert styled("<rect id='t' style='fill:/* ; */blue;/**/stroke:red'/>", "t", "fill") == "blue"
+    assert styled("<rect id='t' style='fill:/* ; */blue;/**/stroke:red'/>", "t", "stroke") == "red"
+}
+
+test "style sheets have limits" {
+    let t = "<rect id='t' class='a'/>"
+    assert styled("<style>${".a{fill:red}".repeat(1024)}</style>$t", "t", "fill") == "red"
+    assert styled("<style>${".a{fill:red}".repeat(1025)}</style>$t", "t", "fill") == "refused"
+    assert styled("<style>.a{${"fill:red;".repeat(2049)}}</style>$t", "t", "fill") == "refused"
+    assert styled("<style>.a{fill:${"a ".repeat(4097)}}</style>$t", "t", "fill") == "refused"
+    assert styled("<style>/*${" ".repeat(65_536)}*/</style>$t", "t", "fill") == "refused"
+    assert styled("<style>${".a".repeat(33)}{fill:red}</style>$t", "t", "fill") == "refused"
+    assert styled("<style>g g g g g g g a{fill:red}</style>$t", "t", "fill") == "refused"
+    assert styled("<style>${"a,".repeat(20)}a{${"fill:red;".repeat(400)}}</style>$t", "t", "fill") == "refused"
+    assert styled("<rect id='t' style='${"fill:red;".repeat(129)}'/>", "t", "fill") == "refused"
+    assert styled("<rect id='t' style='fill:${"x".repeat(4096)}'/>", "t", "fill") == "refused"
+}
+
+test "a search that takes too long is refused" {
+    let deep = "<g class='a'>".repeat(100)
+    let file = "<style>.b .a .a .a .a .a .a{fill:red}</style>$deep<a id='t' class='a'/>${"</g>".repeat(100)}"
+    // Each part goes up the chain once, since what failed above cannot do better further up.
+    assert (styled_within(file, "t", "fill", 300) catch { _ => "refused" }) == ""
+    assert (styled_within(file, "t", "fill", 50) catch { _ => "refused" }) == "refused"
+}

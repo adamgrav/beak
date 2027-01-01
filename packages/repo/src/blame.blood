@@ -1,0 +1,58 @@
+/// Which commit each line of a file is from.
+namespace repo
+
+@derive(Eq)
+pub struct Blame {
+    /// The text as it was on disk.
+    pub text: str = ""
+    /// For each line, its place in `commits`, or none if it is not committed yet.
+    pub lines: Vec<Option<u32>> = Vec.new()
+    /// Without their parents and refs.
+    pub commits: Vec<Commit> = Vec.new()
+}
+
+/// Finds which commit each line of the file at `path` is from.
+pub fn blame(root: str, path: str) -> Blame needs { std.sys.Process, Shell } fails { Fault } {
+    parse_blame(lossy(output_of(writing(root, ["blame", "--porcelain", "--", path.clone()]))?))
+}
+
+priv fn parse_blame(out: str) -> Blame {
+    let blame = Blame {}
+    let known: std.Map<str, u32> = std.Map.new()
+    let now: Option<u32> = .None
+    let at: u64 = 0
+    while at < out.len {
+        let end = std.bytes.find_byte(out, at, out.len, '\n')
+        let next = std.num.min(end + 1, out.len)
+        // The text of the line itself, after which the next one begins.
+        if out.byte(at) == '\t' {
+            blame.text.push(out[at + 1..next])
+            blame.lines.push(now)
+            now = .None
+            at = next
+            continue
+        }
+        let space = std.bytes.find_byte(out, at, end, ' ')
+        let key = out[at..space]
+        let value = out[std.num.min(space + 1, end)..end]
+        match now {
+            .Some(i) => match key {
+                "author" => blame.commits[i.to_u64()].author = value.clone()
+                "author-time" => blame.commits[i.to_u64()].time = std.text.parse_i64(value) ?? 0
+                "summary" => blame.commits[i.to_u64()].subject = value.clone()
+                _ => {}
+            }
+            .None => if key.len >= 40 && std.text.skip_bytes(key, 0, { b => b == '0' }) < key.len {
+                if known.get_cloned_str(key) is .Some(i) {
+                    now = .Some(i)
+                } else {
+                    now = .Some(blame.commits.len().to_u32())
+                    known.insert(key.clone(), blame.commits.len().to_u32())
+                    blame.commits.push(Commit { id: key.clone() })
+                }
+            }
+        }
+        at = next
+    }
+    blame
+}

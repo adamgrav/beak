@@ -1,0 +1,73 @@
+/// The compact groups that stand before the edit controls in a single-file diff.
+namespace beak
+
+priv const PREV_CHANGE: u32 = 7
+priv const NEXT_CHANGE: u32 = 8
+priv const PREV_FILE: u32 = 9
+priv const NEXT_FILE: u32 = 10
+priv const WHOLE: u32 = 11
+
+@derive(Copy, Eq)
+struct Steps {
+    change: u32
+    changes: u32
+    file: u64
+    files: u64
+    captions: bool
+    wide: bool
+    folds: bool
+    whole: bool
+}
+
+fn Window.steps(s: Window, width: f32) -> Option<Steps> {
+    if !s.one_file() || width < 420.0 || s.changes.files.is_empty() { return .None }
+    let rows = s.changes.d.walk.rows
+    .Some(Steps {
+        change: s.changes.d.change_at(rows) ?? 0
+        changes: rows.len().to_u32()
+        file: s.changes.places[0]
+        files: s.viewed_changes().len
+        captions: width >= 860.0
+        wide: width >= 560.0
+        folds: !s.is_page(0) && !s.changes.files[0].hunks.is_empty()
+        whole: s.whole
+    })
+}
+
+fn Steps.buttons(s: Steps, mut out: Vec<diffview.Button>) {
+    if s.changes > 0 {
+        let caption = if s.captions { "Change ${s.change + 1} of ${s.changes}" } else { "" }
+        out.push(diffview.Button { id: PREV_CHANGE, icon: .Some(.ExpandUp), small: true, label: "Previous change", caption, disabled: s.file == 0 && s.change == 0 })
+        out.push(diffview.Button { id: NEXT_CHANGE, icon: .Some(.Expand), small: true, joined: true, label: "Next change", disabled: s.file + 1 == s.files && s.change + 1 == s.changes })
+    }
+    if !s.wide { return }
+    if s.files > 1 {
+        let caption = if s.captions { "File ${s.file + 1} of ${s.files}" } else { "" }
+        out.push(diffview.Button { id: PREV_FILE, icon: .Some(.ExpandLeft), small: true, label: "Previous file", caption, disabled: s.file == 0 })
+        out.push(diffview.Button { id: NEXT_FILE, icon: .Some(.ExpandRight), small: true, joined: true, label: "Next file", disabled: s.file + 1 == s.files })
+    }
+    if s.folds {
+        let label = if s.whole { "Fold what did not change" } else { "Show the whole file" }
+        out.push(diffview.Button { id: WHOLE, icon: .Some(.ExpandAll), small: true, label, on: !s.whole })
+    }
+}
+
+fn Window.step_button(mut s: Window, id: u32, mut tx: Tx) needs { Machine } {
+    if !s.one_file() { return }
+    if id == PREV_CHANGE || id == NEXT_CHANGE { s.step_in_changes(id == NEXT_CHANGE, mut tx) }
+    if id == PREV_FILE || id == NEXT_FILE { let _ = s.step_file(id == NEXT_FILE, mut tx) }
+    if id == WHOLE { s.show_whole() }
+}
+
+fn Window.read_step(mut s: Window, e: diffview.Event, mut tx: Tx) -> bool needs { Machine } {
+    if !s.one_file() || s.changes.d.editing.file is .Some(_) { return false }
+    let .Input { ev } = e else { return false }
+    let .Text { text } = ev.kind else { return false }
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt || ev.mods.shift { return false }
+    match text {
+        "j" | "k" => s.step_in_changes(text == "j", mut tx)
+        "[" | "]" => { let _ = s.step_file(text == "]", mut tx) }
+        _ => return false
+    }
+    true
+}

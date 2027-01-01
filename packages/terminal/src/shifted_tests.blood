@@ -1,0 +1,115 @@
+namespace terminal.tests
+
+priv fn shifted_panel() -> terminal.Panel {
+    let p = terminal.Panel {}
+    p.fit(400.0, 700.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    p.started(1, "zsh")
+    let _ = p.take_asks()
+    p
+}
+
+priv fn shifted_sent(mut p: terminal.Panel) -> str {
+    let out = ""
+    for a in p.take_asks() {
+        if a is .Shell { id: _, order: .Send { bytes, .. } } { out.push(bytes) }
+    }
+    out
+}
+
+priv fn shifted_event(move kind: ui.InputKind, mods: ui.Mods = ui.Mods {}, composed: bool = false) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 320.0, 280.0), mods, time_ns: 1, composed }
+}
+
+test "shifted printables keep their modifiers under kitty" {
+    let none = vt.Modes.default()
+    let apart = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE)
+    let all = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_REPORT_ALL)
+    let full = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_REPORT_ALL | vt.KITTY_ALTERNATE_KEYS | vt.KITTY_REPORT_TEXT)
+    assert terminal.encode_text("A", mods("s")) == .Some("A")
+    assert terminal.encode_text("!", mods("s")) == .Some("!")
+    assert terminal.encode(.Space, mods("s"), none) == .Some(" ")
+    assert terminal.encode_text("A", mods("s"), apart) == .Some("A")
+    assert terminal.encode_text("A", mods("s"), all) == .Some("\x1b[97;2u")
+    assert terminal.encode_text("A", mods("s"), full) == .Some("\x1b[97:65;2;65u")
+    assert terminal.encode_text("!", mods("s"), all) == .Some("\x1b[33;2u")
+    assert terminal.encode_text("!", mods("s"), full) == .Some("\x1b[33;2;33u")
+    assert terminal.encode(.Space, mods("s"), none, all) == .Some("\x1b[32;2u")
+    assert terminal.encode(.Space, mods("s"), none, full) == .Some("\x1b[32;2;32u")
+    assert terminal.encode_text(" ", mods("s"), full) == .Some("\x1b[32;2;32u")
+    // The same key repeated is reported the same way each time.
+    assert terminal.encode_text("A", mods("s"), all) == .Some("\x1b[97;2u")
+    assert terminal.encode_text("c", mods("c"), all) == .Some("\x1b[99;5u")
+    assert terminal.encode_text("c", mods("cs"), all) == .None
+    // Text of more than one scalar is sent raw, but Control never makes it text.
+    assert terminal.encode_text("two\n", mods(""), full) == .Some("two\n")
+    assert terminal.encode_text("two\n", mods("c"), full) == .None
+}
+
+test "typed, repeated and committed text reach the program once" {
+    let p = shifted_panel()
+    p.feed(1, "\x1b[>31u", 0)
+    let _ = p.take_asks()
+    p.handle(.Screen { e: shifted_event(.Text { text: "A" }, mods("s")) })
+    p.handle(.Screen { e: shifted_event(.Text { text: "!" }, mods("s")) })
+    p.handle(.Screen { e: shifted_event(.Key { key: .Space, repeat: false }, mods("s")) })
+    p.handle(.Screen { e: shifted_event(.Key { key: .Space, repeat: true }, mods("s")) })
+    assert shifted_sent(mut p) == "\x1b[97:65;2;65u\x1b[33;2;33u\x1b[32;2;32u\x1b[32;2;32u"
+    // A composed commit is sent as it is, once, without key encoding.
+    p.handle(.Screen { e: shifted_event(.Text { text: "日" }, ui.Mods {}, true) })
+    p.handle(.Screen { e: shifted_event(.Text { text: "かな" }, mods("c"), true) })
+    assert shifted_sent(mut p) == "日かな"
+    // A preedit that clears with its commit is raw as well.
+    p.handle(.Screen { e: shifted_event(.Composing { text: "に", caret: 3 }) })
+    p.handle(.Screen { e: shifted_event(.Text { text: "日" }) })
+    assert shifted_sent(mut p) == "日"
+}
+
+test "the terminal keeps Control C and leaves menu chords to the app" {
+    let p = shifted_panel()
+    for _ in 0..2u64 {
+        assert p.wants(shifted_event(.Key { key: .Char { ch: 'c' }, repeat: false }, mods("c")))
+        assert !p.wants(shifted_event(.Key { key: .Char { ch: 'g' }, repeat: false }, mods("c")))
+        assert !p.wants(shifted_event(.Key { key: .Char { ch: 'g' }, repeat: false }, mods("cs")))
+        assert !p.wants(shifted_event(.Key { key: .Char { ch: 'w' }, repeat: false }, mods("cs")))
+        assert !p.wants(shifted_event(.Key { key: .Tab, repeat: false }, mods("cs")))
+        assert !p.wants(shifted_event(.Key { key: .Tab, repeat: false }, mods("c")))
+        assert p.wants(shifted_event(.Key { key: .PageDown, repeat: false }, mods("ms")))
+        p.feed(1, "\x1b[>31u", 0)
+    }
+}
+
+test "hiding the terminal discards marked text without sending it to a session" {
+    let p = shifted_panel()
+    let id = p.typing()
+    assert id is .Some(_)
+    p.handle(.Screen { e: shifted_event(.Composing { text: "に", caret: 3 }) })
+    assert p.is_composing()
+    assert !p.wants(shifted_event(.Key { key: .Tab, repeat: false }, mods("c")))
+    p.handle(.Screen { e: shifted_event(.Key { key: .Up, repeat: false }) })
+    assert shifted_sent(mut p) == "\x1b[A"
+    p.hide()
+    assert p.typing() is .None && !p.is_composing()
+    p.toggle()
+    assert p.typing() == id && shifted_sent(mut p).is_empty()
+    p.handle(.Screen { e: shifted_event(.Composing { text: "に", caret: 3 }) })
+    p.add()
+    p.started(2, "zsh")
+    assert !p.is_composing() && p.typing() != id && shifted_sent(mut p).is_empty()
+}
+
+test "terminal handoff leaves candidate keys to the input method through commit" {
+    let p = shifted_panel()
+    p.handle(.Screen { e: shifted_event(.Composing { text: "に", caret: 3 }) })
+    let keys: Vec<ui.KeyIn> = [.Enter, .Escape, .Backspace, .Delete, .Tab]
+    for key in keys {
+        let e = shifted_event(.Key { key: key.clone(), repeat: false })
+        assert p.wants(e)
+        p.handle(.Screen { e })
+        assert p.is_composing() && shifted_sent(mut p).is_empty()
+    }
+    p.handle(.Screen { e: shifted_event(.Text { text: "日本" }, ui.Mods {}, true) })
+    assert !p.is_composing() && shifted_sent(mut p) == "日本"
+    p.handle(.Screen { e: shifted_event(.Key { key: .Enter, repeat: false }) })
+    assert shifted_sent(mut p) == "\r"
+}

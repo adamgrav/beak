@@ -1,0 +1,205 @@
+/// The source of a Markdown table, and changes to it that leave the rest of it as it is written.
+namespace repo
+
+@derive(Copy, Eq, Show)
+pub enum Align { None, Left, Center, Right }
+
+/// A line of a table, in the pieces that its unescaped pipes part it into.
+@derive(Eq, Show)
+priv struct TableLine {
+    indent: str
+    /// Whether it starts, and ends, with a pipe.
+    opened: bool
+    closed: bool
+    /// What is between the pipes, with the spaces around it.
+    cells: Vec<str>
+    after: str
+}
+
+priv fn TableLine.parse(line: view str) -> TableLine from {} {
+    let indent = line.len - std.text.trim_start_view(line).len
+    let body = std.text.trim_end_view(line[indent..])
+    let cells: Vec<str> = []
+    let (escaped, from) = (false, 0u64)
+    for i in 0..body.len {
+        let b = body.byte(i)
+        if b == '|' && !escaped {
+            cells.push(body[from..i].clone())
+            from = i + 1
+        }
+        escaped = b == '\\' && !escaped
+    }
+    cells.push(body[from..].clone())
+    let opened = cells.len() > 1 && cells[0].is_empty()
+    if opened { cells = cells.slice(1, cells.len()) }
+    let closed = cells.len() > 1 && cells[cells.len() - 1].is_empty()
+    if closed { cells.truncate(cells.len() - 1) }
+    TableLine { indent: line[0..indent].clone(), opened, closed, cells, after: line[indent + body.len..].clone() }
+}
+
+priv fn TableLine.write(l: TableLine, mut out: str) {
+    out.push(l.indent)
+    if l.opened { out.push("|") }
+    out.push(std.text.join(l.cells, "|"))
+    if l.closed { out.push("|") }
+    out.push(l.after)
+}
+
+/// Gives it `count` cells at least, and a pipe at both ends, so that empty ones count.
+priv fn TableLine.fill(mut l: TableLine, count: u64, with: str) {
+    if !(l.opened && l.closed) {
+        for i in 0..l.cells.len() {
+            let cell = l.cells[i].clone()
+            l.cells[i] = "${if cell.starts_with(" ") { "" } else { " " }}$cell${if cell.ends_with(" ") { "" } else { " " }}"
+        }
+    }
+    l.opened = true
+    l.closed = true
+    while l.cells.len() < count { l.cells.push(with.clone()) }
+}
+
+priv fn TableLine.insert(mut l: TableLine, at: u64, with: str) {
+    l.cells.push(with.clone())
+    let i = l.cells.len() - 1
+    while i > at {
+        l.cells.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// A table. Row 0 is its header; the line of dashes is not a row.
+@derive(Eq, Show)
+pub struct Table { priv lines: Vec<TableLine> }
+
+const EMPTY_CELL: str = "   "
+const DASHES: str = " --- "
+
+/// Reads a table that is known to be one: None if it hasn't even two lines.
+pub fn Table.parse(source: str) -> Option<Table> {
+    let lines: Vec<TableLine> = []
+    for line in source.split_views("\n") { lines.push(TableLine.parse(line)) }
+    if lines.len() > 1 { .Some(Table { lines }) } else { .None }
+}
+
+pub fn Table.text(t: Table) -> str {
+    let out = ""
+    for i in 0..t.lines.len() {
+        if i > 0 { out.push("\n") }
+        t.lines[i].write(mut out)
+    }
+    out
+}
+
+pub fn Table.rows(t: Table) -> u64 { t.lines.len() - 1 }
+pub fn Table.columns(t: Table) -> u64 { t.lines[1].cells.len() }
+
+/// Where the line of `row` is.
+priv fn line_of(row: u64) -> u64 { if row > 0 { row + 1 } else { 0 } }
+
+priv fn Table.trimmed(t: Table, line: u64, col: u64) -> str {
+    if col < t.lines[line].cells.len() { t.lines[line].cells[col].trim() } else { "" }
+}
+
+pub fn Table.align(t: Table, col: u64) -> Align {
+    let dashes = t.trimmed(1, col)
+    let (left, right) = (dashes.starts_with(":"), dashes.ends_with(":"))
+    if left && right { .Center } else if left { .Left } else if right { .Right } else { .None }
+}
+
+/// What a cell says, with its pipes as they read.
+pub fn Table.cell(t: Table, row: u64, col: u64) -> str { t.trimmed(line_of(row), col).replace("\\|", "|") }
+
+/// Puts `text` in a cell. It keeps the cell's width if there is room.
+pub fn Table.set(mut t: Table, row: u64, col: u64, text: str) {
+    let text = text.trim().replace("\n", " ").replace("|", "\\|")
+    let right = t.align(col) is .Right
+    let at = line_of(row)
+    if t.trimmed(at, col) == text { return }
+    if col >= t.lines[at].cells.len() || text.is_empty() { t.lines[at].fill(col + 1, EMPTY_CELL) }
+    let cell = t.lines[at].cells[col].clone()
+    let content = cell.trim().len
+    let before = cell.len - std.text.trim_start_view(cell).len
+    // The spaces of an empty one are all in front.
+    let (lead, trail) = if content == 0 {
+        (std.num.min(before, 1), std.num.max(before, 1) - 1)
+    } else {
+        (before, cell.len - before - content)
+    }
+    let (width, needed) = (letters(cell), letters(text))
+    if right {
+        trail = std.num.min(trail, 1)
+        lead = std.num.max(std.num.max(width, trail + needed) - trail - needed, std.num.min(lead, 1))
+    } else {
+        trail = std.num.max(std.num.max(width, lead + needed) - lead - needed, std.num.min(trail, 1))
+    }
+    t.lines[at].cells[col] = "${" ".repeat(lead)}$text${" ".repeat(trail)}"
+}
+
+priv fn letters(text: str) -> u64 {
+    let count = 0u64
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+/// Adds an empty row, to be `row`, which is not the header.
+pub fn Table.add_row(mut t: Table, row: u64) {
+    let cells = t.lines[1].cells.map { c => " ".repeat(std.num.max(letters(c), 3)) }
+    t.lines.push(TableLine { cells, opened: true, closed: true, ..t.lines[1].clone() })
+    let i = t.lines.len() - 1
+    while i > std.num.max(row, 1) + 1 {
+        t.lines.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Adds an empty column, to be `col`.
+pub fn Table.add_column(mut t: Table, col: u64) {
+    for i in 0..t.lines.len() {
+        let with = if i == 1 { DASHES } else { EMPTY_CELL }
+        t.lines[i].fill(col, with)
+        t.lines[i].insert(col, with)
+    }
+}
+
+pub fn Table.remove_row(mut t: Table, row: u64) {
+    if row == 0 || row >= t.rows() { return }
+    for i in line_of(row) + 1..t.lines.len() { t.lines.swap(i - 1, i) }
+    t.lines.truncate(t.lines.len() - 1)
+}
+
+pub fn Table.remove_column(mut t: Table, col: u64) {
+    if t.columns() < 2 { return }
+    for i in 0..t.lines.len() {
+        t.lines[i].fill(1, EMPTY_CELL)
+        let count = t.lines[i].cells.len()
+        if col >= count { continue }
+        for c in col + 1..count { t.lines[i].cells.swap(c - 1, c) }
+        t.lines[i].cells.truncate(count - 1)
+        t.lines[i].fill(1, EMPTY_CELL)
+    }
+}
+
+/// Swaps two rows, neither of them the header.
+pub fn Table.swap_rows(mut t: Table, a: u64, b: u64) { t.lines.swap(line_of(a), line_of(b)) }
+
+pub fn Table.swap_columns(mut t: Table, a: u64, b: u64) {
+    for i in 0..t.lines.len() {
+        t.lines[i].fill(std.num.max(a, b) + 1, EMPTY_CELL)
+        t.lines[i].cells.swap(a, b)
+    }
+}
+
+pub fn Table.set_align(mut t: Table, col: u64, align: Align) {
+    if col >= t.columns() { return }
+    let cell = t.lines[1].cells[col].clone()
+    let bare = cell.trim()
+    let (left, right) = match align {
+        .None => ("", "")
+        .Left => (":", "")
+        .Center => (":", ":")
+        .Right => ("", ":")
+    }
+    let dashes = std.num.max(bare.len, left.len + right.len + 1) - left.len - right.len
+    let lead = cell.len - std.text.trim_start_view(cell).len
+    t.lines[1].cells[col] = "${cell[0..lead]}$left${"-".repeat(dashes)}$right${cell[lead + bare.len..]}"
+}

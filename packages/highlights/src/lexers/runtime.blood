@@ -1,0 +1,216 @@
+/// What the lexers' code calls: its memory, and the few instructions that Blood says differently.
+///
+/// Nothing here stops the program. An access outside the memory, or a lexer that never returns,
+/// takes the fuel away instead; every function and loop looks at the fuel and returns at once
+/// when it's gone, and the caller finds it below zero.
+namespace highlights.lexers
+
+/// WebAssembly's page size.
+const PAGE: u64 = 65536
+
+/// The fuel that every call starts with, and what it gets for each byte of memory. The memory
+/// holds the whole text, so there's more fuel for more text.
+const FUEL: i64 = 4_194_304
+const FUEL_PER_BYTE: i64 = 32
+
+@inline(always)
+pub fn Memory.refuel(mut m: Memory) { m.fuel = FUEL + FUEL_PER_BYTE * m.bytes.len().to_i64() }
+
+/// Whether the last call went wrong, and so said nothing true.
+pub fn Memory.failed(m: Memory) -> bool { m.fuel < 0 }
+
+/// Pays for one call or one turn of a loop. True once there's nothing left to pay with.
+@inline(always)
+@overflow(wrap)
+pub fn Memory.tick(mut m: Memory) -> bool {
+    m.fuel -= 1
+    m.fuel < 0
+}
+
+@cold
+pub fn Memory.trap(mut m: Memory) { m.fuel = -1 }
+
+@inline(always)
+priv fn b32(c: bool) -> u32 { if c { 1 } else { 0 } }
+
+/// Each lane of a mask as all ones or all zeroes.
+@inline(always)
+priv fn lanes(mask: simd<bool, 16>) -> simd<u8, 16> { std.simd.boolx16.select_u8(mask, 255, 0) }
+
+/// Signed lanes, made to compare as they should without a sign.
+@inline(always)
+priv fn flip(v: simd<u8, 16>) -> simd<u8, 16> { v ^ std.simd.u8x16.splat(128) }
+
+/// The loads and stores: `offset` past `a`, with the lowest byte first. `ld16s` keeps the sign.
+@inline(always)
+@overflow(wrap)
+pub fn Memory.ld8(mut m: Memory, a: u32, offset: u64) -> u32 {
+    let at = a.to_u64() + offset
+    if at < m.bytes.len() { return m.bytes[at].to_u32() }
+    m.trap()
+    0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.ld16(mut m: Memory, a: u32, offset: u64) -> u32 {
+    let at = a.to_u64() + offset
+    if at + 2 <= m.bytes.len() { return std.bytes.load_u16_le(m.bytes, at).to_u32() }
+    m.trap()
+    0
+}
+
+@inline(always)
+pub fn Memory.ld16s(mut m: Memory, a: u32, offset: u64) -> u32 { m.ld16(a, offset).to_i16().to_u32() }
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.ld32(mut m: Memory, a: u32, offset: u64) -> u32 {
+    let at = a.to_u64() + offset
+    if at + 4 <= m.bytes.len() { return std.bytes.load_u32_le(m.bytes, at) }
+    m.trap()
+    0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.ld64(mut m: Memory, a: u32, offset: u64) -> u64 {
+    let at = a.to_u64() + offset
+    if at + 8 <= m.bytes.len() { return std.bytes.load_u64_le(m.bytes, at) }
+    m.trap()
+    0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.ld128(mut m: Memory, a: u32, offset: u64) -> simd<u8, 16> {
+    let at = a.to_u64() + offset
+    if at + 16 <= m.bytes.len() { return std.simd.u8x16.load(m.bytes, at) }
+    m.trap()
+    std.simd.u8x16.splat(0)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.st8(mut m: Memory, a: u32, offset: u64, v: u32) {
+    let at = a.to_u64() + offset
+    if at < m.bytes.len() { m.bytes[at] = v.to_u8() } else { m.trap() }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.st16(mut m: Memory, a: u32, offset: u64, v: u32) {
+    let at = a.to_u64() + offset
+    if at + 2 <= m.bytes.len() { m.bytes.put_u16_le(at, v.to_u16()) } else { m.trap() }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.st32(mut m: Memory, a: u32, offset: u64, v: u32) {
+    let at = a.to_u64() + offset
+    if at + 4 <= m.bytes.len() { m.bytes.put_u32_le(at, v) } else { m.trap() }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.st64(mut m: Memory, a: u32, offset: u64, v: u64) {
+    let at = a.to_u64() + offset
+    if at + 8 <= m.bytes.len() { m.bytes.put_u64_le(at, v) } else { m.trap() }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Memory.st128(mut m: Memory, a: u32, offset: u64, v: simd<u8, 16>) {
+    let at = a.to_u64() + offset
+    if at + 16 <= m.bytes.len() { store_lanes(v, mut m.bytes.slice_mut(at, at + 16)) } else { m.trap() }
+}
+
+@inline(always)
+priv fn store_lanes(v: simd<u8, 16>, mut to: [u8]) { std.simd.u8x16.store(v, mut to, 0) }
+
+/// Moves `n` bytes, which may overlap where they come from.
+pub fn Memory.shift(mut m: Memory, to: u32, from: u32, n: u32) {
+    let size = m.bytes.len()
+    if to.to_u64() + n.to_u64() > size || from.to_u64() + n.to_u64() > size {
+        m.trap()
+        return
+    }
+    m.bytes.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
+}
+
+pub fn Memory.fill(mut m: Memory, to: u32, v: u32, n: u32) {
+    let at = to.to_u64()
+    let end = at + n.to_u64()
+    if end > m.bytes.len() {
+        m.trap()
+        return
+    }
+    let bytes: [u8] = m.bytes.slice_mut(at, end)
+    bytes.fill(v.to_u8())
+}
+
+pub fn Memory.page_count(m: Memory) -> u32 { (m.bytes.len() / PAGE).to_u32() }
+
+/// Adds `pages` to the memory, and says how many there were, or `u32.MAX` if there can't be more.
+pub fn Memory.grow(mut m: Memory, pages: u32) -> u32 {
+    let old = m.bytes.len() / PAGE
+    let new = old + pages.to_u64()
+    if new > 65536 { return std.u32.MAX }
+    m.grow_to(new)
+    old.to_u32()
+}
+
+/// Makes the memory at least `pages` long.
+pub fn Memory.grow_to(mut m: Memory, pages: u64) {
+    let size = pages * PAGE
+    if size <= m.bytes.len() { return }
+    if size > m.bytes.cap() {
+        // A quarter more than asked for, but at most 2 MiB more: a text that needs one more
+        // page shouldn't double what it takes.
+        let spare = std.num.min(pages / 4, 32) * PAGE
+        m.bytes.reserve_u8(size + spare - m.bytes.len())
+    }
+    m.bytes.resize_u8(size, 0)
+}
+
+pub fn Memory.div(mut m: Memory, a: u32, b: u32) -> u32 {
+    if b != 0 { return a / b }
+    m.trap()
+    0
+}
+
+pub fn Memory.rem(mut m: Memory, a: u32, b: u32) -> u32 {
+    if b != 0 { return a % b }
+    m.trap()
+    0
+}
+
+/// The character in the `len` bytes at `at`.
+pub fn Memory.char_at(m: Memory, at: u32, len: u32) -> Option<u32> {
+    let from = at.to_u64()
+    let to = from + len.to_u64()
+    if len == 0 || to > m.bytes.len() { return .None }
+    let bytes: [u8] = m.bytes.view_of()[from..to]
+    if !std.bytes.is_valid_utf8(bytes) { return .None }
+    let first = bytes[0].to_u32()
+    if first < 0x80 { return .Some(first) }
+    let n: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    let c = first & (0x7fu32 >> n.to_u32())
+    for i in 1..n { c = c << 6 | (bytes[i] & 0x3f).to_u32() }
+    .Some(c)
+}
+
+/// Whether a character may start an identifier, as `\p{ID_Start}` says.
+pub fn Memory.is_id_start(m: Memory, at: u32, len: u32) -> u32 {
+    if m.char_at(at, len) is .Some(c) { b32(highlights.unicode.is_id_start(c)) } else { 0 }
+}
+
+/// Whether a character may go on an identifier, as `\p{ID_Continue}` and the two joiners do.
+pub fn Memory.is_id_continue(m: Memory, at: u32, len: u32) -> u32 {
+    if m.char_at(at, len) is .Some(c) { b32(c == 0x200c || c == 0x200d || highlights.unicode.is_id_continue(c)) } else { 0 }
+}
+
+/// Languages that the host adds, of which there are none.
+pub fn Memory.fence_language(m: Memory, at: u32, len: u32) -> u32 { 0 }
+pub fn Memory.fence_lex(m: Memory, lang: u32, from: u32, to: u32, reset: u32, state: u32, out: u32) -> u32 { 0 }
+pub fn Memory.lex_line(m: Memory, at: u32, len: u32, reset: u32, state: u32, state_len: u32) -> u32 { 0 }

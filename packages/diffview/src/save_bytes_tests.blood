@@ -1,0 +1,56 @@
+/// The bytes inline editing saves, and the copies it does not make on the way.
+namespace diffview.tests
+
+priv fn save_bytes_open(old: str, new: str) -> diffview.Diff {
+    let files = [diffs.diff(.Some("a.txt"), .Some("a.txt"), old.clone(), new.clone())]
+    let d = diffview.Diff {}
+    d.show(files, ["a.txt"])
+    assert d.edit(files, 0, .Some(1))
+    d
+}
+
+test "saving CRLF text builds the bytes in one copy" {
+    let line = "1234567890abcd"
+    let text = std.text.with_capacity(16 * 1024)
+    for _ in 0..1024u64 {
+        text.push(line)
+        text.push("\r\n")
+    }
+    assert text.len == 16 * 1024
+    let d = save_bytes_open(text, text)
+    assert d.editing.edit.text.stretches() > 1
+    let before = std.perf.heap_bytes()
+    let saved = d.editing.text()
+    let used = std.perf.heap_bytes() - before
+    assert saved == text
+    // One 16 KiB allocation; an LF copy and its CRLF replacement would exceed 24 KiB.
+    assert used < 24_000
+}
+
+test "inline text keeps the file's line ending convention and final break" {
+    let crlf = save_bytes_open("a\r\nb\r\n", "a\r\nb\r\n")
+    assert crlf.editing.text() == "a\r\nb\r\n"
+    let mixed = save_bytes_open("a\r\nb\nc", "a\r\nb\nc")
+    assert mixed.editing.text() == "a\r\nb\r\nc"
+    let open = save_bytes_open("a\nb", "a\nb")
+    assert open.editing.text() == "a\nb"
+    let lone = save_bytes_open("a\rb\n", "a\rb\n")
+    assert lone.editing.text() == "a\rb\n"
+}
+
+test "pasted CR, CRLF and LF breaks save with the file's line endings and undo" {
+    let files = [diffs.diff(.Some("a.txt"), .Some("a.txt"), "old\r\n", "old\r\n")]
+    let d = diffview.Diff {}
+    d.show(files, ["a.txt"])
+    assert d.edit(files, 0, .Some(1))
+    let out = d.paste(files, "a\rb\r\nc\nd")
+    assert out.did == .Changed { file: 0 } && out.now is .Some(_)
+    assert d.editing.edit.text.same("a\nb\nc\ndold\n")
+    assert d.editing.edit.caret().focus == 7
+    assert d.editing.text() == "a\r\nb\r\nc\r\ndold\r\n"
+    assert d.editing.edit.undo() && d.editing.text() == "old\r\n"
+    let plain = d.paste(files, "x\r\ny")
+    assert plain.did == .Changed { file: 0 }
+    assert d.editing.edit.text.same("x\nyold\n")
+    assert d.editing.text() == "x\r\nyold\r\n"
+}

@@ -1,0 +1,337 @@
+/// Dragging dirty tabs between windows, conflicts that leave both sides intact, and tab identity.
+namespace beak
+
+priv fn roll_folder(name: str, files: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = folder(name, [])
+    for f in files { let _ = try std.sys.Fs.write_atomic("$root/$f", "$f\n") }
+    root
+}
+
+test "dragging a dirty tab to another window moves its draft once and keeps other tabs" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("dirty-drag", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let other = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => { s.open("a", .None, true, mut tx); s.open("b", .None, true, mut tx) } })
+        let _ = app.step(other, { mut s, mut tx => s.open("a", .None, true, mut tx) })
+        let _ = app.step(main, { mut s, mut tx => {
+            let i = s.pane.find("b") ?? 0
+            s.activate(i)
+            s.pane.open[i].edit.insert("draft ")
+            s.typed(mut tx)
+        } })
+        let old = app.windows[1].pane.open[0].id
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, "b") }
+        let asked = app.drop(d, other, .None)
+        assert asked.any({ a => a.win == other && a.wish is .FocusWindow })
+        let change = app.movement()
+        assert change.len() == 2 && change[0].number == other && change[1].number == main
+        assert change[0].kept.drafts[0].text == "draft b\n" && change[1].kept.drafts.is_empty()
+        assert app.windows[0].open_paths() == ["a"] && app.windows[0].pane.active == 0
+        assert !app.windows[0].edits.is_unsaved("b") && app.windows[0].edits.disk("b") is .None
+        assert app.windows[1].open_paths() == ["a", "b"] && app.windows[1].pane.open[0].id == old
+        assert app.windows[1].pane.active == 1 && app.windows[1].pane.open[1].path == "b"
+        assert !app.windows[1].pane.open[1].preview && app.windows[1].pane.open[1].id != old
+        assert app.windows[1].edits.draft("b") == .Some("draft b\n") && (app.windows[1].edits.disk("b") ?? "") == "b\n"
+    }
+}
+
+test "a conflicting dirty drag leaves both windows and their tabs untouched" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("drag-conflict", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let other = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("one ")
+            s.typed(mut tx)
+        } })
+        let _ = app.step(other, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("two ")
+            s.typed(mut tx)
+        } })
+        let one_id = app.windows[0].pane.open[0].id
+        let two_id = app.windows[1].pane.open[0].id
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, "a") }
+        let asked = app.drop(d, other, .None)
+        assert asked.is_empty() && app.movement().is_empty()
+        assert app.windows[0].pane.open.len() == 1 && app.windows[0].pane.open[0].id == one_id
+        assert app.windows[0].pane.active == 0 && app.windows[0].pane.open[0].path == "a" && app.windows[0].edits.draft("a") == .Some("one a\n")
+        assert app.windows[1].pane.open.len() == 1 && app.windows[1].pane.open[0].id == two_id
+        assert app.windows[1].pane.active == 0 && app.windows[1].pane.open[0].path == "a" && app.windows[1].edits.draft("a") == .Some("two a\n")
+        let .Some(asking) = app.windows[1].asking() else { assert false; return }
+        assert asking.title == "Can’t move it here" && asking.message.contains("other changes in this window")
+    }
+}
+
+test "dragging a dirty tab into a window that has the file keeps that tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("merge-drag", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let other = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => { s.open("b", .None, true, mut tx); s.open("a", .None, true, mut tx) } })
+        let _ = app.step(other, { mut s, mut tx => s.open("a", .None, false, mut tx) })
+        let _ = app.step(main, { mut s, mut tx => {
+            s.pane.open[1].edit.insert("draft ")
+            s.typed(mut tx)
+        } })
+        let kept = app.windows[0].pane.open[0].id
+        let existing = app.windows[1].pane.open[0].id
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, "a") }
+        let _ = app.drop(d, other, .None)
+        assert app.windows[0].open_paths() == ["b"] && app.windows[0].pane.open[0].id == kept
+        assert !app.windows[0].edits.is_unsaved("a")
+        assert app.windows[1].open_paths() == ["a"] && app.windows[1].pane.open[0].id == existing
+        assert app.windows[1].pane.active == 0 && !app.windows[1].pane.open[0].preview
+        assert app.windows[1].edits.draft("a") == .Some("draft a\n") && (app.windows[1].edits.disk("a") ?? "") == "a\n"
+    }
+}
+
+test "a dirty tab detaches to a small window and returns to the main one" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("dirty-return", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => {
+            s.open("b", .None, true, mut tx)
+            s.open("a", .None, true, mut tx)
+            s.pane.open[1].edit.insert("main ")
+            s.typed(mut tx)
+        } })
+        let kept = app.windows[0].pane.open[0].id
+        let _ = app.step(main, { mut s, mut tx => s.run_command(.MoveTabToANewWindow, mut tx) })
+        assert app.windows.len() == 2
+        assert app.windows[1].is_small() && app.windows[1].kin.owner == .Some(app.windows[0].kin.id)
+        assert app.windows[0].open_paths() == ["b"] && app.windows[0].pane.open[0].id == kept
+        assert !app.windows[0].edits.is_unsaved("a")
+        assert app.windows[1].open_paths() == ["a"] && app.windows[1].edits.draft("a") == .Some("main a\n")
+        let small = app.windows[1].key
+        let sent = app.movement()
+        assert sent.len() == 2 && sent[0].number == small && sent[1].number == main
+        assert sent[0].kept.drafts[0].text == "main a\n" && sent[1].kept.drafts.is_empty()
+        let old = app.windows[1].pane.open[0].id
+        let _ = app.step(small, { mut s, mut tx => {
+            s.pane.open[0].edit.set_caret(0)
+            s.pane.open[0].edit.insert("small ")
+            s.typed(mut tx)
+        } })
+        assert app.windows[1].edits.draft("a") == .Some("small main a\n")
+        assert app.movement().is_empty()
+        let asked = app.step(small, { mut s, mut tx => s.run_command(.MoveTabsBackToMainWindow, mut tx) })
+        assert asked.any({ a => a.win == small && a.wish is .Forget })
+        let back = app.movement()
+        assert back.len() == 2 && back[0].number == main && back[1].number == small
+        assert back[0].kept.drafts[0].text == "small main a\n" && back[1].kept.is_empty()
+        assert app.windows.len() == 1 && app.windows[0].open_paths() == ["b", "a"]
+        assert app.windows[0].pane.active == 1 && app.windows[0].pane.open[0].id == kept && app.windows[0].pane.open[1].id != old
+        assert app.windows[0].edits.draft("a") == .Some("small main a\n")
+    }
+}
+
+test "a rejected handoff to a window that cannot read the file leaves no second draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("failed-drop", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let other = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("draft ")
+            s.typed(mut tx)
+        } })
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, "a") }
+        std.sys.Fs.remove("$root/a")?
+        let _ = app.drop(d, other, .None)
+        assert app.movement().is_empty()
+        assert app.windows[0].edits.draft("a") == .Some("draft a\n")
+        assert app.windows[1].edits.draft("a") is .None && !app.windows[1].has("a")
+        assert app.windows[1].edits.ask is .Some(.Notice { .. })
+    }
+}
+
+test "two simultaneous handoffs cannot overwrite one another during close" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("two-returns", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let id = app.windows[0].kin.id
+        for word in ["one ", "two "] {
+            let small = app.open(.Some(root.clone()), .Some(id))
+            let _ = app.step(small, { mut s, mut tx => {
+                s.open_in_window("a", .None, true, mut tx)
+                s.pane.open[0].edit.insert(word)
+                s.typed(mut tx)
+            } })
+        }
+        let _ = app.step(main, { mut s, mut tx => s.close_window(mut tx) })
+        assert app.windows.len() == 2 && !app.windows[0].closing
+        let first = app.windows[0].edits.draft("a") ?? ""
+        let second = app.windows[1].edits.draft("a") ?? ""
+        let both: Vec<str> = [first, second]
+        assert both.contains("one a\n") && both.contains("two a\n")
+        assert app.windows[1].edits.ask is .Some(.Notice { .. })
+    }
+}
+
+test "the tab drag follows the pressed buffer through a reorder and stops if it closes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("held-tab", ["a", "b", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 17 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for path in ["a", "b", "c"] { s.open(path, .None, true, mut tx) }
+        let side = s.pane.id
+        let first = s.pane.open[0].id
+        s.dispatch(.Tabs { side, e: .Down { tab: 0, x: 8.0, y: 8.0, clicks: 1 } }, mut tx)
+        s.dispatch(.Tabs { side, e: .Over { tab: .Some(1), close: false, x: 90.0, y: 10.0 } }, mut tx)
+        assert s.pane.strip.dragging
+        s.send_tab("a", side, .In { side, at: .Some(3) }, false, mut tx)
+        assert s.pane.open[0].path == "b" && s.pane.open[2].id == first
+        assert s.pane.strip.held is .Some((id, _, _)) && id == first
+        s.close_here(["a"], mut tx)
+        tx.wishes.clear()
+        s.dispatch(.Tabs { side, e: .Up { x: 110.0, y: 11.0 } }, mut tx)
+        assert !tx.wishes.any({ w => w is .Drag { dropped: true, .. } })
+        assert !s.pane.strip.dragging && s.pane.strip.held is .None
+        assert s.open_paths() == ["b", "c"]
+    }
+}
+
+test "releasing a tab over the other side ends its original drag" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("up-on-beside", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        for path in ["a", "b"] { s.open(path, .None, true, mut tx) }
+        let old = s.pane.id
+        s.send_tab("b", old, .Side { right: true }, false, mut tx)
+        let side = s.pane.id
+        s.dispatch(.Tabs { side, e: .Down { tab: 0, x: 7.0, y: 7.0, clicks: 1 } }, mut tx)
+        s.dispatch(.Tabs { side, e: .Over { tab: .None, close: false, x: 140.0, y: 9.0 } }, mut tx)
+        tx.wishes.clear()
+        s.dispatch(.Tabs { side: old, e: .Up { x: 81.0, y: 11.0 } }, mut tx)
+        assert tx.wishes.any({ w => w is .Drag { side: source, dropped: true } && source == side })
+        s.dispatch(.Tabs { side: old, e: .Cancel }, mut tx)
+        assert !s.pane.strip.dragging && s.pane.strip.held is .None
+    }
+}
+
+test "a stale drag cannot retire an untitled draft after another edit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let app = App.new(1)
+        let from = app.open(.None, .None)
+        let to = app.open(.None, .None)
+        let _ = app.step(from, { mut s, mut tx => {
+            s.new_tab(mut tx)
+            s.pane.open[0].edit.insert("first")
+            s.typed(mut tx)
+        } })
+        let path = app.windows[0].pane.path() ?? ""
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, path) }
+        let _ = app.step(from, { mut s, mut tx => {
+            s.pane.open[0].edit.insert(" second")
+            s.typed(mut tx)
+        } })
+        let _ = app.drop(d, to, .Some(.Side { right: true }))
+        assert app.windows[0].edits.draft(path) == .Some("first second")
+        assert app.windows[0].has(path) && app.windows[1].edits.unsaved().is_empty()
+        assert app.windows[1].open_paths().is_empty() && app.movement().is_empty()
+    }
+}
+
+test "a later edit in one of two offered tabs cancels the entire move" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("stale-group", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let id = app.windows[0].kin.id
+        let small = app.open(.Some(root.clone()), .Some(id))
+        let _ = app.step(small, { mut s, mut tx => {
+            for path in ["a", "b"] {
+                s.open_in_window(path, .None, true, mut tx)
+                s.pane.open[s.pane.active].edit.insert("draft ")
+                s.typed(mut tx)
+            }
+        } })
+        app.windows[0].closing = true
+        let _ = app.step(small, { mut s, mut tx => {
+            s.return_tabs(mut tx)
+            s.pane.open[s.pane.active].edit.insert("later ")
+            s.typed(mut tx)
+        } })
+        assert app.windows.len() == 2 && app.windows[0].key == main && !app.windows[0].closing
+        assert app.windows[0].edits.unsaved().is_empty() && !app.windows[0].has("a") && !app.windows[0].has("b")
+        assert app.windows[1].edits.draft("a") == .Some("draft a\n")
+        assert app.windows[1].edits.draft("b") == .Some("draft later b\n")
+        assert app.movement().is_empty()
+        let _ = app.step(small, { mut s, mut tx => s.return_tabs(mut tx) })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        assert app.windows[0].edits.draft("b") == .Some("draft later b\n")
+    }
+}
+
+test "detaching a tab cannot overwrite a later edit in the same step" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("late-detach", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.tab_to_window("a", .None, mut tx)
+            s.pane.open[0].edit.insert("later ")
+            s.typed(mut tx)
+        } })
+        assert app.windows.len() == 1 && app.windows[0].has("a")
+        assert app.windows[0].edits.draft("a") == .Some("later a\n") && app.movement().is_empty()
+    }
+}
+
+test "closing the owner gathers an identically named untitled draft before asking" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("two-untitled", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let id = app.windows[0].kin.id
+        let small = app.open(.Some(root.clone()), .Some(id))
+        for win in [small, main] {
+            let _ = app.step(win, { mut s, mut tx => {
+                s.new_tab(mut tx)
+                s.pane.open[0].edit.insert(if win == main { "original" } else { "remote" })
+                s.typed(mut tx)
+            } })
+        }
+        let first = app.windows[0].pane.path() ?? ""
+        assert is_untitled(first) && app.windows[1].pane.path() == .Some(first.clone())
+        let _ = app.step(small, { mut s, mut tx => {
+            s.return_tabs(mut tx)
+            s.pane.open[0].edit.insert(" later")
+            s.typed(mut tx)
+        } })
+        assert app.windows.len() == 2 && app.windows[0].edits.draft(first) == .Some("original")
+        assert app.windows[1].edits.draft(first) == .Some("remote later")
+        let _ = app.step(main, { mut s, mut tx => s.close_window(mut tx) })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        let s = app.windows[0]
+        assert !s.closing && s.edits.ask is .Some(.Unsaved { paths, then: .CloseWindow }) && paths.len() == 2
+        let second = s.pane.path() ?? ""
+        assert first != second && is_untitled(second)
+        assert s.edits.draft(first) == .Some("original") && s.edits.draft(second) == .Some("remote later")
+        let moved = app.movement()
+        assert moved.len() == 2 && moved[0].number == main && moved[0].kept.drafts.len() == 2
+        assert moved[1].number == small && moved[1].kept.drafts.is_empty()
+    }
+}

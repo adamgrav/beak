@@ -1,0 +1,186 @@
+/// The row of tabs above the text, as it shows.
+namespace beak
+
+pub const TABS_H: f32 = 36.0
+priv const CLOSE_W: f32 = 20.0
+
+/// How a row of tabs is scrolled and what the mouse is at.
+pub struct Strip {
+    pub x: f32 = 0.0
+    /// The tab that shows is to be in sight.
+    pub follows: bool = true
+    pub over: Option<u64> = .None
+    pub over_close: bool = false
+    /// Buffer id and pointer position at mouse down. The tab can move while held.
+    pub held: Option<(u64, f32, f32)> = .None
+    pub dragging: bool = false
+}
+
+/// What the mouse did to a row of tabs. `x` and `y` are places in it, `at` is how far it was scrolled.
+pub enum TabEvent {
+    Activate { tab: u64 }
+    Down { tab: u64, x: f32, y: f32, clicks: u32 }
+    Close { tab: u64 }
+    Menu { tab: u64 }
+    /// Over a tab or none, and its close button.
+    Over { tab: Option<u64>, close: bool, x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Cancel
+    Leave
+    Wheel { to: f32 }
+}
+
+/// Resist eviction by long file lists and rapid tab changes in the general text cache.
+/// The key must change even for a move between windows.
+struct TabSize {
+    host: u64
+    pixels: f32
+    path: str
+    diff: Option<DiffTab>
+    preview: bool
+    width: f32
+}
+
+fn Buffer.tab_width(b: Buffer, host: u64, pixels: f32) -> Option<f32> {
+    let .Some(m) = b.tab_size else { return .None }
+    if m.host == host && m.pixels == pixels && m.path == b.path && m.diff == b.diff && m.preview == b.preview { .Some(m.width) } else { .None }
+}
+
+fn tab_size(title_w: f32) -> f32 { (68.0f32 + title_w).ceil() }
+
+fn Buffer.measure_tab(b: Buffer, host: u64) -> f32 needs { ui.WindowHost } {
+    tab_size(ui.WindowHost.measure_text(host, b.tab_label(), 13.0, tab_font(b).face.to_u64(), ""))
+}
+
+/// Short rows are already covered by the window cache.
+fn Pane.settle_tabs(mut p: Pane, host: u64, pixels: f32) -> bool needs { ui.WindowHost } {
+    if host == 0 || p.open.len() < 12 { return false }
+    let changed = false
+    for b in mut p.open {
+        if b.tab_width(host, pixels) is .Some(_) { continue }
+        let width = b.measure_tab(host)
+        b.tab_size = .Some(TabSize { host, pixels, path: b.path.clone(), diff: b.diff.clone(), preview: b.preview, width })
+        changed = true
+    }
+    changed
+}
+
+/// Where each tab starts and how wide it is.
+priv fn Window.spans(s: Window, p: Pane, mut v: ui.View<TabEvent>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.with_capacity(p.open.len())
+    let x: f32 = 0.0
+    for b in p.open {
+        let w = b.tab_width(s.host, s.pixels) ?? tab_size(v.measure_text(b.tab_label(), tab_font(b)))
+        out.push((x, w))
+        x += w
+    }
+    out
+}
+
+fn tab_font(b: Buffer) -> ui.Font { if b.preview { ui.Font.sized(13.0, kit.FACE_ITALIC) } else { kit.face(13.0) } }
+
+/// How far the row is scrolled as it shows `w` wide.
+fn Strip.offset(t: Strip, spans: [(f32, f32)], active: u64, w: f32) -> f32 {
+    if spans.len == 0 { return 0.0 }
+    let (last, last_w) = spans[spans.len - 1]
+    let most = std.num.max(last + last_w - w, 0.0)
+    let x = std.num.clamp(t.x, 0.0, most)
+    if !t.follows || active >= spans.len { return x }
+    let (from, wide) = spans[active]
+    if wide >= w { return from }
+    std.num.clamp(if from < x { from } else if from + wide > x + w { from + wide - w } else { x }, 0.0, most)
+}
+
+/// Include a tab touching either edge, just as the painter does.
+fn visible_tabs(spans: [(f32, f32)], x: f32, w: f32) -> (u64, u64) {
+    let first = spans.partition_point({ t => t.0 - x + t.1 < 0.0 })
+    let last = spans.partition_point({ t => t.0 - x <= w })
+    (first, std.num.max(first, last))
+}
+
+/// The tabs of `p`, `w` wide. A tab that is alone has the whole width.
+pub fn Window.draw_tabs(s: Window, p: Pane, mut v: ui.View<TabEvent>, w: f32) {
+    let in_use = p.id == s.pane.id
+    let spans = s.spans(p, mut v)
+    let x = p.strip.offset(spans, p.active, w)
+    v.stack("tabs", ui.Box { w: .Fixed(w), h: .Fixed(TABS_H), style: v.style(ui.Style { bg: .Some(kit.rgb(if p.open.len() == 1 { kit.BG } else { kit.PANEL })), clip_children: true }) }) { mut v =>
+        let (first, last) = visible_tabs(spans, x, w)
+        for i in first..last {
+            let b = p.open[i]
+            let (from, wide) = spans[i]
+            let left = from - x
+            let on = i == p.active
+            let over = p.strip.over == .Some(i)
+            if on || over { kit.fill(mut v, left, 0.0, wide, TABS_H, kit.rgb(if on { kit.BG } else { 0x1f1f1f })) }
+            let file = match b.diff {
+                .None => kit.icon_for(b.path)
+                .Some(t) => match t.file {
+                    .Some(f) => kit.icon_for(f.path)
+                    .None => kit.FileIcon { icon: .Changes, color: kit.MUTED }
+                }
+            }
+            kit.icon(mut v, file.icon, left + 12.0, 10.0, 16.0, kit.rgb(file.color))
+            let room = wide - 68.0
+            let title = b.tab_label()
+            kit.put(mut v, title, left + 34.0, 8.0, room + 2.0, 20.0, kit.rgb(if on && in_use { kit.TEXT } else { kit.MUTED }), tab_font(b))
+            let close = left + wide - 8.0 - CLOSE_W
+            if over && p.strip.over_close { kit.fill(mut v, close, 8.0, CLOSE_W, CLOSE_W, kit.rgb(kit.SEPARATOR), 5.0) }
+            let dirty = s.is_dirty(b)
+            if dirty {
+                kit.fill(mut v, close + 7.0, 15.0, 6.0, 6.0, kit.rgb(kit.TEXT), 3.0)
+            } else {
+                kit.icon(mut v, .Close, close + 2.0, 10.0, 16.0, kit.rgb(kit.MUTED))
+            }
+        }
+        if s.spot is .Some(.Tab { side, at }) && side == p.id {
+            let edge = if at < spans.len() { spans[at].0 } else if spans.is_empty() { 0.0 } else { let (from, wide) = spans[spans.len() - 1]; from + wide - 2.0 }
+            kit.fill(mut v, edge - x, 0.0, 2.0, TABS_H, kit.rgb(kit.MODIFIED))
+        }
+        // Paint commands must precede all child nodes on the same canvas.
+        for i in first..last {
+            let b = p.open[i]
+            let (from, wide) = spans[i]
+            let left = from - x
+            let close = left + wide - 8.0 - CLOSE_W
+            widgets.tab_actions(mut v, b.id, w, ui.Rect.new(left, 0.0, wide, TABS_H),
+                ui.Rect.new(close, 8.0, CLOSE_W, CLOSE_W), b.tab_label(), i == p.active, if s.is_dirty(b) { "unsaved" } else { "" },
+                .Activate { tab: i }, .Close { tab: i })
+        }
+    }
+    v.describe(0, if p.current() is .Some(b) { "Open files, ${b.tab_label()}" } else { "Open files" })
+    v.on_input() { move e =>
+        let at = tab_at(spans, e.x + x)
+        let close = at is .Some(i) && e.x + x >= spans[i].0 + spans[i].1 - 8.0 - CLOSE_W && e.x + x < spans[i].0 + spans[i].1 - 8.0 && e.y >= 8.0 && e.y < 28.0
+        match e.kind {
+            .Down { button, clicks } => {
+                let .Some(i) = at else { return .Take }
+                if button == .Right || e.mods.ctrl { return .Send(.Menu { tab: i }) }
+                if button == .Middle || close { return .Send(.Close { tab: i }) }
+                .Send(.Down { tab: i, x: e.x, y: e.y, clicks })
+            }
+            .Move => .Send(.Over { tab: at, close, x: e.x, y: e.y })
+            .Up { .. } => .Send(.Up { x: e.x, y: e.y })
+            .Cancel => .Send(.Cancel)
+            .Leave => .Send(.Leave)
+            .Wheel { dx, dy, .. } => .Send(.Wheel { to: x + if dx.abs() > dy.abs() { dx } else { dy } })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn tab_at(spans: [(f32, f32)], x: f32) -> Option<u64> {
+    let i = spans.partition_point({ t => t.0 + t.1 <= x })
+    if i < spans.len && x >= spans[i].0 { .Some(i) } else { .None }
+}
+
+/// Where a tab goes that is dropped at `x` of the row, before the tab there or after it.
+pub fn Window.tab_place(s: Window, p: Pane, mut v: ui.View<TabEvent>, x: f32, w: f32) -> u64 {
+    let spans = s.spans(p, mut v)
+    p.drop_at(spans, x, w)
+}
+
+/// The insertion point uses the very same scroll adjustment as the visible tabs.
+fn Pane.drop_at(p: Pane, spans: [(f32, f32)], x: f32, w: f32) -> u64 {
+    let at = x + p.strip.offset(spans, p.active, w)
+    spans.partition_point({ t => t.0 + t.1 / 2.0 <= at })
+}

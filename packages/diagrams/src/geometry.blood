@@ -1,0 +1,167 @@
+/// Points, boxes and outlines.
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+pub struct Pt { pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: f32, pub h: f32 }
+
+/// The box from the corner (`x0`, `y0`) to the corner (`x1`, `y1`).
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+/// A box that holds nothing yet, to be grown with [[Rect.add]].
+const NOWHERE: Rect = Rect { x0: std.f32.MAX, y0: std.f32.MAX, x1: std.f32.MIN, y1: std.f32.MIN }
+
+fn pt(x: f32, y: f32) -> Pt { Pt { x, y } }
+
+fn Pt.shift(p: Pt, dx: f32, dy: f32) -> Pt { Pt { x: p.x + dx, y: p.y + dy } }
+
+fn Pt.is_finite(p: Pt) -> bool { p.x.is_finite() && p.y.is_finite() }
+
+/// The box of this size around `c`.
+fn Size.around(s: Size, c: Pt) -> Rect {
+    Rect { x0: c.x - s.w / 2.0, y0: c.y - s.h / 2.0, x1: c.x + s.w / 2.0, y1: c.y + s.h / 2.0 }
+}
+
+fn Rect.width(r: Rect) -> f32 { r.x1 - r.x0 }
+fn Rect.height(r: Rect) -> f32 { r.y1 - r.y0 }
+fn Rect.center(r: Rect) -> Pt { Pt { x: (r.x0 + r.x1) / 2.0, y: (r.y0 + r.y1) / 2.0 } }
+
+fn Rect.grown(r: Rect, by: f32) -> Rect { Rect { x0: r.x0 - by, y0: r.y0 - by, x1: r.x1 + by, y1: r.y1 + by } }
+
+/// Grows the box until `p`, with `by` around it, is inside.
+fn Rect.add(mut r: Rect, p: Pt, by: f32) {
+    r.x0 = r.x0.min(p.x - by)
+    r.y0 = r.y0.min(p.y - by)
+    r.x1 = r.x1.max(p.x + by)
+    r.y1 = r.y1.max(p.y + by)
+}
+
+fn Rect.join(a: Rect, b: Rect) -> Rect {
+    Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
+}
+
+/// Whether two boxes share some area.
+fn Rect.meets(a: Rect, b: Rect) -> bool { a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0 }
+
+/// Whether `p` is inside or on the edge.
+fn Rect.holds(r: Rect, p: Pt) -> bool { p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1 }
+
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 { v.max(lo).min(hi) }
+
+fn dist(a: Pt, b: Pt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn lerp(a: Pt, b: Pt, t: f32) -> Pt { Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// From `a` toward `b`, one long.
+fn unit(a: Pt, b: Pt) -> Pt {
+    let d = dist(a, b).max(0.000001)
+    Pt { x: (b.x - a.x) / d, y: (b.y - a.y) / d }
+}
+
+/// The point at `t` along the cubic curve from `a` to `b` with the controls `c1` and `c2`.
+fn bezier(a: Pt, c1: Pt, c2: Pt, b: Pt, t: f32) -> Pt {
+    let u = 1.0 - t
+    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    Pt { x: k0 * a.x + k1 * c1.x + k2 * c2.x + k3 * b.x, y: k0 * a.y + k1 * c1.y + k2 * c2.y + k3 * b.y }
+}
+
+/// Appends the curve without its start, in steps of about `step` points but `least` to `most` of them.
+fn push_bezier(mut out: Vec<Pt>, a: Pt, c1: Pt, c2: Pt, b: Pt, step: f32, least: f32, most: f32) {
+    let n = clamp(((dist(a, c1) + dist(c1, c2) + dist(c2, b)) / step).ceil(), least, most).to_u64()
+    for s in 1..=n { out.push(bezier(a, c1, c2, b, s.to_f32() / n.to_f32())) }
+}
+
+/// Whether `p` is inside the outline, by the even-odd rule.
+fn inside(outline: [Pt], p: Pt) -> bool {
+    let odd = false
+    for i in 0..outline.len {
+        let a = outline[i]
+        let b = outline[if i + 1 == outline.len { 0 } else { i + 1 }]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) { odd = !odd }
+    }
+    odd
+}
+
+fn box_outline(r: Rect) -> Vec<Pt> { [pt(r.x0, r.y0), pt(r.x1, r.y0), pt(r.x1, r.y1), pt(r.x0, r.y1)] }
+
+/// The outline of a box whose corners have the radius `radius`.
+fn rounded(r: Rect, radius: f32) -> Vec<Pt> {
+    let k: f32 = 0.0
+    if radius.is_finite() { k = radius.min((r.x1 - r.x0) / 2.0).min((r.y1 - r.y0) / 2.0).max(0.0) }
+    if k < 0.5 { return box_outline(r) }
+    let out: Vec<Pt> = Vec.with_capacity(28)
+    push_corner(mut out, pt(r.x1 - k, r.y0 + k), k, -90.0)
+    push_corner(mut out, pt(r.x1 - k, r.y1 - k), k, 0.0)
+    push_corner(mut out, pt(r.x0 + k, r.y1 - k), k, 90.0)
+    push_corner(mut out, pt(r.x0 + k, r.y0 + k), k, 180.0)
+    out
+}
+
+priv fn push_corner(mut out: Vec<Pt>, c: Pt, r: f32, from: f32) {
+    for i in 0..=6 { out.push(on_ellipse(c, r, r, from + 90.0 * i.to_f32() / 6.0)) }
+}
+
+fn radians(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+
+/// The point of an ellipse at an angle in degrees, clockwise from the right.
+fn on_ellipse(c: Pt, rx: f32, ry: f32, degrees: f32) -> Pt {
+    let (sin, cos) = radians(degrees).sin_cos()
+    Pt { x: c.x + rx * cos, y: c.y + ry * sin }
+}
+
+/// The arc of an ellipse between two angles in degrees, in `steps` pieces.
+fn arc(c: Pt, rx: f32, ry: f32, from: f32, to: f32, steps: u64) -> Vec<Pt> {
+    let out: Vec<Pt> = Vec.with_capacity(steps + 1)
+    push_arc(mut out, c, rx, ry, from, to, steps)
+    out
+}
+
+fn push_arc(mut out: Vec<Pt>, c: Pt, rx: f32, ry: f32, from: f32, to: f32, steps: u64) {
+    for i in 0..=steps { out.push(on_ellipse(c, rx, ry, from + (to - from) * i.to_f32() / steps.to_f32())) }
+}
+
+fn ellipse(c: Pt, rx: f32, ry: f32) -> Vec<Pt> {
+    [on_ellipse(c, rx, ry, 360.0 * i.to_f32() / 48.0) for i in 0..48]
+}
+
+/// An arrowhead with its tip at `tip` that points along `dir`, which is one long.
+fn arrowhead(tip: Pt, dir: Pt, len: f32, width: f32) -> Vec<Pt> {
+    let base = pt(tip.x - dir.x * len, tip.y - dir.y * len)
+    let (nx, ny) = (-dir.y * width / 2.0, dir.x * width / 2.0)
+    [tip, base.shift(nx, ny), base.shift(-nx, -ny)]
+}
+
+/// The diamond of a composition or an aggregation.
+fn diamond_head(tip: Pt, dir: Pt, len: f32, width: f32) -> Vec<Pt> {
+    let mid = pt(tip.x - dir.x * len / 2.0, tip.y - dir.y * len / 2.0)
+    let (nx, ny) = (-dir.y * width / 2.0, dir.x * width / 2.0)
+    [tip, mid.shift(nx, ny), pt(tip.x - dir.x * len, tip.y - dir.y * len), mid.shift(-nx, -ny)]
+}
+
+/// A smooth curve through all of `pts`.
+fn smooth(pts: [Pt]) -> Vec<Pt> {
+    if pts.len < 3 { return pts.to_vec() }
+    let last = pts.len - 1
+    let out: Vec<Pt> = [pts[0]]
+    for i in 0..last {
+        let (a, b) = (pts[i], pts[i + 1])
+        let (ta, tb) = (tangent(pts, i), tangent(pts, i + 1))
+        push_bezier(mut out, a, a.shift(ta.x / 3.0, ta.y / 3.0), b.shift(-tb.x / 3.0, -tb.y / 3.0), b, 4.0, 2.0, 48.0)
+    }
+    out
+}
+
+priv fn tangent(pts: [Pt], i: u64) -> Pt {
+    let last = pts.len - 1
+    let a = if i == 0 { pts[0] } else { pts[i - 1] }
+    let b = if i == last { pts[last] } else { pts[i + 1] }
+    let k: f32 = if i == 0 || i == last { 1.0 } else { 0.5 }
+    Pt { x: (b.x - a.x) * k, y: (b.y - a.y) * k }
+}

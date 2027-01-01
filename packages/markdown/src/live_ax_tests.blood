@@ -1,0 +1,225 @@
+namespace markdown.tests
+
+const AX_TEXT: str = "# Title\n\nA [docs](https://example.com) here.\n\n- [ ] first\n- [x] second\n\n```rust\nlet x = 1;\n```\n"
+
+test "visible live Markdown identifies and activates tasks, links and Copy" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(AX_TEXT, 700.0, 620.0)
+        defer { r.close() }
+        assert r.speak("root/page/heading 0/target") == "Title, heading"
+        assert r.speak("root/page/link 0/target") == "docs, button, https://example.com"
+        assert r.speak("root/page/task 0/target") == "first, switch"
+        assert r.speak("root/page/task 1/target") == "second, switch, checked"
+        assert r.speak("root/page/copy 0/target") == "Copy code, button"
+        r.activate("root/page/link 0/target")
+        assert r.s.links == ["https://example.com"]
+        r.activate("root/page/copy 0/target")
+        assert r.s.copied == "let x = 1;"
+        r.activate("root/page/task 0/target")
+        assert r.s.e.text.all().contains("[x] first")
+        assert r.speak("root/page/task 0/target") == "first, switch, checked"
+        r.activate("root/page/task 1/target")
+        assert r.s.e.text.all().contains("[ ] second")
+    }
+}
+
+test "visible live Markdown uses parsed headings and omits controls below the page" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let text = "Top\n===\n\n"
+        for i in 0..60u64 { text.push("row $i\n\n") }
+        text.push(AX_TEXT)
+        let r = desk(text, 600.0, 180.0)
+        defer { r.close() }
+        assert r.speak("root/page/heading 0/target") == "Top, heading"
+        for key in ["heading 1", "task 0", "link 0", "copy 0"] {
+            assert r.speak("root/page/$key/target").is_empty()
+        }
+        r.activate("root/page/task 0/target")
+        assert r.s.e.text.all() == text
+    }
+}
+
+test "table rails expose labelled buttons at rest with mouse geometry" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(TABLE, 700.0, 400.0)
+        defer { r.close() }
+        assert r.speak("root/page/add column 0/target") == "Add column, button"
+        assert r.speak("root/page/add row 0/target") == "Add row, button"
+        let at = r.s.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let (gw, gh) = if r.s.l.blocks[0].grid is .Some(g) { (g.w(), g.h()) } else { assert false; (0.0f32, 0.0f32) }
+        assert r.rect("root/page/add column 0/target") == .Some(ui.Rect.new(at.x + gw + 4.0, at.y, 18.0, gh))
+        assert r.rect("root/page/add row 0/target") == .Some(ui.Rect.new(at.x, at.y + gh + 4.0, gw, 14.0))
+        r.s.e.locked = true
+        rest(mut r)
+        assert r.speak("root/page/add column 0/target").is_empty()
+        assert r.speak("root/page/add row 0/target").is_empty()
+    }
+}
+
+test "returning the keyboard to a reading page accepts undo without accepting text" {
+    let l = markdown.Live {}
+    let e = editor.Edit.new("- [ ] task", .Page)
+    let shelf = markdown.Shelf {}
+    l.fit(e, mut shelf, "task.md", 700.0, 400.0)
+    let action = markdown.PageAction { rev: e.rev(), control: .Task { i: 0 } }
+    assert l.activate(mut e, mut shelf, action, 0).changed
+    l.take_keys(false)
+    let focus = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 700.0, 400.0), mods: ui.Mods {}, time_ns: 1 }
+    let _ = l.handle(mut e, mut shelf, focus)
+    assert !l.is_focused()
+    assert e.text.all() == "- [x] task"
+    let undo = ui.InputEvent { kind: .Key { key: .Char(122), repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 700.0, 400.0), mods: ui.Mods { cmd: true }, time_ns: 2 }
+    assert l.wants(e, undo)
+    let _ = l.handle(mut e, mut shelf, undo)
+    assert !l.is_focused() && e.text.all() == "- [ ] task"
+}
+
+priv fn reading_focus(mut r: kit.Rig<Desk, Msg>) -> ui.Id {
+    let .Some(at) = r.run.find_slot(1) else { return ui.Id.none() }
+    let .Some(slot) = r.run.take_slot(at) else { return ui.Id.none() }
+    let focus = slot.session.scene.a11y.reported_focus()
+    r.run.restore_slot(at, move slot)
+    focus
+}
+
+test "screen reader focus follows the page and the cell sharing its keyboard route" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(TABLE, 700.0, 400.0)
+        defer { r.close() }
+        press(mut r, 0)
+        assert reading_focus(mut r) == kit.id_of("root/page/page")
+        let (x, y) = cell(r, 0, 1, 0)
+        r.click(x, y)
+        rest(mut r)
+        assert reading_focus(mut r) == kit.id_of("root/page/cell/across/in/Cell")
+        r.text("at")
+        rest(mut r)
+        assert in_cell(r) == "1,0 cat|"
+        assert reading_focus(mut r) == kit.id_of("root/page/cell/across/in/Cell")
+        press(mut r, 0)
+        assert reading_focus(mut r) == kit.id_of("root/page/page")
+    }
+}
+
+priv fn reading_owner(mut r: kit.Rig<Desk, Msg>) -> ui.Id {
+    let .Some(at) = r.run.find_slot(1) else { return ui.Id.none() }
+    let .Some(slot) = r.run.take_slot(at) else { return ui.Id.none() }
+    let focus = ui.Scene.focused(slot.session.scene)
+    r.run.restore_slot(at, move slot)
+    focus
+}
+
+priv fn ax_half(bits: u64) -> i32 {
+    let low = (bits & 0xffff_ffffu64).to_i64()
+    (if low >= 0x8000_0000 { low - 0x1_0000_0000 } else { low }).to_i32()
+}
+
+priv fn ax_focus(mut r: kit.Rig<Desk, Msg>, path: str) needs { ui.WindowHost } {
+    let bits = kit.id_of(path).bits
+    r.post(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, ax_half(bits), ax_half(bits >> 32u64))
+}
+
+test "native accessibility focus on a Markdown field round-trips through its owner" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk(TABLE, 700.0, 400.0)
+        defer { r.close() }
+        assert reading_owner(mut r).is_none()
+        ax_focus(mut r, "root/page/page")
+        assert reading_owner(mut r) == kit.id_of("root/page")
+        assert reading_focus(mut r) == kit.id_of("root/page/page")
+    }
+}
+
+struct GateDesk {
+    e: editor.Edit
+    l: markdown.Live = markdown.Live {}
+    shelf: markdown.Shelf = markdown.Shelf {}
+    modal: bool = false
+}
+
+enum GateMsg { Page { e: ui.InputEvent }, Activate { action: markdown.PageAction }, Other }
+
+priv fn gate_draw(s: GateDesk, mut v: ui.View<GateMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+        s.l.draw(s.e, s.shelf, mut v, "page", true, 0, { move e => GateMsg.Page { e } }, { a => GateMsg.Activate { action: a } })
+        v.col("tools", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: 410.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+            v.row("bar", ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+                v.button_box("other", "Other", .Fixed(100.0), .Fixed(24.0), ui.StyleId.none(), GateMsg.Other)
+            }
+        }
+        if s.modal {
+            let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(kit.rgba(0, 0.555)) })
+            v.col("modal", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v => v.describe_dialog() }
+        }
+    }
+}
+
+priv fn gate_on(mut s: GateDesk, move msg: GateMsg, move cmds: ui.Cmds<GateMsg>) -> ui.Cmds<GateMsg> {
+    match move msg {
+        .Page { e } => { let _ = s.l.handle(mut s.e, mut s.shelf, e) }
+        .Activate { action } => { let _ = s.l.activate(mut s.e, mut s.shelf, action, 0) }
+        .Other => {}
+    }
+    cmds
+}
+
+test "semantic accessibility focus reaches the current table field through its owner" {
+    let w = ui.Scene.open<GateMsg>(256u64, 700.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let e = editor.Edit.new(TABLE, .Page)
+    let l = markdown.Live {}
+    let shelf = markdown.Shelf {}
+    l.fit(e, mut shelf, "README.md", 700.0, 400.0)
+    let app = GateDesk { e, l, shelf }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+
+    let owner = kit.id_of("root/page")
+    w.input_with(mut app, ui.Input.Focus { id: kit.id_of("root/page/page") }, gate_draw, gate_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    assert ui.Scene.focused(w) == owner
+    assert w.a11y.reported_focus() == kit.id_of("root/page/page")
+
+    let other = kit.id_of("root/tools/bar/other")
+    w.input_with(mut app, ui.Input.Focus { id: other }, gate_draw, gate_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    assert ui.Scene.focused(w) == other
+    w.input_with(mut app, ui.Input.Focus { id: kit.id_of("root/page/drawn") }, gate_draw, gate_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    assert ui.Scene.focused(w) == other
+
+    let at = app.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let (x, y): (f32, f32) = if app.l.blocks[0].grid is .Some(g) {
+        let c = g.inside(1, 0)
+        (at.x + c.x + c.w - 2.0, at.y + c.y + 11.0)
+    } else { (0.0, 0.0) }
+    let down = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1 }, x, y,
+        rect: ui.Rect.new(0.0, 0.0, 700.0, 400.0), mods: ui.Mods {}, time_ns: 1,
+    }
+    ui.dispatch_with(mut w, mut app, GateMsg.Page { e: down }, gate_draw, gate_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    let field = kit.id_of("root/page/cell/across/in/Cell")
+    assert w.a11y.node(field) is .Some(_)
+    w.input_with(mut app, ui.Input.Focus { id: field }, gate_draw, gate_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    assert ui.Scene.focused(w) == owner
+    assert w.a11y.reported_focus() == field
+}
+
+test "semantic accessibility focus respects modal gating" {
+    let w = ui.Scene.open<GateMsg>(256u64, 700.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let e = editor.Edit.new(TABLE, .Page)
+    let l = markdown.Live {}
+    let shelf = markdown.Shelf {}
+    l.fit(e, mut shelf, "README.md", 700.0, 400.0)
+    let app = GateDesk { e, l, shelf, modal: true }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    let field = kit.id_of("root/page/page")
+    assert w.a11y.node(field) is .None
+    w.input_with(mut app, ui.Input.Focus { id: field }, gate_draw, gate_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gate_draw)
+    assert ui.Scene.focused(w).is_none()
+}

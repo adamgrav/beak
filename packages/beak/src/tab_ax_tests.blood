@@ -1,0 +1,156 @@
+/// Accessibility of the tabs above the editor.
+namespace beak
+
+@derive(Copy)
+enum AxMsg {
+    Activate { tab: u64 }
+    Close { tab: u64 }
+    Down { tab: u64 }
+    Over { tab: Option<u64>, close: bool }
+    Wheel { to: f32 }
+    Other
+}
+
+struct TabAxApp {
+    s: Window
+    w: f32
+    heard: Vec<AxMsg> = []
+}
+
+priv fn ax_map(e: TabEvent) -> AxMsg {
+    match e {
+        .Activate { tab } => .Activate { tab }
+        .Close { tab } => .Close { tab }
+        .Down { tab, .. } => .Down { tab }
+        .Over { tab, close, .. } => .Over { tab, close }
+        .Wheel { to } => .Wheel { to }
+        _ => .Other
+    }
+}
+
+priv fn tab_ax_draw(a: TabAxApp, mut v: ui.View<AxMsg>) {
+    v.col("root", ui.Box { w: .Fixed(a.w), h: .Fixed(TABS_H) }) { mut v =>
+        v.scope("heard", |move e: TabEvent| -> AxMsg { ax_map(e) }, |mut v| {
+            a.s.draw_tabs(a.s.pane, mut v, a.w)
+        })
+    }
+}
+
+priv fn tab_ax_on(mut a: TabAxApp, move msg: AxMsg, move cmds: ui.Cmds<AxMsg>) -> ui.Cmds<AxMsg> {
+    a.heard.push(msg)
+    cmds
+}
+
+priv fn tab_ax_app(paths: [str], active: u64, w: f32 = 420.0) -> TabAxApp {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 7 }, edits: Edits { root: "/repo" } }
+    let id: u64 = 1
+    for path in paths {
+        s.pane.open.push(Buffer.new(id, path, "", .None, false))
+        id += 1
+    }
+    s.pane.active = active
+    TabAxApp { s, w }
+}
+
+priv fn tab_ax_open(app: TabAxApp) -> ui.Scene<AxMsg> {
+    let scene = ui.Scene.open<AxMsg>(128u64, app.w, TABS_H)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, tab_ax_draw)
+    scene
+}
+
+priv fn ax_tabs() -> ui.Id { ui.key("root").child("heard").child("tabs") }
+
+priv fn ax_tab(id: u64) -> ui.Id {
+    ax_tabs().index(id).child("cell").child("tab")
+}
+
+priv fn ax_close(id: u64) -> ui.Id {
+    ax_tabs().index(id).child("cell").child("close-slot").child("close")
+}
+
+test "visible editor tabs expose titles, selected and dirty state, and close buttons" {
+    let app = tab_ax_app(["a.txt", "b.rs", "c.md"], 0)
+    app.s.edits.opened("a.txt", "a\n")
+    app.s.edits.changed("a.txt", "draft\n")
+    app.s.edits.opened("b.rs", "b\n")
+    app.s.edits.changed("b.rs", "draft\n")
+    let w = tab_ax_open(app)
+    // A paint after the first child node is rejected. All three labels
+    // must be present in the display list as well as in the accessible tree.
+    let bytes = w.slab.v.decl.bytes.view_of()
+    for title in ["a.txt", "b.rs", "c.md"] {
+        assert w.slab.v.decl.paint_texts.any { t =>
+            let from = t.byte_off.to_u64()
+            let to = from + t.byte_len.to_u64()
+            std.bytes.eq(bytes[from..to], title)
+        }
+    }
+    assert w.a11y.speak(ax_tabs()) == "group, Open files, a.txt"
+    assert w.a11y.speak(ax_tab(1)) == "a.txt, button, unsaved, selected"
+    assert w.a11y.speak(ax_tab(2)) == "b.rs, button, unsaved"
+    assert w.a11y.speak(ax_tab(3)) == "c.md, button"
+    assert w.a11y.speak(ax_close(1)) == "Close a.txt, button"
+    assert w.a11y.speak(ax_close(2)) == "Close b.rs, button"
+
+    let .Some(t0) = ui.Scene.rect_of(w, ax_tab(1)) else { assert false; return }
+    assert t0.x == 0.0 && t0.y == 0.0 && t0.w > 20.0 && t0.h == TABS_H
+    let .Some(t1) = ui.Scene.rect_of(w, ax_tab(2)) else { assert false; return }
+    assert (t1.x - t0.w).abs() < 0.001 && t1.y == 0.0 && t1.h == TABS_H
+    let .Some(c0) = ui.Scene.rect_of(w, ax_close(1)) else { assert false; return }
+    assert (c0.x - (t0.w - 28.0)).abs() < 0.001 && c0.y == 8.0 && c0.w == 20.0 && c0.h == 20.0
+}
+
+test "screen readers can activate tabs and close buttons" {
+    let app = tab_ax_app(["a.txt", "b.txt"], 0)
+    let w = tab_ax_open(app)
+    w.input_with(mut app, .Activate { id: ax_tab(2) }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 1 && app.heard[0] is .Activate { tab: 1 }
+    w.input_with(mut app, .Activate { id: ax_close(2) }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 2 && app.heard[1] is .Close { tab: 1 }
+    w.input_with(mut app, .Activate { id: ax_tab(1) }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 3 && app.heard[2] is .Activate { tab: 0 }
+}
+
+test "pointer and wheel still reach the row over the accessible children" {
+    let app = tab_ax_app(["a.txt", "b.txt"], 0)
+    let w = tab_ax_open(app)
+    let .Some(t0) = ui.Scene.rect_of(w, ax_tab(1)) else { assert false; return }
+    w.input_with(mut app, .Down { x: t0.x + 10.0, y: t0.y + 12.0 }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 1 && app.heard[0] is .Down { tab: 0 }
+    w.input_with(mut app, .Move { x: t0.x + 10.0, y: t0.y + 12.0 }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 2 && app.heard[1] is .Over { tab: .Some(0), close: false }
+    w.input_with(mut app, .Wheel { x: t0.x + 10.0, y: t0.y + 12.0, dy: 12.0 }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 3
+    let .Wheel { to } = app.heard[2] else { assert false; return }
+    assert to == 12.0
+    w.input_with(mut app, .Up { x: t0.x + 10.0, y: t0.y + 12.0 }, tab_ax_draw, tab_ax_on)
+    app.heard.clear()
+    // A press on the close button still closes through the row's pointer handler.
+    w.input_with(mut app, .Down { x: t0.x + t0.w - 18.0, y: t0.y + 18.0 }, tab_ax_draw, tab_ax_on)
+    assert app.heard.len() == 1 && app.heard[0] is .Close { tab: 0 }
+}
+
+test "tabs that are not visible have no accessible children" {
+    let app = tab_ax_app([
+        "a-very-long-file-name-0.txt", "a-very-long-file-name-1.txt", "a-very-long-file-name-2.txt",
+        "a-very-long-file-name-3.txt", "a-very-long-file-name-4.txt", "a-very-long-file-name-5.txt",
+        "a-very-long-file-name-6.txt", "a-very-long-file-name-7.txt", "a-very-long-file-name-8.txt",
+    ], 0, 120.0)
+    app.s.pane.strip.x = 900.0
+    app.s.pane.strip.follows = false
+    let w = tab_ax_open(app)
+    let visible: u64 = 0
+    let hidden: u64 = 0
+    for i in 0..9 {
+        if w.a11y.node(ax_tab(i + 1)) is .Some(_) {
+            visible += 1
+        } else {
+            hidden += 1
+            assert w.a11y.node(ax_close(i + 1)) is .None
+        }
+    }
+    assert visible > 0 && hidden > 0
+    assert w.a11y.node(ax_tab(1)) is .None
+}

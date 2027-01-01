@@ -1,0 +1,220 @@
+namespace beak
+
+test "collects conflicts and markers once per revision" {
+    let b = Buffer.new(1, "a.txt", "a\n<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\nb\n", .None, false)
+    b.fit_conflicts(false)
+    assert b.conflict.rev is .None && b.view.fills.is_empty()
+    b.fit_conflicts(true)
+    assert b.conflict.all.len() == 1 && b.conflict.all[0].all == (1, 6)
+    assert b.conflict.markers && b.view.fills.len() == 2
+    assert b.view.fills[0].from == 1 && b.view.fills[0].end == 3
+    assert b.view.fills[1].from == 4 && b.view.fills[1].end == 6
+    let rev = b.conflict.rev
+    b.fit_conflicts(true)
+    assert rev == b.conflict.rev
+    b.edit.set_caret(0)
+    b.edit.insert("x")
+    b.fit_conflicts(true)
+    assert b.conflict.rev != rev
+    assert b.edit.undo()
+    b.fit_conflicts(true)
+    assert b.conflict.all.len() == 1
+    b.fit_conflicts(false)
+    assert b.conflict.rev is .None && b.view.fills.is_empty()
+    let broken = Buffer.new(2, "b.txt", "a\n<<<<<<< ours\nleft\n", .None, false)
+    broken.fit_conflicts(true)
+    assert broken.conflict.markers && broken.conflict.all.is_empty()
+    let plain = Buffer.new(3, "c.txt", "Title\n=======\n", .None, false)
+    plain.fit_conflicts(true)
+    assert !plain.conflict.markers
+}
+
+test "selects and reveals the first conflict and loops through them" {
+    let text = "0\n<<<<<<< a\n1\n=======\n2\n>>>>>>> b\nmid\n<<<<<<< c\n3\n=======\n4\n>>>>>>> d\nmid\n<<<<<<< e\n5\n=======\n6\n>>>>>>> f\nend\n"
+    let b = Buffer.new(2, "a.md", text, .None, false)
+    b.view.fit(b.edit, 400.0, 100.0)
+    b.fit_conflicts(true)
+    assert b.shown is .Page
+    b.go_to_conflict(1)
+    assert b.shown is .Source && b.focused
+    assert b.edit.caret().focus == b.line(2).0
+    assert b.current_conflict() == .Some(0)
+
+    // The next conflict is far enough down to be brought into view.
+    let _ = b.view.scroll.to(0.0, 0.0)
+    assert b.step_conflict(true)
+    assert b.edit.caret().focus == b.line(8).0
+    assert b.view.scroll.y > 0.0
+    assert b.current_conflict() == .Some(1)
+
+    assert b.step_conflict(true)
+    assert b.edit.caret().focus == b.line(14).0
+    // Next wraps to the first, and previous wraps to the last.
+    assert b.step_conflict(true)
+    assert b.edit.caret().focus == b.line(2).0
+    assert b.step_conflict(false)
+    assert b.edit.caret().focus == b.line(14).0
+    assert b.step_conflict(false)
+    assert b.edit.caret().focus == b.line(8).0
+
+    let none = Buffer.new(3, "b.txt", "plain\n", .None, false)
+    none.fit_conflicts(true)
+    assert none.conflict.all.is_empty()
+    assert !none.step_conflict(true)
+    assert none.current_conflict() is .None
+}
+
+test "keeps ours, theirs or both with mixed whitespace and undo" {
+    let original = "start\n<<<<<<< HEAD\n  ours\tline  \n\tsecond ours\n||||||| base\n old \n=======\n theirs\tline  \n  second theirs\n>>>>>>> feature\nend\n"
+    let cases = [
+        (Keep.Ours, "start\n  ours\tline  \n\tsecond ours\nend\n"),
+        (Keep.Theirs, "start\n theirs\tline  \n  second theirs\nend\n"),
+        (Keep.Both, "start\n  ours\tline  \n\tsecond ours\n theirs\tline  \n  second theirs\nend\n"),
+    ]
+    for (keep, want) in cases {
+        let b = Buffer.new(1, "a.txt", original, .None, false)
+        b.fit_conflicts(true)
+        assert b.keep_side(keep)
+        assert b.text() == want
+        assert b.edit.caret().focus == b.line(2).0
+        assert b.current_conflict() is .None
+        assert b.edit.can_undo() && b.edit.undo()
+        assert b.edit.text.all() == original
+        b.fit_conflicts(true)
+        let all = b.conflict.all
+        assert all.len() == 1 && all[0].all == (1, 10)
+    }
+}
+
+test "keeps line endings and deleted sides" {
+    let crlf = "pre\r\n<<<<<<< ours\r\nleft\r\n||||||| base\r\nzero\r\n=======\r\nright\r\n>>>>>>> theirs\r\npost\r\n"
+    let b = Buffer.new(4, "a.txt", crlf, .None, false)
+    assert b.crlf
+    b.fit_conflicts(true)
+    assert b.keep_side(Keep.Both)
+    assert b.crlf && b.text() == "pre\r\nleft\r\nright\r\npost\r\n"
+    assert b.edit.text.all() == "pre\nleft\nright\npost\n"
+    assert b.edit.undo() && b.text() == crlf
+
+    // One side deleted is empty, and settling goes on to the next conflict.
+    let sides = "top\n<<<<<<< ours\n=======\ntheirs adds\n>>>>>>> theirs\nmid\n<<<<<<< ours\nours only\n=======\n>>>>>>> theirs\nend\n"
+    let b2 = Buffer.new(5, "b.txt", sides, .None, false)
+    b2.fit_conflicts(true)
+    b2.go_to_conflict(1)
+    assert b2.keep_side(Keep.Ours)
+    assert b2.edit.text.all() == "top\nmid\n<<<<<<< ours\nours only\n=======\n>>>>>>> theirs\nend\n"
+    assert b2.edit.caret().focus == b2.line(3).0
+    assert b2.current_conflict() == .Some(0)
+    assert b2.conflict.markers
+    assert b2.keep_side(Keep.Theirs)
+    assert b2.edit.text.all() == "top\nmid\nend\n"
+    assert !b2.conflict.markers
+    assert b2.edit.caret().focus == b2.line(3).0
+    assert b2.edit.undo() && b2.edit.undo()
+    assert b2.edit.text.all() == sides
+    b2.fit_conflicts(true)
+    let all = b2.conflict.all
+    assert all.len() == 2
+
+    // Both sides empty.
+    let empty = Buffer.new(6, "c.txt", "a\n<<<<<<< x\n=======\n>>>>>>> y\nb\n", .None, false)
+    empty.fit_conflicts(true)
+    assert empty.keep_side(Keep.Both)
+    assert empty.edit.text.all() == "a\nb\n"
+    assert empty.edit.undo() && empty.edit.text.all() == "a\n<<<<<<< x\n=======\n>>>>>>> y\nb\n"
+
+    // A locked buffer is left alone.
+    let locked = Buffer.new(7, "d.txt", sides, .Some("read only"), false)
+    assert !locked.keep_side(Keep.Ours)
+    assert locked.edit.text.all() == sides && !locked.edit.can_undo()
+}
+
+test "the working copy guards stage and discard through resolution, undo and save" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("settle", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> side\nend\n"
+        assert (try std.sys.Fs.write_atomic("$root/a", text)) is .Ok(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted)]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Conflicted, old: "", new: text.clone(), sides: .Some((true, true)) }
+            repo.Change { path: "b", status: .Modified, old: "", new: "b" }
+        ]
+        s.ask_to_discard("a")
+        assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Can’t discard yet"
+        s.ask_to_discard("")
+        assert s.edits.ask is .Some(.Discard { op: .Discard { tracked, .. } }) && tracked.len() == 1 && tracked[0].path == "b"
+        s.answer(.Cancel, mut tx)
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        assert s.pane.open[0].conflict.all.len() == 1
+        assert s.pane.open[0].edit.caret().focus == 4
+        s.resolve(.Choose { keep: .Both }, mut tx)
+        assert s.edits.draft("a") == .Some("top\nour\ntheir\nend\n")
+        assert s.pane.open[0].edit.undo()
+        s.typed(mut tx)
+        s.fit()
+        assert s.edits.draft("a") is .None && s.pane.open[0].conflict.markers
+        s.resolve(.Choose { keep: .Ours }, mut tx)
+        s.stage(false, "", mut tx)
+        assert s.edits.ask is .Some(.Markers { marked, paths, .. }) && marked.len() == 1 && marked[0] == "a" && paths.len() == 2
+        s.answer(.StageOthers, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Stage { paths, .. } } && paths.len() == 1 && paths[0] == "b" }
+        s.resolve(.Done, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Stage { paths, .. } } && paths.len() == 1 && paths[0] == "a" }
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "top\nour\nend\n"
+        assert !s.edits.is_unsaved("a")
+    }
+}
+
+test "deleting or keeping the entire file chooses the missing or the present side" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for sides in [(true, false), (false, true)] {
+            for keep in [true, false] {
+                let tx = Tx {}
+                let s = Window.load(1, .None, mut tx)
+                s.snapshot.changes = [repo.Change { path: "f", status: .Conflicted, old: "", new: "", sides: .Some(sides) }]
+                s.choose_version("f")
+                assert s.edits.ask is .Some(.Version { .. })
+                s.answer(if keep { .KeepFile } else { .DeleteFile }, mut tx)
+                assert tx.wishes.any { w => w is .Run { op: .Take { expected, ours } } && expected.path == "f" && ours == (keep == sides.0) }
+            }
+        }
+    }
+}
+
+test "custom conflict markers follow the selected file and retain Markdown content" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("long-markers", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<<<<< HEAD\n=======\nours\n|||||||||| base\nold\n==========\ntheirs\n>>>>>>>>>> branch\nend\n"
+        std.sys.Fs.write_atomic("$root/a", text)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted)]
+        s.snapshot.changes = [repo.Change {
+            path: "a", status: .Conflicted, old: "", new: text.clone()
+            marker_size: 10, sides: .Some((true, true))
+        }]
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        assert s.pane.open[0].edit.caret().focus == 4
+        let b = s.pane.open[0]
+        assert b.conflict.markers && b.conflict.all.len() == 1
+        let c = b.conflict.all[0]
+        assert c.ours_label == "HEAD" && c.theirs_label == "branch"
+        assert settled(text, c, .Theirs) == "top\ntheirs\nend\n"
+        s.stage(false, "", mut tx)
+        assert s.edits.ask is .Some(.Markers { marked, .. }) && marked == ["a"]
+        s.answer(.Cancel, mut tx)
+        s.resolve(.Choose { keep: .Ours }, mut tx)
+        assert s.edits.draft("a") == .Some("top\n=======\nours\nend\n")
+        assert s.pane.open[0].edit.undo()
+        s.typed(mut tx)
+        s.fit()
+        assert s.pane.open[0].conflict.markers
+        assert s.pane.open[0].conflict.width == 10
+    }
+}

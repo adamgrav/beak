@@ -1,0 +1,100 @@
+namespace beak
+
+priv fn gutter_case(base: str) -> Window {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "/repo" } }
+    let b = Buffer.new(1, "a.txt", "North\nSouth\n", .None, false)
+    b.since.set(.Some(base.clone()))
+    b.compare()
+    s.pane.open.push(move b)
+    s.press_mark(0)
+    s
+}
+
+priv fn draw_gutter_case(s: Window, mut v: ui.View<What>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.draw_peek(s.pane.open[0], mut v)
+    }
+}
+
+test "gutter preview keeps Revert and Close visible even in a narrow split" {
+    let rows = "before\n".repeat(18)
+    let s = gutter_case("North\n${rows}South\n")
+    for (w, h) in [(178.0f32, 352.0f32), (147.0, 320.0), (147.0, 120.0), (428.0, 700.0), (1400.0, 600.0)] {
+        s.fit_peek(w, h)
+        let scene = ui.Scene.open<What>(128u64, w, h)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_gutter_case)
+        let .Some(box) = scene.rect_of(kit.id_of("root/peek/card")) else { assert false; return }
+        assert box.x >= 0.0 && box.x + box.w <= w + 0.1
+        assert box.y >= 0.0 && box.y + box.h <= h + 0.1
+        if w >= 428.0 { assert box.x == 64.0 && box.w == std.num.min(w - 88.0, 820.0) }
+        let .Some(a) = scene.rect_of(kit.id_of("root/peek/card/bar/revert")) else { assert false; return }
+        let .Some(b) = scene.rect_of(kit.id_of("root/peek/card/bar/close")) else { assert false; return }
+        assert a.x >= box.x && a.w >= 56.0 && a.h >= 22.0
+        assert b.x >= a.x + a.w && b.w >= 22.0 && b.h >= 22.0
+        assert b.x + b.w <= box.x + box.w + 0.1
+    }
+}
+
+test "gutter preview changes when another index has the same changed lines" {
+    let s = gutter_case("North\nbefore\nSouth\n")
+    s.fit_peek(640.0, 300.0)
+    assert s.peek is .Some(p) && p.card is .Some(c) && c.old == ["before"]
+    s.pane.open[0].since.set(.Some("North\nelsewhere\nSouth\n"))
+    s.pane.open[0].compare()
+    s.fit_peek(640.0, 300.0)
+    assert s.peek is .Some(p) && p.card is .Some(c) && c.old == ["elsewhere"]
+}
+
+test "gutter preview closes on editor wheel, typing or changing sides" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = gutter_case("North\nbefore\nSouth\n")
+        s.fit_peek(640.0, 300.0)
+        let side = s.pane.id
+        s.on(.Text { side, e: ui.InputEvent { x: 90.0, y: 120.0, kind: .Wheel { dx: 0.0, dy: 20.0, precise: true }, rect: ui.Rect.new(0.0, 0.0, 640.0, 300.0), mods: ui.Mods {}, time_ns: 7 } }, mut tx)
+        assert s.peek is .None
+        s.press_mark(0)
+        assert s.peek is .Some(_)
+        s.pane.open[0].edit.insert("more")
+        s.typed(mut tx)
+        assert s.peek is .None
+        s.peek = .Some(Peek { path: "a.txt", line: 0 })
+        s.beside.push(Pane { id: 2 })
+        s.use_pane(2)
+        assert s.peek is .None
+    }
+}
+
+test "gutter preview never reverts text from a base it did not show" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = gutter_case("North\nbefore\nSouth\n")
+        s.fit_peek(640.0, 300.0)
+        s.pane.open[0].since.set(.Some("North\nelsewhere\nSouth\n"))
+        s.revert_block(mut tx)
+        assert s.pane.open[0].text() == "North\nSouth\n"
+        s.press_mark(0)
+        s.fit_peek(640.0, 300.0)
+        s.revert_block(mut tx)
+        assert s.pane.open[0].text() == "North\nelsewhere\nSouth\n"
+        assert s.pane.open[0].edit.undo()
+        assert s.pane.open[0].text() == "North\nSouth\n"
+    }
+}
+
+test "gutter preview scrolls long lines without losing its horizontal position" {
+    let line = "a\tb      ".repeat(20)
+    let s = gutter_case("North\n$line\nSouth\n")
+    s.fit_peek(180.0, 200.0)
+    assert s.peek is .Some(p) && p.card is .Some(c) && c.list.scroll.most_x() > 900.0
+    s.on_peek(.Wheel { dx: 120.0, dy: 0.0 })
+    s.fit_peek(200.0, 240.0)
+    assert s.peek is .Some(p) && p.card is .Some(c) && c.list.scroll.x == 120.0
+    s.on_peek(.Down { x: 120.0, y: 29.0, right: false, clicks: 1, mods: ui.Mods {} })
+    s.on_peek(.Moved { x: 180.0, y: 29.0 })
+    assert s.peek is .Some(p) && p.card is .Some(c) && c.list.scroll.is_held(true) && c.list.scroll.x > 900.0
+    s.on_peek(.Up)
+    assert s.peek is .Some(p) && p.card is .Some(c) && !c.list.scroll.is_held(true)
+}

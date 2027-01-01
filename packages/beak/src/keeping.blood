@@ -1,0 +1,238 @@
+/// What is kept of a window while it is open, unsaved text included, and how it comes back.
+namespace beak
+
+/// The window as it is now.
+pub fn Window.as_kept(s: Window) -> repo.Kept {
+    let kept = s.kept_layout()
+    kept.message = s.source.typed()
+    kept.note = s.review.writing()
+    kept.drafts = s.edits.drafts()
+    kept
+}
+
+/// Active files and the current review note have their own save prompts.
+fn Window.unkept(s: Window, mut lost: Vec<Unkept>) {
+    let message = s.source.typed()
+    if !message.is_empty() { lost.push(Unkept { win: s.key, root: s.edits.root.clone(), message }) }
+    for k in s.aside { unkept_tree(s.key, k, mut lost) }
+}
+
+priv fn unkept_tree(win: u32, k: repo.Kept, mut lost: Vec<Unkept>) {
+    if !k.message.is_empty() || k.note is .Some(_) || !k.drafts.is_empty() {
+        lost.push(Unkept { win, root: k.root.clone(), message: k.message.clone(), note: k.note.clone(), drafts: k.drafts.clone() })
+    }
+    for other in k.aside { unkept_tree(win, other, mut lost) }
+}
+
+/// Duplicate windows only need the layout. Leave the unsaved work
+/// with its owner without making recovery copies of the files.
+priv fn Window.kept_layout(s: Window) -> repo.Kept {
+    let (tabs, active) = kept_tabs(s.pane)
+    let kept = repo.Kept {
+        root: s.edits.root.clone(), id: s.kin.id, owner: s.kin.owner, used: s.keeping.used, frame: s.keeping.frame.clone()
+        screen: match s.screen { .Files => "files", .Search => "search", .Changes => "changes" }
+        sidebar: .Some(repo.pair(s.sidebar, s.sidebar_open))
+        unified: !s.split_diff, pages: s.pages, blame: s.blame.on, outline: s.outline
+        tabs, active
+        aside: s.aside.clone()
+    }
+    for p in s.beside {
+        let (tabs, active) = kept_tabs(p)
+        if !tabs.is_empty() { kept.beside = .Some(repo.KeptSide { tabs, active, right: !s.right, share: s.share }) }
+    }
+    kept
+}
+
+/// Whether a tab is kept: not an empty untitled file, nor a diff that would be read again from Git.
+priv fn kept_tab(b: Buffer) -> bool {
+    if is_untitled(b.path) && b.edit.text.is_empty() { return false }
+    !(b.diff is .Some(tab) && !tab.persistable())
+}
+
+/// The tabs of `p` that are worth keeping, and which one shows.
+priv fn kept_tabs(p: Pane) -> (Vec<repo.KeptTab>, u64) {
+    let count: u64 = 0
+    for i in 0..p.open.len() { if kept_tab(p.open[i]) { count += 1 } }
+    let tabs: Vec<repo.KeptTab> = Vec.with_capacity(count)
+    for i in 0..p.open.len() {
+        let b = p.open[i]
+        if !kept_tab(b) { continue }
+        tabs.push(repo.KeptTab {
+            path: b.path.clone(), source: b.shown is .Source, preview: b.preview, caret: b.edit.caret().focus
+            scroll: repo.pair(b.view.scroll.x, b.view.scroll.y)
+            page_scroll: b.page.page.scroll.y
+        })
+    }
+    let active: u64 = 0
+    if p.active < p.open.len() {
+        for i in 0..tabs.len() {
+            if tabs[i].path == p.open[p.active].path { active = i; break }
+        }
+    }
+    (tabs, active)
+}
+
+/// Another window with the same files open, a little below this one.
+pub fn Window.duplicate_window(mut s: Window, mut tx: Tx) needs { Machine } {
+    let kept = s.kept_layout().twin(repo.now_ms(), { path => is_untitled(path) })
+    tx.wish(.Open { folder: kept.folder(), kept: .Some(kept) })
+}
+
+/// Makes the window as it was, on the folder that is open.
+pub fn Window.bring_back(mut s: Window, was: repo.Kept, mut tx: Tx) needs { Machine } {
+    let kept = was.clone()
+    if !kept.root.is_empty() && !s.edits.has_folder() {
+        // The folder is gone: what was in it goes by its whole path.
+        let root = kept.root.clone()
+        for i in 0..kept.tabs.len() {
+            if !is_diff(kept.tabs[i].path) { kept.tabs[i].path = whole(root, kept.tabs[i].path) }
+        }
+        for i in 0..kept.drafts.len() { kept.drafts[i].path = whole(root, kept.drafts[i].path) }
+        if kept.beside is .Some(side) {
+            let other = side.clone()
+            for i in 0..other.tabs.len() {
+                if !is_diff(other.tabs[i].path) { other.tabs[i].path = whole(root, other.tabs[i].path) }
+            }
+            kept.beside = .Some(other)
+        }
+        s.error = .None
+        s.loading = false
+    }
+    s.aside = kept.aside.clone()
+    s.kin.owner = kept.owner
+    if kept.id != 0 { s.kin.id = kept.id }
+    s.keeping.used = kept.used
+    let fresh = s.keeping.frame is .None
+    s.keeping.frame = kept.stood()
+    if fresh && s.saved_size() is .Some(size) { s.w = size.w; s.h = size.h }
+    s.screen = match kept.screen { "search" => .Search, "changes" => .Changes, _ => .Files }
+    if kept.sidebar is .Some(bar) {
+        s.sidebar = std.num.clamp(bar.a.round(), SIDEBAR_LEAST, SIDEBAR_MOST)
+        s.sidebar_open = bar.b
+    }
+    s.split_diff = !kept.unified
+    s.pages = kept.pages
+    s.blame.on = kept.blame
+    s.outline = kept.outline
+    s.source.message.set(kept.message)
+    s.review.go_on(kept.note)
+    for d in kept.drafts {
+        // What the file was, not is: saving asks if something else has changed it since.
+        s.edits.opened(d.path, d.disk)
+        let now: Option<str> = if is_untitled(d.path) { .None } else { match (try repo.read(whole(s.edits.root, d.path))) { .Ok(read) => .Some(read.text), .Err(_) => .None } }
+        if now != .Some(d.text.clone()) { s.edits.changed(d.path, d.text.clone()) }
+        let there = kept.tabs.any({ t => t.path == d.path }) || kept.beside is .Some(side) && side.tabs.any({ t => t.path == d.path })
+        if !there && s.edits.git { s.edits.wait_for_diff(d.path) }
+    }
+    s.pane = s.open_again(kept.tabs, kept.active, mut tx)
+    if kept.beside is .Some(side) {
+        let p = s.open_again(side.tabs, side.active, mut tx)
+        if !p.open.is_empty() {
+            if s.pane.open.is_empty() {
+                s.pane = p
+            } else {
+                s.beside.push(p)
+                s.right = !side.right
+                s.share = side.share
+            }
+        }
+    }
+    // Before the first scan, only a working-copy diff can stand in for
+    // the missing tab. If the repository is gone, show the file directly.
+    s.keep_drafts(mut tx)
+    s.keep_dirty_previews()
+    s.look()
+    s.pane.focus()
+    // The diff is to show the unsaved text too.
+    s.stale = true
+}
+
+/// A placeholder for a tab with a diff, until the diff is read again.
+pub fn Buffer.diff_tab(id: u64, move tab: DiffTab, preview: bool) -> Buffer {
+    let key = tab.key()
+    let b = Buffer.new(id, key, "", .Some("it is a diff"), preview)
+    b.shown = .Source
+    b.diff = .Some(tab)
+    b
+}
+
+/// The files as they were, of those still there, and which one shows.
+priv fn Window.open_again(mut s: Window, tabs: Vec<repo.KeptTab>, active: u64, mut tx: Tx) -> Pane needs { Machine } {
+    let now: Option<str> = if active < tabs.len() { .Some(tabs[active].path.clone()) } else { .None }
+    let p = Pane { id: tx.number() }
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        if is_diff(t.path) {
+            if !s.edits.git { continue }
+            let .Some(tab) = DiffTab.from_key(t.path) else { continue }
+            let b = Buffer.diff_tab(tx.number(), move tab, t.preview)
+            b.placed = true
+            b.page.page.scroll.y = t.page_scroll
+            b.view.scroll.x = t.scroll.a
+            b.view.scroll.y = t.scroll.b
+            p.open.push(b)
+            continue
+        }
+        let locked: Option<str> = .None
+        if !s.edits.is_unsaved(t.path) {
+            let .Ok(read) = (try read(s.edits.root, t.path)) else { continue }
+            s.edits.opened(t.path, read.text)
+            locked = read.locked
+        }
+        let .Some(text) = s.edits.text(t.path) else { continue }
+        let b = Buffer.from_edit(tx.number(), t.path, text, locked, t.preview, s.tab_width, s.edits)
+        if t.source { b.shown = .Source }
+        b.edit.set_caret(floor(b.edit.text.all(), t.caret))
+        b.page.page.scroll.y = t.page_scroll
+        b.view.scroll.x = t.scroll.a
+        b.view.scroll.y = t.scroll.b
+        p.open.push(b)
+    }
+    if now is .Some(path) {
+        for j in 0..p.open.len() {
+            if p.open[j].path == path { p.active = j; break }
+        }
+    }
+    p
+}
+
+/// Start at the saved size in screen points. A first layout at the default
+/// size could otherwise clamp the scroll before the native size arrives.
+fn Window.saved_size(s: Window) -> Option<ui.Size> {
+    let .Some(f) = s.keeping.frame else { return .None }
+    let scale = if f.scale > 0.0 && std.f64.is_finite(f.scale) { f.scale } else { 1.0 }
+    let w = (f.content_size.a.to_f64() / scale).to_f32()
+    let h = (f.content_size.b.to_f64() / scale).to_f32()
+    if w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0 { .Some(ui.Size.new(w, h)) } else { .None }
+}
+
+/// A placement of macOS as it is kept, in pixels.
+priv fn px(x: f64, scale: f64) -> i32 { (x * scale).round().to_i32() }
+fn frame_of(p: mac.Placement) -> repo.Frame {
+    let inner = if p.content.w > 0.0 && p.content.h > 0.0 { p.content } else { p.frame }
+    repo.Frame {
+        position: repo.pair(px(p.frame.x, p.scale), px(p.frame.y, p.scale))
+        content_position: repo.pair(px(inner.x, p.scale), px(inner.y, p.scale))
+        content_size: repo.pair(px(inner.w, p.scale).to_u32(), px(inner.h, p.scale).to_u32())
+        scale: p.scale, maximized: p.maximized, full_screen: p.full_screen
+        display: match p.display {
+            .Some(d) => .Some(repo.pair(repo.pair(d.0, d.1), repo.pair(d.2, d.3)))
+            .None => .None
+        }
+    }
+}
+
+fn placement_of(f: repo.Frame) -> mac.Placement {
+    let scale = if f.scale > 0.0 && std.f64.is_finite(f.scale) { f.scale } else { 1.0 }
+    let w = f.content_size.a.to_f64() / scale
+    let h = f.content_size.b.to_f64() / scale
+    mac.Placement {
+        frame: mac.Rect { x: f.position.a.to_f64() / scale, y: f.position.b.to_f64() / scale, w, h }
+        content: mac.Rect { x: f.content_position.a.to_f64() / scale, y: f.content_position.b.to_f64() / scale, w, h }
+        scale, full_screen: f.full_screen, maximized: f.maximized
+        display: match f.display.clone() {
+            .Some(d) => .Some((d.a.a, d.a.b, d.b.a, d.b.b))
+            .None => .None
+        }
+    }
+}

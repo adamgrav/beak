@@ -1,0 +1,163 @@
+namespace kit.tests
+
+struct Lines { scroll: kit.Scroll = kit.Scroll {}, last: str = "" }
+enum Act { Turned { dx: f32, dy: f32 }, Pressed { right: bool, x: f32, y: f32 }, Typed { text: str }, Key }
+
+impl ui.App<Act> for Lines {
+    fn draw(s: Lines, mut v: ui.View<Act>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)), clip_children: true }) }) { mut v =>
+            let (first, end) = s.scroll.rows(20.0, 1000)
+            for i in first..end { kit.put(mut v, "line $i", 20.0, i.to_f32() * 20.0 - s.scroll.y, 200.0, 20.0, kit.rgb(kit.TEXT), kit.Code {}.font()) }
+            s.scroll.bar(mut v)
+        }
+        v.on_input() { move e =>
+            match move e.kind {
+                .Wheel { dx, dy, precise: _ } => .Send(.Turned { dx, dy })
+                .Down { button, clicks: _ } => .Send(.Pressed { right: button == .Right, x: e.x, y: e.y })
+                .Text { text } => .Send(.Typed { text })
+                .Key { key: _, repeat: _ } => .Send(.Key)
+                _ => .Pass
+            }
+        }
+    }
+    fn on(mut s: Lines, msg: Act, mut _cmds: ui.Cmds<Act>) {
+        match msg {
+            .Turned { dx, dy } => { let _ = s.scroll.by(dx, dy) }
+            .Pressed { right, x, y } => s.last = "${if right { "right" } else { "left" }} ${x.to_u64()} ${y.to_u64()}"
+            .Typed { text } => s.last = "typed $text"
+            .Key => s.last = "key"
+        }
+    }
+}
+
+test "a rig passes on presses, keys and the wheel" {
+    provide { ui.WindowHost } {
+        let lines = Lines {}
+        lines.scroll.fit(400.0, 300.0, 400.0, 20000.0)
+        let r: kit.Rig<Lines, Act> = kit.Rig.open(move lines, 400.0, 300.0)
+        r.turn()
+        r.click(30.0, 50.0)
+        assert r.s.last == "left 30 50"
+        r.click(31.0, 51.0, kit.RIGHT)
+        assert r.s.last == "right 31 51"
+        r.text("é")
+        assert r.s.last == "typed é"
+        r.key(kit.KEY_DOWN)
+        assert r.s.last == "key"
+        r.wheel(30.0, 50.0, 0.0, 200.0)
+        assert r.s.scroll.y == 200.0
+        assert r.png().len() > 1000
+        r.close()
+    }
+}
+
+test "a bar goes where it is dragged" {
+    let s = kit.Scroll {}
+    s.fit(100.0, 200.0, 100.0, 2000.0)
+    assert s.thumb() == .Some((2.0, 24.0))
+    assert !s.grab(50.0, 10.0) && s.grab(95.0, 14.0)
+    s.drag(100.0)
+    assert s.y == 900.0
+    s.drag(500.0)
+    s.release()
+    assert s.y == 1800.0 && !s.is_held()
+    assert s.rows(20.0, 95) == (90, 95)
+}
+
+struct Placed { x: f32, y: f32 }
+impl ui.App<Act> for Placed {
+    fn draw(s: Placed, mut v: ui.View<Act>) {
+        v.stack("root", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            let kit.Place { row, col, inner } = kit.Place.at(s.x, s.y, 120.0, 80.0)
+            v.row("row", row) { mut v => v.col("col", col) { mut v => v.stack("it", inner) { mut _v => {} } } }
+        }
+    }
+    fn on(mut _s: Placed, _msg: Act, mut _cmds: ui.Cmds<Act>) {}
+}
+
+test "what is placed keeps its size and begins outside of the stack too" {
+    provide { ui.WindowHost } {
+        for (x, y) in [(30.0f32, 40.0f32), (-50.0, 40.0), (30.0, -60.0), (-100.0, -79.0), (350.0, 280.0)] {
+            let r: kit.Rig<Placed, Act> = kit.Rig.open(Placed { x, y }, 400.0, 300.0)
+            r.turn()
+            assert r.rect("root/row/col/it") == .Some(ui.Rect.new(x, y, 120.0, 80.0))
+            r.close()
+        }
+    }
+}
+
+test "the two scroll indicators expire independently and stop waking a window that no longer needs them" {
+    let scroll = kit.Scroll {}
+    scroll.fit(500.0, 300.0, 1500.0, 1200.0)
+    assert scroll.bars_due(kit.Bars {}) is .None
+    scroll.indicate(2, false, true)
+    scroll.indicate(50, true, false)
+    assert scroll.bars_due(kit.Bars { now: 51 }) == .Some(750_000_002)
+    assert scroll.bars_due(kit.Bars { now: 51, always: true }) is .None
+    assert scroll.bars_due(kit.Bars { now: 750_000_002 }) == .Some(750_000_050)
+    assert scroll.bars_due(kit.Bars { now: 750_000_050 }) is .None
+    scroll.fit(500.0, 300.0, 500.0, 300.0)
+    assert scroll.bars_due(kit.Bars { now: 51 }) is .None
+}
+
+test "the minimum grip stays 24 points long after both insets and a fixed header" {
+    let scroll = kit.Scroll {}
+    scroll.fit(800.0, 684.0, 800.0, 36036.0)
+    let _ = scroll.to(0.0, 96.0)
+    assert scroll.grab(795.0, 16.0)
+    scroll.drag(204.0)
+    assert (scroll.y - 10227.366).abs() < 0.01
+    scroll.release()
+    let _ = scroll.to(0.0, scroll.most_y())
+    assert scroll.thumb(44.0) == .Some((658.0, 24.0))
+    assert !scroll.grab(796.0, 38.0, 44.0)
+}
+
+test "a held track pages after the delay only while its thumb is short of the pointer" {
+    let scroll = kit.Scroll {}
+    scroll.fit(800.0, 684.0, 800.0, 36036.0)
+    assert scroll.grab(795.0, 650.0, 44.0, false, 5)
+    assert scroll.y == 576.0 && scroll.repeat_at() == .Some(300_000_005)
+    let t = scroll.vertical(44.0)
+    assert scroll.repeat_track(t, 650.0, 300_000_004) && scroll.y == 576.0
+    assert scroll.repeat_track(t, 650.0, 300_000_005) && scroll.y == 1152.0
+    assert scroll.repeat_at() == .Some(360_000_005)
+    // A few milliseconds of jitter must not accumulate on every tick.
+    assert scroll.repeat_track(t, 48.0, 365_000_005) && scroll.y == 1152.0
+    assert scroll.repeat_at() == .Some(420_000_005)
+    assert scroll.repeat_track(t, 650.0, 420_000_005) && scroll.y == 1728.0
+    // A long stall resumes at one page, never a burst of missed repeats.
+    assert scroll.repeat_track(t, 650.0, 900_000_005) && scroll.y == 2304.0
+    assert scroll.repeat_at() == .Some(960_000_005)
+    scroll.release()
+    assert scroll.repeat_at() is .None && !scroll.repeat_track(t, 650.0, 960_000_005)
+}
+
+test "opaque code spans match the general text painter at every channel value" {
+    let v = ui.View.new<u64>(16, 600.0, 400.0)
+    let face = kit.FACE_CODE
+    let at = ui.Rect.new(-12.5, 1.25, 200.0, 19.0)
+    assert !v.paint_span("outside", at, 13.0, face, kit.BG)
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        assert !v.paint_span("negative", at, -1.0, face, kit.BG)
+        assert v.paint_span("empty", at, 0.0, face, kit.BG)
+        for i in 0..256 {
+            let c = i.to_u32()
+            let ink = (c << 16u32) | ((255u32 - c) << 8u32) | ((c * 97u32) % 256u32)
+            let size = i.to_f32() * 0.125 + 8.0
+            let text = if i % 2 == 0 { "func" } else { "λ🙂" }
+            assert v.paint_text(text, ui.PaintText { at, font: ui.Font.sized(size, face), color: kit.rgb(ink) })
+            assert v.paint_span(text, at, size, face, ink)
+        }
+    }
+    let marks = v.decl.paint_texts
+    assert marks.len() == 512
+    for i in 0..256 {
+        let (a, b) = (marks[2 * i], marks[2 * i + 1])
+        assert a.node == b.node && a.byte_len == b.byte_len && a.byte_off + a.byte_len == b.byte_off
+        assert a.rgb == b.rgb && a.color_a == b.color_a && a.ink_lin == b.ink_lin
+        assert a.face == b.face && a.size_pt == b.size_pt && a.align == b.align && a.flags == b.flags && a.run_style == b.run_style
+        assert a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+        assert a.shift_x == b.shift_x && a.shift_y == b.shift_y && a.fade_y == b.fade_y && a.scale == b.scale
+    }
+}

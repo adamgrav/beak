@@ -1,0 +1,119 @@
+namespace beak
+
+test "recognizes marker lines" {
+    assert repo.has_markers("a\n>>>>>>> side\n") && repo.has_markers("<<<<<<<\n")
+    assert repo.has_markers("<<<<<<< a\r\nx\r\n>>>>>>> b\r\n")
+    assert !repo.has_markers("Title\n=======\n") && !repo.has_markers("a <<<<<<< b")
+    assert !repo.has_markers("<<<<<<<< a\n") && !repo.has_markers("<<<<<<<a\n")
+    assert !repo.has_markers("<<<<<<<\tx\n") && !repo.has_markers(">>>>>>>\tx\n")
+    assert !repo.has_markers("||||||| base\n=======\n")
+    // A changed attribute does not make an older complete block safe.
+    assert repo.has_markers("<<< HEAD\na\n===\nb\n>>> branch\n", 10)
+    assert !repo.has_markers("<<< HEAD\na\n=====\nb\n>>> branch\n", 10)
+}
+
+test "finds both versions and what they came from" {
+    let text = "a\n<<<<<<< HEAD\nb\nc\n=======\n>>>>>>> side\nd\r\n<<<<<<< x\r\n1\r\n||||||| 12ab\r\n0\r\n=======\r\n2\r\n>>>>>>> y"
+    let all = conflicts(text)
+    assert all.len() == 2
+    assert all[0] == Conflict { all: (1, 6), ours: (2, 4), base: .None, theirs: (5, 5), ours_label: "HEAD", theirs_label: "side" }
+    assert all[1] == Conflict {
+        all: (7, 14), ours: (8, 9), base: .Some((10, 11)), theirs: (12, 13), ours_label: "x", theirs_label: "y"
+    }
+    assert all[1].base == .Some((10, 11))
+    for none in [
+        "",
+        "Title\n=======\n",
+        "<<<<<<< a\nb\n",
+        "=======\n>>>>>>> a\n",
+        "<<<<<<<< a\n=======\n>>>>>>>> b\n",
+    ] {
+        assert conflicts(none).len() == 0
+    }
+}
+
+test "unmatched markers and a new opening marker reset the state" {
+    assert conflicts("x\n<<<<<<< a\nours\n=======\ntheirs\n").len() == 0
+    assert conflicts("<<<<<<< a\nours\n>>>>>>> b\n=======\ntheirs\n>>>>>>> c\n").len() == 0
+    assert conflicts("||||||| base\nx\n=======\ny\n>>>>>>> z\n").len() == 0
+    let nested = "a\n<<<<<<< first\nold\n<<<<<<< second\nnew\n=======\ntheirs\n>>>>>>> end\n"
+    let all = conflicts(nested)
+    assert all.len() == 1
+    assert all[0].all == (3, 8) && all[0].ours == (4, 5) && all[0].base is .None
+    assert all[0].theirs == (6, 7)
+    assert all[0].ours_label == "second" && all[0].theirs_label == "end"
+    let reset = "<<<<<<< a\nx\n||||||| b\ny\n<<<<<<< c\nz\n=======\nw\n>>>>>>> d\n"
+    let fresh = conflicts(reset)
+    assert fresh.len() == 1 && fresh[0].all == (4, 9) && fresh[0].base is .None
+    assert fresh[0].ours == (5, 6) && fresh[0].theirs == (7, 8)
+    // Repeated separators and base markers cannot safely name one version.
+    let repeated = "<<<<<<< a\nx\n||||||| b1\nbase1\n||||||| b2\nbase2\n=======\ny\n=======\nz\n>>>>>>> c\n"
+    assert conflicts(repeated).is_empty()
+    assert repo.has_markers(repeated)
+}
+
+test "labels name each side" {
+    let text = "<<<<<<< 1234567890abcdef1234567890abcdef12345678\nA\n=======\nB\n>>>>>>> abcdefghijklmnopqrstuvwxyz\n<<<<<<< 1234567890abcdef1234567890abcdef12345678 subject\nC\n=======\nD\n>>>>>>> plain\n<<<<<<<\nE\n=======\nF\n>>>>>>>\n"
+    let all = conflicts(text)
+    assert all.len() == 3
+    assert all[0].ours_label == "1234567"
+    assert all[0].theirs_label == "abcdefghijklmnopqrstuvwx…"
+    assert all[1].ours_label == "subject" && all[1].theirs_label == "plain"
+    assert all[2].ours_label == "" && all[2].theirs_label == ""
+    let crlf = conflicts("<<<<<<< HEAD\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> feature/name\r\n")
+    assert crlf.len() == 1 && crlf[0].ours_label == "HEAD" && crlf[0].theirs_label == "feature/name"
+}
+
+test "settles a conflict and keeps line endings" {
+    let text = "a\n<<<<<<< x\n1\n2\n||||||| y\n0\n=======\n3\n>>>>>>> z\nb"
+    let cs = conflicts(text)
+    let c = cs[0]
+    assert settled(text, c, Keep.Ours) == "a\n1\n2\nb"
+    assert settled(text, c, Keep.Theirs) == "a\n3\nb"
+    assert settled(text, c, Keep.Both) == "a\n1\n2\n3\nb"
+
+    let crlf = "pre\r\n<<<<<<< ours\r\none\r\n||||||| base\r\nzero\r\n=======\r\ntwo\r\n>>>>>>> theirs\r\npost"
+    let cs2 = conflicts(crlf)
+    let c2 = cs2[0]
+    assert settled(crlf, c2, Keep.Ours) == "pre\r\none\r\npost"
+    assert settled(crlf, c2, Keep.Theirs) == "pre\r\ntwo\r\npost"
+    assert settled(crlf, c2, Keep.Both) == "pre\r\none\r\ntwo\r\npost"
+
+    let tail = "<<<<<<< a\nx\n=======\ny\n>>>>>>> b"
+    let cs3 = conflicts(tail)
+    let c3 = cs3[0]
+    assert settled(tail, c3, Keep.Ours) == "x\n"
+    assert settled(tail, c3, Keep.Theirs) == "y\n"
+    assert settled(tail, c3, Keep.Both) == "x\ny\n"
+
+    let empty = "<<<<<<< a\n=======\n>>>>>>> b"
+    let cs4 = conflicts(empty)
+    let c4 = cs4[0]
+    assert c4.ours == (1, 1) && c4.theirs == (2, 2)
+    assert settled(empty, c4, Keep.Both) == ""
+}
+
+test "finds the nearest conflict" {
+    let text = "x\n<<<<<<< a\n1\n=======\n2\n>>>>>>> b\nmid\n<<<<<<< c\n3\n=======\n4\n>>>>>>> d\nend\n"
+    let all = conflicts(text)
+    assert all.len() == 2 && all[0].all == (1, 6) && all[1].all == (7, 12)
+    assert nearest_conflict(all, 0) == .Some(0)
+    assert nearest_conflict(all, 5) == .Some(0)
+    assert nearest_conflict(all, 6) == .Some(1)
+    assert nearest_conflict(all, 7) == .Some(1)
+    assert nearest_conflict(all, 12) == .Some(1)
+    assert nearest_conflict(all, 100) == .Some(1)
+    let none: Vec<Conflict> = []
+    assert nearest_conflict(none, 3) is .None
+}
+
+test "ambiguous conflict markers in Markdown never discard a side" {
+    let text = "head\n<<<<<<< HEAD\n=======\nours\n=======\ntheirs\n>>>>>>> branch\ntail\n"
+    let b = Buffer.new(1, "readme.md", text, .None, false)
+    b.fit_conflicts(true)
+    assert b.conflict.markers
+    assert !b.keep_side(.Ours)
+    assert !b.keep_side(.Theirs)
+    assert !b.keep_side(.Both)
+    assert b.edit.text.same(text)
+}

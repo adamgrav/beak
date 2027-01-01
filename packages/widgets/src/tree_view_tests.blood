@@ -1,0 +1,92 @@
+namespace widgets.tests
+
+struct Files { tree: widgets.Tree, last: widgets.Picked = .Nothing }
+
+priv fn look_of(r: widgets.Row) -> widgets.Look {
+    let out = widgets.Look {}
+    if r.folder {
+        if r.name == "z" { out.dot = .Some(kit.rgba(0x009fff, 0.5)) }
+        return out
+    }
+    out.icon = .Some(kit.icon_for(r.name))
+    if r.name == "a.txt" {
+        out.letter = .Some(("M", kit.MODIFIED))
+        out.color = .Some(kit.MODIFIED)
+    }
+    out
+}
+
+enum Act { Tree { e: widgets.TreeEvent } }
+
+impl ui.App<Act> for Files {
+    fn draw(s: Files, mut v: ui.View<Act>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)) }) }) { mut v =>
+            v.scope("files", |move e: widgets.TreeEvent| -> Act { .Tree { e } }, |mut v| { s.tree.draw(mut v, "Files", .None, look_of) })
+        }
+    }
+    fn on(mut s: Files, msg: Act, mut _cmds: ui.Cmds<Act>) {
+        match msg { .Tree { e } => { let out = s.tree.handle(e.clone()); if out != .Nothing { s.last = out } } }
+    }
+}
+
+test "compressed rows hit parts and show drop feedback" {
+    let t = widgets.Tree.from_entries(["a/b/one.rs", "a/b/two.rs", "root.txt"], [])
+    t.set_open("a/b", true)
+    assert t.len() == 4
+    let r = t.row(0)
+    assert r.folder && r.name == "a/b"
+    assert t.part_path(0, 0) == .Some("a") && t.part_path(0, 1) == .Some("a/b")
+    assert t.path_at(0, .Part { at: 0 }) == .Some("a")
+    assert t.folder_at(0, .Part { at: 1 }) == .Some("a/b")
+    assert t.folder_at(0, .Act { at: 0 }) is .None
+    assert t.folder_at(1, .None) == .Some("a/b")
+    assert t.folder_at(3, .None) == .Some("")
+    t.over = .Some(0)
+    t.spot = .Part { at: 1 }
+    assert t.target() == .Some("a/b")
+    t.landing = .Some("a/b")
+    assert t.drop_on(0) && !t.drop_on(3) && !t.drop_root()
+    t.landing = .Some("")
+    assert t.drop_root() && !t.drop_on(0)
+    t.fit(200.0, 200.0)
+    assert t.drop_box() is .Some(box) && box.y == 96.0 && box.h == 104.0
+}
+
+test "clicks and keys go through the tree" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let tree = widgets.Tree.new(["a.txt", "a/b/one.rs", "a/b/two with a name that is far too long to be shown here.md", "z/x.json"])
+        tree.fit(260.0, 200.0)
+        let r: kit.Rig<Files, Act> = kit.Rig.open(Files { tree }, 260.0, 200.0)
+        kit.load_icons(mut r.run)
+        r.turn()
+        r.click(40.0, 10.0)
+        assert r.s.last == .Chosen { id: "a/b", stepping: false }
+        assert r.s.tree.len() == 5
+        r.key(kit.KEY_DOWN)
+        assert r.s.last == .Chosen { id: "a/b/one.rs", stepping: true }
+        r.click(60.0, 60.0)
+        r.click(60.0, 60.0)
+        assert r.s.last is .Open { .. }
+        r.click(60.0, 180.0, kit.RIGHT)
+        assert r.s.last == .Menu { id: "" }
+        r.click(60.0, 106.0, kit.RIGHT)
+        assert r.s.last == .Menu { id: "a.txt" }
+        if std.sys.Env.var("PICTURES") is .Some(dir) { let _ = try std.sys.Fs.write_atomic("$dir/tree.png", r.png()) }
+        r.close()
+    }
+}
+
+test "file tree tooltips stay inside the visible part of each action" {
+    let t = widgets.Tree.new(["a", "b", "c"])
+    t.fit(100.0, 29.0)
+    assert t.visible() == (0u64, 2u64)
+    assert t.act_box(1, 0, 1) == .Some(ui.Rect.new(52.0, 26.0, 20.0, 3.0))
+    let _ = t.scroll.to(0.0, 16.0)
+    assert t.act_box(0, 0, 1) == .Some(ui.Rect.new(52.0, 0.0, 20.0, 6.0))
+    let _ = t.scroll.to(0.0, 22.0)
+    assert t.act_box(0, 0, 1) is .None
+    assert t.act_box(1, 1, 1) is .None
+    assert t.act_box(3, 0, 1) is .None
+    t.fit(36.0, 24.0)
+    assert t.act_box(1, 0, 1) == .Some(ui.Rect.new(0.0, 4.0, 8.0, 20.0))
+}

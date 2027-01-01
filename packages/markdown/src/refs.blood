@@ -1,0 +1,217 @@
+/// Definitions of links, `[label]: address "title"`, which can stand anywhere in a text.
+namespace markdown
+
+/// Where a definition leads.
+@derive(Copy)
+struct Target { dest: Words, title: Words }
+
+/// Whether the lines of a paragraph can still start with definitions. Asking that again for every
+/// line would take long in a long paragraph.
+@derive(Copy, Eq)
+enum RefState {
+    Open
+    /// Only if a line after the first `seen` ones has `mark` in it.
+    Wait { mark: u8, seen: u64 }
+    Never
+}
+
+/// What a try at reading a definition gave.
+priv enum Attempt {
+    Found { lines: u64, key: str, target: Target }
+    Failed { state: RefState }
+}
+
+/// Whether it is worth trying to read a definition at the start of `lines`.
+fn may_define(b: [u8], lines: [Line], mut state: RefState) -> bool {
+    match state {
+        .Open => {
+            if lines.len == 0 { return false }
+            let i = trimmed(b, lines[0].from, lines[0].to).0
+            if i < lines[0].to && b[i] == '[' { return true }
+            state = .Never
+            false
+        },
+        .Wait { mark, seen } => {
+            for i in std.num.min(seen, lines.len)..lines.len {
+                if has_plain(b, lines[i].from, lines[i].to, mark) {
+                    state = .Open
+                    return true
+                }
+            }
+            state = .Wait { mark, seen: lines.len }
+            false
+        },
+        .Never => false,
+    }
+}
+
+/// Whether `mark` is in a part without a backslash before it.
+priv fn has_plain(b: [u8], from: u64, to: u64, mark: u8) -> bool {
+    let i = from
+    while i < to {
+        if b[i] == mark { return true }
+        i += if b[i] == '\\' && i + 1 < to && is_mark(b[i + 1]) { 2 } else { 1 }
+    }
+    false
+}
+
+/// Reads the definitions at the start of a paragraph, and says how many lines they take. `last` is
+/// whether no more lines will come.
+fn take_definitions(text: str, lines: [Line], mut refs: Map<str, Target>, mut doc: Doc, mut state: RefState, last: bool) -> u64 {
+    if lines.len == 0 {
+        state = .Open
+        return 0
+    }
+    if last && state is .Wait { .. } { state = .Open }
+    if !may_define(text, lines, mut state) { return 0 }
+    let used = 0u64
+    let next: RefState = .Open
+    while used < lines.len {
+        match read_definition(text, lines[used..], mut doc, last) {
+            .Found { lines: n, key, target } => {
+                if !refs.contains(key) { let _ = refs.insert(key, target) }
+                used += n
+            },
+            .Failed { state: s } => {
+                next = s
+                break
+            },
+        }
+    }
+    if next is .Wait { mark, .. } { next = .Wait { mark, seen: lines.len - used } }
+    state = next
+    used
+}
+
+priv fn never() -> Attempt { .Failed { state: .Never } }
+
+/// Goes over blank space with at most one line break in it. Says whether there was any.
+priv fn over_gap(b: [u8], lines: [Line], mut li: u64, mut at: u64) -> bool {
+    let from = at
+    while at < lines[li].to && is_gap(b[at]) { at += 1 }
+    if at < lines[li].to || li + 1 >= lines.len { return at > from }
+    li += 1
+    at = lines[li].from
+    while at < lines[li].to && is_gap(b[at]) { at += 1 }
+    true
+}
+
+priv fn read_definition(text: str, lines: [Line], mut doc: Doc, last: bool) -> Attempt {
+    let b: [u8] = text
+    let li = 0u64
+    let at = trimmed(b, lines[0].from, lines[0].to).0
+    if at >= lines[0].to || b[at] != '[' { return never() }
+    at += 1
+    let label = ""
+    let n = 0u64
+    while true {
+        if at >= lines[li].to {
+            n += 1
+            if n > LABEL_MOST { return never() }
+            li += 1
+            if li >= lines.len { return .Failed { state: .Wait { mark: ']', seen: lines.len } } }
+            label.push("\n")
+            at = lines[li].from
+            continue
+        }
+        let c = b[at]
+        if c == ']' { break }
+        if c == '[' { return never() }
+        let size = if c == '\\' && at + 1 < lines[li].to && is_mark(b[at + 1]) { 2u64 } else { std.text.decode_char(text, at).len }
+        n += if c == '\\' { size } else { 1 }
+        if n > LABEL_MOST { return never() }
+        label.push(text[at..at + size])
+        at += size
+    }
+    if at + 1 >= lines[li].to || b[at + 1] != ':' { return never() }
+    at += 2
+    let .Some(key) = label_key(label) else { return never() }
+    let label_line = li
+    let _ = over_gap(b, lines, mut li, mut at)
+    if at >= lines[li].to { return if li == label_line { .Failed { state: .Open } } else { never() } }
+    let .Some((from, to, next)) = destination(b, at, lines[li].to) else { return never() }
+    at = next
+    let dest_line = li
+    let ends = blank_in(b, at, lines[li].to)
+    let open: u8 = 0
+    if over_gap(b, lines, mut li, mut at) && at < lines[li].to && (b[at] == '"' || b[at] == '\'' || b[at] == '(') {
+        match read_title(text, lines, li, at, mut doc) {
+            .Whole { line, title } => {
+                return .Found { lines: line + 1, key, target: Target { dest: doc.unescape(text, from, to), title } }
+            },
+            .Open { mark } => { open = mark },
+            .Bad => {},
+        }
+    }
+    if open != 0 && (!last || !ends) { return .Failed { state: .Wait { mark: open, seen: lines.len } } }
+    if !ends { return never() }
+    .Found { lines: dest_line + 1, key, target: Target { dest: doc.unescape(text, from, to), title: Words {} } }
+}
+
+/// The address at `at`, and where what follows it starts.
+fn destination(b: [u8], at: u64, to: u64) -> Option<(u64, u64, u64)> {
+    let i = at
+    if b[at] == '<' {
+        i += 1
+        while i < to {
+            let c = b[i]
+            if c == '>' { return .Some((at + 1, i, i + 1)) }
+            if c == '<' || c == 10 || c == 13 { return .None }
+            i += if c == '\\' && i + 1 < to && is_mark(b[i + 1]) { 2 } else { 1 }
+        }
+        return .None
+    }
+    let deep = 0u64
+    while i < to && b[i] > 32 && b[i] != 127 {
+        let c = b[i]
+        if c == '\\' && i + 1 < to && is_mark(b[i + 1]) {
+            i += 2
+            continue
+        }
+        if c == '(' {
+            deep += 1
+            if deep > 32 { return .None }
+        } else if c == ')' {
+            // In a link, this is where it ends.
+            if deep == 0 { break }
+            deep -= 1
+        }
+        i += 1
+    }
+    if i == at || deep > 0 { .None } else { .Some((at, i, i)) }
+}
+
+@derive(Copy)
+priv enum Title {
+    Whole { line: u64, title: Words }
+    /// `mark` would end it, but it isn't there.
+    Open { mark: u8 }
+    Bad
+}
+
+priv fn read_title(text: str, lines: [Line], first: u64, at: u64, mut doc: Doc) -> Title {
+    let b: [u8] = text
+    let close: u8 = if b[at] == '(' { ')' } else { b[at] }
+    let (li, i) = (first, at + 1)
+    let from = i
+    let out = ""
+    while true {
+        if i >= lines[li].to {
+            out.push(text[from..lines[li].to])
+            out.push("\n")
+            li += 1
+            if li >= lines.len { return .Open { mark: close } }
+            i = lines[li].from
+            from = i
+            continue
+        }
+        if b[i] == close { break }
+        if close == ')' && b[i] == '(' { return .Bad }
+        i += if b[i] == '\\' && i + 1 < lines[li].to && is_mark(b[i + 1]) { 2 } else { 1 }
+    }
+    if !blank_in(b, i + 1, lines[li].to) { return .Bad }
+    if li == first { return .Whole { line: li, title: doc.unescape(text, from, i) } }
+    out.push(text[from..i])
+    if unescaped(out) is .Some(s) { return .Whole { line: li, title: doc.keep(s) } }
+    .Whole { line: li, title: doc.keep(out) }
+}

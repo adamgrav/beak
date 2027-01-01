@@ -1,0 +1,465 @@
+/// The ways of edges between nodes that have their places. Each leaves and enters its nodes along
+/// the ranks, and takes one curve or one lane past what is between, or as few bends as it can.
+///
+/// Everything here is in the axes of the layout, where ranks go down.
+namespace diagrams
+
+/// How far edges stay away from nodes and from the frames of clusters.
+priv const NODE_CLEAR: f32 = 5.0
+priv const FRAME_CLEAR: f32 = 2.0
+/// How far a label stays away from everything.
+priv const WORD_CLEAR: f32 = 2.0
+
+/// The drawing that edges find their way through.
+struct Router {
+    placed: Placed
+    nest: Nest
+    across: bool
+    /// Whether the paths of the layout go from the end of an edge to its start.
+    flip: bool
+    /// Both ends of each edge.
+    ends: Vec<(u64, u64)>
+    /// The size of each label.
+    labels: Vec<Option<Size>>
+    /// The nodes, and then a box for each cluster at whose frame an edge stops.
+    centers: Vec<Pt>
+    sizes: Vec<Size>
+    forms: Vec<Form>
+    outlines: Vec<Vec<Pt>>
+    /// The innermost cluster of each. An edge stays out of all others.
+    homes: Vec<Option<u64>>
+    nodes: u64
+    /// Whether another edge has the same two ends.
+    twins: Vec<bool>
+    near_nodes: Grid
+    /// Labels, each with its edge, and titles of clusters.
+    near_words: Grid
+    word_of: Vec<Option<u64>>
+    near_frames: Grid
+    frame_of: Vec<u64>
+    /// Where the start and the end of each edge were moved to, apart from others.
+    slots: Vec<Slots>
+    /// The ways found while moving them.
+    ways: Vec<Option<Way>>
+}
+
+@derive(Copy)
+struct Slots { start: Option<f32> = .None, end: Option<f32> = .None }
+
+/// The points an edge goes through, and the middle of its label.
+struct Way { anchors: Vec<Pt>, label: Option<Pt> }
+
+/// An edge as it is drawn, in points on the screen: its curve and the tips of its heads with
+/// the directions that they point in.
+struct Route { curve: Vec<Pt>, start: Pt, end: Pt, start_way: Pt, end_way: Pt, label: Option<Pt> }
+
+/// What edges need to know of a diagram, besides where everything went.
+struct Setting {
+    forms: Vec<Form>
+    /// Sizes of nodes and of labels, in the axes of the layout.
+    sizes: Vec<Size>
+    labels: Vec<Option<Size>>
+    radius: f32
+    ends: Vec<(u64, u64)>
+    /// The clusters at whose frames an edge starts and ends.
+    stops: Vec<[Option<u64>; 2]>
+    /// The titles of clusters.
+    titles: Vec<Rect>
+}
+
+fn router(move placed: Placed, g: Graph, move s: Setting) -> Router {
+    let across = g.across
+    let n = s.sizes.len()
+    let r = Router {
+        nest: nest_of(g.clusters), across, flip: g.flip, labels: s.labels.clone(), centers: placed.centers.clone(), sizes: s.sizes.clone()
+        forms: s.forms.clone(), homes: g.cluster_of.clone(), nodes: n, twins: []
+        near_nodes: grid_of([s.sizes[v].around(placed.centers[v]).grown(NODE_CLEAR) for v in 0..n])
+        near_words: grid_of([]), word_of: [], near_frames: grid_of([]), frame_of: []
+        slots: [], ways: [], outlines: [], ends: s.ends.clone(), placed
+    }
+    for v in 0..n { r.add_outline(v, s.radius) }
+
+    let words: Vec<Rect> = []
+    for i in 0..r.labels.len() {
+        if r.placed.labels[i] is .Some(at) { if r.labels[i] is .Some(size) {
+            words.push(size.around(at))
+            r.word_of.push(.Some(i))
+        } }
+    }
+    for t in s.titles {
+        words.push(if across { Rect { x0: t.y0, y0: t.x0, x1: t.y1, y1: t.x1 } } else { t })
+        r.word_of.push(.None)
+    }
+    r.near_words = grid_of(words)
+    let frames: Vec<Rect> = []
+    for c in 0..r.placed.clusters.len() {
+        if r.placed.clusters[c].is_nothing() { continue }
+        frames.push(r.placed.clusters[c].grown(FRAME_CLEAR))
+        r.frame_of.push(c)
+    }
+    r.near_frames = grid_of(frames)
+
+    // A cluster at whose frame an edge stops is met like a node.
+    let stop: Vec<Option<u64>> = Vec.filled(r.placed.clusters.len(), .None)
+    for i in 0..s.stops.len() {
+        for k in 0..2 {
+            let .Some(c) = s.stops[i][k] else { continue }
+            let b = r.placed.clusters[c]
+            if b.is_nothing() { continue }
+            let v = stop[c] ?? r.centers.len()
+            if v == r.centers.len() {
+                stop[c] = .Some(v)
+                r.centers.push(b.center())
+                r.sizes.push(size(b.width(), b.height()))
+                r.forms.push(.Rect)
+                r.homes.push(.Some(c))
+                r.add_outline(v, RECT_RADIUS)
+            }
+            let (from, to) = r.ends[i]
+            r.ends[i] = if k == 0 { (v, to) } else { (from, v) }
+        }
+    }
+    r.set_twins()
+    r.fan_out()
+    r
+}
+
+/// The place of a cluster with nothing in it.
+fn Rect.is_nothing(r: Rect) -> bool { r.x0 == 0.0 && r.y0 == 0.0 && r.x1 == 0.0 && r.y1 == 0.0 }
+
+priv fn Router.add_outline(mut r: Router, v: u64, radius: f32) {
+    let line = r.forms[v].outline(r.screen(r.centers[v]), r.screen_size(r.sizes[v]), radius)
+    r.outlines.push([r.screen(p) for p in line])
+}
+
+priv fn Router.set_twins(mut r: Router) {
+    let count: Map<u64, u64> = Map.new()
+    let n = r.centers.len()
+    let keys = [std.num.min(e.0, e.1) * n + std.num.max(e.0, e.1) for e in r.ends]
+    for k in keys { count.insert(k, (count.lookup(k) ?? 0) + 1) }
+    r.twins = [(count.lookup(k) ?? 0) > 1 for k in keys]
+}
+
+/// A point of the layout on the screen, or the other way round.
+fn Router.screen(r: Router, p: Pt) -> Pt { if r.across { pt(p.y, p.x) } else { p } }
+
+fn Router.screen_size(r: Router, s: Size) -> Size { if r.across { size(s.h, s.w) } else { s } }
+
+/// Moves apart the ends that would meet a node at the same point.
+priv fn Router.fan_out(mut r: Router) {
+    let count = r.ends.len()
+    r.slots = Vec.filled(count, Slots {})
+    r.ways = Vec.filled(count, .None)
+    let alone: Vec<(FanEnd, FanEnd)> = []
+    // A second round, as moving an end can send an edge past other nodes.
+    for round in 0..2 {
+        let ends: Vec<FanEnd> = []
+        for i in 0..count {
+            let (from, to) = r.ends[i]
+            if from == to || r.placed.paths[i].len() < 2 {
+                if round == 0 {
+                    let none = FanEnd { node: 0, below: false, x: 0.0, toward: pt(0.0, 0.0), edge: i, at_end: false }
+                    alone.push((none, none))
+                }
+                continue
+            }
+            if r.ways[i] is .None { r.ways[i] = .Some(r.find_way(i)) }
+            let .Some(way) = r.ways[i] else { continue }
+            let a = way.anchors
+            let n = a.len()
+            let (start, end) = (departure(a, false), departure(a, true))
+            if round == 0 {
+                alone.push((
+                    FanEnd { node: from, below: (a[1].y - a[0].y).signum() > 0.0, x: a[0].x, toward: start, edge: i, at_end: false },
+                    FanEnd { node: to, below: (a[n - 1].y - a[n - 2].y).signum() < 0.0, x: a[n - 1].x, toward: end, edge: i, at_end: true }
+                ))
+            }
+            ends.push(FanEnd { toward: start, ..alone[i].0 })
+            ends.push(FanEnd { toward: end, ..alone[i].1 })
+        }
+        ends.sort_by { p, q => p.node.cmp(q.node).then(p.below.cmp(q.below)).then(order(p.x, q.x)) }
+        let changed = false
+        let at: u64 = 0
+        while at < ends.len() {
+            let next = at + 1
+            while next < ends.len() && ends[next].node == ends[at].node && ends[next].below == ends[at].below { next += 1 }
+            let group = [ends[k] for k in at..next]
+            if r.move_ends(group) { changed = true }
+            at = next
+        }
+        if !changed { return }
+    }
+}
+
+/// Spreads the ends on one side of a node. True when one of them moved, whose way is then open again.
+priv fn Router.move_ends(mut r: Router, group: Vec<FanEnd>) -> bool {
+    let node = group[0].node
+    let xs = spread(group, r.centers[node].x, r.fan_reach(node))
+    let changed = false
+    for k in 0..group.len() {
+        let e = group[k]
+        let was = (if e.at_end { r.slots[e.edge].end } else { r.slots[e.edge].start }) ?? e.x
+        if group.len() > 1 || (xs[k] - e.x).abs() > 0.5 {
+            if e.at_end { r.slots[e.edge].end = .Some(xs[k]) } else { r.slots[e.edge].start = .Some(xs[k]) }
+        }
+        if (xs[k] - was).abs() > 0.5 {
+            r.ways[e.edge] = .None
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Whether the side of a node where edges end is flat from corner to corner.
+priv fn Router.has_flat_side(r: Router, v: u64) -> bool {
+    match r.forms[v] {
+        .Cylinder | .LinedCylinder => !r.across
+        _ => r.forms[v].is_flat()
+    }
+}
+
+/// How far from the middle of a node its side can take an edge.
+priv fn Router.side_reach(r: Router, v: u64) -> f32 {
+    let half = r.sizes[v].w / 2.0
+    let high = r.sizes[v].h
+    if r.has_flat_side(v) { return (half - 10.0).max(half * 0.5) }
+    match r.forms[v] {
+        .Stadium if !r.across => (half - high / 2.0 - 2.0).max(half * 0.4)
+        .Hexagon if !r.across => (half - high / 4.0 - 6.0).max(half * 0.4)
+        .Diamond | .Hexagon => half * 0.6
+        _ => half * 0.45
+    }
+}
+
+/// How far from the middle a single edge ends. From left to right it is always in the middle.
+fn Router.port_reach(r: Router, v: u64) -> f32 { if r.across && v < r.nodes { 0.0 } else { r.side_reach(v) } }
+
+/// How far from the middle the outermost of several edges can end.
+priv fn Router.fan_reach(r: Router, v: u64) -> f32 {
+    let reach = r.side_reach(v)
+    if r.has_flat_side(v) { reach.max(r.sizes[v].w / 2.0 - 6.0) } else { reach }
+}
+
+/// The point on the outline of `v` at `x`, on its lower side for a `way` of 1 and on its upper
+/// side for -1. `x` is moved to where the side can take an edge.
+fn Router.port(r: Router, v: u64, at: f32, way: f32) -> Pt {
+    let c = r.centers[v]
+    let reach = r.fan_reach(v)
+    let x = clamp(at, c.x - reach, c.x + reach)
+    let line = r.outlines[v]
+    let best: Option<f32> = .None
+    for i in 0..line.len() {
+        let (a, b) = (line[i], line[(i + 1) % line.len()])
+        if (a.x - x) * (b.x - x) > 0.0 || (a.x - b.x).abs() < 0.0001 { continue }
+        let y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
+        if best is .Some(other) { if (y - other) * way <= 0.0 { continue } }
+        best = .Some(y)
+    }
+    if best is .Some(y) { if (y - c.y) * way >= 0.0 { return pt(x, y) } }
+    r.screen(r.forms[v].border(r.screen(c), r.screen_size(r.sizes[v]), r.screen(pt(x, c.y + way * 10000.0))))
+}
+
+/// Whether `p` is far enough from node `v`.
+priv fn Router.is_clear_of(r: Router, v: u64, p: Pt) -> bool {
+    let (c, s) = (r.centers[v], r.sizes[v])
+    if (p.x - c.x).abs() > s.w / 2.0 + NODE_CLEAR || (p.y - c.y).abs() > s.h / 2.0 + NODE_CLEAR { return true }
+    let line = r.outlines[v]
+    if inside(line, p) { return false }
+    for i in 0..line.len() { if line_distance(p, line[i], line[(i + 1) % line.len()]) <= NODE_CLEAR { return false } }
+    true
+}
+
+/// Whether edge `i` can go along `s` without touching nodes, words or clusters that are not its own.
+fn Router.is_clear(r: Router, i: u64, s: Bend) -> bool {
+    let (from, to) = r.ends[i]
+    let around = Rect { x0: s.a.x.min(s.b.x), y0: s.a.y.min(s.b.y), x1: s.a.x.max(s.b.x), y1: s.a.y.max(s.b.y) }.grown(0.001)
+    let nodes = [v for v in r.near_nodes.near(around) if v != from && v != to]
+    let boxes = [r.near_words.boxes[k] for k in r.near_words.near(around) if r.word_of[k] != .Some(i)]
+    for k in r.near_frames.near(around) {
+        let c = r.frame_of[k]
+        if !r.nest.holds(c, r.homes[from]) && !r.nest.holds(c, r.homes[to]) { boxes.push(r.near_frames.boxes[k]) }
+    }
+    if nodes.is_empty() && boxes.is_empty() { return true }
+    for p in s.samples() {
+        for v in nodes { if !r.is_clear_of(v, p) { return false } }
+        for b in boxes { if b.holds(p) { return false } }
+    }
+    true
+}
+
+/// The curve of edge `i` through `anchors`, without smoothing a bend where that would touch something.
+priv fn Router.curve(r: Router, i: u64, anchors: Vec<Pt>) -> Vec<Pt> {
+    let slopes = slopes_of(anchors)
+    for k in 1..anchors.len() {
+        if slopes[k - 1] == 0.0 && slopes[k] == 0.0 { continue }
+        if !r.is_clear(i, Bend { a: anchors[k - 1], b: anchors[k], leave: slopes[k - 1], arrive: slopes[k] }) {
+            slopes[k - 1] = 0.0
+            slopes[k] = 0.0
+        }
+    }
+    let out: Vec<Pt> = [anchors[0]]
+    for k in 1..anchors.len() { Bend { a: anchors[k - 1], b: anchors[k], leave: slopes[k - 1], arrive: slopes[k] }.push(mut out) }
+    out
+}
+
+/// The way of edge `i`. The line ends `start` and `end` before the tips, for the heads.
+fn Router.route(r: Router, i: u64, start: f32, end: f32) -> Route {
+    let way = r.ways[i].clone() ?? r.find_way(i)
+    let a = way.anchors.clone()
+    let n = a.len()
+    let (first, last) = ((a[1].y - a[0].y).signum(), (a[n - 1].y - a[n - 2].y).signum())
+    let (from, to) = (a[0], a[n - 1])
+    if (a[1].y - a[0].y).abs() > start + 4.0 { a[0].y += first * start }
+    if (a[n - 1].y - a[n - 2].y).abs() > end + 4.0 { a[n - 1].y -= last * end }
+    let label: Option<Pt> = .None
+    if way.label is .Some(p) { label = .Some(r.screen(p)) }
+    Route {
+        curve: [r.screen(p) for p in r.curve(i, a)], start: r.screen(from), end: r.screen(to)
+        start_way: r.screen(pt(0.0, -first)), end_way: r.screen(pt(0.0, last)), label
+    }
+}
+
+/// Finds the way of edge `i` and where its label goes on it.
+priv fn Router.find_way(r: Router, i: u64) -> Way {
+    let path = r.placed.paths[i].clone()
+    if r.flip { path.reverse() }
+    // Edges between the same two nodes keep the separate tracks of the layout.
+    let twin = r.twins[i]
+    let anchors = r.anchors(i, path, twin, .None)
+    let none = Way { anchors: anchors.clone(), label: r.placed.labels[i] }
+    if twin { return none }
+    let .Some(l) = r.placed.labels[i] else { return none }
+    let .Some(s) = r.labels[i] else { return none }
+
+    // The label sits on the line when that goes straight through it.
+    let line = r.curve(i, anchors)
+    if crossing_at(line, l.y) is .Some(x) {
+        if crossing_at(line, l.y - s.h / 2.0) is .Some(a) { if crossing_at(line, l.y + s.h / 2.0) is .Some(b) {
+            if (a - b).abs() < 1.0 && r.label_fits(i, pt(x, l.y), s) { return Way { anchors, label: .Some(pt(x, l.y)) } }
+        } }
+    }
+
+    // Otherwise the line goes through the label, into its near side and out of the far one.
+    let at: Option<u64> = .None
+    for k in 0..path.len() { if at is .None && path[k] == l { at = .Some(k) } }
+    let through = r.anchors(i, path, false, at)
+    let k: u64 = 0
+    while k < through.len() && through[k] != l { k += 1 }
+    if k == 0 || k + 1 >= through.len() { return Way { anchors: through, label: .Some(l) } }
+    let (before, after) = (through[k - 1], through[k + 1])
+    let way = (after.y - before.y).signum()
+    let half = s.h / 2.0 * way
+    let outside = l.x < before.x.min(after.x) - 0.5 || l.x > before.x.max(after.x) + 0.5
+    let x = l.x
+    let tries: [f32; 2] = [after.x, before.x]
+    for t in tries {
+        if (l.x - t).abs() > 8.0 && !outside { continue }
+        if (l.y - half - before.y) * way <= 4.0 || (after.y - (l.y + half)) * way <= 4.0 { continue }
+        if !r.label_fits(i, pt(t, l.y), s) { continue }
+        if r.is_clear(i, Bend { a: before, b: pt(t, l.y - half) }) && r.is_clear(i, Bend { a: pt(t, l.y + half), b: after }) {
+            x = t
+            break
+        }
+    }
+    let out: Vec<Pt> = []
+    for j in 0..through.len() {
+        if j == k {
+            out.push(pt(x, l.y - half))
+            out.push(pt(x, l.y + half))
+        } else {
+            out.push(through[j])
+        }
+    }
+    Way { anchors: out, label: .Some(pt(x, l.y)) }
+}
+
+/// Points for edge `i` to go through, from port to port: one curve, one lane past everything, or
+/// as few of the points of `path` as keep it clear. `all` keeps every one, and `at` that one.
+priv fn Router.anchors(r: Router, i: u64, path: Vec<Pt>, all: bool, at: Option<u64>) -> Vec<Pt> {
+    let (from, to) = r.ends[i]
+    let slot = if r.slots.is_empty() { Slots {} } else { r.slots[i] }
+    let n = path.len()
+    let first = (path[1].y - path[0].y).signum()
+    let last = (path[n - 1].y - path[n - 2].y).signum()
+    let free = !all && at is .None
+    if free { if r.one_curve(i, path, first, last) is .Some(pair) { return pair } }
+    let start = r.end_port(from, slot.start, path[1].x, first)
+    let end = r.end_port(to, slot.end, path[n - 2].x, -last)
+    if free && first == last { if r.one_lane(i, path, start, end, first) is .Some(lane) { return lane } }
+
+    // From each point on, the edge goes to the farthest one that it reaches.
+    let points = path.clone()
+    points[0] = start
+    points[n - 1] = end
+    let out: Vec<Pt> = [start]
+    let k: u64 = 0
+    while k < n - 1 {
+        let stop = k + 1
+        while stop < n - 1 && !all && at != .Some(stop) { stop += 1 }
+        while stop > k + 1 && !r.is_clear(i, Bend { a: points[k], b: points[stop] }) { stop -= 1 }
+        out.push(points[stop])
+        k = stop
+    }
+    let m = out.len()
+    if r.near_port(i, from, out[1], first, slot.start) is .Some(p) { out[0] = p }
+    if r.near_port(i, to, out[m - 2], -last, slot.end) is .Some(p) { out[m - 1] = p }
+    out
+}
+
+/// Where an edge from `aim` meets a node, or where its end was moved to.
+priv fn Router.end_port(r: Router, v: u64, slot: Option<f32>, aim: f32, way: f32) -> Pt {
+    if slot is .Some(x) { return r.port(v, x, way) }
+    let c = r.centers[v].x
+    r.port(v, clamp(aim, c - r.port_reach(v), c + r.port_reach(v)), way)
+}
+
+/// The port of `v` closest to `toward` that edge `i` reaches from there.
+priv fn Router.near_port(r: Router, i: u64, v: u64, toward: Pt, way: f32, slot: Option<f32>) -> Option<Pt> {
+    let c = r.centers[v].x
+    let reach = r.port_reach(v)
+    let aim = toward.x
+    if reach == 0.0 {
+        reach = r.side_reach(v)
+        aim = c
+    }
+    let xs: Vec<f32> = [c - reach + 2.0 * reach * k.to_f32() / 8.0 for k in 0..9]
+    xs.push(clamp(aim, c - reach, c + reach))
+    xs.sort_by { a, b => order((a - aim).abs(), (b - aim).abs()).then(order(a, b)) }
+    if slot is .Some(x) {
+        let p = r.port(v, x, way)
+        if r.is_clear(i, Bend { a: p, b: toward }) { return .Some(p) }
+    }
+    for x in xs {
+        let p = r.port(v, x, way)
+        if r.is_clear(i, Bend { a: p, b: toward }) { return .Some(p) }
+    }
+    .None
+}
+
+/// Whether the label of edge `i` can stand at `p` without touching nodes, borders or other words.
+priv fn Router.label_fits(r: Router, i: u64, p: Pt, s: Size) -> bool {
+    let own = s.around(p).grown(WORD_CLEAR)
+    let (hw, hh) = (s.w / 2.0 + WORD_CLEAR, s.h / 2.0 + WORD_CLEAR)
+    for v in r.near_nodes.near(own) {
+        let (c, node) = (r.centers[v], r.sizes[v])
+        if (p.x - c.x).abs() > hw + node.w / 2.0 || (p.y - c.y).abs() > hh + node.h / 2.0 { continue }
+        let line = r.outlines[v]
+        for q in box_outline(own) { if inside(line, q) { return false } }
+        if inside(line, p) { return false }
+        for q in line { if (q.x - p.x).abs() <= hw && (q.y - p.y).abs() <= hh { return false } }
+    }
+    for k in r.near_frames.near(own) {
+        let b = r.placed.clusters[r.frame_of[k]]
+        let whole = own.x0 >= b.x0 && own.x1 <= b.x1 && own.y0 >= b.y0 && own.y1 <= b.y1
+        if own.meets(b) && !whole { return false }
+    }
+    // Another label may move toward this one, so half of the room between them is left to it.
+    let packed = r.placed.labels[i] ?? p
+    let reach = s.w / 2.0 + (p.x - packed.x).abs().max(WORD_CLEAR)
+    let swept = Rect { x0: p.x - reach, y0: own.y0, x1: p.x + reach, y1: own.y1 }
+    for k in r.near_words.near(swept) {
+        if r.word_of[k] == .Some(i) { continue }
+        if r.word_of[k] is .Some(_) || own.touches(r.near_words.boxes[k]) { return false }
+    }
+    true
+}

@@ -1,0 +1,191 @@
+/// Going through the elements of a file, and drawing each.
+///
+/// The tree is walked with a list rather than by calling: files may nest hundreds of elements, and `use` can make that
+/// more. Only what is used by name - patterns, masks, markers - is walked by a call of its own, 32 deep at most.
+namespace vector
+
+/// Where an element is drawn, and what it takes over.
+@derive(Copy)
+struct Setting {
+    at: Matrix
+    /// What percents are parts of.
+    view: Size
+    style: Style
+    /// What the parent alone has, for `inherit`.
+    above: Local
+    depth: u64
+}
+
+/// An element whose children are being gone through.
+@derive(Copy)
+priv struct Level {
+    next: u32
+    /// Only this one, and not those that follow it.
+    single: bool
+    /// It is the target of a `use`.
+    used: bool
+    set: Setting
+    layer: bool
+}
+
+priv struct Walk {
+    levels: Vec<Level>
+    /// The elements around the one that is drawn, as selectors see them: what `use` draws stands inside of the `use`.
+    chain: Vec<u32>
+}
+
+fn is_drawn(t: Tag) -> bool {
+    match t {
+        .Defs | .ClipPath | .Mask | .Pattern | .Marker | .Filter | .LinearGradient | .RadialGradient | .Stop | .Symbol | .Style | .Title
+            | .Desc | .Metadata | .Script | .Characters | .Unknown => false
+        _ => true
+    }
+}
+
+/// Draws all that is inside of `node`.
+fn Maker.draw_children(mut o: Maker, s: Source, node: u32, set: Setting) needs { CoreText } fails { Refused } {
+    let w = Walk { levels: [], chain: s.doc.chain(node) }
+    w.levels.push(Level { next: s.doc.node(node).first, single: false, used: false, set, layer: false })
+    w.run(s, mut o)?
+}
+
+/// Draws `node` itself, as something that is used from elsewhere.
+fn Maker.draw_used(mut o: Maker, s: Source, node: u32, set: Setting) needs { CoreText } fails { Refused } {
+    let w = Walk { levels: [], chain: s.doc.chain(node) }
+    let _ = w.chain.pop() catch { _ => return }
+    w.levels.push(Level { next: node, single: true, used: true, set, layer: false })
+    w.run(s, mut o)?
+}
+
+/// Draws a whole file, whose space `at` maps to pixels.
+fn Maker.draw_file(mut o: Maker, s: Source, at: Matrix, view: Size, color: u32) needs { CoreText } fails { Refused } {
+    let root = s.doc.root
+    let style = Style { color }
+    if s.doc.attr_span(root, .Xml, "space") is .Some(v) { style.keep_space = s.doc.of(v) == "preserve" }
+    s.sheet.resolve(s.doc, [root], mut o.matching, mut o.budget, mut o.props)?
+    let local = style.apply(s.doc, o.props, Local {}, view)
+    if local.hidden || !at.is_finite() { return }
+    let apart = local.is_apart()
+    if apart { o.push_layer(at, view, style, local, .None) }
+    o.draw_children(s, root, Setting { at, view, style, above: local, depth: 1 })?
+    if apart { o.pop_layer(s)? }
+}
+
+priv fn Walk.run(mut w: Walk, s: Source, mut o: Maker) needs { CoreText } fails { Refused } {
+    while w.levels.len() > 0 {
+        let top = w.levels.len() - 1
+        let level = w.levels[top]
+        if level.next == NONE {
+            w.levels.truncate(top)
+            // The first level is what the walk began with, and no element of its own.
+            if top == 0 { return }
+            w.chain.truncate(w.chain.len() - 1)
+            if level.layer { o.pop_layer(s)? }
+            continue
+        }
+        w.levels[top].next = if level.single { NONE } else { s.doc.node(level.next).next }
+        w.enter(s, mut o, level.next, level.used, level.set)?
+    }
+}
+
+/// Draws one element, or begins with it if it has children to draw.
+priv fn Walk.enter(mut w: Walk, s: Source, mut o: Maker, id: u32, used: bool, set: Setting) needs { CoreText } fails { Refused } {
+    let d = s.doc
+    let n = d.node(id)
+    if n.space != .Svg || (!is_drawn(n.tag) && !(used && n.tag is .Symbol)) { return }
+    let holds = n.tag is .G || n.tag is .A || n.tag is .Svg || n.tag is .Symbol || n.tag is .Switch || n.tag is .Use
+    if set.depth > (if holds { s.most_depth } else { s.most_depth + 1 }) { fail refused("The picture is nested too deeply") }
+    o.budget.take_nodes(1)?
+
+    let here = set
+    if d.attr_span(id, .Xml, "space") is .Some(v) { here.style.keep_space = d.of(v) == "preserve" }
+    w.chain.push(id)
+    s.sheet.resolve(d, w.chain, mut o.matching, mut o.budget, mut o.props)?
+    let local = here.style.apply(d, o.props, set.above, set.view)
+    let spills = match o.props.get(.Overflow) { .Some(v) => d.of(d.trim(v)) == "visible", .None => false }
+    if d.attr(id, "transform") is .Some(t) { here.at = here.at.times(read_transform(t)) }
+    if local.hidden || !here.at.is_finite() { w.chain.truncate(w.chain.len() - 1); return }
+
+    let crop: Option<Crop> = .None
+    if n.tag is .Svg {
+        let em = here.style.size
+        let (x, y) = (d.length(id, "x", set.view.w, em, 0.0), d.length(id, "y", set.view.h, em, 0.0))
+        let size = Size { w: d.length(id, "width", set.view.w, em, set.view.w), h: d.length(id, "height", set.view.h, em, set.view.h) }
+        if !is_frame(x, y, size.w, size.h) { w.chain.truncate(w.chain.len() - 1); return }
+        here.at = here.at.times(Matrix.translate(x, y))
+        if !spills { crop = .Some(Crop { box: Bounds { x0: 0.0, y0: 0.0, x1: size.w, y1: size.h }, at: here.at }) }
+        fit_view(d, id, size, mut here)
+        if !here.at.is_finite() { w.chain.truncate(w.chain.len() - 1); return }
+    }
+    let layer = local.is_apart() || crop is .Some(_)
+    if layer { o.push_layer(here.at, here.view, here.style, local, crop) }
+    here.above = local
+    here.depth += 1
+
+    if holds {
+        let level = Level { next: n.first, single: false, used: false, set: here, layer }
+        if n.tag is .Switch { level.next = first_element(d, id); level.single = true }
+        if n.tag is .Use {
+            level.next = w.begin_use(s, id, mut level.set)
+            level.single = true
+            level.used = true
+        }
+        w.levels.push(level)
+        return
+    }
+    o.draw_leaf(s, id, w.chain, here, local)?
+    w.chain.truncate(w.chain.len() - 1)
+    if layer { o.pop_layer(s)? }
+}
+
+/// Goes on with the space inside of a frame of `size` that element `id` opens.
+fn fit_view(d: Doc, id: u32, size: Size, mut set: Setting) {
+    let view: Option<View> = match d.attr(id, "viewBox") { .Some(v) => view_of(v), .None => .None }
+    let .Some(v) = view else { set.view = size; return }
+    let fit = match d.attr(id, "preserveAspectRatio") { .Some(p) => fit_of(p), .None => Fit {} }
+    set.at = set.at.times(v.into_frame(0.0, 0.0, size, fit))
+    set.view = Size { w: v.w, h: v.h }
+}
+
+priv fn first_element(d: Doc, id: u32) -> u32 {
+    let at = d.node(id).first
+    while at != NONE && (d.is_text(at) || d.node(at).space != .Svg) { at = d.node(at).next }
+    at
+}
+
+/// The element that a `use` draws, and where. `NONE` if there is none, or if it is being drawn already.
+priv fn Walk.begin_use(w: Walk, s: Source, id: u32, mut set: Setting) -> u32 {
+    let to = s.target(id)
+    if to == NONE || w.chain.contains(to) { return NONE }
+    let d = s.doc
+    let em = set.style.size
+    let (x, y) = (d.length(id, "x", set.view.w, em, 0.0), d.length(id, "y", set.view.h, em, 0.0))
+    if !(x + y).is_finite() { return NONE }
+    set.at = set.at.times(Matrix.translate(x, y))
+    if d.node(to).tag is .Symbol {
+        let size = Size { w: d.length(id, "width", set.view.w, em, set.view.w), h: d.length(id, "height", set.view.h, em, set.view.h) }
+        if !is_frame(x, y, size.w, size.h) { return NONE }
+        let view = set.view
+        fit_view(d, to, size, mut set)
+        // Without a frame of its own a symbol keeps the one around it.
+        if d.attr(to, "viewBox") is .None { set.view = view }
+    }
+    if set.at.is_finite() { to } else { NONE }
+}
+
+/// Draws an element that has no others in it.
+priv fn Maker.draw_leaf(mut o: Maker, s: Source, id: u32, chain: Vec<u32>, set: Setting, local: Local) needs { CoreText } fails { Refused } {
+    match s.doc.node(id).tag {
+        .Path | .Rect | .Circle | .Ellipse | .Line | .Polyline | .Polygon => {
+            let path = Path.new()
+            if !draw_outline(s.doc, id, set.view, set.style.size, mut path) { return }
+            let style = set.style
+            // A line has no inside.
+            if s.doc.node(id).tag is .Line { style.fill = .None }
+            o.draw_shape(s, move path, set, style, local, .None)?
+        }
+        .Image => { if set.style.visible { o.draw_image(s, id, set)? } }
+        .Text | .ForeignObject => { o.draw_text(s, id, chain, set, local)? }
+        _ => {}
+    }
+}

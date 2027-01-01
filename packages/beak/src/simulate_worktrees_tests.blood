@@ -1,0 +1,407 @@
+/// Goes from one worktree to another and back, with the same relative files in each root, and
+/// checks after every step that each root keeps its own text, drafts, tabs, splits, selection and
+/// commit message.
+namespace beak
+
+@derive(Copy, Eq, Show)
+priv enum WtStep {
+    Open(u64), Type, Save, Close, Split, Other
+    /// Types more of the commit message.
+    Message
+    Go(u64)
+    /// Something else writes this file in this worktree.
+    Written(u64, u64)
+    /// The app ends, and starts again from what was kept.
+    Restart
+    Press(Answer)
+}
+
+/// The tabs, splits and selected side of a window, and its commit message.
+@derive(Eq, Show)
+priv struct WtNow {
+    tabs: Vec<str>
+    side: str
+    message: str
+}
+
+priv struct WtFiles {
+    root: str
+    /// What each file holds, and the unsaved text that the user typed, and what it was typed over.
+    disk: Vec<str>
+    typed: Vec<Option<str>>
+    base: Vec<str>
+    count: u64 = 0
+}
+
+priv struct WtModel {
+    app: App
+    trees: Vec<WtFiles>
+    at: u64
+    /// What each worktree was left as, until it is returned to.
+    left: Vec<Option<WtNow>>
+}
+
+priv fn wt_files(root: str) -> WtFiles {
+    let disk: Vec<str> = []
+    for text in TEXTS { disk.push(text.clone()) }
+    let typed: Vec<Option<str>> = [.None, .None, .None]
+    WtFiles { root: root.clone(), disk: disk.clone(), typed, base: disk }
+}
+
+priv fn wt_start(base: str) -> WtModel needs { Machine } {
+    let main = "$base/main"
+    assert (try std.sys.Fs.make_dir_all(main)) is .Ok(_)
+    for i in 0..3 { assert (try std.sys.Fs.write_atomic("$main/${NAMES[i]}", TEXTS[i])) is .Ok(_) }
+    assert git_says(main, ["init", "-q", "-b", "main"]) is .Some(_)
+    assert git_says(main, ["add", "-A"]) is .Some(_)
+    assert git_says(main, ["commit", "-qm", "start"]) is .Some(_)
+    let one = "$base/one"
+    let two = "$base/two"
+    assert git_says(main, ["worktree", "add", "-q", "-b", "one", one.clone()]) is .Some(_)
+    assert git_says(main, ["worktree", "add", "-q", "-b", "two", two.clone()]) is .Some(_)
+    let trees: Vec<WtFiles> = [wt_files(main), wt_files(one), wt_files(two)]
+    let app = App.new(1)
+    let _ = app.open(.Some(main.clone()), .None)
+    let left: Vec<Option<WtNow>> = [.None, .None, .None]
+    WtModel { app, trees, at: 0, left }
+}
+
+/// The text of the file `i` as it was typed, or what it holds on disk.
+priv fn wt_disk_or_typed(f: WtFiles, i: u64) -> str {
+    match f.typed[i].clone() {
+        .Some(text) => text,
+        .None => f.disk[i].clone(),
+    }
+}
+
+priv fn wt_pane_text(p: Pane) -> str {
+    let out = ""
+    for i in 0..p.open.len() {
+        if i > 0 { out.push(",") }
+        if i == p.active { out.push("*") }
+        out.push(p.open[i].path)
+    }
+    out
+}
+
+priv fn wt_side_text(s: Window) -> str {
+    let out = ""
+    out.push(wt_pane_text(s.pane))
+    out.push(if s.right { "|R" } else { "|L" })
+    if !s.beside.is_empty() {
+        out.push("|")
+        out.push(wt_pane_text(s.beside[0]))
+    }
+    out
+}
+
+priv fn wt_now(s: Window) -> WtNow {
+    let tabs = s.open_paths()
+    tabs.sort()
+    tabs.dedup()
+    WtNow { tabs, side: wt_side_text(s), message: s.source.message.text() }
+}
+
+priv fn WtFiles.follow(mut f: WtFiles) {
+    for i in 0..3 {
+        if f.typed[i] is .None { f.base[i] = f.disk[i].clone() }
+    }
+}
+
+priv fn WtFiles.letter(mut f: WtFiles) -> str {
+    f.count += 1
+    "<${f.count}>"
+}
+
+/// Something else writes the file `i`.
+priv fn WtFiles.write(mut f: WtFiles, i: u64) needs { std.sys.Fs } {
+    f.count += 1
+    f.disk[i] = "written ${f.count}\n"
+    assert (try std.sys.Fs.write_atomic("${f.root}/${NAMES[i]}", f.disk[i])) is .Ok(_)
+    f.follow()
+}
+
+/// Whether the file `i` is written, given that it was not changed by something else meanwhile.
+priv fn WtFiles.saved(mut f: WtFiles, i: u64, over: bool) {
+    if over || f.disk[i] == f.base[i] {
+        if std.mem.take(mut f.typed[i]) is .Some(text) { f.disk[i] = text }
+    }
+    f.follow()
+}
+
+/// Notes what became of the files that a question was about.
+priv fn WtFiles.answered(mut f: WtFiles, a: Answer, paths: Vec<str>) {
+    for i in 0..3 {
+        if !paths.contains(NAMES[i]) { continue }
+        match a {
+            .Save => f.saved(i, false)
+            .Overwrite => f.saved(i, true)
+            .Discard | .DiscardMine => f.typed[i] = .None
+            _ => {}
+        }
+    }
+    f.follow()
+}
+
+/// Notes that the text of the file `i` is this one now.
+priv fn WtFiles.edited(mut f: WtFiles, i: u64, text: str) {
+    let saved = text == f.base[i] || text == f.disk[i]
+    f.typed[i] = if saved { .None } else { .Some(text.clone()) }
+    f.follow()
+}
+
+priv fn WtModel.now(m: WtModel) -> WtNow { wt_now(m.app.windows[0]) }
+
+/// What can be done now.
+priv fn WtModel.steps(m: WtModel) -> Vec<WtStep> {
+    let out: Vec<WtStep> = []
+    let s = m.app.windows[0]
+    if s.asking() is .Some(q) {
+        for c in q.choices { out.push(.Press(c.answer)) }
+        return out
+    }
+    out.push(.Message)
+    out.push(.Restart)
+    for i in 0..3u64 {
+        out.push(.Open(i))
+        out.push(.Written(m.at, i))
+        out.push(.Written((m.at + 1) % 3, i))
+    }
+    for tree in 0..3u64 { if tree != m.at { out.push(.Go(tree)) } }
+    if current(s) is .Some(_) {
+        out.push(.Type)
+        out.push(.Type)
+        out.push(.Save)
+        out.push(.Close)
+        out.push(.Split)
+        if !s.beside.is_empty() { out.push(.Other) }
+    }
+    out
+}
+
+/// Checks that the window is as it was left if it went to another worktree, or has the same
+/// files if it is there for the first time.
+priv fn WtModel.arrived(mut m: WtModel, move before: WtNow) -> Option<str> {
+    let root = m.app.windows[0].edits.root.clone()
+    let .Some(at) = m.trees.find_index({ t => t.root == root }) else {
+        return .Some("goes to $root, which is not a worktree")
+    }
+    if at == m.at { return .None }
+    let old = m.trees[m.at].typed.clone()
+    for t in old {
+        if t is .Some(text) { return .Some("nothing-left-unsaved: $text") }
+    }
+    let expected: WtNow = match std.mem.take(mut m.left[at]) {
+        .Some(was) => was,
+        .None => WtNow { tabs: before.tabs.clone(), side: before.side.clone(), message: "" },
+    }
+    let leaving = m.at
+    m.left[leaving] = .Some(before)
+    m.at = at
+    let now = m.now()
+    if now != expected {
+        return .Some("as-it-was: expected side=${expected.side} tabs=${expected.tabs} message=\"${expected.message}\", got side=${now.side} tabs=${now.tabs} message=\"${now.message}\"")
+    }
+    .None
+}
+
+priv fn wt_buffer_wrong(f: WtFiles, b: Buffer) -> Option<str> {
+    let .Some(i) = NAMES.find_index({ n => n == b.path }) else {
+        return .Some("the tab ${b.path} is not one of the worktree files")
+    }
+    let want = wt_disk_or_typed(f, i).replace("\r\n", "\n")
+    if !b.edit.text.same(want) {
+        .Some("${b.path} shows \"${b.edit.text.all()}\", not \"$want\"")
+    } else { .None }
+}
+
+/// Checks what has to be true of the tabs of the window.
+priv fn wt_verify_tabs(s: Window) -> Option<str> {
+    for path in s.edits.unsaved() {
+        if !s.has(path) { return .Some("unsaved-has-tab: $path has unsaved text and no tab") }
+    }
+    if check_pane(s, s.pane) is .Some(why) { return .Some(why) }
+    for p in s.beside {
+        if check_pane(s, p) is .Some(why) { return .Some(why) }
+    }
+    if !s.beside.is_empty() {
+        if s.pane.open.is_empty() { return .Some("no-empty-side: the main side has no tabs") }
+        for p in s.beside {
+            if p.open.is_empty() { return .Some("no-empty-side: the other side has no tabs") }
+        }
+    }
+    .None
+}
+
+priv fn WtModel.verify(m: WtModel) -> Option<str> needs { std.sys.Fs } {
+    for t in m.trees {
+        for i in 0..3 {
+            let bytes = std.sys.Fs.read("${t.root}/${NAMES[i]}") ?? return .Some("missing ${t.root}/${NAMES[i]}")
+            if bytes != std.bytes.of_str(t.disk[i]) {
+                return .Some("${t.root}/${NAMES[i]} holds \"${t.disk[i]}\"")
+            }
+        }
+    }
+    let s = m.app.windows[0]
+    let tree = m.trees[m.at]
+    if s.edits.root != tree.root {
+        return .Some("the window is in ${s.edits.root}, not ${tree.root}")
+    }
+    for i in 0..3 {
+        let draft: Option<str> = s.edits.draft(NAMES[i])
+        if draft != tree.typed[i] {
+            return .Some("nothing-lost: ${NAMES[i]} has $draft unsaved, not ${tree.typed[i]}")
+        }
+    }
+    for b in s.pane.open {
+        if wt_buffer_wrong(tree, b) is .Some(why) { return .Some(why) }
+    }
+    for p in s.beside {
+        for b in p.open {
+            if wt_buffer_wrong(tree, b) is .Some(why) { return .Some(why) }
+        }
+    }
+    wt_verify_tabs(s)
+}
+
+/// Does the step if it can be done now. Returns what is wrong after it.
+priv fn WtModel.act(mut m: WtModel, step: WtStep) -> Option<str> needs { Machine } {
+    let before = m.now()
+    let key = m.app.windows[0].key
+    match step {
+        .Open(i) => {
+            let _ = m.app.step(key, { mut s, mut tx => s.open(NAMES[i], .None, true, mut tx) })
+        }
+        .Type => {
+            let .Some(i) = current(m.app.windows[0]) else { return .Some("no file to type in") }
+            let letter = m.trees[m.at].letter()
+            let prior = wt_disk_or_typed(m.trees[m.at], i)
+            let plain = prior.replace("\r\n", "\n")
+            let pane = m.app.windows[0].pane
+            let caret = pane.open[pane.active].edit.caret()
+            let want = "${plain[0..caret.from()]}$letter${plain[caret.to()..]}"
+            let expected = if prior.contains("\r\n") { want.replace("\n", "\r\n") } else { want }
+            let _ = m.app.step(key, { mut s, mut tx => {
+                s.pane.focus()
+                let at = s.pane.active
+                s.pane.open[at].edit.typed(letter)
+                s.typed(mut tx)
+            } })
+            if as_saved(m.app.windows[0]) != expected { return .Some("typing $letter did not give $expected") }
+            m.trees[m.at].edited(i, expected)
+        }
+        .Save => {
+            let .Some(i) = current(m.app.windows[0]) else { return .Some("no file to save") }
+            let _ = m.app.step(key, { mut s, mut tx => s.run_command(.Save, mut tx) })
+            m.trees[m.at].saved(i, false)
+        }
+        .Close => { let _ = m.app.step(key, { mut s, mut tx => s.run_command(.CloseTab, mut tx) }) }
+        .Split => { let _ = m.app.step(key, { mut s, mut tx => s.run_command(.SplitEditor, mut tx) }) }
+        .Other => {
+            let right = !m.app.windows[0].right
+            let _ = m.app.step(key, { mut s, mut tx => s.use_side(right, mut tx) })
+        }
+        .Message => {
+            let letter = m.trees[m.at].letter()
+            let _ = m.app.step(key, { mut s, mut _tx => {
+                let text = s.source.message.text()
+                s.source.message.set("$text$letter")
+            } })
+        }
+        .Go(tree) => {
+            let path = m.trees[tree].root.clone()
+            let unsaved = !m.app.windows[0].edits.unsaved().is_empty()
+            let from = m.at
+            let _ = m.app.step(key, { mut s, mut tx => s.go_to_worktree(path.clone(), false, mut tx) })
+            let asks = m.app.windows[0].edits.ask is .Some(.Unsaved { then: .Worktree { .. }, .. })
+            if asks != (unsaved && tree != from) {
+                return .Some("asks-first: asks $asks, unsaved $unsaved, from $from to $tree")
+            }
+            let there = m.app.windows[0].edits.root == path
+            if !(asks || there) {
+                return .Some("goes: not to tree $tree at $path, root is ${m.app.windows[0].edits.root}")
+            }
+        }
+        .Written(tree, i) => {
+            m.trees[tree].write(i)
+            let keys = m.app.windows.map { s => s.key }
+            for k in keys { let _ = m.app.step(k, { mut s, mut _tx => s.refresh() }) }
+        }
+        .Restart => {
+            let saved = m.app.windows[0].as_kept()
+            let was = brief([saved.clone()].to_vec())
+            let json = std.json.encode(saved)
+            let kept = std.json.decode<repo.Kept>(json) ?? return .Some("invalid saved state")
+            let root = m.trees[m.at].root.clone()
+            m.app = App.new(m.app.next)
+            let opened = m.app.open(.Some(root), .None, .Some(kept))
+            let _ = m.app.step(opened, { mut _s, mut _tx => {} })
+            let now = brief([m.app.windows[0].as_kept()].to_vec())
+            if before != m.now() || was != now { return .Some("restart changed \"$was\" to \"$now\"") }
+        }
+        .Press(a) => {
+            let paths = asked(m.app.windows[0])
+            let _ = m.app.step(key, { mut s, mut tx => s.answer(a, mut tx) })
+            m.trees[m.at].answered(a, paths)
+        }
+    }
+    if m.arrived(move before) is .Some(why) { return .Some(why) }
+    m.verify()
+}
+
+/// Does these steps from the start and requires each to be available. Returns what went wrong,
+/// and at which step.
+priv fn wt_replay_exact(base: str, steps: Vec<WtStep>) -> Option<(u64, str)> needs { Machine } {
+    let m = wt_start(base)
+    if m.verify() is .Some(why) { return .Some((0, "start: $why")) }
+    for i in 0..steps.len() {
+        if !m.steps().contains(steps[i]) {
+            return .Some((i, "the step is not available: ${steps[i]}"))
+        }
+        if m.act(steps[i]) is .Some(why) { return .Some((i, why)) }
+    }
+    .None
+}
+
+priv fn wt_walk(base: str, seed: u64) needs { Machine, std.sys.Stdio } {
+    let t = std.tape.fresh(seed)
+    let m = wt_start(base)
+    assert m.verify() is .None
+    let done: Vec<WtStep> = []
+    for _ in 0..(24 + t.pick(13)) {
+        let all = m.steps()
+        if all.is_empty() { break }
+        let one = all[t.pick(all.len())]
+        done.push(one)
+        if m.act(one) is .Some(why) {
+            std.sys.Stdio.eprintln("seed $seed failed: $why\nsteps: $done")
+            assert false
+            return
+        }
+    }
+}
+
+test "worktrees restore selection, messages and drafts across switches and restart" {
+    provide { std.sys.Host, repo.FileCalls, std.os.Libc, repo.Shell.Fixed(test_git_env()) } {
+        let steps: Vec<WtStep> = [
+            .Open(0), .Open(1), .Type, .Message, .Split,
+            .Go(1), .Press(.Cancel), .Save, .Go(1),
+            .Open(2), .Type, .Message, .Split,
+            .Go(0), .Press(.Save),
+            .Written(1, 0), .Go(1),
+            .Type, .Other, .Restart,
+            .Go(0), .Press(.Discard),
+        ]
+        in_scratch("linked") { base =>
+            let wrong = wt_replay_exact(base, steps)
+            if wrong is .Some((i, why)) { std.sys.Stdio.eprintln("after ${steps[i]}: $why") }
+            assert wrong is .None
+        }
+    }
+}
+
+test "worktrees keep each tree's tabs, splits, messages and drafts" (seed: u64) {
+    provide { std.sys.Host, repo.FileCalls, std.os.Libc, repo.Shell.Fixed(test_git_env()) } {
+        in_scratch("linked-$seed") { base => wt_walk(base, seed) }
+    }
+}

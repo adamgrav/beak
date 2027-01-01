@@ -1,0 +1,360 @@
+namespace beak
+
+priv fn diff_window(root: str, mut tx: Tx) -> Window needs { Machine } {
+    let s = Window.load(1, .Some(root.clone()), mut tx)
+    s.loading = false
+    s.edits.git = true
+    s.snapshot.changes = [
+        repo.Change { staged: true, path: "c", status: .Modified, old: "before", new: "index" }
+        repo.Change { path: "a", status: .Modified, old: "alpha", new: "a" }
+        repo.Change { path: "c", status: .Modified, old: "index", new: "c" }
+    ]
+    s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+    s.list_changes()
+    s.fit()
+    s
+}
+
+priv fn of_file(path: str, staged: bool = false) -> DiffTab {
+    DiffTab.of(.None, Side { path: path.clone(), staged })
+}
+
+test "a preview keeps the index of the selected side, including when both sides of one file changed" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("indexed-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("a", .None, true, mut tx)
+        s.show(.Changes, mut tx)
+        assert !s.in_diff()
+        s.show_diff(of_file("c"), false, mut tx)
+        assert s.in_diff() && s.pane.open.len() == 2 && s.pane.open[1].preview
+        assert s.changes.places == [2] && s.changes.files.len() == 1
+        assert s.has_blocks(0)
+        let block = s.changes.files[0].blocks()[0]
+        s.stage_block(0, block, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Index { path, from, to, staged } } && path == "c" && from == "index" && to == "c" && !staged }
+        s.ask_to_discard_block(0, block)
+        assert s.edits.ask is .Some(.Discard { op: .Rewrite { path, from, to } }) && path == "c" && from == "c" && to == "index"
+        s.edits.ask = .None
+        s.open_diff(of_file("c", true), false, mut tx)
+        assert s.pane.open.len() == 2 && s.changes.places == [0] && s.has_blocks(0)
+        let undo = s.changes.files[0].blocks()[0]
+        s.stage_block(0, undo, mut tx)
+        assert tx.wishes.any { w => w is .Run { op: .Index { path, from, to, staged } } && path == "c" && from == "index" && to == "before" && staged }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "step through files and changes, reveal in all changes, or keep a separate tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("step-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open_all(mut tx)
+        assert s.changes.owns_page && s.changes.files.len() == 3 && s.pane.open.len() == 1
+        s.show_diff(of_file("c"), false, mut tx)
+        assert s.pane.open.len() == 1 && !s.one_file()
+        s.show_diff(of_file("c"), true, mut tx)
+        assert s.pane.open.len() == 2 && s.one_file() && !s.pane.open[1].preview
+        assert !s.step_file(true, mut tx)
+        s.step_in_changes(false, mut tx)
+        assert s.changes.places == [1] && s.pane.open.len() == 3
+        assert s.step_file(false, mut tx)
+        assert s.changes.places == [0] && s.pane.open.len() == 3
+        assert !s.step_file(false, mut tx)
+        s.step_in_changes(true, mut tx)
+        assert s.changes.places == [1]
+        s.open_all(mut tx)
+        assert s.changes.owns_page && s.changes.files.len() == 3
+        assert s.changes.files[0].new.text == "index" && s.changes.files[2].old.text == "index"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "only closing the last editable view risks a draft and a dirty preview survives" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("dirty-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open_diff(of_file("c"), false, mut tx)
+        s.edits.opened("c", "c")
+        s.edits.changed("c", "draft")
+        assert s.is_dirty(s.pane.open[0])
+        let key = of_file("c").key()
+        assert s.lost_with([key.clone()]) == ["c"]
+        s.open_diff(of_file("c", true), false, mut tx)
+        assert s.pane.open.len() == 2 && !s.is_dirty(s.pane.open[1])
+        assert s.lost_with([key.clone()]) == ["c"]
+        s.open_all(mut tx)
+        assert s.lost_with([key.clone()]).is_empty()
+        assert s.lost_with([key.clone(), DiffTab.all(.None).key()]) == ["c"]
+        assert s.changes.files[2].new.text == "draft"
+        let _ = s.snapshot.changes.try_pop()
+        s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+        s.fill_diff()
+        s.adopt_lost(mut tx)
+        assert s.has("c") && s.is_held("c")
+        assert s.pane.open[s.pane.find("c") ?? 0].edit.text.same("draft")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "saving a one-file diff after leaving edit mode never saves another draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-one-diff", ["a", "c"])
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("keep ")
+        s.typed(mut tx)
+        s.show_diff(of_file("c"), true, mut tx)
+        assert s.in_diff() && s.one_file() && s.changes.d.editing.file is .None
+        s.edits.opened("c", "c")
+        s.edits.changed("c", "new c")
+        s.save_current(mut tx)
+        assert (std.sys.Fs.read_text("$root/c") ?? "") == "new c"
+        assert s.edits.draft("c") is .None
+        assert s.edits.draft("a") == .Some("keep a")
+        s.save_current(mut tx)
+        assert s.edits.draft("a") == .Some("keep a")
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "a"
+        s.show_diff(of_file("c", true), true, mut tx)
+        assert s.edited_in_diff() is .None
+        s.show_diff(DiffTab.all(.None), true, mut tx)
+        assert s.edited_in_diff() is .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "moving back a restored diff keeps a draft held only by its file" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("return-diff-draft", ["a", "c"])
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx =>
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("changed ")
+            s.typed(mut tx)
+            s.run_command(.MoveTabToANewWindow, mut tx)
+        })
+        assert app.windows.len() == 2
+        let small = app.windows[1].key
+        let _ = app.step(small, { mut s, mut tx =>
+            // A small window restored from an earlier version can contain a diff.
+            s.loading = false
+            s.edits.git = true
+            s.snapshot.changes = [repo.Change { path: "a", status: .Modified, old: "before", new: "a" }]
+            s.pane.open[0] = Buffer.diff_tab(tx.number(), of_file("a"), false)
+            assert s.is_held("a") && s.edits.draft("a") == .Some("changed a")
+            s.run_command(.MoveTabsBackToMainWindow, mut tx)
+        })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        assert app.windows[0].edits.draft("a") == .Some("changed a")
+        assert app.windows[0].pane.open.len() == 1 && app.windows[0].pane.open[0].diff is .None
+        assert app.windows[0].pane.open[0].edit.text.same("changed a")
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "a"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "replacing a clean preview with a diff returns Undo to the other pane" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("preview-history", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.open("c", .None, true, mut tx)
+        s.pane.open[0].edit.insert("input")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert s.pane.open[0].edit.can_undo() && !s.edits.is_unsaved("c")
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.open("c", .None, false, mut tx)
+        let at = s.pane.active
+        assert s.pane.open[at].preview && s.pane.open[at].edit.can_undo()
+        assert !s.beside[0].open[0].edit.can_undo()
+        s.open_diff(of_file("a"), true, mut tx)
+        assert !s.pane.has("c") && s.beside[0].open[0].path == "c"
+        assert s.beside[0].open[0].edit.undo()
+        assert s.beside[0].open[0].edit.text.same("c")
+    }
+}
+
+test "the summary counts every shown side and leaves hidden changes at their Git counts" {
+    let a = repo.Change { path: "a", status: .Modified, old: "a\nold\n", new: "a\n" }
+    let b = repo.Change { path: "b", status: .Modified, old: "b\n", new: "B\n" }
+    let c = repo.Change { path: "c", status: .Modified, old: "c\n1\n2\n", new: "c\n" }
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { git: true } }
+    s.statuses = [("a", .Modified), ("b", .Modified), ("c", .Modified)]
+    s.changes.tab = .Some(DiffTab.all(.None))
+    s.changes.read([diff_of(a, a.new), diff_of(b, b.new), diff_of(c, c.new)])
+    s.changes.places = [0, 2]
+    s.changes.files = [diff_of(a, "a\nmore\nnew\n"), diff_of(c, "c\nnew\n")]
+    s.count()
+    assert s.summary == "3 files  +4 −4"
+    s.changes.of = .Some("commit")
+    s.count()
+    assert s.summary == "3 files  +1 −4"
+}
+
+test "leaving all changes does not count the hidden draft in the next tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("live-counts", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.statuses = [("a", .Modified), ("c", .Modified)]
+        s.open_all(mut tx)
+        let raw = s.summary.clone()
+        assert raw == "2 files  +3 −3"
+        s.edits.opened("a", "a")
+        s.edits.changed("a", "a\nnew\nmore\n")
+        s.fill_diff()
+        assert s.summary == "2 files  +5 −3"
+        s.open_diff(of_file("c"), true, mut tx)
+        assert s.summary == raw
+        s.open_diff(of_file("a"), true, mut tx)
+        assert s.summary == "2 files  +5 −3"
+        assert s.changes.files.len() == 1 && s.changes.files[0].new.text == "a\nnew\nmore\n"
+        assert s.edits.draft("a") == .Some("a\nnew\nmore\n")
+    }
+}
+
+test "only unheld drafts need new tabs among many open files, both panes and diff sides" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("many-drafts", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for n in [2u64, 13, 14, 15, 16, 17, 128] {
+            let tx = Tx {}
+            let s = diff_window(root, mut tx)
+            s.open_diff(of_file("a"), true, mut tx)
+            s.open_diff(of_file("c", true), true, mut tx)
+            for path in ["a", "c"] {
+                s.edits.opened(path, path)
+                s.edits.changed(path, "working $path")
+            }
+            s.beside.push(Pane { id: 8 })
+            for i in 0..n {
+                let path = "part-${(i * 13) % 257}.rs"
+                s.edits.opened(path, "disk")
+                s.edits.changed(path, "draft $i")
+                if i % 5 == 0 { continue }
+                let b = Buffer.from_edit(tx.number(), path, "draft $i", .None, false, 4, s.edits)
+                if i % 3 == 0 { s.beside[0].open.push(move b) }
+                else { s.pane.open.push(move b) }
+            }
+            s.edits.opened("untouched", "disk")
+            let expected: Vec<str> = []
+            for path in move s.edits.unsaved() {
+                if !s.is_held(path) { expected.push(path) }
+            }
+            assert expected.contains("c") && !expected.contains("a")
+            assert expected.len() == 1 + (n + 4) / 5
+            assert s.unheld() == expected
+            let count = s.pane.open.len()
+            s.adopt_lost(mut tx)
+            assert s.pane.open.len() == count + expected.len()
+            for i in 0..expected.len() {
+                let tab = s.pane.open[count + i]
+                assert tab.path == expected[i] && s.edits.draft_is(tab.path, tab.text())
+            }
+            s.adopt_lost(mut tx)
+            assert s.pane.open.len() == count + expected.len() && s.unheld().is_empty()
+        }
+    }
+}
+
+priv fn handoff_diff(root: str, split: bool) -> App needs { Machine } {
+    let a = App.new(1)
+    let main = a.open(.Some(root.clone()), .None)
+    let _ = a.step(main, { mut s, mut tx => {
+        s.loading = false
+        s.edits.git = true
+        s.snapshot.changes = [repo.Change { path: "a", status: .Modified, old: "base", new: "a" }]
+        s.changes.read([diff_of(c, c.new) for c in s.snapshot.changes])
+        s.list_changes()
+        s.open("a", .None, true, mut tx)
+        if split {
+            s.open("b", .None, true, mut tx)
+            s.on_tab(.Split, "b", mut tx)
+        }
+        s.show_diff(of_file("a"), true, mut tx)
+        s.fit()
+        if split { s.use_pane(s.beside[0].id) }
+    } })
+    assert a.windows[0].changes.files[0].new.text == "a"
+    a
+}
+
+test "diff handoff stops editing when the background tab moves away" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-detach", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = handoff_diff(root, false)
+        let main = a.windows[0].key
+        let _ = a.step(main, { mut s, mut tx => {
+            s.toggle_diff_edit(mut tx)
+            s.paste_in_diff("mine ", mut tx)
+        } })
+        assert a.windows[0].edits.draft("a") == .Some("mine a")
+        let _ = a.step(main, { mut s, mut tx => s.on_tab(.Window, "a", mut tx) })
+        assert a.windows.len() == 2 && a.windows[1].edits.draft("a") == .Some("mine a")
+        assert a.windows[0].changes.d.editing.file is .None
+        assert a.windows[0].changes.files[0].new.text == "a"
+        let _ = a.step(main, { mut s, mut tx => s.toggle_diff_edit(mut tx) })
+        assert a.windows[0].changes.d.editing.file is .None
+        assert !a.windows[0].edits.is_unsaved("a")
+        assert a.windows[1].edits.draft("a") == .Some("mine a")
+    }
+}
+
+test "diff handoff refreshes a facing split when its draft returns" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-return", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = handoff_diff(root, true)
+        let main = a.windows[0].key
+        let _ = a.step(main, { mut s, mut tx => s.on_tab(.Window, "a", mut tx) })
+        assert a.windows.len() == 2 && a.windows[0].front_diff() is .Some(_)
+        let small = a.windows[1].key
+        let _ = a.step(small, { mut s, mut tx => {
+            s.pane.open[0].edit.set_caret(0)
+            s.pane.open[0].edit.insert("mine ")
+            s.typed(mut tx)
+        } })
+        let _ = a.step(small, { mut s, mut tx => s.return_tabs(mut tx) })
+        assert a.windows.len() == 1 && a.windows[0].edits.draft("a") == .Some("mine a")
+        assert a.windows[0].changes.files[0].new.text == "mine a"
+        let _ = a.step(main, { mut s, mut tx => {
+            s.use_pane(s.beside[0].id)
+            s.fit()
+            s.toggle_diff_edit(mut tx)
+            s.paste_in_diff("next ", mut tx)
+        } })
+        assert a.windows[0].edits.draft("a") == .Some("next mine a")
+        assert std.sys.Fs.read_text("$root/a")? == "a"
+    }
+}
+
+test "diff handoff refreshes the other split on a drop from another window" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("inline-drop", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = handoff_diff(root, true)
+        let main = a.windows[0].key
+        let other = a.open(.Some(root.clone()), .None)
+        let _ = a.step(other, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("from there ")
+            s.typed(mut tx)
+        } })
+        let d = { let s = a.windows[1]; s.dragged(s.pane.id, "a") }
+        let _ = a.drop(d, main, .None)
+        assert !a.windows[1].edits.is_unsaved("a")
+        assert a.windows[0].edits.draft("a") == .Some("from there a")
+        assert a.windows[0].changes.files[0].new.text == "from there a"
+        assert a.windows[0].pane.current() is .Some(b) && b.edit.text.same("from there a")
+    }
+}

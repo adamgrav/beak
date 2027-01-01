@@ -1,0 +1,165 @@
+namespace terminal
+
+/// A panel with one terminal in the shown worktree and one in another.
+priv fn span_panel() -> Panel {
+    let p = Panel {}
+    p.fit(640.0, 420.0, kit.Code { char_w: 8.0 })
+    p.set_cwd("/repo/main")
+    p.toggle()
+    p.started(1, "zsh")
+    p.set_cwd("/repo/other")
+    p.add()
+    p.started(2, "vim")
+    let _ = p.take_asks()
+    p
+}
+
+priv fn span_event(move kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x, y, rect: ui.Rect.new(0.0, 0.0, 640.0, 420.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+priv fn span_hit(spans: [TabSpan], x: f32, y: f32, scroll: f32) -> Option<(u64, bool)> {
+    match tab_input(span_event(.Down { button: .Left, clicks: 1 }, x, y), spans, scroll) {
+        .Send(.Use { at }) => .Some((at, false)),
+        .Send(.Close { at }) => .Some((at, true)),
+        _ => .None,
+    }
+}
+
+test "tab spans measure the derived title once and keep the bell width" {
+    let p = span_panel()
+    let v = ui.View.new<Event>(64u64, 640.0, 420.0)
+    let spans = tab_spans(p, mut v, "/repo/main")
+    assert spans.len() == 2
+    assert spans[0].from == 0.0 && spans[0].title == "zsh"
+    assert spans[1].title == "vim \u{2014} other"
+    let font = kit.face(13.0)
+    let first_w = v.measure_text("zsh", font)
+    let second_w = v.measure_text("vim \u{2014} other", font)
+    assert spans[0].measured == first_w && spans[0].wide == tab_width(first_w, false)
+    assert spans[1].from == spans[0].wide + 2.0
+    assert spans[1].measured == second_w && spans[1].wide == tab_width(second_w, false)
+
+    // A bell adds its mark before the widest tab cap.
+    p.feed(1, "\x07", 0)
+    assert p.rang(0)
+    let marked = tab_spans(p, mut v, "/repo/main")
+    assert marked[0].title == "zsh"
+    assert marked[0].wide == tab_width(first_w, true)
+    assert marked[0].wide == spans[0].wide + 10.0
+    assert marked[1].from == marked[0].wide + 2.0
+
+    // Long titles stop at the cap, with or without a bell.
+    p.list[0].title = std.text.repeat("\u{754c}", 80)
+    let long = tab_spans(p, mut v, "/repo/main")
+    assert long[0].title == std.text.repeat("\u{754c}", 80)
+    assert long[0].wide == 220.0
+    assert long[0].wide == tab_width(long[0].measured, true)
+    assert long[0].wide == tab_width(long[0].measured, false)
+}
+
+test "unicode titles keep their text and measured width, not their byte length" {
+    let p = Panel {}
+    p.fit(640.0, 420.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    p.started(1, "\u{65e5}\u{672c}")
+    let _ = p.take_asks()
+    let q = Panel {}
+    q.fit(640.0, 420.0, kit.Code { char_w: 8.0 })
+    q.toggle()
+    q.started(1, "ab")
+    let _ = q.take_asks()
+    let v = ui.View.new<Event>(64u64, 640.0, 420.0)
+    let unicode = tab_spans(p, mut v, "")
+    let ascii = tab_spans(q, mut v, "")
+    assert unicode[0].title == "\u{65e5}\u{672c}" && unicode[0].title.len() == 6
+    assert unicode[0].measured == v.measure_text("\u{65e5}\u{672c}", kit.face(13.0))
+    assert unicode[0].wide == tab_width(unicode[0].measured, false)
+    assert ascii[0].wide == tab_width(ascii[0].measured, false)
+
+    let mixed = "e\u{301}\u{1f600}"
+    p.list[0].title = mixed.clone()
+    let spans = tab_spans(p, mut v, "")
+    assert spans[0].title == mixed
+    assert spans[0].measured == v.measure_text(mixed, kit.face(13.0))
+}
+
+test "rename suffix and bell changes update spans without stale titles" {
+    let p = span_panel()
+    let v = ui.View.new<Event>(64u64, 640.0, 420.0)
+    let _ = tab_spans(p, mut v, "/repo/main")
+    p.feed(2, "\x1b]0;made \u{e9}\x07", 0)
+    let spans = tab_spans(p, mut v, "/repo/main")
+    let title = p.title(1, "/repo/main")
+    assert title == "made \u{e9} \u{2014} other"
+    assert spans[1].title == title
+    assert spans[1].measured == v.measure_text(title, kit.face(13.0))
+    assert spans[1].wide == tab_width(spans[1].measured, p.rang(1))
+
+    // The suffix disappears when the window shows the tab’s own folder.
+    let none = tab_spans(p, mut v, "/repo/other")
+    assert none[1].title == "made \u{e9}"
+    assert none[1].wide < spans[1].wide
+}
+
+test "tab offset reveals the active tab and clamps manual scrolling" {
+    let p = Panel {}
+    p.fit(640.0, 420.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    for i in 0..4u64 {
+        if i > 0 { p.add() }
+        p.started(i + 1, "tab $i")
+    }
+    let _ = p.take_asks()
+    let v = ui.View.new<Event>(64u64, 640.0, 420.0)
+    let spans = tab_spans(p, mut v, "")
+    let room = 120.0
+    let last = spans.len() - 1
+    let most = spans[last].from + spans[last].wide - room
+    assert most > 0.0
+
+    p.follows = true
+    p.tabs_x = 0.0
+    p.active = 0
+    assert tab_offset(p, spans, room) == 0.0
+    p.active = 1
+    let want = std.num.clamp(spans[1].from + spans[1].wide - room, 0.0, most)
+    assert want > 0.0 && tab_offset(p, spans, room) == want
+
+    p.follows = false
+    p.tabs_x = -8.0
+    assert tab_offset(p, spans, room) == 0.0
+    p.tabs_x = most + 50.0
+    assert tab_offset(p, spans, room) == most
+
+    let none: Vec<TabSpan> = []
+    assert tab_offset(p, none.view_of(), room) == 0.0
+}
+
+test "tab clicks, close crosses and wheel use the measured spans" {
+    let p = span_panel()
+    let v = ui.View.new<Event>(64u64, 640.0, 420.0)
+    let spans = tab_spans(p, mut v, "/repo/main")
+    let first = spans[0].wide
+    let gap = spans[1].from - first
+
+    assert span_hit(spans.view_of(), 5.0, 10.0, 0.0) == .Some((0, false))
+    assert span_hit(spans.view_of(), first - 4.0 - 9.0, 10.0, 0.0) == .Some((0, true))
+    assert span_hit(spans.view_of(), first - 4.0 - 9.0, 2.0, 0.0) == .Some((0, false))
+    assert span_hit(spans.view_of(), first + gap / 2.0, 10.0, 0.0) == .None
+    assert span_hit(spans.view_of(), spans[1].from - 10.0 + 5.0, 10.0, 10.0) == .Some((1, false))
+
+    let cross_x = spans[1].from - 10.0 + spans[1].wide - 4.0 - 9.0
+    match tab_input(span_event(.Move, cross_x, 10.0), spans.view_of(), 10.0) {
+        .Send(.Over { cross }) => assert cross == .Some(1),
+        _ => assert false,
+    }
+    match tab_input(span_event(.Move, first + gap / 2.0, 10.0), spans.view_of(), 0.0) {
+        .Send(.Over { cross }) => assert cross == .None,
+        _ => assert false,
+    }
+    match tab_input(span_event(.Wheel { dx: 3.0, dy: 1.0, precise: false }, 0.0, 0.0), spans.view_of(), 5.0) {
+        .Send(.ScrollTabs { to }) => assert to == 8.0,
+        _ => assert false,
+    }
+}

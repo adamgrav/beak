@@ -1,0 +1,242 @@
+/// Entity relationship diagrams: tables of attributes, and how many of each belong together.
+namespace diagrams
+
+/// `type name PK, FK "comment"`.
+struct Column { kind: str, name: str, keys: str, comment: str }
+
+struct Entity { id: str, label: str, attributes: Vec<Column> = [], style: NodeStyle = NodeStyle {} }
+
+struct EntityDiagram { title: Option<str>, dir: Dir, entities: Vec<Entity>, edges: Vec<Edge> }
+
+priv struct EntityReader {
+    d: EntityDiagram
+    ids: Map<str, u64>
+    /// The entity whose `{ … }` is open.
+    open: Option<u64> = .None
+    styles: Sheet
+    attributes: u64 = 0
+    most: u64
+}
+
+fn read_entities(s: Source, most: u64) -> EntityDiagram fails { Refusal } {
+    let r = EntityReader { d: EntityDiagram { title: .None, dir: .Down, entities: [], edges: [] }, ids: Map.new(), styles: Sheet.new(), most }
+    let p = Passing {}
+    for said in s.said() {
+        if p.over(said.text) { continue }
+        let (entities, edges) = (r.d.entities.len(), r.d.edges.len())
+        if r.read(said.text)? { continue }
+        // What it added goes again.
+        for i in entities..r.d.entities.len() { let _ = r.ids.remove(r.d.entities[i].id) }
+        r.d.entities.truncate(entities)
+        r.d.edges.truncate(edges)
+        p.add(said.line, said.text)
+    }
+    for i in 0..r.d.entities.len() { r.d.entities[i].style = r.styles.get(r.d.entities[i].id) }
+    if r.d.entities.is_empty() { fail p.skipped.refusal() }
+    r.d
+}
+
+priv fn EntityReader.make_room(r: EntityReader) fails { Refusal } {
+    if r.d.entities.len() + r.d.edges.len() >= r.most { fail .TooMany { limit: r.most, what: "items" } }
+    if r.attributes > r.most * 4 { fail .TooMany { limit: r.most * 4, what: "attributes" } }
+}
+
+/// Reads one statement. False when it makes no sense.
+priv fn EntityReader.read(mut r: EntityReader, s: str) -> bool fails { Refusal } {
+    if r.open is .Some(i) {
+        if s == "}" { r.open = .None; return true }
+        return r.attribute(i, s)?
+    }
+    let word = keyword(s)
+    let rest = trim(s[word.len..s.len])
+    match word {
+        "title" => { if title_of(s) is .Some(t) { r.d.title = .Some(t) }; return true }
+        "direction" => {
+            let .Some(d) = read_dir(rest) else { return false }
+            r.d.dir = d
+            return true
+        }
+        "accTitle" | "accDescr" => { return true }
+        "classDef" => { return r.styles.define(rest) }
+        "class" => {
+            let .Some(c) = cut_last_word(rest) else { return false }
+            for id in listed(c.before) { r.styles.add_class(id, c.after) }
+            return true
+        }
+        "style" => { return r.styles.style(rest) }
+        _ => {}
+    }
+    if r.relate(s)? { return true }
+    // `NAME`, `NAME["Alias"]` or `"Two words"`, maybe with `{` or `{ string id }`.
+    let c = cut(s, "{")
+    let name = c ?? Cut { before: s, after: "" }
+    let .Some(i) = r.entity(name.before)? else { return false }
+    if c is .None { return true }
+    let block = trim(name.after)
+    if block.is_empty() { r.open = .Some(i); return true }
+    let .Some(inner) = before(block, "}") else { return false }
+    trim(inner).is_empty() || r.attribute(i, inner)?
+}
+
+/// `type name [PK|FK|UK[, …]] ["comment"]`.
+priv fn EntityReader.attribute(mut r: EntityReader, i: u64, s: str) -> bool fails { Refusal } {
+    let at = s.find("\"") ?? s.len
+    let parts = words(s[0..at])
+    if parts.len() < 2 { return false }
+    let keys = ""
+    for k in 2..parts.len() {
+        for key in listed(parts[k]) {
+            if key != "PK" && key != "FK" && key != "UK" { return false }
+            if keys.len() > 0 { keys.push(", ") }
+            keys.push(key)
+        }
+    }
+    r.attributes += 1
+    r.make_room()?
+    r.d.entities[i].attributes.push(Column { kind: with_generics(parts[0]), name: parts[1].clone(), keys, comment: clean_quoted(s[at..s.len]) })
+    true
+}
+
+priv struct Bond { from: str, start: Head, line: LineKind, end: Head, to: str }
+
+/// `A ||--o{ B : label`.
+priv fn EntityReader.relate(mut r: EntityReader, s: str) -> bool fails { Refusal } {
+    let c = cut_label(s, false) ?? Cut { before: s, after: "" }
+    let said = trim(c.before)
+    let .Some(b) = bond_in(said) else { return false }
+    let .Some(from) = r.entity(b.from)? else { return false }
+    let .Some(to) = r.entity(b.to)? else { return false }
+    r.make_room()?
+    r.d.edges.push(Edge { from, to, label: some_title(clean_quoted(c.after)), line: b.line, start: b.start, end: b.end })
+    true
+}
+
+priv fn bond_in(s: str) -> Option<Bond> {
+    let drawn = drawn_bond(s)
+    if drawn is .Some(_) { drawn } else { worded_bond(s) }
+}
+
+/// `A ||--o{ B`: two marks at both sides of `--`, or of `..` for a dotted line.
+priv fn drawn_bond(s: str) -> Option<Bond> {
+    let i: u64 = 2
+    while i + 3 < s.len {
+        let solid = stands_at(s, i, "--")
+        if solid || stands_at(s, i, "..") {
+            let start: Head = if stands_at(s, i - 2, "||") { .One } else if stands_at(s, i - 2, "|o") { .MaybeOne }
+                else if stands_at(s, i - 2, "}|") { .Many } else if stands_at(s, i - 2, "}o") { .MaybeMany } else { .None }
+            let end: Head = if stands_at(s, i + 2, "||") { .One } else if stands_at(s, i + 2, "o|") { .MaybeOne }
+                else if stands_at(s, i + 2, "|{") { .Many } else if stands_at(s, i + 2, "o{") { .MaybeMany } else { .None }
+            if start != .None && end != .None {
+                let (from, to) = (trim(s[0..i - 2]), trim(s[i + 4..s.len]))
+                if from.is_empty() || to.is_empty() { return .None }
+                return .Some(Bond { from: from.to_owned(), start, line: if solid { .Solid } else { .Dotted }, end, to: to.to_owned() })
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `CAR only one to zero or more DRIVER`, or with `optionally to` for a dotted line.
+priv fn worded_bond(s: str) -> Option<Bond> {
+    let from: u64 = 0
+    if s.starts_with("\"") {
+        from = (s.find_sub_in(1, s.len, "\"") ?? 0) + 1
+        if from == 1 { return .None }
+    } else {
+        while from < s.len && space_at(s, from) == 0 { from += s.decode_char(from).len }
+        if from == s.len { return .None }
+    }
+    let rest = trim(s[from..s.len])
+    let to = rest.len
+    if rest.ends_with("\"") {
+        let .Some(c) = cut_last(rest[0..rest.len - 1], "\"") else { return .None }
+        to = c.before.len
+    } else {
+        let .Some(c) = cut_last_word(rest) else { return .None }
+        to = rest.len - c.after.len
+    }
+    let middle = trim(rest[0..to])
+    let dotted = cut(middle, " optionally to ")
+    let sides = dotted
+    if sides is .None { sides = cut(middle, " to ") }
+    let .Some(c) = sides else { return .None }
+    let (start, end) = (count_named(trim(c.before)), count_named(trim(c.after)))
+    if start == .None || end == .None { return .None }
+    .Some(Bond { from: s[0..from].clone(), start, line: if dotted is .Some(_) { .Dotted } else { .Solid }, end, to: trim(rest[to..rest.len]).to_owned() })
+}
+
+priv fn count_named(s: str) -> Head {
+    match std.text.ascii_lower_str(s[0..s.len].clone()) {
+        "only one" | "1" | "one" | "exactly one" => .One
+        "zero or one" | "one or zero" => .MaybeOne
+        "one or more" | "one or many" | "many(1)" | "1+" => .Many
+        "zero or more" | "zero or many" | "many(0)" | "0+" | "many" => .MaybeMany
+        _ => .None
+    }
+}
+
+/// The place of the entity `text`, which is new if it wasn't named before. `None` when it is no name.
+priv fn EntityReader.entity(mut r: EntityReader, text: str) -> Option<u64> fails { Refusal } {
+    let c = cut(text, ":::")
+    let raw = trim((c ?? Cut { before: text, after: "" }).before)
+    let at = raw.find("[") ?? 0
+    let named = at > 0 && raw.ends_with("]")
+    let id = trim(raw[0..(if named { at } else { raw.len })])
+    if within(id, "\"", "\"") is .Some(q) {
+        if q.is_empty() || q.contains("\"") { return .None }
+        id = q
+    } else {
+        for part in split_stars(id) { if !part.is_empty() && !is_plain_name(part) { return .None } }
+        if id.is_empty() { return .None }
+    }
+    if c is .Some(k) { r.styles.add_class(id, trim(k.after)) }
+    let i = r.ids.lookup(id) ?? r.d.entities.len()
+    if i == r.d.entities.len() {
+        r.make_room()?
+        r.d.entities.push(Entity { id: id.to_owned(), label: clean(id) })
+        r.ids.insert(id.to_owned(), i)
+    }
+    if named {
+        let alias = clean_quoted(raw[at + 1..raw.len - 1])
+        if alias.len() > 0 { r.d.entities[i].label = alias }
+    }
+    .Some(i)
+}
+
+/// The parts of a name between `*`, which only entities can have in theirs.
+priv fn split_stars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from <= s.len {
+        let to = s.find_sub_in(from, s.len, "*") ?? s.len
+        out.push(s[from..to].clone())
+        from = to + 1
+    }
+    out
+}
+
+fn EntityDiagram.draw(d: EntityDiagram, look: Look) -> Option<Scene> needs { Type } {
+    let figures: Vec<Figure> = []
+    for e in d.entities {
+        let name = set_within(e.label, look.font.bold(), 220.0)
+        let rows: Vec<Vec<Text>> = []
+        // A column with nothing in it takes no room.
+        let columns: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let h = name.size.h + CELL_Y * 2.0
+        for a in e.attributes {
+            let cells = [set_within(t, look.small(), 180.0) for t in [a.kind.clone(), a.name.clone(), a.keys.clone(), a.comment.clone()]]
+            for k in 0..4 { if !cells[k].text.is_empty() { columns[k] = columns[k].max(cells[k].size.w + CELL_X * 2.0) } }
+            h += row_height(cells)
+            rows.push(cells)
+        }
+        let all = columns[0] + columns[1] + columns[2] + columns[3]
+        let w = all.max(name.size.w + 28.0).max(90.0)
+        // The last one takes what is left.
+        for k in 0..4 {
+            if columns[3 - k] > 0.0 { columns[3 - k] += w - all; break }
+        }
+        figures.push(Figure { form: .Rect, size: size(w, h.max(36.0)), zone: .None, body: .Table(Table { name, rows, columns, style: e.style }) })
+    }
+    Net { figures, edges: d.edges.clone(), zones: [], spacing: Spacing { node: 40.0, rank: 52.0, cluster: 16.0 } }.draw(d.dir, look)
+}

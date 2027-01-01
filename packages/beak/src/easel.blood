@@ -1,0 +1,254 @@
+/// Reads and draws the pictures of pages on threads of their own, so that a large one holds up
+/// nothing.
+namespace beak
+
+/// A picture to be made for a window.
+struct Order {
+    win: u32
+    epoch: u64
+    revision: u64
+    /// Its number on the window's shelf.
+    at: u64
+    what: Motif
+    /// How many pixels a point is wide.
+    pixels: f32
+    /// The user's font for code, or nothing for the system's.
+    face: str
+}
+
+/// Where it comes from.
+enum Motif {
+    File { path: str }
+    Bytes { bytes: Vec<u8> }
+    Sketch { sketch: markdown.Sketch, source: str, w: f32 }
+    /// One edge of a Mermaid diagram drawn again from the geometry it was laid out with.
+    Hover { scene: diagrams.Scene, width: f32, generation: u64, edge: u64, serial: u64 }
+}
+
+/// A picture, and the measured scene of a Mermaid diagram when it was drawn.
+priv struct MadePicture {
+    raster: markdown.Raster
+    scene: Option<diagrams.Scene> = .None
+}
+
+/// What a painter made for a window.
+enum Painted {
+    Picture {
+        win: u32
+        epoch: u64
+        at: u64
+        revision: u64
+        pixels: f32
+        face: str
+        picture: Result<markdown.Raster, str>
+        scene: Option<diagrams.Scene>
+    }
+    Hover {
+        win: u32
+        epoch: u64
+        at: u64
+        generation: u64
+        edge: u64
+        serial: u64
+        raster: markdown.Raster
+        scene: diagrams.Scene
+    }
+}
+
+pub linear struct Easel { orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted> }
+
+/// How many threads there are for it.
+const PAINTERS: u64 = 3
+/// Files up to this size are read at once, so that pages with small pictures show them from the
+/// start, as long as it takes no more than `PATIENCE_NS` in all.
+priv const SMALL: u64 = 262_144
+priv const PATIENCE_NS: u64 = 8_000_000
+
+pub fn Easel.new() -> Easel { Easel { orders: std.sync.Channel.unbounded(), made: std.sync.Channel.unbounded() } }
+pub fn Easel.close(e: Easel) { e.orders.close() }
+pub fn Easel.release(move e: Easel) {
+    let Easel { orders, made } = move e
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move made)
+}
+
+/// Makes pictures until the easel is closed.
+fn paint_pictures(orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) needs { std.sys.Fs, repo.WakePipe, vector.CoreText } {
+    while (try orders.recv()) is .Ok(o) {
+        let Order { win, epoch, at, revision, what, pixels, face } = move o
+        let painted: Painted = match move what {
+            .Hover { scene, width, generation, edge, serial } => {
+                let drawing = diagrams.rerender_prepared(scene, diagrams.Look.beak(), face, width, pixels, .Some(edge))
+                let raster = markdown.Raster { w: drawing.w, h: drawing.h, rgba: std.mem.take(mut drawing.pixels), shown_w: drawing.size.w, shown_h: drawing.size.h }
+                Painted.Hover { win, epoch, at, generation, edge, serial, raster, scene }
+            },
+            other => {
+                let (picture, scene): (Result<markdown.Raster, str>, Option<diagrams.Scene>) = match paint(other, pixels, face.clone()) {
+                    .Ok(m) => { let MadePicture { raster, scene } = move m; (.Ok(raster), scene) },
+                    .Err(e) => (.Err(e), .None),
+                }
+                Painted.Picture { win, epoch, at, revision, pixels, face, picture, scene }
+            },
+        }
+        let _ = made.send(move painted)
+        wake.wake()
+    }
+}
+
+priv fn paint(what: Motif, pixels: f32, face: str) -> Result<MadePicture, str> needs { std.sys.Fs, vector.CoreText } {
+    match what {
+        .Bytes { bytes } => match pictured(bytes, pixels) { .Ok(raster) => .Ok(MadePicture { raster }), .Err(e) => .Err(e) },
+        .Sketch { sketch, source, w } => sketched(sketch, source, w, pixels, face),
+        .Hover { .. } => .Err("A hover is drawn from its scene."),
+        .File { path } => {
+            let len = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(at) => at.len, .Err(_) => return .Err("There is no such picture.") }
+            if len > markdown.MOST_BYTES { return .Err("This picture is too large.") }
+            match (try std.sys.Fs.read(path)) {
+                .Ok(bytes) => match pictured(bytes, pixels) { .Ok(raster) => .Ok(MadePicture { raster }), .Err(e) => .Err(e) },
+                .Err(_) => .Err("There is no such picture."),
+            }
+        }
+    }
+}
+
+priv fn pictured(bytes: [u8], pixels: f32) -> Result<markdown.Raster, str> needs { vector.CoreText } {
+    if !markdown.is_svg(bytes) { return markdown.decode(bytes) }
+    drawing(bytes, markdown.WIDTH, pixels)
+}
+
+priv fn drawing(bytes: [u8], w: f32, pixels: f32) -> Result<markdown.Raster, str> needs { vector.CoreText } {
+    match move (try vector.draw_svg_for(bytes, w, pixels)) {
+        .Ok(shown) => .Ok(markdown.Raster { w: shown.picture.w, h: shown.picture.h, rgba: std.mem.take(mut shown.picture.pixels), shown_w: shown.size.w, shown_h: shown.size.h, scalable: true })
+        .Err(e) => .Err(e.why)
+    }
+}
+
+priv fn sketched(sketch: markdown.Sketch, source: str, w: f32, pixels: f32, face: str) -> Result<MadePicture, str> needs { vector.CoreText } {
+    match sketch {
+        .Svg => match drawing(source, w, pixels) {
+            .Ok(raster) => .Ok(MadePicture { raster }),
+            .Err(e) => .Err(e),
+        },
+        .Mermaid => match move (try diagrams.render_prepared(source, diagrams.Look.beak(), face, w, pixels)) {
+            .Ok((drawing, scene)) => {
+                let words = diagram_text(scene)
+                let raster = markdown.Raster { w: drawing.w, h: drawing.h, rgba: std.mem.take(mut drawing.pixels), shown_w: drawing.size.w, shown_h: drawing.size.h, description: move words }
+                .Ok(MadePicture { raster, scene: .Some(scene) })
+            }
+            .Err(e) => .Err(e.message()),
+        },
+    }
+}
+
+/// Update the identity of affected jobs before dispatching any more work.
+fn Window.style_pictures(mut s: Window, pixels: f32, face: view str) {
+    let changed = s.code_face != face
+    s.shelf.restyle(s.pixels != pixels, changed)
+    s.pixels = pixels
+    if changed {
+        s.code_face = face.to_owned()
+        // Font metrics can coincide even though shaping and fallbacks change.
+        s.pane.reset_fonts(s.host)
+        for p in mut s.beside { p.reset_fonts(s.host) }
+        s.changes.d.grid.ruler.follow(s.host)
+        s.changes.leaves_for = 0
+    }
+}
+
+priv fn Pane.reset_fonts(mut p: Pane, host: u64) {
+    for b in mut p.open {
+        b.view.grid.ruler.follow(host)
+        b.page.follow(host)
+    }
+}
+
+/// Has the pictures made that the pages of a window want. Says whether any is there already.
+fn Window.order(mut s: Window, e: Easel) -> bool needs { std.sys.Fs, std.sys.Clock, vector.CoreText } {
+    let any = false
+    let begun = std.sys.Clock.now()
+    for at in s.shelf.wanted() {
+        // Resizing an open diagram can change its width once per frame.
+        // Leave just one job for that picture on the easel. The return
+        // wakes us to draw the latest version if the old one is stale.
+        if s.ordered.len() >= 2 * PAINTERS { break }
+        if s.ordered.any({ o => o.0 == at }) { continue }
+        let what: Motif = match s.shelf.what(at) {
+            .Sketch { sketch, source, w } => .Sketch { sketch, source: source.clone(), w }
+            .File { path } => .File { path: "${whole(s.edits.root, path.clone())}" }
+        }
+        if s.shelf.is_bytes(at) { what = match s.bytes_of(at) { .Some(bytes) => .Bytes { bytes }, .None => continue } }
+        // How long a drawing takes doesn't follow from its size.
+        let small = match what {
+            .File { path } => {
+                let (stamp, bytes) = picture_file(path)
+                s.shelf.check_at(at, stamp)
+                !path.ends_with(".svg") && !path.ends_with(".svgz") && bytes <= SMALL
+            }
+            .Bytes { bytes } => bytes.len() <= SMALL && !markdown.is_svg(bytes)
+            .Sketch { .. } | .Hover { .. } => false
+        }
+        if small && std.sys.Clock.now() < begun + PATIENCE_NS {
+            s.shelf.put(at, match paint(what, s.pixels, s.code_face) {
+                .Ok(m) => .Ok(m.raster),
+                .Err(e) => .Err(e),
+            })
+            any = true
+            continue
+        }
+        let revision = s.shelf.revision(at)
+        s.ordered.push((at, revision))
+        let _ = e.orders.send(Order { win: s.key, epoch: s.folder_epoch, at, revision, what, pixels: s.pixels, face: s.code_face.clone() })
+    }
+    // Hover work is coalesced here: one edge is on the easel, and only the latest edge is next.
+    if move s.diagram_hover.next_order() is .Some(h) {
+        let HoverOrder { item, generation, edge, serial, scene, width, pixels, face } = move h
+        let _ = e.orders.send(Order { win: s.key, epoch: s.folder_epoch, at: item, revision: 0, pixels, face, what: .Hover { scene, width, generation, edge, serial } })
+    }
+    any
+}
+
+/// Has the pictures read again whose files changed.
+pub fn Window.check_pictures(mut s: Window) needs { std.sys.Fs } {
+    let root = s.edits.root.clone()
+    s.shelf.check { path => stamp_of(whole(root, path)) }
+}
+
+/// Takes in the pictures that are done.
+fn World.take_pictures(mut w: World, e: Easel) needs { std.sys.Fs } {
+    while e.made.try_recv() is .Ok(m) {
+        let (win, epoch) = match m { .Picture { win, epoch, .. } | .Hover { win, epoch, .. } => (win, epoch) }
+        let .Some(i) = w.app.at(win) else { continue }
+        // Reject old completions before looking up their slots. The new
+        // folder can have no shelf at all, or the same numbers for different pictures.
+        if w.app.windows[i].folder_epoch != epoch { continue }
+        w.app.windows[i].take_picture(move m)
+    }
+}
+
+priv fn Window.take_picture(mut s: Window, move m: Painted) needs { std.sys.Fs } {
+    match move m {
+        .Picture { at, revision, pixels, face, picture, scene, .. } => {
+            let .Some(i) = s.ordered.find_index({ o => o == (at, revision) }) else { return }
+            let _ = s.ordered.try_remove(i)
+            if !s.shelf.expects(at, revision) { return }
+            // The notification of a file change can still be on its way.
+            if s.shelf.what(at) is .File { path } && !s.shelf.is_bytes(at) {
+                let stamp = stamp_of(whole(s.edits.root, path.clone()))
+                s.shelf.check_at(at, stamp)
+            }
+            if s.shelf.revision(at) != revision { return }
+            if pixels != s.pixels && picture is .Ok(raster) && raster.scalable {
+                s.shelf.redraw(at)
+                return
+            }
+            if s.shelf.what(at) is .Sketch { sketch: .Mermaid, w, .. } {
+                let card = if picture is .Ok(raster) { raster.shown_w } else { w }
+                let _ = s.diagram_hover.set_base(mut s.shelf, at, card, pixels, face, scene)
+            }
+            s.shelf.put(at, move picture)
+        },
+        .Hover { at, generation, edge, serial, raster, scene, .. } => {
+            let _ = s.diagram_hover.take_hover(mut s.shelf, at, generation, edge, serial, move raster, move scene)
+        },
+    }
+}

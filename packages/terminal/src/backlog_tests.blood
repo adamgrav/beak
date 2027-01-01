@@ -1,0 +1,51 @@
+namespace terminal
+
+test "a slow terminal reader bounds replies across both queues and keeps user input intact" {
+    let w = Wire {}
+    let chunk = std.bytes.Bytes.new()
+    let half = "12345678".repeat(MOST_WAITING / 16)
+    w.queue(half, true)
+    assert w.next_input(mut chunk)
+    assert std.bytes.eq(chunk.view_of(), half)
+    assert w.input.len() == 0 && w.writing == half.len
+    for _i in 0..64u64 { w.queue(half, true) }
+    assert chunk.len() + w.input.len() == MOST_WAITING
+    let text = "水".repeat(400000)
+    let paste = "\x1b[200~$text\x1b[201~"
+    w.queue(paste, false)
+    w.queue("λ", false)
+    w.queue("automatic", true)
+    assert w.next_input(mut chunk)
+    assert std.bytes.eq(chunk.view_of(), "${half}${paste}λ")
+    w.queue("still blocked", true)
+    assert !w.next_input(mut chunk)
+    assert w.writing == 0 && chunk.len() == 0
+    w.queue("ready", true)
+    assert w.next_input(mut chunk)
+    assert std.bytes.eq(chunk.view_of(), "ready")
+}
+
+test "partial room never splits a terminal response" {
+    let w = Wire {}
+    let chunk = std.bytes.Bytes.new()
+    w.queue("x".repeat(MOST_WAITING - 1), false)
+    w.queue("\x1b[1;1R", true)
+    w.queue("z", true)
+    assert w.next_input(mut chunk)
+    assert chunk.len() == MOST_WAITING && chunk.view_of()[MOST_WAITING - 1] == 'z'
+    assert !w.next_input(mut chunk)
+}
+
+test "only screen-generated responses use the terminal reply budget" {
+    let p = Panel {}
+    p.fit(640.0, 420.0, kit.Code { char_w: 8.0 })
+    p.toggle()
+    p.started(1, "zsh")
+    let _ = p.take_asks()
+    p.feed(1, "ab\x1b[6n", 0)
+    p.send("k")
+    assert p.take_asks() == [
+        Ask.Shell { id: 1, order: .Send { bytes: "\x1b[1;3R", reply: true } },
+        Ask.Shell { id: 1, order: .Send { bytes: "k" } }
+    ]
+}

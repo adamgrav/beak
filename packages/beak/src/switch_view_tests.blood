@@ -1,0 +1,149 @@
+/// Native view state and window identity when a folder or worktree replaces what a window shows.
+namespace beak
+
+priv fn view_code() -> kit.Code {
+    kit.Code { size: 15.0, line_h: 23.0, char_w: 9.25, tab: 2 }
+}
+
+priv fn view_frame() -> repo.Frame {
+    repo.Frame { position: repo.pair(11, 22), content_size: repo.pair(1826, 974), scale: 1.5 }
+}
+
+priv fn mark_view(mut s: Window, w: f32, h: f32) -> Option<u64> {
+    s.w = w
+    s.h = h
+    s.dense = 1.5
+    s.pixels = 1.875
+    s.host = 77
+    s.code = view_code()
+    s.code_face = "JetBrains Mono"
+    s.key_window = true
+    let now: u64 = 123_456_789
+    s.now = now
+    s.clock = 1_700_000_000
+    s.copied_at = 123_400_000
+    s.zoom_at = 123_450_000
+    s.keeping.used = 987_654
+    s.keeping.frame = .Some(view_frame())
+    s.keeping.soon(now)
+    s.keeping.due()
+}
+
+priv fn check_view(s: Window, w: f32, h: f32, due: Option<u64>) {
+    assert s.w == w && s.h == h
+    assert s.dense == 1.5 && s.pixels == 1.875 && s.host == 77
+    assert s.code == view_code() && s.code_face == "JetBrains Mono"
+    assert s.key_window
+    assert s.now == 123_456_789 && s.clock == 1_700_000_000
+    assert s.copied_at == 123_400_000 && s.zoom_at == 123_450_000
+    assert s.keeping.key == "window-1" && s.keeping.used == 987_654
+    assert s.keeping.frame == .Some(view_frame())
+    assert s.keeping.due() == due && due is .Some(_)
+}
+
+test "switching folder keeps native view timing and resets the workspace" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("switch-folder", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let one = "$root/one"
+        let two = "$root/two"
+        std.sys.Fs.make_dir_all(one)?
+        std.sys.Fs.make_dir_all(two)?
+        std.sys.Fs.write_atomic("$one/a.rs", "one\n")?
+        std.sys.Fs.write_atomic("$two/a.rs", "two\n")?
+        let one_root = std.sys.Fs.resolve(one)?
+        let two_root = std.sys.Fs.resolve(two)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(one_root.clone()), mut tx)
+        s.open("a.rs", .None, true, mut tx)
+        let old_id = s.kin.id
+        s.kin.owner = .Some(7)
+        assert s.is_small()
+        let due = mark_view(mut s, 913.0, 487.0)
+        s.screen = .Changes
+        s.pages = true
+        s.outline = true
+        s.split_diff = false
+        s.sidebar = 273.0
+        s.tab_width = 2
+        s.file_target = .Some(mac.Rect { x: 5.0, y: 6.0, w: 700.0, h: 400.0 })
+        s.pill.open = true
+        s.updates.phase = .Ready
+        s.daily = true
+        s.source.message.set("old message")
+
+        let focus = s.element(.Editor)
+        s.typing = s.input_owner(focus)
+        s.typing.active = true
+        s.typing.marked = true
+        s.change_folder(two_root.clone(), mut tx)
+
+        assert s.edits.root == two_root && s.pane.open.is_empty() && !s.has("a.rs")
+        assert s.title == "two"
+        check_view(s, 913.0, 487.0, due)
+        assert s.sidebar == 273.0 && s.sidebar_open && s.tab_width == 2
+        assert s.file_target == .Some(mac.Rect { x: 5.0, y: 6.0, w: 700.0, h: 400.0 })
+        assert s.pill.open && s.updates.phase is .Ready && s.daily
+        assert s.screen is .Files && !s.pages && !s.outline && s.split_diff
+        assert s.source.typed().is_empty() && s.edits.unsaved().is_empty()
+        assert s.kin.id != old_id && !s.is_small()
+        // A nonstandard viewport lays out without waiting for a native resize.
+        s.open("a.rs", .None, true, mut tx)
+        s.fit()
+        assert s.w == 913.0 && s.h == 487.0
+        assert s.pane.open[0].edit.text.all() == "two\n"
+        let next = s.input_owner(s.element(.Editor))
+        next.active = true
+        assert s.typing.ends(next)
+    }
+}
+
+test "switching worktree keeps native view and last-used worktree order" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("switch-worktree", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let home = "$root/home"
+        let away = "$root/away"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(away)?
+        std.sys.Fs.write_atomic("$home/a.rs", "home\n")?
+        std.sys.Fs.write_atomic("$away/a.rs", "away\n")?
+        let home_root = std.sys.Fs.resolve(home)?
+        let away_root = std.sys.Fs.resolve(away)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home_root.clone()), mut tx)
+        s.open("a.rs", .None, true, mut tx)
+        s.source.message.set("home message")
+        let home_id = s.kin.id
+        let due = mark_view(mut s, 777.0, 421.0)
+        s.screen = .Changes
+        s.pages = true
+        s.outline = true
+        s.split_diff = false
+        s.aside = [repo.Kept { root: "/older", used: 11 }]
+
+        s.change_worktree(away_root.clone(), mut tx)
+
+        assert s.edits.root == away_root && s.pane.open.len() == 1
+        assert s.pane.open[0].path == "a.rs" && s.pane.open[0].edit.text.all() == "away\n"
+        assert s.pane.open[0].focused && s.source.typed().is_empty()
+        assert s.screen is .Changes && s.pages && s.outline && !s.split_diff
+        check_view(s, 777.0, 421.0, due)
+        assert s.kin.id != home_id && !s.is_small()
+        assert s.aside.len() == 2
+        assert s.aside[0].root == "/older" && s.aside[0].used == 11
+        assert s.aside[1].root == home_root && s.aside[1].id == home_id
+        assert s.aside[1].used == 987_654 && s.aside[1].message == "home message"
+
+        s.source.message.set("away message")
+        s.change_worktree(home_root.clone(), mut tx)
+
+        assert s.edits.root == home_root && s.source.typed() == "home message"
+        assert s.pane.open.len() == 1 && s.pane.open[0].edit.text.all() == "home\n"
+        check_view(s, 777.0, 421.0, due)
+        assert s.aside.len() == 2
+        assert s.aside[0].root == "/older" && s.aside[0].used == 11
+        assert s.aside[1].root == away_root && s.aside[1].message == "away message"
+        assert s.aside[1].used == 987_654
+    }
+}

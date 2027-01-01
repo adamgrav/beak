@@ -1,71 +1,63 @@
-# Beak
+<p align="center">
+  <a href="https://countermatter.com/beak/">
+    <picture>
+      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="media/mini-dark.webp">
+      <source media="(max-width: 600px)" srcset="media/mini-light.webp">
+      <source media="(prefers-color-scheme: dark)" srcset="media/dark.webp">
+      <img src="media/light.webp" width="900" alt="Beak. A fast, lightweight code editor. A project, its README and a terminal in one window.">
+    </picture>
+  </a>
+</p>
 
-A small, native code editor for macOS, built around reading diffs. It is written in Rust with
-[Rune](https://github.com/anomalyco/rune), and has the colours and icons of
-[Pierre](https://pierre.computer)'s Diffs and Trees.
+<p align="center">
+  <strong><a href="https://github.com/adamgrav/beak/releases/latest">Download for Mac</a></strong> &nbsp;·&nbsp;
+  <a href="https://countermatter.com/beak/">Live demo</a> &nbsp;·&nbsp;
+  <a href="https://github.com/adamgrav/beak/blob/main/docs/manual.md">Manual</a>
+</p>
 
-![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
+## Performance
 
-- **Read changes.** One file at a time or all on one page, side by side or unified, while files change on
-  disk. Stage, unstage or discard a file or a few lines, commit, and look through the history.
-- **Leave notes for an agent.** Write notes on lines of the diff, then copy them all as one message with
-  the files, lines and code.
-- **Edit.** Tabs, a split editor, several carets, find and replace in all files, a terminal, and marks for
-  what changed. Unsaved text is still there after you quit, or after a crash up to its last second.
-- **Write Markdown as it reads.** Tables, checkboxes, pictures and diagrams on one page that you can type
-  in, and changes to it shown the same way.
+**100,000 lines of plain text.** Lower is better.
 
-![Two files open next to each other](docs/images/editor.png)
+<p align="center">
+  <picture>
+    <source media="(max-width: 695px) and (prefers-color-scheme: dark)" srcset="media/margin-small-dark.svg">
+    <source media="(max-width: 695px)" srcset="media/margin-small-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="media/margin-dark.svg">
+    <img alt="Launch to first edit. Beak 250 ms, Zed 379 ms, VS Code 769 ms. Memory in use. Beak 174 MiB, Zed 210 MiB, VS Code 1,168 MiB. CPU time for 100 keys. Beak 317 ms, Zed 985 ms, VS Code 1,438 ms." width="840" src="media/margin-light.svg">
+  </picture>
+</p>
 
-![A Markdown file shown as a page, with a table and a list to tick off](docs/images/markdown.png)
+## Editing
 
-The [manual](docs/manual.md) has all keys and the details, limits included.
+Press <kbd>⌘ P</kbd> and type `station:29` to jump straight to line 29 of `station.rs`.
+Split the editor, type with multiple carets and search across unsaved changes.
+Your drafts reopen where you left off.
 
-There are no language servers or extensions, and only a dark theme.
+<p align="center"><img src="media/find.webp" width="630" alt="Go to File matching station:29 to station.rs."></p>
 
-## Installing
+## Git
 
-Beak needs a Mac with Apple silicon and macOS 14 or later. Download the disk image of the
-[latest release](https://github.com/adamgrav/beak/releases/latest), open it, and drag Beak to
-Applications. "Install beak Command" in the Beak menu adds the `beak` command, and "Check for Updates" gets
-later versions.
+Review a whole patch on one page. Double-click a line to edit it, stage just that line
+and commit. Copy review notes with their file names, line numbers and code.
 
-### From source
+<p align="center"><img src="media/diff.webp" width="900" alt="A split diff across two files with a review note on a changed line."></p>
 
-With [Nix](https://nixos.org) and [direnv](https://direnv.net):
+## Markdown
 
-```sh
-direnv allow
-just install
-beak .
-```
+Edit tables, tick checkboxes and review changes directly on the page.
+Press <kbd>⇧ ⌘ V</kbd> to switch to the source.
 
-That puts `Beak.app` in `/Applications` and the `beak` command in `/usr/local/bin`; name another
-folder with `just install ~/bin`. The app is signed for your own computer only, unless
-`CODESIGN_IDENTITY` names a certificate. Without direnv, run `nix develop` first.
+<p align="center"><img src="media/page.webp" width="630" alt="A corrected time highlighted in a Markdown table."></p>
 
-## Developing
+## Installation
 
-```sh
-just run ~/some/repo
-just check
-```
+[Download Beak for Mac](https://github.com/adamgrav/beak/releases/latest), open the disk image
+and drag Beak to Applications.
 
-The development shell prepares [Rune with Beak's patches](patches/rune/README.md)
-at `target/rune`. Reload the shell if the patches change.
+To open a project from the terminal, choose **Install beak Command** in the Beak menu
+and run `beak .` in the project folder.
 
-- `crates/beak`: the app.
-- `crates/repo`: reading Git repositories, and saving files.
-- `crates/update-sign`: signs releases for the updater.
-- `scripts/icons`: `just icons` copies the icons from Pierre's packages again. File types that Pierre has
-  none for are in `crates/beak/src/icons/mod.rs`.
-- `scripts/dmg`: `just dmg` builds the disk image. `CODESIGN_IDENTITY` signs it and the app in it.
-- `just release` makes the files of a release, `just publish` puts them on GitHub, and `docs/releases` has
-  the notes for them.
-- [Measurements](docs/measurements.md) of startup, memory and scrolling.
+[Manual](https://github.com/adamgrav/beak/blob/main/docs/manual.md) · [Contributing](https://github.com/adamgrav/beak/blob/main/CONTRIBUTING.md) · [MIT licence](https://github.com/adamgrav/beak/blob/main/LICENSE) · [Countermatter](https://countermatter.com/)
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change.
-
-## Licence
-
-MIT. Icons taken from Pierre keep their own terms: see `crates/beak/src/icons/LICENSES.md`.
+<sub>Written in [Blood](https://blood-lang.org/). Colours and icons from [Pierre](https://pierre.computer/)'s Diffs and Trees. Icons retain their own licences.</sub>

@@ -1,0 +1,297 @@
+/// Stale history and comparison answers after switching away, reopening the graph, or a failed pick.
+namespace beak
+
+priv fn request_branch(name: str) -> repo.Branch {
+    repo.Branch { name: name.clone(), remote: .None, current: false, time: 0 }
+}
+
+priv fn request_answer(mut s: Window, base: repo.Branch, since: str, text: str, mut tx: Tx) needs { Machine } {
+    let c = repo.Change { path: "x", status: .Modified, old: "before", new: text.clone() }
+    let one = Diff { file: diff_of(c, c.new) }
+    s.take_comparison(base, repo.Compared { since: since.clone(), changes: [c] }, [one], mut tx)
+}
+
+priv fn read_requested_history(mut s: Window, mut tx: Tx) needs { Machine } {
+    let .Some(path) = s.history_asked else { assert false; return }
+    let .Ok(h) = (try repo.History.read(s.edits.root, path)) else { assert false; return }
+    s.history_read(move h, mut tx)
+}
+
+test "history follows a move during the read and keeps commit paths" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("history-moved", ["old/a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "original"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open_history("old/a", mut tx)
+        assert (try std.sys.Fs.rename("$root/old", "$root/new")) is .Ok(_)
+        s.follow_move("old", "new")
+        read_requested_history(mut s, mut tx)
+        assert s.history is .Some(h) && h.path == "new/a" && h.names == ["old/a"]
+        assert (try std.sys.Fs.write_atomic("$root/b", "another\n")) is .Ok(_)
+        assert git_says(root, ["commit", "-qm", "unrelated", "--", "b"]) is .Some(_)
+        for turn in 0..3 {
+            if turn == 1 { assert git_says(root, ["add", "-A"]) is .Some(_) }
+            if turn == 2 { assert git_says(root, ["commit", "-qm", "moved"]) is .Some(_) }
+            let .Ok(snapshot) = (try repo.snapshot(root, .Stages)) else { assert false; return }
+            s.snapshot = move snapshot
+            let _ = s.prune_history_moves()
+            s.read_history_again(mut tx)
+            read_requested_history(mut s, mut tx)
+            assert s.history is .Some(h) && h.path == "new/a"
+            let names: Vec<str> = if turn == 2 { ["new/a", "old/a"] } else { ["old/a"] }
+            assert s.history is .Some(h) && h.names == names
+        }
+        s.follow_move("new/a", "renamed")
+        assert s.history is .Some(h) && h.path == "renamed" && h.names == ["new/a", "old/a"]
+        s.follow_move("renamed", "new/a")
+        s.open_history("b", mut tx)
+        s.read_history_again(mut tx)
+        read_requested_history(mut s, mut tx)
+        assert s.history is .Some(h) && h.path == "b"
+    }
+}
+
+test "history ignores a stale answer for the file left behind after switching away and back" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("request-history-back", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+
+        s.open_history("a", mut tx)
+        s.history_read(repo.History { path: "a", graph: repo.Graph.new([repo.Commit { id: "a-first" }]), names: ["a"] }, mut tx)
+        assert s.history is .Some(h1) && h1.path == "a" && s.history_asked is .None
+
+        s.open_history("b", mut tx)
+        s.read_history_again(mut tx)
+        assert s.history_asked == .Some("b") && s.history is .Some(h2) && h2.path == "a"
+        s.open_history("a", mut tx)
+        assert s.history_asked is .Some(_)
+
+        let before = tx.wishes.len()
+        s.history_read(repo.History { path: "b", graph: repo.Graph.new([repo.Commit { id: "b-stale" }]), names: ["b"] }, mut tx)
+        assert s.history is .Some(h3) && h3.path == "a" && s.history_asked is .Some(_)
+        assert s.commits().log[0].id == "a-first" && tx.wishes.len() == before
+
+        s.history_read(repo.History { path: "a", graph: repo.Graph.new([repo.Commit { id: "a-next" }]), names: ["a"] }, mut tx)
+        assert s.history is .Some(h4) && h4.path == "a" && s.history_asked is .None
+        assert s.commits().log[0].id == "a-next"
+    }
+}
+
+test "closing history reopens all commits and ignores a late answer for the closed file" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("request-history-reopen", ["old", "fresh"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.log = [repo.Commit { id: "all-two" }, repo.Commit { id: "all-one" }]
+        s.read_history_again(mut tx)
+        assert s.graph_count() == 2
+
+        s.open_history("old", mut tx)
+        s.history_read(repo.History { path: "old", graph: repo.Graph.new([repo.Commit { id: "old-commit" }]), names: ["old"] }, mut tx)
+        assert s.history is .Some(h5) && h5.path == "old" && s.graph_count() == 1
+
+        s.close_history(mut tx)
+        assert s.history is .None && s.graph_count() == 2 && s.commits().log[0].id == "all-two"
+
+        // With the graph closed, opening history opens it again for the new file.
+        s.source_press(.Commits, mut tx)
+        assert !s.source.graph_open
+        s.open_history("fresh", mut tx)
+        assert s.source.graph_open && s.history_asked is .Some(_)
+        let before = tx.wishes.len()
+        s.history_read(repo.History { path: "old", graph: repo.Graph.new([repo.Commit { id: "stale-old" }]), names: ["old"] }, mut tx)
+        assert s.history is .None && s.history_asked is .Some(_) && s.graph_count() == 2
+        assert s.commits().log[0].id == "all-two" && tx.wishes.len() == before
+
+        s.history_read(repo.History { path: "fresh", graph: repo.Graph.new([repo.Commit { id: "fresh-commit" }]), names: ["fresh"] }, mut tx)
+        assert s.history is .Some(h6) && h6.path == "fresh" && s.history_asked is .None && s.graph_count() == 1
+    }
+}
+
+test "comparison ignores a stale answer for the branch switched away from and back to" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("request-compare-back", ["x"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open("x", .None, true, mut tx)
+
+        let main = request_branch("main")
+        s.compare_with(main.clone(), mut tx)
+        s.compare_with(request_branch("side"), mut tx)
+        s.compare_with(main.clone(), mut tx)
+        assert s.compared_with is .Some(b) && b.name == "main" && s.compare_wish is .Some(.All)
+
+        // The worker discards superseded requests. The window also checks the base.
+        request_answer(mut s, request_branch("side"), "old-base", "stale", mut tx)
+        assert s.comparison is .None && s.compare_wish is .Some(.All) && !s.in_diff()
+
+        request_answer(mut s, main.clone(), "new-base", "fresh", mut tx)
+        assert s.comparison is .Some(shown) && shown.about.parents == ["new-base"] && shown.changes[0].new == "fresh"
+        assert s.compare_wish is .None && s.in_diff() && s.changes.files[0].new.text == "fresh"
+    }
+}
+
+test "a failed comparison pick keeps the previous comparison and ignores the branch not switched to" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("request-compare-failed", ["x"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open("x", .None, true, mut tx)
+
+        let main = request_branch("main")
+        s.compare_with(main.clone(), mut tx)
+        request_answer(mut s, main.clone(), "base", "before", mut tx)
+        s.show_diff(DiffTab.of(.Some("compared:main"), Side { staged: false, path: "x" }), true, mut tx)
+        assert s.one_file() && s.pane.open.len() == 3 && s.changes.files[0].new.text == "before"
+
+        let missing = request_branch("missing")
+        s.compare_with(missing.clone(), mut tx)
+        s.compare_failed("There is no branch missing any more.", mut tx)
+        assert s.edits.ask is .Some(.Notice { title, message }) && title == "Can’t compare" && message == "There is no branch missing any more."
+        assert s.compare_wish is .None && s.compared_with is .Some(b1) && b1.name == "main"
+        assert s.comparison is .Some(shown1) && shown1.changes[0].new == "before"
+        assert s.one_file() && s.pane.open.len() == 3 && s.changes.files[0].new.text == "before"
+
+        request_answer(mut s, missing, "late-base", "late", mut tx)
+        assert s.compared_with is .Some(b2) && b2.name == "main"
+        assert s.comparison is .Some(shown2) && shown2.changes[0].new == "before"
+        assert s.one_file() && s.pane.open.len() == 3 && s.changes.files[0].new.text == "before"
+    }
+}
+
+test "a failed comparison refresh closes it and a late answer cannot bring it back" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("request-compare-refresh", ["x"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open("x", .None, true, mut tx)
+
+        let main = request_branch("main")
+        s.compare_with(main.clone(), mut tx)
+        request_answer(mut s, main.clone(), "base", "before", mut tx)
+        assert s.in_diff() && s.comparison is .Some(shown) && shown.changes[0].new == "before"
+
+        s.compare_again(mut tx)
+        assert s.compare_wish is .None
+        s.compare_failed("The branch went away.", mut tx)
+        s.face_diff()
+        assert s.edits.ask is .Some(.Notice { title, message }) && title == "Can’t compare" && message == "The branch went away."
+        assert s.compared_with is .None && s.comparison is .None && !s.in_diff()
+        assert s.pane.open.len() == 1 && s.has("x")
+
+        request_answer(mut s, main, "later-base", "late", mut tx)
+        assert s.compared_with is .None && s.comparison is .None && !s.in_diff() && s.pane.open.len() == 1
+    }
+}
+
+priv fn read_after_move(mut s: Window, move files: Vec<str>, mut tx: Tx) needs { Machine } {
+    let .Ok(snapshot) = (try repo.snapshot(s.edits.root, .Stages)) else { assert false; return }
+    let diffs = [Diff { file: diff_of(c, c.new) } for c in snapshot.changes]
+    s.take_in(repo.Fresh { snapshot, diffs, listing: repo.Listing { files }, log: [] }, mut tx)
+}
+
+test "path after a move can first open history before a scan and follow two moves" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("history-after-folder", ["old/a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "original"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        read_after_move(mut s, ["old/a"], mut tx)
+        for (old, new) in [("old", "new"), ("new", "other")] {
+            std.sys.Fs.rename("$root/$old", "$root/$new")?
+            s.follow_move(old, new)
+            let path = "$new/a"
+            s.open_history(path, mut tx)
+            assert s.history_asked == .Some("old/a")
+            read_requested_history(mut s, mut tx)
+            assert s.history is .Some(h) && h.path == path && h.names == ["old/a"]
+            s.close_history(mut tx)
+            read_after_move(mut s, [path.clone()], mut tx)
+            s.open_history(path, mut tx)
+            assert s.history_asked == .Some("old/a")
+            read_requested_history(mut s, mut tx)
+            s.close_history(mut tx)
+        }
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "moved"]) is .Some(_)
+        read_after_move(mut s, ["other/a"], mut tx)
+        s.open_history("other/a", mut tx)
+        assert s.history_asked == .Some("other/a")
+        read_requested_history(mut s, mut tx)
+        assert s.history is .Some(h) && h.names == ["other/a", "old/a"]
+    }
+}
+
+test "path after a move loses its history hint if the old file returns without a commit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(test_git_env()) } {
+        let root = folder("history-after-discard", ["old"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert git_says(root, ["init", "-q", "-b", "main"]) is .Some(_)
+        assert git_says(root, ["add", "-A"]) is .Some(_)
+        assert git_says(root, ["commit", "-qm", "original"]) is .Some(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        read_after_move(mut s, ["old"], mut tx)
+        s.open_history("old", mut tx)
+        read_requested_history(mut s, mut tx)
+        std.sys.Fs.rename("$root/old", "$root/new")?
+        s.follow_move("old", "new")
+        read_after_move(mut s, ["new"], mut tx)
+        assert s.history is .Some(h) && h.path == "new" && h.names == ["old"]
+        assert git_says(root, ["restore", "old"]) is .Some(_)
+        std.sys.Fs.write_atomic("$root/new", "unrelated\n")?
+        read_after_move(mut s, ["new", "old"], mut tx)
+        assert s.history_asked == .Some("new")
+        read_requested_history(mut s, mut tx)
+        assert s.history is .None
+    }
+}
+
+test "a failed switch to file history closes the previous history and its pending commit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("history-failed", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open_history("a", mut tx)
+        s.history_read(repo.History { path: "a", graph: repo.Graph.new([repo.Commit { id: "a1" }]), names: ["a"] }, mut tx)
+        assert s.history is .Some(_) && s.commit_asked is .Some(_)
+        s.open_history("b", mut tx)
+        s.replied(.History, .Failed { why: "missing" }, mut tx)
+        assert s.history is .None && s.commit_asked is .None && s.history_asked is .None
+        assert s.edits.ask is .Some(.Notice { message: "missing", .. })
+        s.answer(.Fine, mut tx)
+        tx.wishes.clear()
+        s.read_history_again(mut tx)
+        assert !tx.wishes.any { w => w is .Ask { question: .History { .. } } }
+        s.open_history("b", mut tx)
+        assert s.history_asked == .Some("b")
+    }
+}

@@ -1,5 +1,7 @@
 # Beak manual
 
+Beak runs on Apple silicon with macOS 15 or later.
+
 - [Opening files and folders](#opening-files-and-folders)
 - [Editing](#editing)
 - [Source control](#source-control)
@@ -13,17 +15,17 @@
 
 ## Opening files and folders
 
-"Install beak Command" in the Beak menu puts the `beak` command in `/usr/local/bin`, for which macOS may
-ask for your password. `just install` does it by itself.
+"Install beak Command…" in the Beak menu installs `/usr/local/bin/beak`. macOS may ask
+for your password.
 
 `beak` opens files and folders. A folder in a repository opens the whole repository, in the window
 that shows it already if there is one, and otherwise in a new one. A file opens in the window whose
 folder it is in, or else in the one used last. The Finder's Open With and the Dock icon do the same.
 
 A window without a folder lists the folders that were open before, with their branch, the commits to
-push and the number of changes. The pin at the end of a line keeps a folder at the top. Type to
-find one: repositories that lie beside those you opened are found as well, and so is any path, such
-as `~/notes`. Return opens it, and Cmd-Return opens it in a new window.
+push and the number of changes. The pin at the end of a line keeps a folder at the top. Type a name to
+find a recent folder or a nearby repository. You can also enter a path such as `~/notes`.
+Return opens it, and Cmd-Return opens it in a new window.
 
 The list is in `~/Library/Application Support/Beak/folders`.
 
@@ -31,11 +33,11 @@ The list is in `~/Library/Application Support/Beak/folders`.
 
 | Keys | |
 | --- | --- |
-| Cmd-T, Cmd-N | New file in a tab; Cmd-S asks where to save it |
+| Cmd-T, Cmd-N | New tab. Use Cmd-S to choose where to save the file |
 | Cmd-Shift-N | New window |
 | Cmd-O | Open a file or folder in this window |
 | Cmd-Shift-O | Open a folder in a new window |
-| Cmd-P | Go to a file by part of its name; `name:12` goes to a line, `@` lists headings |
+| Cmd-P | Go to a file by name, a line with `name:12`, or headings with `@` |
 | Cmd-Shift-P | Any command by its name |
 | Ctrl-G | Go to a line |
 | Cmd-F, Cmd-G, Cmd-Shift-G | Find in the open file or the diff, next, previous |
@@ -81,8 +83,9 @@ to copy its path. The command palette does the same for the open file. A new nam
 
 Drag a tab along the row to put it elsewhere, onto the left or right half of the editor to split it,
 or out of the window to give it a small one of its own. Another window takes it as well, with its
-unsaved text. There are at most two sides. A file open on both shares its text, Undo and Redo history.
-Each side keeps its selection and scroll position.
+unsaved text. There are at most two sides. A file open on both shares its text and Undo and Redo
+history. Each side keeps its own selection and scroll position. If the source changes while tabs
+are moving, check the original window and try the move again.
 
 A small window has only tabs and belongs to the window they came from. The arrow beside the branch moves
 them back. A file is open in one of these windows only, so opening it in another one goes to where it is.
@@ -90,7 +93,7 @@ Search, changes and the terminal are in the main window, where their keys lead. 
 small windows too, after asking once about all that is not saved. "Duplicate Window" makes a second full
 one.
 
-One click on a file previews it; a double click, or typing in it, keeps its tab. In the diff,
+One click previews a file. Double-click or type in it to keep its tab. In the diff,
 double-click a line on the new side to edit it there. Unsaved text is the same in both places.
 
 The buttons above the file tree, which show while the pointer is over the sidebar, make a new file or
@@ -100,11 +103,10 @@ Click below the last row to select nothing, so that the buttons use the top leve
 
 Drag a file or folder onto another folder to move it there, or below the last row for the top level.
 Unsaved edits come along, and nothing is replaced. Folders that hold only one other folder share a row,
-such as `a/b/c`; each name in it can be clicked, right-clicked, dragged and dropped on by itself.
+such as `a/b/c`. You can click, right-click, drag or drop onto each name separately.
 
 Drag files or folders from the Finder into the tree to copy them to the folder that you drop them on, or
-to the top level below the last row. Nothing is replaced: what has a name that is taken there is left
-out, and Beak says so.
+to the top level below the last row. Beak skips any names that are already taken and tells you which ones.
 
 What Git ignores is in the tree as well, in grey, and can be opened, edited, renamed and moved like the
 rest. Cmd-P, Search and Changes leave it out. A folder that Git ignores, such as `node_modules`, is read
@@ -114,14 +116,13 @@ Files from outside the open folder can be edited as well, but Search, Changes an
 them out.
 
 - Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting a
-  version that changed on disk since it was loaded.
-- Symlinks, binary files and files that mix line endings can't be edited: saving would damage them.
+  version that changed on disk since it was loaded. Save As also checks the loaded version when
+  you choose the file's original name.
+- Symlinks, binary files and files with mixed line endings open read-only to protect their contents.
 - A folder outside Git opens too, without its changes, up to its first 20,000 files.
 - The search leaves out what Git ignores. It also skips symlinks and
   files that aren't UTF-8 text, looks through unsaved text, and stops at 10,000 matches.
-- Inside the diff only one line at a time is a text field (`DiffState::start_edit` in Rune), so a
-  selection can't span lines. Whole files have no such limit.
-- In large files, syntax colours can take a moment to fill in around the caret.
+- Syntax colours fill in gradually in large files. Lines longer than 20 KiB have no syntax colours.
 
 ## Source control
 
@@ -129,7 +130,7 @@ Changes on disk show by themselves, with unsaved edits kept. The buttons on a fi
 stage, unstage or discard it. Click a commit to list the files that it changed below it, and again to
 close the list.
 
-Click a file to see its diff in a tab: the whole file, at the first change. As with files, one click
+Click a file to open the full diff at the first change. As with files, one click
 previews it and a double click keeps the tab. The name of the tab says what the diff is of, such as
 `main.rs (changes)`, `main.rs (staged)` or `main.rs (a41f09c)`. The file itself has another tab.
 
@@ -141,86 +142,91 @@ previews it and a double click keeps the tab. The name of the tab says what the 
 - The tabs with diffs are all on one side of a split editor, and can't be dragged to another window.
 - After a restart, those of commits are not opened again.
 
-"Compare with Branch…" in the Git menu shows all work since this branch and another one parted, to look
-through at once: in commits, staged, not staged, and new files. What came to the other branch since is left
-out. The files are listed above the notes, and follow what changes until you close the list.
+Choose "Compare with Branch…" in the Git menu to review everything since the branches parted.
+The list above the notes follows commits, staged and unstaged changes, and new files on your side.
+Changes made only on the other branch stay out.
 
-- A diff here is only to read: a double click on a line opens the file.
+- Comparison diffs are read-only. Double-click a line to open its file.
 - Notes on what is there now belong to the file, and show in its other diffs too.
-- Unsaved text isn't compared, and after a restart nothing is.
+- Save your edits to include them. Restarting Beak ends the comparison.
 
 The tick in a file's header, or Cmd-Option-M, marks it as reviewed. Then the next file without a mark
 opens or, on the page with all diffs, the file folds. The lists show which files are marked.
 
-- A mark is on the change that you saw. When the file changes, the mark is gone; staged or committed as it
-  is, the change keeps it. A file with unsaved text can't be marked.
-- Marks are kept in `~/Library/Application Support/Beak/reviewed`, not in the repository.
+- The mark belongs to the change you saw. Editing the file clears the mark. Staging or committing
+  that same change keeps it. A file with unsaved text can't be marked.
+- Beak stores marks in `~/Library/Application Support/Beak/reviewed`.
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
 that file, also from before it was renamed. Each opens what it did to that file, and a link there opens
-the rest of the commit. If you move a file or its folder in Beak, you can still open its history in
-that window before you commit the move. The cross beside the title goes back to all commits.
+the rest of the commit. When you move a file or folder in Beak, you can still open that file's history
+in the same window before committing the move. The cross beside the title goes back to all commits.
 
 "Show or Hide Blame" adds a line below the open file with who last changed the line with the caret, when,
 and in which commit. Click the commit to see it.
 
 Click the branch at the top to switch to another one or to make one, by typing its name. Changes that
-are not committed come along; if they are in the way, nothing happens and Beak says which files. A
+are not committed come along. If they block the switch, Beak lists the files and stays on the branch. A
 branch that is checked out in another worktree leads to that worktree.
 
 "Switch Worktree…" in the Git menu lists the folders that the repository is checked out in, with their
 branch and the number of changes. Return shows one in this window, or goes to the window that has it, and
-Cmd-Return opens it in a new window. Each worktree keeps its tabs and the commit message you were writing;
-one that you see for the first time opens the same files. A comparison with a branch goes on in the other
-worktree. So do programs in terminals: those started in another worktree have its name in their tab,
-paths in them lead to its files, and review notes are not sent to them.
+Cmd-Return opens it in a new window. Each worktree keeps its tabs and unfinished commit message.
+A worktree you open for the first time opens the same files. A comparison with a branch goes on in the other
+worktree. Terminal programs keep running. A terminal in another worktree shows its name in the tab.
+Its paths lead to that worktree's files and it cannot receive this worktree's notes.
 
 Pictures (PNG, JPEG, GIF and WebP) show before and after next to each other, both at the same scale.
 Press one to enlarge it.
 
-Until the last commit is pushed, "Amend the last commit" puts its message in the field: what is staged
-then goes into that commit, and with nothing staged only the message changes.
+Before you push, "Amend the last commit" loads its message into the field. Staged changes go into
+that commit. With nothing staged, you can still edit the message.
 
 Point at a run of changed lines to stage, unstage or discard only that. This needs the file to be
 saved, and one that is new or deleted only goes as a whole.
 
-In an open file, bars beside the line numbers mark what differs from what is staged, or else committed:
-green for new lines, blue for changed ones, and a red dot below which lines are gone. Click one to see
+The marks beside line numbers compare the open file with the staged or committed version.
+New lines are green, changed ones are blue and a red dot marks a deletion. Click one to see
 what was there and to put it back, which can be undone. A Markdown file shows them in its source.
 
 Page, at the top right, shows changed Markdown files as they read, with the words, table cells and
 checkboxes that changed marked. Source shows their lines again.
 
-- Pages are only to read: the button in a file's header opens it to edit. Finding skips them. Images,
-  diagrams and HTML that changed show whole, the old above the new.
-- The page with all changes has the staged ones first. They can't be edited in a diff: a double click on a
-  line opens the file.
-- Finding looks through the lines on show: not in folds and collapsed files, and up to 10,000
-  matches. A match in a long line may be past the edge, as the diff can't be scrolled to it.
+- On a page, use the button in the file header to open the file for editing. Find skips pages.
+  Changes to images, diagrams and HTML appear in full, with the old version above the new one.
+- The page with all changes lists staged changes first. Double-click a staged line to open its file.
+- Find searches visible lines and skips folded sections and collapsed files. It stops at 10,000
+  matches and scrolls sideways to reveal a match in a long line.
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
   unsaved edits to those files, and refuses while a file has conflicts.
-- Discarding asks first. Untracked files go to the Trash. Changes to tracked files are lost.
-  If a selected file or the version Git would restore has changed since you saw it, review the
-  refreshed diff before trying again.
-- Beak uses the Git and the environment of your login shell, also when opened from the Dock.
+- Discarding asks first. Untracked files go to the Trash. Tracked files lose their changes.
+  If a selected file or the Git version that would replace it has changed since the diff was
+  read, review the refreshed diff before trying again.
+- Beak uses your login shell's environment for Git operations, including when opened from the Dock.
+  The initial file list can use the environment that launched Beak. A login script can change the
+  Git executable on the search path. Repository and index overrides stay as they were at launch.
 - Git runs the repository's hooks, and what it says when a commit fails is shown. When Git takes longer
   than a second, the title bar says what it does, with a link that stops it.
 - To Git, a conflict is settled once its file is staged. Beak asks before it stages a file that still has
   conflict markers in it.
-- Beak lists a working file it can't read, or one larger than 50 MiB, without its text. It can't
-  tell whether that file changed again. Discard, Choose a Version and Abort stop if they would
-  have to rely on that check.
+- Changes lists files it cannot read and files larger than 50 MiB without showing their contents.
+  Discard, Choose a Version and Abort stop when they need to verify such a file.
 
 ### Conflicts
 
 When a merge, rebase, cherry-pick or revert stops at conflicts, the sidebar says so, with links to continue
-once all are resolved and to abort. Click a file with conflicts to open it at the first one: ours is
-marked in blue, theirs in green, each with the name that Git gives it. The bar above the file keeps ours,
+once all are resolved and to abort. Click a file with conflicts to open it at the first one.
+Git's names appear beside the two
+sides, with ours in blue and theirs in green. The bar above the file keeps ours,
 theirs or both, ours first, and goes on to the next. You can also edit the text yourself, and undo.
+
+Beak reads the [conflict-marker-size attribute](https://git-scm.com/docs/gitattributes)
+for each conflicted file. If two lines could both be the separator, for example when a Markdown
+heading has an underline of equals signs, edit that conflict by hand. Beak leaves the text intact.
 
 When none are left, "Mark as Resolved" saves and stages the file.
 
-- A file that one side deleted, or that isn't text, has no such places. "Choose a Version…" in the header of
+- Deleted and binary files have no lines to edit. "Choose a Version…" in the header of
   its diff takes one side's version whole.
 - In a rebase, ours is the branch that your commits go on top of, and theirs is your commit.
 - Continuing takes the message that Git has ready. To write your own for a merge, commit as usual.
@@ -230,32 +236,32 @@ The buttons beside Commits, and the Git menu, fetch, pull and push. They count t
 as of the last fetch, and to push. A branch that is on no remote yet can be published, to `origin` if
 there is one.
 
-- Pulling only moves the branch forward. If both sides have new commits, it changes nothing: merge or
-  rebase in the terminal. Nothing is ever force-pushed.
+- Pulling only moves the branch forward. If both sides have new commits, use the terminal to merge or
+  rebase. Nothing is ever force-pushed.
 - Git can't ask for a password here. Keys and tokens have to come from an SSH agent, the keychain or
-  a credential helper; connect to a new SSH host once in the terminal.
+  a credential helper. Connect to a new SSH host once in the terminal.
 
 ## Review notes
 
 In a diff, press the + that shows beside the line numbers, or drag over the numbers first for several
 lines, and write what should change (⌥⌘N does the same for the selected lines). It works in a commit, too.
-"Copy Notes" in the sidebar, or ⇧⌥⌘N, copies all notes as one message with the file, the lines and
+"Copy Notes" in the sidebar, or ⇧⌥⌘N, copies notes as one message with the file, the lines and
 their code, to paste to a coding agent or a colleague.
 
 If a coding agent runs in the terminal, "Send Notes" or ⌥⌘J puts that message where you type to it, for
 you to add to and send with Return. Without a program that takes pasted text as a whole, such as with only
-a shell, Beak says so and sends nothing. Only terminals started in the current folder are eligible.
-Beak skips common shells, SSH and terminal multiplexers such as tmux. It looks at the foreground
-program, so check which terminal is active before sending.
+a shell, Beak says so and sends nothing. Only terminals started in the current project are
+eligible. Beak skips common shells, SSH and terminal multiplexers such as tmux. Check the
+foreground program before sending.
 
 - A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
-  A note you're still writing follows a file or folder you move in that window. A move in a
-  separate copy of the window can leave an outdated note under the old name. Notes on commits
-  keep the name in the commit.
+  A note you are writing follows a file or folder moved in this window. A move in another copy
+  of the window can leave an outdated note under the old path. A note on a commit keeps its path
+  in that commit.
 - Notes that you copied or sent stay, marked as passed on, until you remove them. The next time, only the
-  new ones go along.
-- They are kept in `~/Library/Application Support/Beak/notes`, not in the repository.
-- Markdown shown as a page has no line numbers: switch to its source to add a note.
+  new ones go along. If there are no new notes, Beak includes them all.
+- Beak stores notes in `~/Library/Application Support/Beak/notes`.
+- Switch a Markdown page to Source to add a note at a line number.
 
 ## Markdown
 
@@ -268,29 +274,31 @@ and Shift-Return breaks the line. Tab moves a list item in. Click a checkbox to 
 to follow it to a file, line or heading in the folder, or to the browser.
 
 Click a cell of a table to edit it. Tab and Return go on to the next cell and the row below, and make
-a row at the end. The bars beside a table add a column or row; right-click a cell to move, align or
+a row at the end. The bars beside a table add a column or row. Right-click a cell to move, align or
 delete one. Only the cells that you change are written differently.
 
 Images, Mermaid diagrams and HTML are drawn, and show their source while the caret is in it. So do
 lists, quotes and paragraphs that contain them or a table. In a file too long for typing to keep up
-they always show it. Click an image to see it large. Code blocks have a button that copies them; in
-a long file, only those near the caret do.
+they always show it. Click an image to see it large. A button copies each code block.
+In a long file, the button appears
+only near the caret.
 
 The button left of Source and Page lists the headings beside the text, if there is room. Click one to go
-there; the one that the caret is under stands out. Or type `@` and part of a heading after Cmd-P.
+there. The current heading stands out. Or type `@` and part of a heading after Cmd-P.
 
 There are pages to try in [examples/markdown](../examples/markdown).
 
-- Pictures from the web are not fetched, as that would tell their server that the file was opened:
-  their description shows instead. Those in the folder can be PNG, JPEG, GIF, WebP or SVG.
-- Rune leaves HTML out. The tags that READMEs tend to use are read as Markdown; others are dropped,
-  and so is centring.
+- To keep your reading private, Beak shows the description of a remote image without contacting its
+  server. Local pictures can be PNG, JPEG, GIF, WebP, SVG or compressed SVG (`.svgz`).
+- Some SVG filters and animations are unsupported. If Beak cannot read a Mermaid diagram, the error
+  appears above its source.
+- Common HTML tags in READMEs are read as Markdown. Beak drops other tags and ignores centring.
 
 ## Replacing
 
 In the open file, Enter in the replace field replaces the match and goes on to the next, and
 Cmd-Enter replaces them all, as one step for Cmd-Z. In all files, each result shows what would
-become of it; replace one, a file's, or with Cmd-Enter all.
+become of it. Replace one, all in a file, or all results with Cmd-Enter.
 
 - Only the listed results are replaced. If a file changed since, what no longer matches is skipped.
 - Files are saved right away, except those with unsaved edits, which stay unsaved. Undo in the
@@ -301,14 +309,13 @@ become of it; replace one, a file's, or with Cmd-Enter all.
 
 ## Terminal
 
-The panel below the editor runs your login shell in the open folder, on the terminal of
-[Alacritty](https://github.com/alacritty/alacritty). Drag its top edge to resize it. Cmd-K clears it,
-Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
+The panel below the editor runs your login shell in the open folder. Drag its top edge to resize it.
+Cmd-K clears it. Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
 
-- Hidden terminals keep running when the window changes to another folder. Their tabs show
-  the folder they started in, and relative paths open from there.
-- Closing a window ends its terminals, and quitting ends all of them. Beak asks first if programs run
-  in them.
+- Hidden terminals keep running when the window changes to another folder. Each terminal keeps
+  its original folder. Relative file links open from there, and its tab shows the folder name.
+- Closing a window ends its terminals, and quitting ends all of them. Beak asks about foreground
+  programs and checks them again after waiting. Jobs running in the background can end without a prompt.
 - Hold Cmd and click a path to open the file, at the line in `src/a.rs:42`, `src/a.rs#L42` or
   `a.ts(42,7)`, and an address to open it in the browser. A path from another folder than the open one works
   if only one file ends like that.
@@ -319,7 +326,7 @@ Cmd-W hides it while it has the keyboard, and Shift selects text in programs tha
 
 ## Settings
 
-Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
+Cmd-, opens `~/.config/beak/settings.json`. Changes take effect when you save the file.
 
 ```json
 {
@@ -329,29 +336,30 @@ Cmd-, opens `~/.config/beak/settings.json`, which takes effect when it is saved:
 }
 ```
 
-`font` and `size` are for code and the terminal; an empty `font` is the usual one, SF Mono. Of a font
+`font` and `size` apply to code and the terminal. An empty `font` selects SF Mono. Of a font
 with many weights only regular and semibold are used. `tabWidth` is how many spaces Tab inserts in a
-file that doesn't show its own indentation. Tab characters always look four wide, a limit in Rune.
+file that doesn't show its own indentation. Tab characters always look four wide.
 
-In most fields the caret stops blinking ten seconds after the last key or click, which lets macOS take
-back memory. The find bar and text edited within the diff take a minute.
+The caret stops blinking ten seconds after the last key or click.
 
 ## Quitting and closing
 
-Quitting asks nothing, unless programs run in terminals: the next start brings back the windows, their tabs, how far they were scrolled
-and what was not saved, which also outlasts a crash, but for the last second. Closing a tab or window
-does ask, as that is for good. Terminals don't come back.
+When you quit, Beak asks first if any programs are running in the terminal. The next launch restores
+the windows, tabs, scroll positions and unsaved edits. After a crash the last second of work may be
+missing. Close a tab or window to put it away for good. Beak asks about unsaved files before closing.
+Terminals do not come back.
 
-- This is kept in `~/Library/Application Support/Beak/windows`, unsaved text included, readable only
-  by you.
+- Beak keeps windows and unsaved text in `~/Library/Application Support/Beak/windows`.
+- If the final session write fails, Beak asks before quitting with a commit message or work saved
+  only in another worktree’s session. Cancel to save a copy or fix the problem and retry. Closing a
+  window deliberately forgets its session.
 - If a file changed on disk meanwhile, saving asks which text to keep.
-- If Beak stops during a tab move, reopen it with 0.1.12 or later to finish recovering both windows
-  before going back to an older version.
+- After an interrupted tab move, reopen the same build to finish recovery.
 - Closing and quitting wait for Git to finish. If that takes long, you can stop it.
 
 ## Updating
 
-"Check for Updates" in the Beak menu asks GitHub for the last release. What it finds shows at the bottom
+"Check for Updates…" in the Beak menu asks GitHub for the last release. What it finds shows at the bottom
 right of the window, where you choose when to download it and when to restart. Dismiss it, and the title
 bar still says that there is an update. Once it is downloaded, "Restart to update" there or Cmd-Shift-U
 restarts Beak. Windows and unsaved text come back, but programs in terminals end, so Beak asks first if
@@ -360,5 +368,5 @@ any are running.
 Beak looks by itself only if you tick "Look for Updates Once a Day" in the Beak menu. It then says in the
 title bar that there is an update, and nothing more.
 
-An update has to be signed by Beak's developer, or it is not used. A copy that you built yourself does
-not replace itself: pull and run `just install` again.
+Beak checks the signature of each update before installing it. A local development build cannot
+replace itself. To update an installation you built from source, pull the changes and run `just install`.

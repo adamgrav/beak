@@ -1,0 +1,209 @@
+namespace beak
+
+priv fn agree_with_buffer(mut kept: Edits, b: Buffer, disk: str) {
+    kept.typed(b)
+    let text = b.text()
+    assert kept.is_unsaved(b.path) == (text != disk)
+    assert kept.disk(b.path) == .Some(disk[..])
+    assert kept.text(b.path) == .Some(text.clone())
+    assert kept.text_is(b.path, text) && kept.draft_is(b.path, text) == (text != disk)
+    assert kept.text_is(b.path, disk) == (text == disk)
+    if text == disk {
+        assert kept.draft(b.path) is .None
+        assert kept.drafts().is_empty()
+    } else {
+        assert kept.drafts()[0].text == text
+        assert kept.draft(b.path) == .Some(text)
+    }
+}
+
+test "draft parts follow batches, undo and redo with Unicode and file line endings" {
+    let rng = std.rand.seeded(88_113)
+    let bodies: [str; 5] = ["", "短い🌱\n", "élèves\r\nもう一つ\r\n", "a\r\nb\nc\r\n", "a\rb\nc\n"]
+    let bits: [str; 8] = ["😀", " ", "e\u{301}", "漢字\nw", "", "ab\r\n", "ë", "😶‍🌫️"]
+    for disk in bodies {
+        let b = Buffer.new(1, "test", disk, .None, false)
+        let kept = Edits {}
+        kept.opened("test", disk)
+        for group in 0..400u64 {
+            for _ in 0..(1 + rng.below(5)) {
+                let mode = rng.below(10)
+                if mode == 0 { let _ = b.edit.undo() }
+                else if mode == 1 { let _ = b.edit.redo() }
+                else if mode == 2 && b.edit.text.len() > 0 {
+                    let end = b.edit.text.len()
+                    b.edit.change([editor.Change { from: 0, to: 0, with: "ß" }, editor.Change { from: end, to: end, with: "🇳🇱" }], .None)
+                } else {
+                    let a = b.edit.text.floor(rng.below(b.edit.text.len() + 1))
+                    let z = b.edit.text.floor(std.num.min(a + rng.below(15), b.edit.text.len()))
+                    b.edit.select(a, z)
+                    b.edit.insert(bits[rng.below(bits.len())])
+                }
+            }
+            agree_with_buffer(mut kept, b, disk)
+            if group % 31 == 0 {
+                b.set_text(disk)
+                agree_with_buffer(mut kept, b, disk)
+            }
+        }
+    }
+}
+
+test "draft parts keep two distant changes without copying the lines between them" {
+    let disk = std.text.repeat("A longer line of text in a large file.\n", 30000)
+    let b = Buffer.new(12, "file", disk, .None, false)
+    b.edit.set_caret(3)
+    b.edit.insert("😀")
+    let w = writing(.None, b, disk)
+    b.edit.set_caret(b.edit.text.len() - 3)
+    b.edit.insert("missing")
+    let w = writing(move w, b, disk)
+    assert w is .Some(.Parts { .. })
+    if w is .Some(.Parts { parts }) {
+        assert parts.changes.len() == 2 && parts.blocks.len() == 2
+        assert parts.blocks[0].bytes == "😀" && parts.blocks[1].bytes == "missing"
+        assert parts.plain is .None
+        assert parts.text(disk) == b.text()
+    }
+    assert b.edit.undo() && b.edit.undo()
+    assert writing(move w, b, disk) is .None
+}
+
+test "draft parts rescan a different pane, a whole replacement and expired edit history" {
+    let disk = "one\ntwo\n"
+    let kept = Edits {}
+    kept.opened("test", disk)
+    let a = Buffer.new(51, "test", disk, .None, false)
+    let b = Buffer.new(52, "test", disk, .None, false)
+    a.edit.insert("a")
+    b.edit.insert("b")
+    agree_with_buffer(mut kept, a, disk)
+    agree_with_buffer(mut kept, b, disk)
+    kept.changed("test", "whole")
+    assert kept.text("test") == .Some("whole")
+    agree_with_buffer(mut kept, b, disk)
+    let before = b.edit.rev()
+    for _ in 0..2100u64 { b.edit.insert("x") }
+    assert b.edit.since(before) is .None
+    agree_with_buffer(mut kept, b, disk)
+    b.set_text(disk)
+    agree_with_buffer(mut kept, b, disk)
+}
+
+test "draft parts keep a large paste without copying it again on every edit" {
+    let disk = "one\r\ntwo\r\nthree\r\n"
+    let kept = Edits {}
+    kept.opened("test", disk)
+    let b = Buffer.new(53, "test", disk, .None, false)
+    b.edit.set_caret(4)
+    b.edit.insert("😀e\u{301}  line.\n".repeat(160000))
+    agree_with_buffer(mut kept, b, disk)
+    for spot in [b.edit.caret().focus, 4, b.edit.text.len() / 2, 0, b.edit.text.len() - 3] {
+        b.edit.set_caret(b.edit.text.floor(spot))
+        b.edit.insert("語")
+        let before = std.perf.heap_bytes()
+        kept.typed(b)
+        let allocated = std.perf.heap_bytes() - before
+        assert allocated < 96 * 1024
+        agree_with_buffer(mut kept, b, disk)
+    }
+    let from = b.edit.text.floor(16800)
+    let to = b.edit.text.floor(88000)
+    b.edit.select(from, to)
+    b.edit.insert("🐥\n".repeat(200))
+    b.edit.set_caret(1)
+    b.edit.insert("z")
+    agree_with_buffer(mut kept, b, disk)
+    for _ in 0..8 {
+        assert b.edit.undo()
+        agree_with_buffer(mut kept, b, disk)
+    }
+    assert !kept.is_unsaved("test")
+    for _ in 0..8 {
+        assert b.edit.redo()
+        agree_with_buffer(mut kept, b, disk)
+    }
+}
+
+test "draft parts translate untouched paste blocks through distant and overlapping edits" {
+    let disk = "x\r\nhello\r\n".repeat(2200)
+    let kept = Edits {}
+    kept.opened("test", disk)
+    let b = Buffer.new(54, "test", disk, .None, false)
+    let rng = std.rand.seeded(48291)
+    let bits = ["x", "é", "漢字\nw", "", "ab\r\n", "🦎"]
+    for i in 0u64..75 {
+        if i % 15 == 0 {
+            b.edit.set_caret(b.edit.text.floor(b.edit.text.len() / 2))
+            b.edit.insert("😀e\u{301}  line.\n".repeat(3300))
+            agree_with_buffer(mut kept, b, disk)
+        }
+        for _ in 0..(1 + rng.below(5)) {
+            let at = b.edit.text.floor(rng.below(b.edit.text.len() + 1))
+            let to = b.edit.text.floor(std.num.min(at + rng.below(340), b.edit.text.len()))
+            b.edit.select(at, to)
+            b.edit.insert(bits[rng.below(bits.len())])
+            if rng.below(6) == 0 { let _ = b.edit.undo() }
+        }
+        agree_with_buffer(mut kept, b, disk)
+    }
+}
+
+test "cancelling changes at different offsets clear the draft of repeated text" {
+    let repeated: [str; 4] = ["aa", "😀😀😀", "😀\r\n😀\r\n", "aabb"]
+    for disk in repeated {
+        let b = Buffer.new(1, "test", disk, .None, false)
+        let kept = Edits {}
+        kept.opened("test", disk)
+        let bytes = if disk == "aa" || disk == "aabb" { "a" } else if b.crlf { "😀\n" } else { "😀" }
+        let end = if disk == "aabb" { 2u64 } else { b.edit.text.len() }
+        b.edit.select(end, end)
+        b.edit.insert(bytes)
+        agree_with_buffer(mut kept, b, disk)
+        b.edit.select(0, bytes.len)
+        b.edit.insert("")
+        assert b.text() == disk
+        agree_with_buffer(mut kept, b, disk)
+        assert b.edit.undo()
+        agree_with_buffer(mut kept, b, disk)
+        assert b.edit.redo()
+        agree_with_buffer(mut kept, b, disk)
+    }
+}
+
+test "draft parts copy unchanged CRLF spans across distant edits, raw CR and removed separators" {
+    let line = "👩‍🔬\r\r\n"
+    let plain = "👩‍🔬\r\n"
+    let disk = line.repeat(29000)
+    let b = Buffer.new(77, "rows", disk, .None, false)
+    let kept = Edits {}
+    kept.opened("rows", disk)
+    assert b.crlf
+    b.edit.change([
+        editor.Change { from: 0, to: plain.len, with: "a\r" }
+        editor.Change { from: plain.len * 200 - 1, to: plain.len * 210, with: "🌊" }
+        editor.Change { from: plain.len * 27000, to: plain.len * 27000, with: "\nλ" }
+    ], .None)
+    agree_with_buffer(mut kept, b, disk)
+    assert kept.drafts()[0].text == "a\r${line.repeat(198)}👩‍🔬\r🌊${line.repeat(26790)}\r\nλ${line.repeat(2000)}"
+    b.edit.select(b.edit.text.len() - 1, b.edit.text.len())
+    b.edit.insert("")
+    agree_with_buffer(mut kept, b, disk)
+    assert kept.drafts()[0].text.ends_with("👩‍🔬\r")
+    assert b.edit.undo()
+    agree_with_buffer(mut kept, b, disk)
+    assert b.edit.undo()
+    agree_with_buffer(mut kept, b, disk)
+    assert kept.drafts().is_empty()
+}
+
+test "draft parts cannot substitute mixed disk endings for a normalized span" {
+    let disk = "one\ntwo\r\nlast\n"
+    let b = Buffer.new(78, "mixed", "one\r\ntwo\r\nlast\r\n", .None, false)
+    let kept = Edits {}
+    kept.opened("mixed", disk)
+    b.edit.set_caret(3)
+    b.edit.insert("🍋")
+    agree_with_buffer(mut kept, b, disk)
+    assert kept.drafts()[0].text == "one🍋\r\ntwo\r\nlast\r\n"
+}

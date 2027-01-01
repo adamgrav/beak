@@ -1,0 +1,128 @@
+namespace highlights.tests
+
+/// The main name of the language that is called `name`.
+fn called(name: str) -> str { if highlights.Lang.from_name(name) is .Some(l) { l.name().clone() } else { "none" } }
+
+fn of_path(path: str) -> str { if highlights.Lang.for_path(path) is .Some(l) { l.name().clone() } else { "none" } }
+
+fn kind(token: str) -> highlights.Kind {
+    if highlights.Token.from_name(token) is .Some(t) { t.kind() } else { .Inserted }
+}
+
+fn names(lang: str, text: str) -> str {
+    let h = highlights.Highlighter.new()
+    let out = ""
+    for s in h.highlight(highlights.Lang.from_tag(lang), text) { out.push("${text[s.from()..s.to()]}:${s.token.name()} ") }
+    out
+}
+
+test "names and aliases" {
+    assert called("rs") == "rust"
+    assert called("TypeScript") == "typescript"
+    assert called("c++") == "cpp"
+    assert highlights.Lang.from_name("blood") is .None
+    assert highlights.Lang.from_name("") is .None
+    assert highlights.Lang.from_name("a name that is longer than any") is .None
+    assert highlights.Lang.from_tag(" Rust\t").name() == "rust"
+    assert highlights.Lang.from_tag("blood") == highlights.AUTO
+    assert highlights.Lang.from_tag("stdout") == highlights.PLAIN
+    assert highlights.Lang.from_tag("") == highlights.PLAIN
+    assert highlights.Lang.all().len() == 186
+    for n in highlights.Lang.names() { assert highlights.Lang.from_name(n.0) == Option.Some(n.1) }
+}
+
+test "a language whose lexer may hang is plain" {
+    for name in ["asciidoc", "imba", "marko", "rst"] {
+        assert highlights.Lang.from_name(name) is .None
+        assert highlights.Lang.from_tag(name) == highlights.PLAIN
+    }
+    // Not even inside of another.
+    let h = highlights.Highlighter.new()
+    let _ = h.highlight(highlights.Lang.from_tag("markdown"), "```rst\n\x0b\n\x0c x\n```\n")
+    assert h.size() > 0
+}
+
+test "tokens have the kind of their name or of what it's a part of" {
+    assert highlights.Token.count() == 75
+    assert kind("keyword.control") == .Keyword
+    assert kind("keyword.operator") == .Operator
+    assert kind("string.escape") == .Number
+    assert kind("text.literal") == .Text
+    assert kind("text.jsx") == .Plain
+    assert kind("title") == .Heading
+    assert kind("emphasis.strong.italic") == .Plain
+    assert kind("tag.component.jsx") == .Type
+    assert highlights.Token.from_name("nothing") is .None
+    assert highlights.NONE.kind() == .Plain
+}
+
+test "a piece of code in one go" {
+    assert names("kotlin", "val x = 1") == "val :keyword.declaration x :variable = :operator 1:number "
+    assert names("text", "val x = 1") == ""
+    assert names("rust", "") == ""
+}
+
+test "places are in bytes, whatever the text" {
+    assert names("js", "'é🎉' + 1\r\n// 日本\n2") == "'é🎉' :string + :operator 1:number // 日本:comment 2:number "
+}
+
+test "one highlighter for many texts gives its memory back after a long one" {
+    let h = highlights.Highlighter.new()
+    let rust = highlights.Lang.from_tag("rust")
+    assert h.size() == 0
+    let short = h.highlight(rust, "let a = 1;")
+    let usual = h.size()
+    assert usual > 0 && usual < 1024 * 1024
+    let long = h.highlight(rust, std.text.repeat("let a = 1;\n", 200_000))
+    assert long.len() == 200_000 * short.len()
+    assert h.size() == 0
+    assert h.highlight(rust, "let a = 1;") == short
+}
+
+test "only so much of a text is coloured at once" {
+    let line = "0123456789 abcde\n"
+    let text = std.text.repeat(line, 10_000)
+    let part = highlights.coloured_part(text)
+    assert part.len() <= 128 * 1024 && part.len() > 128 * 1024 - 2 * line.len()
+    assert !part.ends_with("\n") && text.byte(part.len()) == '\n'
+    assert highlights.coloured_part("short") == "short"
+    assert highlights.coloured_part(std.text.repeat("é", 100_000)) == ""
+}
+
+test "files by name" {
+    assert of_path("a/b/main.rs") == "rust"
+    assert of_path("Makefile") == "make"
+    assert highlights.Lang.for_path("dir\\sub\\App.COMPONENT.TS") == highlights.Lang.from_name("angular-ts")
+    assert of_path("src/main.🔥") == "python"
+    assert highlights.Lang.for_path("a.blood") == Option.Some(highlights.AUTO)
+    for none in ["LICENSE", "LICENSE.MIT", ".gitignore", ".env.production", "dir/", "", "a.txt", "a.123", "a.rs~", "é", "日本.txt"] {
+        assert highlights.Lang.for_path(none) is .None
+    }
+}
+
+test "files by name, then by what runs them" {
+    for f in [
+        ("a/justfile", "just"), ("Cargo.lock", "toml"), (".envrc", "bash"), (".env.local", "dotenv"),
+        (".gitignore", "codeowners"), ("README.md", "markdown"), ("src/a.rs", "rust"), ("Dockerfile.dev", "docker"),
+        ("a.ipynb", "json"),
+    ] { assert highlights.Lang.of_file(f.0, "") == highlights.Lang.from_name(f.1) }
+    assert highlights.Lang.of_file("LICENSE", "text") is .None
+    for f in [
+        ("#!/bin/sh\n", "bash"), ("#!/usr/bin/env -S python3.12 -u\n", "python"),
+        ("#!/usr/bin/env FOO=1 node\n", "javascript"),
+    ] { assert highlights.Lang.of_file("run", f.0) == highlights.Lang.from_name(f.1) }
+    assert highlights.Lang.of_file("run", "#!/usr/bin/env\n") is .None
+    assert highlights.Lang.of_file("run", "# node") is .None
+    // A guess gives way to what the file says.
+    assert highlights.Lang.of_file("run.zzz", "#!/bin/sh\n") == highlights.Lang.from_name("bash")
+    assert highlights.Lang.of_file("run.zzz", "") == Option.Some(highlights.AUTO)
+}
+
+test "every language that a name leads to is there" {
+    for f in highlights.NAMED { assert highlights.Lang.from_name(f.1) is .Some(_) }
+    for f in highlights.ENDED { assert highlights.Lang.from_name(f.1) is .Some(_) }
+    for f in highlights.PROGRAMS { assert highlights.Lang.from_name(f.1) is .Some(_) }
+    // They're looked up by halves, so they must be in order.
+    for i in 1..highlights.ENDINGS.len() { assert highlights.compare(highlights.ENDINGS[i - 1].0, highlights.ENDINGS[i].0) < 0 }
+    for i in 1..highlights.ALIASES.len() { assert highlights.compare(highlights.ALIASES[i - 1].0, highlights.ALIASES[i].0) < 0 }
+}

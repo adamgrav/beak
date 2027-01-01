@@ -1,0 +1,128 @@
+/// What a diff is: hunks of changes with some lines around them.
+///
+/// Lines are counted from 0 here. What people see counts from 1; `LineRef` does as well.
+namespace diffs
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Side { Old, New }
+
+pub fn Side.other(s: Side) -> Side { if s == .Old { .New } else { .Old } }
+
+/// What happened to a file.
+@derive(Copy, Eq, Show)
+pub enum Status { Modified, Added, Deleted, Renamed }
+
+/// A line of one side of a file, counted from 1.
+@derive(Copy, Eq, Show, Hash)
+pub struct LineRef { pub side: Side, pub line: u32 }
+
+/// A run of unchanged lines, or of removed lines and the added ones in their place.
+///
+/// In a run of changes, removed line `k` sits beside added line `k` for as long as there are both.
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub old: u32
+    pub old_n: u32
+    pub new: u32
+    pub new_n: u32
+    pub changed: bool
+    /// Where the words changed in its pairs start in `FileDiff.words`.
+    priv words: u32
+}
+
+/// How many pairs of lines a run of changes has.
+@inline
+pub fn Chunk.pairs(c: Chunk) -> u32 { if !c.changed { 0 } else { std.num.min(c.old_n, c.new_n) } }
+
+/// The part of a line, in bytes, from its first changed word to its last. Empty if there is none.
+@derive(Copy, Eq, Show)
+pub struct Words { pub from: u16, pub to: u16 }
+
+@derive(Copy, Eq, Show)
+priv struct Pair { old: Words, new: Words }
+
+/// Changes that are close together, with the unchanged lines around them.
+@derive(Copy, Eq, Show)
+pub struct Hunk {
+    pub old: u32
+    pub old_n: u32
+    pub new: u32
+    pub new_n: u32
+    /// Its chunks in `FileDiff.chunks`.
+    pub from: u32
+    pub to: u32
+}
+
+/// One file's changes.
+pub struct FileDiff {
+    /// `None` if the file is new.
+    pub old_path: Option<str>
+    /// `None` if the file is gone.
+    pub new_path: Option<str>
+    pub status: Status
+    /// It has bytes that aren't text, so there are no lines to show.
+    pub binary: bool
+    pub old: Text
+    pub new: Text
+    pub hunks: Vec<Hunk>
+    pub chunks: Vec<Chunk>
+    pub additions: u32
+    pub deletions: u32
+    /// The columns of the widest line in its hunks, or a little more.
+    pub widest: u32
+    priv words: Vec<Pair>
+}
+
+pub fn FileDiff.text(f: FileDiff, side: Side) -> view Text from { f } { if side == .Old { f.old } else { f.new } }
+
+/// The path to show: the new one, or the old one of a file that is gone.
+pub fn FileDiff.path(f: FileDiff) -> view str from { f } {
+    if f.new_path is .Some(p) { return p }
+    if f.old_path is .Some(p) { return p }
+    ""
+}
+
+/// The only side that has anything: an added file has no old one and a deleted file no new one.
+/// Changes that fill an empty file or empty a full one count too, unless the file moved.
+pub fn FileDiff.sole_side(f: FileDiff) -> Option<Side> {
+    match f.status {
+        .Added => .Some(.New)
+        .Deleted => .Some(.Old)
+        .Renamed => .None
+        .Modified => {
+            if f.old.text.len == 0 && f.new.text.len > 0 { .Some(.New) }
+            else if f.new.text.len == 0 && f.old.text.len > 0 { .Some(.Old) }
+            else { .None }
+        }
+    }
+}
+
+/// The largest number that a line of either side has.
+pub fn FileDiff.last_line(f: FileDiff) -> u32 { std.num.max(f.old.len(), f.new.len()) }
+
+/// The line `at` points to, without its break.
+pub fn FileDiff.line(f: FileDiff, at: LineRef) -> Option<view str> from { f } {
+    let text = f.text(at.side)
+    if at.line == 0 || at.line > text.len() { return .None }
+    .Some(text.line(at.line - 1))
+}
+
+/// The words of line `k` of the `side` of a run of changes that differ from its partner.
+pub fn FileDiff.changed_words(f: FileDiff, c: Chunk, side: Side, k: u32) -> Option<Words> {
+    if k >= c.pairs() { return .None }
+    let pair = f.words[(c.words + k).to_u64()]
+    let w = if side == .Old { pair.old } else { pair.new }
+    if w.to > w.from { .Some(w) } else { .None }
+}
+
+/// Whether line `n` of `side`, counted from 0, is the file's last and has no line break.
+pub fn FileDiff.lacks_break(f: FileDiff, side: Side, n: u32) -> bool {
+    let text = f.text(side)
+    n + 1 == text.len() && text.ends_open()
+}
+
+/// The memory it holds, in bytes, not counting itself.
+pub fn FileDiff.heap_bytes(f: FileDiff) -> u64 {
+    let texts = f.old.text.len + f.new.text.len + 4 * (f.old.starts.cap() + f.new.starts.cap())
+    texts + f.hunks.cap() * 24 + f.chunks.cap() * 24 + f.words.cap() * 8
+}

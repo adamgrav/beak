@@ -1,0 +1,76 @@
+/// The contents of files in Git's store.
+namespace repo
+
+/// By name: `HEAD:path`, or `:path` for what is staged.
+struct Blobs {
+    out: Vec<u8>
+    /// Where each is in `out`.
+    places: std.Map<str, (u64, u64)>
+}
+
+/// The contents called `name`, or nothing.
+pub fn Blobs.get(b: Blobs, of: Option<str>) -> [u8] {
+    let .Some(name) = of else { return b.out.view_range(0, 0) }
+    let (from, to) = b.places.get_cloned(name) ?? (0, 0)
+    b.out.view_range(from, to)
+}
+
+/// Reads them all through one Git process. Those that don't exist read as empty.
+pub fn Blobs.read(root: str, move names: Vec<str>) -> Blobs needs { std.sys.Process, Shell } fails { Fault } {
+    if names.is_empty() { return Blobs { out: Vec.new(), places: std.Map.new() } }
+    let capacity: u64 = names.len()
+    for name in names { capacity += name.len }
+    let request: Vec<u8> = Vec.with_capacity(capacity)
+    for name in names {
+        request.push_str(name)
+        request.push(0)
+    }
+    let out = answer(reading(root, ["cat-file", "--batch", "-z"]), request.view_of())?
+    parse_captured(names, out)?
+}
+
+/// Reads what Git wrote for `names`, keeping the blobs in `out` without copying them.
+priv fn parse_captured(move names: Vec<str>, move out: Vec<u8>) -> Blobs fails { Fault } {
+    let places: std.Map<str, (u64, u64)> = std.Map.new()
+    let bytes = out.view_of()
+    let at: u64 = 0
+    let missing_tail = " missing\n"
+    for name in move names {
+        // What is missing is answered by its name, which may hold a line break.
+        let rest = bytes[at..]
+        if rest.starts_with(name) && rest[name.len..].starts_with(missing_tail) {
+            at += name.len + missing_tail.len
+            continue
+        }
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        if end == bytes.len { fail Fault.new("Git answered with an unfinished header") }
+        let header = std.text.from_utf8_lossy(bytes[at..end])
+        at = end + 1
+        let words = std.text.split_views(header, " ")
+        if !header_of(words) { fail Fault { text: "Git answered $header" } }
+        let size = std.text.parse_u64(words[2]) ?? fail Fault { text: "Git answered $header" }
+        if size >= bytes.len - at { fail Fault { text: "Git answered $header" } }
+        if bytes[at + size] != '\n' { fail Fault { text: "Git answered $header" } }
+        if words[1] == "blob" {
+            places.insert(move name, (at, at + size))
+        }
+        at += size + 1
+    }
+    if at != bytes.len { fail Fault.new("Git answered with more output than asked") }
+    Blobs { out: out, places: places }
+}
+
+/// Whether `words` is an object id, kind and size from Git.
+priv fn header_of(words: Vec<view str>) -> bool {
+    if words.len() != 3 { return false }
+    let id = words[0]
+    if id.len != 40 && id.len != 64 { return false }
+    let i: u64 = 0
+    while i < id.len {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+        i += 1
+    }
+    let kind = words[1]
+    kind == "blob" || kind == "tree" || kind == "commit" || kind == "tag"
+}

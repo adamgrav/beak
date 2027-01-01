@@ -1,0 +1,151 @@
+namespace repo
+
+test "modify delete conflicts expose only the surviving side's text" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("conflict-missing")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put("$dir/ours_edit", "base\n")?
+        put("$dir/theirs_edit", "base\n")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "base"])?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        std.sys.Fs.remove("$dir/ours_edit")?
+        put("$dir/theirs_edit", "theirs\n")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "side"])?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        put("$dir/ours_edit", "ours\n")?
+        std.sys.Fs.remove("$dir/theirs_edit")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "ours"])?
+        assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 2
+        let ours = changes[0]
+        assert ours.path == "ours_edit" && ours.status is .Conflicted
+        assert !ours.staged && ours.old_path is .None
+        assert ours.sides == .Some((true, false))
+        assert ours.old == "ours\n" && ours.new == "ours\n"
+        assert !ours.binary && ours.locked is .None && ours.unread is .None
+        let theirs = changes[1]
+        assert theirs.path == "theirs_edit" && theirs.status is .Conflicted
+        assert !theirs.staged && theirs.old_path is .None
+        assert theirs.sides == .Some((false, true))
+        assert theirs.old == "" && theirs.new == "theirs\n"
+        assert !theirs.binary && theirs.locked is .None && theirs.unread is .None
+    }
+}
+
+test "binary modify delete conflicts keep one side and stay unshown" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("conflict-binary-missing")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put_bytes("$dir/gone.bin", [0xff, 0, 0])?
+        put_bytes("$dir/kept.bin", [0xff, 0, 0])?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "base"])?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        put_bytes("$dir/gone.bin", [0xff, 0, 1])?
+        std.sys.Fs.remove("$dir/kept.bin")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "side"])?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        std.sys.Fs.remove("$dir/gone.bin")?
+        put_bytes("$dir/kept.bin", [0xff, 0, 2])?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "ours"])?
+        assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 2
+        let gone = changes[0]
+        assert gone.path == "gone.bin" && gone.status is .Conflicted
+        assert gone.sides == .Some((false, true))
+        assert gone.binary && gone.old.is_empty() && gone.new.is_empty()
+        assert gone.locked == .Some("it is not UTF-8 text") && gone.unread is .None
+        assert gone.print != 0
+        let kept = changes[1]
+        assert kept.path == "kept.bin" && kept.status is .Conflicted
+        assert kept.sides == .Some((true, false))
+        assert kept.binary && kept.old.is_empty() && kept.new.is_empty()
+        assert kept.locked == .Some("it is not UTF-8 text") && kept.unread is .None
+        assert kept.print != 0
+    }
+}
+
+test "unread one sided conflict keeps sides and healthy siblings" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("conflict-unread-one")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put("$dir/bad", "base\n")?
+        put("$dir/fine", "base\n")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "base"])?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        std.sys.Fs.remove("$dir/bad")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "side"])?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        put("$dir/bad", "ours\n")?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "ours"])?
+        assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+        put("$dir/fine", "fine changed\n")?
+        set_mode("$dir/bad", "000")?
+
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 2
+        let bad = changes[0]
+        assert bad.path == "bad" && bad.status is .Conflicted
+        assert bad.sides == .Some((true, false))
+        assert bad.binary && bad.old.is_empty() && bad.new.is_empty()
+        assert bad.print == 0
+        assert bad.locked == .Some("it can’t be read")
+        assert bad.unread == .Some("it can’t be read")
+        let fine = changes[1]
+        assert fine.path == "fine" && fine.status is .Modified
+        assert fine.sides is .None
+        assert fine.old == "base\n" && fine.new == "fine changed\n"
+        assert !fine.binary && fine.locked is .None && fine.unread is .None
+        set_mode("$dir/bad", "600")?
+    }
+}
+
+test "binary conflict on both sides keeps raw pictures and sides" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("conflict-binary-both")?
+        defer remove_folder(dir)
+        new_repo(dir)?
+        put_bytes("$dir/photo.png", [0xff, 0, 0])?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "base"])?
+        git_run(dir, ["checkout", "-qb", "side"])?
+        put_bytes("$dir/photo.png", [0xff, 0, 1])?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "side"])?
+        git_run(dir, ["checkout", "-q", "trunk"])?
+        put_bytes("$dir/photo.png", [0xff, 0, 2])?
+        git_run(dir, ["add", "-A"])?
+        git_run(dir, ["commit", "-qm", "ours"])?
+        assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+
+        let changes = snapshot(dir, .Stages)?.changes
+        assert changes.len() == 1
+        let c = changes[0]
+        assert c.path == "photo.png" && c.status is .Conflicted
+        assert c.sides == .Some((true, true))
+        assert c.binary && c.old.is_empty() && c.new.is_empty()
+        assert c.old_picture == .Some([0xff, 0, 2])
+        assert c.new_picture == .Some([0xff, 0, 2])
+        assert c.locked == .Some("it is not UTF-8 text") && c.unread is .None
+        assert c.print != 0
+    }
+}

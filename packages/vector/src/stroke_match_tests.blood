@@ -1,0 +1,114 @@
+namespace vector.tests
+
+priv fn near_area(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+/// All coverage of a picture together, in pixels.
+priv fn picture_area(p: vector.Picture) -> f64 {
+    let sum: u64 = 0
+    for y in 0..p.h {
+        for x in 0..p.w { sum += (p.at(x, y) & 255).to_u64() }
+    }
+    sum.to_f64() / 255.0
+}
+
+test "svg caps fill their ends by their style" {
+    provide { vector.CoreText } {
+        let path = "M2 3L4 3"
+        let butt = drawn(6, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linecap=\"butt\"/>")
+        let square = drawn(6, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linecap=\"square\"/>")
+        let round = drawn(6, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linecap=\"round\"/>")
+        assert near_area(picture_area(butt), 4.0, 0.02)
+        assert near_area(picture_area(square), 8.0, 0.02)
+        assert near_area(picture_area(round), 4.0 + std.f64.PI, 0.03)
+    }
+}
+
+test "svg joins fill the outside corner and respect the miter limit" {
+    provide { vector.CoreText } {
+        let path = "M2 10L2 2L10 2"
+        let arms = 2.0 * 16.0 - 1.0
+        let miter = drawn(12, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linejoin=\"miter\"/>")
+        let bevel = drawn(12, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linejoin=\"bevel\"/>")
+        let round = drawn(12, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linejoin=\"round\"/>")
+        assert near_area(picture_area(miter), arms + 1.0, 0.03)
+        assert near_area(picture_area(bevel), arms + 0.5, 0.03)
+        assert near_area(picture_area(round), arms + std.f64.PI / 4.0, 0.04)
+        let short = drawn(12, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linejoin=\"miter\" stroke-miterlimit=\"1.41\"/>")
+        let long = drawn(12, "<path d=\"$path\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linejoin=\"miter\" stroke-miterlimit=\"1.42\"/>")
+        assert near_area(picture_area(short), arms + 0.5, 0.03)
+        assert near_area(picture_area(long), arms + 1.0, 0.03)
+    }
+}
+
+test "svg omitted dasharray draws the whole line" {
+    provide { vector.CoreText } {
+        let plain = drawn(10, "<path d=\"M2 5H8\" fill=\"none\" stroke=\"red\" stroke-width=\"2\"/>")
+        let none = drawn(10, "<path d=\"M2 5H8\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-dasharray=\"none\"/>")
+        assert near_area(picture_area(plain), 12.0, 0.02)
+        assert near_area(picture_area(none), 12.0, 0.02)
+    }
+}
+
+test "svg odd dasharrays repeat with gaps" {
+    provide { vector.CoreText } {
+        let one = drawn(10, "<path d=\"M0 0.5H10\" fill=\"none\" stroke=\"red\" stroke-width=\"1\" stroke-dasharray=\"3\"/>")
+        let one_want = [255u32, 255, 255, 0, 0, 0, 255, 255, 255, 0]
+        for x in 0..10u64 { assert (one.at(x.to_u32(), 0) & 255) == one_want[x] }
+        let three = drawn(10, "<path d=\"M0 0.5H10\" fill=\"none\" stroke=\"red\" stroke-width=\"1\" stroke-dasharray=\"1 1 2\"/>")
+        let three_want = [255u32, 0, 255, 255, 0, 255, 0, 0, 255, 0]
+        for x in 0..10u64 { assert (three.at(x.to_u32(), 0) & 255) == three_want[x] }
+    }
+}
+
+test "svg a zero-length leading segment matches a clean capped line" {
+    provide { vector.CoreText } {
+        for cap in ["butt", "round", "square"] {
+            let repeated = drawn(10, "<path d=\"M2 5L2 5L8 5\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linecap=\"$cap\"/>")
+            let clean = drawn(10, "<path d=\"M2 5L8 5\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linecap=\"$cap\"/>")
+            for y in 0..repeated.h {
+                for x in 0..repeated.w { assert repeated.at(x, y) == clean.at(x, y) }
+            }
+        }
+    }
+}
+
+test "svg zero-length paths keep their caps only without dashes" {
+    provide { vector.CoreText } {
+        for cap in ["round", "square"] {
+            let dot = drawn(10, "<path d=\"M5.5 5.5L5.5 5.5\" fill=\"none\" stroke=\"red\" stroke-width=\"4\" stroke-linecap=\"$cap\"/>")
+            let dashed = drawn(10, "<path d=\"M5.5 5.5L5.5 5.5\" fill=\"none\" stroke=\"red\" stroke-width=\"4\" stroke-linecap=\"$cap\" stroke-dasharray=\"2 2\"/>")
+            assert dot.at(5, 5) == 0xff0000ff
+            assert dashed.at(5, 5) == 0
+        }
+    }
+}
+
+test "svg a zero-length dash at the start still draws its cap" {
+    provide { vector.CoreText } {
+        let p = drawn(10, "<path d=\"M0.5 2.5H8.5\" fill=\"none\" stroke=\"red\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-dasharray=\"0 4\"/>")
+        assert p.at(0, 2) == 0xff0000ff
+        assert p.at(4, 2) == 0xff0000ff
+        assert p.at(2, 2) == 0
+        assert p.at(8, 2) == 0
+    }
+}
+
+test "a non-finite position does not move a shape to the origin" {
+    provide { vector.CoreText } {
+        let p = drawn(16, r##"<rect x="NaN" width="12" height="12"/>
+            <circle cy="-inf" r="13"/><ellipse cx="infinity" rx="14" ry="14"/>
+            <line x1="+NaN" x2="10" y2="10" stroke="red" stroke-width="4"/>
+            <rect x="11" y="10" width="3" height="5" fill="lime"/>"##)
+        assert p.at(2, 2) == 0
+        assert p.at(12, 12) == 0x00ff00ff
+    }
+}
+
+test "stroke cap and join keywords ignore case" {
+    provide { vector.CoreText } {
+        let shape = "d=\"M4 13 L8 4 L12 13\" fill=\"none\" stroke=\"blue\" stroke-width=\"5\""
+        let a = drawn(16, "<path $shape stroke-linecap=\"round\" stroke-linejoin=\"bevel\"/>")
+        let b = drawn(16, "<path $shape stroke-linecap=\"ROUND\" stroke-linejoin=\"Bevel\"/>")
+        for i in 0..a.pixels.len() { assert a.pixels[i] == b.pixels[i] }
+    }
+}

@@ -18,7 +18,7 @@ rehearse) rehearse=1 ;;
     ;;
 esac
 profile=${NOTARY_PROFILE:-apple-notary}
-version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw target/Beak.app/Contents/Info.plist)
+version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "target/Beak.app/Contents/Info.plist")
 commit=$(git rev-parse --short=12 HEAD)
 if [ -z "$rehearse" ] && [ -n "$(git status --porcelain)" ]; then
     echo "Commit everything first, for the release to be of a commit" >&2
@@ -85,14 +85,14 @@ if [ -e "$out" ] && [ -z "$rehearse" ]; then
     exit 1
 fi
 mkdir -p "$work"
-app=$work/Beak.app
+app="$work/Beak.app"
 zip=Beak-$version.zip
 image=Beak-$version.dmg
 
 if [ ! -e "$work/signed" ]; then
     rm -rf "$app"
-    /usr/bin/ditto target/Beak.app "$app"
-    sign --options runtime --entitlements crates/beak/bundle/entitlements.plist "$app"
+    /usr/bin/ditto "target/Beak.app" "$app"
+    sign --options runtime --entitlements packages/beak/bundle/entitlements.plist "$app"
     /usr/bin/codesign --verify --deep --strict "$app"
     /usr/bin/ditto -c -k --keepParent "$app" "$work/app.zip"
     touch "$work/signed"
@@ -110,7 +110,7 @@ rm -rf "$work/out" "$work/check"
 mkdir -p "$work/out" "$work/check/mount"
 /usr/bin/ditto -c -k --keepParent "$app" "$work/out/$zip"
 cp "$work/$image" "$work/out/"
-cargo run --quiet --locked -p update-sign -- sign "$work/out"
+blood run update_sign.main --release -- sign "$work/out"
 (cd "$work/out" && /usr/bin/shasum -a 256 "$image" "$zip" latest.json >SHA256SUMS)
 
 # As they arrive at someone else's.
@@ -137,7 +137,7 @@ mv "$work/out" "$out"
 [ -n "$rehearse" ] || mv "$work/out.commit" "$out.commit"
 echo "Made $out"
 
-# macOS would offer the copies of the app in there under Open With.
+# Keep duplicate release bundles out of Finder’s Open With list.
 /usr/bin/hdiutil detach "$work/check/mount" -quiet
 trap - EXIT
 rm -rf "$work"

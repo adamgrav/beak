@@ -1,0 +1,132 @@
+/// The find bar's place over read-only and conflicted files, at splits, in pages and in tiny panes.
+namespace beak
+
+/// A window whose main area is `wide` points, with its sidebar closed.
+priv fn locked_find_window(wide: f32) -> Window {
+    Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo" }, w: wide + RAIL_W, h: 900.0, sidebar_open: false }
+}
+
+priv fn locked_find_conflict(id: u64, path: str, locked: Option<str>) -> Buffer {
+    let b = Buffer.new(id, path, "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\nend\n", locked, false)
+    b.fit_conflicts(true)
+    b
+}
+
+test "find top clears the read-only note and the conflict bar" {
+    let ordinary = locked_find_window(800.0)
+    ordinary.pane.open.push(Buffer.new(1, "a.txt", "one\n", .None, false))
+    assert ordinary.find_layout().top == TABS_H + 8.0
+
+    let locked = locked_find_window(800.0)
+    locked.pane.open.push(Buffer.new(2, "a.txt", "one\n", .Some("it is a part of Beak"), false))
+    assert locked.find_layout().top == TABS_H + NOTE_H + 8.0
+
+    let conflict = locked_find_window(800.0)
+    conflict.pane.open.push(locked_find_conflict(3, "a.txt", .None))
+    assert conflict.find_layout().top == TABS_H + CONFLICT_H + 8.0
+
+    // A locked conflict file has no resolution bar, only the read-only note.
+    let both = locked_find_window(800.0)
+    both.pane.open.push(locked_find_conflict(4, "a.txt", .Some("it is a part of Beak")))
+    assert both.find_layout().top == TABS_H + NOTE_H + 8.0
+
+    // A picture has no note above it.
+    let picture = locked_find_window(800.0)
+    picture.pane.open.push(Buffer.new(5, "a.png", "", .Some("it is a picture"), false))
+    assert picture.find_layout().top == TABS_H + 8.0
+}
+
+test "find top follows only the pane in use across a split" {
+    let left = locked_find_window(1000.0)
+    left.share = 0.5
+    left.pane.open.push(Buffer.new(1, "a.txt", "one\n", .Some("it is a part of Beak"), false))
+    left.beside.push(Pane { id: 2 })
+    left.beside[0].open.push(Buffer.new(2, "b.txt", "two\n", .None, false))
+    assert left.find_layout().top == TABS_H + NOTE_H + 8.0
+
+    let right = locked_find_window(1000.0)
+    right.share = 0.5
+    right.right = true
+    right.pane.open.push(Buffer.new(3, "c.txt", "three\n", .None, false))
+    right.beside.push(Pane { id: 4 })
+    right.beside[0].open.push(locked_find_conflict(4, "d.txt", .None))
+    let layout = right.find_layout()
+    assert layout.top == TABS_H + 8.0
+    assert layout.left == 509.0 && layout.right == 20.0 && layout.width == 471.0
+
+    // The side in use is the one with the conflict bar.
+    let conflict = locked_find_window(1000.0)
+    conflict.share = 0.5
+    conflict.pane.open.push(locked_find_conflict(5, "e.txt", .None))
+    conflict.beside.push(Pane { id: 6 })
+    conflict.beside[0].open.push(Buffer.new(6, "f.txt", "six\n", .None, false))
+    assert conflict.find_layout().top == TABS_H + CONFLICT_H + 8.0
+}
+
+test "find placement holds for markdown source and previews with split and terminal" {
+    let source = locked_find_window(600.0)
+    source.outline = true
+    let b = Buffer.new(1, "notes.md", "# Heading\n", .None, false)
+    b.shown = .Source
+    source.pane.open.push(move b)
+    let layout = source.find_layout()
+    assert layout.top == TABS_H + 8.0 && layout.width == 352.0
+    assert layout.left == 8.0 && layout.right == 240.0
+
+    let preview = locked_find_window(600.0)
+    preview.outline = true
+    preview.pane.open.push(Buffer.new(2, "notes.md", "# Heading\n", .None, false))
+    let layout = preview.find_layout()
+    assert layout.top == TABS_H + 8.0 && layout.width == 352.0
+    assert layout.left == 8.0 && layout.right == 240.0
+
+    let locked = locked_find_window(600.0)
+    locked.outline = true
+    locked.pane.open.push(Buffer.new(3, "notes.md", "# Heading\n", .Some("it is a part of Beak"), false))
+    let layout = locked.find_layout()
+    assert layout.top == TABS_H + NOTE_H + 8.0 && layout.width == 352.0
+
+    let split = locked_find_window(1240.0)
+    split.share = 0.5
+    split.right = true
+    split.outline = true
+    split.pane.open.push(Buffer.new(4, "notes.md", "# Heading\n", .None, false))
+    split.beside.push(Pane { id: 5 })
+    split.beside[0].open.push(Buffer.new(5, "other.md", "# Other\n", .None, false))
+    let layout = split.find_layout()
+    assert layout.top == TABS_H + 8.0 && layout.width == 371.0
+    assert layout.left == 629.0 && layout.right == 240.0
+
+    let with_terminal = locked_find_window(800.0)
+    with_terminal.terminals.open = true
+    with_terminal.outline = true
+    with_terminal.pane.open.push(Buffer.new(6, "notes.md", "# Heading\n", .Some("it is a part of Beak"), false))
+    let layout = with_terminal.find_layout()
+    assert layout.top == TABS_H + NOTE_H + 8.0
+    // A terminal takes height. The outline at the right still takes the same width.
+    assert layout.left == 8.0 && layout.right == 240.0 && layout.width == 480.0
+}
+
+test "find insets stay inside the editor and tiny panes stay valid" {
+    let inset = Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo" }, w: 1000.0, h: 900.0, sidebar: 300.0, sidebar_open: true }
+    inset.pane.open.push(Buffer.new(1, "a.txt", "one\n", .None, false))
+    assert inset.main_size().0 == 656.0
+    let layout = inset.find_layout()
+    assert layout.left == 8.0 && layout.right == 20.0
+    assert layout.width == 480.0 && layout.top == TABS_H + 8.0
+
+    let tiny = locked_find_window(10.0)
+    tiny.pane.open.push(Buffer.new(2, "a.txt", "one\n", .Some("it is a part of Beak"), false))
+    let layout = tiny.find_layout()
+    assert layout.narrow && !layout.expander
+    assert layout.width == 0.0 && layout.field == 0.0 && layout.with == 0.0
+    assert layout.left == 8.0 && layout.right == 2.0
+    assert layout.left + layout.width + layout.right <= 10.0
+    assert layout.top == TABS_H + NOTE_H + 8.0
+
+    let empty = locked_find_window(0.0)
+    empty.pane.open.push(Buffer.new(3, "a.txt", "one\n", .None, false))
+    let layout = empty.find_layout()
+    assert layout.left == 0.0 && layout.right == 0.0 && layout.width == 0.0
+    assert layout.top == TABS_H + 8.0
+}

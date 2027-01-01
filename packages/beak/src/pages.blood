@@ -1,0 +1,533 @@
+/// Markdown as it reads, in tabs and in the diff, and pictures: by themselves, before and after a
+/// change, and as large as the window.
+namespace beak
+
+/// What the diff shows of a file in place of its lines.
+pub struct Leaf {
+    /// The commit and side that it is of, and its path.
+    key: str
+    page: Option<markdown.ChangedPage> = .None
+    picture: Option<markdown.PictureChange> = .None
+    prose: bool = false
+    h: f32 = 0.0
+    /// Its place among the files.
+    at: u64 = 0
+    /// The runs of unchanged blocks that were opened while its page is put away, and the versions
+    /// they were opened in.
+    folds: Vec<u64> = []
+    folds_of: u64 = 0
+}
+
+/// Room for the caption of a picture that was not read yet.
+priv const UNREAD_H: f32 = 52.0
+/// How far beyond the view pictures of the diff are read, in views.
+priv const AHEAD: f32 = 1.0
+
+/// Keep zero for a missing file. Editors and synchronizers can replace a
+/// picture while preserving its length and modification time. Reuse the
+/// same stat call to notice a new identity or a later status change.
+@overflow(wrap)
+priv fn picture_stamp(at: std.sys.Stat) -> u64 {
+    let v = 0xcbf29ce484222325u64
+    for part in [at.dev, at.inode, at.len, std.num.max(at.modified.ns, 0).to_u64(), std.num.max(at.changed.ns, 0).to_u64()] {
+        v = (v ^ part) * 0x100000001b3
+    }
+    std.num.max(v, 1)
+}
+
+fn picture_file(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(at) => (picture_stamp(at), at.len)
+        .Err(_) => (0, 0)
+    }
+}
+
+pub fn stamp_of(path: str) -> u64 needs { std.sys.Fs } { picture_file(path).0 }
+
+// In a tab.
+
+pub fn Buffer.is_page(b: Buffer) -> bool { b.shown is .Page }
+
+/// It shows as a picture, which has no text.
+pub fn Buffer.is_picture(b: Buffer) -> bool { b.diff is .None && repo.is_picture(b.path) && b.edit.text.len() == 0 }
+
+/// Lays the page out. `finds` is whether what is selected was found by a search.
+pub fn Buffer.fit_page(mut b: Buffer, mut shelf: markdown.Shelf, w: f32, h: f32, finds: bool) {
+    if b.page.is_focused() != b.focused { b.page.focus(b.focused) }
+    b.page.fit(b.edit, mut shelf, b.path, w, h, finds)
+    if std.mem.take(mut b.top) is .Some(at) {
+        b.page.go_to(mut b.edit, mut shelf, std.num.min(at, b.edit.text.len()))
+        b.page.fit(b.edit, mut shelf, b.path, w, h, finds)
+    }
+    if std.mem.take(mut b.sight) is .Some((from, to)) {
+        b.page.page.reveal_range(b.edit, from, to)
+        b.page.fit(b.edit, mut shelf, b.path, w, h, finds)
+    }
+}
+
+pub fn Buffer.page_event(mut b: Buffer, mut shelf: markdown.Shelf, e: ui.InputEvent, bars: kit.Bars = kit.Bars {}) -> markdown.Outcome {
+    let out = b.page.handle(mut b.edit, mut shelf, e, bars)
+    b.focused = b.page.is_focused()
+    out
+}
+
+/// The page of the side in use was pressed or typed in.
+pub fn Window.on_page(mut s: Window, e: ui.InputEvent, mut tx: Tx) needs { Machine } {
+    let i = s.pane.active
+    let bars = s.bars()
+    let out = s.pane.open[i].page_event(mut s.shelf, e, bars)
+    if e.kind is .Move { let target = s.pane.open[i].page.over_diagram(); s.pointed_at(target) }
+    s.finish_page(out, mut tx)
+}
+
+/// A screen reader activated a control on the current Markdown page.
+fn Window.on_page_control(mut s: Window, side: u64, id: u64, action: markdown.PageAction, mut tx: Tx) needs { Machine } {
+    s.use_pane(side)
+    let i = s.pane.active
+    if s.pane.id != side || i >= s.pane.open.len() || s.pane.open[i].id != id || !s.pane.open[i].is_page() { return }
+    let out = s.pane.open[i].page.activate(mut s.pane.open[i].edit, mut s.shelf, action, s.now)
+    // The accessible button has no pointer press to direct the next key.
+    // Send Undo to the page without turning on its text caret.
+    if out.changed { s.page_keys(s.pane.open[i].page.is_focused(), mut tx) }
+    s.finish_page(out, mut tx)
+}
+
+priv fn Window.page_keys(mut s: Window, editing: bool, mut tx: Tx) {
+    let i = s.pane.active
+    s.pane.open[i].focused = editing
+    s.pane.open[i].page.take_keys(editing)
+    tx.wish(.Focus { on: .Page })
+}
+
+priv fn Window.finish_page(mut s: Window, out: markdown.Outcome, mut tx: Tx) needs { Machine } {
+    let i = s.pane.active
+    s.rolls = out.again
+    if out.did.copy is .Some(text) {
+        s.copied_at = s.now
+        tx.wish(.Copy { text: "$text" })
+    }
+    if out.did.paste { tx.wish(.Paste { on: .Editor }) }
+    if out.menu is .Some(m) { s.table_menu(m, mut tx) }
+    if out.changed { s.typed(mut tx) } else { s.mark() }
+    if out.picture is .Some(at) { s.enlarge(at, mut tx, out.alt) }
+    if out.link is .Some(link) { let from = s.pane.open[i].path.clone(); s.follow(from, link, mut tx) }
+}
+
+priv fn Window.table_menu(mut s: Window, m: markdown.TableMenu, mut tx: Tx) {
+    let items: Vec<Entry> = []
+    let changes: Vec<Option<markdown.TableChange>> = []
+    for i in m.items {
+        if i.apart { items.push(Entry { title: "", keys: "" }); changes.push(.None) }
+        items.push(Entry { title: i.title.clone(), keys: "", enabled: i.enabled, checked: i.checked })
+        changes.push(.Some(i.change))
+    }
+    tx.wish(.Popup { subject: .Table { file: s.pane.open[s.pane.active].id, table: m.table, changes }, items })
+}
+
+/// Changes the table that starts at `table` of the open file.
+pub fn Window.change_table(mut s: Window, file: u64, table: u64, change: markdown.TableChange, mut tx: Tx) needs { Machine } {
+    let i = s.pane.active
+    if i >= s.pane.open.len() || s.pane.open[i].id != file || !s.pane.open[i].is_page() { return }
+    s.pane.open[i].page.change_table(mut s.pane.open[i].edit, mut s.shelf, table, change)
+    s.pane.open[i].focused = s.pane.open[i].page.is_focused()
+    s.typed(mut tx)
+}
+
+/// Shows the open Markdown file in another way.
+pub fn Window.show_as(mut s: Window, how: As, mut tx: Tx) {
+    let i = s.pane.active
+    if i >= s.pane.open.len() || !is_markdown(s.pane.open[i].path) { return }
+    if s.pane.open[i].shown != how { s.pane.open[i].stop_editing() }
+    s.pane.open[i].shown = how
+    s.peek = .None
+    s.focus_editor(mut tx)
+}
+
+/// Goes where a link in the file at `from` leads.
+pub fn Window.follow(mut s: Window, from: str, link: str, mut tx: Tx) needs { Machine } {
+    match markdown.goal_of(from, link) {
+        .Web { url } => tx.wish(.OpenUrl { url })
+        .Nowhere => {}
+        .Outside => s.notice(markdown.CANT_FOLLOW, markdown.not_a_file(link))
+        .Heading { slug } => {
+            // From the diff, that is in the file itself.
+            if s.in_diff() {
+                if !s.lists(from) { return }
+                s.open(from, .None, true, mut tx)
+                if !(s.pane.path() is .Some(p) && p == from) { return }
+                s.show_as(.Page, mut tx)
+            }
+            s.go_to_heading(from, slug)
+        }
+        .File { path, line, slug } => {
+            if !is_file(whole(s.edits.root, path)) { s.notice(markdown.CANT_FOLLOW, markdown.not_a_file(link)); return }
+            s.open(path, line, true, mut tx)
+            if !is_markdown(path) || line is .Some(_) || !(s.pane.path() is .Some(p) && p == path) { return }
+            s.show_as(.Page, mut tx)
+            if slug is .Some(slug) { s.go_to_heading(path, slug) }
+        }
+    }
+}
+
+/// Scrolls the open file at `path` to the heading that links call `slug`.
+priv fn Window.go_to_heading(mut s: Window, path: str, slug: str) {
+    let i = s.pane.active
+    if !(s.pane.path() is .Some(p) && p == path) { return }
+    for h in markdown.headings(s.pane.open[i].edit.text.all()) {
+        if h.slug != slug { continue }
+        s.pane.open[i].top = .Some(h.at)
+        s.pane.open[i].focused = false
+        return
+    }
+}
+
+// In the diff.
+
+/// Shows Markdown in the diff as it reads, or its lines.
+pub fn Window.show_pages(mut s: Window, on: bool) {
+    if s.pages == on { return }
+    s.stop_diff_edit()
+    s.pages = on
+}
+
+/// Whether the diff shows `file` as it reads.
+pub fn Window.is_page(s: Window, file: u64) -> bool {
+    if !s.pages || file >= s.changes.keys.len() || !is_markdown(s.changes.keys[file].path) { return false }
+    match s.change(file) { .Some(c) => !c.binary, .None => false }
+}
+
+pub fn Window.has_pages(s: Window) -> bool { s.changes.keys.any { k => is_markdown(k.path) } }
+
+/// Why there are no lines to show when the change may still be text.
+fn Window.unread_change(s: Window, file: u64) -> Option<view str> from { s } {
+    let c = s.change(file)?
+    if c.staged || !c.binary || s.viewed_commit() is .Some(shown) && shown.against is .None { return .None }
+    if c.unread is .Some(why) { return .Some(why) }
+    .None
+}
+
+priv fn fold_print(old: str, new: str) -> u64 { std.hash.wyhash(new, std.hash.wyhash(old, 0)) }
+
+/// Scrolling keeps the order. Reordered or inserted changes may need a search.
+priv fn old_leaf(had: [Leaf], at: u64, key: str) -> Option<u64> {
+    if at < had.len && had[at].key == key { return .Some(at) }
+    for i in 0..had.len { if had[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Scrolling usually keeps the order. Build the index only on the first miss in a large
+/// collection. Consumed leaves have an empty key and fall off the front of the chain.
+struct LeafIndex {
+    heads: Map<str, u64> = Map.new()
+    next: Vec<Option<u64>> = []
+}
+
+fn LeafIndex.take(mut l: LeafIndex, had: [Leaf], at: u64, key: str) -> Option<u64> {
+    if at < had.len && had[at].key == key { return .Some(at) }
+    if had.len < 24 || key.is_empty() { return old_leaf(had, at, key) }
+    if l.next.is_empty() {
+        l.next = Vec.filled(had.len, .None)
+        let i = had.len
+        while i > 0 {
+            i -= 1
+            if had[i].key.is_empty() { continue }
+            l.next[i] = l.heads.lookup_str(had[i].key)
+            l.heads.insert_str_view(had[i].key, i)
+        }
+    }
+    let i = l.heads.lookup_str(key)?
+    while i < had.len && had[i].key.is_empty() { i = l.next[i] ?? had.len }
+    if i == had.len { l.heads.insert_str_view(key, i); return .None }
+    l.heads.insert_str_view(key, l.next[i] ?? had.len)
+    .Some(i)
+}
+
+/// For a large change the diff already knows how many lines are near
+/// hunks. No Markdown parser, layout, image requests or text copies here.
+fn page_estimate(f: diffs.FileDiff, folds: [u64]) -> f32 {
+    if f.old.text.len() + f.new.text.len() > 32 * 1024 {
+        let n = 0u64
+        for h in f.hunks { n += std.num.max(h.old_n, h.new_n).to_u64() }
+        return std.num.min(56.0 + 23.0 * std.num.max(n, 1).to_f32(), 1_000_000.0)
+    }
+    let p = markdown.ChangedPage.new(f.old.text, f.new.text, f.path())
+    if folds.len > 0 { p.open_folds(folds.to_vec()) }
+    p.estimate()
+}
+
+/// Remember only the open folds and the last measured height away from
+/// the viewport. A new snapshot can reuse folds only for the same text.
+priv fn Leaf.put_away(mut l: Leaf, old: str, new: str) {
+    if std.mem.take(mut l.page) is .Some(p) {
+        l.folds = p.folds()
+        l.folds_of = if l.folds.is_empty() { 0 } else { fold_print(old, new) }
+    }
+}
+
+priv fn Leaf.check_versions(mut l: Leaf, old: str, new: str) {
+    if l.page is .Some(p) && p.is_of(old, new) { return }
+    l.page = .None
+    l.h = 0.0
+    if !l.folds.is_empty() && l.folds_of != fold_print(old, new) {
+        l.folds = []
+        l.folds_of = 0
+    }
+}
+
+/// Index the leaves again only after a snapshot or a change to the rows,
+/// such as toggling the source view or collapsing a file. Never parse a
+/// collapsed page, even to estimate its height.
+priv fn Window.index_leaves(mut s: Window, unchanged: bool) {
+    s.changes.leaves_rev = .Some(s.changes.files_rev)
+    s.changes.leaves_pages = s.pages
+    let had = std.mem.take(mut s.changes.leaves)
+    let of = s.changes.of ?? ""
+    let all: Vec<Leaf> = Vec.with_capacity(had.len())
+    let index = LeafIndex {}
+    let updates: Vec<(u32, Option<f32>)> = []
+    for i in 0..s.changes.files.len() {
+        let page = s.is_page(i)
+        let picture = match s.change(i) { .Some(c) => c.old_picture is .Some(_) || c.new_picture is .Some(_), .None => false }
+        let path = s.changes.keys[i].path
+        let body: Option<f32> = if s.unread_change(i) is .Some(_) { .Some(diffview.HEADER_H) } else { .None }
+        if page || picture || (!had.is_empty() && is_markdown(path)) {
+            let key = "$of ${s.changes.keys[i].staged} $path"
+            let leaf = match index.take(had, all.len(), key) {
+                .Some(at) => std.mem.replace(mut had[at], Leaf { key: "" })
+                .None => Leaf { key }
+            }
+            leaf.at = i
+            let (old, new): (view str, view str) = (s.changes.files[i].old.text, s.changes.files[i].new.text)
+            if !unchanged {
+                leaf.picture = .None
+                leaf.check_versions(old, new)
+            }
+            leaf.prose = page && !s.changes.d.rows.files[i].collapsed
+            if leaf.prose {
+                if leaf.h <= 0.0 { leaf.h = page_estimate(s.changes.files[i], leaf.folds) }
+                body = .Some(leaf.h)
+                all.push(leaf)
+            } else if picture {
+                leaf.page = .None
+                leaf.folds = []
+                leaf.h = std.num.max(leaf.h, UNREAD_H)
+                body = .Some(leaf.h)
+                all.push(leaf)
+            } else {
+                leaf.put_away(old, new)
+                leaf.h = 0.0
+                if page || !leaf.folds.is_empty() { all.push(leaf) }
+            }
+        }
+        if s.changes.d.rows.files[i].body != body { updates.push((i.to_u32(), body)) }
+    }
+    s.changes.d.set_bodies(s.changes.files, updates)
+    s.changes.leaves = all
+}
+
+/// Lay out the visible pages and one viewport on either side. Each
+/// correction can bring another file into view, so read its position
+/// from the updated offsets when we reach it.
+pub fn Window.fit_leaves(mut s: Window, w: f32) {
+    let unchanged = s.changes.leaves_rev == .Some(s.changes.files_rev)
+    if !unchanged || s.changes.leaves_pages != s.pages || s.changes.leaves_layout != s.changes.d.rows.rev {
+        s.index_leaves(unchanged)
+    }
+    let host = s.host
+    let restyled = s.changes.leaves_for != host || s.changes.leaves_code != s.code
+    s.changes.leaves_for = host
+    s.changes.leaves_code = s.code
+    for at in 0..s.changes.leaves.len() {
+        let i = s.changes.leaves[at].at
+        let h = s.changes.leaves[at].h
+        if h <= 0.0 { continue }
+        let (from, to) = s.changes.d.body_sight(i.to_u32())
+        let ahead = s.changes.d.h * AHEAD
+        let near = if s.changes.d.h == 0.0 { i == 0 } else { to > 0.0 - ahead && from < h + ahead }
+        if s.changes.leaves[at].prose && !near && s.changes.leaves[at].page is .None { continue }
+        let leaf = std.mem.replace(mut s.changes.leaves[at], Leaf { key: "" })
+        if leaf.prose {
+            let (old, new): (view str, view str) = (s.changes.files[i].old.text, s.changes.files[i].new.text)
+            if !near && !(leaf.page is .Some(p) && p.engaged()) {
+                leaf.put_away(old, new)
+            } else {
+                let p = match std.mem.take(mut leaf.page) {
+                    .Some(p) => { if restyled { p.follow(host) }; p }
+                    .None => {
+                        let p = markdown.ChangedPage.new(old, new, s.changes.keys[i].path)
+                        if !leaf.folds.is_empty() {
+                            p.open_folds(std.mem.take(mut leaf.folds))
+                            leaf.folds_of = 0
+                        }
+                        p.follow(host)
+                        p
+                    }
+                }
+                p.fit(w, mut s.shelf)
+                leaf.h = p.height()
+                leaf.page = .Some(p)
+            }
+        } else {
+            if near && !s.changes.d.rows.files[i].collapsed { s.hang_change(i, mut leaf) }
+            if leaf.picture is .Some(p) {
+                let shown = p
+                shown.remember(s.shelf)
+                leaf.h = shown.height(s.shelf, w)
+                leaf.picture = .Some(shown)
+            }
+        }
+        if h != leaf.h { s.changes.d.set_body(s.changes.files, i.to_u32(), .Some(leaf.h)) }
+        s.changes.leaves[at] = move leaf
+    }
+    s.changes.leaves_layout = s.changes.d.rows.rev
+}
+
+/// Has the pictures of a change stay, or be read.
+priv fn Window.hang_change(mut s: Window, file: u64, mut leaf: Leaf) {
+    let stays = match leaf.picture {
+        .Some(p) => {
+            let all = true
+            for f in [p.before, p.after] { if f is .Some(f) { if !s.shelf.stay(f.at) { all = false } } }
+            all
+        }
+        .None => false
+    }
+    if stays { return }
+    let sides: [Option<markdown.PictureFile>; 2] = [.None, .None]
+    for k in 0..2u64 {
+        let bytes: Option<Vec<u8>> = match s.change(file) { .Some(c) => if k == 0 { c.old_picture.clone() } else { c.new_picture.clone() }, .None => .None }
+        if bytes is .Some(b) {
+            let at = s.shelf.want_bytes(b)
+            let previous: Option<markdown.PictureFile> = if leaf.picture is .Some(p) { if k == 0 { p.before } else { p.after } } else { .None }
+            sides[k] = .Some(if previous is .Some(f) { f.reload(at) } else { markdown.PictureFile { at, bytes: b.len() } })
+        }
+    }
+    leaf.picture = .Some(markdown.PictureChange { before: sides[0], after: sides[1] })
+}
+
+/// The bytes of a picture of the diff.
+fn Window.bytes_of(s: Window, picture: u64) -> Option<Vec<u8>> {
+    for l in s.changes.leaves {
+        let .Some(p) = l.picture else { continue }
+        let .Some(c) = s.change(l.at) else { continue }
+        if p.before is .Some(f) && f.at == picture { return c.old_picture.clone() }
+        if p.after is .Some(f) && f.at == picture { return c.new_picture.clone() }
+    }
+    .None
+}
+
+priv fn Changes.leaf(c: Changes, file: u64) -> Option<u64> { c.leaves.find_index { l => l.at == file } }
+
+pub fn Window.on_leaf(mut s: Window, file: u64, e: ui.InputEvent, mut tx: Tx) needs { Machine } {
+    if e.kind is .Down { .. } | .Focus { s.pane.blur() }
+    let .Some(i) = s.changes.leaf(file) else { return }
+    let path = s.changes.keys[file].path.clone()
+    let did = markdown.PageDid {}
+    if std.mem.take(mut s.changes.leaves[i].page) is .Some(p) {
+        did = p.handle(e)
+        if e.kind is .Move { s.pointed_at(p.over_diagram()) }
+        s.changes.leaves[i].page = .Some(p)
+    }
+    if did.copy is .Some(text) {
+        s.copied_at = s.now
+        tx.wish(.Copy { text: "$text" })
+    }
+    if did.picture is .Some(at) { s.enlarge(at, mut tx, did.alt) }
+    if did.link is .Some(link) { s.follow(path, link, mut tx) }
+}
+
+pub fn Window.draw_leaf(s: Window, mut v: ui.View<What>, file: u64) {
+    if s.unread_change(file) is .Some(why) {
+        let style = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        v.row("reason", ui.Box { w: .Fill, h: .Fixed(diffview.HEADER_H), style, align: .Center }) { mut v =>
+            words(mut v, "why", "Not shown, because $why.", kit.MUTED, kit.face(13.0))
+        }
+        return
+    }
+    let .Some(i) = s.changes.leaf(file) else { return }
+    let l = s.changes.leaves[i]
+    if l.page is .Some(p) { p.draw(mut v, "page", s.shelf, s.changes.d.body_sight(file.to_u32()), s.now, { move e => .Leaf { file, e } }) }
+    if l.picture is .Some(p) { p.draw_labelled(mut v, "pictures", s.shelf, s.changes.keys[file].path, s.pane_w(s.in_diff()) - kit.BAR_W, { at, label => .Enlarge { at, label: label.clone() } }) }
+}
+
+// As large as the window.
+
+pub fn Window.enlarge(mut s: Window, at: u64, mut tx: Tx, alt: str = "") {
+    let name = if !std.text.trim_view(alt).is_empty() { alt.clone() } else { s.shelf.description(at) }
+    if std.text.trim_view(name).is_empty() {
+        name = match s.shelf.what(at) { .File { path } if !s.shelf.is_bytes(at) => name_of(path).to_owned(), _ => "Picture" }
+    }
+    s.page_behind = if s.pane.current() is .Some(b) && b.is_page() { .Some((b.id, b.focused)) } else { .None }
+    s.shelf.hold(at)
+    s.enlarged = .Some(markdown.Enlarged.new(at, name))
+    tx.wish(.Focus { on: .Enlarged })
+}
+
+pub fn Window.on_enlarged(mut s: Window, e: markdown.PreviewEvent, mut tx: Tx) {
+    let .Some(z) = std.mem.take(mut s.enlarged) else { return }
+    if !z.is_gliding() { s.zoom_at = s.now }
+    let gone = z.respond(e)
+    s.enlarged = .Some(z)
+    if gone { s.leave_enlarged(mut tx) }
+}
+
+/// Use elapsed time rather than frame count. A spring asks for no more
+/// frames once it has landed, including after a pinch interrupts the glide.
+fn Window.picture_frame(mut s: Window) {
+    let .Some(z) = std.mem.take(mut s.enlarged) else { return }
+    let elapsed = s.now.saturating_sub(s.zoom_at)
+    s.zoom_at = s.now
+    let _ = z.tick(elapsed.to_f32() / 1_000_000_000.0)
+    s.enlarged = .Some(z)
+}
+
+pub fn Window.leave_enlarged(mut s: Window, mut tx: Tx) {
+    if std.mem.take(mut s.enlarged) is .None { return }
+    s.shelf.unhold()
+    let i = s.pane.active
+    if std.mem.take(mut s.page_behind) is .Some((id, editing)) && i < s.pane.open.len() &&
+            s.pane.open[i].id == id && s.pane.open[i].is_page() {
+        s.page_keys(editing, mut tx)
+    } else { s.focus_editor(mut tx) }
+}
+
+// All of them.
+
+/// Has the pictures stay that show outside of pages.
+pub fn Window.fit_pictures(mut s: Window) {
+    if std.mem.take(mut s.enlarged) is .Some(z) {
+        if s.shelf.stay(z.picture) {
+            z.fit(s.shelf, s.w, s.h)
+            s.enlarged = .Some(z)
+        } else { s.shelf.unhold() }
+    }
+}
+
+/// Whether the pointer is over something in a page that a press does something with.
+pub fn Window.is_over_link(s: Window) -> bool {
+    if s.in_diff() { return s.changes.leaves.any { l => l.page is .Some(p) && p.is_over_link() } }
+    if s.pane.current() is .Some(b) && b.is_page() && b.page.is_over_link() { return true }
+    s.beside.any { p => p.current() is .Some(b) && b.is_page() && b.page.is_over_link() }
+}
+
+/// Measures what is new on the pages that show. Says whether anything is in another place now.
+pub fn Window.settle_pages(mut s: Window) -> bool needs { ui.WindowHost } {
+    let any = false
+    if s.front_diff() is .Some(_) {
+        for i in 0..s.changes.leaves.len() {
+            if std.mem.take(mut s.changes.leaves[i].page) is .Some(p) {
+                if p.settle(mut s.shelf) { any = true }
+                s.changes.leaves[i].page = .Some(p)
+            }
+        }
+    }
+    if s.pane.settle_page(mut s.shelf) { any = true }
+    for p in mut s.beside { if p.settle_page(mut s.shelf) { any = true } }
+    any
+}
+
+priv fn Pane.settle_page(mut p: Pane, mut shelf: markdown.Shelf) -> bool needs { ui.WindowHost } {
+    let i = p.active
+    i < p.open.len() && p.open[i].is_page() && p.open[i].settle_page(mut shelf)
+}
+priv fn Buffer.settle_page(mut b: Buffer, mut shelf: markdown.Shelf) -> bool needs { ui.WindowHost } { b.page.settle(b.edit, mut shelf) }

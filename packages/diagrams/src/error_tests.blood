@@ -1,0 +1,87 @@
+namespace diagrams.tests
+
+/// What is said about a source that can't be drawn, or "" when it can.
+fn complaint(source: str, look: diagrams.Look) -> str {
+    provide { diagrams.Type.Plain } {
+        match move (try diagrams.scene(source, look)) { .Ok(_) => "", .Err(e) => e.message() }
+    }
+}
+
+fn beak() -> diagrams.Look { diagrams.Look.beak() }
+fn beak_with(most: u64) -> diagrams.Look { diagrams.Look { max_items: most, ..beak() } }
+
+fn drawn(source: str) -> diagrams.Scene fails { diagrams.Error } {
+    provide { diagrams.Type.Plain } { diagrams.scene(source, beak())? }
+}
+
+/// `inner` in `n` blocks, one in the other.
+fn deep(head: str, open: str, inner: str, close: str, n: u64) -> str {
+    "$head\n${"$open\n".repeat(n)}$inner\n${"$close\n".repeat(n)}"
+}
+
+/// A flowchart of `n` nodes in a row.
+fn chain(n: u64) -> str { "flowchart TD\n${many(n - 1, { i => "N$i --> N${i + 1}" })}" }
+
+/// The lines `make` gives for the numbers below `n`.
+fn many(n: u64, make: |u64| -> str) -> str {
+    let out = ""
+    for i in 0..n { out.push(make(i)); out.push("\n") }
+    out
+}
+
+test "sources with nothing in them are empty" {
+    for s in ["", "   \n\t\n", "%% just a comment\n%% another", "%%{init: {'theme': 'dark'}}%%\n", "---\ntitle: Only Front Matter\n---\n"] {
+        assert complaint(s, beak()) == "diagram source is empty"
+    }
+}
+
+test "an unknown kind is named" {
+    assert complaint("kanban\n  todo[Task]", beak()) == "unsupported diagram type `kanban`"
+}
+
+test "too many things of a kind are counted by their name" {
+    assert complaint("flowchart TD\n  A --> B\n  B --> C", beak_with(2)) == "flowchart diagram exceeds maximum of 2 items"
+    assert complaint("sequenceDiagram\n${many(41, { i => "participant P$i" })}", beak()) == "sequenceDiagram diagram exceeds maximum of 40 participants"
+    assert complaint("sequenceDiagram\nA->>B: 1\nB->>A: 2\nA->>B: 3", beak_with(2)) == "sequenceDiagram diagram exceeds maximum of 2 items"
+    assert complaint("classDiagram\nclass Big {\n${many(9, { i => "+int f$i" })}}", beak_with(2)) == "classDiagram diagram exceeds maximum of 8 members"
+    assert complaint("erDiagram\nBIG {\n${many(9, { i => "string a$i" })}}", beak_with(2)) == "erDiagram diagram exceeds maximum of 8 attributes"
+    assert complaint("pie\n\"A\" : 1\n\"B\" : 2\n\"C\" : 3", beak_with(2)) == "pie diagram exceeds maximum of 2 items"
+}
+
+test "blocks may nest eight deep" {
+    assert complaint(deep("graph TD", "subgraph s", "A", "end", 8), beak()) == ""
+    assert complaint(deep("graph TD", "subgraph s", "A", "end", 9), beak()) == "graph diagram exceeds maximum nesting depth of 8"
+    assert complaint(deep("stateDiagram-v2", "state S {", "A", "}", 9), beak()) == "stateDiagram-v2 diagram exceeds maximum nesting depth of 8"
+    assert complaint(deep("sequenceDiagram", "loop x", "A->>B: hi", "end", 9), beak()) == "sequenceDiagram diagram exceeds maximum nesting depth of 8"
+    assert complaint(deep("block-beta", "block", "A", "end", 9), beak()) == "block-beta diagram exceeds maximum nesting depth of 8"
+    assert complaint(deep("C4Context", "Boundary(b, \"B\") {", "Person(u, \"U\")", "}", 9), beak()) == "C4Context diagram exceeds maximum nesting depth of 8"
+    let ideas = "mindmap\nroot\n${many(9, { i => "${"  ".repeat(i + 1)}n$i" })}"
+    assert complaint(ideas, beak()) == "mindmap diagram exceeds maximum nesting depth of 8"
+}
+
+test "a tangle of long edges is given up" {
+    let tangle = "graph LR\n${many(130, { i => "N$i --> N${(i * 7 + 1) % 130} & N${(i * 13 + 5) % 130}" })}"
+    assert complaint(tangle, beak_with(1500)) == "graph diagram exceeds layout complexity limit"
+}
+
+test "the first statement that makes no sense is quoted with its line" {
+    assert complaint("flowchart TD\n  %% only a comment\n  title Empty", beak()) == "flowchart diagram has no valid items"
+    assert complaint("---\ntitle: Sample\n---\n%% comment\nflowchart LR\n  this is not valid\n  also bad", beak())
+        == "flowchart diagram has no valid items (first unrecognized statement at line 6: `this is not valid`)"
+}
+
+test "what makes no sense is passed over when something else does" {
+    for s in [
+        "flowchart TD\n  this is not valid\n  A --> B", "sequenceDiagram\nA something B\nA->>B: hi", "sequenceDiagram\nend\nelse x\nA->>B: hi"
+        "classDiagram\njust garbage words here\nA --> B", "erDiagram\nnothing here at all\nA ||--o{ B : ok", "pie\nnonsense\n\"A\" : 1"
+    ] { assert complaint(s, beak()) == "" }
+}
+
+test "a look can allow more, up to a bound" {
+    assert complaint(chain(210), beak()) == "flowchart diagram exceeds maximum of 400 items"
+    assert complaint(chain(210), beak_with(1000)) == ""
+    assert complaint("%%{init: {\"maxItems\": 5000}}%%\n${chain(210)}", beak()) != ""
+    assert complaint("flowchart TD\n  A", beak_with(0)) == ""
+    assert complaint("flowchart TD\n  A --> B", beak_with(0)) != ""
+    assert complaint(chain(751), beak_with(100_000)) == "flowchart diagram exceeds maximum of 1500 items"
+}

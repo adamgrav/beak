@@ -1,0 +1,199 @@
+/// What can be done with a file or folder of the tree, besides opening it.
+namespace beak
+
+@derive(Copy, Eq, Show)
+pub enum Deed { New, NewFolder, Rename, Duplicate, Trash, Reveal, Copy, CopyRelative, History }
+
+/// The menu of a row, with `None` between its groups.
+priv fn row_choices() -> Vec<(Option<Deed>, str, str)> {
+    [
+        (.Some(.New), "New File…", "")
+        (.Some(.NewFolder), "New Folder…", "")
+        (.None, "", "")
+        (.Some(.Rename), "Rename…", "enter")
+        (.Some(.Duplicate), "Duplicate", "")
+        (.Some(.Trash), "Move to Trash", "mod+backspace")
+        (.None, "", "")
+        (.Some(.Reveal), "Reveal in Finder", "mod+alt+r")
+        (.Some(.Copy), "Copy Path", "mod+alt+c")
+        (.Some(.CopyRelative), "Copy Relative Path", "mod+alt+shift+c")
+        (.Some(.History), "File History", "")
+    ]
+}
+
+/// The menu of the row `id` of the tree, or of the folder itself if that is empty.
+pub fn Window.tree_menu(s: Window, id: str, mut tx: Tx) {
+    let folder = s.is_dir(id)
+    let items: Vec<Entry> = []
+    let deeds: Vec<Option<Deed>> = []
+    for (deed, title, keys) in row_choices() {
+        let fits = match deed {
+            .None | .Some(.New | .NewFolder | .Reveal | .Copy) => true
+            .Some(.Duplicate) => !folder && !id.is_empty()
+            .Some(.History) => !folder && !id.is_empty() && s.edits.git && !s.ignored.holds(id)
+            _ => !id.is_empty()
+        }
+        // No two lines in a row.
+        if !fits || (deed is .None && deeds.len() > 0 && deeds[deeds.len() - 1] is .None) { continue }
+        items.push(Entry { title: title.clone(), keys: keys.clone() })
+        deeds.push(deed)
+    }
+    tx.wish(.Popup { subject: .Row { id: id.clone(), deeds }, items })
+}
+
+/// Does this with the row the keyboard is on in the tree, or else with the open file.
+pub fn Window.on_open_file(mut s: Window, deed: Deed, mut tx: Tx) needs { Machine } {
+    if s.row_in_use() is .Some(id) {
+        if !(deed is .Duplicate | .History) || !s.is_dir(id) { s.on_deed(deed, id, mut tx) }
+        return
+    }
+    if s.current_file() is .Some(path) { s.on_file(deed, path, mut tx) }
+}
+
+/// Does this with the file at `path`, which is open.
+pub fn Window.on_file(mut s: Window, deed: Deed, path: str, mut tx: Tx) needs { Machine } {
+    if is_untitled(path) { return }
+    if deed is .Rename {
+        // That needs its place in the tree.
+        if s.ask_owner(.Tab { act: .File { what: deed }, path: path.clone() }, mut tx) || (!s.lists(path) && !s.ignored.holds(path)) { return }
+        s.sidebar_open = true
+        s.show(.Files, mut tx)
+        s.show_entry(path, true, mut tx)
+        return
+    }
+    s.on_deed(deed, path, mut tx)
+}
+
+pub fn Window.on_deed(mut s: Window, deed: Deed, id: str, mut tx: Tx) needs { Machine } {
+    match deed {
+        .New | .NewFolder => { let folder = s.folder_of(id); s.name_file(folder, "", deed is .NewFolder); tx.wish(.Focus { on: .Name }) }
+        .Rename => { s.start_rename(id); tx.wish(.Focus { on: .Name }) }
+        .Duplicate => match (try repo.duplicate_entry(s.edits.root, id)) {
+            .Ok(path) => {
+                s.list_file(path)
+                tx.wish(.Saved)
+                s.open(path, .None, true, mut tx)
+            }
+            .Err(why) => s.notice("Couldn’t duplicate", "$id: ${why.text}")
+        }
+        .Trash => {
+            let unsaved = s.edits.unsaved()
+            unsaved.retain { p => after_move(p, id, "") is .Some(_) }
+            s.leave(unsaved, .Run { op: .Trash([id.clone()]) }, mut tx)
+        }
+        .Reveal => tx.wish(.Reveal { path: whole(s.edits.root, id) })
+        .Copy => tx.wish(.Copy { text: if id.is_empty() { s.edits.root.clone() } else { whole(s.edits.root, id) } })
+        .CopyRelative => tx.wish(.Copy { text: id.clone() })
+        .History => if !s.ignored.holds(id) { s.open_history(id, mut tx) }
+    }
+}
+
+/// The path of what is called `name` in `folder`. The name may lead through more folders.
+pub fn path_of(folder: str, name: str) -> str fails { repo.Fault } {
+    let name = std.text.trim(name)
+    let fine = !name.is_empty()
+    for part in std.text.split_views(name, "/") { if part.is_empty() || part == "." || part == ".." { fine = false } }
+    if !fine { fail repo.Fault.new("this is not a name for a file") }
+    if folder.is_empty() { name } else { "$folder/$name" }
+}
+
+/// Whether anything is at `path`, a link that leads nowhere included.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(_) }
+
+/// Makes an empty file at `path`, unless something is there.
+priv fn make_new(path: str) needs { std.sys.Fs } fails { repo.Fault } {
+    match (try std.sys.Fs.open(path, .CreateNew)) {
+        .Ok(file) => std.sys.Fs.close_quiet(move file)
+        .Err(why) => { if is_there(path) { fail repo.Fault.new("it exists already") }; fail repo.Fault.io(why) }
+    }
+}
+
+/// Makes the folders that `path` is in.
+priv fn make_folders(path: str) needs { std.sys.Fs } fails { repo.Fault } {
+    let folder = folder_part(path).to_owned()
+    if folder.is_empty() { return }
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(why) { fail repo.Fault.io(why) }
+}
+
+/// Makes an empty file called `name`, which may lead through new folders, and returns its path in
+/// `root`.
+pub fn make(root: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { repo.Fault } {
+    let path = path_of(folder, name)?
+    repo.check_entry(root, path)?
+    let target = whole(root, path)
+    make_folders(target)?
+    make_new(target)?
+    path
+}
+
+fn make_directory(root: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { repo.Fault } {
+    let path = path_of(folder, name)?
+    repo.check_entry(root, path)?
+    let target = whole(root, path)
+    if is_there(target) { fail repo.Fault.new("it exists already") }
+    if (try std.sys.Fs.make_dir_all(target)) is .Err(why) { fail repo.Fault.io(why) }
+    path
+}
+
+/// Makes the file that was given a name in the row at `id`, or with no name, does not.
+pub fn Window.named(mut s: Window, id: str, name: str, mut tx: Tx, dir: bool = false) needs { Machine } {
+    if !is_unnamed(id) { s.renamed(id, name, mut tx); return }
+    let folder = folder_part(id).to_owned()
+    // Takes the row for the name away.
+    let paths = std.mem.take(mut s.paths)
+    s.list_files(move paths)
+    if std.text.trim_view(name).is_empty() { s.focus_editor(mut tx); return }
+    if dir {
+        match (try make_directory(s.edits.root, folder, name)) {
+            .Ok(path) => {
+                s.folders.push(path.clone())
+                s.folders.sort_unstable()
+                let files = std.mem.take(mut s.paths)
+                s.list_files(move files)
+                s.reveal(path)
+                tx.wish(.Saved)
+                tx.wish(.Focus { on: .Tree })
+            }
+            .Err(why) => s.notice("Couldn’t make the folder", "$name: ${why.text}")
+        }
+        return
+    }
+    match (try make(s.edits.root, folder, name)) {
+        .Ok(path) => {
+            s.list_file(path)
+            tx.wish(.Saved)
+            s.open(path, .None, true, mut tx)
+        }
+        .Err(why) => s.notice("Couldn’t make the file", "$name: ${why.text}")
+    }
+}
+
+/// Gives `old` the name that was typed, if any.
+priv fn Window.renamed(mut s: Window, old: str, name: str, mut tx: Tx) needs { Machine } {
+    let new = if std.text.trim_view(name).is_empty() { old.clone() } else {
+        try {
+            let path = path_of(folder_part(old), name)?
+            s.relocate(old, path, mut tx)?
+            path
+        } catch { repo.Fault { text } => { s.notice("Couldn’t rename", "$name: $text"); old.clone() } }
+    }
+    s.finish_move(old, new, mut tx)
+}
+
+/// Closes the tabs of files that are at or in `paths`, and no longer there.
+pub fn Window.drop_tabs(mut s: Window, paths: Vec<str>) {
+    s.recent.retain { p => !is_gone(p, paths) }
+    let closed: Vec<str> = []
+    drop_from(mut s.pane, paths, mut closed)
+    for p in mut s.beside { drop_from(mut p, paths, mut closed) }
+    for path in closed { s.release_text(path) }
+    s.settle()
+    s.mark()
+}
+
+priv fn is_gone(path: str, paths: Vec<str>) -> bool { paths.any { g => after_move(path, g, "") is .Some(_) } }
+priv fn drop_from(mut p: Pane, paths: Vec<str>, mut closed: Vec<str>) {
+    while p.open.find_index({ b => is_gone(b.path, paths) }) is .Some(i) {
+        if p.take(i) is .Some(b) { closed.push(b.path.clone()) }
+    }
+}

@@ -1,0 +1,95 @@
+namespace widgets.tests
+
+/// The row is painted by a canvas that owns pointer input. Its semantic action
+/// belongs to the confirmed declaration, including across nested message scopes.
+struct AccessPane {
+    extra: bool = false
+    disabled: bool = false
+    hidden: bool = false
+    heard: u64 = 0
+}
+
+enum PaneChild { Row, Other }
+enum PaneAct { Other, Child { ev: PaneChild } }
+
+priv fn access_draw(s: AccessPane, mut v: ui.View<PaneAct>) {
+    v.col("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let box = ui.Box { w: .Fixed(120.0), h: .Fixed(24.0) }
+        v.rect("first", box)
+        v.on_click(.Other)
+        if s.extra {
+            v.rect("extra", box)
+            v.on_accessible(.Other)
+        }
+        v.scope("inner", |move ev: PaneChild| -> PaneAct { .Child { ev } }) { mut child =>
+            child.on_accessible(.Other)
+            child.rect("before", box)
+            child.on_accessible(.Other)
+            child.col("parent", box) { mut child =>
+                if s.disabled { child.describe(ui.DISABLED, "") }
+                if s.hidden { child.decorative() }
+                child.row_rev("memo", 7, box) { mut child =>
+                    child.rect("target", box)
+                    child.describe_label("Toggle")
+                    child.on_accessible(.Other)
+                    child.on_accessible(.Row)
+                }
+            }
+        }
+        v.rect("last", box)
+        v.on_accessible(.Other)
+    }
+}
+
+impl ui.App<PaneAct> for AccessPane {
+    fn draw(s: AccessPane, mut v: ui.View<PaneAct>) { access_draw(s, mut v) }
+    fn on(mut s: AccessPane, msg: PaneAct, mut _cmds: ui.Cmds<PaneAct>) {
+        match msg {
+            .Child { ev: .Row } => s.heard += 1
+            _ => s.heard += 100
+        }
+    }
+}
+
+test "scoped AXPress follows the memoized row and rejects a disabled, revoked or hidden target" {
+    let w = ui.Scene.open<PaneAct>(128, 300.0, 300.0)
+    w.prefer(.Instant)
+    let app = AccessPane {}
+    let sh = ui.FakeShell {}
+    let id = ui.key("pane").child("inner").child("parent").child("memo").child("target")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, access_draw)
+    assert w.a11y.speak(id) == "Toggle, button"
+    assert w.control(id) is .None
+    w.input(mut app, .Activate { id })
+    assert app.heard == 1
+    app.extra = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, access_draw)
+    w.input(mut app, .Activate { id })
+    assert app.heard == 2
+    app.disabled = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, access_draw)
+    assert w.a11y.speak(id) == "Toggle, button, dimmed"
+    w.input(mut app, .Activate { id })
+    assert app.heard == 2
+    app.disabled = false
+    app.hidden = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, access_draw)
+    assert w.a11y.node(id) is .None
+    w.input(mut app, .Activate { id })
+    assert app.heard == 2
+    app.hidden = false
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, access_draw)
+    w.input(mut app, .Activate { id })
+    assert app.heard == 3
+    assert ui.engine.authorize(mut w, .Enable { id, enabled: false })
+    w.input(mut app, .Activate { id })
+    assert app.heard == 3
+    assert ui.engine.authorize(mut w, .Enable { id, enabled: true })
+    assert ui.engine.authorize(mut w, .Revoke { id })
+    w.input(mut app, .Activate { id })
+    assert app.heard == 3
+}

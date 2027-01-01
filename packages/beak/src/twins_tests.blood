@@ -1,0 +1,191 @@
+/// Full windows on one repository, and moving tabs between a main window and its small ones.
+namespace beak
+
+priv fn close_twins(mut app: App, key: u32) needs { Machine } {
+    let _ = app.step(key, { mut s, mut tx => s.run_command(.CloseWindow, mut tx) })
+    let _ = app.step(key, { mut s, mut tx => if s.edits.ask is .Some(.Unsaved { .. }) { s.answer(.Discard, mut tx) } })
+}
+
+test "two full windows on the same repository keep independent drafts" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("twins-two-full", ["a", "b"])
+        let app = App.new(1)
+        let first = app.open(.Some(root.clone()), .None)
+        let second = app.open(.Some(root.clone()), .None)
+        assert first != second && app.windows.len() == 2
+        assert app.windows[0].edits.root == root && app.windows[1].edits.root == root
+        assert !app.windows[0].is_small() && !app.windows[1].is_small()
+        assert app.windows[0].kin.family() != app.windows[1].kin.family()
+
+        let _ = app.step(first, { mut s, mut tx => { s.open("a", .None, true, mut tx); s.pane.open[0].edit.insert("one "); s.typed(mut tx) } })
+        let _ = app.step(second, { mut s, mut tx => s.open("a", .None, true, mut tx) })
+        assert app.windows[0].has("a") && app.windows[1].has("a")
+        assert app.windows[0].edits.draft("a") == .Some("one a") && app.windows[1].edits.draft("a") is .None
+        assert app.windows[1].pane.open[0].edit.text.same("a")
+
+        let _ = app.step(second, { mut s, mut tx => { s.pane.open[0].edit.insert("two "); s.typed(mut tx) } })
+        assert app.windows[0].edits.draft("a") == .Some("one a") && app.windows[1].edits.draft("a") == .Some("two a")
+        assert app.windows[0].pane.open[0].edit.text.same("one a") && app.windows[1].pane.open[0].edit.text.same("two a")
+        let _ = app.step(second, { mut s, mut tx => s.save_current(mut tx) })
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "two a"
+        assert app.windows[0].edits.draft("a") == .Some("one a") && app.windows[1].edits.draft("a") is .None
+
+        close_twins(mut app, first)
+        close_twins(mut app, second)
+        assert app.windows.is_empty()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "duplicating a window copies named tabs from disk without drafts or untitled tabs" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("twins-duplicate", ["a", "b"])
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => { s.open("a", .None, true, mut tx); s.open("b", .None, true, mut tx); s.activate(0); s.source.message.set("commit note"); s.pane.open[0].edit.insert("mine "); s.typed(mut tx); s.activate(1) } })
+        let _ = app.step(main, { mut s, mut tx => s.run_command(.NewTab, mut tx) })
+        let _ = app.step(main, { mut s, mut tx => { s.pane.open[s.pane.active].edit.insert("scratch"); s.typed(mut tx) } })
+        assert app.windows[0].edits.unsaved().len() == 2
+
+        let _ = app.step(main, { mut s, mut tx => s.run_command(.DuplicateWindow, mut tx) })
+        assert app.windows.len() == 2
+        let twin = app.windows[1].key
+        assert twin != main && app.windows[1].edits.root == root && !app.windows[1].is_small()
+        assert app.windows[1].kin.family() != app.windows[0].kin.family()
+        assert app.windows[1].pane.open.len() == 2 && app.windows[1].pane.active == 0
+        assert app.windows[1].pane.open[0].path == "a" && app.windows[1].pane.open[0].edit.text.same("a")
+        assert app.windows[1].pane.open[1].path == "b" && app.windows[1].pane.open[1].edit.text.same("b")
+        assert app.windows[1].edits.unsaved().is_empty() && app.windows[1].source.typed().is_empty()
+        assert app.windows[0].edits.draft("a") == .Some("mine a") && app.windows[0].edits.unsaved().len() == 2
+        assert app.windows[0].source.typed() == "commit note"
+
+        close_twins(mut app, main)
+        close_twins(mut app, twin)
+        assert app.windows.is_empty()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "moving all tabs back carries drafts into the main window and closes the small one" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("twins-back", ["a", "b"])
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => { s.open("a", .None, true, mut tx); s.pane.open[0].edit.insert("small "); s.typed(mut tx); s.open("b", .None, true, mut tx); s.pane.open[1].edit.insert("main "); s.typed(mut tx); s.activate(0) } })
+        assert app.windows[0].edits.draft("a") == .Some("small a") && app.windows[0].edits.draft("b") == .Some("main b")
+
+        let _ = app.step(main, { mut s, mut tx => s.run_command(.MoveTabToANewWindow, mut tx) })
+        assert app.windows.len() == 2
+        let small = app.windows[1].key
+        assert app.windows[1].is_small() && app.windows[1].has("a") && !app.windows[1].has("b")
+        assert app.windows[1].edits.draft("a") == .Some("small a")
+        assert app.windows[0].has("b") && !app.windows[0].has("a") && app.windows[0].edits.draft("a") is .None
+        assert app.windows[0].edits.draft("b") == .Some("main b")
+
+        let _ = app.step(small, { mut s, mut tx => { s.pane.open[0].edit.insert("more "); s.typed(mut tx) } })
+        let _ = app.step(small, { mut s, mut tx => s.run_command(.MoveTabsBackToMainWindow, mut tx) })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        assert app.windows[0].has("a") && app.windows[0].has("b")
+        assert app.windows[0].edits.draft("a") == .Some("small more a") && app.windows[0].edits.draft("b") == .Some("main b")
+        assert app.windows[0].pane.open[1].path == "a" && app.windows[0].pane.open[1].edit.text.same("small more a")
+        assert app.windows[0].pane.active == 1 && (std.sys.Fs.read_text("$root/a") ?? "") == "a"
+
+        close_twins(mut app, main)
+        assert app.windows.is_empty()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "moving all tabs back refuses when the main window has other unsaved changes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("twins-conflict", ["a"])
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => { s.open("a", .None, true, mut tx); s.pane.open[0].edit.insert("small "); s.typed(mut tx) } })
+        let _ = app.step(main, { mut s, mut tx => s.run_command(.MoveTabToANewWindow, mut tx) })
+        assert app.windows.len() == 2
+        let small = app.windows[1].key
+        let _ = app.step(main, { mut s, mut _tx => { s.edits.opened("a", "a"); s.edits.changed("a", "main a") } })
+        assert app.windows[0].edits.draft("a") == .Some("main a") && app.windows[1].edits.draft("a") == .Some("small a")
+
+        let _ = app.step(small, { mut s, mut tx => s.run_command(.MoveTabsBackToMainWindow, mut tx) })
+        assert app.windows.len() == 2 && app.windows[1].key == small
+        assert app.windows[1].has("a") && app.windows[1].edits.draft("a") == .Some("small a")
+        assert app.windows[1].edits.ask is .Some(.Notice { title, message }) && title == "Can’t move back" && message == "a has other changes in the main window. Save them first."
+        assert !app.windows[0].has("a") && app.windows[0].edits.draft("a") == .Some("main a")
+
+        let _ = app.step(small, { mut s, mut tx => s.answer(.Fine, mut tx) })
+        close_twins(mut app, small)
+        close_twins(mut app, main)
+        assert app.windows.is_empty()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a split copies internal CR and LF boundaries without normalizing twice" {
+    let source = Buffer.new(1, "x", "ab\nc", .None, false)
+    source.edit.set_caret(1)
+    source.edit.insert("\r")
+    source.edit.insert("\n")
+    assert !source.crlf && source.edit.text.same("a\r\nb\nc")
+    let target = source.again(2)
+    assert source.text() == target.text()
+    assert target.edit.caret().focus == 3 && !target.edit.can_undo()
+    let edits = Edits {}
+    edits.opened("x", "ab\nc")
+    edits.typed(source)
+    assert edits.refresh_draft(mut target) && target.text() == source.text()
+    target.edit.insert("z")
+    source.edit.mirror_from(target.edit, target.id)
+    assert source.text() == "a\r\nzb\nc"
+}
+
+test "a detached window with a stale owner at another root keeps its own draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("owner-home", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let other = folder("owner-away", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(other) }
+        std.sys.Fs.write_atomic("$other/a", "other")?
+        let app = App.new(1)
+        let main = app.open(.Some(other.clone()), .None)
+        let id = app.windows[0].kin.id
+        let child = app.open(.Some(home.clone()), .Some(id))
+        let _ = app.step(child) { mut s, mut tx =>
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.insert("mine ")
+            s.typed(mut tx)
+        }
+        assert !app.windows[1].is_small()
+        let _ = app.step(main) { mut s, mut tx => s.open("a", .None, true, mut tx) }
+        assert app.windows[0].has("a") && app.windows[0].pane.open[0].edit.text.same("other")
+        close_twins(mut app, main)
+        assert app.windows.len() == 1 && app.windows[0].key == child
+        assert app.windows[0].edits.draft("a") == .Some("mine a")
+        close_twins(mut app, child)
+    }
+}
+
+test "switching the owner to another worktree releases its detached tabs" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("owner-switch", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let other = folder("owner-new-tree", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(other) }
+        let app = App.new(1)
+        let main = app.open(.Some(home.clone()), .None)
+        let _ = app.step(main) { mut s, mut tx =>
+            s.open("b", .None, true, mut tx)
+            s.open("a", .None, true, mut tx)
+            s.pane.open[s.pane.active].edit.insert("mine ")
+            s.typed(mut tx)
+            s.run_command(.MoveTabToANewWindow, mut tx)
+        }
+        assert app.windows.len() == 2 && app.windows[1].is_small()
+        let _ = app.step(main) { mut s, mut tx => s.change_worktree(other, mut tx) }
+        assert !app.windows[1].is_small() && app.windows[1].edits.root == home
+        assert app.windows[1].edits.draft("a") == .Some("mine a")
+        let _ = app.step(main) { mut s, mut tx => s.open("a", .None, true, mut tx) }
+        assert app.windows[0].has("a") && app.windows[0].edits.draft("a") is .None
+    }
+}

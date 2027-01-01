@@ -1,0 +1,224 @@
+/// Colours that a source gives its nodes and edges with `style`, `classDef`, `class`, `:::name`
+/// and `linkStyle`, and how they are made to fit the look.
+namespace diagrams
+
+@derive(Copy)
+struct NodeStyle {
+    fill: Option<Color> = .None
+    stroke: Option<Color> = .None
+    text: Option<Color> = .None
+    /// The outline's width in points.
+    width: Option<f32> = .None
+}
+
+@derive(Copy)
+struct EdgeStyle { stroke: Option<Color> = .None, width: Option<f32> = .None }
+
+/// What a node is drawn with.
+@derive(Copy)
+struct Paint { fill: Color, border: Color, text: Color }
+
+/// `s` with what `more` says instead where it says something.
+fn NodeStyle.with(s: NodeStyle, more: NodeStyle) -> NodeStyle {
+    NodeStyle { fill: either(more.fill, s.fill), stroke: either(more.stroke, s.stroke), text: either(more.text, s.text), width: either(more.width, s.width) }
+}
+
+fn EdgeStyle.with(s: EdgeStyle, more: EdgeStyle) -> EdgeStyle {
+    EdgeStyle { stroke: either(more.stroke, s.stroke), width: either(more.width, s.width) }
+}
+
+/// `a` if it is something, else `b`.
+fn either<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a } else { b } }
+
+/// The colours a node really gets: tints of the look's own, so that fills chosen for a white page
+/// also read on a dark one.
+fn NodeStyle.paint(s: NodeStyle, look: Look) -> Paint {
+    let fill = match s.fill {
+        .Some(c) => tinted_fill(look.node_fill, c, 0.055, 0.035)
+        .None => look.node_fill
+    }
+    let border = match either(s.stroke, s.fill) {
+        .Some(c) => tinted_stroke(look.node_border, c, look.node_fill.lightness() < 0.5)
+        .None => look.node_border
+    }
+    let text = look.text
+    if s.text is .Some(c) { if (c.lightness() - fill.lightness()).abs() > 0.35 { text = c } }
+    Paint { fill, border, text }
+}
+
+/// Which classes and styles were given to whom.
+struct Sheet { classes: Map<str, NodeStyle>, given: Map<str, Vec<str>>, own: Map<str, NodeStyle> }
+
+fn Sheet.new() -> Sheet { Sheet { classes: Map.new(), given: Map.new(), own: Map.new() } }
+
+/// `classDef a,b fill:#f9f`. False when it makes no sense, as with the ones below.
+fn Sheet.define(mut s: Sheet, rest: str) -> bool {
+    let .Some(c) = cut_space(trim(rest)) else { return false }
+    let style = node_style(c.after)
+    for name in listed(c.before) { s.classes.insert(name.clone(), style) }
+    true
+}
+
+/// `class a,b name`.
+fn Sheet.classify(mut s: Sheet, rest: str) -> bool {
+    let .Some(c) = cut_space(trim(rest)) else { return false }
+    let names = listed(c.after)
+    for id in listed(c.before) { for name in names { s.add_class(id, name) } }
+    true
+}
+
+/// `style a,b fill:#f9f`.
+fn Sheet.style(mut s: Sheet, rest: str) -> bool {
+    let .Some(c) = cut_space(trim(rest)) else { return false }
+    let style = node_style(c.after)
+    for id in listed(c.before) { s.add_style(id, style) }
+    true
+}
+
+fn Sheet.add_class(mut s: Sheet, id: view str, name: view str) {
+    if id.is_empty() || name.is_empty() { return }
+    s.given.push_entry(id.to_owned(), name.to_owned())
+}
+
+fn Sheet.add_style(mut s: Sheet, id: str, style: NodeStyle) {
+    if id.is_empty() { return }
+    let old = s.own.lookup(id) ?? NodeStyle {}
+    s.own.insert(id.clone(), old.with(style))
+}
+
+/// Takes `:::name` off the end of an id and remembers it. `None` when one side is missing.
+fn Sheet.take_class(mut s: Sheet, raw: str) -> Option<str> {
+    let .Some(c) = cut(raw, ":::") else { return .Some(trim(raw).to_owned()) }
+    let id = trim(c.before)
+    let name = trim(c.after)
+    if id.is_empty() || name.is_empty() { return .None }
+    s.add_class(id, name)
+    .Some(id.to_owned())
+}
+
+fn Sheet.get(s: Sheet, id: str) -> NodeStyle {
+    let out = NodeStyle {}
+    if s.given.get_view(id) is .Some(names) {
+        for i in 0..names.len() { if s.classes.lookup(names[i]) is .Some(c) { out = out.with(c) } }
+    }
+    if s.own.lookup(id) is .Some(o) { out = out.with(o) }
+    out
+}
+
+/// A quiet fill in the hue of `c` that goes with `base`.
+fn tinted_fill(base: Color, c: Color, lift: f32, drop: f32) -> Color {
+    let own = base.lightness()
+    let lab = c.lab()
+    let chroma = lab.a.hypot(lab.b)
+    if chroma < 0.01 { return mix(base, c, 0.2) }
+    let k = clamp(chroma * 0.9, 0.032, 0.075) / chroma
+    let l = if own < 0.5 { (own + lift).min(0.42) } else { (own - drop).max(0.82) }
+    Lab { l, a: lab.a * k, b: lab.b * k, alpha: base.a }.color()
+}
+
+fn tinted_stroke(base: Color, c: Color, dark: bool) -> Color {
+    let lab = c.lab()
+    let chroma = lab.a.hypot(lab.b)
+    if chroma < 0.01 { return mix(base, c, 0.35) }
+    let k = clamp(chroma * 1.1, 0.07, 0.13) / chroma
+    Lab { l: if dark { 0.58 } else { 0.6 }, a: lab.a * k, b: lab.b * k, alpha: 1.0 }.color()
+}
+
+priv struct Property { name: str, value: str }
+
+/// The properties in `fill:#f9f,stroke-width:2px`.
+priv fn properties(s: str) -> Vec<Property> {
+    let out: Vec<Property> = []
+    let from: u64 = 0
+    while from <= s.len {
+        let to = from
+        while to < s.len && s.byte(to) != ',' && s.byte(to) != ';' { to += 1 }
+        if cut(s[from..to], ":") is .Some(c) {
+            let v = trim(c.after)
+            while v.ends_with("!important") { v = v[0..v.len - 10] }
+            out.push(Property { name: trim(c.before).to_owned(), value: trim(v).to_owned() })
+        }
+        from = to + 1
+    }
+    out
+}
+
+fn node_style(s: str) -> NodeStyle {
+    let out = NodeStyle {}
+    for p in properties(s) {
+        match p.name {
+            "fill" => { out.fill = color_of(p.value) }
+            "stroke" => { out.stroke = color_of(p.value) }
+            "color" => { out.text = color_of(p.value) }
+            "stroke-width" => { out.width = width_of(p.value, 0.0) }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn edge_style(s: str) -> EdgeStyle {
+    let out = EdgeStyle {}
+    for p in properties(s) {
+        match p.name {
+            "stroke" => { out.stroke = color_of(p.value) }
+            "stroke-width" => { out.width = width_of(p.value, 0.75) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A length such as `2px` or `2`, at least `least` and at most 5.
+priv fn width_of(s: str, least: f32) -> Option<f32> { pixels(s, least, 5.0) }
+
+/// `2px` or `2`, kept between `least` and `most`.
+fn pixels(s: str, least: f32, most: f32) -> Option<f32> {
+    let v = s
+    while v.ends_with("px") { v = v[0..v.len - 2] }
+    let .Some(w) = number(trim(v)) else { return .None }
+    .Some(clamp(w, least, most))
+}
+
+/// `#hex`, `rgb(…)`, `rgba(…)` or a common name.
+fn color_of(text: str) -> Option<Color> {
+    let s = trim(text)
+    if hex_color(s) is .Some(c) { return .Some(c) }
+    let open: u64 = if starts_with_any_case(s, 0, "rgb(") { 4 } else if starts_with_any_case(s, 0, "rgba(") { 5 } else { 0 }
+    if open > 0 {
+        if !s.ends_with(")") { return .None }
+        return channels(s[open..s.len - 1])
+    }
+    if s.len > 16 { return .None }
+    let name = std.text.ascii_lower_str(s.to_owned())
+    match name {
+        "red" | "crimson" | "salmon" | "lightcoral" | "pink" => .Some(Color.packed(0xef4444ff))
+        "green" | "lightgreen" | "palegreen" | "emerald" | "lime" => .Some(Color.packed(0x22c55eff))
+        "blue" | "lightblue" | "skyblue" | "dodgerblue" => .Some(Color.packed(0x3b82f6ff))
+        "yellow" | "lightyellow" | "gold" | "amber" | "orange" => .Some(Color.packed(0xeab308ff))
+        "purple" | "violet" | "lavender" | "magenta" => .Some(Color.packed(0xa855f7ff))
+        "cyan" | "aqua" | "teal" | "turquoise" => .Some(Color.packed(0x06b6d4ff))
+        "gray" | "grey" | "lightgray" | "lightgrey" | "silver" => .Some(Color.packed(0x9ca3afff))
+        _ => .None
+    }
+}
+
+/// The colour of three or four numbers between commas.
+priv fn channels(s: str) -> Option<Color> {
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    let n: u64 = 0
+    let from: u64 = 0
+    while from <= s.len {
+        let to = s.find_sub_in(from, s.len, ",") ?? s.len
+        if n == 4 { return .None }
+        let .Some(x) = number(trim(s[from..to])) else { return .None }
+        v[n] = x
+        n += 1
+        from = to + 1
+    }
+    if n < 3 { return .None }
+    .Some(Color {
+        r: decode_srgb(unit_range(v[0] / 255.0)), g: decode_srgb(unit_range(v[1] / 255.0))
+        b: decode_srgb(unit_range(v[2] / 255.0)), a: unit_range(v[3])
+    })
+}

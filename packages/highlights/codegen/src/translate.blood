@@ -1,0 +1,115 @@
+/// A whole module as Blood source files.
+namespace codegen
+
+pub struct File { pub name: str, pub text: std.bytes.Bytes }
+
+const HEADER: str = "// Generated from vendor/highlights.wasm by the program in codegen. Don't edit it.\nnamespace highlights.lexers\n"
+
+pub fn translate(m: Module) -> Vec<File> fails { Unsupported } {
+    let files: Vec<File> = [memory_file(m)]
+    let indirect: Vec<u64> = []
+    let out = start()
+    let first = m.imports.len()
+    for i in 0..m.code.len() {
+        let f = Function.read(m, first + i)?
+        for s in f.indirect { if !indirect.contains(s) { indirect.push(s) } }
+        print(f, m.signature_of(first + i), first + i, mut out)
+        if out.len() > FILE_SIZE { files.push(File { name: file_name(files.len()), text: std.mem.replace(mut out, start()) }) }
+    }
+    for s in indirect { indirect_call(m, s, mut out) }
+    files.push(File { name: file_name(files.len()), text: move out })
+    files
+}
+
+priv fn start() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(HEADER)
+    b
+}
+
+priv fn file_name(n: u64) -> str { if n < 10 { "lexers_0$n.blood" } else { "lexers_$n.blood" } }
+
+/// The memory's start, the globals, and the functions that the host calls.
+priv fn memory_file(m: Module) -> File {
+    let out = start()
+    out.push_str("\nconst PAGES: u64 = ${m.pages}\n\n/// The memory that the lexers work in, and their global variables.\npub struct Memory {\n    pub bytes: Vec<u8>\n    /// How many more calls and turns of a loop may run; below 0 once something went wrong.\n    pub fuel: i64\n")
+    for i in 0..m.globals.len() { out.push_str("    g$i: ${m.globals[i].ty.blood()}\n") }
+    out.push_str("}\n\n/// Lexers without a memory, which can't do anything yet.\npub fn Memory.none() -> Memory {\n    Memory {\n        bytes: []\n        fuel: 0\n")
+    for i in 0..m.globals.len() {
+        let g = m.globals[i]
+        let start = if g.ty == .I32 { g.start.to_u32().to_u64() } else { g.start.to_u64() }
+        out.push_str("        g$i: $start\n")
+    }
+    out.push_str("    }\n}\n\npub fn Memory.new() -> Memory {\n    let m = Memory.none()\n    m.bytes = std.Vec.zeroed_u8(PAGES * PAGE)\n    for s in SPANS { m.bytes.copy_from_slice(s.0, DATA, s.1, s.2) }\n    m\n}\n")
+    for e in m.exports {
+        if !e.is_function {
+            out.push_str("\npub fn Memory.${snake(e.name)}(m: Memory) -> ${m.globals[e.index].ty.blood()} { m.g${e.index} }\n")
+            continue
+        }
+        let s = m.signature_of(e.index)
+        out.push_str("\npub fn Memory.${snake(e.name)}(mut m: Memory")
+        for i in 0..s.params.len() { out.push_str(", a$i: ${s.params[i].blood()}") }
+        out.push_str(")")
+        if s.result is .Some(ty) { out.push_str(" -> ${ty.blood()}") }
+        out.push_str(" {\n    m.refuel()\n    f${e.index}(mut m")
+        for i in 0..s.params.len() { out.push_str(", a$i") }
+        out.push_str(")\n}\n")
+    }
+    data(m, mut out)
+    File { name: "memory.blood", text: move out }
+}
+
+/// The data that the memory starts with, in one piece, and where each part of it goes.
+priv fn data(m: Module, mut out: std.bytes.Bytes) {
+    let total: u64 = 0
+    out.push_str("\n/// Where in the memory, from where in `DATA`, and how much.\nconst SPANS: [(u64, u64, u64); ${m.data.len()}] = [\n")
+    for d in m.data {
+        out.push_str("    (${d.at}, $total, ${d.to - d.from}),\n")
+        total += d.to - d.from
+    }
+    out.push_str("]\n\nconst DATA: [u8; $total] = b\"")
+    for d in m.data { for i in d.from..d.to { escape(m.bytes[i], mut out) } }
+    out.push_str("\"\n")
+}
+
+priv fn escape(b: u8, mut out: std.bytes.Bytes) {
+    if b == '"' || b == '\\' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else if b >= ' ' && b <= '~' { out.push_byte(b) } else {
+        out.push_str("\\x")
+        out.push_hex(b.to_u64(), 2, .Lower)
+    }
+}
+
+priv fn snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte('_')
+            out.push_byte(b + 32)
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The function that a call through the table with signature `s` gets to.
+priv fn indirect_call(m: Module, s: u64, mut out: std.bytes.Bytes) {
+    let signature = m.signatures[s]
+    let args = ""
+    out.push_str("\npriv fn indirect$s(mut m: Memory, at: u32")
+    for i in 0..signature.params.len() {
+        out.push_str(", a$i: ${signature.params[i].blood()}")
+        args.push(", a$i")
+    }
+    out.push_str(")")
+    if signature.result is .Some(ty) { out.push_str(" -> ${ty.blood()}") }
+    out.push_str(" {\n    match at {\n")
+    for i in 0..m.table.len() {
+        if m.table[i] is .Some(f) { if m.signature_of(f) == signature { out.push_str("        $i => f$f(mut m$args)\n") } }
+    }
+    out.push_str("        _ => {\n            m.trap()\n")
+    if signature.result is .Some(ty) { out.push_str("            ${ty.zero()}\n") }
+    out.push_str("        }\n    }\n}\n")
+}

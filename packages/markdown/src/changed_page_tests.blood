@@ -1,0 +1,182 @@
+/// The page of a change, in a window.
+namespace markdown.tests
+
+struct Reader {
+    p: markdown.ChangedPage
+    shelf: markdown.Shelf = markdown.Shelf {}
+    w: f32 = 0.0
+    h: f32 = 0.0
+    copied: str = ""
+    link: str = ""
+    clicked: Option<u64> = .None
+    alt: str = ""
+}
+enum ReaderMsg { Page { e: ui.InputEvent } }
+
+impl ui.App<ReaderMsg> for Reader {
+    fn draw(s: Reader, mut v: ui.View<ReaderMsg>) {
+        v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            s.p.draw(mut v, "page", s.shelf, (0.0, s.h), 0, { move e => ReaderMsg.Page { e } })
+        }
+    }
+    fn on(mut s: Reader, msg: ReaderMsg, mut _cmds: ui.Cmds<ReaderMsg>) {
+        match msg {
+            .Page { e } => {
+                let did = s.p.handle(e)
+                if did.copy is .Some(t) { s.copied = "$t" }
+                if did.link is .Some(t) { s.link = "$t" }
+                let w = s.w
+                if did.picture is .Some(i) { s.clicked = .Some(i); s.alt = did.alt.clone() }
+                if did.grew { s.p.fit(w, mut s.shelf) }
+            }
+        }
+    }
+}
+
+fn reader(old: str, new: str, w: f32, h: f32, path: str = "a.md") -> kit.Rig<Reader, ReaderMsg> needs { ui.WindowHost, kit.Fonts } {
+    let r: kit.Rig<Reader, ReaderMsg> = kit.Rig.open(Reader { p: markdown.ChangedPage.new(old, new, path), w, h }, w, h)
+    let _ = r.run.font(kit.FACE_CODE, ".AppleSystemUIFontMonospaced-Regular", 0)
+    let _ = r.run.font(kit.FACE_CODE_BOLD, ".AppleSystemUIFontMonospaced-Bold", 0)
+    kit.load_icons(mut r.run)
+    r.turn()
+    let host: u64 = 0
+    let _ = r.run.with_window(1) { mut window => host = window.core.host_handle() }
+    r.s.p.follow(host)
+    calm(mut r)
+    r
+}
+
+fn calm(mut r: kit.Rig<Reader, ReaderMsg>) needs { ui.WindowHost } {
+    let w = r.s.w
+    r.s.p.fit(w, mut r.s.shelf)
+    let _ = r.s.p.settle(mut r.s.shelf)
+    r.run.invalidate_all()
+    r.turn()
+    r.turn()
+}
+
+const OLD: str = "# Beak\n\nIt reads diffs with ease and speed.\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n\n- [ ] first task\n- second thing\n- third\n\n| a | b |\n|---|--:|\n| one | 1 |\n| two | 2 |\n\n```rust\nfn a() {}\nlet x = 1;\n```\n\nA paragraph that goes away.\n"
+const NEW: str = "# Beak\n\nIt reads diffs with [ease](https://example.com) and **great** speed.\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n\n- [x] first task\n- second new thing\n- third\n- fourth\n\n| a | b | c |\n|---|--:|---|\n| one | 1 | x |\n| three | 3 | y |\n\n```rust\nfn a() {}\nlet x = 2;\n```\n\n> Something quoted [here](docs/a.md) at the end.\n"
+
+test "a change shows as a page" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = reader(OLD, NEW, 900.0, 900.0)
+        picture(r.png(), "changed")
+        assert r.s.p.height() > 500.0
+        let before = r.s.p.height()
+        // The fold is the first thing below the paragraph after the one that changed.
+        let y: f32 = 0.0
+        for i in 0..200u64 {
+            let at = i.to_f32() * 5.0
+            r.move_to(450.0, at)
+            if r.s.p.is_over_link() {
+                y = at
+                break
+            }
+        }
+        r.click(450.0, y + 4.0)
+        calm(mut r)
+        assert r.s.p.height() > before
+        picture(r.png(), "changed-open")
+        r.close()
+    }
+}
+
+test "text of a changed page is selected and copied, and links are followed" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = reader("old\n\nword here\n", "[new](x.md)\n\nword here\n", 900.0, 400.0)
+        r.drag(62.0, 30.0, 700.0, 390.0)
+        r.key('c', kit.CMD)
+        assert r.s.copied.contains("new\nword here")
+        let found = ""
+        for i in 0..60u64 {
+            r.click(66.0, 4.0 + i.to_f32() * 5.0)
+            if r.s.link.len() > 0 { found = r.s.link.clone() }
+        }
+        assert found == "x.md"
+        r.close()
+    }
+}
+
+test "a change that doesn't show says so" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = reader("a\nb\n", "a\n b\n", 900.0, 300.0)
+        r.key('a', kit.CMD)
+        assert r.s.p.height() > 60.0
+        picture(r.png(), "changed-nothing")
+        let e = reader("", "", 900.0, 300.0)
+        e.close()
+        r.close()
+    }
+}
+
+test "a changed page resolves pictures in a table and keeps links and selection around them" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let new = "| a | b |\n| --- | --- |\n| before ![Pic][plot] [after](next.md) | x |\n\n[plot]: pic.png\n"
+        let r = reader("", new, 700.0, 400.0, "docs/a.md")
+        let wanted = r.s.shelf.wanted()
+        assert wanted.len() == 1
+        match r.s.shelf.what(wanted[0]) {
+            .File { path } => assert path == "docs/pic.png",
+            _ => assert false,
+        }
+        let before = r.s.p.height()
+        r.s.shelf.put(wanted[0], .Ok(cell_picture_ramp(120, 60)))
+        let _ = r.run.with_window(1) { mut window => let _ = r.s.shelf.hang(mut window) }
+        calm(mut r)
+        assert r.s.p.height() > before
+        let key = "root/page/block 0 grid 0 cell 0/across"
+        assert r.speak(key) == "Pic, image"
+        let .Some(box) = r.rect("$key/round") else { r.close(); assert false; return }
+        assert box.w == 120.0 && box.h == 60.0
+        r.click(box.x + 50.0, box.y + 30.0)
+        assert r.s.clicked == .Some(wanted[0]) && r.s.alt == "Pic"
+        r.click(box.x + 12.0, box.y + box.h + 11.0)
+        assert r.s.link == "next.md"
+        r.drag(52.0, 20.0, 690.0, 330.0)
+        r.key('c', kit.CMD)
+        assert r.s.copied.contains("before") && r.s.copied.contains("after")
+        r.close()
+    }
+}
+
+test "each reused layout keeps pending drawings and table pictures until a reply" {
+    let source = "intro\n\n![Plot](one.png)\n\n| title |\n| --- |\n| ![Map](two.png) |\n\n```mermaid\ngraph LR\n A-->B\n```\n"
+    let page = markdown.ChangedPage.new("", source, "a.md")
+    let live = markdown.Live {}
+    let e = editor.Edit.new(source, .Page)
+    let shelf = markdown.Shelf {}
+    for w in [700.0f32, 700.0, 734.0, 734.0, 700.0] {
+        shelf.begin_layout()
+        page.fit(w, mut shelf)
+        assert shelf.wanted().len() == 3
+        live.fit(e, mut shelf, "a.md", w, 400.0)
+        assert shelf.wanted().len() == 4
+        shelf.begin_layout()
+        assert shelf.wanted().is_empty()
+        live.fit(e, mut shelf, "a.md", w, 400.0)
+        assert shelf.wanted().len() == 3
+    }
+}
+
+test "unvisited pages count removed list items, fence lines and table rows" {
+    let list = markdown.ChangedPage.new("- a\n- b\n- c\n- d\n", "- a\n- c\n- d\n", "a.md")
+    let code = markdown.ChangedPage.new("~~~\nfoo\nbar\nbaz\n~~~\n", "~~~\nfoo\nbaz\n~~~\n", "b.md")
+    let table = markdown.ChangedPage.new("| Key |\n| --- |\n| first |\n| second |\n", "| Key |\n| --- |\n| first |\n", "c.md")
+    assert list.estimate() == 56.0 + 4.0 * 23.0 + 3.0 * 4.0
+    assert code.estimate() == 56.0 + 20.0 + 3.0 * 19.0
+    assert table.estimate() == 56.0 + 2.0 + 3.0 * 35.0
+    assert list.height() == 0.0 && code.height() == 0.0 && table.height() == 0.0
+}
+
+test "unvisited pages count hard breaks in unchanged text and respect open folds" {
+    let text = ""
+    for _ in 0..19 { text.push("line  \n") }
+    text.push("last\n\n")
+    let p = markdown.ChangedPage.new("${text}before\n", "${text}after\n", "a.md")
+    assert p.estimate() >= 21.0 * 23.0
+    let folded = markdown.ChangedPage.new("intro\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n", "intro changed\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n\nSame five.\n", "b.md")
+    let h = folded.estimate()
+    folded.open_folds([2u64])
+    assert folded.estimate() > h + 60.0
+}

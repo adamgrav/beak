@@ -1,0 +1,156 @@
+namespace diffs.tests
+
+/// The changes of a file as one line each: ` ` for one that stays, `-` and `+` for others, with `~`
+/// after those that sit beside another.
+fn lines_of(f: diffs.FileDiff) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in f.chunks {
+        if !c.changed { for k in 0..c.old_n { out.push(" ${f.old.line(c.old + k)}") }; continue }
+        for k in 0..c.old_n { out.push("-${if k < c.pairs() { "~" } else { "" }}${f.old.line(c.old + k)}") }
+        for k in 0..c.new_n { out.push("+${if k < c.pairs() { "~" } else { "" }}${f.new.line(c.new + k)}") }
+    }
+    out
+}
+
+fn of(old: str, new: str, context: u32 = 4) -> diffs.FileDiff { diffs.diff(.Some("a"), .Some("a"), old.clone(), new.clone(), diffs.Options { context }) }
+
+test "changes far apart are hunks of their own, with lines around them" {
+    let old = ""
+    for n in 1..21u64 { old.push("line $n\n") }
+    let new = old.replace("line 5\n", "line five\n").replace("line 17\n", "").replace("line 20\n", "line 20\nline 21\n")
+    let f = of(old, new, 3)
+    let at = [(h.old + 1, h.old_n, h.new + 1, h.new_n) for h in f.hunks]
+    assert at == [(2, 7, 2, 7), (14, 7, 14, 7)]
+    assert (f.additions, f.deletions) == (2, 2)
+    let c = f.chunks[1]
+    assert f.changed_words(c, .New, 0) is .Some(w) && f.new.line(c.new)[w.from.to_u64()..w.to.to_u64()] == "five"
+}
+
+test "a last line without a break differs from one with it" {
+    let f = of("one\ntwo", "one\ntwo\n")
+    assert lines_of(f) == [" one", "-~two", "+~two"]
+    assert f.lacks_break(.Old, 1) && !f.lacks_break(.New, 1) && !f.lacks_break(.Old, 0)
+    assert of("same", "same").hunks.is_empty() && of("same\n", "same\n").hunks.is_empty()
+    // Other line breaks alone are no change.
+    assert of("one\r\ntwo\r\n", "one\ntwo\n").hunks.is_empty()
+    assert lines_of(of("one\r\ntwo\r\n", "one\r\nthree\r\n")) == [" one", "-~two", "+~three"]
+}
+
+test "what is not text has no lines" {
+    let f = of("a\u{0}b", "c")
+    assert f.binary && f.hunks.is_empty() && f.old.len() == 0 && f.last_line() == 0
+    assert diffs.without_lines(.Some("a"), .None).status == .Deleted
+}
+
+test "files that are new, gone or moved" {
+    let f = diffs.diff(.None, .Some("new"), "", "a\nb\n")
+    assert f.status == .Added && f.sole_side() == .Some(.New) && f.path() == "new" && f.additions == 2
+    let f = diffs.diff(.Some("old"), .None, "a\n", "")
+    assert f.status == .Deleted && f.sole_side() == .Some(.Old) && f.path() == "old" && f.deletions == 1
+    let f = diffs.diff(.Some("old"), .Some("new"), "", "a\n")
+    assert f.status == .Renamed && f.sole_side() is .None
+    assert of("", "a\n").sole_side() == .Some(.New) && of("a\n", "").sole_side() == .Some(.Old) && of("a\n", "b\n").sole_side() is .None
+}
+
+test "a removed line sits beside the added one it is most like" {
+    let old = "let total_amount = compute_invoice_total(items, discount_rate);\n"
+    let new = "// Prepare billing state.\nlet currency = Currency::Usd;\nlet total_amount = compute_invoice_total(items, updated_rate);\n"
+    let f = of(old, new)
+    assert lines_of(f) == [
+        "+// Prepare billing state.", "+let currency = Currency::Usd;",
+        "-~let total_amount = compute_invoice_total(items, discount_rate);",
+        "+~let total_amount = compute_invoice_total(items, updated_rate);",
+    ]
+    let c = f.chunks[1]
+    assert f.changed_words(c, .Old, 0) is .Some(w) && f.old.line(0)[w.from.to_u64()..w.to.to_u64()] == "discount_rate"
+    assert f.changed_words(c, .New, 0) is .Some(w) && f.new.line(2)[w.from.to_u64()..w.to.to_u64()] == "updated_rate"
+}
+
+test "the words that changed" {
+    let none: (u16, u16) = (0, 0)
+    let cases: Vec<(str, str, (u16, u16), (u16, u16))> = [
+        ("same", "same", none, none), ("", "", none, none), ("", "hello", none, (0, 5)), ("hello", "", (0, 5), none),
+        ("let count = 1;", "let total = 1;", (4, 9), (4, 9)), ("let x = 1;", "let mut x = 1;", none, (4, 8)),
+        ("foo(a, b);", "foo(a);", (5, 8), none), ("fn f()", "fn f(a: i32)", none, (5, 11)), ("fn f(a: i32)", "fn f()", (5, 11), none),
+        ("café = 1", "café = 2", (8, 9), (8, 9)), ("a\r\nb", "a\nb", (1, 3), (1, 2)), ("   ", "\t\t", (0, 3), (0, 2)),
+    ]
+    for (old, new, a, b) in cases {
+        let (x, y) = diffs.word_diff(old, new)
+        assert (x.from, x.to) == a && (y.from, y.to) == b
+    }
+    let long = std.text.repeat("a", 999)
+    let (x, _) = diffs.word_diff("${long}x", "${long}y")
+    assert (x.from, x.to) == (0, 1000)
+    let (x, _) = diffs.word_diff("${long}xx", "${long}yy")
+    assert (x.from, x.to) == none
+    // These count as two each.
+    let (x, _) = diffs.word_diff(std.text.repeat("😀", 501), std.text.repeat("😎", 501))
+    assert (x.from, x.to) == none
+}
+
+/// Lines out of a few, so that many are alike.
+fn random_text(mut r: std.rand.Rng, most: u64) -> str {
+    let out = ""
+    let n = r.below(most)
+    for i in 0..n {
+        out.push(match r.below(12) { 0 => "", 1 => "}", 2 => "    x = ${r.below(4)};", 3 => "\tlet é = 漢;", 4 => "a b c ${r.below(3)}", _ => "line ${r.below(9)}" })
+        if i + 1 < n || r.below(4) > 0 { out.push(if r.below(15) == 0 { "\r\n" } else { "\n" }) }
+    }
+    out
+}
+
+/// A text that some lines of `text` were changed for.
+fn random_change(mut r: std.rand.Rng, text: str) -> str {
+    let out = ""
+    for line in std.text.split_views(text, "\n") {
+        match r.below(14) {
+            0 => {}
+            1 => out.push("new ${r.below(5)}\n$line\n")
+            2 => out.push("$line more\n")
+            _ => out.push("$line\n")
+        }
+    }
+    if r.below(3) > 0 && out.len() > 0 { out[..out.len() - 1].clone() } else { out }
+}
+
+/// The new text, made of the old one and what the diff says of it.
+fn applied(f: diffs.FileDiff) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u32 = 0
+    for c in f.chunks {
+        for n in at..c.old { out.push(f.old.line(n).to_owned()) }
+        for k in 0..c.new_n { out.push(if c.changed { f.new.line(c.new + k).to_owned() } else { f.old.line(c.old + k).to_owned() }) }
+        at = c.old + c.old_n
+    }
+    for n in at..f.old.len() { out.push(f.old.line(n).to_owned()) }
+    out
+}
+
+test "a diff turns one text into the other" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..200u64 {
+        let old = random_text(mut r, 40)
+        let new = if r.below(4) == 0 { random_text(mut r, 40) } else { random_change(mut r, old) }
+        let f = of(old, new, r.below(6).to_u32())
+        assert applied(f) == [f.new.line(n).to_owned() for n in 0..f.new.len()]
+        // Hunks go down both texts and don't touch, and their chunks fill them.
+        let (old_at, new_at): (u32, u32) = (0, 0)
+        for h in f.hunks {
+            assert h.old >= old_at && h.new - new_at == h.old - old_at
+            let (i, j) = (h.old, h.new)
+            for c in h.from..h.to {
+                let c = f.chunks[c.to_u64()]
+                assert c.old == i && c.new == j && c.old_n + c.new_n > 0 && (c.changed || c.old_n == c.new_n)
+                i += c.old_n
+                j += c.new_n
+            }
+            assert i == h.old + h.old_n && j == h.new + h.new_n
+            old_at = i
+            new_at = j
+        }
+        let gone: u32 = 0
+        for c in f.chunks { if c.changed { gone += c.old_n } }
+        assert gone == f.deletions
+        for n in 0..f.new.len() { assert f.new.line_at(f.new.span(n).0) == n }
+    }
+}

@@ -1,0 +1,209 @@
+/// Where one types, for what macOS shows there: the shape of the pointer, and the choices of an input
+/// method. Accents that take two keys need it as well: macOS puts them together only once it is told
+/// that there is text.
+namespace beak
+
+/// All places with text.
+priv const WRITTEN: [Place; 12] = [.Palette, .Name, .Note, .Find, .With, .Search, .SearchWith, .Message, .Start, .Terminal, .Diff, .Editor]
+
+/// The element at a place, whether it shows or not.
+fn Window.element(s: Window, on: Place) -> ui.Id {
+    match on {
+        .Editor => text_of(s.pane.id)
+        // Page actions need keyboard navigation and Undo even in reading mode.
+        .Page => if s.pane.current() is .Some(b) && b.is_page() { text_of(s.pane.id) } else { ui.Id.none() }
+        .Diff | .Note => {
+            // A review can be composed beside the active file. Use the
+            // pane drawing the diff for both its input and its note.
+            if s.front_diff() is .None { return ui.Id.none() }
+            let side = if s.in_diff() { s.pane.id } else { s.beside[0].id }
+            let end = if on is .Diff { "input" } else {
+                let .Some(d) = s.review.draft else { return ui.Id.none() }
+                "views/clip/annotation/#${d.note.id}/note/note/card/text/field"
+            }
+            kit.id_of("app/window/all/body/right/main/panes/pane-$side/below/changes/diff/$end")
+        }
+        .Terminal => kit.id_of("app/window/all/body/right/panel/terminal/${terminal.SCREEN}")
+        .Tree => kit.id_of("app/window/all/body/sidebar/tree/files/rows")
+        .Palette => kit.id_of("app/window/palette/card/typed/field")
+        .Find => kit.id_of("app/window/all/body/right/main/find/card/all/fields/bar/field")
+        .With => kit.id_of("app/window/all/body/right/main/find/card/all/fields/replace/field")
+        .Search => kit.id_of("app/window/all/body/sidebar/search/fields/both/what/field")
+        .SearchWith => kit.id_of("app/window/all/body/sidebar/search/fields/both/with/field")
+        .Message => kit.id_of("app/window/all/body/sidebar/source/changes/message/text/field")
+        .Name => kit.id_of("app/window/all/body/sidebar/tree/naming/name/field")
+        .Start => kit.id_of("app/window/all/body/right/main/start/page/find/field")
+        .Enlarged => markdown.Enlarged.close_id(kit.id_of("app/window/enlarged"))
+        _ => ui.Id.none()
+    }
+}
+
+/// The Start field and a restored editor can receive text in the first
+/// poll, before the window's focus notification. Seed the route once when
+/// opening. Returning to a window must leave a later field choice alone.
+fn Window.focus_opened(s: Window, mut session: ui.Session<Msg>) {
+    if s.edits.ask is .Some(_) || s.enlarged is .Some(_) || s.palette is .Some(_) || s.naming is .Some(_) { return }
+    let target: Place = if s.is_blank() { .Start } else {
+        let .Some(b) = s.pane.current() else { return }
+        if !b.focused || b.is_picture() || b.diff is .Some(_) { return }
+        .Editor
+    }
+    let floor = session.cmd_floor()
+    let cmds = session.take_cmds()
+    cmds.focus(s.element(target))
+    session.queue_cmds(move cmds)
+    let _ = session.next_send(floor)
+}
+
+/// Where the caret is in that element.
+priv fn Window.caret_at(mut s: Window, on: Place) -> Option<ui.Rect> {
+    match on {
+        .Editor => match s.pane.current() { .Some(b) => if b.is_page() { if b.focused { .Some(b.page.caret_rect(b.edit)) } else { .None } } else { .Some(b.view.caret_rect(b.edit)) }, .None => .None }
+        .Diff => s.changes.d.caret_rect(s.changes.files)
+        .Terminal => s.terminals.caret()
+        _ => {
+            let at: Option<ui.Rect> = .None
+            s.with_field(on) { mut f => at = .Some(f.page.caret_rect(f.edit)) }
+            at
+        }
+    }
+}
+
+/// An editor node is reused across tabs. Marked text belongs to one
+/// buffer in one window, even while the native responder stays the same.
+struct InputOwner {
+    focus: ui.Id = ui.Id.none()
+    place: Place = .Nowhere
+    folder: u64 = 0
+    buffer: Option<(u64, As)> = .None
+    terminal: Option<u64> = .None
+    inline_file: Option<(u64, u32)> = .None
+    active: bool = false
+    marked: bool = false
+}
+
+fn Window.input_owner(s: Window, focus: ui.Id) -> InputOwner {
+    let on = s.typing.place
+    if s.typing.focus != focus || (!focus.is_none() && (on is .Nowhere || s.element(on) != focus)) {
+        on = .Nowhere
+        if !focus.is_none() {
+            for at in WRITTEN { if s.element(at) == focus { on = at; break } }
+        }
+    }
+    let next = InputOwner { focus, place: on, folder: s.folder_epoch }
+    if on is .Editor && s.pane.current() is .Some(b) {
+        next.buffer = .Some((b.id, b.shown))
+        next.marked = b.is_composing()
+    } else if on is .Terminal {
+        next.terminal = s.terminals.typing()
+        next.marked = s.terminals.is_composing()
+    } else if on is .Diff && s.front_diff() is .Some(b) && s.changes.d.editing.file is .Some(file) {
+        next.inline_file = .Some((b.id, file))
+        next.marked = !s.changes.d.preedit().is_empty()
+    } else { next.marked = s.field_marked(on) }
+    next
+}
+
+fn InputOwner.ends(old: InputOwner, next: InputOwner) -> bool {
+    old.active && (!next.active || old.focus != next.focus || old.folder != next.folder ||
+        old.buffer != next.buffer || old.terminal != next.terminal || old.inline_file != next.inline_file ||
+        (old.marked && !next.marked))
+}
+
+/// Publish the range of the active editor. A terminal has no backing
+/// document for the input method and composes at a local origin.
+fn Window.ime_cursor(s: Window, on: Place, rect: ui.Rect) -> ui.ImeCursor {
+    let range = (0u32, 0u32)
+    if on is .Editor && s.pane.current() is .Some(b) {
+        range = if b.is_page() { b.page.utf16_range(b.edit) } else { b.edit.utf16_range() }
+    } else if on is .Diff && s.changes.d.editing.file is .Some(_) {
+        range = s.changes.d.editing.edit.utf16_range()
+    } else if s.field_at(on) is .Some(f) { range = f.edit.utf16_range() }
+    ui.ImeCursor.at(rect, range.0, range.1)
+}
+
+struct Announced {
+    operation: Option<(u64, repo.Doing, u64)> = .None
+    update: Option<str> = .None
+}
+
+/// The macOS host needs an explicit announcement. Describe only the
+/// visible status, never a hidden error, program list or every percentage.
+fn Window.next_announcement(mut s: Window) -> Option<str> {
+    let banner = s.snapshot.doing is .Some(_) && s.screen is .Changes &&
+        s.edits.git && s.sidebar_open && s.has_side()
+    if !banner { s.announced.operation = .None }
+    if !s.pill.open { s.announced.update = .None }
+    if !s.key_window || s.edits.ask is .Some(_) || s.enlarged is .Some(_) { return .None }
+    let message: Option<str> = .None
+    if banner && s.snapshot.doing is .Some(doing) {
+        let state = (s.folder_epoch, doing, s.source.conflicts)
+        if s.announced.operation != .Some(state) {
+            s.announced.operation = .Some(state)
+            message = .Some(operation_label(doing, s.source.conflicts))
+        }
+    }
+    if s.pill.open {
+        let status = pill_line(s.updates.phase)
+        if !(s.announced.update is .Some(previous) && previous == status) {
+            s.announced.update = .Some(status.clone())
+            return .Some(if message is .Some(earlier) { "$earlier $status" } else { status })
+        }
+    }
+    message
+}
+
+/// Tells macOS where the caret is, once per turn: Blood takes that back whenever the focus moves.
+pub fn World.compose(mut w: World, mut r: ui.app.Runner<u32, Msg>) needs { ui.WindowHost } {
+    // A different window may already be in front by the time the
+    // previous key window receives its last focus notification.
+    for i in 0..w.app.windows.len() {
+        if w.app.windows[i].key_window || w.app.windows[i].typing.active {
+            w.compose_window(i, mut r)
+        }
+    }
+}
+
+priv fn World.compose_window(mut w: World, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { ui.WindowHost } {
+    let win = w.app.windows[i].key
+    let _ = r.with_host(win) { mut window, scene =>
+        let focus = if w.app.windows[i].key_window { scene.focused() } else { ui.Id.none() }
+        let next = w.app.windows[i].input_owner(focus)
+        let at: Option<ui.Rect> = if next.place is .Nowhere { .None } else { w.app.windows[i].caret_at(next.place) }
+        let cursor = ui.ImeCursor.inactive()
+        if at is .Some(c) && scene.rect_of(focus) is .Some(within) {
+            cursor = w.app.windows[i].ime_cursor(next.place, ui.Rect.new(within.x + c.x, within.y + c.y, c.w, c.h))
+            next.active = true
+        }
+        if w.app.windows[i].typing.ends(next) { let _ = window.set_ime_cursor(ui.ImeCursor.inactive()) }
+        if next.active { let _ = window.set_ime_cursor(cursor) }
+        w.app.windows[i].typing = next
+        if w.app.windows[i].next_announcement() is .Some(message) {
+            let _ = window.a11y_announce(message, true)
+        }
+    }
+}
+
+/// Where there is text to type in or to select, besides the diff and the terminal.
+fn World.texts(w: World, mut r: ui.app.Runner<u32, Msg>, win: u32) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let .Some(i) = w.app.at(win) else { return out }
+    let _ = r.with_host(win) { mut _, scene =>
+        let s = w.app.windows[i]
+        for on in WRITTEN {
+            if on is .Editor | .Diff | .Terminal { continue }
+            if scene.rect_of(s.element(on)) is .Some(at) { out.push(at) }
+        }
+        let panes: Vec<u64> = [s.pane.id]
+        for p in s.beside { panes.push(p.id) }
+        for id in panes {
+            // The numbers of the lines are for pressing.
+            let b = if id == s.pane.id { s.pane.current() } else { s.beside[0].current() }
+            let numbers: f32 = if b is .Some(b) && b.shown is .Source { b.view.gutter(b.edit) } else { 0.0 }
+            if scene.rect_of(text_of(id)) is .Some(at) { out.push(ui.Rect.new(at.x + numbers, at.y, at.w - numbers, at.h)) }
+        }
+    }
+    out
+}
+
+priv fn text_of(side: u64) -> ui.Id { kit.id_of("app/window/all/body/right/main/panes/pane-$side/below/buffer/text") }

@@ -1,0 +1,631 @@
+/// One function's instructions as a tree of statements.
+///
+/// The operand stack holds Blood expressions that nothing has evaluated yet. An instruction takes
+/// its operands off the stack and puts its own expression there; one that changes something first
+/// gives a name to each value waiting on the stack that would read differently afterwards.
+/// Comparisons stay a `bool`, and compared lanes a mask, until something wants their number.
+namespace codegen
+
+/// How an expression says its value.
+@derive(Copy, Eq)
+priv enum Form { Number, Bool, Mask }
+
+/// A value on the stack.
+priv struct Value {
+    text: str
+    ty: Ty
+    form: Form = .Number
+    /// Whether `text` needs no brackets inside another expression.
+    atom: bool = true
+    constant: Option<i64> = .None
+    /// What it reads, and so what may not change before it is evaluated.
+    locals: Vec<u64> = []
+    memory: bool = false
+    globals: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Function, Block, Loop, If, Else }
+
+/// A block that is still open.
+priv struct Frame {
+    kind: Kind
+    label: u64
+    /// How many values were on the stack when it opened.
+    height: u64
+    result: Option<Ty>
+    cond: str = ""
+    body: Vec<Stmt> = []
+    /// The first half of an `If`, once its `else` came.
+    then: Vec<Stmt> = []
+}
+
+pub struct Function {
+    pub locals: Vec<Ty>
+    pub params: u64
+    /// The locals that are ever set.
+    pub changes: Vec<bool>
+    pub body: Vec<Stmt>
+    /// The names that anything reads.
+    pub read: Set<str>
+    /// The signatures that it calls through the table.
+    pub indirect: Vec<u64>
+    priv stack: Vec<Value>
+    priv frames: Vec<Frame>
+    priv names: u64
+    priv labels: u64
+}
+
+pub fn Function.read(m: Module, index: u64) -> Function fails { Unsupported } {
+    let code = m.code[index - m.imports.len()]
+    let signature = m.signature_of(index)
+    let f = Function {
+        locals: signature.params.clone()
+        params: signature.params.len()
+        changes: []
+        body: []
+        read: Set.new()
+        indirect: []
+        stack: []
+        frames: [Frame { kind: .Function, label: 0, height: 0, result: signature.result }]
+        names: 0
+        labels: 1
+    }
+    let r = Reader { at: code.from }
+    for _ in 0..r.count(m.bytes)? {
+        let n = r.count(m.bytes)?
+        let ty = r.ty(m.bytes)?
+        for _ in 0..n { f.locals.push(ty) }
+    }
+    f.changes = changed_locals(m.bytes, Reader { at: r.at }, code.to, f.locals.len())?
+    // After a jump: how many blocks deep the code is that can never run.
+    let dead: Option<u64> = .None
+    while r.at < code.to {
+        let at = r.at
+        let op = r.byte(m.bytes)?
+        if dead is .Some(depth) {
+            skip_operands(mut r, m.bytes, op)?
+            match op {
+                0x02 | 0x03 | 0x04 => { dead = .Some(depth + 1) }
+                0x0b if depth > 0 => { dead = .Some(depth - 1) }
+                0x05 | 0x0b if depth == 0 => {
+                    dead = .None
+                    let height = f.frames[f.frames.len() - 1].height
+                    f.stack.truncate(height)
+                    if op == 0x05 { f.start_else() } else { f.end(false) }
+                }
+                _ => {}
+            }
+            continue
+        }
+        if f.instruction(m, mut r, op, at)? { dead = .Some(0) }
+    }
+    if !f.frames.is_empty() { fail Unsupported { what: "function $index ends early", at: code.to } }
+    sweep(mut f)
+    f
+}
+
+priv fn Function.line(mut f: Function, move text: str) { f.add(.Line(move text)) }
+
+/// Adds `s` to the innermost block, if control ever gets there.
+priv fn Function.add(mut f: Function, move s: Stmt) {
+    let last = f.frames.len() - 1
+    if !runs_on(f.frames[last].body) { return }
+    f.frames[last].body.push(move s)
+}
+
+priv fn Function.push(mut f: Function, move v: Value) { f.stack.push(move v) }
+
+/// A module that is valid never takes more than there is.
+priv fn Function.pop(mut f: Function) -> Value { f.stack.pop() ?? Value { text: "0", ty: .I32 } }
+
+/// `n`, that a variable of this function was given.
+priv fn Function.name(mut f: Function) -> str {
+    f.names += 1
+    "t${f.names}"
+}
+
+/// Gives a name to the waiting value at `i`, evaluating it here.
+priv fn Function.keep(mut f: Function, i: u64) {
+    let name = f.name()
+    let v = std.mem.replace(mut f.stack[i], Value { text: name.clone(), ty: .I32 })
+    let ty = match v.form {
+        .Number => v.ty.blood()
+        .Bool => "bool"
+        .Mask => "simd<bool, 16>"
+    }
+    f.stack[i].ty = v.ty
+    f.stack[i].form = v.form
+    f.add(.Let { name, ty, value: v.text })
+}
+
+/// Names every waiting value that what a block does could change.
+priv fn Function.keep_all(mut f: Function) {
+    for i in 0..f.stack.len() {
+        let v = f.stack[i]
+        if v.memory || v.globals || !v.locals.is_empty() { f.keep(i) }
+    }
+}
+
+priv fn Function.keep_readers(mut f: Function, memory: bool, globals: bool) {
+    for i in 0..f.stack.len() {
+        if memory && f.stack[i].memory || globals && f.stack[i].globals { f.keep(i) }
+    }
+}
+
+priv fn Function.keep_local(mut f: Function, local: u64) {
+    for i in 0..f.stack.len() {
+        if f.stack[i].locals.contains(local) { f.keep(i) }
+    }
+}
+
+/// `v` as an operand of something that binds tighter than it might.
+priv fn operand(v: Value) -> str {
+    let t = number(v)
+    if v.atom || v.form != .Number { move t } else { "($t)" }
+}
+
+/// `v` as its WebAssembly number.
+priv fn number(v: Value) -> str {
+    match v.form {
+        .Number => v.text.clone()
+        .Bool => "b32(${v.text})"
+        .Mask => "lanes(${v.text})"
+    }
+}
+
+/// `v` as a condition.
+priv fn condition(v: Value) -> str {
+    if v.form == .Bool { v.text.clone() } else { "${operand(v)} != 0" }
+}
+
+/// `v` as a literal that says its own type, where the other operand doesn't.
+priv fn typed(v: Value) -> str {
+    if v.constant is .Some(_) { "${v.text}${v.ty.blood()}" } else { operand(v) }
+}
+
+/// `v` as a signed number.
+priv fn signed(v: Value) -> str {
+    if v.constant is .Some(n) { if n < 0 { "($n)" } else { "$n" } } else if v.ty == .I64 { "${operand(v)}.to_i64()" } else { "${operand(v)}.to_i32()" }
+}
+
+/// What an expression made of `parts` reads.
+priv fn made(move text: str, ty: Ty, move parts: Vec<Value>) -> Value {
+    let v = Value { text: move text, ty }
+    for p in parts {
+        for l in p.locals { if !v.locals.contains(l) { v.locals.push(l) } }
+        v.memory = v.memory || p.memory
+        v.globals = v.globals || p.globals
+    }
+    v
+}
+
+priv fn constant(value: i64, ty: Ty) -> Value {
+    let text = if ty == .I32 { "${value.to_u32()}" } else { "${value.to_u64()}" }
+    Value { text: move text, ty, constant: .Some(value) }
+}
+
+/// Puts `a op b` on the stack.
+priv fn Function.infix(mut f: Function, op: str) {
+    let b = f.pop()
+    let a = f.pop()
+    let ty = a.ty
+    // Adding a negative number reads better as taking one away.
+    let text = if op == "+" && (b.constant is .Some(n)) && n < 0 && n > std.i32.MIN.to_i64() {
+        "${typed(a)} - ${0 - (b.constant ?? 0)}"
+    } else { "${typed(a)} $op ${operand(b)}" }
+    let v = made(move text, ty, [move a, move b])
+    v.atom = false
+    f.push(move v)
+}
+
+priv fn Function.compare(mut f: Function, op: str, is_signed: bool) {
+    let b = f.pop()
+    let a = f.pop()
+    let text = if is_signed {
+        let left = if a.constant is .Some(_) { "${signed(a)}${if a.ty == .I64 { "i64" } else { "i32" }}" } else { signed(a) }
+        "$left $op ${signed(b)}"
+    } else { "${typed(a)} $op ${operand(b)}" }
+    let v = made(move text, .I32, [move a, move b])
+    v.form = .Bool
+    v.atom = false
+    f.push(move v)
+}
+
+/// Puts `a.method(b)` on the stack.
+priv fn Function.method(mut f: Function, method: str) {
+    let b = f.pop()
+    let a = f.pop()
+    let ty = a.ty
+    f.push(made("${typed(a)}.$method(${number(b)})", ty, [move a, move b]))
+}
+
+priv fn Function.unary(mut f: Function, before: str, after: str, ty: Ty) {
+    let a = f.pop()
+    f.push(made("$before${if before == "" { typed(a) } else { number(a) }}$after", ty, [move a]))
+}
+
+/// Puts a comparison of lanes on the stack, as a mask.
+priv fn Function.compare_lanes(mut f: Function, before: str, op: str, after: str) {
+    let b = f.pop()
+    let a = f.pop()
+    let v = made("$before${operand(a)}$after $op $before${operand(b)}$after", .V128, [move a, move b])
+    v.form = .Mask
+    v.atom = false
+    f.push(move v)
+}
+
+/// Puts `a op b` of two lots of bits on the stack: a mask still if both are.
+priv fn Function.bits(mut f: Function, op: str) {
+    let masks = f.stack[f.stack.len() - 1].form == .Mask && f.stack[f.stack.len() - 2].form == .Mask
+    if !masks {
+        f.infix(op)
+        return
+    }
+    let b = f.pop()
+    let a = f.pop()
+    let v = made("(${a.text}) $op (${b.text})", .V128, [move a, move b])
+    v.form = .Mask
+    v.atom = false
+    f.push(move v)
+}
+
+/// The number of a load or store's offset; its alignment is only a hint.
+priv fn offset(mut r: Reader, d: [u8]) -> u64 fails { Unsupported } {
+    let _ = r.count(d)?
+    r.count(d)?
+}
+
+priv fn Function.load(mut f: Function, mut r: Reader, d: [u8], name: str, ty: Ty) fails { Unsupported } {
+    let off = offset(mut r, d)?
+    let a = f.pop()
+    let v = made("m.$name(${number(a)}, $off)", ty, [move a])
+    v.memory = true
+    f.push(move v)
+}
+
+priv fn Function.store(mut f: Function, mut r: Reader, d: [u8], name: str) fails { Unsupported } {
+    let off = offset(mut r, d)?
+    let v = f.pop()
+    let a = f.pop()
+    f.keep_readers(true, false)
+    f.line("m.$name(${number(a)}, $off, ${number(v)})")
+}
+
+/// Statements that put the values `label` keeps where it wants them, and go there.
+priv fn Function.jump(mut f: Function, depth: u64) -> Vec<Stmt> {
+    let frame = f.frames.len() - 1 - depth
+    let kind = f.frames[frame].kind
+    let label = f.frames[frame].label
+    let keeps = if kind == .Loop { Option<Ty>.None } else { f.frames[frame].result }
+    let out: Vec<Stmt> = []
+    let value = if keeps is .Some(_) { number(f.stack[f.stack.len() - 1]) } else { "" }
+    if kind == .Function {
+        out.push(.Return(move value))
+        return out
+    }
+    if keeps is .Some(_) && value != "r$label" { out.push(.Set { name: "r$label", value }) }
+    out.push(.Jump(label))
+    out
+}
+
+priv fn Function.open(mut f: Function, m: Module, mut r: Reader, kind: Kind, cond: str) fails { Unsupported } {
+    let at = r.at
+    let ty = r.signed(m.bytes)?
+    let result: Option<Ty> = match ty {
+        -64 => .None
+        -1 => .Some(.I32)
+        -2 => .Some(.I64)
+        -5 => .Some(.V128)
+        _ => { fail Unsupported { what: "a block with parameters", at } }
+    }
+    f.keep_all()
+    let label = f.labels
+    f.labels += 1
+    if result is .Some(t) { f.add(.Let { name: "r$label", ty: t.blood(), value: t.zero() }) }
+    f.frames.push(Frame { kind, label, height: f.stack.len(), result, cond: cond.clone() })
+}
+
+/// The value that running to the end of the innermost block leaves.
+priv fn Function.settle(mut f: Function) {
+    let last = f.frames.len() - 1
+    if f.frames[last].result is .None { return }
+    let label = f.frames[last].label
+    let v = f.pop()
+    if f.frames[last].kind == .Function { f.add(.Return(number(v))) } else { f.add(.Set { name: "r$label", value: number(v) }) }
+}
+
+priv fn Function.start_else(mut f: Function) {
+    let last = f.frames.len() - 1
+    let body = std.mem.take(mut f.frames[last].body)
+    f.frames[last].then = move body
+    f.frames[last].kind = .Else
+}
+
+priv fn Function.end(mut f: Function, reached: bool) {
+    if reached { f.settle() }
+    let .Some(frame) = f.frames.try_pop() else { return }
+    let Frame { kind, label, result, cond, body, then, .. } = move frame
+    if result is .Some(ty) {
+        if kind != .Function { f.push(Value { text: "r$label", ty }) }
+    }
+    match kind {
+        .Function => { f.body = move body }
+        .Block => { f.add(.Block { label, body: move body }) }
+        .Loop => { f.add(.Loop { label, body: move body }) }
+        .If => { f.add(.Block { label, body: [.If { cond: move cond, then: move body, other: [] }] }) }
+        .Else => { f.add(.Block { label, body: [.If { cond: move cond, then: move then, other: move body }] }) }
+    }
+}
+
+priv fn Function.call(mut f: Function, signature: Signature, before: str) {
+    let args: Vec<str> = []
+    for _ in signature.params {
+        let v = f.pop()
+        args.push(number(v))
+    }
+    args.reverse()
+    f.keep_readers(true, true)
+    let text = if args.is_empty() { "$before)" } else if before.ends_with("(") { "$before${std.text.join(args, ", ")})" } else { "$before, ${std.text.join(args, ", ")})" }
+    if signature.result is .Some(ty) {
+        let name = f.name()
+        f.add(.Let { name: name.clone(), ty: ty.blood(), value: move text })
+        f.push(Value { text: move name, ty })
+    } else { f.line(move text) }
+}
+
+/// Translates the instruction `op`. True when it always jumps, so that nothing runs after it.
+priv fn Function.instruction(mut f: Function, m: Module, mut r: Reader, op: u8, at: u64) -> bool fails { Unsupported } {
+    match op {
+        0x00 => {
+            f.line("m.trap()")
+            f.add(.Return(match f.frames[0].result {
+                .Some(t) => t.zero()
+                .None => ""
+            }))
+            return true
+        }
+        0x01 => {}
+        0x02 => { f.open(m, mut r, .Block, "")? }
+        0x03 => { f.open(m, mut r, .Loop, "")? }
+        0x04 => {
+            let c = f.pop()
+            // The condition may read what naming the values below it doesn't change.
+            f.open(m, mut r, .If, condition(c))?
+        }
+        0x05 => {
+            f.settle()
+            f.start_else()
+        }
+        0x0b => { f.end(true) }
+        0x0c => {
+            let jump = f.jump(r.count(m.bytes)?)
+            for s in move jump { f.add(move s) }
+            return true
+        }
+        0x0d => {
+            let depth = r.count(m.bytes)?
+            let c = f.pop()
+            let frame = f.frames.len() - 1 - depth
+            // What the jump takes with it stays on the stack if it isn't taken.
+            if (f.frames[frame].result is .Some(_)) && f.frames[frame].kind != .Loop {
+                let top = f.stack.len() - 1
+                if !f.stack[top].atom || f.stack[top].memory { f.keep(top) }
+            }
+            let then = f.jump(depth)
+            f.add(.If { cond: condition(c), then: move then, other: [] })
+        }
+        0x0e => {
+            let c = f.pop()
+            let arms: Vec<u64> = []
+            let depths: Vec<u64> = []
+            for _ in 0..r.count(m.bytes)? + 1 {
+                let depth = r.count(m.bytes)?
+                if !depths.contains(depth) { depths.push(depth) }
+                arms.push((try depths.index_of(depth)).ok() ?? 0)
+            }
+            let targets: Vec<Vec<Stmt>> = []
+            for d in depths { targets.push(f.jump(d)) }
+            f.add(.Switch { on: number(c), arms: move arms, targets: move targets })
+            return true
+        }
+        0x0f => {
+            let jump = f.jump(f.frames.len() - 1)
+            for s in move jump { f.add(move s) }
+            return true
+        }
+        0x10 => {
+            let to = r.count(m.bytes)?
+            let before = if to < m.imports.len() { "m.${m.imports[to].name}(" } else { "f$to(mut m" }
+            f.call(m.signature_of(to), before)
+        }
+        0x11 => {
+            let s = r.count(m.bytes)?
+            let _ = r.count(m.bytes)?
+            if !f.indirect.contains(s) { f.indirect.push(s) }
+            let on = f.pop()
+            f.call(m.signatures[s], "indirect$s(mut m, ${number(on)}")
+        }
+        0x1a => { let _ = f.pop() }
+        0x1b => {
+            let c = f.pop()
+            let b = f.pop()
+            let a = f.pop()
+            let ty = a.ty
+            f.push(made("(if ${condition(c)} { ${typed_number(a)} } else { ${typed_number(b)} })", ty, [move a, move b, move c]))
+        }
+        0x20 => {
+            let l = r.count(m.bytes)?
+            f.push(Value { text: "l$l", ty: f.locals[l], locals: if f.changes[l] { [l] } else { [] } })
+        }
+        0x21 => {
+            let l = r.count(m.bytes)?
+            let v = f.pop()
+            f.keep_local(l)
+            f.add(.Set { name: "l$l", value: number(v) })
+        }
+        0x22 => {
+            let l = r.count(m.bytes)?
+            let v = f.pop()
+            f.keep_local(l)
+            f.add(.Set { name: "l$l", value: number(v) })
+            f.push(Value { text: "l$l", ty: v.ty, locals: [l] })
+        }
+        0x23 => {
+            let g = r.count(m.bytes)?
+            f.push(Value { text: "m.g$g", ty: m.globals[g].ty, globals: true })
+        }
+        0x24 => {
+            let g = r.count(m.bytes)?
+            let v = f.pop()
+            f.keep_readers(false, true)
+            f.line("m.g$g = ${number(v)}")
+        }
+        0x28 => { f.load(mut r, m.bytes, "ld32", .I32)? }
+        0x29 => { f.load(mut r, m.bytes, "ld64", .I64)? }
+        0x2d => { f.load(mut r, m.bytes, "ld8", .I32)? }
+        0x2e => { f.load(mut r, m.bytes, "ld16s", .I32)? }
+        0x2f => { f.load(mut r, m.bytes, "ld16", .I32)? }
+        0x36 => { f.store(mut r, m.bytes, "st32")? }
+        0x37 => { f.store(mut r, m.bytes, "st64")? }
+        0x3a => { f.store(mut r, m.bytes, "st8")? }
+        0x3b => { f.store(mut r, m.bytes, "st16")? }
+        0x3f => {
+            let _ = r.byte(m.bytes)?
+            f.push(Value { text: "m.page_count()", ty: .I32, memory: true })
+        }
+        0x40 => {
+            let _ = r.byte(m.bytes)?
+            f.call(Signature { params: [.I32], result: .Some(.I32) }, "m.grow(")
+        }
+        0x41 => { f.push(constant(r.signed(m.bytes)?, .I32)) }
+        0x42 => { f.push(constant(r.signed(m.bytes)?, .I64)) }
+        0x45 | 0x50 => {
+            let a = f.pop()
+            let text = if a.form == .Bool { "!(${a.text})" } else { "${typed(a)} == 0" }
+            let v = made(move text, .I32, [move a])
+            v.form = .Bool
+            v.atom = false
+            f.push(move v)
+        }
+        0x46 | 0x51 => { f.compare("==", false) }
+        0x47 | 0x52 => { f.compare("!=", false) }
+        0x48 | 0x53 => { f.compare("<", true) }
+        0x49 | 0x54 => { f.compare("<", false) }
+        0x4a | 0x55 => { f.compare(">", true) }
+        0x4b | 0x56 => { f.compare(">", false) }
+        0x4c | 0x57 => { f.compare("<=", true) }
+        0x4d | 0x58 => { f.compare("<=", false) }
+        0x4e | 0x59 => { f.compare(">=", true) }
+        0x4f | 0x5a => { f.compare(">=", false) }
+        0x67 => { f.unary("", ".leading_zeros()", .I32) }
+        0x68 => { f.unary("", ".trailing_zeros()", .I32) }
+        0x69 => { f.unary("", ".popcount()", .I32) }
+        0x6a | 0x7c => { f.infix("+") }
+        0x6b | 0x7d => { f.infix("-") }
+        0x6c | 0x7e => { f.infix("*") }
+        0x6e | 0x70 => {
+            let b = f.pop()
+            let a = f.pop()
+            let name = if op == 0x6e { "div" } else { "rem" }
+            // Dividing by a number that isn't 0 can't fail.
+            let safe = b.constant is .Some(n) && n != 0
+            let v = if safe { made("${typed(a)} ${if op == 0x6e { "/" } else { "%" }} ${b.text}", .I32, [move a, move b]) } else { made("m.$name(${number(a)}, ${number(b)})", .I32, [move a, move b]) }
+            v.atom = !safe
+            f.push(move v)
+        }
+        0x71 | 0x83 => { f.infix("&") }
+        0x72 | 0x84 => { f.infix("|") }
+        0x73 | 0x85 => { f.infix("^") }
+        0x74 | 0x86 => { f.infix("<<") }
+        0x75 => {
+            let b = f.pop()
+            let a = f.pop()
+            f.push(made("(${typed(a)}.to_i32() >> ${signed(b)}).to_u32()", .I32, [move a, move b]))
+        }
+        0x76 | 0x88 => { f.infix(">>") }
+        0x77 | 0x89 => { f.method("rotate_left") }
+        0xa7 => { f.unary("", ".to_u32()", .I32) }
+        0xad => { f.unary("", ".to_u64()", .I64) }
+        0xfc => {
+            let sub = r.count(m.bytes)?
+            if sub != 10 && sub != 11 { fail Unsupported { what: "instruction 0xfc $sub", at } }
+            for _ in 0..12 - sub { let _ = r.byte(m.bytes)? }
+            f.call(Signature { params: [.I32, .I32, .I32], result: .None }, if sub == 10 { "m.shift(" } else { "m.fill(" })
+        }
+        0xfd => { f.vector(mut r, m.bytes, at)? }
+        _ => { fail Unsupported { what: "instruction $op", at } }
+    }
+    false
+}
+
+/// `v` where nothing else says its type.
+priv fn typed_number(v: Value) -> str { if v.constant is .Some(_) { typed(v) } else { number(v) } }
+
+priv fn Function.vector(mut f: Function, mut r: Reader, d: [u8], at: u64) fails { Unsupported } {
+    let sub = r.count(d)?
+    match sub {
+        0 => { f.load(mut r, d, "ld128", .V128)? }
+        11 => { f.store(mut r, d, "st128")? }
+        15 => {
+            let a = f.pop()
+            let text = if a.constant is .Some(n) { "std.simd.u8x16.splat(${n.to_u8()})" } else { "std.simd.u8x16.splat(${operand(a)}.to_u8())" }
+            f.push(made(move text, .V128, [move a]))
+        }
+        35 => { f.compare_lanes("", "==", "") }
+        36 => { f.compare_lanes("", "!=", "") }
+        39 => { f.compare_lanes("flip(", ">", ")") }
+        42 => { f.compare_lanes("", "<=", "") }
+        44 => { f.compare_lanes("", ">=", "") }
+        78 => { f.bits("&") }
+        80 => { f.bits("|") }
+        81 => { f.bits("^") }
+        83 => {
+            let a = f.pop()
+            let text = if a.form == .Mask { "(${a.text}).any()" } else { "(${operand(a)} != std.simd.u8x16.splat(0)).any()" }
+            let v = made(move text, .I32, [move a])
+            v.form = .Bool
+            f.push(move v)
+        }
+        100 => {
+            let a = f.pop()
+            let text = if a.form == .Mask { "(${a.text}).bitmask()" } else { "(${operand(a)} >= std.simd.u8x16.splat(128)).bitmask()" }
+            f.push(made(move text, .I32, [move a]))
+        }
+        113 => {
+            let b = f.pop()
+            let a = f.pop()
+            f.push(made("${operand(a)}.wrapping_sub(${number(b)})", .V128, [move a, move b]))
+        }
+        _ => { fail Unsupported { what: "instruction 0xfd $sub", at } }
+    }
+}
+
+/// Which of `n` locals the code up to `to` sets.
+priv fn changed_locals(d: [u8], move r: Reader, to: u64, n: u64) -> Vec<bool> fails { Unsupported } {
+    let changes: Vec<bool> = Vec.filled(n, false)
+    while r.at < to {
+        let op = r.byte(d)?
+        if op == 0x21 || op == 0x22 { changes[r.count(d)?] = true } else { skip_operands(mut r, d, op)? }
+    }
+    changes
+}
+
+/// Reads past what comes after `op` in code that never runs.
+priv fn skip_operands(mut r: Reader, d: [u8], op: u8) fails { Unsupported } {
+    match op {
+        0x02 | 0x03 | 0x04 | 0x41 | 0x42 => { let _ = r.signed(d)? }
+        0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x3f | 0x40 => { let _ = r.count(d)? }
+        0x0e => { for _ in 0..r.count(d)? + 1 { let _ = r.count(d)? } }
+        0x11 => {
+            let _ = r.count(d)?
+            let _ = r.count(d)?
+        }
+        0xfc => { for _ in 0..12 - r.count(d)? { let _ = r.byte(d)? } }
+        0xfd => {
+            let sub = r.count(d)?
+            if sub <= 11 { let _ = offset(mut r, d)? }
+        }
+        _ => { if op >= 0x28 && op <= 0x3b { let _ = offset(mut r, d)? } }
+    }
+}

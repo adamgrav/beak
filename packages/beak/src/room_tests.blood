@@ -1,0 +1,273 @@
+/// How the window is divided at normal, small and oversized sizes.
+namespace beak
+
+priv fn room(w: f32, h: f32, sidebar: f32, open: bool) -> Window {
+    Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "/repo" }, w, h, sidebar, sidebar_open: open }
+}
+
+priv fn split(w: f32, share: f32) -> Window {
+    let s = room(w, 900.0, 300.0, true)
+    s.share = share
+    s.beside.push(Pane {})
+    s
+}
+
+test "the default and restored sidebar widths survive window resizing and zoom" {
+    let s = room(1440.0, 900.0, 300.0, true)
+    for w in [1440.0f32, 640.0, 590.0, 500.0, 880.0] {
+        s.w = w
+        s.fit()
+        assert s.sidebar_w() == 300.0
+        assert s.side_w() == 344.0
+        assert s.main_size() == (w - 344.0, 860.0)
+    }
+    s.sidebar = 412.6
+    s.fit()
+    assert s.sidebar_w() == 413.0 && s.main_size().0 == 423.0
+}
+
+test "an oversized sidebar is clipped to the window and recovers its width" {
+    let s = room(1440.0, 900.0, 600.0, true)
+    for w in [1440.0f32, 676.0, 640.0, 500.0, 300.0, 44.0, 20.0, 1440.0] {
+        s.w = w
+        s.fit()
+        assert s.sidebar == 600.0
+        assert s.sidebar_w() == std.num.clamp(w - RAIL_W - 96.0, 1.0, 600.0)
+        assert s.side_w() <= w && s.main_size().0 == w - s.side_w()
+    }
+    assert s.sidebar_w() == 600.0 && s.main_size().0 == 796.0
+    s.sidebar = 900.0
+    assert s.sidebar_w() == 600.0
+}
+
+test "dragging the sidebar inward collapses it without losing the last width" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = room(1180.0, 760.0, 300.0, true)
+        s.on(.Grab { edge: .Sidebar, x: 342.0 }, mut tx)
+        s.on(.Pull { x: 96.0 }, mut tx)
+        assert !s.sidebar_open && s.sidebar == 300.0
+        s.on(.Pull { x: 308.0 }, mut tx)
+        assert s.sidebar_open && s.sidebar == 266.0
+        s.on(.Pull { x: 122.0 }, mut tx)
+        assert s.sidebar_open && s.sidebar == 160.0
+        s.on(.Pull { x: 121.0 }, mut tx)
+        s.on(.LetGo, mut tx)
+        assert !s.sidebar_open && s.sidebar == 160.0 && s.grip is .None
+    }
+}
+
+test "a closed sidebar takes only the rail" {
+    let s = room(500.0, 400.0, 600.0, false)
+    s.fit()
+    assert s.side_w() == 44.0
+    assert s.main_size().0 == 456.0
+}
+
+test "the sidebar drag shares the sidebar bounds" {
+    assert room(1440.0, 900.0, 300.0, true).sidebar_bounds() == (160.0, 600.0)
+    assert room(640.0, 400.0, 300.0, true).sidebar_bounds() == (160.0, 500.0)
+    assert room(500.0, 400.0, 300.0, true).sidebar_bounds() == (160.0, 360.0)
+    for width in [1440.0f32, 640.0, 500.0, 300.0] {
+        let s = room(width, 400.0, 300.0, true)
+        let (least, most) = s.sidebar_bounds()
+        assert least >= 0.0 && least <= most
+        assert most <= 600.0
+        let pulled = std.num.clamp(10000.0, least, most)
+        assert pulled == most
+        let pulled = std.num.clamp(-100.0, least, most)
+        assert pulled == least
+        assert s.sidebar_w() >= least && s.sidebar_w() <= most
+    }
+}
+
+test "the split keeps its normal widths and clamps both sides" {
+    let even = split(1440.0, 0.5)
+    assert even.left_w() == 548.0
+    assert even.pane_w(true) == 548.0
+    assert even.pane_w(false) == 547.0
+
+    let left = split(1440.0, 0.0)
+    assert left.left_w() == 160.0
+    assert left.pane_w(true) == 160.0
+    assert left.pane_w(false) == 935.0
+    let right = split(1440.0, 1.0)
+    assert right.left_w() == 935.0
+    assert right.pane_w(true) == 935.0
+    assert right.pane_w(false) == 160.0
+
+    let least = split(640.0, 0.5)
+    assert least.left_w() == 148.0
+    assert least.pane_w(true) == 148.0
+    assert least.pane_w(false) == 147.0
+
+    let narrow = split(500.0, 0.5)
+    assert narrow.left_w() == 78.0
+    assert narrow.pane_w(true) == 78.0
+    assert narrow.pane_w(false) == 77.0
+
+    let tiny = split(100.0, 0.0)
+    assert tiny.left_w() == 27.0
+    assert tiny.pane_w(true) == 27.0
+    assert tiny.pane_w(false) == 27.0
+
+    let none = split(44.0, 1.0)
+    assert none.left_w() == 0.0
+    assert none.pane_w(true) == 0.0
+    assert none.pane_w(false) == 0.0
+}
+
+test "the split drag shares the split bounds" {
+    let wide = split(1440.0, 0.5)
+    assert wide.split_bounds() == (160.0, 935.0)
+    assert (wide.split_share(-100.0) - 160.0 / 1095.0).abs() < 0.0001
+    assert (wide.split_share(2000.0) - 935.0 / 1095.0).abs() < 0.0001
+    let at = split(1440.0, wide.split_share(400.0))
+    assert at.left_w() == 400.0
+
+    let least = split(640.0, 0.5)
+    assert least.split_bounds() == (147.5, 147.5)
+    assert least.split_share(0.0) == 0.5
+    assert least.split_share(1000.0) == 0.5
+
+    let none = split(44.0, 0.5)
+    assert none.split_share(10.0) == 0.5
+}
+
+test "resized windows keep their layout valid" {
+    let s = split(1440.0, 1.0)
+    s.sidebar = 600.0
+    s.fit()
+    for width in [640.0f32, 500.0, 1440.0] {
+        s.w = width
+        s.h = 400.0
+        s.fit()
+        let (main, height) = s.main_size()
+        let (least, most) = s.split_bounds()
+        assert height == 360.0
+        assert s.sidebar_w() >= 160.0 && s.sidebar_w() <= 600.0
+        assert s.side_w() == 44.0 + s.sidebar_w()
+        assert s.sidebar == 600.0
+        assert s.side_w() <= width
+        assert main == width - s.side_w()
+        assert least >= 0.0 && least <= most
+        assert s.left_w() >= least && s.left_w() <= most + 0.5
+        assert s.pane_w(true) >= 0.0 && s.pane_w(false) >= 0.0
+        assert (s.left_w() + std.num.min(1.0, main) + s.pane_w(false) - main).abs() <= 0.0001
+    }
+}
+
+test "the window title yields last when long labels crowd the toolbar" {
+    let fits = bar_space(600.0, 100.0, 500.0)
+    assert fits.title == 100.0 && fits.factor == 1.0
+    let narrow = bar_space(300.0, 100.0, 400.0)
+    assert narrow.title == 100.0 && narrow.factor == 0.5
+    let tiny = bar_space(32.0, 1000.0, 100.0)
+    assert tiny.title == 32.0 && tiny.factor == 0.0
+    let empty = bar_space(-1.0, 0.0, 0.0)
+    assert empty.title == 0.0 && empty.factor == 1.0
+}
+
+test "the active tab keeps its name in sight when the strip narrows and drops use the visible midpoint" {
+    let p = Pane { active: 1 }
+    let spans = [(0.0f32, 90.0f32), (90.0, 500.0), (590.0, 100.0)]
+    assert p.drop_at(spans, 210.0, 290.0) == 1
+    assert p.drop_at(spans, 256.0, 290.0) == 2
+    p.active = 2
+    assert p.drop_at(spans, 235.0, 290.0) == 2
+    assert p.drop_at(spans, 255.0, 290.0) == 3
+    p.strip.follows = false
+    assert p.drop_at(spans, 15.0, 290.0) == 0
+    p.strip.x = 10000.0
+    assert p.drop_at(spans, 15.0, 290.0) == 2
+}
+
+priv fn divider_draw(s: Window, mut v: ui.View<What>) { s.draw(mut v, true) }
+
+priv fn divider_on(mut s: Window, move what: What, move cmds: ui.Cmds<What>) -> ui.Cmds<What> {
+    if what is .ResizeSidebar { change } { s.adjust_sidebar(change) }
+    cmds
+}
+
+test "screen readers can resize only the displayed sidebar divider" {
+    let s = room(1180.0, 760.0, 300.0, true)
+    s.fit()
+    let w = ui.Scene.open<What>(512u64, s.w, s.h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, divider_draw)
+    let id = kit.id_of("window/edge/grip")
+    let said = w.a11y.speak(id)
+    assert said.contains("Resize sidebar") && said.contains("300")
+    let .Some(box) = w.rect_of(id) else { assert false; return }
+    assert box == ui.Rect.new(338.0, 40.0, 6.0, 720.0)
+    for (change, expected) in [(ui.Adjustment.Increase, 308.0f32), (.Decrease, 300.0), (.Set { points: 387 }, 387.0),
+        (.Set { points: 640 }, 600.0), (.Increase, 600.0), (.Set { points: 0 }, 160.0), (.Decrease, 160.0)] {
+        w.input_with(mut s, .Adjust { id, change }, divider_draw, divider_on)
+        assert s.sidebar == expected
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, divider_draw)
+    }
+    w.input_with(mut s, .Adjust { id: kit.id_of("window/all/body/rail"), change: .Increase }, divider_draw, divider_on)
+    assert s.sidebar == 160.0
+    s.notice("Wait", "A modal is in front")
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, divider_draw)
+    w.input_with(mut s, .Adjust { id, change: .Increase }, divider_draw, divider_on)
+    assert s.sidebar == 160.0
+    s.edits.ask = .None
+    s.sidebar_open = false
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, divider_draw)
+    w.input_with(mut s, .Adjust { id, change: .Increase }, divider_draw, divider_on)
+    assert !s.sidebar_open && s.sidebar == 160.0
+}
+
+test "cancelling a clipped sidebar drag restores its unclipped preference" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = room(320.0, 360.0, 600.0, true)
+        s.on(.Grab { edge: .Sidebar, x: 222.0 }, mut tx)
+        s.on(.Pull { x: 197.0 }, mut tx)
+        assert s.sidebar_w() == 160.0
+        s.on(.CancelGrip, mut tx)
+        assert s.sidebar_open && s.sidebar == 600.0 && s.sidebar_w() == 180.0
+        s.w = 1180.0
+        s.fit()
+        assert s.sidebar_w() == 600.0
+    }
+}
+
+test "screen readers act on the width of a clipped sidebar" {
+    let s = room(320.0, 360.0, 300.0, true)
+    s.fit()
+    let w = ui.Scene.open<What>(512u64, s.w, s.h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, divider_draw)
+    let id = kit.id_of("window/edge/grip")
+    assert s.sidebar_w() == 180.0
+    assert w.a11y.speak(id).contains("180")
+    w.input_with(mut s, .Adjust { id, change: .Increase }, divider_draw, divider_on)
+    assert s.sidebar == 300.0
+    w.input_with(mut s, .Adjust { id, change: .Decrease }, divider_draw, divider_on)
+    assert s.sidebar == 172.0 && s.sidebar_w() == 172.0
+    w.input_with(mut s, .Adjust { id, change: .Set { points: 400 } }, divider_draw, divider_on)
+    assert s.sidebar == 180.0
+}
+
+test "double zoom reserves editor space and dragging back restores the preferred sidebar" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = room(320.0, 360.0, 600.0, true)
+        assert s.sidebar_w() == 180.0 && s.main_size().0 == 96.0
+        s.on(.Grab { edge: .Sidebar, x: 222.0 }, mut tx)
+        s.on(.Pull { x: 205.0 }, mut tx)
+        assert s.sidebar == 163.0
+        s.on(.Pull { x: 222.0 }, mut tx)
+        s.on(.LetGo, mut tx)
+        assert s.sidebar == 600.0 && s.sidebar_w() == 180.0
+        s.w = 1200.0
+        s.fit()
+        assert s.sidebar_w() == 600.0
+    }
+}

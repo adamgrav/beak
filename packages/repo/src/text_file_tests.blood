@@ -1,0 +1,227 @@
+namespace repo
+
+test "saves only over the text it was given" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("save")?
+        defer remove_folder(dir)
+        let file = "$dir/run.sh"
+        put(file, "one\r\n")?
+        set_mode(file, "755")?
+
+        save(file, .Some("one\r\n"), "two\r\n")?
+        assert text_at(file)? == "two\r\n"
+        assert mode_of(file)? == 0o755
+
+        assert (try save(file, .Some("one\r\n"), "three\n")) is .Err(.Changed)
+        assert text_at(file)? == "two\r\n"
+        save(file, .None, "three\n")?
+        assert text_at(file)? == "three\n"
+
+        let link = "$dir/link"
+        std.sys.Fs.symlink("run.sh", link)?
+        assert read(link)? == TextFile { text: "three\n", locked: .Some("it is a symbolic link") }
+        assert read(file)? == TextFile { text: "three\n" }
+        assert (try read(dir)) == .Err(Fault.new("it is not a regular file"))
+        assert (try save(link, .None, "four\n")) is .Err(.Failed(_))
+        assert text_at(file)? == "three\n"
+        assert std.sys.Fs.stat(link)?.kind is .Symlink
+
+        set_mode(file, "444")?
+        assert (try save(file, .None, "five\n")) is .Err(.Failed(_))
+        // No temporary file is left.
+        assert std.sys.Fs.list(dir)?.len() == 2
+
+        assert (try save("$dir/gone", .Some(""), "x")) is .Err(.Changed)
+        save("$dir/gone", .None, "x")?
+        assert text_at("$dir/gone")? == "x"
+    }
+}
+
+test "saving keeps other attributes of the file" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("attributes")?
+        defer remove_folder(dir)
+        put("$dir/a", "old")?
+        let mark = std.sys.Command { args: ["-w", "beak.test", "kept", "$dir/a"], ..std.sys.command("/usr/bin/xattr") }
+        assert run(mark, .None)?.ok()
+        save("$dir/a", .Some("old"), "new")?
+        let ask = std.sys.Command { args: ["-p", "beak.test", "$dir/a"], ..std.sys.command("/usr/bin/xattr") }
+        let ran = run(ask, .None)?
+        assert lossy(move ran.out) == "kept\n"
+    }
+}
+
+test "finds mixed line breaks" {
+    for even in ["", "a", "a\nb", "a\n", "a\r\nb\r\n", "a\r\nb"] { assert uniform_breaks(even) }
+    for mixed in ["a\r\nb\n", "a\rb", "a\nb\r", "a\r\r\n"] { assert !uniform_breaks(mixed) }
+}
+
+test "says what the system says" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        assert (try read("/no/such/file")) == .Err(Fault.new("No such file or directory (os error 2)"))
+    }
+}
+
+test "saves a file whose name is near the limit" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("long-name")?
+        defer remove_folder(dir)
+        let name = "a".repeat(250)
+        let file = "$dir/$name"
+        put(file, "old")?
+        save(file, .Some("old"), "new")?
+        assert text_at(file)? == "new"
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "never copies over a file that is already there" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("copy-new")?
+        defer remove_folder(dir)
+        let from = "$dir/from"
+        let to = "$dir/to"
+        put(from, "source")?
+        put(to, "kept")?
+        set_mode(from, "755")?
+        set_mode(to, "600")?
+        assert (try copy_as_is(from, to)) is .Err(_)
+        assert text_at(to)? == "kept"
+        assert mode_of(to)? == 0o600
+        copy_as_is(from, "$dir/new")?
+        assert text_at("$dir/new")? == "source"
+        assert mode_of("$dir/new")? == 0o755
+    }
+}
+
+test "leaves a temporary file it does not own alone" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("other-temp")?
+        defer remove_folder(dir)
+        let file = "$dir/run.sh"
+        put(file, "old")?
+        let other = "$dir/.run.sh.${std.sys.Process.pid()}.tmp"
+        put(other, "keep")?
+        save(file, .Some("old"), "new")?
+        assert text_at(file)? == "new"
+        assert text_at(other)? == "keep"
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "detects a file changed on disk" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("changed")?
+        defer remove_folder(dir)
+        let file = "$dir/note"
+        put(file, "one")?
+        save(file, .Some("one"), "two")?
+        put(file, "made elsewhere")?
+        assert (try save(file, .Some("two"), "three")) is .Err(.Changed)
+        assert text_at(file)? == "made elsewhere"
+        assert std.sys.Fs.list(dir)?.len() == 1
+        std.sys.Fs.remove(file)?
+        assert (try save(file, .Some("made elsewhere"), "three")) is .Err(.Changed)
+        assert (try std.sys.Fs.stat(file)) is .Err(_)
+    }
+}
+
+test "knows which flush errors may fall back" {
+    for code in [std.os.EINVAL, std.os.ENOTSUP, std.os.ENOTTY, DARWIN_EOPNOTSUPP] {
+        assert sync_error_unsupported(std.sys.io_of(code, "").kind)
+    }
+    for code in [std.os.EIO, std.os.EACCES, std.os.EPERM, std.os.ENOSPC, std.os.EROFS] {
+        assert !sync_error_unsupported(std.sys.io_of(code, "").kind)
+    }
+    assert sync_error_unsupported(.Invalid)
+    assert sync_error_unsupported(.Other { code: std.os.ENOTSUP })
+    assert sync_error_unsupported(.Other { code: std.os.ENOTTY })
+    assert !sync_error_unsupported(.Other { code: std.os.EIO })
+    assert sync_dir_unsupported(.Invalid)
+    assert sync_dir_unsupported(.Other { code: std.os.ENOTSUP })
+    assert !sync_dir_unsupported(.Other { code: std.os.ENOTTY })
+}
+
+test "an entry created or replaced while saving is left alone" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("save-race")?
+        defer remove_folder(dir)
+        let file = "$dir/a"
+        let temp = "$dir/mine"
+        put(temp, "")?
+        put(file, "original")?
+        let before = look(file)?
+        put(file, "another program")?
+        let refused = try { install_text(temp, file, before, "edit")?; false } catch {
+            SaveError.Changed => true
+            SaveError.Failed { .. } => false
+            Fault { .. } => false
+        }
+        assert refused
+        assert text_at(file)? == "another program"
+        assert (try place_new(temp, file)) is .Err(_)
+        assert text_at(file)? == "another program"
+    }
+}
+
+priv layer PartialText: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..5])?
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
+
+priv layer UnsyncedText: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+test "partial writes and failed flushes never publish a new file or replace the original" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("save-partial")?
+        defer remove_folder(dir)
+        let path = "$dir/file"
+        for existing in [false, true] {
+            if existing { put(path, "old")? }
+            let expected: Option<str> = if existing { .Some("old") } else { .None }
+            provide { PartialText } {
+                assert (try save(path, expected, "first bytes")) is .Err(.Failed { .. })
+            }
+            if existing { assert text_at(path)? == "old" } else { assert std.sys.Fs.list(dir)?.is_empty() }
+            provide { UnsyncedText } {
+                assert (try save(path, expected, "first bytes")) is .Err(.Failed { .. })
+            }
+            if existing {
+                assert text_at(path)? == "old" && std.sys.Fs.list(dir)?.len() == 1
+            } else { assert std.sys.Fs.list(dir)?.is_empty() }
+        }
+        save(path, .Some("old"), "final")?
+        assert text_at(path)? == "final"
+    }
+}
+
+test "the line ending check agrees with a scan of all short strings" {
+    let level: Vec<str> = [""]
+    for depth in 0..6 {
+        let next: Vec<str> = []
+        for s in level {
+            let both = std.text.count(s, "\r\n")
+            let returns = std.text.count(s, "\r")
+            assert uniform_breaks(s) == (returns == both && (both == 0 || std.text.count(s, "\n") == both))
+            if depth < 5 { for c in ["a", "\r", "\n"] { next.push("$s$c") } }
+        }
+        level = next
+    }
+}

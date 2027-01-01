@@ -1,0 +1,55 @@
+/// Restoring where windows stood without a native window.
+namespace mac
+
+test "maximize is restored once, unless the window is full screen" {
+    let base = Placement {
+        frame: Rect { x: 10.0, y: 20.0, w: 800.0, h: 600.0 }
+        scale: 2.0
+    }
+    assert should_zoom(Placement { maximized: true, ..base }, false)
+    assert !should_zoom(Placement { maximized: true, ..base }, true)
+    assert !should_zoom(base, false)
+    assert !should_zoom(Placement { maximized: true, full_screen: true, ..base }, false)
+}
+
+// NSValue lets us check the platform calling convention without opening a window.
+extern service Values {
+    priv fn range(cls: u64, sel: u64, move r: Range) -> u64 = "objc_msgSend";
+    priv fn range_of(object: u64, sel: u64) -> Range = "objc_msgSend";
+    priv fn rect(cls: u64, sel: u64, move r: Rect) -> u64 = "objc_msgSend";
+    priv fn point(cls: u64, sel: u64, move p: Point) -> u64 = "objc_msgSend";
+}
+
+test "AppKit points, ranges and rectangles cross the Objective-C boundary by value" {
+    provide { Mac, Values } {
+        let pool = Mac.pool_push()
+        defer Mac.pool_pop(pool)
+        let cls = Mac.find_class(c"NSValue")
+        for i in 0..8 {
+            let range = Range { location: i, length: 65_543 }
+            let value = Values.range(cls, Mac.selector(c"valueWithRange:"), range)
+            assert Values.range_of(value, Mac.selector(c"rangeValue")) == range
+            let r = Rect { x: -65.25 + i.to_f64(), y: 33.125, w: 2765.5, h: 89.0 }
+            let p = Point { x: r.x, y: r.w }
+            let boxed = Values.rect(cls, Mac.selector(c"valueWithRect:"), r)
+            assert Mac.rect_of(boxed, Mac.selector(c"rectValue")) == r
+            let dot = Values.point(cls, Mac.selector(c"valueWithPoint:"), p)
+            let got = Mac.point_of(dot, Mac.selector(c"pointValue"))
+            assert got.x == p.x && got.y == p.y
+        }
+    }
+}
+
+test "reopening the app restores just one minimized window only if none is showing" {
+    let a = ReopenWindow { host: 11, visible: false, minimized: true }
+    let b = ReopenWindow { host: 12, visible: true, minimized: true }
+    let shown = ReopenWindow { host: 13, visible: true, minimized: false }
+    let hidden = ReopenWindow { host: 14, visible: false, minimized: false }
+    assert reopen_target([]) is .None
+    assert reopen_target([hidden]) is .None
+    assert reopen_target([a]) == .Some(11)
+    assert reopen_target([b, a]) == .Some(12)
+    assert reopen_target([hidden, a, b]) == .Some(11)
+    assert reopen_target([a, b, shown]) is .None
+    assert reopen_target([shown, a]) is .None
+}

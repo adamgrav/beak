@@ -1,0 +1,219 @@
+/// A diagram that is laid out: what to draw, whatever its size on the screen will be.
+namespace diagrams
+
+pub struct Scene {
+    /// It is centred above the drawing, [[TITLE_GAP]] away from it.
+    pub title: Option<Label>
+    /// How large the drawing is shown, without its title: `full` times `scale`.
+    pub size: Size
+    /// How large it is laid out. Shapes and labels lie between (0, 0) and here.
+    pub full: Size
+    /// How much it shrinks to fit the card.
+    pub scale: f32
+    /// In the order they are drawn, and all before the labels.
+    pub shapes: Vec<Shape>
+    pub labels: Vec<Label>
+    /// What code inside prose sits on.
+    pub pill: Color
+    /// The edges of layered diagrams, with the shapes and labels that belong to each.
+    priv edges: Vec<DrawnEdge> = []
+    priv nodes: Vec<Rect> = []
+    /// The ink of an edge under the pointer.
+    priv hover_ink: Color = CLEAR
+}
+
+/// Where a drawn edge is in a scene, and what it says.
+struct DrawnEdge {
+    /// Its number in the diagram.
+    id: u64
+    source: u64
+    dest: u64
+    back: Color
+    /// The shapes of its line and heads.
+    from: u64
+    ink_end: u64
+    /// Its shapes, including the background of its label.
+    to: u64
+    /// Its label in `Scene.labels`, or [[NO_EDGE_LABEL]].
+    label: u64
+}
+
+/// The shapes of an edge that a hover lights, and its label.
+struct EdgeLit { from: u64, to: u64, label: u64, back: Color }
+
+/// Edge indices are bounded by the diagram's item limit. The high bit denotes a node.
+priv const NODE_ID: u64 = 1 << 63
+
+const NO_EDGE_LABEL: u64 = std.u64.MAX
+/// How near an edge a point must be, in points on the screen, to choose it.
+priv const EDGE_REACH: f32 = 8.0
+
+/// The least that a drawing shrinks to, whatever the look says.
+priv const LEAST_SCALE: f32 = 0.001
+
+/// How much a drawing `width` wide shrinks to fit the card.
+priv fn fit(width: f32, look: Look) -> f32 {
+    let room = look.room()
+    if !width.is_finite() || width <= 0.0 || room.is_nan() || width <= room { return 1.0 }
+    let least = if look.min_scale.is_finite() { unit_range(look.min_scale) } else { 0.75 }
+    clamp((room.max(0.0) / width).max(least), LEAST_SCALE, 1.0)
+}
+
+/// The scene of what was drawn, shrunk to fit. `None` when nothing was.
+fn Canvas.finish(move c: Canvas, look: Look) -> Option<Scene> {
+    let scale = fit(c.width(), look)
+    c.finish_at(scale, look)
+}
+
+fn Canvas.finish_at(move c: Canvas, at: f32, look: Look) -> Option<Scene> {
+    if c.is_empty() { return .None }
+    let scale = if at.is_finite() { at.max(LEAST_SCALE) } else { 1.0 }
+    make_opaque(mut c.shapes, look.surface)
+    let b = c.bounds()
+    // A point of air on the screen keeps soft edges from being cut.
+    let pad = 1.0 / scale
+    let (dx, dy) = (pad - b.x0, pad - b.y0)
+    for s in mut c.shapes { for p in mut s.points { p = p.shift(dx, dy) } }
+    for l in mut c.labels { l.at = pt(l.at.x - b.x0 + pad, l.at.y - b.y0 + pad) }
+    let full = Size { w: b.width() + 2.0 * pad, h: b.height() + 2.0 * pad }
+    for n in mut c.nodes { n.x0 += dx; n.x1 += dx; n.y0 += dy; n.y1 += dy }
+    let Canvas { shapes, labels, drawn, nodes } = move c
+    .Some(Scene {
+        title: .None, size: Size { w: full.w * scale, h: full.h * scale }, full, scale, shapes, labels, pill: look.pill()
+        edges: drawn, nodes, hover_ink: look.hover
+    })
+}
+
+/// The hovered edge, or all edges of the hovered node, in paint order.
+fn Scene.lit(s: Scene, hover: Option<u64>) -> Vec<EdgeLit> {
+    let .Some(id) = hover else { return [] }
+    let marks: Vec<EdgeLit> = []
+    for e in s.edges {
+        if e.id == id || NODE_ID + e.source == id || NODE_ID + e.dest == id {
+            marks.push(EdgeLit { from: e.from, to: e.ink_end, label: e.label, back: e.back })
+        }
+    }
+    marks
+}
+
+/// How far `p` is from the inside or edge of a shape, less half the width of a line.
+priv fn shape_distance(shape: Shape, p: Pt) -> f32 {
+    let n = shape.points.len()
+    if n == 0 { return std.f32.MAX }
+    if n == 1 { return dist(p, shape.points[0]) }
+    if shape.pen is .None && n >= 3 && inside(shape.points, p) { return 0.0 }
+    let closed = shape.pen is .None || (shape.pen is .Some(pen) && pen.closed)
+    let count = if closed { n } else { n - 1 }
+    let best: f32 = std.f32.MAX
+    for i in 0..count {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        best = best.min(line_distance(p, shape.points[i], shape.points[j]))
+    }
+    if shape.pen is .Some(pen) { (best - pen.width / 2.0).max(0.0) } else { best }
+}
+
+/// The edge of the diagram under the point (`x`, `y`), which is local to [[Scene.shown]]: the
+/// displayed scene, including its title and its scale. `None` when no drawn edge is that near.
+pub fn Scene.edge_at(s: Scene, x: f32, y: f32) -> Option<u64> {
+    if !x.is_finite() || !y.is_finite() || !s.scale.is_finite() || s.scale <= 0.0 { return .None }
+    let shown = s.shown()
+    let top: f32 = match s.title {
+        .Some(t) => t.size.h + TITLE_GAP
+        .None => 0.0
+    }
+    let left = (shown.w - s.size.w) / 2.0
+    let p = pt((x - left) / s.scale, (y - top) / s.scale)
+    if !p.is_finite() { return .None }
+    let reach = EDGE_REACH / s.scale
+    let best: Option<(f32, u64)> = .None
+    for e in s.edges {
+        if e.from >= e.to || e.to > s.shapes.len() { continue }
+        let closest: f32 = std.f32.MAX
+        for k in e.from..e.to {
+            closest = closest.min(shape_distance(s.shapes[k], p))
+        }
+        if e.label < s.labels.len() {
+            let l = s.labels[e.label]
+            let box = Rect { x0: l.at.x, y0: l.at.y, x1: l.at.x + l.size.w, y1: l.at.y + l.size.h }
+            if box.grown(reach * 0.5).holds(p) { closest = 0.0 }
+        }
+        if closest <= reach {
+            if best is .Some((d, _)) && d < closest { continue }
+            best = .Some((closest, e.id))
+        }
+    }
+    match best {
+        .Some((_, id)) => .Some(id)
+        .None => .None
+    }
+}
+
+/// A key for rerendering a hovered card. A node takes priority over the line at its edge.
+pub fn Scene.hover_at_card(s: Scene, width: f32, x: f32, y: f32) -> Option<u64> {
+    if !width.is_finite() || !x.is_finite() || !y.is_finite() || s.scale <= 0.0 { return .None }
+    let top: f32 = match s.title { .Some(t) => t.size.h + TITLE_GAP, .None => 0.0 }
+    let p = pt((x - (width.max(1.0) - s.size.w) / 2.0) / s.scale, (y - CARD_PAD - top) / s.scale)
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].holds(p) {
+            if s.edges.any({ e => e.source == i || e.dest == i }) { return .Some(NODE_ID + i) }
+            return .None
+        }
+    }
+    s.edge_at_card(width, x, y)
+}
+
+/// The edge under the point (`x`, `y`) local to a card `width` points wide, as [[Scene.on_card]]
+/// draws it. `None` when no drawn edge is there.
+pub fn Scene.edge_at_card(s: Scene, width: f32, x: f32, y: f32) -> Option<u64> {
+    if !width.is_finite() || !x.is_finite() || !y.is_finite() { return .None }
+    let card = width.max(1.0)
+    let left = (card - s.shown().w) / 2.0
+    s.edge_at(x - left, y - CARD_PAD)
+}
+
+/// The meaningful text of edge `edge`: its label, without the marks of code. `None` when it has
+/// no label or no such drawn edge.
+pub fn Scene.edge_text(s: Scene, edge: u64) -> Option<str> {
+    for e in s.edges {
+        if e.id == edge {
+            if e.label >= s.labels.len() { return .None }
+            let text = s.labels[e.label].text
+            if text.is_empty() { return .None }
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+/// All the text that the drawing shows: the title and its labels, one to a line.
+pub fn Scene.text(s: Scene) -> str {
+    let out = ""
+    if s.title is .Some(t) {
+        if !t.text.is_empty() { out.push(t.text.clone()) }
+    }
+    for l in s.labels {
+        if l.text.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(l.text.clone())
+    }
+    out
+}
+
+/// The scene under a title, unless that is blank.
+fn Scene.titled(move s: Scene, title: Option<str>, look: Look) -> Scene needs { Type } {
+    if title is .Some(t) {
+        if trim(t).len > 0 {
+            let font = look.title_font()
+            s.title = .Some(label_of(set_text(t, font), pt(0.0, 0.0), font, look.text, .Center))
+        }
+    }
+    s
+}
+
+/// How large the scene is shown with its title.
+pub fn Scene.shown(s: Scene) -> Size {
+    match s.title {
+        .Some(t) => Size { w: s.size.w.max(t.size.w), h: s.size.h + t.size.h + TITLE_GAP }
+        .None => s.size
+    }
+}

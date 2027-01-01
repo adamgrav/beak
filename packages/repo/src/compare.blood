@@ -1,0 +1,148 @@
+/// What the working tree has that another branch has not.
+namespace repo
+
+/// What the working tree and another branch have since they parted.
+@derive(Eq)
+pub struct Compared {
+    /// The commit that both came from.
+    pub since: str
+    pub changes: Vec<Change>
+}
+
+/// Its name with the remote it is on.
+pub fn Branch.label(b: Branch) -> str {
+    if b.remote is .Some(remote) { "$remote/${b.name}" } else { b.name.clone() }
+}
+
+/// What it goes by when a tag has the same name.
+priv fn branch_ref(b: Branch) -> str {
+    let of = if b.remote is .Some(_) { "remotes" } else { "heads" }
+    let label = b.label()
+    "refs/$of/$label"
+}
+
+/// The branches that work may have started from, those that it usually does first.
+pub fn bases(root: str) -> Vec<Branch> needs { std.sys.Fs, std.sys.Process, Shell } fails { Fault } {
+    let all = every_branch(root)?
+    all.retain { b => !b.current && (b.remote is .None || b.name != "HEAD") }
+    all.sort_by { a, b => base_rank(a.name).cmp(base_rank(b.name)) }
+    all
+}
+
+/// How soon a branch name is offered as a base.
+priv fn base_rank(name: str) -> u8 {
+    if name is "main" | "master" | "trunk" | "develop" { 0 } else { 1 }
+}
+
+/// What changed since the working tree and `base` parted: in commits, staged or not, and new files.
+pub fn compare(root: str, base: Branch) -> Compared needs { std.sys.Fs, std.sys.Process, Shell } fails { Fault } {
+    let out = try output(root, ["merge-base", "HEAD", branch_ref(base)])
+    let since = match move out {
+        .Ok(bytes) => std.text.trim(lossy(bytes))
+        .Err(e) => {
+            if e.text == STOPPED || Shell.stopped() { fail Fault.new(STOPPED) }
+            // It says nothing if there is none.
+            let known = (try output(root, ["rev-parse", "-q", "--verify", branch_ref(base)])) is .Ok(_)
+            let started = (try output(root, ["rev-parse", "-q", "--verify", "HEAD"])) is .Ok(_)
+            if Shell.stopped() { fail Fault.new(STOPPED) }
+            if !known { fail Fault.new("There is no branch ${base.label()} any more.") }
+            if !started { fail Fault.new("Nothing is committed yet.") }
+            fail Fault.new("This branch and ${base.label()} have no commit in common.")
+        }
+    }
+    let diff = output(root, [
+        "diff", "-z", "-M", "--name-status", "--no-ext-diff", "--ignore-submodules=all", since.clone(), "--",
+    ])?
+    let found: std.Map<str, (Option<str>, Status)> = std.Map.new()
+    for (path, old_path, status) in changed_names(diff) {
+        if found.contains_str(path) {
+            // While a merge has conflicts, those files are listed twice.
+            if status is .Conflicted {
+                let before = found.get_cloned_str(path)
+                if before is .Some((old, _)) { found.insert(path.clone(), (old.clone(), status)) }
+            }
+        } else {
+            found.insert(path.clone(), (old_path.clone(), status))
+        }
+    }
+    let fresh = lossy(output(root, ["ls-files", "-z", "--others", "--exclude-standard"])?)
+    for path in std.text.split(fresh, "\0") {
+        if path.is_empty() { continue }
+        // A folder is a repository of its own.
+        if path.ends_with("/") { continue }
+        // Git no longer has it, but it is there.
+        let status: Status = if found.contains_str(path) { .Modified } else { .Untracked }
+        found.insert(path.clone(), (.None, status))
+    }
+
+    let paths = found.keys()
+    paths.sort()
+    let items: Vec<(str, Option<str>, Status, Option<str>)> = Vec.with_capacity(paths.len())
+    let wanted: Vec<str> = Vec.with_capacity(paths.len())
+    for path in paths {
+        let .Some((old_path, status)) = found.get_cloned_str(path) else { continue }
+        let old: Option<str> = if status is .Added | .Untracked {
+            .None
+        } else if old_path is .Some(before) {
+            .Some("$since:$before")
+        } else {
+            .Some("$since:$path")
+        }
+        if old is .Some(name) { wanted.push(name.clone()) }
+        items.push((path.clone(), old_path, status, old))
+    }
+    let blobs = Blobs.read(root, wanted)?
+    let changes: Vec<Change> = Vec.with_capacity(items.len())
+    for (path, old_path, status, old) in items {
+        let before = blobs.get(old)
+        let new = if status is .Deleted {
+            Vec.new<u8>()
+        } else {
+            match move worktree_at(std.path.join(root, path)) {
+                .Regular(bytes) => bytes
+                .Other(bytes) => bytes
+                .Unread(why) => {
+                    changes.push(unread_change(path, old_path, status, why))
+                    continue
+                }
+            }
+        }
+        let c = change(path.clone(), old_path.clone(), status, before, move new)
+        if c.locked is .None { c.locked = .Some("it is compared with another branch") }
+        changes.push(c)
+    }
+    // A conflict may have been settled the way it was before.
+    changes.retain { c => c.old != c.new || c.binary || is_there_or_gone(c.status) }
+    Compared { changes, since }
+}
+
+/// Whether the file is only there before or after, which is a change even if it is empty.
+priv fn is_there_or_gone(s: Status) -> bool { !(s is .Modified | .Conflicted) }
+
+/// The path, the one before and the status of each file that `git diff -z --name-status` lists.
+priv fn changed_names(move out: Vec<u8>) -> Vec<(str, Option<str>, Status)> {
+    let fields = std.text.split(lossy(out), "\0")
+    let all: Vec<(str, Option<str>, Status)> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let kind = fields[i]
+        i += 1
+        if kind.is_empty() { continue }
+        let path = fields[i].clone()
+        i += 1
+        if kind.byte(0) == 'R' {
+            if i >= fields.len() || fields[i].is_empty() { break }
+            all.push((fields[i].clone(), .Some(path), .Renamed))
+            i += 1
+        } else {
+            let status: Status = match kind.byte(0) {
+                'A' => .Added
+                'D' => .Deleted
+                'U' => .Conflicted
+                _ => .Modified
+            }
+            all.push((path, .None, status))
+        }
+    }
+    all
+}

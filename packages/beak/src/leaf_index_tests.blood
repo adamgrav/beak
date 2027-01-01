@@ -1,0 +1,49 @@
+/// Finding the leaves that were there before, in a diff that changed.
+namespace beak
+
+priv fn leaf_from_keys(keys: [str]) -> Vec<Leaf> {
+    let leaves: Vec<Leaf> = []
+    for key in keys { leaves.push(Leaf { key: key.clone() }) }
+    leaves
+}
+
+/// Checks that the indexed lookup finds what the plain scan finds, consuming the same leaves.
+priv fn check_leaf_lookup(keys: [str], asks: [(u64, str)]) {
+    let plain = leaf_from_keys(keys)
+    let indexed = leaf_from_keys(keys)
+    let index = LeafIndex {}
+    for (at, key) in asks {
+        let want = old_leaf(plain, at, key)
+        if want is .Some(i) { let _ = std.mem.replace(mut plain[i], Leaf { key: "" }) }
+        let got = index.take(indexed, at, key)
+        if got is .Some(i) { let _ = std.mem.replace(mut indexed[i], Leaf { key: "" }) }
+        assert got == want
+    }
+}
+
+test "leaf lookup follows reordered and renamed files" {
+    check_leaf_lookup(["notes.md", "src/a.rs", "blob.bin", "other.md"], [
+        (0, "other.md"), (1, "notes.md"), (0, "src/a.rs"), (3, "renamed.md"), (2, "blob.bin"), (0, "other.md")
+    ])
+}
+
+test "leaf lookup keeps duplicate precedence and skips stale keys" {
+    check_leaf_lookup(["a.md", "b.rs", "a.md", "a.md", "c.bin"], [
+        (2, "a.md"), (0, "a.md"), (4, "a.md"), (1, "b.rs"), (0, "a.md"), (0, ""), (2, "")
+    ])
+}
+
+test "leaf lookup of an empty diff finds nothing" {
+    let keys: Vec<Leaf> = []
+    let index = LeafIndex {}
+    assert old_leaf(keys, 0, "a.md") is .None && index.take(keys, 0, "a.md") is .None
+    assert old_leaf(keys, 0, "") is .None && index.take(keys, 0, "") is .None
+}
+
+test "large reversed leaf sets consume exact keys and repeated names once" {
+    let keys: Vec<str> = []
+    let asks: Vec<(u64, str)> = []
+    for i in 0..180u64 { keys.push("part${i % 40}.md") }
+    for i in 0..200u64 { asks.push((199 - i, "part${(199 - i) % 40}.md")) }
+    check_leaf_lookup(keys, asks)
+}

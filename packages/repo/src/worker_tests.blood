@@ -1,0 +1,303 @@
+namespace repo
+
+test "knows which of git's files matter" {
+    for yes in [
+        "HEAD", "index", "refs/heads/main", "packed-refs", "worktrees/a/HEAD", "refs/remotes/origin/main",
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+        "worktrees/a/CHERRY_PICK_HEAD", "worktrees/a/rebase-merge", "config", "exclude", "refs",
+    ] {
+        assert state_of_git(yes)
+    }
+    for no in [
+        "index.lock", "objects/ab/cdef", "logs/HEAD", "rebase-merge/done", "FETCH_HEAD",
+        "COMMIT_EDITMSG", "refs/heads/main.lock", "myrefs/heads/main", "HEAD.lock",
+    ] {
+        assert !state_of_git(no)
+    }
+}
+
+test "tells what is in a folder" {
+    assert within("/a/b/c", "/a/b") == .Some("c")
+    assert within("/a/b", "/a/b") == .Some("")
+    assert within("/a/bc", "/a/b") == .None
+    assert within("/a", "/a/b") == .None
+    assert within("/a", "/") == .Some("a")
+}
+
+/// How long the text is that a change leaves, in place of a diff.
+@derive(Copy)
+struct Size { len: u64 }
+
+impl Diffed for Size {
+    fn arrange(mut _changes: Vec<Change>) {}
+    fn of_change(c: Change) -> Size { Size { len: c.new.len } }
+}
+
+/// Waits for an answer that `done` accepts.
+fn await(w: Worker<Size>, wake: Wake, done: |Answer<Size>| -> bool) -> bool needs { WakePipe, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        wake.clear()
+        while w.answer() is .Some(answer) {
+            if done(answer) { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Whether this lists `path` as a file and as a change that is `staged` or not.
+fn has(answer: Answer<Size>, path: str, staged: bool) -> bool {
+    let .Fresh { fresh } = answer else { return false }
+    if fresh.diffs.len() != fresh.snapshot.changes.len() { return false }
+    fresh.listing.files.contains(path)
+        && fresh.snapshot.changes.any { c => c.path == path && c.staged == staged }
+}
+
+test "reads again when a file changes" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("worker")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", "out\n")?
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let seen: Vec<bool> = []
+        scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let w = desks.open(dir, true, wake)
+            seen.push(await(w, wake) { a => has(a, ".gitignore", false) })
+            put("$dir/new", "x\n") ?? ()
+            seen.push(await(w, wake) { a => has(a, "new", false) })
+            put("$dir/out", "x\n") ?? ()
+            seen.push(await(w, wake) { a =>
+                if a is .Fresh { fresh } {
+                    fresh.listing.ignored.files == ["out"] && !fresh.listing.files.contains("out")
+                } else {
+                    false
+                }
+            })
+            put("$dir/out", "y\n") ?? ()
+            seen.push(await(w, wake) { a => a is .Touched })
+            w.run(.Stage { paths: ["new"] })
+            seen.push(await(w, wake) { a => has(a, "new", true) })
+            seen.push(await(w, wake) { a => a is .Done { failed: .None, .. } })
+            w.run(.Commit { message: "", paths: [] })
+            seen.push(await(w, wake) { a => a is .Done { failed: .Some(_), .. } })
+            w.sync(desks, .Fetch)
+            seen.push(await(w, wake) { a => a is .Synced { sync: .Fetch, .. } })
+            // Confirm a fresh view of the staged file. Run a second
+            // stage afterwards to exercise external index changes as well.
+            let shown: Vec<ChangeStamp> = []
+            if (try snapshot(dir, .Stages)) is .Ok(snap) {
+                for c in snap.changes { if c.staged && c.path == "new" { shown.push(c.stamp()) } }
+            }
+            seen.push(shown.len() == 1)
+            w.run(.Unstage { shown })
+            seen.push(await(w, wake) { a => has(a, "new", false) })
+            seen.push(await(w, wake) { a => a is .Done { failed: .None, .. } })
+            w.run(.Stage { paths: ["new"] })
+            seen.push(await(w, wake) { a => has(a, "new", true) })
+            seen.push(await(w, wake) { a => a is .Done { failed: .None, .. } })
+            // Git's own command, as a user would run it in a terminal.
+            git_run(dir, ["reset", "-q"]) ?? ()
+            seen.push(await(w, wake) { a => has(a, "new", false) })
+            w.close()
+            desks.close()
+            serving.join_ok()
+        }
+        desks.release()
+        for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+    }
+}
+
+test "reads listing with folders and ignored files" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.tasks.PoolTasks } {
+        let dir = temp_folder("fresh-listing")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", "out\n")?
+        put("$dir/out", "x\n")?
+        put("$dir/kept/a", "x\n")?
+        let desk = Desk.new(dir, true)
+        let fresh: Fresh<Size> = desk.fresh()?
+        assert fresh.listing.files == [".gitignore", "kept/a"]
+        assert fresh.listing.folders == ["kept"]
+        assert fresh.listing.ignored.files == ["out"]
+        assert fresh.snapshot.changes.any { c => c.path == "kept/a" && !c.staged }
+        assert fresh.diffs.len() == fresh.snapshot.changes.len()
+        assert fresh.log.is_empty()
+    }
+}
+
+test "an ignored ignore file can still change its siblings" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("ignored-rules")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", ".gitignore\nout/\n")?
+        put("$dir/sub/.gitignore", "# rules\n")?
+        put("$dir/sub/visible", "keep\n")?
+        put("$dir/out/.gitignore", "log\n")?
+        let desk = Desk.new(dir, true)
+        let listed = list(dir, true)?
+        assert listed.files == ["sub/visible"]
+        assert listed.ignored.files == [".gitignore", "sub/.gitignore"]
+        put("$dir/sub/.gitignore", "visible\n")?
+        assert list(dir, true)?.files.is_empty()
+        assert matters_with(desk, listed.ignored, ["$dir/sub/.gitignore"])
+        assert matters_with(desk, listed.ignored, ["$dir/.gitignore"])
+        assert !matters_with(desk, listed.ignored, ["$dir/out/.gitignore"])
+        assert desk.matters(["$dir/.gitignore"])
+    }
+}
+
+test "matters learns ignored paths and notices unignored children" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("matters")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", "out/\n*.log\n")?
+        put("$dir/out/a", "x\n")?
+        put("$dir/note.log", "x\n")?
+        let desk = Desk.new(dir, true)
+        let listed = list(dir, true)?
+        let known = listed.ignored
+        assert known.folders == ["out"] && known.files == ["note.log"]
+        // Writes inside an ignored folder or to an ignored file do not change what is shown.
+        assert !matters_with(desk, known, ["$dir/out/a"])
+        assert !matters_with(desk, known, ["$dir/out/deep/b"])
+        assert !matters_with(desk, known, ["$dir/note.log"])
+        assert !matters_with(desk, known, ["$dir/.DS_Store"])
+        // A new ignored file, or a known one that went, must be read again to learn it.
+        put("$dir/fresh.log", "x\n")?
+        assert matters_with(desk, known, ["$dir/fresh.log"])
+        std.sys.Fs.remove("$dir/note.log")?
+        assert matters_with(desk, known, ["$dir/note.log"])
+        // A child that is no longer ignored matters once the ignored paths are learned again.
+        put("$dir/.gitignore", "*.log\n")?
+        let listed_again = list(dir, true)?
+        let next = listed_again.ignored
+        assert next.folders.is_empty() && next.files == ["fresh.log"]
+        assert matters_with(desk, next, ["$dir/out/a"])
+        // Git's own files that show state matter; locks, logs and objects do not.
+        assert matters_with(desk, next, ["$dir/.git/HEAD"])
+        assert matters_with(desk, next, ["$dir/.git/refs/remotes/origin/main"])
+        assert matters_with(desk, next, ["$dir/.git/MERGE_HEAD"])
+        assert matters_with(desk, next, ["$dir/.git/CHERRY_PICK_HEAD"])
+        assert matters_with(desk, next, ["$dir/.git/REVERT_HEAD"])
+        assert matters_with(desk, next, ["$dir/.git/rebase-merge"])
+        assert matters_with(desk, next, ["$dir/.git/rebase-apply"])
+        assert !matters_with(desk, next, ["$dir/.git/index.lock"])
+        assert !matters_with(desk, next, ["$dir/.git/logs/HEAD"])
+        assert !matters_with(desk, next, ["$dir/.git/objects/ab/cdef"])
+        assert !matters_with(desk, next, ["$dir/.git/FETCH_HEAD"])
+        assert !matters_with(desk, next, ["$dir/.git/COMMIT_EDITMSG"])
+    }
+}
+
+test "reads on save when watching is unavailable" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Denied, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("worker-fallback")?
+        defer remove_folder(dir)
+        let root = "$dir/missing"
+        let wake = Wake.new()?
+        defer wake.close()
+        let desks: Desks<Size> = Desks.new()
+        let seen: Vec<bool> = []
+        scope {
+            let jobs = desks.jobs
+            let serving = fork { serve(jobs) }
+            let w = desks.open(root, false, wake)
+            seen.push(await(w, wake) { a => a is .Failed { .. } })
+            seen.push((try std.sys.Fs.make_dir_all(root)) is .Ok(_))
+            seen.push((try put("$root/a", "x\n")) is .Ok(_))
+            w.saved()
+            seen.push(await(w, wake) { a =>
+                if a is .Fresh { fresh } {
+                    fresh.listing.files.contains("a")
+                } else {
+                    false
+                }
+            })
+            w.close()
+            desks.close()
+            serving.join_ok()
+        }
+        desks.release()
+        for i in 0..seen.len() { std.test.assert_eq("step $i", if seen[i] { 99 } else { i }, 99) }
+    }
+}
+
+test "a held worker works when told to" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, WakePipe, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("held")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/a", "text\n")?
+        let wake = Wake.new()?
+        defer wake.close()
+        let w: Worker<Size> = Worker.hold(dir, true, wake)
+        defer w.close()
+        assert w.answer() is .None
+        let op = Op.Stage { paths: ["a"] }
+        w.run(op.clone())
+        assert w.answer() is .None
+        assert w.deliver() == .Some(op)
+        let first = w.answer() ?? fail Fault.new("nothing came")
+        assert has(first, "a", true)
+        assert w.answer() is .Some(.Done { failed: .None, .. })
+        assert w.answer() is .None
+        assert w.deliver() == .None
+        assert w.answer() is .Some(.Fresh { .. })
+    }
+}
+
+test "the login shell cannot redirect a provisional folder or its index" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.tasks.PoolTasks } {
+        let dir = temp_folder("login-root")?
+        defer remove_folder(dir)
+        let a = "$dir/a"
+        let b = "$dir/b"
+        for root in [a.clone(), b.clone()] {
+            put("$root/file", root)?
+            git_run(root, ["init", "-q"])?
+        }
+        put("$dir/shell", "#!/bin/sh\necho --environment--\nprintf 'GIT_DIR=$b/.git\\0GIT_WORK_TREE=$b\\0GIT_INDEX_FILE=$b/.git/index\\0LANG=C\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let own = Shell.own()
+        provide { Shell.Login(move own, "$dir/shell") } {
+            assert open(a)? == (a.clone(), true)
+            let desk = Desk.new(a, true)
+            let reply: Answer<Size> = desk.read()
+            assert reply is .Fresh { fresh } && fresh.snapshot.root == a
+            assert var_in(Shell.full(), "LANG") == .Some("C")
+            stage(a, ["file"])?
+        }
+        assert snapshot(a, .Stages)?.changes.any { c => c.path == "file" && c.staged }
+        assert !snapshot(b, .Stages)?.changes.any { c => c.staged }
+    }
+}
+
+test "a Git worker reports a different tree instead of delivering a foreign snapshot" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars), std.tasks.PoolTasks } {
+        let dir = temp_folder("fresh-roots")?
+        defer remove_folder(dir)
+        put("$dir/sub/a", "a")?
+        git_run(dir, ["init", "-q"])?
+        // The folder was a separate project when it was first opened.
+        let desk = Desk.new("$dir/sub", true)
+        let result: Answer<Size> = desk.read()
+        assert result is .Failed { why } && why.contains("reopen")
+    }
+}

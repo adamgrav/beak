@@ -1,0 +1,211 @@
+/// Picture workers outlive a folder change in the same native window.
+namespace beak
+
+test "a late picture cannot occupy a slot reused by another folder" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let root = folder("picture-turn", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/two")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(std.sys.Fs.resolve("$root/one")?), mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        let first = s.shelf.want(.Sketch { sketch: .Svg, source: "<svg/>", w: 360.0 })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        assert old.at == first
+        s.change_folder(std.sys.Fs.resolve("$root/two")?, mut tx)
+        let other = s.shelf.want(.Sketch { sketch: .Svg, source: "<svg><g/></svg>", w: 360.0 })
+        assert other == first
+        let _ = s.order(e)
+        let .Ok(now) = e.orders.try_recv() else { assert false; return }
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: old.at, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("old"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(other) is .Waiting
+        assert w.app.windows[0].ordered.len() == 1
+        let _ = e.made.send(Painted.Picture { win: now.win, epoch: now.epoch, at: now.at, revision: now.revision, pixels: now.pixels, face: now.face.clone(), picture: .Err("new"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(other) is .Bad { why } && why == "new"
+        assert w.app.windows[0].ordered.is_empty()
+    }
+}
+
+test "a late picture cannot replace a newer file at the same width" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let root = folder("picture-newer", ["a.svg"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        let item = s.shelf.want(.File { path: "a.svg" })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        // A removal always changes the stamp, even on coarse filesystems.
+        std.sys.Fs.remove("$root/a.svg")?
+        s.check_pictures()
+        let _ = s.order(e)
+        assert e.orders.try_recv() is .Err(_)
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: item, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("old"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(item) is .Waiting
+        assert w.app.windows[0].ordered.is_empty()
+        let _ = w.app.windows[0].order(e)
+        let .Ok(now) = e.orders.try_recv() else { assert false; return }
+        assert old.at == item && now.at == item && old.revision != now.revision
+        for reason in ["new", "duplicate"] {
+            let _ = e.made.send(Painted.Picture { win: now.win, epoch: now.epoch, at: item, revision: now.revision, pixels: now.pixels, face: now.face.clone(), picture: .Err(reason.clone()), scene: .None })
+            w.take_pictures(e)
+            assert w.app.windows[0].shelf.see(item) is .Bad { why } && why == "new"
+            assert w.app.windows[0].ordered.is_empty()
+        }
+    }
+}
+
+test "a worker finishing before the filesystem watcher cannot revive a removed picture" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let root = folder("picture-watch", ["s.svg"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        let item = s.shelf.want(.File { path: "s.svg" })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        std.sys.Fs.remove("$root/s.svg")?
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: item, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("stale"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(item) is .Waiting
+        let _ = w.app.windows[0].order(e)
+        let .Ok(next) = e.orders.try_recv() else { assert false; return }
+        assert next.revision != old.revision
+        std.sys.Fs.write_atomic("$root/s.svg", "<svg/>")?
+        let _ = e.made.send(Painted.Picture { win: next.win, epoch: next.epoch, at: item, revision: next.revision, pixels: next.pixels, face: next.face.clone(), picture: .Err("missing"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(item) is .Waiting
+    }
+}
+
+test "resizing a page repeatedly asks for the first and last diagram widths" {
+    provide { std.sys.Host, vector.CoreText } {
+        let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane {} }
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        let key: Option<u64> = .None
+        for i in 0..120u64 {
+            let item = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 400.0 + i.to_f32() })
+            if i == 0 { key = .Some(item) }
+            assert key == .Some(item)
+            let _ = s.order(e)
+        }
+        assert s.ordered.len() == 1
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: old.at, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("first"), scene: .None })
+        w.take_pictures(e)
+        let _ = w.app.windows[0].order(e)
+        let .Ok(latest) = e.orders.try_recv() else { assert false; return }
+        assert latest.what is .Sketch { w: width, .. } && width == 519.0
+        assert e.orders.try_recv() is .Err(_)
+    }
+}
+
+test "a diagram request with unchanged width follows display density and code face" {
+    provide { std.sys.Host, vector.CoreText } {
+        let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane {} }
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        s.style_pictures(2.0, "Menlo")
+        let chart = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 490.0 })
+        let photo = s.shelf.want(.File { path: "still.png" })
+        let svg = s.shelf.want_bytes("svg-diff")
+        s.shelf.put(photo, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 80.0, shown_h: 100.0 }))
+        s.shelf.put(svg, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 80.0, shown_h: 100.0, scalable: true }))
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        assert old.at == chart && old.pixels == 2.0
+        s.style_pictures(2.0, "Menlo")
+        assert s.shelf.revision(chart) == old.revision
+        s.style_pictures(2.0, "Monaco")
+        assert s.shelf.revision(chart) != old.revision
+        assert s.shelf.revision(svg) == 0
+        s.style_pictures(2.5, "Monaco")
+        assert s.shelf.revision(svg) == 1 && s.shelf.revision(photo) == 0
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: chart, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("stale"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(chart) is .Waiting
+        let _ = w.app.windows[0].order(e)
+        let .Ok(new) = e.orders.try_recv() else { assert false; return }
+        assert new.at == chart && new.face == "Monaco" && new.pixels == 2.5
+        assert new.what is .Sketch { w: width, .. } && width == 490.0
+    }
+}
+
+test "typing past a diagram does not queue abandoned versions or accept a stale result" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), vector.CoreText } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        let e = Easel.new()
+        defer { e.close(); e.release() }
+        s.fit()
+        let first = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B", w: 360.0 })
+        let _ = s.order(e)
+        let .Ok(old) = e.orders.try_recv() else { assert false; return }
+        assert old.at == first
+        let last = first
+        for i in 0..240u64 {
+            s.fit()
+            last = s.shelf.want(.Sketch { sketch: .Mermaid, source: "graph LR\n A-->B$i", w: 360.0 })
+        }
+        let _ = s.order(e)
+        let .Ok(latest) = e.orders.try_recv() else { assert false; return }
+        assert latest.at == last && s.ordered.len() == 2
+        let w = World { app: App.new(1) }
+        w.app.windows.push(move s)
+        let _ = e.made.send(Painted.Picture { win: old.win, epoch: old.epoch, at: old.at, revision: old.revision, pixels: old.pixels, face: old.face.clone(), picture: .Err("old"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(first) is .Waiting
+        assert w.app.windows[0].ordered.len() == 1
+        let _ = e.made.send(Painted.Picture { win: latest.win, epoch: latest.epoch, at: latest.at, revision: latest.revision, pixels: latest.pixels, face: latest.face.clone(), picture: .Err("new"), scene: .None })
+        w.take_pictures(e)
+        assert w.app.windows[0].shelf.see(last) is .Bad { why } && why == "new"
+        assert w.app.windows[0].ordered.is_empty()
+    }
+}
+
+test "replacing a picture can preserve both modification time and length" {
+    provide { std.sys.Host } {
+        let root = folder("picture-stamp", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/drawing.svg"
+        let next = "$root/updated.svg"
+        std.sys.Fs.write_atomic(path, "<svg id='a'/>")?
+        std.sys.Fs.write_atomic(next, "<svg id='b'/>")?
+        let out = std.sys.Process.run(std.sys.Command {
+            args: ["-t", "202510010000", path.clone(), next.clone()], ..std.sys.command("/usr/bin/touch")
+        })?
+        assert out.status is .Code { code: 0 }
+        let before = stamp_of(path)
+        assert before != 0 && before == stamp_of(path)
+        let shelf = markdown.Shelf {}
+        let n = shelf.want(.File { path: path.clone() })
+        shelf.check_at(n, before)
+        shelf.put(n, .Err("old"))
+        std.sys.Fs.rename(next, path)?
+        let after = stamp_of(path)
+        assert after != 0 && before != after
+        shelf.check_at(n, after)
+        assert shelf.see(n) is .Waiting
+    }
+}

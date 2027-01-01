@@ -1,0 +1,132 @@
+/// Draws Sankey diagrams.
+namespace diagrams
+
+priv const SANKEY_H: f32 = 300.0
+priv const SANKEY_W: f32 = 10.0
+priv const SANKEY_PAD: f32 = 12.0
+
+/// Nodes in columns, each with its top and height, and how many pixels a unit is thick.
+priv struct Stacks { columns: Vec<Vec<u64>>, top: Vec<f32>, high: Vec<f32>, height: f32, unit: f64 }
+
+/// Stacks a column in its order, in the middle of the height.
+priv fn Stacks.stack(mut s: Stacks, c: u64) {
+    let total: f32 = 0.0
+    for i in s.columns[c] { total += s.high[i] }
+    if s.columns[c].len() > 0 { total += SANKEY_PAD * (s.columns[c].len() - 1).to_f32() }
+    let at = (s.height - total) / 2.0
+    for i in s.columns[c] {
+        s.top[i] = at
+        at += s.high[i] + SANKEY_PAD
+    }
+}
+
+/// Sorts a column by where the neighbours of its nodes lie, weighted by what flows.
+priv fn Stacks.sort(mut s: Stacks, c: u64, neighbours: Vec<Vec<Flowing>>) {
+    if s.columns[c].len() < 2 { return }
+    let keyed: Vec<(f32, u64)> = []
+    for i in s.columns[c] {
+        let (sum, weight): (f64, f64) = (0.0, 0.0)
+        for l in neighbours[i] {
+            sum += (s.top[l.to] + s.high[l.to] / 2.0).to_f64() * l.value
+            weight += l.value
+        }
+        keyed.push((if weight > 0.0 { (sum / weight).to_f32() } else { s.top[i] + s.high[i] / 2.0 }, i))
+    }
+    keyed.sort_by { a, b => order(a.0, b.0) }
+    s.columns[c] = [k.1 for k in keyed]
+    s.stack(c)
+}
+
+priv fn Sankey.stacks(s: Sankey, column: Vec<u64>, count: u64, values: Vec<f64>) -> Stacks {
+    let n = s.nodes.len()
+    let columns: Vec<Vec<u64>> = Vec.filled(count, [])
+    for i in 0..n { columns[column[i]].push(i) }
+    let most: u64 = 1
+    for c in columns { most = std.num.max(most, c.len()) }
+    let height = SANKEY_H.max(most.to_f32() * (SANKEY_PAD + 6.0))
+    // The fullest column decides how thick a unit is.
+    let unit = std.f64.MAX
+    for c in columns {
+        if c.is_empty() { continue }
+        let sum: f64 = 0.0
+        for i in c { sum += values[i] }
+        unit = unit.min((height.to_f64() - SANKEY_PAD.to_f64() * (c.len() - 1).to_f64()) / sum.max(0.000001))
+    }
+    unit = unit.max(0.0)
+    let out = Stacks { columns, top: Vec.filled(n, 0.0), high: [(v * unit).to_f32().max(1.0) for v in values], height, unit }
+    for c in 0..count { out.stack(c) }
+    // In both directions the other end of a link is its `to`.
+    let next: Vec<Vec<Flowing>> = Vec.filled(n, [])
+    let previous: Vec<Vec<Flowing>> = Vec.filled(n, [])
+    for l in s.links {
+        next[l.from].push(l)
+        previous[l.to].push(Flowing { from: l.to, to: l.from, value: l.value })
+    }
+    for _ in 0..2 {
+        for c in 0..count { out.sort(c, previous) }
+        for c in 0..count { out.sort(count - 1 - c, next) }
+    }
+    out
+}
+
+fn Sankey.draw(s: Sankey, look: Look) -> Option<Scene> needs { Type } {
+    let n = s.nodes.len()
+    let note = look.small()
+    let column = s.columns()
+    let count: u64 = 1
+    for d in column { count = std.num.max(count, d + 1) }
+    let ins: Vec<f64> = Vec.filled(n, 0.0)
+    let outs: Vec<f64> = Vec.filled(n, 0.0)
+    for l in s.links { outs[l.from] += l.value; ins[l.to] += l.value }
+    let values = [ins[i].max(outs[i]) for i in 0..n]
+    let st = s.stacks(column, count, values)
+
+    // The columns are spread over the room.
+    let width = look.chart_room(SANKEY_W + 80.0)
+    let xs: Vec<f32> = [0.0]
+    for k in 1..count { xs.push((k.to_f64() * (width.to_f64() - SANKEY_W.to_f64()) / (count - 1).to_f64()).to_f32()) }
+
+    // Where each band starts and ends, so that bands side by side cross as little as they can.
+    let starts = s.offsets(st, false)
+    let ends = s.offsets(st, true)
+    let c = Canvas.new()
+    for k in 0..s.links.len() {
+        let l = s.links[k]
+        let thick = (l.value * st.unit).to_f32().max(0.5)
+        let (x0, x1) = (xs[column[l.from]] + SANKEY_W, xs[column[l.to]])
+        let band = s_curve(pt(x0, starts[k]), pt(x1, ends[k]), false)
+        band.append_copy(s_curve(pt(x1, ends[k] + thick), pt(x0, starts[k] + thick), false))
+        c.fill(band, look.solid(hue(l.from)).alpha(0.42))
+    }
+    for i in 0..n {
+        let x = xs[column[i]]
+        c.fill(box_outline(Rect { x0: x, y0: st.top[i], x1: x + SANKEY_W, y1: st.top[i] + st.high[i] }), look.solid(hue(i)))
+        let t = set_text("${s.nodes[i]} ${plain_number(values[i])}", note)
+        let y = st.top[i] + st.high[i] / 2.0 - t.size.h / 2.0
+        if column[i] + 1 == count && count > 1 {
+            c.label_at(t, pt(x - 6.0 - t.size.w, y), note, look.text, .End)
+        } else {
+            c.label_at(t, pt(x + SANKEY_W + 6.0, y), note, look.text, .Start)
+        }
+    }
+    c.finish(look.sound_fit())
+}
+
+/// The top of each band at its start or its end. Those that share a node are ordered by where
+/// they go or come from.
+priv fn Sankey.offsets(s: Sankey, st: Stacks, at_end: bool) -> Vec<f32> {
+    let links: Vec<u64> = [k for k in 0..s.links.len()]
+    links.sort_by { a, b =>
+        let (p, q) = (s.links[a], s.links[b])
+        let by_end = order(st.top[p.to], st.top[q.to])
+        if at_end { order(st.top[p.from], st.top[q.from]).then(by_end) } else { by_end }
+    }
+    let free = st.top.clone()
+    let out: Vec<f32> = Vec.filled(links.len(), 0.0)
+    for k in links {
+        let node = if at_end { s.links[k].to } else { s.links[k].from }
+        out[k] = free[node]
+        free[node] += (s.links[k].value * st.unit).to_f32()
+    }
+    out
+}

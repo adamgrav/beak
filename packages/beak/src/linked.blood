@@ -1,0 +1,123 @@
+/// Choosing a worktree of the repository that a window has open: what each shows, how they are
+/// sorted and found, and where a branch checked out elsewhere leads.
+namespace beak
+
+/// What the palette calls the worktrees, and how it asks for one.
+pub const WORKTREE_TITLE: str = "Switch worktree"
+pub const WORKTREE_HINT: str = "Type part of a worktree’s folder or branch, ⌘↩ for a new window"
+pub const WORKTREE_NONE: str = "No worktrees match."
+
+/// A worktree as the picker shows it.
+@derive(Eq, Show)
+pub struct WorktreeChoice {
+    pub path: str
+    /// The path as it shows, shortened at home.
+    pub name: str
+    pub branch: Option<str>
+    pub current: bool
+    /// The bytes of `name` that were typed.
+    pub marks: Vec<u64> = []
+    /// What stands at the end of the row, as in the Rust app.
+    pub note: str = ""
+}
+
+/// The worktrees to choose from, and how those were seen to be.
+pub struct Linked {
+    pub all: Vec<repo.Worktree> = []
+    /// How each folder looked when it was looked at, or none when it was gone.
+    pub seen: Vec<(str, Option<repo.Glance>)> = []
+}
+
+/// The worktrees in the order that they show: the one that is open last.
+pub fn Linked.new(move all: Vec<repo.Worktree>) -> Linked {
+    all.sort_by { a, b => a.current.cmp(b.current) }
+    Linked { all, seen: [] }
+}
+
+/// Takes in how a folder was seen, in place of what was known of it before.
+pub fn Linked.saw(mut l: Linked, move folder: str, move glance: Option<repo.Glance>) {
+    if l.seen.find_index({ one => one.0 == folder }) is .Some(i) {
+        l.seen[i].1 = glance
+    } else {
+        l.seen.push((folder, glance))
+    }
+}
+
+priv fn changes_words(n: u64) -> str {
+    if n == 1 { "1 change" } else { "${n} changes" }
+}
+
+priv fn Linked.changes_at(l: Linked, path: str) -> u64 {
+    let .Some(i) = l.seen.find_index({ one => one.0 == path }) else { return 0 }
+    match l.seen[i].1 {
+        .Some(g) => g.changes,
+        .None => 0,
+    }
+}
+
+/// The branch, changes and whether it is the open one, as the Rust app notes them.
+pub fn Linked.note(l: Linked, w: repo.Worktree) -> str {
+    let branch = if w.branch is .Some(b) { b.clone() } else { "no branch" }
+    let parts: Vec<str> = [branch]
+    let changes = l.changes_at(w.path)
+    if changes > 0 { parts.push(changes_words(changes)) }
+    if w.current { parts.push("current") }
+    std.text.join(parts, ", ")
+}
+
+priv fn Linked.choice(l: Linked, w: repo.Worktree, move name: str, move marks: Vec<u64>) -> WorktreeChoice {
+    WorktreeChoice {
+        path: w.path.clone(),
+        name,
+        branch: w.branch.clone(),
+        current: w.current,
+        marks,
+        note: l.note(w),
+    }
+}
+
+/// Where the name of the last part of `shown` starts: after the last `/`, or at the beginning.
+priv fn file_at(shown: str) -> u64 {
+    let at = std.text.rfind(shown, "/") ?? return 0
+    at + 1
+}
+
+/// The worktrees whose folder or branch holds what was typed. A folder match leads, with the
+/// typed bytes marked; those whose folder is not named by a plain part of their path are found by
+/// branch instead, and show their path without marks.
+pub fn Linked.rows(l: Linked, typed: str, home: Option<str>) -> Vec<WorktreeChoice> {
+    let trimmed = typed.trim()
+    let out: Vec<WorktreeChoice> = []
+    let taken: Vec<u64> = []
+    if trimmed.is_empty() {
+        for i in 0..std.num.min(l.all.len(), widgets.SHOWN) {
+            let w = l.all[i]
+            out.push(l.choice(w, repo.short_path(w.path, home), []))
+            taken.push(i)
+        }
+    } else {
+        let names: Vec<str> = []
+        for w in l.all { names.push(repo.short_path(w.path, home)) }
+        for m in widgets.Names.new(names, true).rank(trimmed) {
+            let from = file_at(m.name)
+            if !trimmed.contains("/") && m.marks.any({ at => at < from }) { continue }
+            let w = l.all[m.at]
+            out.push(l.choice(w, m.name.clone(), m.marks.clone()))
+            taken.push(m.at)
+        }
+    }
+    let branch_names: Vec<str> = []
+    let branch_at: Vec<u64> = []
+    for i in 0..l.all.len() {
+        if taken.any({ at => at == i }) { continue }
+        if l.all[i].branch is .Some(branch) {
+            branch_names.push(branch.clone())
+            branch_at.push(i)
+        }
+    }
+    for m in widgets.among(branch_names, trimmed) {
+        let w = l.all[branch_at[m.at]]
+        out.push(l.choice(w, repo.short_path(w.path, home), []))
+    }
+    out
+}

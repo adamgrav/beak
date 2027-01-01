@@ -1,0 +1,798 @@
+/// Carries out what the windows ask of the world, and brings them what comes back.
+namespace beak
+
+/// All that the running app needs.
+pub bundle Around = { Machine, std.sys.Env, vector.CoreText, ui.WindowHost, ui.desktop.Host, mac.Mac, repo.WakePipe, pty.PtySys, terminal.JobControl, std.os.Libc }
+
+/// A window's worker. It is no part of the state, as that has to be plain data.
+linear struct Bench { win: u32, root: str, worker: repo.Worker<Diff> }
+
+/// Something that a window wants to know.
+linear struct Errand { win: u32, of: Matter, asked: repo.Asked<Diff> }
+
+pub linear struct Benches { all: Vec<Bench>, errands: Vec<Errand>, desks: repo.Desks<Diff>, wake: repo.Wake, keeper: Vec<repo.Keeper>, hall: terminal.Hall, shells: terminal.Shells, easel: Easel }
+
+pub fn Benches.new(shell: Option<str> = .None) -> Benches needs { repo.WakePipe, std.sys.Process, std.sys.Env } fails { repo.Fault } {
+    let wake = repo.Wake.new()?
+    errdefer wake.close()
+    let hall = terminal.Hall.new()?
+    let vars = repo.own_vars()
+    let shells = terminal.Shells.new(hall, shell ?? "", vars, repo.APP_VERSION)
+    Benches { all: Vec.new_linear(), errands: Vec.new_linear(), desks: repo.Desks.new(), wake, keeper: Vec.new_linear(), hall, shells, easel: Easel.new() }
+}
+
+/// Stops all work, so that [[repo.serve]] can end.
+pub fn Benches.stop(mut b: Benches) needs { repo.WakePipe } {
+    b.shells.stop()
+    while move b.all.try_pop() is .Some(one) { one.end() }
+    while move b.errands.try_pop() is .Some(one) { one.end() }
+    b.desks.close()
+    b.easel.close()
+    if !b.keeper.is_empty() { b.keeper[0].end() }
+}
+pub fn Benches.release(move b: Benches) needs { repo.WakePipe, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let Benches { all, errands, desks, wake, keeper, hall, shells, easel } = move b
+    easel.release()
+    shells.release()
+    hall.release()
+    Vec.drain_with(move keeper) { move one => one.release() }
+    Vec.drain_with(move all) { move one => one.end() }
+    Vec.drain_with(move errands) { move one => one.end() }
+    desks.release()
+    wake.close()
+}
+
+priv fn Bench.end(move b: Bench) {
+    let Bench { worker, .. } = move b
+    worker.close()
+}
+
+priv fn Errand.end(move e: Errand) {
+    let Errand { asked, .. } = move e
+    asked.close()
+}
+
+/// Has `question` answered for the window, and nothing before it that was about the same.
+fn Benches.ask(mut b: Benches, win: u32, move question: repo.Question) {
+    let of = matter_of(question)
+    b.forget(win, of)
+    b.errands.push_linear(Errand { win, of, asked: b.desks.ask(question, b.wake) })
+}
+
+priv fn Benches.forget(mut b: Benches, win: u32, of: Matter) {
+    if b.errands.find_index({ e => e.win == win && e.of == of }) is .Some(i) { if move b.errands.try_remove(i) is .Some(one) { one.end() } }
+}
+
+priv fn Benches.forget_window(mut b: Benches, win: u32) {
+    let i = b.errands.len()
+    while i > 0 {
+        i -= 1
+        if b.errands[i].win == win && move b.errands.try_remove(i) is .Some(one) { one.end() }
+    }
+}
+
+/// The next answer that has come, and ends what has no more to say.
+priv fn Benches.reply(mut b: Benches) -> Option<(u32, Matter, repo.Reply<Diff>)> {
+    let i: u64 = 0
+    while i < b.errands.len() {
+        if move b.errands[i].asked.reply() is .Some(r) { return .Some((b.errands[i].win, b.errands[i].of, move r)) }
+        if b.errands[i].asked.is_done() {
+            if move b.errands.try_remove(i) is .Some(one) { one.end() }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Has every window with a folder, and no other, worked for.
+pub fn Benches.follow(mut b: Benches, a: App) {
+    let i: u64 = 0
+    while i < b.all.len() {
+        let stays = match a.at(b.all[i].win) { .Some(at) => a.windows[at].edits.root == b.all[i].root, .None => false }
+        if stays { i += 1; continue }
+        if move b.all.try_remove(i) is .Some(one) { one.end() }
+    }
+    for s in a.windows {
+        let root = s.edits.root
+        if root.is_empty() || b.all.any({ one => one.win == s.key }) { continue }
+        b.all.push_linear(Bench { win: s.key, root: root.clone(), worker: b.desks.open(root, s.edits.git, b.wake) })
+    }
+}
+
+priv fn Benches.of(b: Benches, win: u32) -> Option<u64> { b.all.find_index { one => one.win == win } }
+
+/// A burst may move text inside a fixed input region. The move between
+/// wheels still probes the up-to-date document, including its hover state.
+priv fn Window.fixed_input(s: Window, e: ui.InputEvent) -> bool {
+    if !(e.kind is .Wheel) || s.error is .Some(_) || s.loading || s.closing || s.busy.any() || s.pill.open ||
+        s.leaving is .Some(_) || s.edits.ask is .Some(_) || s.find.open ||
+        s.naming is .Some(_) || s.palette is .Some(_) || s.grip is .Some(_) ||
+        s.holding_file is .Some(_) || s.peek is .Some(_) || s.enlarged is .Some(_) ||
+        s.blame.on || !s.beside.is_empty() || s.terminals.is_open() { return false }
+    true
+}
+
+fn Window.scrolls_text_only(s: Window, side: u64, e: ui.InputEvent) -> bool {
+    if !s.fixed_input(e) || s.pane.id != side { return false }
+    let .Some(b) = s.pane.current() else { return false }
+    if b.diff is .Some(_) || b.is_picture() { return false }
+    if b.is_page() {
+        // A cell editor, a provisional layout or an arriving
+        // diagram can change the next target under the pointer.
+        return b.page.rev == .Some(b.edit.rev()) && b.page.cell is .None &&
+            !b.page.held_page && !b.page.is_composing() && b.page.over_diagram() is .None &&
+            b.page.wants(b.edit, e) && !b.page.wants(b.edit, ui.InputEvent { kind: .Move, ..e })
+    }
+    !b.view.is_composing()
+        && !b.view.wants(b.edit, ui.InputEvent { kind: .Move, ..e })
+}
+
+/// A note, a page, or an image can own a separate pointer target within
+/// the diff. Only the single fixed read-only input surface is eligible.
+fn Window.scrolls_diff_only(s: Window, e: ui.InputEvent) -> bool {
+    if !s.fixed_input(e) || s.changes.files.is_empty() || !s.changes.leaves.is_empty()
+        || !s.review.notes.is_empty() || s.review.draft is .Some(_)
+        || s.changes.d.editing.file is .Some(_) { return false }
+    let .Some(b) = s.pane.current() else { return false }
+    b.diff is .Some(_) && s.changes.facing == .Some(b.id)
+        && s.changes.d.is_idle(s.changes.files, ui.InputEvent { kind: .Move, ..e })
+}
+
+/// Takes in what happened, and does all that follows from it.
+pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    w.now = std.sys.Clock.now()
+    for s in mut w.app.windows { s.now = w.now }
+    let win = msg.win
+    match move msg.act {
+        .Did { what } => {
+            if !(what is .Tabs { e: .Over { .. }, .. }) { w.app.used(win) }
+            if w.subject is .None && w.app.windows.len() == 1 && w.app.windows[0].key == win {
+                let scroll = match what {
+                    .Text { e, side } => w.app.windows[0].scrolls_text_only(side, e)
+                    .Diff { e: .Input { ev } } => w.app.windows[0].scrolls_diff_only(ev)
+                    _ => false
+                }
+                if scroll { cmds.wheel_paint_only() }
+            }
+            let pressed = match what {
+                .Text { e, .. } => e.kind is .Down { .. },
+                .Diff { e: .Input { ev } } => ev.kind is .Down { .. },
+                _ => false,
+            }
+            if pressed && w.app.at(win) is .Some(at) { w.app.windows[at].jump_bars = mac.jump_scroll_bars() }
+            w.step(win, mut benches, mut cmds) { mut s, mut tx => s.dispatch(what.clone(), mut tx) }
+        }
+        .Hot { id } => w.hot(win, id, mut benches, mut cmds)
+        .Resized { info } => {
+            let gained = false
+            let lost = false
+            w.app.each(win) { mut s =>
+                gained = info.focused && !s.key_window
+                lost = !info.focused && s.key_window
+                s.key_window = info.focused
+            }
+            if gained {
+                w.app.used(win)
+                let used = repo.now_ms()
+                w.app.each(win) { mut s => s.keeping.used = used }
+                if w.app.at(win) is .Some(at) && !w.app.windows[at].pill.open { w.check_daily(mut benches) }
+                w.step(win, mut benches, mut cmds) { mut s, mut tx => s.look_outside(); s.read_notes(); s.read_reviewed(); s.fold_reviewed(); s.refresh_start(mut tx) }
+            }
+            w.app.each(win) { mut s => s.dense = info.scale; s.terminals.window_focused(info.focused) }
+            // The host has the saved scale before it reports its first size.
+            w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                if lost { s.finish_preedit(mut tx) }
+                s.dispatch(.Size { w: info.w, h: info.h }, mut tx)
+            }
+        }
+        .Close => w.step(win, mut benches, mut cmds) { mut s, mut tx => s.close_window(mut tx) }
+        .Quit => {
+            w.ending_session = mac.take_session_end()
+            w.quit(mut benches, mut cmds)
+        }
+        .News => {
+            benches.wake.clear()
+            let i: u64 = 0
+            while i < benches.all.len() {
+                let win = benches.all[i].win
+                let root = benches.all[i].root.clone()
+                // Finishing an operation can close a window or switch folders.
+                // Discard the rest of that worker with it, including queued failures.
+                while w.app.at(win) is .Some(at) && w.app.windows[at].edits.root == root {
+                    let answer = benches.all[i].worker.answer()
+                    if answer is .None { break }
+                    w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                        if std.mem.take(mut answer) is .Some(a) { s.from_worker(move a, mut tx) }
+                    }
+                }
+                i += 1
+            }
+            w.take_pictures(benches.easel)
+            while move benches.reply() is .Some((win, of, r)) {
+                if r is .Update { step } { w.updated(step); continue }
+                let reply: Option<repo.Reply<Diff>> = .Some(r)
+                w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                    if std.mem.take(mut reply) is .Some(a) { s.replied(of, move a, mut tx) }
+                }
+            }
+        }
+        .Shells => {
+            benches.shells.heard()
+            let now = w.now
+            for s in mut w.app.windows { benches.shells.bring(s.key, mut s.terminals, now) }
+        }
+        .Blink => {}
+        .Colour => if w.app.at(win) is .Some(at) { w.app.windows[at].colour() }
+        .PictureFrame => w.app.each(win) { mut s => s.picture_frame() }
+        .Roll => {
+            let at = w.app.at(win)
+            if at is .Some(at) { let on = w.app.windows[at].roll(ROLL_MS.to_f32() / 1000.0); w.app.windows[at].rolls = on }
+        }
+    }
+    benches.follow(w.app)
+    w.serve_shells(mut benches, mut cmds)
+    w.poll_pills()
+    let zoom = w.zoom.to_f32() / 1000.0
+    let face: view str = w.settings.font
+    for s in mut w.app.windows {
+        s.poll_busy()
+        s.style_pictures(s.dense * zoom, face)
+        // A fit can introduce a picture. Issue the request this turn even
+        // when there won't be any further input.
+        s.fit()
+        let ready = s.order(benches.easel)
+        for _ in 0..2 {
+            if !s.settle_pages() && !ready { break }
+            s.fit()
+            ready = false
+        }
+    }
+    if w.app.windows.is_empty() { cmds.quit() }
+}
+
+/// Has a window do this, and carries out what comes of it.
+priv fn World.step(mut w: World, win: u32, mut benches: Benches, mut cmds: ui.Cmds<Msg>, f: |mut Window, mut Tx|) needs { Around } {
+    let asked = w.app.react(win, (repo.now_ms() / 1000).to_i64(), f)
+    w.carry_out(move asked, mut benches, mut cmds)
+}
+
+fn App.react(mut a: App, win: u32, clock: i64, f: |mut Window, mut Tx|) -> Vec<Asked> needs { Machine } {
+    a.step(win) { mut s, mut tx =>
+        s.clock = clock
+        f(mut s, mut tx)
+        s.ask_blame(mut tx)
+        s.settle_start(mut tx)
+        s.fit()
+    }
+}
+
+/// Tell the user when macOS cannot open a requested page.
+fn Window.open_url(mut s: Window, url: str) needs { ui.desktop.Host } {
+    let .Err(error) = (try ui.desktop.open_url(url)) else { return }
+    let why = match error {
+        .Unsupported => "Opening links is unavailable."
+        .InvalidUrl { message } | .InvalidInput { message } | .Failed { message } => message.clone()
+    }
+    s.notice("Couldn’t open the page", why)
+}
+
+/// Only the native shell needs the Finder spelling of a copied name.
+fn Window.from_worker(mut s: Window, move a: repo.Answer<Diff>, mut tx: Tx) needs { Machine, mac.Mac } {
+    if a is .Done { op: .Copy { from, folder }, failed: .None } { s.show_copied(from, folder, mut tx) }
+    s.answered(move a, mut tx)
+}
+
+/// Does what the terminals want, and brings what shows of them up to date.
+priv fn World.serve_shells(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    benches.shells.follow(w.app.windows.map { s => s.key })
+    for win in w.app.windows.map({ s => s.key }) {
+        let rest: Vec<terminal.Ask> = []
+        let now = w.now
+        if w.app.at(win) is .Some(at) {
+            let root = w.app.windows[at].edits.root.clone()
+            let folder = if root.is_empty() { w.app.dirs.home.clone() ?? "/" } else { root }
+            rest = benches.shells.carry(win, mut w.app.windows[at].terminals, folder)
+            let _ = w.app.windows[at].terminals.refresh(now)
+        }
+        for ask in rest {
+            w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                match ask {
+                    .Copy { text } => tx.wish(.Copy { text: text.clone() })
+                    .Paste => tx.wish(.Paste { on: .Terminal })
+                    .Focus => tx.wish(.Focus { on: .Terminal })
+                    .Leave => s.focus_editor(mut tx)
+                    .Failed { title, text } => s.notice(title, text)
+                    .Shell { .. } => {}
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot after routing input, even on a quiet turn. There is no visual
+/// change and no reason to construct the window's view a second time.
+fn World.keep_due(mut w: World, benches: Benches) needs { std.sys.Clock, mac.Mac } {
+    if benches.keeper.is_empty() { return }
+    let now = std.sys.Clock.now()
+    for i in 0..w.app.windows.len() {
+        let win = w.app.windows[i].key
+        if w.app.windows[i].keeping.due() is .Some(at) && now >= at {
+            let _ = w.keep(win, benches, false)
+        }
+    }
+}
+
+/// Keeps the window as it is now, for the next run. Says whether that is certain, if `wait`ed for.
+priv fn World.keep(mut w: World, win: u32, benches: Benches, wait: bool) -> bool needs { mac.Mac } {
+    let .Some(at) = w.app.at(win) else { return false }
+    if benches.keeper.is_empty() { return false }
+    if mac.placement(w.host(win)) is .Some(p) && !p.minimized { w.app.windows[at].keeping.frame = .Some(frame_of(p)) }
+    let kept = w.app.windows[at].as_kept()
+    w.app.windows[at].keeping.keep(benches.keeper[0], move kept, wait)
+}
+
+priv fn World.hot(mut w: World, win: u32, id: u32, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    if id == mac.OPEN_FILES {
+        let .Some(target) = w.for_open(win) else { return }
+        let paths = mac.opened()
+        if paths.is_empty() { return }
+        let asked = w.app.open_paths(target, paths, (repo.now_ms() / 1000).to_i64())
+        w.carry_out(move asked, mut benches, mut cmds)
+    } else if id == mac.MAGNIFY {
+        let gestures = mac.magnify(w.host(win))
+        w.app.each(win) { mut s =>
+            let .Some(z) = std.mem.take(mut s.enlarged) else { return }
+            for e in gestures {
+                if e.delta != 0.0 { z.magnify(e.delta.to_f32(), e.x.to_f32(), e.y.to_f32()) }
+            }
+            s.enlarged = .Some(z)
+        }
+    } else if id == mac.DROP_FILES {
+        let events = mac.drops(w.host(win))
+        w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+            for e in events { s.on_drop(e, mut tx) }
+        }
+    } else if id == mac.PLACED {
+        // Where it stands is asked for when the window is kept.
+        let now = w.now
+        if !benches.keeper.is_empty() { w.app.each(win) { mut s => s.keeping.soon(now) } }
+    } else if id >= CHOICE {
+        let .Some((of, subject)) = std.mem.take(mut w.subject) else { return }
+        w.step(of, mut benches, mut cmds) { mut s, mut tx => s.chosen(subject, (id - CHOICE).to_u64(), mut tx) }
+    } else if id > 0 && id.to_u64() <= COMMANDS.len() {
+        let what = COMMANDS[id.to_u64() - 1].what
+        w.step(win, mut benches, mut cmds) { mut s, mut tx => s.run_command(what, mut tx) }
+    }
+}
+
+/// Quits unless a window has something that would be lost, which it then asks about.
+fn World.quit(mut w: World, mut benches: Benches, mut cmds: ui.Cmds<Msg>, approved: Vec<Unkept> = []) needs { Around } {
+    if !w.updating && !w.ending_session {
+        let programs = benches.shells.to_end(.None, w.now)
+        if !programs.is_empty() && !w.app.windows.is_empty() {
+            let win = w.front()
+            let _ = w.keep(win, benches, true)
+            w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+                s.edits.ask = .Some(.Ends { programs: programs.clone(), quitting: true })
+                tx.wish(.FocusWindow)
+            }
+            return
+        }
+    }
+    let lost: Vec<Unkept> = []
+    for win in w.app.windows.map({ s => s.key }) {
+        let .Some(at) = w.app.at(win) else { continue }
+        let kept = w.keep(win, benches, true)
+        if !kept && !w.app.windows[at].leave_note() {
+            w.stays()
+            mac.focus(w.host(win))
+            return
+        }
+        if !kept { w.app.windows[at].unkept(mut lost) }
+        if kept || w.app.windows[at].edits.unsaved().is_empty() {
+            if w.app.windows[at].busy.any() {
+                w.app.windows[at].leaving = .Some(.Quit)
+                mac.focus(w.host(win))
+                return
+            }
+            continue
+        }
+        w.step(win, mut benches, mut cmds) { mut s, mut tx =>
+            let paths = s.edits.unsaved()
+            s.leave(move paths, .Quit, mut tx)
+            tx.wish(.FocusWindow)
+        }
+        return
+    }
+    if !lost.is_empty() && lost != approved {
+        w.step(lost[0].win, mut benches, mut cmds) { mut s, mut tx =>
+            s.edits.ask = .Some(.FailedKeep { lost: lost.clone() })
+            tx.wish(.FocusWindow)
+        }
+        return
+    }
+    if w.updating {
+        if !w.recheck_restart(benches.shells.running()) { return }
+        if !w.replace_app() { return }
+    }
+    cmds.quit()
+}
+
+fn World.host(w: World, win: u32) -> u64 { match w.ready.find_index({ r => r.0 == win }) { .Some(i) => w.ready[i].1, .None => 0 } }
+
+/// The host reveals new windows after the input batch. Remember the last
+/// explicit request until then, even if it is for an existing window.
+fn World.want_front(mut w: World, win: u32) {
+    if w.app.at(win) is .None { return }
+    let pending = !w.opening.is_empty() || w.app.windows.any({ s => w.host(s.key) == 0 })
+    w.after_open = if pending { .Some(win) } else { .None }
+}
+
+fn World.restore_front(mut w: World) -> Option<u64> {
+    let win = w.after_open?
+    if w.app.at(win) is .None { w.after_open = .None; return .None }
+    if w.app.windows.any({ s => w.host(s.key) == 0 }) { return .None }
+    w.after_open = .None
+    w.app.used(win)
+    .Some(w.host(win))
+}
+
+priv fn World.carry_out(mut w: World, move asked: Vec<Asked>, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    if !w.app.moved.is_empty() {
+        let frames: Vec<(u32, repo.Frame)> = []
+        for number in w.app.moved {
+            let host = w.host(number)
+            if host != 0 && mac.placement(host) is .Some(p) && !p.minimized { frames.push((number, frame_of(p))) }
+        }
+        w.app.arrange_tabs(asked, frames, repo.now_ms())
+    }
+    // Also called for a drag between windows, which bypasses World.step.
+    // Queue both sides before a close can remove its individual journal.
+    if !benches.keeper.is_empty() {
+        let now = w.now
+        for s in mut w.app.windows { s.keeping.soon(now) }
+        if !w.app.moved.is_empty() {
+            let _ = benches.keeper[0].together(w.app.movement())
+        }
+    }
+    asked.drain_with { move a =>
+        let Asked { win, wish } = move a
+        let host = w.host(win)
+        match move wish {
+            .Copy { text } => { let _ = ui.engine.host_clipboard_write(host, text) }
+            .Paste { on } => {
+                if ui.engine.host_clipboard_read(host) is .Some(text) { w.step(win, mut benches, mut cmds) { mut s, mut tx => s.dispatch(.Pasted { on, text: text.clone() }, mut tx) } }
+            }
+            .OpenUrl { url } => w.app.each(win) { mut s => s.open_url(url) }
+            .Reveal { path } => { let _ = try ui.desktop.reveal_file(path) }
+            .AskOpen { folder } => {
+                if chosen_of("Open", folder, true) is .Some(path) { w.step(win, mut benches, mut cmds) { mut s, mut tx => s.open_chosen(path, mut tx) } }
+            }
+            .AskFolder { folder } => {
+                if chosen_of("Open in New Window", folder, false) is .Some(path) { w.step(win, mut benches, mut cmds) { mut _s, mut tx => tx.wish(.Open { folder: .Some(path.clone()), kept: .None }) } }
+            }
+            .AskSave { path, rest, then, title, name, folder } => {
+                let options = ui.desktop.SaveFileOptions { title, default_name: .Some(name), directory: if folder.is_empty() { .None } else { .Some(folder) } }
+                let target: Option<str> = ui.desktop.save_file(options) ?? .None
+                w.step(win, mut benches, mut cmds) { mut s, mut tx => s.save_chosen(path, rest.clone(), then.clone(), target, mut tx) }
+            }
+            .Popup { subject, items } => {
+                w.subject = .Some((win, subject))
+                // A script picks from it unseen: a menu that is open holds up everything else.
+                if w.script.due() is .None { popup(items) }
+            }
+            .Focus { on } => cmds.focus(w.place(win, on))
+            .FocusWindow => {
+                w.want_front(win)
+                if w.after_open is .None { mac.focus(host) }
+            }
+            .PlaceTab { .. } => {} // Applied before the recovery snapshot.
+            .Quit => w.quit(mut benches, mut cmds)
+            .QuitWithoutKeeping { lost } => w.quit(mut benches, mut cmds, lost)
+            .CheckEnd { discard } => {
+                let programs = benches.shells.to_end(.Some(win), w.now)
+                w.step(win, mut benches, mut cmds) { mut s, mut tx => s.after_programs(programs.clone(), mut tx, discard.clone()) }
+            }
+            .AgreeEnd { quitting, programs } => {
+                benches.shells.agree(programs, w.now)
+                if quitting {
+                    w.quit(mut benches, mut cmds)
+                } else {
+                    w.step(win, mut benches, mut cmds) { mut s, mut tx => s.close_window(mut tx) }
+                }
+            }
+            .Stay => w.stays()
+            .Forget => {
+                benches.forget_window(win)
+                if !benches.keeper.is_empty() { let gone = repo.Keeping.new("window-$win"); gone.no_more(benches.keeper[0]) }
+            }
+            .Update { what } => w.on_updating(win, what, mut benches, mut cmds)
+            .ReadSettings => w.read_settings()
+            .Run { op } => if benches.of(win) is .Some(i) { benches.all[i].worker.run(op) }
+            .Sync { sync } => if benches.of(win) is .Some(i) { benches.all[i].worker.sync(benches.desks, sync) }
+            .Read => if benches.of(win) is .Some(i) { benches.all[i].worker.read() }
+            .Saved => if benches.of(win) is .Some(i) { benches.all[i].worker.saved() }
+            .Ask { question } => benches.ask(win, question)
+            .StopGit => if benches.of(win) is .Some(i) { benches.all[i].worker.stop() }
+            .StopSync => if benches.of(win) is .Some(i) { benches.all[i].worker.stop_sync() }
+            .StopSearch => benches.forget(win, .Search)
+            .StopCompare => benches.forget(win, .Compare)
+            .StopHistory => benches.forget(win, .History)
+            .SendReview { text, notes } => if w.app.at(win) is .Some(i) {
+                let s = w.app.windows[i]
+                let running = s.terminals.running(win, benches.shells)
+                let root = s.edits.root.clone()
+                if w.app.windows[i].terminals.send_review(text, running, root) {
+                    w.app.windows[i].notes_sent(notes)
+                } else {
+                    w.app.windows[i].notice("Nothing to send the notes to", "Start a coding agent in the terminal first. A shell would take the notes for commands.")
+                }
+            }
+            .LeftFolder => {
+                for of in [Matter.Search, .Commit, .Choices, .History, .Blame, .Compare, .LookIn, .Folders] { benches.forget(win, of) }
+            }
+            .Zoom { larger } => if repo.next_zoom(w.zoom.to_f32() / 1000.0, larger) is .Some(zoom) {
+                w.zoom = (zoom * 1000.0).round().to_u64()
+                if w.home is .Some(home) { repo.keep_zoom(home.state, zoom) }
+            }
+            .DragWindow => mac.drag_window(host)
+            .BarTwice => mac.double_click(host)
+            .Drag { side, dropped } => w.drag(win, side, dropped, mut benches, mut cmds)
+            // The app sees to these by itself.
+            .CloseWindow | .Open { .. } | .Detach { .. } | .Tell { .. } => {}
+        }
+    }
+}
+
+priv fn chosen_of(title: str, folder: str, files: bool) -> Option<str> needs { ui.desktop.Host } {
+    let options = ui.desktop.OpenFileOptions { title: .Some(title.clone()), can_choose_files: files, can_choose_directories: true, directory: if folder.is_empty() { .None } else { .Some(folder.clone()) } }
+    let picked = ui.desktop.open_files(options) ?? .None
+    let .Some(paths) = picked else { return .None }
+    if paths.is_empty() { .None } else { .Some(paths[0].clone()) }
+}
+
+priv fn popup(items: Vec<Entry>) needs { mac.Mac } {
+    let keys = items.map { i => menu_keys(i.keys) }
+    let out: Vec<mac.Item> = []
+    let n = items.len()
+    for i in 0..n { out.push(mac.Item { title: items[i].title.clone(), id: CHOICE + i.to_u32(), key: keys[i].0.clone(), mods: keys[i].1, enabled: items[i].enabled, checked: items[i].checked, menu: "" }) }
+    mac.popup(out)
+}
+
+/// The element that the keyboard goes to.
+priv fn World.place(w: World, win: u32, on: Place) -> ui.Id {
+    let .Some(at) = w.app.at(win) else { return ui.Id.none() }
+    let s = w.app.windows[at]
+    if on is .Editor && !(s.pane.current() is .Some(b) && b.focused) { return ui.Id.none() }
+    s.element(on)
+}
+
+/// Shows where the dragged tab would go, or puts it there: here, in another window or in one of its own.
+priv fn World.drag(mut w: World, win: u32, side: u64, dropped: bool, mut benches: Benches, mut cmds: ui.Cmds<Msg>) needs { Around } {
+    let source = w.app.at(win)
+    let held: Option<str> = match source {
+        .Some(i) if w.app.windows[i].pane.id == side => w.app.windows[i].pane.held_path()
+        _ => .None
+    }
+    let (.Some(from), .Some(path)) = (source, held) else {
+        for s in mut w.app.windows { s.clear_tab_drag() }
+        return
+    }
+    let (x, y) = w.mouse()
+    // The one in front of all that the mouse is over.
+    let over: Option<u32> = .None
+    for host in mac.stack() {
+        let .Some(i) = w.ready.find_index({ r => r.1 == host }) else { continue }
+        let .Some(p) = mac.placement(host) else { continue }
+        if x >= p.frame.x && x < p.frame.x + p.frame.w && y >= p.frame.y && y < p.frame.y + p.frame.h { over = .Some(w.ready[i].0); break }
+    }
+    let spot: Option<Spot> = .None
+    if over is .Some(to) && w.app.at(to) is .Some(at) && mac.placement(w.host(to)) is .Some(p) {
+        let zoom = w.zoom.to_f64() / 1000.0
+        spot = w.app.windows[at].spot_at(((x - p.frame.x) / zoom).to_f32(), ((y - p.frame.y) / zoom).to_f32(), w.host(to))
+        if spot is .Some(here) && !w.app.windows[at].accepts(win, side, path, here.target()) { spot = .None }
+    }
+    for s in mut w.app.windows { s.spot = if !dropped && over == .Some(s.key) { spot } else { .None } }
+    if !dropped { return }
+    for s in mut w.app.windows { s.clear_tab_drag() }
+    if over is .Some(to) {
+        let .Some(spot) = spot else { return }
+        let d = w.app.windows[from].dragged(side, path)
+        let asked = w.app.drop(d, to, .Some(spot.target()))
+        w.carry_out(move asked, mut benches, mut cmds)
+    } else {
+        w.step(win, mut benches, mut cmds) { mut s, mut tx => s.use_pane(side); s.tab_to_window(path, .Some((x, y)), mut tx) }
+    }
+}
+
+/// Goes on scrolling while the button is held past the edge of the text.
+priv fn Window.roll(mut s: Window, seconds: f32) -> bool {
+    if s.in_diff() { return s.changes.d.tick(s.changes.files, seconds, s.now) }
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return false }
+    if s.pane.open[i].is_page() { return s.pane.open[i].roll_page(mut s.shelf, seconds, s.now) }
+    s.pane.open[i].roll(seconds, s.now)
+}
+priv fn Buffer.roll_page(mut b: Buffer, mut shelf: markdown.Shelf, seconds: f32, now: u64) -> bool { b.page.tick(mut b.edit, mut shelf, seconds, now) }
+priv fn Buffer.roll(mut b: Buffer, seconds: f32, now: u64) -> bool { b.view.tick(mut b.edit, seconds, now) }
+
+/// Where a tab would go that is dropped at this point of the window.
+priv fn Window.spot_at(s: Window, x: f32, y: f32, host: u64) -> Option<Spot> needs { ui.WindowHost } {
+    let left = s.side_w()
+    if x < left || y < BAR_H { return .None }
+    let first = if s.beside.is_empty() { s.w } else { left + s.left_w() }
+    let on_right = !s.beside.is_empty() && x > first
+    let used = s.beside.is_empty() || on_right == s.right
+    let p: view Pane = if used { s.pane } else { s.beside[0] }
+    let from = if on_right { first + 1.0 } else { left }
+    let w = s.pane_w(used)
+    if y < BAR_H + TABS_H {
+        let spans: Vec<(f32, f32)> = Vec.with_capacity(p.open.len())
+        let end: f32 = 0.0
+        for b in p.open {
+            let wide = b.tab_width(host, s.pixels) ?? b.measure_tab(host)
+            spans.push((end, wide))
+            end += wide
+        }
+        return .Some(.Tab { side: p.id, at: p.drop_at(spans, x - from, w) })
+    }
+    .Some(.Text { side: p.id, to: if s.beside.is_empty() { .Side { right: x - from > w / 2.0 } } else { .In { side: p.id, at: .None } } })
+}
+
+/// Release help strings along with their closed native windows.
+fn World.forget_closed(mut w: World) {
+    let count = w.ready.len()
+    w.ready.retain { one => w.app.at(one.0) is .Some(_) }
+    if count == w.ready.len() { return }
+    w.pointing.tips.retain { t => w.app.at(t.0) is .Some(_) }
+    if w.app.at(w.pointing.win) is .None { w.pointing.win = 0 }
+}
+
+/// Sets up windows that are new and brings all in line with the zoom. Says whether any has to be
+/// drawn again.
+pub fn World.dress(mut w: World, mut r: ui.app.Runner<u32, Msg>, opening: bool = false) -> bool needs { Around } {
+    let again = false
+    w.forget_closed()
+    if !opening {
+        for win in w.opening {
+            let host = w.host(win)
+            if host == 0 { continue }
+            if win == w.front() { mac.offer_opened(host) }
+            if w.script.due() is .Some(_) { mac.step_back(host, w.script.lines[0] == "show") }
+        }
+        if !w.opening.is_empty() && w.restore_front() is .Some(host) { mac.focus(host) }
+        w.opening.clear()
+        if r.take_reopen() && !w.ending_session {
+            let hosts: Vec<u64> = []
+            for (win, host) in w.ready {
+                if r.window_handle(win) == host && host != 0 { hosts.push(host) }
+            }
+            mac.reopen(hosts)
+        }
+    }
+    let restyled = w.restyle
+    let keep_bars = mac.keep_scroll_bars()
+    for s in mut w.app.windows {
+        if s.keep_bars != keep_bars { s.keep_bars = keep_bars; again = true }
+    }
+    for win in w.app.windows.map({ s => s.key }) {
+        if !r.is_open(win) { continue }
+        let host = r.window_handle(win)
+        let known = w.ready.any { one => one.0 == win }
+        if opening && known { continue }
+        if !known {
+            mac.dress(host)
+            w.opening.push(win)
+            if w.ready.is_empty() { w.menu_state = .None; w.restyle = true }
+            w.tell_updates()
+            w.ready.push((win, host))
+        }
+        let menu = (w.daily, w.updates.phase is .Ready)
+        if w.menu_state != .Some(menu) { put_menus(menu.0, menu.1); w.menu_state = .Some(menu) }
+        let restyle = std.mem.take(mut w.restyle)
+        if restyle {
+            w.load_fonts(mut r)
+            let size = w.settings.size
+            w.code = kit.Code.of(size, ui.WindowHost.measure_text(host, "0", size, kit.FACE_CODE.to_u64(), ""), 4)
+        }
+        if !known || restyle {
+            // Column and caret positions count separate characters, even in a
+            // programming font that joins arrows and comparison operators.
+            let _ = r.with_window(win) { mut window =>
+                // A scrollbar fade must not change how the moving lines are
+                // rasterized. The update pill supplies its own translation.
+                window.core.keep_text_on_grid = true
+                for face in [kit.FACE_CODE, kit.FACE_CODE_BOLD, kit.FACE_CODE_ITALIC, kit.FACE_CODE_BOLD_ITALIC] {
+                    let _ = window.font_features(face, "-liga,-calt,-dlig")
+                }
+            }
+        }
+        if !known || w.zoom != w.zoomed {
+            let _ = r.with_window(win) { mut window => let _ = window.set_ui_scale(w.zoom) }
+            again = true
+        }
+        if w.app.at(win) is .Some(at) {
+            let s = w.app.windows[at]
+            if s.host != host || s.code != w.code { again = true }
+        }
+        if !known && w.app.at(win) is .Some(at) && w.app.windows[at].keeping.frame is .Some(f) { mac.place(host, placement_of(f)) }
+        let zoom = w.zoom.to_f32() / 1000.0
+        if !known && mac.placement(host) is .Some(p) {
+            // Match the native resize event's sixteenths of a logical point.
+            let width = (p.frame.w.to_f32() / zoom * 16.0).round() / 16.0
+            let height = (p.frame.h.to_f32() / zoom * 16.0).round() / 16.0
+            r.opening_viewport(win, width, height)
+            w.app.each(win) { mut s => s.w = width; s.h = height; s.dense = p.scale.to_f32() }
+        }
+        let code = w.code
+        let face: view str = w.settings.font
+        if opening {
+            w.app.each(win) { mut s =>
+                s.host = host
+                s.style_pictures(s.dense * zoom, face)
+                s.code = code
+            }
+            if w.app.at(win) is .Some(at) && r.find_slot(win) is .Some(slot) {
+                let one = r.take_slot(slot)
+                if move one is .Some(open) {
+                    w.app.windows[at].focus_opened(mut open.session)
+                    r.restore_slot(slot, move open)
+                }
+            }
+            continue
+        }
+        w.app.each(win) { mut s =>
+            let pixels = s.dense * zoom
+            let refit = !known || restyled || s.host != host || s.code != code || s.pixels != pixels || s.code_face != face
+            s.host = host
+            s.style_pictures(pixels, face)
+            s.code = code
+            if refit { s.fit() }
+            let area = s.tree_rect()
+            if !known || area != s.file_target {
+                mac.file_target(host, area)
+                s.file_target = area
+                if area is .None { s.cancel_file_drag() }
+            }
+            if s.pane.settle_tabs(host, pixels) { again = true }
+            for p in mut s.beside { if p.settle_tabs(host, pixels) { again = true } }
+            if s.settle_text() { r.invalidate(win) }
+            if s.settle_pages() { again = true }
+        }
+        if w.app.at(win) is .Some(at) {
+            let new = false
+            let _ = r.with_host(win) { mut window, _ =>
+                if w.app.windows[at].hang_pictures(mut window) { new = true }
+                if w.app.windows[at].settle_stripes(mut window, host) { again = true }
+                if w.app.windows[at].settle_diagram_hover(mut window) { again = true }
+            }
+            if new {
+                w.app.windows[at].fit()
+                let _ = w.app.windows[at].settle_pages()
+                again = true
+            }
+        }
+    }
+    if !opening { w.zoomed = w.zoom }
+    again
+}
+
+/// A folder change discards the old shelf but reuses the native window.
+fn Window.hang_pictures(mut s: Window, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let ids = std.mem.take(mut s.retired_images)
+    for id in move ids { window.release_image(id) }
+    s.shelf.hang_with_spare(mut window, mut s.changes.d.stripes)
+}
+
+/// One optional image per renderer. The host frees it with the window.
+/// Upload failure leaves the triangle path in place for this host.
+priv fn Window.settle_stripes(mut s: Window, mut window: ui.Window, host: u64) -> bool needs { ui.WindowHost } {
+    if s.stripe_host == host { return false }
+    s.changes.d.stripes = ui.ImageId.none()
+    if !s.in_diff() || !s.changes.d.rows.split { return false }
+    s.stripe_host = host
+    let pixels = diffview.stripe_pixels()
+    s.changes.d.stripes = window.upload_image(pixels, diffview.STRIPE_W, diffview.STRIPE_H)
+    !s.changes.d.stripes.is_none()
+}

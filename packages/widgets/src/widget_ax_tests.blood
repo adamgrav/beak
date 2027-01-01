@@ -1,0 +1,151 @@
+namespace widgets.tests
+
+struct AxParts { said: str = "", open: bool = true, choice: u64 = 0 }
+
+priv fn ax_parts_draw(s: AxParts, mut v: ui.View<str>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        widgets.button(mut v, "save", "Save", .Submit, "save")
+        widgets.icon_button(mut v, "close", .Close, "Close", widgets.Face {}, "close")
+        widgets.icon_button(mut v, "toggle", .Case, "Match Case", widgets.Face { on: true }, "toggle")
+        widgets.switch(mut v, "modes", "Diff layout") { mut v =>
+            widgets.choice(mut v, "Unified", s.choice == 0, "unified")
+            widgets.choice(mut v, "Split", s.choice == 1, "split")
+        }
+        widgets.switch(mut v, "plain", "plain") { mut v =>
+            widgets.choice(mut v, "One", false, "one")
+        }
+        widgets.small_button(mut v, "Undo", "Take the last replacing back", false, "undo")
+        widgets.small_button(mut v, "Replace All", "Replace every result (⌘↩)", true, "replace")
+        widgets.link(mut v, "try", "Try Again", 13.0, kit.TEXT, kit.SEPARATOR, "try")
+        widgets.expander(mut v, s.open, "expand")
+    }
+}
+
+priv fn ax_parts_on(mut s: AxParts, move msg: str, move cmds: ui.Cmds<str>) -> ui.Cmds<str> {
+    match msg {
+        "unified" => s.choice = 0
+        "split" => s.choice = 1
+        _ => ()
+    }
+    s.said = msg
+    cmds
+}
+
+priv fn ax_parts_scene(move app: AxParts) -> ui.Scene<str> {
+    let scene = ui.Scene.open<str>(256u64, 480.0, 320.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ax_parts_draw)
+    scene
+}
+
+test "shared parts expose semantic names, roles, and states" {
+    let w = ax_parts_scene(AxParts {})
+    let root = ui.key("root")
+    assert w.a11y.speak(root.child("save")) == "Save, button"
+    assert w.a11y.speak(root.child("close")) == "Close, button"
+    assert w.a11y.speak(root.child("toggle")) == "Match Case, button, selected"
+    assert w.a11y.speak(root.child("modes")) == "Diff layout, group"
+    assert w.a11y.speak(root.child("modes").child("Unified")) == "Unified, radio button, checked"
+    assert w.a11y.speak(root.child("modes").child("Split")) == "Split, radio button"
+    assert w.a11y.speak(root.child("plain")) == "plain, group"
+    assert w.a11y.speak(root.child("plain").child("One")) == "One, radio button"
+    assert w.a11y.speak(root.child("Undo")) == "Undo, button, dimmed"
+    assert w.a11y.speak(root.child("Replace All")) == "Replace All, button"
+    assert w.a11y.speak(root.child("try")) == "Try Again, button"
+    assert w.a11y.speak(root.child("replacing")) == "Replace, button, expanded"
+
+    let closed = ax_parts_scene(AxParts { open: false })
+    assert closed.a11y.speak(root.child("replacing")) == "Replace, button"
+}
+
+test "shared controls keep focus and activation behavior" {
+    let app = AxParts {}
+    let w = ui.Scene.open<str>(256u64, 480.0, 320.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut shell, text, ax_parts_draw)
+    let root = ui.key("root")
+
+    // Disabled small buttons stay out of focus and ignore activation.
+    w.input_with(mut app, .Focus { id: root.child("Undo") }, ax_parts_draw, ax_parts_on)
+    let _ = w.step_with(app, mut shell, text, ax_parts_draw)
+    assert w.focused().is_none()
+    w.input_with(mut app, .Activate { id: root.child("Undo") }, ax_parts_draw, ax_parts_on)
+    assert app.said.is_empty()
+    w.input_with(mut app, .Activate { id: root.child("Replace All") }, ax_parts_draw, ax_parts_on)
+    assert app.said == "replace"
+
+    // A focused button activates on Enter.
+    w.input_with(mut app, .Focus { id: root.child("save") }, ax_parts_draw, ax_parts_on)
+    let _ = w.step_with(app, mut shell, text, ax_parts_draw)
+    assert w.focused() == root.child("save")
+    app.said = ""
+    w.input_with(mut app, .Key { key: .Enter }, ax_parts_draw, ax_parts_on)
+    assert app.said == "save"
+
+    // A focused radio choice activates on Space and updates its checked state.
+    let split = root.child("modes").child("Split")
+    w.input_with(mut app, .Focus { id: split }, ax_parts_draw, ax_parts_on)
+    let _ = w.step_with(app, mut shell, text, ax_parts_draw)
+    assert w.focused() == split
+    w.input_with(mut app, .Key { key: .Space }, ax_parts_draw, ax_parts_on)
+    let _ = w.step_with(app, mut shell, text, ax_parts_draw)
+    assert app.choice == 1 && app.said == "split"
+    assert w.a11y.speak(root.child("modes").child("Split")) == "Split, radio button, checked"
+    assert w.a11y.speak(root.child("modes").child("Unified")) == "Unified, radio button"
+
+    // The expander is a focusable button that activates from the keyboard.
+    w.input_with(mut app, .Focus { id: root.child("replacing") }, ax_parts_draw, ax_parts_on)
+    let _ = w.step_with(app, mut shell, text, ax_parts_draw)
+    assert w.focused() == root.child("replacing")
+    app.said = ""
+    w.input_with(mut app, .Key { key: .Enter }, ax_parts_draw, ax_parts_on)
+    assert app.said == "expand"
+}
+
+struct AxDialog { said: str = "", open: bool = true }
+
+priv fn ax_dialog_draw(s: AxDialog, mut v: ui.View<str>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.button_box("behind", "Behind", .Fixed { pt: 120.0 }, .Fixed { pt: 24.0 }, ui.StyleId.none(), "behind")
+        if s.open {
+            widgets.dialog(mut v, "Unsaved edits", "close", { mut v =>
+                widgets.lines(mut v, "message", "Closing would lose your edits to:\nREADME.md", 448.0)
+            }, { mut v =>
+                widgets.button(mut v, "discard", "Discard edits", .Danger, "discard")
+                v.space()
+                widgets.button(mut v, "cancel", "Cancel", .Neutral, "cancel")
+                widgets.button(mut v, "save", "Save", .Submit, "save")
+            })
+        }
+    }
+}
+
+priv fn ax_dialog_on(mut s: AxDialog, move msg: str, move cmds: ui.Cmds<str>) -> ui.Cmds<str> {
+    if msg == "close" { s.open = false }
+    s.said = msg
+    cmds
+}
+
+test "shared dialog exposes its role and name and keeps Escape" {
+    let app = AxDialog {}
+    let w = ui.Scene.open<str>(256u64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut shell, text, ax_dialog_draw)
+    let root = ui.key("root")
+    let card = root.child("dialog").child("card")
+    assert w.a11y.speak(card) == "Unsaved edits, dialog"
+    assert w.a11y.speak(card.child("head").child("close")) == "Close, button"
+    assert w.a11y.speak(card.child("foot").child("save")) == "Save, button"
+    assert w.a11y.node(root.child("behind")) is .None
+
+    w.input_with(mut app, .Key { key: .Escape }, ax_dialog_draw, ax_dialog_on)
+    let _ = w.step_with(app, mut shell, text, ax_dialog_draw)
+    assert app.said == "close" && !app.open
+    assert w.a11y.node(card) is .None
+    assert w.a11y.speak(root.child("behind")) == "Behind, button"
+}

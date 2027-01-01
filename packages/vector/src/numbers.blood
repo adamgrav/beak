@@ -1,0 +1,181 @@
+/// Numbers, lengths and the frames that pictures are fitted into.
+namespace vector
+
+/// Reads the number at `at`, and moves on behind it. White space and commas may come before. Numbers may stand
+/// without anything between them where a sign or a point tells them apart: `1-2`, `.5.5`.
+fn next_number(s: str, mut at: u64) -> Option<f32> {
+    let b: [u8] = s
+    at = skip_commas(b, at)
+    let i = at
+    if i < b.len && (b[i] == 43 || b[i] == 45) { i += 1 }
+    let from = i
+    while i < b.len && std.text.is_ascii_digit(b[i]) { i += 1 }
+    let digits = i - from
+    if i < b.len && b[i] == 46 {
+        i += 1
+        let behind = i
+        while i < b.len && std.text.is_ascii_digit(b[i]) { i += 1 }
+        digits += i - behind
+    }
+    if digits == 0 { return .None }
+    if i < b.len && (b[i] | 32) == 101 {
+        let e = i + 1
+        if e < b.len && (b[e] == 43 || b[e] == 45) { e += 1 }
+        let power = e
+        while e < b.len && std.text.is_ascii_digit(b[e]) { e += 1 }
+        if e > power { i = e }
+    }
+    let v = std.num.parse_f32_bytes(b[at..i]) catch { _ => return .None }
+    if !v.is_finite() { return .None }
+    at = i
+    .Some(v)
+}
+
+/// The next of the two flags in an arc. They may stand without anything between them: `01`.
+fn next_flag(s: str, mut at: u64) -> Option<bool> {
+    let b: [u8] = s
+    let i = skip_commas(b, at)
+    if i >= b.len || (b[i] != 48 && b[i] != 49) { return .None }
+    at = i + 1
+    .Some(b[i] == 49)
+}
+
+@inline
+fn skip_commas(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len && (is_space(b[i]) || b[i] == 44) { i += 1 }
+    i
+}
+
+/// The one number that `s` is.
+fn whole_number(s: str) -> Option<f32> {
+    let t = std.text.trim_view(s)
+    if t.starts_with(",") { return .None }
+    let at: u64 = 0
+    let n = next_number(t, mut at)
+    if at == t.len { n } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+enum Unit { Number, Px, Percent, Em, Ex }
+
+/// A length as it is written. Units with a fixed size are pixels already, and percents are parts of 1.
+@derive(Copy, Eq, Show)
+struct Length { value: f32, unit: Unit }
+
+fn length_of(s: str) -> Option<Length> {
+    let t = std.text.trim_view(s)
+    if t.starts_with(",") { return .None }
+    let at: u64 = 0
+    // `1em` is no number with a power.
+    let .Some(v) = next_number(t, mut at) else { return .None }
+    let rest = std.text.trim_start_view(t[at..t.len])
+    let .Some((by, unit)) = unit_of(rest) else { return .None }
+    let value = if unit is .Percent { v / 100.0 } else { v * by }
+    if value.is_finite() { .Some(Length { value, unit }) } else { .None }
+}
+
+/// How many pixels a unit has, and what it depends on.
+priv fn unit_of(name: str) -> Option<(f32, Unit)> {
+    let low = std.text.ascii_lower_str(name)
+    match low {
+        "" => .Some((1.0, .Number))
+        "%" => .Some((1.0, .Percent))
+        "px" => .Some((1.0, .Px))
+        "in" => .Some((96.0, .Px))
+        "cm" => .Some((96.0 / 2.54, .Px))
+        "mm" => .Some((96.0 / 25.4, .Px))
+        "pt" => .Some((96.0 / 72.0, .Px))
+        "pc" => .Some((16.0, .Px))
+        "em" | "rem" => .Some((1.0, .Em))
+        "ex" => .Some((1.0, .Ex))
+        _ => .None
+    }
+}
+
+/// In pixels, where a percent is a part of `whole` and `em` is the size of the font.
+fn Length.px(l: Length, whole: f32, em: f32) -> f32 {
+    match l.unit {
+        .Number | .Px => l.value
+        .Percent => l.value * whole
+        .Em => l.value * em
+        .Ex => l.value * em * 0.5
+    }
+}
+
+/// The same where plain numbers are parts of `whole` too, as they are in the units of a bounding box.
+fn Length.part(l: Length, whole: f32, em: f32) -> f32 {
+    if l.unit is .Number { l.value * whole } else { l.px(whole, em) }
+}
+
+/// What a percent is a part of when it belongs to neither width nor height.
+fn diagonal(size: Size) -> f32 {
+    let (w, h) = (size.w.to_f64(), size.h.to_f64())
+    (std.f64.sqrt(w * w + h * h) / 1.4142135623730951).to_f32()
+}
+
+@derive(Copy, Eq, Show)
+struct Size { w: f32, h: f32 }
+
+/// The part of a plane that a picture shows: `viewBox`.
+@derive(Copy, Eq, Show)
+struct View { x: f32, y: f32, w: f32, h: f32 }
+
+fn view_of(s: str) -> Option<View> {
+    let at: u64 = 0
+    let .Some(x) = next_number(s, mut at) else { return .None }
+    let .Some(y) = next_number(s, mut at) else { return .None }
+    let .Some(w) = next_number(s, mut at) else { return .None }
+    let .Some(h) = next_number(s, mut at) else { return .None }
+    if skip_commas(s, at) < s.len || w <= 0.0 || h <= 0.0 { return .None }
+    .Some(View { x, y, w, h })
+}
+
+/// How a picture fills a frame of another shape: `preserveAspectRatio`.
+@derive(Copy, Eq, Show)
+struct Fit {
+    /// Stretches to the frame.
+    stretch: bool = false
+    /// Covers the frame, rather than staying within it.
+    cover: bool = false
+    /// Where it stands with the room that is left: 0 at the start, 1 at the end.
+    x: f32 = 0.5
+    y: f32 = 0.5
+}
+
+fn fit_of(s: str) -> Fit {
+    let words = std.text.words_views(s)
+    let i: u64 = 0
+    if words.len() > 0 && std.text.eq_ignore_ascii_case(words[0], "defer") { i = 1 }
+    if i >= words.len() { return Fit {} }
+    let cover = i + 1 < words.len() && words[i + 1] == "slice"
+    let (x, y): (f32, f32) = match words[i] {
+        "none" => { return Fit { stretch: true, cover } }
+        "xMinYMin" => (0.0, 0.0)
+        "xMidYMin" => (0.5, 0.0)
+        "xMaxYMin" => (1.0, 0.0)
+        "xMinYMid" => (0.0, 0.5)
+        "xMaxYMid" => (1.0, 0.5)
+        "xMinYMax" => (0.0, 1.0)
+        "xMidYMax" => (0.5, 1.0)
+        "xMaxYMax" => (1.0, 1.0)
+        _ => (0.5, 0.5)
+    }
+    Fit { cover, x, y }
+}
+
+/// Maps `view` into the frame at (`x`, `y`) of `size`.
+fn View.into_frame(v: View, x: f32, y: f32, size: Size, fit: Fit) -> Matrix {
+    if !(v.w > 0.0 && v.h > 0.0 && size.w > 0.0 && size.h > 0.0) { return Matrix.identity() }
+    let (sx, sy) = (size.w / v.w, size.h / v.h)
+    let (left, top) = (x, y)
+    if !fit.stretch {
+        let s = if fit.cover { sx.max(sy) } else { sx.min(sy) }
+        left += (size.w - v.w * s) * fit.x
+        top += (size.h - v.h * s) * fit.y
+        sx = s
+        sy = s
+    }
+    let m = Matrix { a: sx, d: sy, e: left - v.x * sx, f: top - v.y * sy }
+    if m.is_finite() { m } else { Matrix.identity() }
+}

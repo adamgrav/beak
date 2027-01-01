@@ -1,0 +1,183 @@
+namespace beak
+
+fn span(old: u32, old_to: u32, new: u32, new_to: u32) -> diffs.Block { diffs.Block { old, old_to, new, new_to } }
+
+test "finds what differs at its own lines" {
+    let old = ""
+    for i in 0..50 { old.push("line $i\n") }
+    let new = old.replace("line 20\n", "changed\n").replace("line 30\n", "").replace("line 40\n", "line 40\nmore\n")
+    assert between(old, editor.Text.new(new)) == [span(20, 21, 20, 21), span(30, 31, 30, 30), span(41, 41, 40, 41)]
+    assert between(old, editor.Text.new(old)).is_empty()
+    assert between("a", editor.Text.new("a\nb")).len() == 1
+    for (old, new) in [("", "a\n"), ("a\n", ""), ("é\n", "è\n")] { assert between(old, editor.Text.new(new)).len() == 1 }
+}
+
+/// The buffer with `base` as what it is compared with, freshly compared.
+priv fn opened(base: str, text: str) -> Buffer {
+    let b = Buffer.new(1, "a.rs", text, .None, false)
+    b.since.base = .Some(base.clone())
+    b.compare()
+    assert b.since.blocks == between(base, b.edit.text)
+    b
+}
+
+/// Compares `b` with `base` the old, whole way and checks the kept marks.
+priv fn check_marks(mut b: Buffer, base: str) {
+    b.compare()
+    assert b.since.blocks == between(base, b.edit.text)
+}
+
+test "typing keeps the marks of a fresh comparison" {
+    let base = ""
+    for i in 0..30 { base.push("let value_$i = compute($i);\n") }
+    let b = opened(base, base)
+    let at = base.len / 2
+    b.edit.set_caret(at)
+    for ch in ["x", " ", "é", "\n"] {
+        b.edit.insert(ch)
+        check_marks(mut b, base)
+    }
+    // Deleting what was typed goes back by one edit, and by undo.
+    b.edit.select(at, at + 1)
+    b.edit.insert("")
+    check_marks(mut b, base)
+    b.edit.insert("typed")
+    check_marks(mut b, base)
+    assert b.edit.undo()
+    check_marks(mut b, base)
+    assert b.edit.redo()
+    check_marks(mut b, base)
+}
+
+test "disjoint edits and newline boundaries keep the marks of a fresh comparison" {
+    let base = "alpha\nbeta\ngamma\ndelta\nepsilon\n"
+    let b = opened(base, base)
+    b.edit.set_caret(8)
+    b.edit.insert("X")
+    check_marks(mut b, base)
+    let at = base.len - 2
+    b.edit.set_caret(at)
+    b.edit.insert("Y")
+    check_marks(mut b, base)
+    assert b.since.blocks.len() == 2
+    // Split a line with a newline, then join it again.
+    b.edit.set_caret(8)
+    b.edit.insert("\n")
+    check_marks(mut b, base)
+    b.edit.select(8, 9)
+    b.edit.insert("")
+    check_marks(mut b, base)
+    // Remove the newline at the start and add a line at the end.
+    b.edit.set_caret(0)
+    b.edit.insert("\n")
+    check_marks(mut b, base)
+    let end = b.edit.text.len()
+    b.edit.set_caret(end)
+    b.edit.insert("omega\n")
+    check_marks(mut b, base)
+    // A file whose last line has no break stays faithful when it gets one, or loses its last line.
+    let bare = "one\ntwo\nthree"
+    let c = opened(bare, bare)
+    c.edit.set_caret(bare.len)
+    c.edit.insert("\nfour")
+    check_marks(mut c, bare)
+    c.edit.set_caret(3)
+    c.edit.select(3, 4)
+    c.edit.insert("")
+    check_marks(mut c, bare)
+}
+
+test "repeated lines and rebased contents keep the marks of a fresh comparison" {
+    let base = "same\nsame\nother\nsame\nend\n"
+    let b = opened(base, base)
+    b.edit.set_caret(0)
+    b.edit.insert("X")
+    check_marks(mut b, base)
+    b.edit.set_caret(1)
+    b.edit.select(1, 2)
+    b.edit.insert("")
+    check_marks(mut b, base)
+    // What was compared with changes: the old marks must go and the new ones must match a fresh one.
+    let again = "same\nother\nend\n"
+    b.since.set(.Some(again.clone()))
+    check_marks(mut b, again)
+}
+
+test "generated edits keep the marks of a fresh comparison" (seed: u64) {
+    let r = std.rand.seeded(seed.wrapping_add(31))
+    let base = ""
+    for i in 0..24u64 {
+        let line = match r.below(4) {
+            0 => "same".clone()
+            1 => "".clone()
+            2 => "  value ${r.below(4)}".clone()
+            _ => "line $i".clone()
+        }
+        base.push("$line\n")
+    }
+    let b = opened(base, base)
+    for step in 0..80u64 {
+        let text = b.edit.text.all()
+        let at = text.floor_char_boundary(r.below(text.len + 1))
+        let to = text.floor_char_boundary(std.num.min(at + r.below(4), text.len))
+        let with: str = match r.below(10) {
+            0 => "\n"
+            1 => ""
+            2 => "x\n"
+            3 => "same"
+            4 => "  "
+            _ => "z"
+        }
+        b.edit.select(at, to)
+        b.edit.insert(with)
+        check_marks(mut b, base)
+        if step % 19 == 18 && b.edit.undo() {
+            check_marks(mut b, base)
+            let _ = b.edit.redo()
+            check_marks(mut b, base)
+        }
+    }
+}
+
+test "gutter handles a large one-line replacement without flattening the paste" {
+    let old = "keep\none original line\ntrailing\n"
+    let extra = "😀e\u{301}  line.\n".repeat(90000)
+    let now = editor.Text.new("keep\none ${extra}more original line\ntrailing\n")
+    let before = std.perf.heap_bytes()
+    let found = between(old, now)
+    let bytes = std.perf.heap_bytes() - before
+    assert found == [span(1, 2, 1, 90002)]
+    assert bytes < 4096
+}
+
+test "gutter fast marks agree with a full line and word comparison" {
+    let cases = ["", "prefix", "é", "é\r", "é\r\n", "a", "a\n", "\n", "\r", "\r\n", "a\nb", "\u{0}", "b\u{0}b"]
+    for old in cases {
+        for a in cases {
+            for b in cases {
+                let new = "$a$b"
+                let reference = diffs.diff(.Some(""), .Some(""), old.clone(), new.clone()).blocks()
+                let found = single_mark(old, editor.Text.new(new), 0, 0, new.len)
+                if found is .Some(marks) { assert marks == reference }
+                assert diffs.changed_blocks(old.clone(), new.clone()) == reference
+            }
+        }
+    }
+}
+
+test "empty, repeated and replaced buffers show the correct gutter from the first comparison" {
+    let empty = opened("one\ntwo\n", "")
+    assert empty.since.blocks == [span(0, 2, 0, 0)]
+    assert empty.view.beside.len() == 1 && empty.view.beside[0].first == 0 && empty.view.beside[0].last == 0
+    let base = "same\nsame\nsame\n"
+    let repeated = opened(base, base)
+    repeated.edit.set_caret(0)
+    repeated.edit.insert("same\n")
+    check_marks(mut repeated, base)
+    assert repeated.since.blocks == [span(3, 3, 3, 4)]
+    // A replacement buffer owns a fresh comparison, even if it reuses the tab number.
+    let first = opened("one\n", "one\n")
+    let next = opened("one\n", "two\n")
+    assert first.id == next.id && first.edit.rev() == next.edit.rev()
+    assert first.since.blocks.is_empty() && next.since.blocks == [span(0, 1, 0, 1)]
+}

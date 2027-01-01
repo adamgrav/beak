@@ -1,0 +1,261 @@
+/// Keeping the runs of unmodified blocks that were opened when Markdown pages are put away.
+namespace beak
+
+priv const PAGE_FOLD_OLD: str = "intro\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n"
+priv const PAGE_FOLD_NEW: str = "intro changed\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n"
+
+priv fn page_fold_change(path: str, old: str, new: str) -> repo.Change {
+    repo.Change { path: path.clone(), status: .Modified, old: old.clone(), new: new.clone(), print: 1 }
+}
+
+priv fn page_fold_window(path: str, old: str, new: str) -> Window {
+    let c = page_fold_change(path, old, new)
+    let s = Window {
+        key: 1
+        kin: Kin {}
+        pane: Pane {}
+        edits: Edits { root: "fixture", git: true }
+        changes: Changes {
+            tab: .Some(DiffTab.all(.None))
+            keys: [Side { staged: false, path: path.clone() }]
+            places: [0]
+        }
+    }
+    s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: [c.clone()] }
+    let files: Vec<diffs.FileDiff> = [diff_of(c, new)]
+    s.changes.d.rows.show(files, [" false $path"])
+    s.changes.files = files
+    s
+}
+
+test "markdown page folds stay open across source and page" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .Some(_)
+    let folded = s.changes.leaves[0].h
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.show_pages(false)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .None
+    assert s.changes.leaves[0].folds == [2u64]
+    s.fit_leaves(915.0)
+    s.show_pages(true)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .Some(_)
+    assert s.changes.leaves[0].h > folded
+    if s.changes.leaves[0].page is .Some(p) { assert p.folds() == [2u64] }
+}
+
+test "markdown page folds drop when its text changes" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(900.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.show_pages(false)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].folds == [2u64]
+    let newer = "intro again\n\nSame one.\n\nSame two.\n\nSame three.\n\nSame four.\n"
+    let c = page_fold_change("a.md", PAGE_FOLD_OLD, newer)
+    s.snapshot.changes = [c.clone()]
+    s.changes.files_rev += 1
+    s.changes.files = [diff_of(c, newer)]
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.is_empty()
+    s.fit_leaves(915.0)
+    s.show_pages(true)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1 && s.changes.leaves[0].page is .Some(_)
+    if s.changes.leaves[0].page is .Some(p) { assert p.folds().is_empty() }
+}
+
+test "markdown page folds drop when the file leaves the diff" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(900.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.show_pages(false)
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.len() == 1
+    let c = page_fold_change("b.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.changes.keys = [Side { staged: false, path: "b.md".clone() }]
+    s.snapshot.changes = [c.clone()]
+    s.changes.files_rev += 1
+    s.changes.files = [diff_of(c, PAGE_FOLD_NEW)]
+    s.fit_leaves(900.0)
+    assert s.changes.leaves.is_empty()
+}
+
+test "collapsed Markdown waits to parse the page and order its pictures" {
+    let source = "intro\n\n![Plot](one.png)\n\n```mermaid\ngraph LR\n A-->B\n```\n"
+    let s = page_fold_window("a.md", "", source)
+    s.pages = true
+    for closed in [true, false, true, false] {
+        s.changes.d.rows.set_collapsed(s.changes.files, 0, closed)
+        s.shelf.begin_layout()
+        s.fit_leaves(820.0)
+        if closed {
+            assert s.changes.leaves[0].page is .None && s.shelf.wanted().is_empty()
+        } else {
+            assert s.changes.leaves.len() == 1 && s.shelf.wanted().len() == 2
+        }
+    }
+}
+
+test "collapsing a Markdown file keeps the runs the reader opened" {
+    let s = page_fold_window("a.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    s.pages = true
+    s.fit_leaves(880.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, true)
+    s.fit_leaves(880.0)
+    assert s.changes.leaves[0].page is .None && s.changes.leaves[0].folds == [2u64]
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+    s.fit_leaves(880.0)
+    let .Some(again) = s.changes.leaves[0].page else { assert false; return }
+    assert again.folds() == [2u64]
+}
+
+test "a picture diff keeps its height when earlier images leave the shelf" {
+    let s = page_fold_window("x.png", "", "")
+    s.snapshot.changes[0].binary = true
+    s.snapshot.changes[0].new_picture = .Some([1, 2, 3])
+    s.changes.d.fit(s.changes.files, 700.0, 400.0)
+    s.fit_leaves(700.0)
+    let .Some(p) = s.changes.leaves[0].picture else { assert false; return }
+    let .Some(after) = p.after else { assert false; return }
+    s.shelf.put(after.at, .Ok(markdown.Raster { w: 1, h: 1, rgba: [], shown_w: 960.0, shown_h: 480.0 }))
+    s.fit_leaves(700.0)
+    let original = s.changes.leaves[0].h
+    assert original > 340.0
+    // An earlier entry was retired while this file was not in view.
+    s.shelf = markdown.Shelf {}
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, true)
+    s.fit_leaves(700.0)
+    assert s.changes.leaves[0].h == original
+    s.changes.d.rows.set_collapsed(s.changes.files, 0, false)
+    s.fit_leaves(700.0)
+    assert s.changes.leaves[0].h == original
+    s.fit_leaves(500.0)
+    assert s.changes.leaves[0].h > 240.0 && s.changes.leaves[0].h < original
+}
+
+priv fn many_pages(n: u64) -> Window {
+    let s = page_fold_window("first.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    let keys: Vec<str> = [" false first.md"]
+    for i in 1..n {
+        let path = "another-$i.md"
+        let change = page_fold_change(path, PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+        keys.push(" false $path")
+        s.changes.keys.push(Side { staged: false, path })
+        s.changes.places.push(i)
+        s.changes.files.push(diff_of(change, PAGE_FOLD_NEW))
+        s.snapshot.changes.push(change)
+    }
+    s.changes.d.rows.show(s.changes.files, keys)
+    s.changes.d.fit(s.changes.files, 640.0, 200.0)
+    s.pages = true
+    s
+}
+
+test "unvisited Markdown pages have height without building views, even after a far jump" {
+    let s = many_pages(48)
+    s.fit_leaves(622.0)
+    assert s.changes.leaves.len() == 48
+    assert s.changes.leaves[0].page is .Some(_)
+    assert s.changes.leaves[12].page is .None && s.changes.leaves[12].h > 56.0
+    assert s.changes.leaves[32].page is .None && s.changes.leaves[32].h > 56.0
+    s.changes.d.scroll_to_file(s.changes.files, 32)
+    s.fit_leaves(622.0)
+    assert s.changes.d.visible_file() == .Some(32)
+    assert s.changes.d.scroll.y == s.changes.d.rows.top(32).to_f32()
+    assert s.changes.leaves[32].page is .Some(_)
+    assert s.changes.leaves[12].page is .None
+}
+
+test "large unvisited pages take their estimate from the hunks, including deleted lines" {
+    let source = ""
+    for _ in 0..2000 { source.push("word word word word\n\n") }
+    let add = diff_of(page_fold_change("large.md", "# Before\n", source), source)
+    let remove = diff_of(page_fold_change("large.md", source, "# After\n"), "# After\n")
+    assert page_estimate(add, []) == 56.0 + 4000.0 * 23.0
+    assert page_estimate(remove, []) == 56.0 + 4000.0 * 23.0
+}
+
+test "an evicted Markdown page keeps open folds without keeping its views or jumping" {
+    let s = many_pages(48)
+    s.fit_leaves(622.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.fit_leaves(622.0)
+    let open = s.changes.leaves[0].h
+    s.changes.d.scroll_to_file(s.changes.files, 36)
+    s.fit_leaves(622.0)
+    assert s.changes.leaves[0].page is .None && s.changes.leaves[0].h == open
+    assert s.changes.leaves[0].folds == [2u64]
+    s.changes.d.scroll_to_file(s.changes.files, 0)
+    s.fit_leaves(622.0)
+    let .Some(again) = s.changes.leaves[0].page else { assert false; return }
+    assert again.folds() == [2u64] && again.height() == open
+}
+
+test "reviewing a tall Markdown page immediately exposes the next header and body" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = many_pages(48)
+        for i in 0..48 { s.snapshot.changes[i].print = i + 1 }
+        s.fit_leaves(622.0)
+        let expanded = s.changes.d.rows.top(1)
+        assert expanded > 200.0
+        for to in [36u32, 0u32] {
+            s.changes.d.scroll_to_file(s.changes.files, to)
+            s.fit_leaves(622.0)
+        }
+        s.toggle_reviewed(0, mut tx)
+        assert s.is_reviewed(0) && !s.is_reviewed(1)
+        assert s.changes.d.rows.top(1) == 44.0
+        s.fit_leaves(622.0)
+        assert s.changes.d.rows.top(1) == 44.0 && s.changes.leaves[1].page is .Some(_)
+        assert s.changes.d.scroll.y == 0.0
+        s.toggle_reviewed(0, mut tx)
+        s.fit_leaves(622.0)
+        assert s.changes.d.rows.top(1) == expanded
+    }
+}
+
+test "a saved Markdown page shows the exact draft until the Git scan catches up" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("page-after-save", ["a.md"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = page_fold_window("a.md", "# Before\n", "# On disk\n")
+        s.edits.root = root.clone()
+        s.snapshot.root = root.clone()
+        s.pages = true
+        std.sys.Fs.write_atomic("$root/a.md", "# On disk\n")?
+        s.edits.opened("a.md", "# On disk\n")
+        s.fill_diff()
+        s.fit_leaves(622.0)
+        assert s.changes.leaves[0].page is .Some(p) && p.is_of("# Before\n", "# On disk\n")
+        s.edits.changed("a.md", "# My edit\n")
+        s.fill_diff()
+        s.fit_leaves(622.0)
+        assert s.changes.leaves[0].page is .Some(p) && p.is_of("# Before\n", "# My edit\n")
+        s.save(["a.md"], false, .Stay, mut tx)
+        assert std.sys.Fs.read_text("$root/a.md")? == "# My edit\n"
+        assert !s.edits.is_unsaved("a.md")
+        s.fill_diff()
+        s.fit_leaves(622.0)
+        assert s.snapshot.changes[0].new == "# On disk\n"
+        assert s.changes.leaves[0].page is .Some(p) && p.is_of("# Before\n", "# My edit\n")
+    }
+}

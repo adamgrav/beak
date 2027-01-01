@@ -1,0 +1,223 @@
+/// What single characters are, and texts with escapes, entities and labels in them.
+namespace markdown
+
+/// The most characters a link label can have.
+const LABEL_MOST: u64 = 999
+
+@inline
+fn is_gap(c: u8) -> bool { c == 32 || c == 9 }
+
+@inline
+fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+@inline
+fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+@inline
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+fn is_alnum(c: u8) -> bool { is_letter(c) || is_digit(c) }
+
+/// Whether a character of ASCII is punctuation, which a backslash can escape.
+@inline
+fn is_mark(c: u8) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+/// Whether there is nothing but spaces and tabs from `at` to `to`.
+fn blank_in(b: [u8], at: u64, to: u64) -> bool {
+    let i = at
+    while i < to {
+        if !is_gap(b[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The part from `at` to `to` without the spaces and tabs around it.
+fn trimmed(b: [u8], at: u64, to: u64) -> (u64, u64) {
+    let (i, e) = (at, to)
+    while i < e && is_gap(b[i]) { i += 1 }
+    while e > i && is_gap(b[e - 1]) { e -= 1 }
+    (i, e)
+}
+
+/// Whether the bytes at `at` and up to `to` start with `word`, which is in small letters.
+fn starts_loosely(b: [u8], at: u64, to: u64, word: str) -> bool {
+    let w: [u8] = word
+    if to < at + w.len { return false }
+    for i in 0..w.len {
+        let c = b[at + i]
+        if (if c >= 'A' && c <= 'Z' { c | 32 } else { c }) != w[i] { return false }
+    }
+    true
+}
+
+/// Where `word` is next, from `at` and ending no later than `to`.
+fn find_word(b: [u8], at: u64, to: u64, word: str) -> Option<u64> {
+    let w: [u8] = word
+    let i = at
+    while i + w.len <= to {
+        if b[i] == w[0] {
+            let k = 1u64
+            while k < w.len && b[i + k] == w[k] { k += 1 }
+            if k == w.len { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether a character takes up space without showing.
+fn is_white(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 12 || c == 13 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Whether a character is punctuation or a symbol.
+fn is_punctuation(c: u32) -> bool {
+    if c < 128 { return is_mark(c.to_u8()) }
+    let runs: [u32] = PUNCTUATION
+    let (lo, hi) = (0u64, runs.len / 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if runs[mid * 2 + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < runs.len / 2 && runs[lo * 2] <= c
+}
+
+/// Whether a character is Chinese, Japanese or Korean, which are written without spaces.
+fn is_cjk(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3005 && c <= 0x3007) || (c >= 0x3040 && c <= 0x312F)
+        || (c >= 0x3130 && c <= 0x318F) || (c >= 0x31A0 && c <= 0x31BF) || (c >= 0x3400 && c <= 0x4DBF)
+        || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0xFF66 && c <= 0xFF9F) || (c >= 0x20000 && c <= 0x323AF)
+}
+
+/// Whether a character ends something in Chinese or Japanese, after which emphasis can end without a
+/// space.
+fn is_cjk_close(c: u32) -> bool {
+    match c {
+        0x3001 | 0x3002 | 0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0x3015 | 0x3017 | 0x3019 => true,
+        0x301B | 0x301C | 0x301E | 0x301F | 0x3030 | 0x30FB | 0xFF01 | 0xFF05 | 0xFF09 | 0xFF0C => true,
+        0xFF0E | 0xFF1A | 0xFF1B | 0xFF1E | 0xFF1F | 0xFF3D | 0xFF5D | 0xFF5E | 0xFF60 | 0xFF61 => true,
+        0xFF63 | 0xFF64 | 0xFF65 => true,
+        _ => false,
+    }
+}
+
+/// An entity such as `&amp;` or `&#38;` at `at`: what it stands for, and how long it is.
+fn entity_at(s: str, at: u64, to: u64) -> Option<(str, u64)> {
+    let b: [u8] = s
+    if to < at + 4 { return .None }
+    if b[at + 1] == '#' {
+        let hex = b[at + 2] == 'x' || b[at + 2] == 'X'
+        let first = at + (if hex { 3 } else { 2 })
+        let (i, value) = (first, 0u32)
+        while i < to && i - first < (if hex { 6u64 } else { 7u64 }) {
+            let c = b[i]
+            let digit = if is_digit(c) { c - '0' } else if hex && (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 87 } else { break }
+            value = value * (if hex { 16 } else { 10 }) + digit.to_u32()
+            i += 1
+        }
+        if i == first || i >= to || b[i] != ';' { return .None }
+        let bad = value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)
+        return .Some((std.text.from_scalar(if bad { 0xFFFD } else { value }), i + 1 - at))
+    }
+    if !is_letter(b[at + 1]) { return .None }
+    let i = at + 2
+    let limit = std.num.min(to, at + 33)
+    while i < limit && is_alnum(b[i]) { i += 1 }
+    if i < at + 3 || i >= to || b[i] != ';' { return .None }
+    let name: view str = s[at + 1..i]
+    let names: [str] = ENTITY_NAMES
+    let (lo, hi) = (0u64, names.len)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.text.cmp(names[mid], name) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return .Some((ENTITY_TEXTS[mid].clone(), i + 1 - at)) },
+        }
+    }
+    .None
+}
+
+/// A text with its escapes and entities resolved, or nothing if there are none in it.
+fn unescaped(s: str) -> Option<str> {
+    let b: [u8] = s
+    let out = ""
+    let (from, i, changed) = (0u64, 0u64, false)
+    while i < b.len {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len && is_mark(b[i + 1]) {
+            out.push(s[from..i])
+            from = i + 1
+            i += 2
+            changed = true
+        } else if c == 0 {
+            out.push(s[from..i])
+            out.push("\u{FFFD}")
+            i += 1
+            from = i
+            changed = true
+        } else if c == '&' && entity_at(s, i, b.len) is .Some(e) {
+            out.push(s[from..i])
+            out.push(e.0)
+            i += e.1
+            from = i
+            changed = true
+        } else {
+            i += 1
+        }
+    }
+    if !changed { return .None }
+    out.push(s[from..])
+    .Some(out)
+}
+
+/// A link label as it is compared: small letters, and one space for any blank space. Nothing if it
+/// is blank or too long.
+fn label_key(s: str) -> Option<str> {
+    let b: [u8] = s
+    if b.len > LABEL_MOST * 4 { return .None }
+    let out = ""
+    let (i, n, gap) = (0u64, 0u64, false)
+    while i < b.len {
+        n += 1
+        if n > LABEL_MOST { return .None }
+        let c = b[i]
+        if is_space(c) {
+            gap = out.len() > 0
+            i += 1
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        if c < 128 {
+            out.push_byte(if c >= 'A' && c <= 'Z' { c | 32 } else { c })
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            push_folded(mut out, d.c)
+            i += d.len
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Adds a character in the form in which capital and small letters are the same.
+priv fn push_folded(mut out: str, c: u32) {
+    // Cherokee is compared in capitals.
+    if c >= 0x13A0 && c <= 0x13F5 { out.push_scalar(c); return }
+    if c >= 0x13F8 && c <= 0x13FD { out.push_scalar(c - 8); return }
+    if c >= 0xAB70 && c <= 0xABBF { out.push_scalar(c - 0x97D0); return }
+    let folded: [u32] = FOLDED
+    let (lo, hi) = (0u64, folded.len)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if folded[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < folded.len && folded[lo] == c { out.push(FOLDED_TO[lo]) } else { out.push(std.text.lower(std.text.from_scalar(c))) }
+}

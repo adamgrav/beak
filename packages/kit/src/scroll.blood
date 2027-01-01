@@ -1,0 +1,233 @@
+/// What shows of something larger than its room, and the bars that say so. The wheel's events carry
+/// the momentum that macOS gives them, so following them is enough.
+namespace kit
+
+pub struct Scroll {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The room, and what is in it.
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub full_w: f32 = 0.0
+    pub full_h: f32 = 0.0
+    /// Where in the bar it was taken hold of, while it is dragged.
+    held: Option<Grip> = .None
+    pub over: bool = false
+    /// Independent deadlines for the two overlay indicators.
+    until_x: u64 = 0
+    until_y: u64 = 0
+    /// The mouse is somewhere over what scrolls.
+    pub near: bool = false
+}
+
+/// The system setting and the clock shared by the visible panes.
+@derive(Copy)
+pub struct Bars { pub always: bool = false, pub now: u64 = 0, pub jump: bool = false }
+
+/// The thumb follows the pointer immediately. A press on the track pages
+/// toward the pointer after 300 ms, then every 60 ms while the button is down.
+@derive(Copy)
+struct Grip {
+    across: bool
+    offset: f32 = 0.0
+    toward: f32 = 0.0
+    due: u64 = 0
+}
+
+/// Geometry in points along one axis. A fixed header shortens the page,
+/// and the sideways track can span both halves of a split diff.
+@derive(Copy)
+pub struct Track {
+    pub across: bool = false
+    pub start: f32
+    pub length: f32
+    pub room: f32
+    pub covered: f32 = 0.0
+}
+
+priv const HOLD_NS: u64 = 750_000_000
+
+/// Input that moved the view, or left the edge after a drag or hover.
+pub fn Scroll.indicate(mut s: Scroll, now: u64, x: bool, y: bool) {
+    if x { s.until_x = now + HOLD_NS }
+    if y { s.until_y = now + HOLD_NS }
+}
+
+/// No wakeups while the system keeps the scroll bars up. An overlay needs
+/// one at the end of the hold. The renderer handles the fade.
+pub fn Scroll.bars_due(s: Scroll, bars: Bars) -> Option<u64> {
+    if bars.always { return .None }
+    let x = s.until_x > bars.now && s.most_x() > 0.0
+    let y = s.until_y > bars.now && s.most_y() > 0.0
+    if x && y { .Some(std.num.min(s.until_x, s.until_y)) }
+    else if x { .Some(s.until_x) }
+    else if y { .Some(s.until_y) }
+    else { .None }
+}
+
+/// Keep the track still and animate only its opacity. The renderer can
+/// fade the last drawing without rebuilding the editor on each display tick.
+pub fn Scroll.paint_indicator<Msg>(s: Scroll, mut v: ui.View<Msg>, bars: Bars, across: bool, bold: bool, edge: f32, at: f32, long: f32) {
+    let until = if across { s.until_x } else { s.until_y }
+    let active = bars.always || bold || bars.now < until
+    let style = v.style(ui.Style {
+        opacity: if active { 1.0 } else { 0.0 }
+        transition: if bars.always { .Snap } else { .Curve(motion.Spring { duration: if active { 0.14 } else { 0.28 }, bounce: 0.0 }) }
+    })
+    let key = if across { "across" } else { "upright" }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        let size: f32 = if bold { 10.0 } else { 6.0 }
+        let color = indicator_color(bold, 1.0)
+        let side = edge - size - 2.0
+        if across { fill(mut v, at, side, long, size, color, size / 2.0) }
+        else { fill(mut v, side, at, size, long, color, size / 2.0) }
+    }
+}
+
+pub const BAR_W: f32 = 12.0
+pub const LEAST_THUMB: f32 = 24.0
+
+pub fn Scroll.most_x(s: Scroll) -> f32 { std.num.max(s.full_w - s.w, 0.0) }
+pub fn Scroll.most_y(s: Scroll) -> f32 { std.num.max(s.full_h - s.h, 0.0) }
+
+pub fn Scroll.fit(mut s: Scroll, w: f32, h: f32, full_w: f32, full_h: f32) {
+    s.w = w
+    s.h = h
+    s.full_w = full_w
+    s.full_h = full_h
+    let _ = s.to(s.x, s.y)
+}
+
+/// Goes there, or as far as there is something. Says whether anything moved.
+pub fn Scroll.to(mut s: Scroll, x: f32, y: f32) -> bool {
+    let (was_x, was_y) = (s.x, s.y)
+    s.x = std.num.clamp(x, 0.0, s.most_x())
+    s.y = std.num.clamp(y, 0.0, s.most_y())
+    s.x != was_x || s.y != was_y
+}
+pub fn Scroll.by(mut s: Scroll, dx: f32, dy: f32) -> bool { s.to(s.x + dx, s.y + dy) }
+
+/// The first and one past the last of rows this high that show.
+pub fn Scroll.rows(s: Scroll, row_h: f32, count: u64) -> (u64, u64) {
+    let first = std.num.min((s.y / row_h).to_u64(), count)
+    (first, std.num.min(((s.y + s.h) / row_h).ceil().to_u64(), count))
+}
+
+/// The two points at each end are outside the track. Exclude them before
+/// applying the minimum thumb size so the visible grip and the drag agree.
+priv fn Scroll.track(s: Scroll, top: f32) -> f32 { std.num.max(s.h - top - 4.0, 0.0) }
+
+/// Where the thumb of the upright bar starts and how long it is, if there is more than shows.
+pub fn Scroll.thumb(s: Scroll, top: f32 = 0.0) -> Option<(f32, f32)> {
+    let .Some((at, long)) = thumb_on(s.track(top), s.h, s.most_y(), s.y) else { return .None }
+    .Some((at + top + 2.0, long))
+}
+
+/// Position and size along a track which may be shorter than the viewport.
+pub fn thumb_on(track: f32, room: f32, extra: f32, offset: f32) -> Option<(f32, f32)> {
+    if track <= 0.0 || extra <= 0.0 || room <= 0.0 { return .None }
+    let long = std.num.min(track, std.num.max(track * room / (room + extra), LEAST_THUMB))
+    .Some(((track - long) * offset / extra, long))
+}
+
+pub fn Scroll.vertical(s: Scroll, top: f32 = 0.0) -> Track {
+    Track { start: top + 2.0, length: s.track(top), room: s.h, covered: top }
+}
+
+priv fn Scroll.along(mut s: Scroll, across: bool, to: f32) {
+    if across { let _ = s.to(to, s.y) } else { let _ = s.to(s.x, to) }
+}
+
+priv fn Scroll.page(mut s: Scroll, t: Track, toward: f32) {
+    let by = std.num.max((t.room - t.covered) * 0.9, 1.0) * toward
+    s.along(t.across, (if t.across { s.x } else { s.y }) + by)
+}
+
+pub fn Scroll.take_track(mut s: Scroll, t: Track, point: f32, jump: bool, now: u64) -> bool {
+    let extra = if t.across { s.most_x() } else { s.most_y() }
+    let here = if t.across { s.x } else { s.y }
+    let .Some((at, long)) = thumb_on(t.length, t.room, extra, here) else { return false }
+    if t.length <= long { return false }
+    let p = point - t.start
+    if p >= at && p <= at + long {
+        s.held = .Some(Grip { across: t.across, offset: p - at })
+    } else if jump {
+        let free = t.length - long
+        let dest = std.num.clamp(p - long / 2.0, 0.0, free)
+        s.along(t.across, dest / free * extra)
+        s.held = .Some(Grip { across: t.across, offset: p - dest })
+    } else {
+        let toward = if p < at { -1.0f32 } else { 1.0 }
+        s.page(t, toward)
+        s.held = .Some(Grip { across: t.across, toward, due: now + 300_000_000 })
+    }
+    true
+}
+
+pub fn Scroll.is_held(s: Scroll, across: bool = false) -> bool {
+    s.held is .Some(g) && g.across == across
+}
+
+pub fn Scroll.repeat_at(s: Scroll) -> Option<u64> {
+    if s.held is .Some(g) && g.due != 0 { .Some(g.due) } else { .None }
+}
+
+/// Reaching the pointer pauses paging. Moving it farther resumes paging.
+pub fn Scroll.repeat_track(mut s: Scroll, t: Track, point: f32, now: u64) -> bool {
+    let .Some(g) = s.held else { return false }
+    if g.across != t.across || g.due == 0 { return false }
+    if now < g.due { return true }
+    let extra = if t.across { s.most_x() } else { s.most_y() }
+    let here = if t.across { s.x } else { s.y }
+    let .Some((at, long)) = thumb_on(t.length, t.room, extra, here) else { s.release(); return false }
+    let p = point - t.start
+    let toward = g.toward
+    if (toward < 0.0 && p < at) || (toward > 0.0 && p > at + long) { s.page(t, toward) }
+    // Keep the cadence through normal scheduling jitter. After a stall,
+    // start a fresh interval so successive pages never arrive in a burst.
+    let period = 60_000_000u64
+    let base = if now - g.due >= period / 2 { now } else { g.due }
+    s.held = .Some(Grip { across: t.across, toward, due: base + period })
+    true
+}
+
+pub fn Scroll.pull_track(mut s: Scroll, t: Track, point: f32) {
+    let .Some(g) = s.held else { return }
+    if g.across != t.across || g.due != 0 { return }
+    let extra = if t.across { s.most_x() } else { s.most_y() }
+    let .Some((_, long)) = thumb_on(t.length, t.room, extra, 0.0) else { return }
+    let free = t.length - long
+    let from = g.offset
+    if free > 0.0 { s.along(t.across, (point - t.start - from) / free * extra) }
+}
+
+/// Takes hold of the bar if it is at `x`, `y` of the room.
+pub fn Scroll.grab(mut s: Scroll, x: f32, y: f32, top: f32 = 0.0, jump: bool = true, now: u64 = 0) -> bool {
+    if x < s.w - BAR_W || x > s.w || y < top || y > s.h { return false }
+    let t = s.vertical(top)
+    s.take_track(t, y, jump, now)
+}
+pub fn Scroll.drag(mut s: Scroll, y: f32, top: f32 = 0.0) {
+    let t = s.vertical(top)
+    s.pull_track(t, y)
+}
+pub fn Scroll.release(mut s: Scroll) { s.held = .None }
+
+/// A new tab keeps its own position but no pointer or timer from the old one.
+pub fn Scroll.leave(mut s: Scroll) {
+    s.release()
+    s.over = false
+    s.near = false
+    s.until_x = 0
+    s.until_y = 0
+}
+
+/// Draws the bar over the right edge of the open container.
+pub fn Scroll.bar<Msg>(s: Scroll, mut v: ui.View<Msg>) {
+    if !s.near && !s.is_held() { return }
+    if s.thumb() is .Some((at, long)) {
+        let bold = s.over || s.is_held()
+        let w: f32 = if bold { 8.0 } else { 6.0 }
+        fill(mut v, s.w - w - 2.0, at, w, long, bar_color(bold), w / 2.0)
+    }
+}

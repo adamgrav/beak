@@ -1,0 +1,238 @@
+/// Find, replace and undo in a split editor, and selection when navigating.
+namespace beak
+
+test "find replace and undo keep two split editors of one file in step" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("shared-find-replace", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let original = "one two one three one\n"
+        let replaced = "two two two three two\n"
+        std.sys.Fs.write_atomic("$root/a", original)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        let left = s.beside[0].id
+
+        s.open_replace(mut tx)
+        s.find.wanted.field.set("one")
+        s.find.with.set("two")
+        s.find_changed()
+        assert s.marks.hits.len() == 3
+        s.find_press(.All, mut tx)
+        assert s.pane.open[0].edit.text.all() == replaced
+        assert s.beside[0].open[0].edit.text.all() == replaced
+        assert s.edits.draft("a") == .Some(replaced.clone())
+        assert s.marks.hits.is_empty()
+
+        // Undo from the side in use restores the file and both editors, marks and all.
+        assert s.pane.open[0].edit.undo() && s.pane.open[0].edit.text.all() == original
+        s.typed(mut tx)
+        assert s.beside[0].open[0].edit.text.all() == original
+        assert s.edits.draft("a") is .None && s.marks.hits.len() == 3
+
+        // Redo, then undo from the other side, still changes both together.
+        assert s.pane.open[0].edit.redo() && s.pane.open[0].edit.text.all() == replaced
+        s.typed(mut tx)
+        s.use_pane(left)
+        assert s.pane.id == left && s.pane.open[0].edit.text.all() == replaced
+        assert s.pane.open[0].edit.undo() && s.pane.open[0].edit.text.all() == original
+        s.typed(mut tx)
+        assert s.beside[0].open[0].edit.text.all() == original
+        assert s.edits.draft("a") is .None
+    }
+}
+
+test "undo after replacing one match restores the replaced selection" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("shared-find-one", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "one one")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.pane.open[0].edit.select(0, 3)
+
+        s.open_replace(mut tx)
+        s.find.wanted.field.set("one")
+        s.find.with.set("two")
+        s.find_changed()
+        assert s.pane.open[0].edit.range() == (0, 3)
+        assert s.find_key(.With, .Enter, ui.Mods {}, mut tx)
+        assert s.pane.open[0].edit.text.all() == "two one"
+        assert s.beside[0].open[0].edit.text.all() == "two one"
+        assert s.pane.open[0].edit.range() == (4, 7)
+        assert s.edits.draft("a") == .Some("two one")
+
+        assert s.pane.open[0].edit.undo()
+        s.typed(mut tx)
+        assert s.pane.open[0].edit.text.all() == "one one"
+        assert s.pane.open[0].edit.range() == (0, 3)
+        assert s.beside[0].open[0].edit.text.all() == "one one"
+        assert s.edits.draft("a") is .None
+    }
+}
+
+test "find navigation restores the origin and remembers selection on each side" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("shared-find-nav", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "one two one three one\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.pane.open[0].edit.set_caret(12)
+
+        s.open_find(mut tx)
+        s.find.wanted.field.set("one")
+        s.find_changed()
+        assert s.pane.open[0].edit.range() == (18, 21)
+        s.find_next(true, mut tx)
+        assert s.pane.open[0].edit.range() == (0, 3)
+        s.find_next(false, mut tx)
+        assert s.pane.open[0].edit.range() == (18, 21)
+
+        // A new query searches from the caret where Find opened, not the navigated match.
+        s.find.wanted.field.set("on")
+        s.find_changed()
+        assert s.pane.open[0].edit.range() == (18, 20)
+
+        // Each side keeps its own selection while the find bar is shared.
+        let left = s.beside[0].id
+        s.use_pane(left)
+        assert s.pane.open[0].edit.range() == (0, 0)
+        s.find_next(true, mut tx)
+        assert s.pane.open[0].edit.range() == (0, 2)
+        s.use_pane(s.beside[0].id)
+        assert s.pane.open[0].edit.range() == (18, 20)
+    }
+}
+
+test "ending fidelity when replacing all around a literal carriage return" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("replace-returns", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.set_caret(1)
+        s.pane.open[0].edit.insert("\r")
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("a\r\nb\nc")
+        s.open_replace(mut tx)
+        s.find.wanted.field.set("b")
+        s.find.with.set("B")
+        s.find_changed()
+        s.find_press(.All, mut tx)
+        assert s.edits.draft("a") == .Some("a\r\nB\nc")
+        assert s.pane.open[0].edit.undo()
+        assert s.pane.open[0].edit.text.same("a\r\nb\nc")
+    }
+}
+
+test "ending fidelity and find marks follow the focused pane" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("split-find-marks", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        s.open_find(mut tx)
+        s.find.wanted.field.set("b")
+        s.find_changed()
+        assert s.pane.open[0].view.marks.len() == 1
+        let other = s.beside[0].id
+        s.use_pane(other)
+        assert s.pane.open[0].view.marks.len() == 1
+        assert s.beside[0].open[0].view.marks.is_empty()
+        s.find.wanted.field.set("no such word")
+        s.find_changed()
+        assert s.pane.open[0].view.marks.is_empty() && s.beside[0].open[0].view.marks.is_empty()
+    }
+}
+
+test "revisiting unchanged matches refreshes the ring, the query and the visible view" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("shared-find-visibility", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", std.text.repeat("one two\n", 4000))?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.open_find(mut tx)
+        s.find.wanted.field.set("one")
+        s.find_changed()
+        assert s.marks.hits.len() == 4000
+        assert s.marks.step((0, 0), false) == .Some(3999)
+        assert s.marks.step((31992, 31995), true) == .Some(0)
+        assert s.marks.step((31992, 31995), false) == .Some(3998)
+        assert s.marks.step((31993, 31993), false) == .Some(3998)
+        assert s.marks.current((31992, 31993)) == .Some(3999)
+        assert s.marks.current((31993, 31994)) == .None
+        s.pane.open[0].edit.select(31995, 31992)
+        for _ in 0..10 { s.mark() }
+        assert s.pane.open[0].view.marks[0].ring is .None
+        assert s.pane.open[0].view.marks[3999].ring is .Some(_)
+        s.pane.open[0].edit.set_caret(0)
+        s.mark()
+        assert s.pane.open[0].view.marks[3999].ring is .None
+        s.find.wanted.field.set("two")
+        s.find_changed()
+        assert s.pane.open[0].view.marks[0].from == 4
+        s.pane.open[0].view.marks.clear()
+        s.mark()
+        assert s.pane.open[0].view.marks.len() == 4000
+        let tabs = std.mem.take(mut s.pane.open)
+        s.mark()
+        assert s.marks.hits.is_empty()
+        s.pane.open = move tabs
+        s.mark()
+        assert s.marks.hits.len() == 4000
+        assert s.pane.open[0].view.marks[3999].from == 31996
+    }
+}
+
+test "sidebar replacement keeps literal CR beside LF and undo restores every draft byte" {
+    provide { std.sys.Host, repo.FileCalls, std.tasks.PoolTasks, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("sidebar-literal", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let stop = repo.Stop.new()
+        defer repo.Stop.release(move stop)
+        for disk in ["ab\nc\nd", "ab\nc"] {
+            std.sys.Fs.write_atomic("$root/a", disk)?
+            let s = Window.load(1, .Some(root.clone()), mut tx)
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.set_caret(2)
+            s.pane.open[0].edit.insert("\r")
+            s.typed(mut tx)
+            let edited = disk.replace("b", "b\r")
+            assert s.edits.draft("a") == .Some(edited.clone())
+            s.replace_all(repo.Replace {
+                query: repo.Query { text: "b" }, with: "B"
+                files: [("a", [repo.Place { line: 1, byte: 1 }])]
+            }, mut tx)
+            let want = edited.replace("b", "B")
+            assert s.edits.draft("a") == .Some(want.clone())
+            assert s.pane.open[0].edit.text.same(want)
+            s.undo_replace(mut tx)
+            assert s.edits.draft("a") == .Some(edited.clone())
+            assert s.pane.open[0].edit.text.same(edited)
+            let literal = repo.Query { text: "\r" }
+            let found = repo.search(root, false, literal.matcher()?, .None, s.edits.for_search(), 10, stop)?
+            assert found.files.len() == 1 && found.files[0].hits.len() == 1
+            s.replace_all(repo.Replace {
+                query: literal, with: "!"
+                files: [("a", [repo.Place { line: 1, byte: 2 }])]
+            }, mut tx)
+            assert s.edits.draft("a") == .Some(disk.replace("b", "b!"))
+            assert std.sys.Fs.read_text("$root/a")? == disk
+        }
+    }
+}

@@ -9,11 +9,7 @@ app=${1:-target/Beak.app}
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 image=${2:-target/Beak-$version.dmg}
 tools=$(nix build --no-link --print-out-paths .#dmg-tools)
-fonts=$(cargo metadata --locked --format-version 1 | "$tools/bin/python3" -c '
-import json, pathlib, sys
-packages = json.load(sys.stdin)["packages"]
-font = next(p for p in packages if p["name"] == "rune-text-fonts")
-print(pathlib.Path(font["manifest_path"]).parent / "assets")')
+fonts=$(nix build --no-link --print-out-paths .#dmg-font)/share/fonts/truetype
 work=$(mktemp -d "$PWD/target/dmg.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 

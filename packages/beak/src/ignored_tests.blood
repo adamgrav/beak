@@ -1,0 +1,206 @@
+/// Ignored files and folders, read lazily while open.
+namespace beak
+
+priv fn Ignored.read(mut i: Ignored, root: str, open: Vec<str>, also: Option<str> = .None) -> bool needs { std.sys.Fs } {
+    let want = open.clone()
+    if also is .Some(path) { want.push(path.clone()) }
+    want.sort_unstable()
+    let stop = repo.Stop.new()
+    let inside = repo.browse(root, i.outer.folders, want, stop)
+    stop.release()
+    let changed = i.inside != inside
+    i.inside = inside
+    changed
+}
+
+priv fn Ignored.take(mut i: Ignored, move outer: repo.Paths, root: str, open: Vec<str>, also: Option<str> = .None) -> bool needs { std.sys.Fs } {
+    let changed = i.hold(move outer)
+    i.read(root, open, also) || changed
+}
+
+priv fn ignored_test_folder(name: str, files: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/beak-$name-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all(root)
+    for f in files {
+        let path = "$root/$f"
+        let _ = try std.sys.Fs.make_dir_all(folder_part(path))
+        let _ = try std.sys.Fs.write_atomic(path, f)
+    }
+    std.sys.Fs.resolve(root) ?? root
+}
+
+test "knows ignored paths and follows moves" {
+    let i = Ignored {
+        outer: repo.Paths {
+            files: [".env", "a/.env"],
+            folders: [".config", "out"],
+        }
+    }
+    for path in [".env", "a/.env", "out", "out/x", "out/x/y", ".config", ".config/settings", ".config/.env"] {
+        assert i.holds(path)
+    }
+    for path in ["", ".", ".env2", "a", "a/out", "outer", "out2/x", ".configs/x", ".env/x"] {
+        assert !i.holds(path)
+    }
+    assert i.is_inside("out/x") && i.is_inside(".config/settings") && !i.is_inside("out") && !i.is_inside(".config")
+
+    i.moved("out", "b/new", true)
+    assert i.holds("b/new/x") && !i.holds("out") && !i.holds("out/x")
+    assert i.holds("b/new/deep/y")
+    i.moved("b/new/deep", "deep", true)
+    assert i.holds("deep/y") && i.holds("b/new")
+    // What left an ignored folder stays ignored until Git says what it is now.
+    i.moved("b/new/x", "free.txt", false)
+    assert i.holds("free.txt")
+}
+
+test "reads only requested ignored folders" {
+    provide { std.sys.Host } {
+        let root = ignored_test_folder("ignored-lazy", [
+            "out/a.txt", "out/.env", "out/keep/b.txt", "out/keep/.secret",
+            "out/keep/deep/c.txt", "out/other/d.txt",
+            "node_modules/x.js", "node_modules/pkg/y.js",
+            "solo/inner/one.txt", "solo/inner/two.txt",
+            "tracked/readme.md",
+        ])
+        let i = Ignored {}
+        i.outer = repo.Paths {
+            files: [".env", "tracked/.env"],
+            folders: ["node_modules", "out", "solo"],
+        }
+        let open: Vec<str> = []
+        assert !i.read(root, open, .None)
+        assert i.inside.files.is_empty() && i.inside.folders.is_empty()
+
+        // Also asks for a folder to reveal, dotfiles included and siblings together.
+        assert i.read(root, open, .Some("out"))
+        assert i.inside.files == ["out/.env", "out/a.txt"]
+        assert i.inside.folders == ["out/keep", "out/other"]
+        assert !i.read(root, open, .Some("out"))
+
+        // A child open reads its siblings at that level, but not its closed subfolder.
+        open = ["out/keep"]
+        assert i.read(root, open, .None)
+        assert i.inside.files == ["out/.env", "out/a.txt", "out/keep/.secret", "out/keep/b.txt"]
+        assert i.inside.folders == ["out/keep", "out/keep/deep", "out/other"]
+        assert !i.inside.files.contains("out/keep/deep/c.txt")
+
+        open = ["out/keep/deep"]
+        assert i.read(root, open, .None)
+        assert i.inside.files.contains("out/keep/deep/c.txt")
+        assert !i.inside.files.contains("out/other/d.txt")
+
+        // A folder with siblings is not read through, but a lone folder shares its row and is.
+        open = ["node_modules"]
+        assert i.read(root, open, .None)
+        assert i.inside.files == ["node_modules/x.js"]
+        assert i.inside.folders == ["node_modules/pkg"]
+        open = ["solo"]
+        assert i.read(root, open, .None)
+        assert i.inside.files == ["solo/inner/one.txt", "solo/inner/two.txt"]
+        assert i.inside.folders == ["solo/inner"]
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "refresh drops deleted entries and takes a new outer listing" {
+    provide { std.sys.Host } {
+        let root = ignored_test_folder("ignored-refresh", [
+            "out/a", "out/b", "out/sub/c", ".env", "normal",
+        ])
+        let i = Ignored {}
+        let outer = repo.Paths {
+            files: [".env"],
+            folders: ["out"],
+        }
+        let open: Vec<str> = ["out", "out/sub"]
+        assert i.take(move outer, root, open, .None)
+        assert i.inside.files == ["out/a", "out/b", "out/sub/c"]
+        assert i.holds(".env") && i.holds("out/a")
+        assert !i.read(root, open, .None)
+
+        let _ = try std.sys.Fs.remove("$root/out/a")
+        let _ = try std.sys.Fs.remove_tree("$root/out/sub")
+        assert i.read(root, open, .None)
+        assert i.inside.files == ["out/b"]
+        assert i.inside.folders.is_empty()
+
+        // Git no longer calling the folder ignored clears what was inside it.
+        let narrowed = repo.Paths { files: [".env"] }
+        assert i.take(move narrowed, root, open, .None)
+        assert i.inside.files.is_empty() && i.inside.folders.is_empty()
+        assert !i.holds("out/b") && i.holds(".env")
+        let again = repo.Paths { files: [".env"] }
+        assert !i.take(move again, root, open, .None)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a missing ignored folder leaves no stale inside entries" {
+    provide { std.sys.Host } {
+        let root = ignored_test_folder("ignored-missing", ["out/one"])
+        let i = Ignored {}
+        let outer = repo.Paths { folders: ["out"] }
+        let open: Vec<str> = ["out"]
+        assert i.take(move outer, root, open, .None)
+        assert i.inside.files == ["out/one"]
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert i.read(root, open, .None)
+        assert i.inside.files.is_empty() && i.inside.folders.is_empty()
+        assert !i.read(root, open, .None)
+    }
+}
+
+/// The front end requests the current expansion as one unit. Deliver two replies
+/// out of order so a closed or previously visited branch cannot steal focus.
+test "the most recent ignored reveal wins and opening one changes neither search nor history" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = ignored_test_folder("pending-ignore", ["src/visible", "a/.hidden", "b/readme"])
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.edits.git = true
+        s.folders = []
+        let _ = s.ignored.hold(repo.Paths { folders: ["a", "b"] })
+        s.list_files(["src/visible"])
+        assert s.is_dir("a") && !s.explorer.contains("a/.hidden")
+        s.show_entry("a/.hidden", true, mut tx)
+        let old = s.ignored.serial
+        assert tx.wishes.any { w => w is .Ask { question: .Expand { open, .. } } && open == ["a"] }
+        s.show_entry("b/readme", false, mut tx)
+        let current = s.ignored.serial
+        assert current > old
+        s.replied(.LookIn, .Expanded { serial: current, paths: repo.Paths { files: ["b/readme"] } }, mut tx)
+        s.replied(.LookIn, .Expanded { serial: old, paths: repo.Paths { files: ["a/.hidden"] } }, mut tx)
+        assert s.naming is .None && s.explorer.used() is .Some(id) && id == "b/readme"
+        assert !s.explorer.contains("a/.hidden") && s.explorer.contains("b/readme")
+        assert s.paths == ["src/visible"] && !s.lists("b/readme")
+        s.tree_menu("b/readme", mut tx)
+        assert tx.wishes.any { w => w is .Popup { subject: .Row { deeds, .. }, .. } && !deeds.contains(.Some(.History)) }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "activating ignored folders by keyboard or click asks for both open levels together" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.root = "fixture"
+        s.edits.git = true
+        let _ = s.ignored.hold(repo.Paths { folders: ["a", "b"] })
+        s.list_files(["src/visible"])
+        s.fit()
+        s.explorer.select("a")
+        s.on(.Tree { e: .Key { step: .Right } }, mut tx)
+        assert s.explorer.is_open("a")
+        assert tx.wishes.any { w => w is .Ask { question: .Expand { open, .. } } && open == ["a"] }
+        s.on(.Tree { e: .Down { x: 30.0, y: 30.0, right: false, clicks: 1, spot: .None } }, mut tx)
+        s.on(.Tree { e: .Up { x: 30.0, y: 30.0, spot: .None } }, mut tx)
+        assert tx.wishes.any { w => w is .Ask { question: .Expand { open, .. } } && open == ["a", "b"] }
+        s.saw_ignored(s.ignored.serial, repo.Paths { files: ["a/chain/file", "b/x"], folders: ["a/chain"] }, mut tx)
+        assert s.explorer.is_open("a/chain") && s.explorer.is_open("b")
+        assert s.explorer.used() is .Some(id) && id == "b"
+        s.run_command(.CollapseFolders, mut tx)
+        assert s.explorer.expanded().is_empty()
+    }
+}

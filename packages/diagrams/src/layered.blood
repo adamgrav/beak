@@ -1,0 +1,257 @@
+/// The layout of diagrams made of nodes and edges, in layers from top to bottom: edges that close
+/// a circle are turned around, every node gets a rank below what leads to it, edges over several
+/// ranks are split into points, the nodes of each rank are ordered so that few edges cross, and
+/// then pulled toward their neighbours. Other directions swap or mirror the result.
+namespace diagrams
+
+/// The most ranks that one edge can ask for.
+const MOST_RANKS: u64 = 8
+
+/// What to lay out. Sizes are in the axes of the layout: `w` along a rank, `h` across ranks.
+struct Graph {
+    sizes: Vec<Size>
+    edges: Vec<Tie>
+    /// The innermost cluster of each node.
+    cluster_of: Vec<Option<u64>>
+    clusters: Vec<Cluster>
+    /// Whether ranks run from left to right on screen, where single ports stay in the middle.
+    across: bool
+    /// Whether the flow runs against the ranks, so that `edges` are given the other way round.
+    flip: bool
+    /// A diagram from left to right that was turned to fit its room.
+    turned: bool
+}
+
+struct Tie {
+    from: u64
+    to: u64
+    /// The size of the label.
+    label: Option<Size>
+    /// How many ranks it spans at least.
+    ranks: u64
+    /// It only holds nodes in their place.
+    hidden: bool
+    /// Whether each end stops at the border of a cluster rather than at the node.
+    on_cluster: [bool; 2]
+}
+
+/// A frame around nodes.
+struct Cluster {
+    parent: Option<u64>
+    /// More room at its start along each axis, for its title.
+    lead: Size
+    /// The least it measures along each axis.
+    least: Size
+}
+
+@derive(Copy)
+struct Spacing { node: f32, rank: f32, cluster: f32 }
+
+/// Where everything went, in the axes of the layout, from the top left of the content.
+struct Placed {
+    centers: Vec<Pt>
+    /// For each edge the points from the middle of its start to the middle of its end.
+    paths: Vec<Vec<Pt>>
+    labels: Vec<Option<Pt>>
+    /// For each edge from a node to itself where it leaves, in the axes of the screen.
+    loops: Vec<Option<LoopSlot>>
+    clusters: Vec<Rect>
+}
+
+struct Nest {
+    /// The clusters around each cluster and itself, the outermost first.
+    chains: Vec<Vec<u64>>
+    /// All clusters, those inside others before them.
+    inner_first: Vec<u64>
+}
+
+fn nest_of(clusters: Vec<Cluster>) -> Nest {
+    let chains: Vec<Vec<u64>> = []
+    for c in 0..clusters.len() {
+        let chain: Vec<u64> = [c]
+        let at = clusters[c].parent
+        while at is .Some(p) {
+            chain.push(p)
+            at = clusters[p].parent
+        }
+        chain.reverse()
+        chains.push(chain)
+    }
+    let inner_first: Vec<u64> = [c for c in 0..chains.len()]
+    inner_first.sort_by { a, b => chains[b].len().cmp(chains[a].len()) }
+    Nest { chains, inner_first }
+}
+
+/// How deep `cluster` lies: 0 outside of all clusters.
+fn Nest.depth(n: Nest, cluster: Option<u64>) -> u64 { if cluster is .Some(c) { n.chains[c].len() } else { 0 } }
+
+/// Whether `c` is `cluster` or around it.
+fn Nest.holds(n: Nest, c: u64, cluster: Option<u64>) -> bool {
+    let .Some(inner) = cluster else { return false }
+    let at = n.chains[c].len() - 1
+    at < n.chains[inner].len() && n.chains[inner][at] == c
+}
+
+/// How many clusters are around both.
+fn Nest.shared(n: Nest, a: Option<u64>, b: Option<u64>) -> u64 {
+    let most = std.num.min(n.depth(a), n.depth(b))
+    let k: u64 = 0
+    if a is .Some(p) { if b is .Some(q) { while k < most && n.chains[p][k] == n.chains[q][k] { k += 1 } } }
+    k
+}
+
+/// A box that holds nothing yet.
+const NO_RECT: Rect = Rect { x0: std.f32.MAX, y0: std.f32.MAX, x1: std.f32.MIN, y1: std.f32.MIN }
+
+fn Rect.is_empty(r: Rect) -> bool { r.x0 > r.x1 }
+
+/// Lays out `g`, or `None` when its long edges need too many points to be readable.
+fn Graph.layout(g: Graph, sp: Spacing) -> Option<Placed> {
+    let nest = nest_of(g.clusters)
+    let .Some(r) = g.ranked(nest) else { return .None }
+    let layers = r.ordered(nest, g.turned)
+    let (loops, pads) = g.place_loops(r, nest, layers)
+    let p = Placing { x: [], y: [], pads, layers, place: [], gaps: [] }
+    p.place = Vec.filled(r.points.len(), 0)
+    for layer in p.layers { for i in 0..layer.len() { p.place[layer[i]] = i } }
+    p.set_along(g, r, nest, sp)
+    p.set_depths(g, r, nest, sp)
+    let boxes = p.set_apart(g, r, nest, sp)
+
+    // Everything starts at the origin.
+    let lo = Pt { x: std.f32.MAX, y: std.f32.MAX }
+    for v in 0..r.points.len() {
+        let b = p.rect(r, v)
+        lo = pt(lo.x.min(b.x0), lo.y.min(b.y0))
+    }
+    for b in boxes { if !b.is_empty() { lo = pt(lo.x.min(b.x0), lo.y.min(b.y0)) } }
+    if lo.x == std.f32.MAX { lo = pt(0.0, 0.0) }
+    let at = [pt(p.x[v] - lo.x, p.y[r.points[v].rank] - lo.y) for v in 0..r.points.len()]
+    let paths: Vec<Vec<Pt>> = []
+    let labels: Vec<Option<Pt>> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from == e.to {
+            paths.push([at[e.from]])
+            let label: Option<Pt> = .None
+            if loops[i] is .Some(slot) { if e.label is .Some(size) {
+                label = .Some(g.screen(slot.label_center(g.screen(at[e.from]), g.screen_size(g.sizes[e.from]), g.screen_size(size))))
+            } }
+            labels.push(label)
+            continue
+        }
+        let label: Option<Pt> = .None
+        let path: Vec<Pt> = []
+        for v in r.ways[i] {
+            if r.points[v].labelled { label = .Some(at[v]) }
+            path.push(at[v])
+        }
+        if r.flipped[i] { path.reverse() }
+        paths.push(path)
+        labels.push(label)
+    }
+    .Some(Placed {
+        centers: [at[v] for v in 0..g.sizes.len()], paths, labels, loops
+        clusters: [
+            if b.is_empty() { Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } } else { Rect { x0: b.x0 - lo.x, y0: b.y0 - lo.y, x1: b.x1 - lo.x, y1: b.y1 - lo.y } }
+            for b in boxes
+        ]
+    })
+}
+
+/// A point of the layout on the screen, or the other way round.
+fn Graph.screen(g: Graph, p: Pt) -> Pt { if g.across { pt(p.y, p.x) } else { p } }
+
+fn Graph.screen_size(g: Graph, s: Size) -> Size { if g.across { size(s.h, s.w) } else { s } }
+
+/// Positions being found.
+struct Placing {
+    /// The middle of each point along its rank, and of each rank.
+    x: Vec<f32>
+    y: Vec<f32>
+    /// The room that loops need around nodes. Empty without any.
+    pads: Vec<[f32; 4]>
+    /// The points of each rank in order, and the place of each point in its rank.
+    layers: Vec<Vec<u64>>
+    place: Vec<u64>
+    /// The least distance between the middles of neighbours on each rank.
+    gaps: Vec<Vec<f32>>
+}
+
+fn Placing.pad(p: Placing, v: u64) -> [f32; 4] { if v < p.pads.len() { p.pads[v] } else { [0.0, 0.0, 0.0, 0.0] } }
+
+/// The box of a point with its loops.
+fn Placing.rect(p: Placing, r: Ranks, v: u64) -> Rect {
+    let s = r.points[v].size
+    let (x, y) = (p.x[v], p.y[r.points[v].rank])
+    let pad = p.pad(v)
+    Rect { x0: x - s.w / 2.0 - pad[0], y0: y - s.h / 2.0 - pad[1], x1: x + s.w / 2.0 + pad[2], y1: y + s.h / 2.0 + pad[3] }
+}
+
+/// Sets how deep each rank lies, with room for the borders of the clusters that start and end there.
+priv fn Placing.set_depths(mut p: Placing, g: Graph, r: Ranks, nest: Nest, sp: Spacing) {
+    let up: Vec<f32> = Vec.filled(r.count, 0.0)
+    let down: Vec<f32> = Vec.filled(r.count, 0.0)
+    for v in 0..r.points.len() {
+        let k = r.points[v].rank
+        let half = r.points[v].size.h / 2.0
+        let pad = p.pad(v)
+        up[k] = up[k].max(half + pad[1])
+        down[k] = down[k].max(half + pad[3])
+    }
+    let opening: Vec<f32> = Vec.filled(r.count, 0.0)
+    let closing: Vec<f32> = Vec.filled(r.count, 0.0)
+    let spans = r.cluster_spans(g, nest)
+    for c in 0..g.clusters.len() {
+        if spans[c] is .Some((first, last)) {
+            opening[first] += sp.cluster + g.clusters[c].lead.h
+            closing[last] += 1.0
+        }
+    }
+    let y: Vec<f32> = []
+    for k in 0..r.count {
+        let at: f32 = 0.0
+        if k > 0 { at = y[k - 1] + (down[k - 1] + sp.rank / 2.0 + closing[k - 1] * sp.cluster) }
+        y.push(at + opening[k] + up[k])
+    }
+    // Ranks move apart, by up to a gap, where an edge would run far sideways between them, so
+    // that it leaves nodes and borders steeply.
+    let grown: f32 = 0.0
+    p.y = y.clone()
+    for k in 1..r.count {
+        let need: f32 = 0.0
+        for v in p.layers[k] {
+            if !r.is_drawn(v) { continue }
+            for u in r.before[v] {
+                if !r.is_drawn(u) { continue }
+                let dx = (p.x[u] - p.x[v]).abs() - r.slide(g, u) - r.slide(g, v)
+                let dy = (y[k] - r.points[v].size.h / 2.0) - (y[k - 1] + r.points[u].size.h / 2.0)
+                need = need.max(2.0 * dx - dy)
+            }
+        }
+        grown += clamp(need, 0.0, sp.rank)
+        p.y[k] += grown
+    }
+}
+
+/// How far a port can move toward the other end. Those of nodes from left to right stay in the middle.
+priv fn Ranks.slide(r: Ranks, g: Graph, v: u64) -> f32 {
+    if !g.across && v < g.sizes.len() { r.points[v].size.w / 4.0 } else { 0.0 }
+}
+
+/// The first and the last rank of each cluster.
+fn Ranks.cluster_spans(r: Ranks, g: Graph, nest: Nest) -> Vec<Option<(u64, u64)>> {
+    let out: Vec<Option<(u64, u64)>> = Vec.filled(g.clusters.len(), .None)
+    for v in 0..g.sizes.len() {
+        let .Some(inner) = g.cluster_of[v] else { continue }
+        let k = r.points[v].rank
+        for c in nest.chains[inner] {
+            if out[c] is .Some((first, last)) {
+                out[c] = .Some((std.num.min(first, k), std.num.max(last, k)))
+            } else {
+                out[c] = .Some((k, k))
+            }
+        }
+    }
+    out
+}

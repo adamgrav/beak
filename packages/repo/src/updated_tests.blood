@@ -1,0 +1,155 @@
+/// Tests of how the update state moves and the note left after an update was put in place.
+namespace repo
+
+test "settles what was seen and keeps what is still going" {
+    let busy = Updates { phase: .Busy(["vim"]) }
+    busy.settle()
+    assert busy.phase == .Ready
+    let current = Updates { phase: .Current }
+    current.settle()
+    assert current.phase == .Idle
+    let updated = Updates { phase: .Updated }
+    updated.settle()
+    assert updated.phase == .Idle
+    let by_hand = Updates { phase: .ByHand("by hand") }
+    by_hand.settle()
+    assert by_hand.phase == .Idle
+    let failed = Updates { phase: .Failed("no") }
+    failed.settle()
+    assert failed.phase == .Idle
+    let idle = Updates {}
+    idle.settle()
+    assert idle.phase == .Idle
+    let checking = Updates { phase: .Checking }
+    checking.settle()
+    assert checking.phase == .Checking
+    let available = Updates { phase: .Available }
+    available.settle()
+    assert available.phase == .Available
+    let loading = Updates { phase: .Loading(40) }
+    loading.settle()
+    assert loading.phase == .Loading(40)
+    let ready = Updates { phase: .Ready }
+    ready.settle()
+    assert ready.phase == .Ready
+    let restarting = Updates { phase: .Restarting }
+    restarting.settle()
+    assert restarting.phase == .Restarting
+}
+
+test "checks and keeps quiet failures out of sight" {
+    let u = Updates {}
+    let offer = Offer { version: "0.2.0", sequence: 2, url: "", size: 1, sha256: "" }
+    assert u.wants_check() && u.may_check_daily()
+    assert u.label() is .None
+    u.check(true)
+    assert u.phase == .Checking && u.quiet && !u.wants_check() && !u.may_check_daily()
+    u.take(.Failed("no network"))
+    assert u.phase == .Idle && u.quiet
+    u.check(true)
+    u.take(.Checked(.ByHand("not here")))
+    assert u.phase == .Idle
+    u.check(true)
+    u.take(.Checked(.Current))
+    assert u.phase == .Current
+    u.check(true)
+    u.take(.Checked(.Newer(offer.clone())))
+    assert u.phase == .Available && u.offer == .Some(offer.clone())
+    assert u.label() == .Some("Update available")
+    u.check(true)
+    u.take(.Loading(40))
+    assert u.phase == .Loading(40)
+    u.check(true)
+    u.take(.Ready)
+    assert u.phase == .Ready
+    u.check(false)
+    assert !u.quiet
+    u.take(.Failed("offline"))
+    assert u.phase == .Failed("offline")
+    assert u.wants_check() && u.may_check_daily()
+    u.check(false)
+    u.take(.Checked(.ByHand("manually")))
+    assert u.phase == .ByHand("manually")
+    assert u.wants_check() && !u.may_check_daily()
+    let updated = Updates { phase: .Updated }
+    assert updated.wants_check() && !updated.may_check_daily()
+    assert updated.label() is .None
+}
+
+test "restarts only when ready or already told about running programs" {
+    let idle = Updates {}
+    assert !idle.restart(["vim"])
+    assert idle.phase == .Idle
+    let available = Updates { phase: .Available }
+    assert !available.restart([])
+    assert available.phase == .Available
+    let loading = Updates { phase: .Loading(20) }
+    assert !loading.restart(["vim"])
+    assert loading.phase == .Loading(20)
+    let updated = Updates { phase: .Updated }
+    assert !updated.restart([])
+    assert updated.phase == .Updated
+    let ready = Updates { phase: .Ready }
+    assert !ready.restart(["vim"])
+    assert ready.phase == .Busy(["vim"])
+    assert ready.restart(["vim"])
+    assert ready.phase == .Restarting
+    let alone = Updates { phase: .Ready }
+    assert alone.restart([])
+    assert alone.phase == .Restarting
+    let asked = Updates { phase: .Busy(["vim"]) }
+    assert asked.restart(["vim"])
+    assert asked.phase == .Restarting
+    let ended = Updates { phase: .Busy(["vim"]) }
+    assert ended.restart([])
+    assert ended.phase == .Restarting
+}
+
+test "says once that an update was put in place" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("updated")?
+        defer remove_folder(dir)
+        let home = Home { state: "$dir/state", settings: "" }
+        assert !take_updated(home, "0.2.0")
+        mark_updated(home, "0.2.0")
+        assert text_at("$dir/state/updated")? == "0.2.0"
+        assert take_updated(home, "0.2.0")
+        assert !is_there("$dir/state/updated")
+        assert !take_updated(home, "0.2.0")
+        mark_updated(home, "0.2.0")
+        mark_updated(home, "0.3.0")
+        assert text_at("$dir/state/updated")? == "0.3.0"
+        assert take_updated(home, "0.3.0")
+    }
+}
+
+test "forgets a stale update note without harm" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("updated-stale")?
+        defer remove_folder(dir)
+        let home = Home { state: "$dir/state", settings: "" }
+        mark_updated(home, "0.1.0")
+        assert !take_updated(home, "0.2.0")
+        assert !is_there("$dir/state/updated")
+        put("$dir/state/updated", "0.2.0\n")?
+        assert !take_updated(home, "0.2.0")
+        assert !is_there("$dir/state/updated")
+        put("$dir/state/updated", "")?
+        assert !take_updated(home, "0.2.0")
+        assert !is_there("$dir/state/updated")
+        put_bytes("$dir/state/updated", [0xff])?
+        assert !take_updated(home, "0.2.0")
+        assert !is_there("$dir/state/updated")
+        let missing = Home { state: "$dir/none/state", settings: "" }
+        assert !take_updated(missing, "0.2.0")
+        mark_updated(missing, "0.2.0")
+        assert take_updated(missing, "0.2.0")
+        let blocked = Home { state: "$dir/blocked", settings: "" }
+        put("$dir/blocked", "not a folder")?
+        mark_updated(blocked, "0.2.0")
+        assert text_at("$dir/blocked")? == "not a folder"
+        assert !take_updated(blocked, "0.2.0")
+    }
+}

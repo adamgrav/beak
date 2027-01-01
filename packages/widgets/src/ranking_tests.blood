@@ -1,0 +1,85 @@
+namespace widgets.tests
+
+priv fn rank(paths: Vec<str>, typed: str) -> Vec<widgets.Match> { widgets.Names.new(paths.clone(), true).rank(typed) }
+
+priv fn names(found: Vec<widgets.Match>) -> Vec<str> { [m.name.clone() for m in found] }
+
+test "offers all until something is typed" {
+    let all: Vec<str> = ["Save", "Save All", "Fetch"]
+    assert widgets.among(all, " ").len() == 3
+    assert names(widgets.among(all, "save")) == ["Save", "Save All"]
+    assert widgets.branch_name(" fix  the bug ") == "fix-the-bug"
+}
+
+test "splits off a line" {
+    assert widgets.split_line("a.rs") == ("a.rs", .None)
+    assert widgets.split_line("a.rs:12") == ("a.rs", .Some(12u32))
+    assert widgets.split_line("a.rs:") == ("a.rs", .None)
+    assert widgets.split_line(":0") == ("", .Some(1u32))
+    assert widgets.split_line("a:b") == ("a:b", .None)
+    assert widgets.split_line("a:4294967296") == ("a:4294967296", .None)
+    assert widgets.split_line("a:b:7") == ("a:b", .Some(7u32))
+}
+
+test "prefers the name of the file" {
+    let paths: Vec<str> = ["main/other.rs", "docs/domain.md", "src/main.rs", "é/mäin.rs", "src/lib.rs"]
+    let found = rank(paths, "main")
+    assert found[0].name == "src/main.rs"
+    assert found[0].marks == [4u64, 5, 6, 7]
+    assert found[found.len() - 1].name == "main/other.rs"
+    let marked = [m.marks.clone() for m in found if m.name == "é/mäin.rs"]
+    assert marked == [[3u64, 4, 6, 7]]
+    assert rank(paths, "src lib")[0].name == "src/lib.rs"
+    assert rank(paths, "zzz").is_empty()
+}
+
+test "a capital or a mark that is typed has to be there" {
+    let paths: Vec<str> = ["readme", "README", "uber", "über", "Über"]
+    assert names(rank(paths, "READ")) == ["README"]
+    assert names(rank(paths, "über")) == ["Über", "über"]
+    assert names(rank(paths, "uber")) == ["uber", "Über", "über"]
+}
+
+test "finds a space after a backslash" {
+    let paths: Vec<str> = ["a b", "ab", "b a"]
+    assert names(rank(paths, "a\\ b")) == ["a b"]
+    assert names(rank(paths, "a b")) == ["a b", "b a", "ab"]
+}
+
+test "takes the letters where they score most" {
+    // Not the first `f`, `o` and `o`, but the word.
+    assert rank(["f_o_foo"], "foo")[0].marks == [4u64, 5, 6]
+    assert rank(["fooBarBaz"], "fbb")[0].marks == [0u64, 3, 6]
+}
+
+test "keeps to the fifty best of many" {
+    let paths: Vec<str> = ["src/part${i}/file${i % 7}.txt" for i in 0..9000]
+    paths.push("deep/below/f.txt")
+    let found = rank(paths, "f")
+    assert found.len() == widgets.SHOWN
+    assert found[0].name == "deep/below/f.txt"
+    // Equal names are in the order of the alphabet, and as if one thread had looked at them all.
+    for i in 2..found.len() {
+        let (a, b) = (found[i - 1].name.clone(), found[i].name.clone())
+        assert a.len() < b.len() || (a.len() == b.len() && a < b)
+    }
+}
+
+test "a very long name still matches" {
+    let long = "x".repeat(70000)
+    let paths: Vec<str> = ["${long}ab${long}", "${long}äb${long}"]
+    let found = rank(paths, "ab")
+    assert found.len() == 2
+    assert found[0].marks == [70000u64, 70001]
+    assert found[1].marks == [70000u64, 70002]
+}
+
+test "threads find the same" {
+    provide { std.tasks.PoolTasks } {
+        let all: Vec<str> = ["src/part${i % 90}/${if i % 3 == 0 { "main" } else { "other" }}${i}.txt" for i in 0..9000]
+        let paths = widgets.Names.new(move all, true)
+        for typed in ["m", "main1", "pt9 t", "nothing here", ""] {
+            assert paths.rank_on_threads(typed) == paths.rank(typed)
+        }
+    }
+}

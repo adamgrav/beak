@@ -1,0 +1,192 @@
+/// C4 diagrams: people, systems, containers and components as cards, boundaries as frames around
+/// them, and relations between them.
+namespace diagrams
+
+@derive(Copy, Eq)
+enum Level { Person, System, Container, Component }
+
+@derive(Copy, Eq)
+enum Store { No, Database, Queue }
+
+struct Element { level: Level, store: Store, external: bool, label: str, technology: str, about: str, zone: Option<u64> }
+
+struct C4 { title: Option<str>, elements: Vec<Element>, boundaries: Vec<Zone>, edges: Vec<Edge> }
+
+/// Which end of a relation is above the other, and which its arrow points to.
+@derive(Copy, Eq)
+priv enum RelationWay { Down, Up, Back }
+
+priv struct C4Relation { from: str, to: str, label: str, technology: str, both: bool, way: RelationWay }
+
+/// What is in the parentheses: values in order, and those with a name (`$techn="Go"`).
+priv struct Arguments { list: Vec<str>, named: Map<str, str> }
+
+fn read_c4(s: Source, most: u64) -> C4 fails { Refusal } {
+    let d = C4 { title: .None, elements: [], boundaries: [], edges: [] }
+    let ids: Map<str, u64> = Map.new()
+    let relations: Vec<C4Relation> = []
+    let open: Vec<u64> = []
+    let skipped = Skipped {}
+    for l in s.body {
+        let t = l.text.clone()
+        if t.starts_with("}") {
+            if open.is_empty() { skipped.add(l.number, t) } else { open.truncate(open.len() - 1) }
+            continue
+        }
+        if word(t, "title") is .Some(rest) { d.title = some_title(clean_quoted(rest)); continue }
+        let from = t.find("(") ?? t.len()
+        let last = cut_last(t, ")") ?? Cut { before: "", after: "" }
+        let to = last.before.len
+        if from >= to { skipped.add(l.number, t); continue }
+        let name = trim(t[0..from])
+        let a = arguments(t[from + 1..to])
+        let zone: Option<u64> = if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+        if boundary_kind(name) is .Some(usual) {
+            if open.len() >= MAX_DEPTH { fail .TooDeep }
+            let title = if a.list.len() > 1 { a.get(1) } else { a.get(0) }
+            let kind = if a.get(2).is_empty() { usual } else { a.get(2) }
+            if !kind.is_empty() { title = "$title\n[$kind]" }
+            d.boundaries.push(Zone { title, parent: zone })
+            if trim_start(last.after).starts_with("{") { open.push(d.boundaries.len() - 1) }
+        } else if element_kind(name) is .Some((level, store, external)) {
+            if a.get(0).is_empty() { skipped.add(l.number, t); continue }
+            let made = level == .Container || level == .Component
+            ids.insert(a.get(0), d.elements.len())
+            d.elements.push(Element {
+                level, store, external, label: a.get(1), technology: a.named.lookup("techn") ?? (if made { a.get(2) } else { "" })
+                about: a.named.lookup("descr") ?? a.get(if made { 3 } else { 2 }), zone
+            })
+        } else if relation_kind(name) is .Some((both, way, indexed)) {
+            let i: u64 = if indexed { 1 } else { 0 }
+            relations.push(C4Relation {
+                from: a.get(i), to: a.get(i + 1), label: a.get(i + 2), technology: a.named.lookup("techn") ?? a.get(i + 3), both, way
+            })
+        } else if !name.starts_with("Update") {
+            skipped.add(l.number, t)
+        }
+        if d.elements.len() + d.boundaries.len() + relations.len() > most { fail .TooMany { limit: most, what: "items" } }
+    }
+    let n: u64 = 0
+    for r in relations {
+        let .Some(a) = ids.lookup(r.from) else { continue }
+        let .Some(b) = ids.lookup(r.to) else { continue }
+        n += 1
+        let label = if s.kind == "C4Dynamic" { "$n: ${r.label}" } else { r.label.clone() }
+        if !r.technology.is_empty() { label = "$label\n[${r.technology}]" }
+        let other: Head = if r.both { .Arrow } else { .None }
+        let up = r.way == .Up
+        d.edges.push(Edge {
+            from: if up { b } else { a }, to: if up { a } else { b }, label: if trim(label).is_empty() { .None } else { .Some(label) }
+            start: if r.way == .Down { other } else { .Arrow }, end: if r.way == .Down { .Arrow } else { other }
+        })
+    }
+    if d.elements.is_empty() { fail skipped.refusal() }
+    d
+}
+
+/// The value at `i`, or nothing.
+priv fn Arguments.get(a: Arguments, i: u64) -> str { if i < a.list.len() { a.list[i].clone() } else { "" } }
+
+priv fn arguments(s: str) -> Arguments {
+    let out = Arguments { list: [], named: Map.new() }
+    let from: u64 = 0
+    let quoted = false
+    for i in 0..=s.len {
+        if i < s.len && s.byte(i) == '"' { quoted = !quoted }
+        if i < s.len && (quoted || s.byte(i) != ',') { continue }
+        let part = trim(s[from..i])
+        from = i + 1
+        if !part.starts_with("$") { out.list.push(clean_quoted(part)); continue }
+        if cut(part[1..part.len], "=") is .Some(c) { out.named.insert(trim(c.before).to_owned(), clean_quoted(c.after)) }
+    }
+    out
+}
+
+/// What kind a boundary is when it doesn't say, or `None` when `name` is no boundary.
+priv fn boundary_kind(name: str) -> Option<str> {
+    .Some(match name {
+        "Boundary" | "Deployment_Node" | "Node" | "Node_L" | "Node_R" => ""
+        "Enterprise_Boundary" => "Enterprise"
+        "System_Boundary" => "System"
+        "Container_Boundary" => "Container"
+        _ => return .None
+    })
+}
+
+/// `Person`, `SystemDb_Ext`, `ContainerQueue` and so on.
+priv fn element_kind(text: str) -> Option<(Level, Store, bool)> {
+    let stem = before(text, "_Ext")
+    let name = trim(stem ?? text)
+    let level: Level = if name.starts_with("Person") { .Person } else if name.starts_with("System") { .System }
+        else if name.starts_with("Container") { .Container } else if name.starts_with("Component") { .Component } else { return .None }
+    let skip: u64 = if level == .Person || level == .System { 6 } else { 9 }
+    let store: Store = match name[skip..name.len] {
+        "" => .No
+        "Db" if level != .Person => .Database
+        "Queue" if level != .Person => .Queue
+        _ => return .None
+    }
+    .Some((level, store, stem is .Some(_)))
+}
+
+/// `Rel`, `BiRel`, `Rel_Back`, `RelIndex` and so on: whether it points both ways, how it goes, and
+/// whether a number comes first.
+priv fn relation_kind(name: str) -> Option<(bool, RelationWay, bool)> {
+    let both = name.starts_with("BiRel")
+    if !both && !name.starts_with("Rel") { return .None }
+    let skip: u64 = if both { 5 } else { 3 }
+    match name[skip..name.len] {
+        "Index" => .Some((both, .Down, true))
+        "_Back" => .Some((both, .Back, false))
+        "_U" | "_Up" => .Some((both, .Up, false))
+        "" | "_D" | "_Down" | "_L" | "_Left" | "_R" | "_Right" | "_Neighbor" => .Some((both, .Down, false))
+        _ => .None
+    }
+}
+
+/// `«external_system_db»` and the like.
+priv fn Element.kind(e: Element) -> str {
+    let level = match e.level { .Person => "person", .System => "system", .Container => "container", .Component => "component" }
+    let store = match e.store { .No => "", .Database => "_db", .Queue => "_queue" }
+    "«${if e.external { "external_" } else { "" }}$level$store»"
+}
+
+/// Blues, the deepest for people, and grey for what is external.
+priv fn Element.fill(e: Element) -> Color {
+    let l: f32 = if e.external {
+        if e.level == .Person { 0.46 } else { 0.64 }
+    } else {
+        match e.level { .Person => 0.36, .System => 0.48, .Container => 0.6, .Component => 0.76 }
+    }
+    if e.external { Color.oklch(l, 0.0, 0.0) } else { Color.oklch(l, 0.11 - (l - 0.36) * 0.12, 252.0) }
+}
+
+fn C4.draw(d: C4, look: Look) -> Option<Scene> needs { Type } {
+    let small = look.small()
+    let slanted = Font { italic: true, ..small }
+    let figures: Vec<Figure> = []
+    for e in d.elements {
+        let lines: Vec<(Text, Font)> = [(set_within(e.kind(), slanted, 190.0), slanted)]
+        if !e.label.is_empty() { lines.push((set_within(e.label, look.font.bold(), 190.0), look.font.bold())) }
+        if !e.technology.is_empty() { lines.push((set_within("[${e.technology}]", slanted, 190.0), slanted)) }
+        if !e.about.is_empty() { lines.push((set_within(e.about, small, 190.0), small)) }
+        let form: Form = match e.store { .No => .Round, .Database => .Cylinder, .Queue => .HCylinder }
+        let (w, h): (f32, f32) = (0.0, 0.0)
+        for (t, _) in lines {
+            w = w.max(t.size.w)
+            h += t.size.h + 3.0
+        }
+        let person = e.level == .Person
+        w = (w + (if form == .HCylinder { 52.0 } else { 32.0 })).max(150.0)
+        h = h + 22.0 + (if person { PERSON } else { 0.0 })
+        if form == .Cylinder { h += 3.0 * rim(w) }
+        let fill = e.fill()
+        let border = Color.oklch((fill.lightness() - 0.1).max(0.2), 0.06, 252.0)
+        figures.push(Figure {
+            form, size: size(w, h.max(64.0)), zone: e.zone, body: .Card(Card { lines, paint: Paint { fill, border, text: ink_on(fill) }, person })
+        })
+    }
+    Net {
+        figures, edges: d.edges.clone(), zones: d.boundaries.clone(), spacing: Spacing { node: 44.0, rank: 64.0, cluster: 20.0 }
+    }.draw(.Down, look)
+}

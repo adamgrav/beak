@@ -1,0 +1,427 @@
+/// Marks beside the lines of an open file that differ from what is staged, or else committed. A press
+/// on one shows what was there before.
+namespace beak
+
+/// What an open file is compared with, and how it differs.
+pub struct Since {
+    /// None if there is nothing to compare with.
+    pub base: Option<str> = .None
+    /// The same line bounds can hold different text after a refresh.
+    basis: u64 = 0
+    blocks: Vec<diffs.Block> = []
+    /// The state of the text that they are of, and whether they are to be found again.
+    rev: u64 = 0
+    stale: bool = true
+    /// Bytes shared with the base at each end. Both equal the size
+    /// of the file when it is clean.
+    head: u64 = 0
+    tail: u64 = 0
+    size: u64 = 0
+}
+
+/// The block whose old text shows: that of the file at `path` marked at `line`.
+pub struct Peek {
+    path: str
+    line: u64
+    /// What the card is made of. Without one, nothing is marked there just now.
+    card: Option<Before> = .None
+}
+
+priv struct Before {
+    owner: u64
+    basis: u64
+    block: diffs.Block
+    title: str
+    /// The lines that were there, with their colours.
+    old: Vec<str>
+    tints: Vec<Vec<kit.Tint>>
+    list: widgets.List
+    measured: Option<(kit.Code, u64)> = .None
+    settling: bool = false
+    width: f32 = 0.0
+    left: f32 = 0.0
+    top: f32 = 0.0
+}
+
+/// How many of the old lines show without scrolling.
+priv const MOST_OLD: u64 = 12
+priv const CARD_BAR: f32 = 36.0
+
+fn Since.set(mut s: Since, move base: Option<str>) {
+    if s.base == base { return }
+    s.basis += 1
+    s.base = base
+    s.stale = true
+}
+
+/// The blocks that differ between two texts.
+fn between(old: str, new: editor.Text) -> Vec<diffs.Block> {
+    let (from, to, _, b) = new.difference(old)
+    within_lines(old, new, from, to, b)
+}
+
+/// Keep exactly the line context of a full comparison, including the line
+/// following a change that ends at a newline.
+priv fn within_lines(old: str, new: editor.Text, from: u64, to: u64, b: u64) -> Vec<diffs.Block> {
+    if from == to && from == b { return [] }
+    let above = new.line_of(from)
+    let start = new.line_start(above)
+    let last = new.line_of(to) + 1
+    let end = if last < new.lines() { new.line_start(last) } else { new.len() }
+    let old_end = std.num.min(std.text.find_byte_in(old, b, old.len, '\n') + 1, old.len)
+    let before: view str = old[start..old_end]
+    if single_mark(before, new, above, start, end) is .Some(marks) { return marks }
+    let blocks = diffs.changed_blocks(before.to_owned(), new.slice(start, end))
+    let more = above.to_u32()
+    [diffs.Block { old: b.old + more, old_to: b.old_to + more, new: b.new + more, new_to: b.new_to + more } for b in blocks]
+}
+
+/// A paste into one line is one block if that line cannot occur in the
+/// replacement. Pieces contain whole lines, so a line without its break
+/// cannot straddle two pieces. Let the usual matcher resolve any ambiguity.
+priv fn single_mark(old: str, new: editor.Text, above: u64, from: u64, to: u64) -> Option<Vec<diffs.Block>> {
+    if old.is_empty() && from == to { return .Some([]) }
+    let count = if old.ends_with("\n") { old.len - 1 } else { old.len }
+    let line: view str = old[..count]
+    if line.contains("\n") || line.ends_with("\r") || (count == 0 && !old.is_empty()) { return .None }
+    if old.contains("\u{0}") { return .Some([]) }
+    for i in new.stretch_of(from)..new.stretches() {
+        let start = new.stretch_start(i)
+        if start >= to { break }
+        let piece = new.stretch(i)
+        let part: view str = piece[from.saturating_sub(start)..std.num.min(piece.len, to - start)]
+        if part.contains("\u{0}") { return .Some([]) }
+        if count > 0 && part.contains(line) { return .None }
+    }
+    let first = above.to_u32()
+    let last = new.line_of(to).to_u32()
+    if to > from && new.byte(to - 1) != .Some('\n') { last += 1 }
+    .Some([diffs.Block { old: first, old_to: if old.is_empty() { first } else { first + 1 }, new: first, new_to: last }])
+}
+
+/// The lines that a block is marked at, the last included: the one above, where lines are gone.
+priv fn marked(b: diffs.Block) -> (u64, u64) {
+    if b.new == b.new_to { let line = b.new.saturating_sub(1).to_u64(); return (line, line) }
+    (b.new.to_u64(), b.new_to.to_u64() - 1)
+}
+
+/// Only an edit touching a known common end invalidates bytes there.
+/// Missing history or a different base requires a fresh comparison.
+priv fn Since.known(s: Since, e: editor.Edit) -> (u64, u64) {
+    if s.stale { return (0, 0) }
+    let .Some(deltas) = e.since(s.rev) else { return (0, 0) }
+    let (head, tail, n) = (s.head, s.tail, s.size)
+    for d in deltas {
+        if d.at > n || d.removed > n - d.at { return (0, 0) }
+        head = std.num.min(head, d.at)
+        tail = std.num.min(tail, n - d.at - d.removed)
+        n = n - d.removed + d.inserted
+    }
+    if n == e.text.len() { (head, tail) } else { (0, 0) }
+}
+
+/// Finds out again how the file differs, if it is another text or compared with another.
+fn Buffer.compare(mut b: Buffer) {
+    if !b.since.stale && b.since.rev == b.edit.rev() { return }
+    let len = b.edit.text.len()
+    if b.since.base is .Some(base) {
+        let (head, tail) = b.since.known(b.edit)
+        let (from, to, _, end) = b.edit.text.difference_inside(base, head, tail)
+        b.since.head = from
+        b.since.tail = if from == len && end == from { len } else { len - to }
+        b.since.blocks = within_lines(base, b.edit.text, from, to, end)
+    } else {
+        b.since.blocks.clear()
+        b.since.head = 0
+        b.since.tail = 0
+    }
+    b.since.size = len
+    b.since.stale = false
+    b.since.rev = b.edit.rev()
+    let beside: Vec<editor.Beside> = []
+    for k in b.since.blocks {
+        let (first, last) = marked(k)
+        let look: editor.Look = if k.new == k.new_to { .Dot { color: kit.DELETED } } else { .Bar { color: if k.old == k.old_to { kit.ADDED } else { kit.MODIFIED } } }
+        beside.push(editor.Beside { first, last, look })
+    }
+    b.view.beside = beside
+}
+
+/// The block that is marked at `line`.
+priv fn Buffer.block_at(b: Buffer, line: u64) -> Option<diffs.Block> {
+    for k in b.since.blocks { let (first, last) = marked(k); if line >= first && line <= last { return .Some(k) } }
+    .None
+}
+
+/// What the base of an open file should be, if it is not already that.
+priv enum BaseChange {
+    Same
+    Clear
+    Text(str)
+}
+
+/// Whether `base`, with plain line feeds, equals `raw` with CRLF taken as LF.
+priv fn plain_matches(base: view str, raw: view str) -> bool {
+    if base.len == raw.len { return base == raw && !raw.contains("\r\n") }
+    if base.len > raw.len { return false }
+    let a: [u8] = base
+    let b: [u8] = raw
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < b.len {
+        if b[j] == '\r' && j + 1 < b.len && b[j + 1] == '\n' {
+            if i >= a.len || a[i] != '\n' { return false }
+            j += 2
+        } else {
+            if i >= a.len || a[i] != b[j] { return false }
+            j += 1
+        }
+        i += 1
+    }
+    i == a.len
+}
+
+/// `raw` with CRLF taken as LF, copied once.
+priv fn plain_copy(raw: view str) -> str {
+    let dst = std.text.Builder.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let j = std.text.find_byte_in(raw, i, raw.len, '\r')
+        dst.push_str(raw[i..j])
+        if j == raw.len { break }
+        i = j + 1
+        if i >= raw.len || std.text.byte(raw, i) != '\n' { dst.push_str("\r") }
+    }
+    dst.finish()
+}
+
+/// What the open file at `path` should be compared with if that is not `kept`.
+priv fn Window.base_of(s: Window, path: str, kept: Option<str>) -> BaseChange {
+    let raw: Option<view str> = if s.snapshot.changes.find_index({ c => !c.staged && c.path == path }) is .Some(i) {
+        if s.snapshot.changes[i].status is .Modified | .Renamed && !s.snapshot.changes[i].binary {
+            .Some(s.snapshot.changes[i].old[..])
+        } else { .None }
+    } else if s.edits.git && s.lists(path) {
+        s.edits.disk(path)
+    } else { .None }
+    let same = match kept {
+        .Some(text) => raw is .Some(source) && plain_matches(text, source),
+        .None => raw is .None,
+    }
+    if same { return BaseChange.Same }
+    match raw {
+        .Some(source) => BaseChange.Text(plain_copy(source)),
+        .None => BaseChange.Clear,
+    }
+}
+
+priv fn Since.apply(mut s: Since, move change: BaseChange) {
+    match move change {
+        .Same => {}
+        .Clear => s.set(.None)
+        .Text(base) => s.set(.Some(move base))
+    }
+}
+
+/// Notes what the open files are to be compared with.
+pub fn Window.compare_open(mut s: Window) {
+    for i in 0..s.pane.open.len() {
+        let next = s.base_of(s.pane.open[i].path, s.pane.open[i].since.base)
+        s.pane.open[i].since.apply(move next)
+    }
+    for p in 0..s.beside.len() {
+        for i in 0..s.beside[p].open.len() {
+            let next = s.base_of(s.beside[p].open[i].path, s.beside[p].open[i].since.base)
+            s.beside[p].open[i].since.apply(move next)
+        }
+    }
+}
+
+/// Shows what was there before the block marked at `line` of the open file, or no longer.
+pub fn Window.press_mark(mut s: Window, line: u64) {
+    let .Some(b) = s.pane.current() else { return }
+    let .Some(block) = b.block_at(line) else { return }
+    let (at, _) = marked(block)
+    s.peek = if s.peek is .Some(p) && p.path == b.path && p.line == at { .None } else { .Some(Peek { path: b.path.clone(), line: at }) }
+}
+
+/// Goes to the next or previous change in the open file, and shows what was there.
+pub fn Window.step_change(mut s: Window, forward: bool, mut tx: Tx) needs { Machine } {
+    if s.in_diff() { s.step_in_changes(forward, mut tx); return }
+    let i = s.pane.active
+    if s.step_conflict(forward) { return }
+    if i >= s.pane.open.len() || !(s.pane.open[i].shown is .Source) { return }
+    s.pane.open[i].compare()
+    let starts = [marked(k).0 for k in s.pane.open[i].since.blocks]
+    if starts.is_empty() { return }
+    let caret = s.pane.open[i].edit.text.line_of(s.pane.open[i].edit.caret().focus)
+    let line = if forward { starts[0] } else { starts[starts.len() - 1] }
+    if forward {
+        for at in starts { if at > caret { line = at; break } }
+    } else {
+        for at in starts { if at < caret { line = at } else { break } }
+        if starts[0] >= caret { line = starts[starts.len() - 1] }
+    }
+    let at = s.pane.open[i].edit.text.line_start(line)
+    s.pane.open[i].edit.set_caret(at)
+    s.pane.open[i].reveal_range(at, at)
+    s.peek = .Some(Peek { path: s.pane.open[i].path.clone(), line })
+    s.mark()
+}
+
+/// Puts back what was there before the block marked at `line`, which can be undone.
+pub fn Window.revert_block(mut s: Window, mut tx: Tx) needs { Machine } {
+    let .Some(p) = std.mem.take(mut s.peek) else { return }
+    let i = s.pane.active
+    if i >= s.pane.open.len() || s.pane.open[i].locked is .Some(_) || s.pane.open[i].path != p.path { return }
+    s.pane.open[i].compare()
+    let .Some(k) = s.pane.open[i].block_at(p.line) else { return }
+    let .Some(c) = p.card else { return }
+    if c.owner != s.pane.open[i].id || c.basis != s.pane.open[i].since.basis || c.block != k { return }
+    let .Some(base) = s.pane.open[i].since.base.clone() else { return }
+    let new = diffs.swap(s.pane.open[i].edit.text.all(), k.new, k.new_to, base, k.old, k.old_to)
+    let (from, to, a, b) = s.pane.open[i].edit.text.difference(new)
+    s.pane.open[i].edit.select(from, to)
+    s.pane.open[i].edit.insert(new[a..b])
+    s.typed(mut tx)
+    s.focus_editor(mut tx)
+}
+
+pub fn Window.close_peek(mut s: Window) { s.peek = .None }
+
+pub fn Window.on_peek(mut s: Window, e: widgets.ListEvent) {
+    let .Some(p) = std.mem.take(mut s.peek) else { return }
+    if p.card is .Some(_) {
+        let .Some(c) = std.mem.take(mut p.card) else { return }
+        let _ = c.list.handle(e)
+        p.card = .Some(c)
+    }
+    s.peek = .Some(p)
+}
+
+priv fn before_of(b: Buffer, k: diffs.Block) -> Before {
+    let (old, new) = (k.old_to - k.old, k.new_to - k.new)
+    let title = if old == 0 && new == 1 { "Added line" } else if old == 0 { "$new added lines" } else if new > 0 { "Before" } else if old == 1 { "Deleted line" } else { "$old deleted lines" }
+    let was = editor.Text.new(b.since.base ?? "")
+    let lines: Vec<str> = [was.line(i.to_u64()).to_owned() for i in k.old..k.old_to]
+    let tints: Vec<Vec<kit.Tint>> = []
+    let lang = highlights.Lang.of_file(b.path, b.edit.text.stretch(0).to_owned()) ?? highlights.PLAIN
+    if lang != highlights.PLAIN {
+        let known = highlights.Session.new(lang, std.text.join(lines, "\n"))
+        let _ = known.step(lines.len(), std.u64.MAX, std.u64.MAX)
+        let spans: Vec<highlights.Span> = []
+        for i in 0..lines.len() {
+            spans.clear()
+            if i < known.lines() { let _ = known.spans(i, mut spans) }
+            tints.push([kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans])
+        }
+    }
+    let n = lines.len()
+    Before { owner: b.id, basis: b.since.basis, block: k, title, old: lines, tints, list: widgets.List { len: n, pad: 6.0 } }
+}
+
+/// Keep the whole width across a resize. Joined writing can gain or
+/// lose columns when the window supplies its font measurements.
+priv fn Before.measure(mut c: Before, mut grid: editor.Grid, settled: bool) {
+    c.measured = .Some((grid.code, grid.ruler.generation()))
+    let columns: f32 = 0.0
+    c.settling = false
+    for line in c.old {
+        let plain = std.text.is_ascii(line)
+        if !plain && !settled { c.settling = true }
+        let wide = if plain && !line.contains("\t") { line.len.to_f32() } else { grid.measure_columns(line) }
+        columns = std.num.max(columns, wide)
+    }
+    c.width = columns * grid.code.char_w + 24.0
+}
+
+fn Window.settle_peek(mut s: Window) {
+    if !(s.peek is .Some(p) && p.card is .Some(c) && c.settling) { return }
+    let i = s.pane.active
+    if i >= s.pane.open.len() { return }
+    let .Some(p) = std.mem.take(mut s.peek) else { return }
+    if std.mem.take(mut p.card) is .Some(c) {
+        if c.owner == s.pane.open[i].id {
+            c.measure(mut s.pane.open[i].view.grid, true)
+            let (w, h) = (c.list.scroll.w, c.list.scroll.h)
+            let full = c.list.full_h()
+            c.list.scroll.fit(w, h, c.width, full)
+        }
+        p.card = .Some(c)
+    }
+    s.peek = .Some(p)
+}
+
+/// Brings the card in line with the text, `h` high and `w` wide.
+pub fn Window.fit_peek(mut s: Window, w: f32, h: f32) {
+    let .Some(p) = std.mem.take(mut s.peek) else { return }
+    let card: Option<Before> = .None
+    if s.pane.current() is .Some(b) && b.path == p.path && b.shown is .Source && b.block_at(p.line) is .Some(k) && marked(k).0 == p.line {
+        let had = std.mem.take(mut p.card)
+        let same = had is .Some(c) && c.owner == b.id && c.basis == b.since.basis && c.block == k
+        let c: Option<Before> = if same { had } else { .Some(before_of(b, k)) }
+        if c is .Some(_) {
+            let .Some(c) = c else { return }
+            c.list.row_h = s.code.line_h
+            let shown = std.num.min(c.old.len(), MOST_OLD).to_f32() * s.code.line_h + 12.0
+            // Give up the margins before truncating the title. Keep both controls in the pane.
+            let inset = std.num.clamp(w - 220.0, 0.0, 88.0)
+            c.left = (inset * (64.0 / 88.0)).round()
+            let note = if b.locked is .Some(_) { NOTE_H } else { 0.0 }
+            let room = std.num.max(h - note - CARD_BAR - 12.0, 0.0)
+            let below = (marked(k).1 + 1).to_f32() * s.code.line_h - b.view.scroll.y
+            let key = (b.view.grid.code, b.view.grid.ruler.generation())
+            if c.measured != .Some(key) {
+                let i = s.pane.active
+                c.measure(mut s.pane.open[i].view.grid, false)
+            }
+            let full = c.list.full_h()
+            c.list.scroll.fit(std.num.clamp(w - inset, 0.0, 820.0), if c.old.is_empty() { 0.0 } else { std.num.min(shown, room) }, c.width, full)
+            // Below the block if there is room for it, or else at the bottom.
+            c.top = std.num.max(std.num.min(below, h - note - CARD_BAR - c.list.scroll.h - 12.0), 0.0) + 4.0 + note
+            card = .Some(c)
+        }
+    }
+    p.card = card
+    s.peek = .Some(p)
+}
+
+/// What was there before the block that was pressed, right below it.
+pub fn Window.draw_peek(s: Window, b: Buffer, mut v: ui.View<What>) {
+    let .Some(p) = s.peek else { return }
+    if p.path != b.path { return }
+    let .Some(c) = p.card else { return }
+    let w = c.list.scroll.w
+    let cover = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: c.left, right: 0.0, top: c.top, bottom: 0.0 } })
+    v.col("peek", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(kit.rgb(kit.PANEL)), radius: 8.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), clip_children: true })
+        v.col("card", ui.Box { w: .Fixed(w), h: .Fixed(CARD_BAR + c.list.scroll.h), style: look }) { mut v =>
+            let gap = if w < 220.0 { 4.0f32 } else { 8.0 }
+            let left = if w < 220.0 { 6.0f32 } else { 12.0 }
+            let revert = if b.locked is .None { 24.0 + v.measure_text("Revert", kit.strong(13.0)) + gap } else { 0.0 }
+            let room = w - left - 6.0 - 2.0 * gap - 24.0 - revert
+            let title = bar_label(mut v, c.title, room, kit.face(13.0))
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(CARD_BAR), gap, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left, right: 6.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                v.describe_label(c.title)
+                words(mut v, "title", title, kit.MUTED, kit.face(13.0))
+                v.space()
+                if b.locked is .None { widgets.button(mut v, "revert", "Revert", .Neutral, .Press { what: .Revert }) }
+                widgets.icon_button(mut v, "close", .Close, "Close", widgets.Face { size: 24.0 }, .Press { what: .ClosePeek })
+            }
+            if !c.old.is_empty() {
+                v.scope("old", |move e: widgets.ListEvent| -> What { .List { on: .Peek, e } }, |mut v| {
+                    c.list.draw_roles(mut v, "rows", "What was there before", { i => if i < c.old.len() { widgets.RowMeta { label: spoken_row(c.old[i]), actionable: false } } else { widgets.RowMeta { actionable: false } } }) { mut v, i, y =>
+                        let g: view editor.Grid = b.view.grid
+                        kit.fill(mut v, 0.0, y - 6.0, w, s.code.line_h + 12.0, kit.mix(kit.DELETED, 0.12, kit.PANEL))
+                        let x = 12.0 - c.list.scroll.x
+                        let left = std.num.max(-x / g.code.char_w, 0.0)
+                        let right = (w - x) / g.code.char_w
+                        let colors: [kit.Tint] = if i < c.tints.len() { c.tints[i].view_of() } else { [] }
+                        g.paint(mut v, c.old[i], x, y, left, right, colors, editor.Shift.none()) { kind, _at => (kind.color(), std.u64.MAX) }
+                    }
+                })
+            }
+        }
+        shut(mut v)
+    }
+}

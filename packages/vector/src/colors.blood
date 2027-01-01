@@ -1,0 +1,226 @@
+/// Colours as CSS writes them, kept as `0xRRGGBBAA` with straight alpha.
+namespace vector
+
+/// What fills a shape or its outline.
+@derive(Copy, Eq)
+enum Paint {
+    None
+    Color(u32)
+    /// The gradient or pattern with the name `id`. Without it, the colour `or` or nothing at all.
+    Link { id: Span, or: Option<u32> }
+}
+
+/// Reads a `fill` or `stroke`. `current` is what `currentColor` stands for.
+fn paint_of(d: Doc, value: Span, current: u32) -> Option<Paint> {
+    let s = d.of(value)
+    if std.text.eq_ignore_ascii_case(std.text.trim_view(s), "none") { return .Some(.None) }
+    if link_of(d, value) is .Some(link) {
+        return .Some(.Link { id: link.id, or: color_of(d.of(link.rest), current) })
+    }
+    match color_of(s, current) { .Some(c) => .Some(.Color(c)), .None => .None }
+}
+
+/// A `url(#id)` and what stands behind it.
+@derive(Copy)
+struct Link { id: Span, rest: Span }
+
+/// The reference that a value starts with. Only names within the file count.
+fn link_of(d: Doc, value: Span) -> Option<Link> {
+    let s = d.of(value)
+    let b: [u8] = s
+    let from = skip_space(b, 0)
+    if from + 4 > b.len || !std.text.eq_ignore_ascii_case(s[from..from + 4], "url(") { return .None }
+    let end = std.bytes.find_byte(b, from, b.len, 41)
+    if end >= b.len { return .None }
+    let inside = trimmed(b, from + 4, end)
+    let (at, to) = (inside.from.to_u64(), inside.to.to_u64())
+    if to >= at + 2 && (b[at] == 34 || b[at] == 39) && b[to - 1] == b[at] { inside = trimmed(b, at + 1, to - 1) }
+    if inside.is_empty() || b[inside.from.to_u64()] != 35 || inside.from + 1 >= inside.to { return .None }
+    let id = Span { from: value.from + inside.from + 1, to: value.from + inside.to }
+    .Some(Link { id, rest: Span { from: value.from + end.to_u32() + 1, to: value.to } })
+}
+
+/// The part of `from..to` without white space around it.
+fn trimmed(b: [u8], from: u64, to: u64) -> Span {
+    let (i, j) = (from, to)
+    while i < j && is_space(b[i]) { i += 1 }
+    while j > i && is_space(b[j - 1]) { j -= 1 }
+    span(i, j)
+}
+
+/// Longer ones are no colours.
+priv const LONGEST: u64 = 128
+
+fn color_of(s: str, current: u32) -> Option<u32> { trimmed_color(std.text.trim_view(s), current) }
+
+priv fn trimmed_color(t: str, current: u32) -> Option<u32> {
+    if t.len == 0 || t.len > LONGEST { return .None }
+    let b: [u8] = t
+    if b[0] == 35 { return hex_color(b[1..b.len]) }
+    let low = std.text.ascii_lower_str(t)
+    if low == "currentcolor" { return .Some(current) }
+    let open = std.bytes.find_byte(low, 0, low.len, 40)
+    if open >= low.len { return named_color(low) }
+    if !low.ends_with(")") { return .None }
+    let inside = low[open + 1..low.len - 1]
+    match low[0..open] {
+        "rgb" | "rgba" => rgb_color(inside)
+        "hsl" | "hsla" => hsl_color(inside)
+        "color" => space_color(inside)
+        _ => .None
+    }
+}
+
+fn pack(r: u8, g: u8, b: u8, a: u8) -> u32 { (r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32() }
+
+priv fn hex_color(digits: [u8]) -> Option<u32> {
+    let v: u32 = 0
+    for c in digits { if digit_of(c) > 15 { return .None } }
+    if digits.len == 3 || digits.len == 4 {
+        for c in digits { v = (v << 8) | (digit_of(c).to_u32() * 17) }
+        return .Some(if digits.len == 3 { (v << 8) | 255 } else { v })
+    }
+    if digits.len != 6 && digits.len != 8 { return .None }
+    for c in digits { v = (v << 4) | digit_of(c).to_u32() }
+    .Some(if digits.len == 6 { (v << 8) | 255 } else { v })
+}
+
+/// The parts of a colour between brackets, and its alpha.
+priv struct Parts { words: Vec<str>, alpha: u8 }
+
+/// Splits `1, 2, 3, 0.5` as well as `1 2 3 / 50%`.
+priv fn parts_of(s: str) -> Option<Parts> {
+    let slash = s.find_sub_in(0, s.len, "/") ?? s.len
+    let words: Vec<str> = []
+    let commas = s[0..slash].contains(",")
+    let from: u64 = 0
+    while from < slash {
+        // Between commas there may be more white space, or nothing.
+        let end = if commas { std.bytes.find_byte(s, from, slash, 44) } else { word_end(s, from, slash) }
+        let w = trimmed(s, from, end)
+        if commas || !w.is_empty() { words.push(cut_of(s, w).to_owned()) }
+        from = end + 1
+    }
+    let alpha: u8 = 255
+    if slash < s.len || words.len() == 4 {
+        let written = if slash < s.len { part_of(s[slash + 1..s.len], 1.0) } else { part_of(words[3], 1.0) }
+        let .Some(a) = written else { return .None }
+        alpha = byte_of(a)
+    }
+    if words.len() < 3 || words.len() > 4 { return .None }
+    .Some(Parts { words, alpha })
+}
+
+priv fn word_end(b: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && !is_space(b[i]) { i += 1 }
+    i
+}
+
+/// A number whose whole is `whole`, or a percentage, as a part of 1.
+priv fn part_of(s: str, whole: f64) -> Option<f64> {
+    let t = std.text.trim_view(s)
+    if t == "none" { return .Some(0.0) }
+    let percent = t.ends_with("%")
+    let .Some(v) = plain_number(t[0..if percent { t.len - 1 } else { t.len }]) else { return .None }
+    .Some(if percent { v / 100.0 } else { v / whole })
+}
+
+priv fn plain_number(s: str) -> Option<f64> {
+    let t = std.text.trim_view(s)
+    for c in bytes(t) { if !(std.text.is_ascii_digit(c) || c == 43 || c == 45 || c == 46 || c == 101) { return .None } }
+    let v = std.num.parse_f64(t) catch { _ => return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+priv fn bytes(s: str) -> [u8] { s }
+
+/// A part of 1 as a byte.
+fn byte_of(v: f64) -> u8 { (v.max(0.0).min(1.0) * 255.0).round().to_u8() }
+
+priv fn rgb_color(s: str) -> Option<u32> {
+    let .Some(p) = parts_of(s) else { return .None }
+    let .Some(r) = part_of(p.words[0], 255.0) else { return .None }
+    let .Some(g) = part_of(p.words[1], 255.0) else { return .None }
+    let .Some(b) = part_of(p.words[2], 255.0) else { return .None }
+    .Some(pack(byte_of(r), byte_of(g), byte_of(b), p.alpha))
+}
+
+/// A direction in degrees, from 0 up to 360.
+priv fn turn_of(s: str) -> Option<f64> {
+    if s == "none" { return .Some(0.0) }
+    let (n, by): (view str, f64) = if s.ends_with("deg") {
+        (s[0..s.len - 3], 1.0)
+    } else if s.ends_with("grad") {
+        (s[0..s.len - 4], 0.9)
+    } else if s.ends_with("rad") {
+        (s[0..s.len - 3], 180.0 / std.f64.PI)
+    } else if s.ends_with("turn") {
+        (s[0..s.len - 4], 360.0)
+    } else {
+        (s[0..s.len], 1.0)
+    }
+    match plain_number(n) { .Some(v) => .Some(std.f64.rem_euclid(v * by, 360.0)), .None => .None }
+}
+
+priv fn hsl_color(s: str) -> Option<u32> {
+    let .Some(p) = parts_of(s) else { return .None }
+    let .Some(h) = turn_of(p.words[0]) else { return .None }
+    let .Some(sat) = part_of(p.words[1], 100.0) else { return .None }
+    let .Some(light) = part_of(p.words[2], 100.0) else { return .None }
+    let l = light.max(0.0).min(1.0)
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * sat.max(0.0).min(1.0)
+    let sixth = h / 60.0
+    let x = c * (1.0 - (std.f64.rem_euclid(sixth, 2.0) - 1.0).abs())
+    let m = l - c * 0.5
+    let (r, g, b): (f64, f64, f64) = match sixth.to_u32() {
+        0 => (c, x, 0.0)
+        1 => (x, c, 0.0)
+        2 => (0.0, c, x)
+        3 => (0.0, x, c)
+        4 => (x, 0.0, c)
+        _ => (c, 0.0, x)
+    }
+    .Some(pack(byte_of(r + m), byte_of(g + m), byte_of(b + m), p.alpha))
+}
+
+/// `srgb` and `display-p3`. Of the wider space only what sRGB has can be shown.
+priv fn space_color(s: str) -> Option<u32> {
+    let t = std.text.trim_view(s)
+    let space = t.find_sub_in(0, t.len, " ") ?? t.len
+    let wide = t[0..space] == "display-p3"
+    if !wide && t[0..space] != "srgb" { return .None }
+    let rest = t[space..t.len]
+    if rest.contains(",") { return .None }
+    let .Some(p) = parts_of(rest) else { return .None }
+    // Four words would be an alpha without its stroke.
+    if p.words.len() != 3 { return .None }
+    let .Some(r) = part_of(p.words[0], 1.0) else { return .None }
+    let .Some(g) = part_of(p.words[1], 1.0) else { return .None }
+    let .Some(b) = part_of(p.words[2], 1.0) else { return .None }
+    if !wide { return .Some(pack(byte_of(r), byte_of(g), byte_of(b), p.alpha)) }
+    let (lr, lg, lb) = (to_linear(r), to_linear(g), to_linear(b))
+    let red = lr + 0.2249401762805596 * (lr - lg)
+    let green = lg + 0.0420569547096881 * (lg - lr)
+    let blue = lb + 0.0196375545903344 * (lb - lr) + 0.0786360455506318 * (lb - lg)
+    .Some(pack(byte_of(from_linear(red)), byte_of(from_linear(green)), byte_of(from_linear(blue)), p.alpha))
+}
+
+fn to_linear(c: f64) -> f64 {
+    let v = c.abs().min(1e6)
+    let l = if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+    if c < 0.0 { -l } else { l }
+}
+
+fn from_linear(c: f64) -> f64 {
+    let v = c.max(0.0).min(1.0)
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+/// An opacity: a number or a percentage, kept between 0 and 1.
+fn opacity_of(s: str) -> Option<f32> {
+    let t = std.text.trim_view(s)
+    let percent = t.ends_with("%")
+    let .Some(v) = whole_number(t[0..if percent { t.len - 1 } else { t.len }]) else { return .None }
+    .Some((if percent { v / 100.0 } else { v }).max(0.0).min(1.0))
+}

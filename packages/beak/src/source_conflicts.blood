@@ -1,0 +1,62 @@
+/// What Git is in the middle of. The count is computed once per snapshot.
+namespace beak
+
+priv const BANNER_H: f32 = 84.0
+
+fn conflict_count(changes: [repo.Change]) -> u64 {
+    let n: u64 = 0
+    for c in changes { if c.status is .Conflicted { n += 1 } }
+    n
+}
+
+priv fn conflict_status(n: u64) -> str {
+    match n {
+        0 => "All conflicts are resolved."
+        1 => "1 file has conflicts."
+        _ => "$n files have conflicts."
+    }
+}
+
+fn operation_label(doing: repo.Doing, count: u64) -> str {
+    "${doing.name()} in progress. ${conflict_status(count)}"
+}
+
+fn Window.banner_h(s: Window) -> f32 { if s.snapshot.doing is .Some(_) { BANNER_H + 6.0 } else { 0.0 } }
+
+fn Window.banner(s: Window, mut v: ui.View<What>) {
+    let .Some(doing) = s.snapshot.doing else { return }
+    let count = s.source.conflicts
+    let name = doing.name()
+    let style = v.style(ui.Style {
+        radius: 6.0, border_w: 1.0, border: .Some(kit.rgb(kit.SEPARATOR)), clip_children: true
+        pad: ui.Insets { left: 2.0, right: 8.0, top: 8.0, bottom: 8.0 }
+    })
+    let inset = v.style(ui.Style { pad: ui.Insets { left: 6.0 } })
+    v.col("doing", ui.Box { w: .Fill, h: .Fixed(BANNER_H), gap: 4.0, style }) { mut v =>
+        v.describe_label(operation_label(doing, count))
+        v.describe_live_polite()
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, style: inset }) { mut v =>
+            words(mut v, "name", "$name in progress", kit.TEXT, kit.strong(13.0))
+        }
+        v.row("status", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, style: inset }) { mut v =>
+            words(mut v, "left", conflict_status(count), kit.MUTED, kit.face(13.0))
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 4.0, align: .Center }) { mut v =>
+            if count == 0 {
+                widgets.link(mut v, "continue", "Continue $name", 13.0, kit.TEXT, kit.SEPARATOR, .Press { what: .Source { what: .Continue } })
+            }
+            widgets.link(mut v, "abort", "Abort $name", 13.0, kit.TEXT, kit.SEPARATOR, .Press { what: .Source { what: .Abort } })
+        }
+    }
+    v.rect("below", ui.Box { w: .Fill, h: .Fixed(6.0) })
+}
+
+fn Window.conclude(mut s: Window, abort: bool, mut tx: Tx) needs { Machine } {
+    let .Some(doing) = s.snapshot.doing else { return }
+    if abort {
+        s.edits.ask = .Some(.Abort { doing, expected: s.snapshot.stamps() })
+    } else if s.source.conflicts == 0 {
+        let unsaved = s.edits.unsaved()
+        s.leave(unsaved, .Run { op: .GoOn { doing } }, mut tx)
+    }
+}

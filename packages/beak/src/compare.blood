@@ -1,0 +1,97 @@
+/// Compare the working tree with its common ancestor with another branch.
+namespace beak
+
+fn Window.compare_with(mut s: Window, base: repo.Branch, mut tx: Tx, move see: See = .All) {
+    s.compare_wish = .Some(see)
+    s.compared_with = .Some(base.clone())
+    s.compare_again(mut tx)
+}
+
+fn Window.compare_again(s: Window, mut tx: Tx) {
+    if s.compared_with is .Some(base) {
+        tx.wish(.Ask { question: .Compare { root: s.edits.root.clone(), base: base.clone() } })
+    }
+}
+
+/// Failed refreshes invalidate the comparison. A failed request for a
+/// different base leaves the previous one in place.
+fn Window.compare_failed(mut s: Window, why: str, mut tx: Tx) {
+    if s.compared_with is .None { return }
+    if s.compare_wish is .None { s.close_comparison(mut tx) } else {
+        s.compare_wish = .None
+        s.compared_with = match s.comparison { .Some(c) => c.against.clone(), .None => .None }
+    }
+    s.notice("Can’t compare", why)
+}
+
+fn Window.take_comparison(mut s: Window, base: repo.Branch, move found: repo.Compared, move diffs: Vec<Diff>, mut tx: Tx) needs { Machine } {
+    if !(s.compared_with is .Some(b) && b.label() == base.label()) { return }
+    let id = compared_id(base)
+    if !(s.comparison is .Some(c) && same_comparison(c, found, base)) {
+        if s.comparison is .Some(old) && old.about.id != id { s.close_compared_tabs() }
+        s.comparison = .Some(to_shown(move found, move diffs, base))
+        if s.changes.of is .Some(shown) && shown == id { s.fill_diff() }
+    }
+    if std.mem.take(mut s.compare_wish) is .Some(see) { s.see_commit(id, move see, mut tx, true) }
+}
+
+priv fn Window.close_compared_tabs(mut s: Window) {
+    let .Some(c) = s.comparison else { return }
+    let paths: Vec<str> = []
+    for b in s.pane.open { if b.diff is .Some(t) && t.commit == .Some(c.about.id.clone()) { paths.push(b.path.clone()) } }
+    for p in s.beside {
+        for b in p.open { if b.diff is .Some(t) && t.commit == .Some(c.about.id.clone()) { paths.push(b.path.clone()) } }
+    }
+    if !paths.is_empty() { s.drop_tabs(paths) }
+    s.source.compared.to_top()
+}
+
+fn Window.close_comparison(mut s: Window, mut tx: Tx) {
+    tx.wish(.StopCompare)
+    s.compare_wish = .None
+    s.compared_with = .None
+    s.close_compared_tabs()
+    s.comparison = .None
+}
+
+fn Window.on_compared(mut s: Window, e: widgets.ListEvent, mut tx: Tx) needs { Machine } {
+    let .Some(p) = s.source.compared.handle(e) else { return }
+    let .Some(i) = p.row else { return }
+    let .Some(shown) = s.comparison else { return }
+    if p.right || i >= shown.changes.len() { return }
+    let side = Side { path: shown.changes[i].path.clone(), staged: shown.changes[i].staged }
+    let tab = DiffTab.of(.Some(shown.about.id.clone()), side)
+    s.show_diff(move tab, p.clicks >= 2, mut tx)
+}
+
+fn Window.fit_compared(mut s: Window, w: f32, room: f32) -> f32 {
+    let n: u64 = match s.comparison { .Some(c) => c.changes.len(), .None => 0 }
+    s.source.compared.len = n
+    let h = std.num.min(std.num.min(n, 10).to_f32() * 24.0, std.num.max(0.0, room - 33.0))
+    s.source.compared.fit(w, h)
+    if s.comparison is .Some(_) { 33.0 + h } else { 0.0 }
+}
+
+fn Window.draw_comparison(s: Window, mut v: ui.View<What>, w: f32) {
+    let .Some(c) = s.comparison else { return }
+    let count = c.changes.len()
+    let seen = s.reviewed.count(c.changes)
+    let how_many = if seen == 0 { "$count" } else { "$seen of $count" }
+    v.col("compared", ui.Box { w: .Fill, h: .Fixed(s.source.compared.scroll.h + 33.0) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(kit.rgb(kit.SEPARATOR)) }) })
+        let style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 5.0, align: .Center, style }) { mut v =>
+            let room = w - 61.0 - v.measure_text(how_many, kit.face(11.0)) - if count > 0 { 29.0 } else { 0.0 }
+            words(mut v, "name", kit.cut(mut v, c.about.subject, room, kit.face(13.0)), kit.TEXT, kit.face(13.0))
+            v.space()
+            words(mut v, "count", how_many, kit.MUTED, kit.face(11.0))
+            if count > 0 { widgets.icon_button(mut v, "all", .All, "Show all on one page", widgets.Face {}, .Press { what: .Source { what: .WholeComparison } }) }
+            widgets.icon_button(mut v, "close", .Close, "Stop comparing", widgets.Face {}, .Press { what: .Source { what: .StopComparison } })
+        }
+        let list = s.source.compared
+        let name = spoken_row(c.about.subject)
+        v.scope("rows", |move e: widgets.ListEvent| -> What { .List { on: .Compared, e } }, |mut v| {
+            list.draw_roles(mut v, "files", name, { i => if i < c.changes.len() { history_file_meta(s, c, c.changes[i]) } else { widgets.RowMeta {} } }) { mut v, i, y => s.past_file(mut v, c, i, list, i, 4.0, y) }
+        })
+    }
+}

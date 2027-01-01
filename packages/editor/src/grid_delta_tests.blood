@@ -1,0 +1,126 @@
+namespace editor.tests
+
+/// All the stretches and places of a line agree with those of another grid.
+priv fn assert_same_grid(a: editor.Grid, b: editor.Grid, s: str) {
+    let i: u64 = 0
+    while i < s.len {
+        let ta = a.stretch(s, i, 0.0)
+        let tb = b.stretch(s, i, 0.0)
+        assert ta.from == tb.from && ta.to == tb.to && ta.cells == tb.cells
+        assert (ta.col - tb.col).abs() < 0.001 && (ta.wide - tb.wide).abs() < 0.001
+        let ca = a.column(s, i)
+        let cb = b.column(s, i)
+        assert (ca - cb).abs() < 0.001
+        assert a.at_column(s, ca) == b.at_column(s, ca)
+        i = ta.to
+    }
+    let end = a.column(s, s.len)
+    assert (end - b.column(s, s.len)).abs() < 0.001
+    assert a.at_column(s, end) == b.at_column(s, end)
+    let start = a.column(s, 0)
+    let most = std.num.max(end, start)
+    for k in 0..19u64 {
+        let col = if most > 0.0 { most * k.to_f32() / 18.0 } else { 0.0 }
+        assert a.at_column(s, col) == b.at_column(s, col)
+    }
+}
+
+test "long plain lines keep their columns and tab stops" {
+    let g = editor.Grid {}
+    let s = "${std.text.repeat("a", 2000)}\t${std.text.repeat("b", 1200)}漢字\tc"
+    assert g.column(s, 0) == 0.0 && g.column(s, 511) == 511.0 && g.column(s, 512) == 512.0
+    assert g.column(s, 2000) == 2000.0 && g.column(s, 2001) == 2004.0
+    assert g.column(s, 3201) == 3204.0 && g.column(s, 3204) == 3206.0
+    assert g.column(s, 3207) == 3208.0 && g.column(s, 3208) == 3212.0
+    assert g.column(s, s.len) == 3213.0
+    assert g.at_column(s, 2001.0) == 2000 && g.at_column(s, 2002.0) == 2001
+    assert g.at_column(s, 3204.2) == 3201 && g.at_column(s, 3206.0) == 3204
+    for at in [0u64, 1u64, 511u64, 512u64, 513u64, 1024u64, 1999u64, 2000u64, 2001u64, 3201u64, 3204u64, 3207u64] {
+        assert g.at_column(s, g.column(s, at)) == at
+    }
+}
+
+test "a grid used on many lines and edits matches a fresh one" {
+    let g = editor.Grid {}
+    let lines = [
+        "plain\tline",
+        "漢字かな x\tz",
+        "שלום עולם x",
+        "नमस्ते दुनिया 123",
+        "abc שלום cd",
+        "e\u{301}e\u{301} x\t漢字",
+        "${std.text.repeat("a", 600)}\tend"
+    ]
+    for s in lines {
+        for _ in 0..3u64 {
+            g.measure(s)
+            let _ = g.column(s, s.len)
+            let _ = g.at_column(s, 7.0)
+        }
+    }
+    let fresh = editor.Grid {}
+    for s in lines { assert_same_grid(g, fresh, s) }
+}
+
+test "left-to-right and right-to-left joined writing match a fresh grid" {
+    let g = editor.Grid {}
+    let lines = ["שלום", "abc שלום cd", "مرحبا 123 עולם", "नमस्ते दुनिया 12", "a\tשלום\tb", std.text.repeat("שלום ", 40)]
+    let fresh = editor.Grid {}
+    for s in lines {
+        g.measure(s)
+        let _ = g.column(s, s.len)
+        let _ = g.at_column(s, 3.0)
+        assert_same_grid(g, fresh, s)
+    }
+    let rtl = "שלום"
+    let wide = g.column(rtl, 0)
+    assert wide > 2.0 && g.column(rtl, rtl.len) == 0.0
+    let long = std.text.repeat("שלום ", 40)
+    let i: u64 = 0
+    loop {
+        if i > 0 { assert g.at_column(long, g.column(long, i)) == i }
+        if i >= long.len { break }
+        i = std.text.next_grapheme(long, i)
+    }
+}
+
+test "glyph widths are measured and cleared with the window" {
+    provide { ui.WindowHost } {
+        let r = desk("x", 300.0, 120.0)
+        let host = r.s.c.grid.ruler.host()
+        let font = r.s.c.grid.code.font()
+        let g = editor.Grid { code: r.s.c.grid.code }
+        g.ruler.follow(host)
+        let text = "a\tשלום 123"
+        g.measure(text)
+        assert g.ruler.settle()
+        let actual = g.ruler.known("שלום", font)
+        let stretch = g.stretch(text, 2, 4.0)
+        assert stretch.cells is .Joined(rtl) && rtl
+        let expected = std.num.max((actual / g.code.char_w - 0.01).ceil(), 1.0)
+        assert (stretch.wide - expected).abs() < 0.001
+        assert g.column(text, 0) == 0.0 && g.column(text, 1) == 1.0
+        assert g.column(text, 2) == 4.0 + stretch.wide
+        let fresh = editor.Grid { code: r.s.c.grid.code }
+        fresh.ruler.follow(host)
+        fresh.measure(text)
+        assert fresh.ruler.settle()
+        assert_same_grid(g, fresh, text)
+        // Following a window clears what it knew; measuring again restores the same widths.
+        g.ruler.follow(host)
+        g.measure(text)
+        assert g.ruler.settle()
+        assert_same_grid(g, fresh, text)
+        r.close()
+    }
+}
+
+test "the end of a plain run never separates a base from a combining mark" {
+    let g = editor.Grid {}
+    for n in [511u64, 512, 513, 1024] {
+        let s = "${std.text.repeat("x", n)}\u{301}y"
+        assert g.column(s, n + 2) == n.to_f32()
+        assert g.at_column(s, (n - 1).to_f32()) == n - 1
+        assert g.at_column(s, n.to_f32()) == n + 2
+    }
+}

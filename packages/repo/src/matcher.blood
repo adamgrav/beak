@@ -1,0 +1,99 @@
+namespace repo
+
+/// What to look for, and how strictly.
+@derive(Eq, Show)
+pub struct Query {
+    pub text: str = "",
+    pub case: bool = false,
+    pub word: bool = false,
+    pub regex: bool = false,
+}
+
+/// Bytes from `start` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Matcher {
+    /// Says where the next match starts, and for plain text also where it ends.
+    engine: regex.Matcher,
+    /// Set for an expression: says where a match ends and what its groups hold, preferring the
+    /// alternative written first, where the engine would take the longest.
+    groups: Option<regex.Pike>,
+    /// The names of the groups, from the first: empty for one that has none.
+    names: Vec<str>,
+}
+
+/// What it takes to go through one text after another without starting over each time.
+pub struct Scratch {
+    engine: regex.Scratch,
+    /// One for an expression, none for plain text.
+    groups: Vec<regex.PikeWork>,
+}
+
+/// Fails with a message for the user when `text` is no valid expression.
+pub fn Query.matcher(q: Query) -> Matcher fails { Fault } {
+    let pattern = if q.regex {
+        Pattern.read(q.text)?
+    } else {
+        Pattern { text: Pattern.plain(q.text), names: Vec.new() }
+    }
+    let body = if q.word { "\\b{start-half}(?:${pattern.text})\\b{end-half}" } else { pattern.text.clone() }
+    let flags = if q.case { "mR" } else { "imR" }
+    let text = "(?$flags)$body"
+    let engine = try {
+        regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime })?
+    } catch {
+        // The pattern was read before, so what is left is that it takes too much.
+        regex.Refused { .. } => fail Fault.new(TOO_BIG),
+    }
+    let groups: Option<regex.Pike> = .None
+    if q.regex {
+        groups = try {
+            .Some(regex.pike_from_parsed(regex.parse_runtime(text)?)?)
+        } catch {
+            regex.Refused { .. } => fail Fault.new(TOO_BIG),
+        }
+    }
+    Matcher { engine, groups, names: pattern.names }
+}
+
+pub fn Matcher.scratch(m: Matcher) -> Scratch {
+    let groups: Vec<regex.PikeWork> = Vec.new()
+    if m.groups is .Some(pike) { groups.push(pike.work()) }
+    Scratch { engine: m.engine.scratch(), groups }
+}
+
+/// The matches in `text` that aren't empty, in order.
+pub fn Matcher.find(m: Matcher, text: str) -> Vec<Span> { m.find_with(text, 0xffff_ffff_ffff, mut m.scratch()) }
+
+/// Up to `limit` of the matches in `text`.
+pub fn Matcher.find_with(m: Matcher, text: str, limit: u64, mut scratch: Scratch) -> Vec<Span> {
+    let out: Vec<Span> = Vec.new()
+    let at = 0u64
+    while out.len() < limit && at <= text.len {
+        let .Some(found) = m.next(text, at, mut scratch) else { break }
+        if found.end > found.start { out.push(found) }
+        at = after_match(text, found)
+    }
+    out
+}
+
+/// The first match at or after `from`, which may be empty.
+fn Matcher.next(m: Matcher, text: str, from: u64, mut scratch: Scratch) -> Option<Span> {
+    let .Some(found) = m.engine.find_bytes_at_scratch(text, from, mut scratch.engine) else { return .None }
+    let .Some(pike) = m.groups else { return .Some(Span { start: found.lo, end: found.hi }) }
+    // The general engine, which some expressions need, already prefers what is written first.
+    if m.engine.uses_pike() { return .Some(Span { start: found.lo, end: found.hi }) }
+    let .Some(exact) = regex.find_first_bytes(pike, mut scratch.groups[0], text, found.lo) else { return .None }
+    .Some(Span { start: exact.lo, end: exact.hi })
+}
+
+/// Where to look on after a match: past the next character if it was empty.
+fn after_match(text: str, found: Span) -> u64 {
+    if found.end > found.start { return found.end }
+    if found.end >= text.len { return text.len + 1 }
+    found.end + std.text.scalar_len(text.byte(found.end))
+}

@@ -1,0 +1,226 @@
+/// Accessibility and focus of the large view of a picture.
+namespace markdown.tests
+
+enum PreviewAxMsg {
+    Enlarged { e: markdown.PreviewEvent }
+    Open
+    FocusReturn
+}
+
+struct PreviewAx {
+    shelf: markdown.Shelf
+    z: markdown.Enlarged
+    open: bool = true
+}
+
+priv fn preview_ax_root() -> ui.Id { ui.key("root").child("enlarged") }
+
+priv fn preview_ax_bg(key: str) -> ui.Id { ui.key("root").child("background").child(key) }
+
+priv fn preview_ax_app(alt: str, open: bool) -> PreviewAx {
+    let shelf = markdown.Shelf {}
+    let at = shelf.want_bytes("preview-ax")
+    shelf.put(at, .Ok(markdown.Raster { w: 4, h: 4, rgba: [], shown_w: 1500.0, shown_h: 750.0 }))
+    let z = markdown.Enlarged.new(at, alt)
+    z.fit(shelf, 800.0, 600.0)
+    PreviewAx { shelf, z, open }
+}
+
+priv fn preview_ax_draw(s: PreviewAx, mut v: ui.View<PreviewAxMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("background", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            v.button_box("bg-trigger", "Open preview", .Fixed(140.0), .Fixed(30.0), ui.StyleId.none(), .Open)
+            v.button_box("bg-other", "Other", .Fixed(140.0), .Fixed(30.0), ui.StyleId.none(), .FocusReturn)
+            v.button_box("return-target", "Return target", .Fixed(140.0), .Fixed(30.0), ui.StyleId.none(), .FocusReturn)
+        }
+        if s.open {
+            s.z.draw(mut v, "enlarged", s.shelf, { move e => PreviewAxMsg.Enlarged { e } })
+        }
+    }
+}
+
+priv fn preview_ax_on(mut s: PreviewAx, move msg: PreviewAxMsg, move cmds: ui.Cmds<PreviewAxMsg>) -> ui.Cmds<PreviewAxMsg> {
+    match move msg {
+        .Enlarged { e } => {
+            if s.open && s.z.respond(e) {
+                s.open = false
+                cmds.focus(preview_ax_bg("return-target"))
+            }
+        }
+        .Open => s.open = true,
+        .FocusReturn => cmds.focus(preview_ax_bg("return-target")),
+    }
+    cmds
+}
+
+priv fn preview_ax_turn(mut w: ui.Scene<PreviewAxMsg>, mut app: PreviewAx, mut sh: ui.FakeShell, ev: ui.Input) {
+    w.input_with(mut app, ev, preview_ax_draw, preview_ax_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, preview_ax_draw)
+}
+
+priv fn preview_ax_open(mut w: ui.Scene<PreviewAxMsg>, mut app: PreviewAx, mut sh: ui.FakeShell) {
+    ui.dispatch_with(mut w, mut app, PreviewAxMsg.Open, preview_ax_draw, preview_ax_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, preview_ax_draw)
+    preview_ax_focus(mut w, mut app, mut sh, markdown.Enlarged.close_id(preview_ax_root()))
+}
+
+priv fn preview_ax_focus(mut w: ui.Scene<PreviewAxMsg>, mut app: PreviewAx, mut sh: ui.FakeShell, id: ui.Id) {
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Focus { id })
+}
+
+priv fn preview_ax_click(mut w: ui.Scene<PreviewAxMsg>, mut app: PreviewAx, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = ui.Scene.rect_of(w, id) else { assert false; return }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Down { x, y })
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Up { x, y })
+}
+
+priv fn preview_ax_settle(mut z: markdown.Enlarged) {
+    for _ in 0..240u64 { if !z.tick(1.0 / 60.0) { break } }
+}
+
+test "enlarged preview exposes a labelled modal dialog with named controls" {
+    let w = ui.Scene.open<PreviewAxMsg>(256u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let app = preview_ax_app("A ramp", true)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, preview_ax_draw)
+
+    let root = preview_ax_root()
+    let controls = root.child("controls").child(markdown.CONTROLS_KEY)
+    let out = markdown.Enlarged.control_id(root, markdown.ZOOM_OUT_KEY)
+    let level = markdown.Enlarged.control_id(root, markdown.ZOOM_LEVEL_KEY)
+    let into = markdown.Enlarged.control_id(root, markdown.ZOOM_IN_KEY)
+    let close = markdown.Enlarged.close_id(root)
+
+    assert w.a11y.speak(root) == "A ramp, dialog"
+    assert w.a11y.speak(controls) == "group"
+    assert w.a11y.speak(out) == "Zoom out, button"
+    assert w.a11y.speak(level) == "Zoom to fit, button"
+    assert w.a11y.speak(into) == "Zoom in, button"
+    assert w.a11y.speak(close) == "Close, button"
+    assert w.a11y.node(preview_ax_bg("bg-trigger")) is .None
+    assert w.a11y.node(preview_ax_bg("bg-other")) is .None
+    assert w.a11y.node(preview_ax_bg("return-target")) is .None
+
+    let .Some(bar) = ui.Scene.rect_of(w, controls) else { assert false; return }
+    assert bar.x == 315.0 && bar.y == 556.0 && bar.w == 169.0 && bar.h == 32.0
+    let .Some(o) = ui.Scene.rect_of(w, out) else { assert false; return }
+    let .Some(l) = ui.Scene.rect_of(w, level) else { assert false; return }
+    let .Some(inside) = ui.Scene.rect_of(w, into) else { assert false; return }
+    let .Some(c) = ui.Scene.rect_of(w, close) else { assert false; return }
+    assert o.x == 317.0 && o.y == 558.0 && o.w == 28.0 && o.h == 28.0
+    assert l.x == 347.0 && l.y == 558.0 && l.w == 68.0 && l.h == 28.0
+    assert inside.x == 417.0 && inside.y == 558.0 && inside.w == 28.0 && inside.h == 28.0
+    assert c.x == 454.0 && c.y == 558.0 && c.w == 28.0 && c.h == 28.0
+
+    // The blank accessible label falls back to the default, never an empty dialog name.
+    let q = ui.Scene.open<PreviewAxMsg>(256u64, 800.0, 600.0)
+    q.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let blank = preview_ax_app("   ", true)
+    let _ = q.step_with(blank, mut sh2, ui.OutlineText {}, preview_ax_draw)
+    assert q.a11y.speak(preview_ax_root()) == "Preview, dialog"
+}
+
+test "enlarged preview traps Tab inside, focuses close, and restores focus on close" {
+    let w = ui.Scene.open<PreviewAxMsg>(256u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let app = preview_ax_app("A ramp", false)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, preview_ax_draw)
+
+    let root = preview_ax_root()
+    let out = markdown.Enlarged.control_id(root, markdown.ZOOM_OUT_KEY)
+    let level = markdown.Enlarged.control_id(root, markdown.ZOOM_LEVEL_KEY)
+    let into = markdown.Enlarged.control_id(root, markdown.ZOOM_IN_KEY)
+    let close = markdown.Enlarged.close_id(root)
+
+    preview_ax_open(mut w, mut app, mut sh)
+    assert app.open && ui.Scene.focused(w) == close
+
+    let saw_out = false
+    let saw_level = false
+    let saw_into = false
+    let saw_close = false
+    for shift in [false, true] {
+        for _ in 0..8u64 {
+            preview_ax_turn(mut w, mut app, mut sh, ui.Input.Key { key: .Tab, mods: ui.Mods { shift } })
+            let f = ui.Scene.focused(w)
+            assert f == root || f == out || f == level || f == into || f == close
+            assert f != preview_ax_bg("bg-trigger") && f != preview_ax_bg("bg-other") && f != preview_ax_bg("return-target")
+            if f == out { saw_out = true }
+            if f == level { saw_level = true }
+            if f == into { saw_into = true }
+            if f == close { saw_close = true }
+        }
+    }
+    assert saw_out
+    assert saw_level
+    assert saw_into
+    assert saw_close
+
+    // Space on the focused close button closes and returns focus to the background target.
+    preview_ax_focus(mut w, mut app, mut sh, close)
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Key { key: .Space, mods: ui.Mods {} })
+    assert !app.open && ui.Scene.focused(w) == preview_ax_bg("return-target")
+
+    // Escape, Cmd+= and Cmd+0 work while close has keyboard focus.
+    preview_ax_open(mut w, mut app, mut sh)
+    assert app.open && ui.Scene.focused(w) == close
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true } })
+    assert app.open && app.z.is_gliding()
+    preview_ax_settle(mut app.z)
+    assert app.z.level() == 69
+    preview_ax_focus(mut w, mut app, mut sh, close)
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Key { key: .Escape, mods: ui.Mods {} })
+    assert app.open && app.z.is_gliding()
+    preview_ax_settle(mut app.z)
+    assert app.z.level() == 49
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Key { key: .Escape, mods: ui.Mods {} })
+    assert !app.open && ui.Scene.focused(w) == preview_ax_bg("return-target")
+}
+
+test "enlarged preview controls click with the mouse and backdrop still closes" {
+    let w = ui.Scene.open<PreviewAxMsg>(256u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let app = preview_ax_app("A ramp", true)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, preview_ax_draw)
+
+    let root = preview_ax_root()
+    let out = markdown.Enlarged.control_id(root, markdown.ZOOM_OUT_KEY)
+    let level = markdown.Enlarged.control_id(root, markdown.ZOOM_LEVEL_KEY)
+    let into = markdown.Enlarged.control_id(root, markdown.ZOOM_IN_KEY)
+    let divider = markdown.Enlarged.control_id(root, markdown.DIVIDER_KEY)
+    let close = markdown.Enlarged.close_id(root)
+
+    preview_ax_focus(mut w, mut app, mut sh, close)
+    preview_ax_click(mut w, mut app, mut sh, into)
+    assert app.open && app.z.is_gliding()
+    preview_ax_settle(mut app.z)
+    assert app.z.level() == 69
+    preview_ax_click(mut w, mut app, mut sh, level)
+    preview_ax_settle(mut app.z)
+    assert app.z.level() == 49
+    preview_ax_click(mut w, mut app, mut sh, out)
+    preview_ax_settle(mut app.z)
+    assert app.open && app.z.level() == 49
+
+    // The divider and the spaces between controls are inert.
+    preview_ax_click(mut w, mut app, mut sh, divider)
+    assert app.open && !app.z.is_gliding() && app.z.level() == 49
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Down { x: 346.0, y: 570.0 })
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Up { x: 346.0, y: 570.0 })
+    assert app.open && !app.z.is_gliding() && app.z.level() == 49
+
+    preview_ax_click(mut w, mut app, mut sh, close)
+    assert !app.open && ui.Scene.focused(w) == preview_ax_bg("return-target")
+
+    // Reopen and dismiss by pressing the backdrop beside the picture.
+    preview_ax_open(mut w, mut app, mut sh)
+    assert app.open
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Down { x: 20.0, y: 300.0 })
+    preview_ax_turn(mut w, mut app, mut sh, ui.Input.Up { x: 20.0, y: 300.0 })
+    assert !app.open && ui.Scene.focused(w) == preview_ax_bg("return-target")
+}

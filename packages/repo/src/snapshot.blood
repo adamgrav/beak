@@ -1,0 +1,305 @@
+/// What changed in a Git working tree.
+namespace repo
+
+/// What changes are measured between.
+@derive(Copy, Eq, Show)
+pub enum Compare {
+    /// The last commit and the working tree.
+    Head
+    /// The last commit and what is staged, then that and the working tree.
+    Stages
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub root: str
+    /// Whether `root` is a Git repository, or else any folder.
+    pub git: bool
+    pub name: str
+    pub branch: str = ""
+    pub link: Link = .None
+    pub doing: Option<Doing> = .None
+    pub changes: Vec<Change> = Vec.new()
+}
+
+/// The folder to open: the first argument, or the working directory. None if the app was started
+/// from the Finder, which gives neither.
+pub fn dir_from_args() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.arg(0) is .Some(first) && !first.starts_with("-") { return .Some(first.clone()) }
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return .None }
+    if here == "/" { .None } else { .Some(here) }
+}
+
+/// The repository containing `dir`, or `dir` itself outside of any, and whether it is one.
+pub fn open(dir: str) -> (str, bool) needs { Machine } fails { Fault } {
+    if top(dir)? is .Some(root) { return (root.clone(), true) }
+    let root = io(try std.sys.Fs.resolve(dir))?
+    let _ = io(try std.sys.Fs.stat(root))?
+    (root, false)
+}
+
+/// What a folder is called.
+pub fn folder_name(root: str) -> str { std.path.file_name(root) ?? root.clone() }
+
+/// How large a file may be for its contents to be shown. All of them are in memory.
+priv const MOST_SHOWN: u64 = 50 << 20
+
+/// Why a file whose contents can't be shown is left unread.
+priv const CANT_READ: str = "it can’t be read"
+
+/// What reading a working-tree path found.
+priv enum Taken {
+    /// A regular file's contents.
+    Regular(Vec<u8>)
+    /// What a link points to, or nothing for a folder or other non-regular entry.
+    Other(Vec<u8>)
+    /// Why the contents can't be shown.
+    Unread(str)
+}
+
+/// One change before its texts are read.
+priv struct Side {
+    path: str
+    status: Status
+    staged: bool
+    old_path: Option<str>
+    /// Whether we and they still have the file, if it is in conflict.
+    sides: Option<(bool, bool)> = .None
+    /// Where Git has the text before, and after if that is staged.
+    old: Option<str>
+    new: Option<str>
+}
+
+/// The change of `e` with `status`, from what is at `from`: the last commit or, if empty, what is
+/// staged.
+priv fn side(e: Entry, status: Status, staged: bool, from: str) -> Side {
+    let old_path: Option<str> = if status is .Renamed { .Some((e.old_path ?? e.path).clone()) } else { .None }
+    let before = old_path ?? e.path
+    Side {
+        path: e.path.clone(), status, staged, sides: e.sides
+        old: if status is .Added | .Untracked { .None } else { .Some("$from:$before") }
+        new: if staged && !(status is .Deleted) { .Some(":${e.path}") } else { .None }
+        old_path
+    }
+}
+
+/// Every change in the repository containing `dir`, staged ones first, then sorted by path. A
+/// folder outside of any has none.
+pub fn snapshot(dir: str, compare: Compare) -> Snapshot needs { Machine } fails { Fault } {
+    snapshot_if(dir, compare, { _ => true })?
+}
+
+/// The same read as a refresh, limited to entries a queued operation might replace.
+priv fn snapshot_if(dir: str, compare: Compare, include: |Entry| -> bool) -> Snapshot needs { Machine } fails { Fault } {
+    let (root, git) = open(dir)?
+    if !git { return Snapshot { name: folder_name(root), root, git } }
+    let Head { branch, link, entries, .. } = status(root)?
+
+    let sides: Vec<Side> = Vec.new()
+    for e in entries {
+        if !include(e) { continue }
+        match compare {
+            .Head => if e.status is .Some(status) { sides.push(side(e, status, false, "HEAD")) }
+            .Stages => {
+                if e.staged is .Some(status) { sides.push(side(e, status, true, "HEAD")) }
+                if e.unstaged is .Some(status) {
+                    sides.push(side(e, status, false, if status is .Conflicted { "HEAD" } else { "" }))
+                }
+            }
+        }
+    }
+    // Read what is on the disk first: a file that can't be read has no old text to load.
+    let disk: Vec<Taken> = Vec.with_capacity(sides.len())
+    for s in sides {
+        if s.staged || s.status is .Deleted {
+            disk.push(.Other(Vec.new()))
+        } else {
+            disk.push(worktree_at(std.path.join(root, s.path)))
+        }
+    }
+    let wanted: Vec<str> = Vec.new()
+    for i in 0..sides.len() {
+        if disk[i] is .Unread(_) { continue }
+        let s = sides[i]
+        if s.old is .Some(name) { wanted.push(name.clone()) }
+        if s.new is .Some(name) { wanted.push(name.clone()) }
+    }
+    let blobs = Blobs.read(root, wanted)?
+
+    let changes: Vec<Change> = Vec.with_capacity(sides.len())
+    for i in 0..sides.len() {
+        let s = sides[i]
+        let from_disk = std.mem.replace(mut disk[i], .Other(Vec.new()))
+        let (new, regular) = if s.status is .Deleted {
+            (Vec.new<u8>(), false)
+        } else if s.staged {
+            (blobs.get(s.new).to_vec(), true)
+        } else {
+            match move from_disk {
+                .Regular(bytes) => (bytes, true)
+                .Other(bytes) => (bytes, false)
+                .Unread(why) => {
+                    let c = unread_change(s.path, s.old_path, s.status, why)
+                    c.sides = s.sides
+                    changes.push(c)
+                    continue
+                }
+            }
+        }
+        let c = change(s.path.clone(), s.old_path.clone(), s.status, blobs.get(s.old), move new)
+        c.sides = s.sides
+        if s.staged {
+            c.staged = true
+            c.locked = .Some("it is staged")
+        } else if !regular {
+            c.locked = .Some("it is not a regular file")
+        }
+        changes.push(c)
+    }
+    let unmerged = [c.path.clone() for c in changes if c.status is .Conflicted]
+    if !unmerged.is_empty() {
+        let widths = marker_sizes(root, unmerged)?
+        let i: u64 = 0
+        for c in mut changes {
+            if c.status is .Conflicted { c.marker_size = widths[i]; i += 1 }
+        }
+    }
+    changes.sort_by { a, b =>
+        if a.staged != b.staged { if a.staged { .Less } else { .Greater } } else { a.path.cmp(b.path) }
+    }
+    Snapshot { name: folder_name(root), doing: doing(root), root, git, branch, link, changes }
+}
+
+/// Keep a row for an inaccessible file so all the other changes remain available.
+fn unread_change(path: str, old_path: Option<str>, status: Status, why: str) -> Change {
+    Change { path: path.clone(), old_path: old_path.clone(), status, old: "", new: "", binary: true, locked: .Some(why.clone()), unread: .Some(why.clone()) }
+}
+
+/// What is at `path`, without following a link, without blocking on a non-regular file, and
+/// without reading a file above [[MOST_SHOWN]] bytes.
+priv fn worktree_at(path: str) -> Taken needs { std.sys.Fs } {
+    // It may be deleted between `git status` and now.
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .Other(Vec.new())
+        std.sys.IoError { .. } => return .Unread(CANT_READ)
+    }
+    match stat.kind {
+        .Symlink => try {
+            let target = std.sys.Fs.read_link(path)?
+            .Other(std.bytes.of_str(target))
+        } catch {
+            std.sys.IoError { .. } => .Unread(CANT_READ)
+        },
+        .File => {
+            if stat.len > MOST_SHOWN { return .Unread("it is too large to show") }
+            try {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MOST_SHOWN)?
+                .Regular(bytes.into_vec())
+            } catch {
+                std.sys.IoError { .. } => .Unread(CANT_READ)
+            }
+        },
+        .Dir => .Unread("it is a folder")
+        _ => .Other(Vec.new())
+    }
+}
+
+/// A file's contents, or a symlink's target, as Git would store it, and whether it is a regular
+/// file. Fails with why it can't be read when it is too large or unreadable.
+priv fn worktree(path: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Fault } {
+    match move worktree_at(path) {
+        .Regular(bytes) => (bytes, true)
+        .Other(bytes) => (bytes, false)
+        .Unread(why) => fail Fault { text: why }
+    }
+}
+
+/// Whether the working tree holds what `change` says, as far as that is known.
+priv fn is_still(root: str, change: Change) -> bool needs { std.sys.Fs } fails { Fault } {
+    if change.print == 0 { return false }
+    let path = std.path.join(root, change.path)
+    if change.status is .Deleted { return look(path)? is .None }
+    // A binary without a picture has only the stamp checked by check_paths.
+    if change.binary && change.new_picture is .None { return true }
+    let (now, regular) = worktree(path)?
+    // An empty file and a file that has disappeared both read as zero bytes.
+    if regular != (change.locked != .Some("it is not a regular file")) { return false }
+    if !change.binary { return std.bytes.eq(now.view_of(), change.new) }
+    match change.new_picture {
+        .Some(picture) => std.bytes.eq(now.view_of(), picture.view_of())
+        .None => true
+    }
+}
+
+/// Keep the identity of a change at the time of the question without copying
+/// an entire diff into a dialog. The print covers both sides, including binary
+/// data. Compare the kind and lock as well (for example file versus symlink).
+@derive(Eq)
+pub struct ChangeStamp {
+    pub path: str
+    staged: bool
+    status: Status
+    before: Option<str>
+    sides: Option<(bool, bool)>
+    print: u64
+    locked: Option<str>
+}
+
+pub fn Change.stamp(c: Change) -> ChangeStamp {
+    ChangeStamp { path: c.path.clone(), staged: c.staged, status: c.status, before: c.old_path.clone(), sides: c.sides, print: c.print, locked: c.locked.clone() }
+}
+
+/// Two unread files can have identical metadata and entirely different contents.
+fn ChangeStamp.require_known(c: ChangeStamp) fails { Fault } {
+    if c.print == 0 {
+        let why = c.locked.clone() ?? "the contents are unknown"
+        fail Fault.new("Beak cannot check ${c.path} for changes because $why.")
+    }
+}
+
+/// Resetting both sides of a rename may also affect newly staged children
+/// of the old name, if the file has since been replaced by a directory.
+priv fn selected_path(names: std.Set<str>, path: str, staged: bool) -> bool {
+    if names.contains_str(path) { return true }
+    if staged {
+        for i in 0..path.len {
+            if path.byte(i) == '/' && names.contains_str(path[0..i]) { return true }
+        }
+    }
+    false
+}
+
+/// Git has a chance to change the index too while a question is open.
+/// The window can have sorted the selected files into tree order. Match
+/// them in Git path order, retaining every check on the change itself.
+priv fn check_paths(root: str, expected: [ChangeStamp]) needs { Machine } fails { Fault } {
+    if expected.len == 0 { return }
+    let names: std.Set<str> = std.Set.new()
+    let staged = expected[0].staged
+    for c in expected {
+        c.require_known()?
+        if c.staged != staged { fail Fault.changed_meanwhile() }
+        let _ = names.insert_str_view(c.path)
+        if c.before is .Some(old) { let _ = names.insert_str_view(old) }
+    }
+    let fresh = snapshot_if(root, .Stages, { e => selected_path(names, e.path, staged) })?
+    let ordered = expected.to_vec()
+    ordered.sort_by { a, b => a.path.cmp(b.path) }
+    let at = 0u64
+    for c in fresh.changes {
+        if c.staged != staged { continue }
+        if at >= expected.len || c.stamp() != ordered[at] { fail Fault.changed_meanwhile() }
+        at += 1
+    }
+    if at != expected.len { fail Fault.changed_meanwhile() }
+}
+
+/// Abort may undo changes outside the files that still have markers.
+pub fn Snapshot.stamps(s: Snapshot) -> Vec<ChangeStamp> {
+    let stamps = s.changes.map { c => c.stamp() }
+    // A folder may come before a root file only in the window.
+    stamps.sort_by { a, b =>
+        if a.staged != b.staged { if a.staged { .Less } else { .Greater } } else { a.path.cmp(b.path) }
+    }
+    stamps
+}

@@ -1,0 +1,154 @@
+/// Beak's prepared turn may omit intermediate drafts, never wheel inputs.
+priv fn paint_only_text(_n: u64, mut v: ui.View<TMsg>) {
+    v.stack("editor", ui.Box { w: .Fixed(200.0), h: .Fixed(120.0) }) { mut v =>
+        v.text("words", "unchanged viewport", ui.StyleId.none())
+    }
+    v.on_input { move ev =>
+        if ev.kind is .Wheel { .. } { .Send(.A) }
+        else if ev.kind is .Down { .. } { .Send(.B) }
+        else { .Pass }
+    }
+}
+
+priv fn answer_wheel(mut v: ui.View<TMsg>) -> bool {
+    v.answer_input(ui.Id.root().child("editor"), ui.InputMask.all()) { move ev =>
+        if ev.kind is .Wheel { .. } { .Send(.A) }
+        else if ev.kind is .Down { .. } { .Send(.B) }
+        else { .Pass }
+    }
+}
+
+priv fn wheel_drafts(mode: u8) -> (u64, u64, u64, u64) needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<TWin, TMsg>()
+    defer r.close()
+    let seq = add_headless(mut r, .Main, "Main", ui.app.WindowSpec.standard(240.0, 160.0), false)
+    let sh = ui.Window.headless(.Dark)
+    let _ = r.live[0].session.scene.step_with(0u64, mut sh, ui.OutlineText {}, paint_only_text)
+    let wheels: u64 = 0
+    let presses: u64 = 0
+    let draws: u64 = 0
+    let direct: u64 = 0
+    let other = if mode == 4 { add_headless(mut r, .Aux, "Aux", ui.app.WindowSpec.standard(240.0, 160.0), false) } else { seq }
+    for i in 0..4 {
+        let ts = 20_000_000u64 + 11000u64 * i
+        let x = if mode == 2 { (i.to_i32() + 10i32) * 16i32 } else { 160i32 }
+        push_ev_ab(mut r, seq, ui.engine.EV_MOVE, x, 160i32, ts)
+        push_ev_ab(mut r, seq, ui.engine.EV_SCROLL, 0i32, -128i32, ts + 1)
+    }
+    push_ev_ab(mut r, seq, ui.engine.EV_DOWN, 160i32, 160i32, 21_000_000u64)
+    push_ev_ab(mut r, seq, ui.engine.EV_UP, 160i32, 160i32, 21_000_001u64)
+    let p = advance_route(mut r)
+    let laps: u64 = 0
+    loop {
+        laps += 1
+        assert laps < 100
+        match p {
+            .Draw { slot } => {
+                if !r.live[slot].session.scene.draft.is_probe { draws += 1 }
+                if mode >= 5 && wheels > 0 && wheels < 4 && r.live[slot].session.scene.draft.is_probe {
+                    if answer_wheel(mut r.live[slot].session.scene.draft) {
+                        direct += 1
+                        if mode == 6 { r.live[slot].session.scene.invalidate() }
+                        p = r.after_draw()
+                        continue
+                    }
+                }
+                paint_only_text(wheels, mut r.live[slot].session.scene.draft)
+                p = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let sink = r.begin_on_any(slot)
+                if msg is .A {
+                    wheels += 1
+                    if mode != 0 { sink.wheel_paint_only() }
+                    if mode == 3 { sink.send(.Sub1) }
+                }
+                if msg is .B { assert wheels == 4; presses += 1 }
+                p = r.end_on_prepared(slot, move sink)
+            }
+            .Done => break
+            .ShellChange { .. } => { assert false; break }
+        }
+    }
+    assert other >= seq
+    (wheels, presses, draws, direct)
+}
+
+test "prepared wheel rendering respects the next target, effects and a following click" {
+    provide { ui.WindowHost } {
+        let (wheels, clicks, full, _) = wheel_drafts(0)
+        assert wheels == 4
+        assert clicks == 1
+        let (moved, pressed, shared, _) = wheel_drafts(1)
+        assert moved == wheels
+        assert pressed == clicks
+        assert shared + 3 == full
+        for mode in [2u8, 3u8, 4u8] {
+            let (w, c, draws, _) = wheel_drafts(mode)
+            assert w == wheels
+            assert c == clicks
+            assert draws == full
+        }
+    }
+}
+
+test "the same handler answers the next move and wheel only while its trail is still valid" {
+    provide { ui.WindowHost } {
+        let (wheels, clicks, draws, direct) = wheel_drafts(5)
+        assert wheels == 4 && clicks == 1
+        assert direct == 6
+        let (again, pressed, full, before) = wheel_drafts(6)
+        assert again == wheels && pressed == clicks && full == draws
+        // Invalidate after each move has already been answered.
+        // Each immediately following wheel must take the full path.
+        assert before == 3
+    }
+}
+
+test "borrowing a host pairs it with its own scene and leaves every slot in place" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(240.0, 160.0)
+        let main = add_headless(mut r, .Main, "Main", spec, false)
+        let aux = add_headless(mut r, .Aux, "Aux", spec, false)
+        let sh = ui.Window.headless(.Dark)
+        let _ = r.live[1].session.scene.step_with(0u64, mut sh, ui.OutlineText {}, paint_only_text)
+        let node = ui.Id.root().child("editor")
+        let calls: u64 = 0
+        assert r.with_host(.Aux, { mut win, scene =>
+            assert scene.rect_of(node) is .Some(_)
+            assert !win.set_ime_cursor(ui.ImeCursor.inactive())
+            calls += 1
+        })
+        assert !r.with_host(.Third, { mut _, _ => calls += 1 })
+        assert r.with_host(.Main, { mut win, scene =>
+            assert scene.rect_of(node) is .None
+            assert win.ui_scale() == 1.0
+            calls += 1
+        })
+        assert calls == 2
+        assert r.live[0].seq == main && r.live[1].seq == aux
+    }
+}
+
+test "Dock reopen is application wide and observed once after a batch" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(240.0, 160.0)
+        let main = add_headless(mut r, .Main, "Main", spec, false)
+        assert !r.take_reopen()
+        push_ev_ab(mut r, main, ui.EV_REOPEN, 1i32, 0i32, 1000u64)
+        push_ev_ab(mut r, main, ui.EV_REOPEN, 0i32, 0i32, 2000u64)
+        let _ = advance_route(mut r)
+        assert r.take_reopen()
+        assert !r.take_reopen()
+        assert r.is_open(.Main)
+        // The carrying slot disappeared during an earlier operation.
+        push_ev_ab(mut r, main + 100, ui.EV_REOPEN, 0i32, 0i32, 3000u64)
+        let _ = advance_route(mut r)
+        assert r.take_reopen()
+        assert !r.take_reopen()
+    }
+}

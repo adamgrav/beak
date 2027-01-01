@@ -1,0 +1,132 @@
+namespace repo
+
+test "duplicates a folder beside taken names without merging or following links" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("proof-collision-folder")?
+        defer remove_folder(dir)
+        put("$dir/pack/inside.txt", "data")?
+        std.sys.Fs.symlink("inside.txt", "$dir/pack/link")?
+        std.sys.Fs.symlink("gone", "$dir/pack/broken")?
+        put("$dir/pack copy/keep.txt", "keep")?
+        put("$dir/pack copy 2", "taken")?
+
+        assert duplicate_entry(dir, "pack")? == "pack copy 3"
+        assert text_at("$dir/pack copy/keep.txt")? == "keep"
+        assert !is_there("$dir/pack copy/inside.txt")
+        assert text_at("$dir/pack copy 2")? == "taken"
+        assert text_at("$dir/pack copy 3/inside.txt")? == "data"
+        assert std.sys.Fs.stat("$dir/pack copy 3/link")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$dir/pack copy 3/link")? == "inside.txt"
+        assert std.sys.Fs.stat("$dir/pack copy 3/broken")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$dir/pack copy 3/broken")? == "gone"
+    }
+}
+
+test "relocation and duplication refuse paths through links and files" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("proof-collision-way")?
+        defer remove_folder(dir)
+        put("$dir/real/keep.txt", "keep")?
+        put("$dir/plain.txt", "plain")?
+        put("$dir/occupied", "not a folder")?
+        std.sys.Fs.symlink("real", "$dir/alias")?
+        std.sys.Fs.symlink("nowhere", "$dir/gone")?
+
+        for path in ["alias/keep.txt", "gone/keep.txt", "occupied/keep.txt"] {
+            assert why(try duplicate_entry(dir, path)) == "it is not a folder"
+        }
+        assert text_at("$dir/real/keep.txt")? == "keep"
+        assert !is_there("$dir/real/keep copy.txt")
+
+        for target in ["gone/plain.txt", "occupied/plain.txt"] {
+            assert why(try move_entry(dir, "plain.txt", target, false)) == "it is not a folder"
+        }
+        assert text_at("$dir/plain.txt")? == "plain"
+        assert text_at("$dir/occupied")? == "not a folder"
+    }
+}
+
+test "copying into a folder name held by a link or file changes nothing" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("proof-collision-folder-way")?
+        defer remove_folder(dir)
+        let outside = "$dir/outside"
+        let open = "$dir/open"
+        std.sys.Fs.make_dir_all(open)?
+        put("$outside/a.txt", "new")?
+        put("$dir/occupied", "not a folder")?
+        std.sys.Fs.symlink("open", "$dir/alias")?
+        std.sys.Fs.symlink("nowhere", "$dir/gone")?
+        let sources: Vec<str> = ["$outside/a.txt"]
+
+        for folder in ["alias", "gone", "occupied", "alias/sub", "occupied/sub"] {
+            assert why(try copy_entries(dir, sources.clone(), folder)) == "it is not a folder"
+        }
+        assert text_at("$outside/a.txt")? == "new"
+        assert text_at("$dir/occupied")? == "not a folder"
+        assert std.sys.Fs.read_link("$dir/alias")? == "open"
+        assert !is_there("$open/a.txt")
+    }
+}
+
+test "copied folders keep links to parents and folders without looping" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("proof-collision-loop")?
+        defer remove_folder(dir)
+        let outside = "$dir/outside"
+        let open = "$dir/open"
+        std.sys.Fs.make_dir_all(open)?
+        put("$outside/tree/leaf.txt", "leaf")?
+        std.sys.Fs.symlink("..", "$outside/tree/up")?
+        std.sys.Fs.symlink("tree", "$outside/whole")?
+        let sources: Vec<str> = ["$outside/tree", "$outside/whole"]
+
+        copy_entries(open, sources, "")?
+        assert text_at("$open/tree/leaf.txt")? == "leaf"
+        assert std.sys.Fs.stat("$open/tree/up")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$open/tree/up")? == ".."
+        assert std.sys.Fs.stat("$open/whole")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$open/whole")? == "tree"
+        let names: Vec<str> = Vec.new()
+        for entry in std.sys.Fs.list(open)? { names.push(entry.name.clone()) }
+        names.sort()
+        assert names == ["tree", "whole"]
+    }
+}
+
+test "a dangling link is still a taken name beside a file" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("proof-collision-dangling")?
+        defer remove_folder(dir)
+        put("$dir/a.txt", "a")?
+        std.sys.Fs.symlink("nowhere", "$dir/a copy.txt")?
+
+        assert duplicate_entry(dir, "a.txt")? == "a copy 2.txt"
+        assert text_at("$dir/a copy 2.txt")? == "a"
+        assert std.sys.Fs.stat("$dir/a copy.txt")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$dir/a copy.txt")? == "nowhere"
+
+        put("$dir/move.txt", "move")?
+        std.sys.Fs.symlink("nowhere", "$dir/taken")?
+        assert why(try move_entry(dir, "move.txt", "taken", false)) == "it exists already"
+        assert text_at("$dir/move.txt")? == "move"
+        assert std.sys.Fs.stat("$dir/taken")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$dir/taken")? == "nowhere"
+
+        let outside = "$dir/outside"
+        let open = "$dir/open"
+        std.sys.Fs.make_dir_all(open)?
+        put("$outside/b.txt", "new")?
+        std.sys.Fs.symlink("nowhere", "$open/b.txt")?
+        let sources: Vec<str> = ["$outside/b.txt"]
+        assert why(try copy_entries(open, sources, "")) == "b.txt: it exists already"
+        assert text_at("$outside/b.txt")? == "new"
+        assert std.sys.Fs.stat("$open/b.txt")?.kind is .Symlink
+        assert std.sys.Fs.read_link("$open/b.txt")? == "nowhere"
+    }
+}

@@ -1,0 +1,244 @@
+/// The text of a session in the memory of the lexers, which know what of it an edit changes.
+namespace highlights
+
+/// What the memory was like when all was read, to know when it holds too much that is left over.
+@derive(Copy)
+priv struct Settled { memory: u64, text: u64, read: bool }
+
+struct Live {
+    memory: highlights.lexers.Memory
+    lines: u64 = 0
+    /// The first line that isn't read, or how many lines there are.
+    next: u64 = 0
+    /// A part of `next` is read.
+    inside: bool = false
+    settled: Settled = Settled { memory: 0, text: 0, read: false }
+    /// A lexer went wrong, so nothing that is in the memory is to be trusted.
+    failed: bool = false
+}
+
+/// Which numbers `live_stats` gives.
+const IS_UNREAD: u32 = 9
+const NEXT_UNREAD: u32 = 10
+
+/// What `live_line_flags` says: how many bytes the line's end has, that its tokens take eight bytes,
+/// and that it ends with a carriage return alone.
+const ENDING_LEN: u32 = 3
+const WIDE: u32 = 4
+const ENDS_IN_CR: u32 = 16
+
+/// A memory smaller than this is never too large.
+const SMALL: u64 = 2 * 1024 * 1024
+
+/// Memory that nothing is in.
+fn Live.none() -> Live { Live { memory: highlights.lexers.Memory.none() } }
+
+/// Takes in a text of `size` bytes that comes in `count` pieces.
+fn Live.open(lang: Lang, size: u64, count: u64, piece: |u64| -> view str) -> Live {
+    let l = Live { memory: highlights.lexers.Memory.new() }
+    let at = l.memory.live_stage(size.to_u32()).to_u64()
+    let end = at + size
+    if l.memory.failed() || end > l.memory.bytes.len() {
+        l.failed = true
+        return l
+    }
+    let to = at
+    for i in 0..count {
+        let bytes: [u8] = piece(i)
+        if to + bytes.len() > end { break }
+        l.memory.bytes.copy_from_slice(to, bytes, 0, bytes.len())
+        to += bytes.len()
+    }
+    if to != end {
+        l.failed = true
+        return l
+    }
+    l.start(lang, at, size)
+    l
+}
+
+/// Finds the lines of the text at `at`.
+fn Live.start(mut l: Live, lang: Lang, at: u64, size: u64) {
+    l.memory.live_init_doc(at.to_u32(), size.to_u32(), lang.id.to_u32())
+    l.failed = l.memory.failed()
+    l.look()
+    l.settled = Settled { memory: l.memory.bytes.len(), text: size, read: l.next == l.lines }
+}
+
+/// Asks how many lines there are, and which isn't read.
+fn Live.look(mut l: Live) {
+    l.lines = l.memory.live_line_count().to_u64()
+    l.next = if l.memory.live_stats(IS_UNREAD) == 0 { l.lines } else { std.num.min(l.memory.live_stats(NEXT_UNREAD).to_u64(), l.lines) }
+}
+
+fn Live.line_len(mut l: Live, line: u64) -> u64 { l.memory.live_line_byte_len(line.to_u32()).to_u64() }
+
+fn Live.ending(mut l: Live, line: u64) -> Ending {
+    let flags = l.memory.live_line_flags(line.to_u32())
+    match flags & ENDING_LEN {
+        0 => .None
+        2 => .CrLf
+        _ => if flags & ENDS_IN_CR != 0 { .Cr } else { .Lf }
+    }
+}
+
+/// Where the bytes of a line are in the memory. Both are the same if there's nothing there.
+fn Live.place(mut l: Live, line: u64) -> (u64, u64) {
+    let len = l.line_len(line)
+    let at = if len == 0 { 0 } else { l.memory.live_line_text_ptr(line.to_u32()).to_u64() }
+    if at + len > l.memory.bytes.len() { (0, 0) } else { (at, at + len) }
+}
+
+/// How many UTF-16 units the first `len` bytes of a line are.
+fn Live.units(mut l: Live, line: u64, len: u64) -> u32 {
+    let (from, to) = l.place(line)
+    if l.memory.live_line_len(line.to_u32()).to_u64() == to - from { return len.to_u32() }
+    let n: u32 = 0
+    for b in l.memory.bytes.view_of()[from..from + std.num.min(len, to - from)] {
+        if b & 0xc0 != 0x80 { n += if b < 0xf0 { 1 } else { 2 } }
+    }
+    n
+}
+
+/// Makes the changes, which are in order and of which no line has two. `size` is how long the text
+/// is then.
+fn Live.change(mut l: Live, lang: Lang, patches: [Patch], size: u64) {
+    let head = 4 + patches.len() * 24
+    let all = head
+    for p in patches { all += p.with.len() }
+    // Asked for first, as staging may move what's in the memory.
+    let ends: Vec<(u32, u32)> = []
+    for p in patches { ends.push((l.units(p.from, p.from_at), l.units(p.to, p.to_at))) }
+    let at = l.memory.live_stage(all.to_u32()).to_u64()
+    if l.memory.failed() || at + all > l.memory.bytes.len() {
+        l.failed = true
+        return
+    }
+    l.memory.bytes.put_u32_le(at, patches.len().to_u32())
+    let to = head
+    for i in 0..patches.len() {
+        let entry = at + 4 + i * 24
+        let len = patches[i].with.len()
+        l.memory.bytes.put_u32_le(entry, patches[i].from.to_u32())
+        l.memory.bytes.put_u32_le(entry + 4, ends[i].0)
+        l.memory.bytes.put_u32_le(entry + 8, patches[i].to.to_u32())
+        l.memory.bytes.put_u32_le(entry + 12, ends[i].1)
+        l.memory.bytes.put_u32_le(entry + 16, to.to_u32())
+        l.memory.bytes.put_u32_le(entry + 20, len.to_u32())
+        l.memory.bytes.copy_from_slice(at + to, patches[i].with, 0, len)
+        to += len
+    }
+    l.memory.live_apply_edits(at.to_u32(), 0)
+    if l.memory.failed() {
+        l.failed = true
+        return
+    }
+    l.inside = false
+    l.look()
+    if l.holds_too_much(size) { l.again(lang, size) }
+}
+
+/// Whether more of the memory is left over from earlier edits than is worth keeping. The lexers
+/// never give any back.
+fn Live.holds_too_much(mut l: Live, size: u64) -> bool {
+    let read = l.settled.read
+    if !read { l.settled.text = std.num.max(l.settled.text, size) } else if size >= l.settled.text * 2 && size > 0 {
+        l.settled = Settled { memory: l.settled.memory, text: size, read: false }
+        read = false
+    }
+    let memory = l.memory.bytes.len()
+    // About what a fresh one would take, twice.
+    let enough = std.num.max((size * 2 + l.lines * 144 + 512 * 1024) * 2, SMALL)
+    if memory <= enough { return false }
+    if size <= l.settled.text / 2 { return true }
+    read && memory > l.settled.memory * 2
+}
+
+/// Takes the whole text to a new memory, if that's smaller, where nothing of it is read yet.
+fn Live.again(mut l: Live, lang: Lang, size: u64) {
+    let new = Live { memory: highlights.lexers.Memory.new() }
+    let at = new.memory.live_stage(size.to_u32()).to_u64()
+    let before = l.memory.bytes.len()
+    if !new.memory.failed() && at + size <= new.memory.bytes.len() {
+        let to = at
+        for line in 0..l.lines {
+            let (from, end) = l.place(line)
+            let ending = l.ending(line)
+            if to + (end - from) + ending.len() > at + size { break }
+            new.memory.bytes.copy_from_slice(to, l.memory.bytes, from, end - from)
+            to += end - from
+            if ending == .CrLf || ending == .Cr {
+                new.memory.bytes[to] = '\r'
+                to += 1
+            }
+            if ending == .CrLf || ending == .Lf {
+                new.memory.bytes[to] = '\n'
+                to += 1
+            }
+        }
+        if to == at + size {
+            new.start(lang, at, size)
+            if !new.failed && new.memory.bytes.len() < before {
+                l = move new
+                return
+            }
+        }
+    }
+    l.settled = Settled { memory: before, text: size, read: l.next == l.lines }
+}
+
+/// Reads on up to line `end`, but no more than about `lines` lines or `bytes` bytes.
+fn Live.read(mut l: Live, end: u64, lines: u64, bytes: u64, size: u64) {
+    let done: u64 = 0
+    let n: u64 = 0
+    while l.next < end && n < lines && done < bytes && !l.failed {
+        let line = l.next
+        let len = l.line_len(line) + l.ending(line).len()
+        let left = bytes - done
+        // The last number is how many bytes to read, and 0 is all. Only a very long line is read in
+        // parts: some lexers, such as the one for Fortran in columns, go by where in the line they
+        // are, which they don't know in the middle of one.
+        let part = if !l.inside && (len <= left || len <= LONGEST_LINE) { 0 } else { std.num.min(left, std.i32.MAX.to_u64()) }
+        let _ = l.memory.live_run(1, end.to_u32(), part.to_u32())
+        if l.memory.failed() {
+            l.failed = true
+            return
+        }
+        l.look()
+        l.inside = l.next == line
+        if l.inside {
+            // A whole line that is read and yet isn't will never be.
+            if part == 0 { l.failed = true }
+            return
+        }
+        n += 1
+        done += std.num.min(len, left)
+    }
+    if l.next == l.lines && (!l.settled.read || size > l.settled.text) {
+        l.settled = Settled { memory: l.memory.bytes.len(), text: size, read: true }
+    }
+}
+
+/// Adds the spans of a line to `out`, with places from its start.
+fn Live.spans(mut l: Live, line: u64, mut out: Vec<Span>) {
+    let count = l.memory.live_line_tok_count(line.to_u32()).to_u64()
+    if count == 0 { return }
+    let (from, to) = l.place(line)
+    let ascii = l.memory.live_line_len(line.to_u32()).to_u64() == to - from
+    let wide = l.memory.live_line_flags(line.to_u32()) & WIDE != 0
+    let records = l.memory.live_line_tok_ptr(line.to_u32()).to_u64()
+    let size: u64 = if wide { 8 } else { 4 }
+    let memory: [u8] = l.memory.bytes
+    if records + count * size > memory.len() { return }
+    let text: [u8] = memory[from..to]
+    let units = Units { byte: 0, unit: 0 }
+    let start: u64 = 0
+    for i in 0..count {
+        let word = std.bytes.load_u32_le(memory, records + i * size)
+        let unit = (if wide { word } else { word & 0xff_ffff }).to_u64()
+        let token = if wide { std.bytes.load_u32_le(memory, records + i * size + 4) } else { word >> 24 }
+        let end = std.num.max(start, if ascii { std.num.min(unit, text.len()) } else { units.byte_at(text, unit) })
+        if token != 0 && token.to_u64() < TOKENS.len() && end > start { out.push(Span.of(start, end, Token { index: token.to_u8() })) }
+        start = end
+    }
+}

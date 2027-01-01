@@ -1,0 +1,197 @@
+namespace beak
+
+priv fn check_since(mut b: Buffer, base: str) {
+    b.compare()
+    assert b.since.blocks == between(base, b.edit.text)
+}
+
+priv fn check_text(mut b: Buffer, base: str, want: str) {
+    assert b.edit.text.all() == want
+    check_since(mut b, base)
+}
+
+test "gutter bounds follow local and distant edits and undo" {
+    let base = ""
+    for i in 0..400 { base.push("line $i\n") }
+    let b = Buffer.new(1, "a.txt", base.clone(), .None, false)
+    b.since.set(.Some(base.clone()))
+    check_since(mut b, base)
+
+    b.edit.select(b.edit.text.line_start(20), b.edit.text.line_end(20))
+    b.edit.insert("changed line")
+    let first = b.edit.text.all()
+    check_text(mut b, base, first)
+    assert b.since.head > 0 && b.since.tail > 0
+
+    b.edit.set_caret(b.edit.text.line_start(350))
+    b.edit.insert("added\n")
+    let second = b.edit.text.all()
+    check_text(mut b, base, second)
+
+    b.edit.set_caret(b.edit.text.line_start(200))
+    b.edit.insert("\n")
+    let third = b.edit.text.all()
+    check_text(mut b, base, third)
+
+    let top = b.edit.text.line_start(10)
+    b.edit.select(top, top + 5)
+    b.edit.insert("")
+    let fourth = b.edit.text.all()
+    check_text(mut b, base, fourth)
+
+    assert b.edit.undo()
+    check_text(mut b, base, third)
+    assert b.edit.undo()
+    check_text(mut b, base, second)
+    assert b.edit.undo()
+    check_text(mut b, base, first)
+    assert b.edit.undo()
+    check_text(mut b, base, base)
+    assert b.edit.redo()
+    check_text(mut b, base, first)
+}
+
+test "gutter bounds match full diff across empty lines and ends" {
+    let base = "\n\nfirst\n\n\nlast\n\n"
+    let b = Buffer.new(2, "b.txt", base.clone(), .None, false)
+    b.since.set(.Some(base.clone()))
+    check_since(mut b, base)
+
+    b.edit.set_caret(0)
+    b.edit.insert("\n")
+    let top = b.edit.text.all()
+    check_text(mut b, base, top)
+
+    b.edit.set_caret(b.edit.text.line_start(3))
+    b.edit.insert("\n\n")
+    let middle = b.edit.text.all()
+    check_text(mut b, base, middle)
+
+    b.edit.set_caret(b.edit.text.len())
+    b.edit.insert("\n")
+    let end = b.edit.text.all()
+    check_text(mut b, base, end)
+
+    assert b.edit.replace_all("")
+    check_text(mut b, base, "")
+    assert b.edit.replace_all("a\n\n")
+    check_text(mut b, base, "a\n\n")
+    assert b.edit.replace_all("\n")
+    check_text(mut b, base, "\n")
+    assert b.edit.replace_all(base.clone())
+    check_text(mut b, base, base)
+
+    let open = "one\ntwo\nthree"
+    let b2 = Buffer.new(3, "c.txt", open.clone(), .None, false)
+    b2.since.set(.Some(open.clone()))
+    b2.edit.set_caret(b2.edit.text.len())
+    b2.edit.insert(" four")
+    let grown = b2.edit.text.all()
+    check_text(mut b2, open, grown)
+    assert b2.edit.replace_all("one\ntwo\nthree\n")
+    check_text(mut b2, open, "one\ntwo\nthree\n")
+    assert b2.edit.undo()
+    check_text(mut b2, open, grown)
+}
+
+test "gutter bounds match full diff for CRLF buffers and raw base" {
+    let raw = "one\r\ntwo\r\n\r\nthree\r\n"
+    let base = "one\ntwo\n\nthree\n"
+    let b = Buffer.new(4, "d.txt", raw.clone(), .None, false)
+    assert b.crlf && b.edit.text.all() == base
+    b.since.set(.Some(base.clone()))
+    check_since(mut b, base)
+
+    b.edit.select(b.edit.text.line_start(1), b.edit.text.line_end(1))
+    b.edit.insert("TWO")
+    check_since(mut b, base)
+
+    b.edit.set_caret(0)
+    b.edit.insert("zero\n")
+    check_since(mut b, base)
+    assert b.edit.undo()
+    check_since(mut b, base)
+
+    assert b.edit.replace_all("one\r\nTWO\r\nthree\r\n")
+    check_text(mut b, base, "one\nTWO\nthree\n")
+
+    b.since.set(.Some(raw.clone()))
+    b.compare()
+    assert b.since.blocks == between(raw, b.edit.text)
+    b.edit.set_caret(0)
+    b.edit.insert("zero\n")
+    b.compare()
+    assert b.since.blocks == between(raw, b.edit.text)
+}
+
+test "gutter bounds reset on base replacement and missing base" {
+    let base = ""
+    for i in 0..120 { base.push("row $i\n") }
+    let other = base.replace("row 30\n", "changed base\n").replace("row 90\n", "another base\n")
+    let b = Buffer.new(5, "e.txt", base.clone(), .None, false)
+    b.since.set(.Some(base.clone()))
+    check_since(mut b, base)
+
+    b.edit.set_caret(b.edit.text.line_start(80))
+    b.edit.insert("local\n")
+    check_since(mut b, base)
+
+    b.since.set(.Some(other.clone()))
+    check_since(mut b, other)
+    b.edit.set_caret(b.edit.text.line_start(10))
+    b.edit.insert("next\n")
+    let next = b.edit.text.all()
+    check_text(mut b, other, next)
+
+    b.since.set(.None)
+    b.compare()
+    assert b.since.blocks.is_empty()
+    b.edit.set_caret(0)
+    b.edit.insert("x")
+    b.compare()
+    assert b.since.blocks.is_empty()
+    b.since.set(.Some(other.clone()))
+    check_since(mut b, other)
+}
+
+test "gutter bounds fall back when edit deltas are gone" {
+    let base = ""
+    for i in 0..200 { base.push("line $i\n") }
+    let b = Buffer.new(6, "f.txt", base.clone(), .None, false)
+    b.since.set(.Some(base.clone()))
+    check_since(mut b, base)
+    b.edit.set_caret(b.edit.text.line_start(100))
+    b.edit.insert("middle\n")
+    check_since(mut b, base)
+
+    b.since.rev = b.edit.rev() + 1
+    b.compare()
+    assert b.since.blocks == between(base, b.edit.text)
+    b.edit.set_caret(b.edit.text.line_start(5))
+    b.edit.insert("top\n")
+    check_since(mut b, base)
+}
+
+test "gutter bounds keep the lines around changes" {
+    let base = "alpha\nbeta\ngamma\ndelta\n"
+    let b = Buffer.new(7, "g.txt", base.clone(), .None, false)
+    b.since.set(.Some(base.clone()))
+    let at = b.edit.text.line_start(1)
+    b.edit.select(at, at + 4)
+    b.edit.insert("BETA")
+    check_text(mut b, base, "alpha\nBETA\ngamma\ndelta\n")
+
+    let line = b.edit.text.line_start(1)
+    b.edit.select(line, b.edit.text.line_end(1))
+    b.edit.insert("be\nta")
+    let split = b.edit.text.all()
+    check_text(mut b, base, split)
+
+    let join = b.edit.text.line_start(3)
+    b.edit.select(join - 1, join)
+    b.edit.insert("")
+    let joined = b.edit.text.all()
+    check_text(mut b, base, joined)
+    assert b.edit.undo()
+    check_text(mut b, base, split)
+}

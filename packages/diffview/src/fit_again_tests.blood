@@ -1,0 +1,349 @@
+/// Layout and measurement stay current after repeating or invalidating a fit.
+namespace diffview.tests
+
+priv fn fit_again_hits(text: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if text.len > 0 { out.push((0, 1)) }
+    out
+}
+
+test "the same fit again keeps its layout, while room, zoom and scroll changes do not" {
+    let files = [file("wide.txt", wide_lines(30, "old"), wide_lines(30, "new"))]
+    let d = diffview.Diff {}
+    d.show(files, ["wide.txt"])
+    d.fit(files, 500.0, 200.0)
+    assert d.fits(500.0, 200.0) && !d.fits(501.0, 200.0)
+    let (room, full_w, full_h) = (d.scroll.w, d.scroll.full_w, d.scroll.full_h)
+    assert room > 0.0 && full_w > 500.0 && full_h > 200.0
+    // The same call again changes nothing.
+    d.fit(files, 500.0, 200.0)
+    assert d.scroll.w == room && d.scroll.full_w == full_w && d.scroll.full_h == full_h
+    // Out-of-range offsets are clamped by the next fit.
+    d.scroll.x = full_w + 100.0
+    assert !d.fits(500.0, 200.0)
+    d.scroll.y = full_h + 100.0
+    d.fit(files, 500.0, 200.0)
+    assert d.scroll.x == d.scroll.most_x() && d.scroll.y == d.scroll.most_y()
+    assert d.scroll.x > 0.0 && d.scroll.y > 0.0
+    // A wider character zooms the widest line.
+    let char_w = d.grid.code.char_w
+    d.grid.code = kit.Code { size: 13.0, line_h: 20.0, char_w: char_w * 2.0, tab: 4 }
+    d.fit(files, 500.0, 200.0)
+    assert d.scroll.full_w > full_w
+    // A taller line rebuilds the rows.
+    d.grid.code = kit.Code { size: 13.0, line_h: 40.0, char_w: char_w * 2.0, tab: 4 }
+    d.fit(files, 500.0, 200.0)
+    assert d.rows.heights.line == 40.0 && (d.scroll.full_h - d.rows.height().to_f32()).abs() < 0.01
+    // Another room changes both bars.
+    d.fit(files, 300.0, 120.0)
+    assert d.scroll.w < room && d.scroll.h == 120.0
+}
+
+test "replacing files with longer content changes the gutter on the next fit" {
+    let short = [file("a.txt", "old\n", lines(1, 5))]
+    let d = diffview.Diff {}
+    d.show(short, ["a.txt"])
+    d.fit(short, 400.0, 200.0)
+    let room = d.scroll.w
+    let long = [file("a.txt", "old\n", lines(1, 1001))]
+    d.fit(long, 400.0, 200.0)
+    assert d.scroll.w < room
+}
+
+test "content, edit, anchor, folds and search each leave the next fit current" {
+    let old = lines(1, 60)
+    let new = "${lines(1, 9)}line ten\n${lines(11, 60)}"
+    let files = [file("a.txt", old, new)]
+    let d = diffview.Diff {}
+    d.show(files, ["a.txt"])
+    d.fit(files, 600.0, 200.0)
+    // A new diff brings new content and a new scroll extent.
+    let changed = [file("a.txt", old, "${lines(1, 9)}line ten\n${lines(11, 80)}")]
+    d.refresh(files, changed, ["a.txt"])
+    d.fit(changed, 600.0, 200.0)
+    assert (d.scroll.full_h - d.rows.height().to_f32()).abs() < 0.01
+    // Opening a fold uncovers more lines.
+    let folded = d.scroll.full_h
+    let before_open = d.rows.height().to_f32()
+    d.rows.open(changed, 0, 0, .All)
+    assert !d.fits(600.0, 200.0)
+    d.fit(changed, 600.0, 200.0)
+    assert d.rows.height().to_f32() > before_open && d.scroll.full_h > folded
+    assert (d.scroll.full_h - d.rows.height().to_f32()).abs() < 0.01
+    // An edited file shows its tail line.
+    assert d.edit(changed, 0, .Some(30))
+    d.fit(changed, 600.0, 200.0)
+    assert d.rows.editing == .Some(0) && (d.scroll.full_h - d.rows.height().to_f32()).abs() < 0.01
+    d.stop_editing(changed)
+    d.fit(changed, 600.0, 200.0)
+    assert d.rows.editing is .None
+    // An anchored note and body change what shows.
+    let before = d.scroll.full_h
+    d.set_notes(changed, [diffs.Note { file: 0, at: diffs.LineRef { side: .New, line: 5 }, h: 40.0, id: 7 }])
+    d.fit(changed, 600.0, 200.0)
+    assert d.scroll.full_h > before && (d.scroll.full_h - d.rows.height().to_f32()).abs() < 0.01
+    d.set_body(changed, 0, .Some(120.0))
+    d.fit(changed, 600.0, 200.0)
+    assert (d.scroll.full_h - d.rows.height().to_f32()).abs() < 0.01
+    d.set_body(changed, 0, .None)
+    d.fit(changed, 600.0, 200.0)
+    // Searching, and fitting again, keeps what was found.
+    d.start_find()
+    d.look_for(changed) { text, n => fit_again_hits(text.line(n)) }
+    let hits = d.find.hits.len()
+    assert hits > 0
+    d.fit(changed, 600.0, 200.0)
+    assert d.find.hits.len() == hits
+    d.look_for(changed) { text, n => if n == 0 { fit_again_hits(text.line(n)) } else { Vec.new() } }
+    let first = d.find.hits.len()
+    d.fit(changed, 600.0, 200.0)
+    assert first > 0 && d.find.hits.len() == first
+}
+
+test "fitting again still measures new headers, folds, scrolled lines and zoom" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let old = "${lines(1, 1)}שלום\n${lines(3, 29)}תודה\n${lines(31, 59)}old\n${lines(61, 80)}"
+        let new = "${lines(1, 1)}שלום\n${lines(3, 29)}תודה\n${lines(31, 59)}new\n${lines(61, 80)}"
+        let r = desk([file("a.txt", old, new)], 640.0, 200.0)
+        assert !r.s.d.settle()
+        // A new button is measured.
+        r.s.d.looks = [diffview.Look { buttons: [diffview.Button { id: 1, label: "Open file", text: "Open file" }] }]
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.settle()
+        // A button whose text changed, at the same length, is measured again.
+        r.s.d.looks = [diffview.Look { buttons: [diffview.Button { id: 1, label: "Open page", text: "Open page" }] }]
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.settle()
+        // Opening a fold brings joined text into sight and measures it.
+        r.s.d.rows.open(r.s.files, 0, 0, .All)
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.settle()
+        // Scrolling to another line measures its joined text.
+        let .Some(spot) = r.s.d.rows.find(0, diffs.LineRef { side: .New, line: 30 }) else { assert false; return }
+        r.s.d.scroll.y = r.s.d.rows.y(spot).to_f32()
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.settle()
+        // Zooming measures the line again in the other size.
+        let char_w = r.s.d.grid.code.char_w
+        r.s.d.grid.code = kit.Code { size: 26.0, line_h: 20.0, char_w, tab: 4 }
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.settle()
+        r.close()
+    }
+}
+
+test "measured joined text can extend the horizontal range past a byte estimate" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let line = std.text.repeat("שלום", 20)
+        let r = desk([file("right.txt", "old", line)], 640.0, 200.0)
+        defer { r.close() }
+        // Model a narrow primary font with wider glyphs from another face.
+        r.s.d.grid.code = kit.Code { size: 13.0, line_h: 20.0, char_w: 3.0, tab: 4 }
+        refit(mut r)
+        let cols = r.s.d.grid.measure_columns(line)
+        assert cols > line.len.to_f32() / 2.0
+        let width = cols * 3.0 + diffview.PAD_LEFT + diffview.PAD_RIGHT
+        assert r.s.d.scroll.most_x() + r.s.d.scroll.w >= width - 0.01
+        let was = r.s.d.scroll.most_x()
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.scroll.most_x() == was
+    }
+}
+
+test "a pinned header measures its buttons even when its original row is off screen" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk([file("a.txt", "", lines(1, 150))], 640.0, 200.0)
+        defer { r.close() }
+        let _ = r.s.d.scroll.to(0.0, 860.0)
+        assert r.s.d.sticky() == .Some(0)
+        r.s.d.looks = [diffview.Look { buttons: [
+            diffview.Button { id: 1, label: "Review", text: "File reviewed", caption: "In progress" }
+        ] }]
+        r.s.d.fit(r.s.files, r.w, r.h)
+        assert r.s.d.settle()
+        let host = r.s.d.grid.ruler.host()
+        let font = kit.face(13.0)
+        for word in ["File reviewed", "In progress"] {
+            let actual = ui.WindowHost.measure_text(host, word, font.effective_pt(), font.face.to_u64(), word[..0])
+            assert (r.s.d.grid.ruler.known(word, font) - actual).abs() < 0.01
+        }
+    }
+}
+
+test "the widest visible line counts against its own room in a split diff" {
+    let line = std.text.repeat("x", 65)
+    let pair = file("pair", "a", "b")
+    let files = [file("one", "", line), file("two", line, ""), move pair]
+    let d = diffview.Diff {}
+    d.show(files, ["one", "two", "pair"])
+    d.set_split(files, true)
+    d.fit(files, 700.0, 260.0)
+    assert d.scroll.most_x() == 0.0
+    d.fit(files, 380.0, 260.0)
+    let one = d.scroll.most_x()
+    assert one > 0.0 && one < 380.0
+    let both = [file("both", "b", line)]
+    d.show(both, ["both"])
+    d.fit(both, 380.0, 260.0)
+    assert (d.scroll.most_x() - one - 190.0 - 0.5).abs() < 0.01
+}
+
+test "height corrections preserve the reading position inside a long Markdown body" {
+    let files = [file("a.md", "a", "1"), file("b.md", "b", "2"), file("c.md", "c", "3")]
+    let d = diffview.Diff {}
+    d.show(files, ["a", "b", "c"])
+    d.fit(files, 640.0, 200.0)
+    d.set_body(files, 0, .Some(800.0))
+    d.set_body(files, 1, .Some(2000.0))
+    d.set_body(files, 2, .Some(2000.0))
+    d.scroll_to(files, d.rows.top(1).to_f32() + 260.0)
+    let before = d.body_sight(1).0
+    d.set_body(files, 0, .Some(340.0))
+    assert d.body_sight(1).0 == before
+    d.set_body(files, 1, .Some(6000.0))
+    assert d.body_sight(1).0 == before
+    d.set_body(files, 1, .Some(110.0))
+    assert d.visible_file() == .Some(1)
+    assert d.body_sight(1).0 < 110.0
+}
+
+test "batching estimated heights updates offsets once and leaves unchanged rows in place" {
+    let files = [file("a.md", "a", "1"), file("b.md", "b", "2"), file("c.md", "c", "3")]
+    let d = diffview.Diff {}
+    d.show(files, ["a", "b", "c"])
+    d.fit(files, 640.0, 200.0)
+    let rev = d.rows.rev
+    let heights: Vec<(u32, Option<f32>)> = [(1, .Some(800.0)), (0, .Some(1000.0)), (2, .Some(600.0))]
+    d.set_bodies(files, heights)
+    assert d.rows.rev == rev + 1
+    assert d.rows.top(2) == 1800.0 + 2.0 * diffview.HEADER_H.to_f64()
+    assert d.scroll.full_h == d.rows.height().to_f32()
+    d.scroll_to_file(files, 2)
+    d.set_bodies(files, heights)
+    assert d.rows.rev == rev + 1
+    d.set_bodies(files, [(0, .None), (1, .Some(1300.0))])
+    assert d.rows.rev == rev + 2
+    assert d.scroll.y == d.rows.top(2).to_f32()
+    assert d.rows.files[0].body is .None
+    assert d.scroll.full_h == d.rows.height().to_f32()
+}
+
+test "next and previous file count from the body being read, not the next offscreen header" {
+    let files = [file("a.md", "a", "1"), file("b.md", "b", "2"), file("c.md", "c", "3")]
+    let d = diffview.Diff {}
+    d.show(files, ["a", "b", "c"])
+    d.fit(files, 640.0, 200.0)
+    d.set_bodies(files, [(0, .Some(3000.0)), (1, .Some(2800.0)), (2, .Some(2650.0))])
+    d.scroll_to(files, 500.0)
+    assert d.next_file(files, true)
+    assert d.visible_file() == .Some(1)
+    d.scroll_to(files, d.rows.top(2).to_f32() + 100.0)
+    assert d.next_file(files, false)
+    assert d.visible_file() == .Some(1)
+    d.scroll_to(files, d.rows.top(1).to_f32() + 600.0)
+    assert d.next_file(files, false)
+    assert d.visible_file() == .Some(0)
+}
+
+test "overlapping wheel steps measure new lines, font changes and input after settling" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let line = std.text.repeat("שלום", 20)
+        let text = "${lines(1, 16)}$line\n${lines(18, 60)}"
+        let r = desk([file("right.txt", "", text)], 540.0, 170.0)
+        defer { r.close() }
+        r.s.d.grid.code = kit.Code { size: 13.0, line_h: 20.0, char_w: 3.0, tab: 4 }
+        refit(mut r)
+        let .Some(at) = r.s.d.rows.find(0, diffs.LineRef { side: .New, line: 17 }) else { assert false; return }
+        let start = r.s.d.rows.y(at).to_f32()
+        assert start > r.h
+        let more = false
+        for n in 0..80 {
+            let ev = ui.InputEvent { x: 90.0, y: 120.0, kind: .Wheel { dx: 0.0, dy: 5.25, precise: true },
+                rect: ui.Rect.new(0.0, 0.0, r.w, r.h), mods: ui.Mods {}, time_ns: n }
+            let _ = r.s.d.handle(r.s.files, .Input { ev })
+            if r.s.d.settle() {
+                assert !r.s.d.fits(r.w, r.h)
+                more = true
+                break
+            }
+        }
+        assert more && r.s.d.scroll.y + r.h >= start - 20.0
+        refit(mut r)
+        let wide = r.s.d.scroll.full_w
+        assert wide >= r.s.d.grid.measure_columns(line) * 3.0 + diffview.PAD_LEFT + diffview.PAD_RIGHT - 0.01
+        let host = r.s.d.grid.ruler.host()
+        r.s.d.grid.ruler.follow(host)
+        let ev = ui.InputEvent { x: 90.0, y: 120.0, kind: .Wheel { dx: 0.0, dy: 40.0, precise: true },
+            rect: ui.Rect.new(0.0, 0.0, r.w, r.h), mods: ui.Mods {}, time_ns: 81 }
+        let _ = r.s.d.handle(r.s.files, .Input { ev })
+        assert r.s.d.settle()
+        refit(mut r)
+        assert r.s.d.scroll.full_w == wide
+    }
+}
+
+test "unvisited files include their headers, fold spacing and trailing room in the offsets" {
+    let a = "before\n".repeat(12)
+    let z = "after\n".repeat(15)
+    let files = [file("a.txt", "${a}old\n$z", "${a}new\n$z"), file("b.txt", "old\n", "new\n")]
+    let d = diffview.Diff {}
+    d.show(files, ["a", "b"])
+    for split in [true, false] {
+        d.set_split(files, split)
+        d.fit(files, 640.0, diffview.HEADER_H)
+        assert d.scroll.y == 0.0 && d.rows.top(1) > d.h.to_f64()
+        let special: Vec<f32> = []
+        for f in d.rows.files {
+            for b in f.bands { if !b.kind.is_line() { special.push(b.h) } }
+        }
+        assert special == [44.0, 40.0, 40.0, 44.0, 8.0]
+        let n = if split { 1.0 } else { 2.0 }
+        let last = 44.0 + n * d.rows.heights.line + 8.0
+        assert d.rows.height() == d.rows.top(1) + last.to_f64()
+        assert d.scroll.full_h == d.rows.height().to_f32()
+    }
+}
+
+test "the same fit supplies short, tabbed and wide extents and skips unchanged text" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let line = std.text.repeat("岩", 90)
+        let hidden = std.text.repeat("w", 600)
+        let r = desk([
+            file("short", "", "abc\n"),
+            file("tab", "x", "abc\tdef ghi\n"),
+            file("wide", "a", line),
+            file("hidden", hidden, hidden)
+        ], 620.0, 490.0)
+        defer { r.close() }
+        for _ in 0..2 {
+            r.s.d.fit(r.s.files, r.w, r.h)
+            let seen = [f.widest for f in r.s.d.rows.files]
+            assert seen == [3u32, 14, 180, 0]
+            let columns = r.s.d.grid.measure_columns(line)
+            let width = columns * r.s.d.grid.code.char_w + diffview.PAD_LEFT + diffview.PAD_RIGHT
+            let room = r.s.d.code_room(r.s.files, 2)
+            assert room + r.s.d.scroll.most_x() >= width - 0.01
+            assert r.s.d.scroll.most_x() < hidden.len.to_f32() * r.s.d.grid.code.char_w - room
+            assert !r.s.d.settle()
+        }
+    }
+}
+
+test "a wheel hits a header button after an idle move across code" {
+    let files = [file("one", wide_lines(30, "old"), wide_lines(30, "new")), file("two", wide_lines(30, "old"), wide_lines(30, "new"))]
+    let d = diffview.Diff {}
+    d.show(files, ["one", "two"])
+    d.looks = [diffview.Look {}, diffview.Look { buttons: [diffview.Button { id: 1, label: "Open file", text: "Open file" }] }]
+    d.fit(files, 640.0, 250.0)
+    let first = ui.InputEvent { x: 465.0, y: 120.0, kind: .Move, rect: ui.Rect.new(0.0, 0.0, 640.0, 250.0), mods: ui.Mods {}, time_ns: 1 }
+    let next = ui.InputEvent { x: 605.0, ..first.clone() }
+    let _ = d.handle(files, .Input { ev: first.clone() })
+    assert d.is_idle(files, next)
+    let dy = d.rows.y(diffs.Spot { file: 1, band: 0 }).to_f32() + 20.0 - next.y
+    assert dy > 0.0
+    let wheel = ui.InputEvent { kind: .Wheel { dx: 0.0, dy, precise: true }, ..next.clone() }
+    let _ = d.handle(files, .Input { ev: wheel })
+    assert d.scroll.y == dy
+    assert d.is_idle(files, next)
+    assert !d.is_idle(files, first)
+}

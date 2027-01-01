@@ -1,0 +1,165 @@
+/// The nodes of layered diagrams, from plain shapes to classes and tables.
+namespace diagrams
+
+/// A node as it is drawn. `form` is what edges meet.
+struct Figure { form: Form, size: Size, zone: Option<u64>, body: Body }
+
+enum Body {
+    /// Text in the shape of the figure.
+    Label(Text, NodeStyle)
+    Start
+    End
+    /// Where states fork and join.
+    Bar
+    Class(ClassBox)
+    Table(Table)
+    Card(Card)
+}
+
+/// A class or a requirement: a name and two lists below it.
+struct ClassBox { kind: Option<Text>, name: Text, lists: Vec<Vec<Text>>, style: NodeStyle }
+
+/// An entity: a name over rows of cells, in columns with the given widths.
+struct Table { name: Text, rows: Vec<Vec<Text>>, columns: Vec<f32>, style: NodeStyle }
+
+/// Lines of text below each other in a filled shape, below a small person if it is one.
+struct Card { lines: Vec<(Text, Font)>, paint: Paint, person: bool }
+
+/// The room that the person takes above the text.
+const PERSON: f32 = 30.0
+const CELL_X: f32 = 10.0
+const CELL_Y: f32 = 5.0
+priv const MEMBER_WRAP: f32 = 240.0
+
+fn label_figure(form: Form, label: Text, zone: Option<u64>, style: NodeStyle) -> Figure {
+    Figure { form, size: form.size(label.size), zone, body: .Label(label.clone(), style) }
+}
+
+fn start_figure(zone: Option<u64>) -> Figure { Figure { form: .Circle, size: size(18.0, 18.0), zone, body: .Start } }
+fn end_figure(zone: Option<u64>) -> Figure { Figure { form: .Circle, size: size(22.0, 22.0), zone, body: .End } }
+fn bar_figure(zone: Option<u64>) -> Figure { Figure { form: .Rect, size: size(64.0, 8.0), zone, body: .Bar } }
+
+/// The font of the kind of a class, such as `interface`.
+priv fn Look.kind_font(look: Look) -> Font {
+    let f = look.font.sound()
+    Font { size: (f.size - 2.0).max(0.5), line: if f.line > 0.0 { (f.line - 4.0).max(0.5) } else { 0.0 }, italic: true, ..f }
+}
+
+fn class_figure(kind: Option<str>, name: str, lists: Vec<Vec<str>>, zone: Option<u64>, style: NodeStyle, look: Look) -> Figure needs { Type } {
+    let heading: Option<Text> = .None
+    if kind is .Some(k) { heading = .Some(set_within("«$k»", look.kind_font(), MEMBER_WRAP)) }
+    let title = set_within(name, look.font.sound().bold(), MEMBER_WRAP)
+    let w = title.size.w
+    let h = 16.0 + title.size.h
+    if heading is .Some(t) {
+        w = w.max(t.size.w)
+        h += t.size.h + 2.0
+    }
+    let set: Vec<Vec<Text>> = []
+    for list in lists {
+        let texts = [set_within(m, look.small(), MEMBER_WRAP) for m in list]
+        w = w.max(widest(texts))
+        if texts.len() > 0 {
+            let sum: f32 = 0.0
+            for t in texts { sum += t.size.h + 3.0 }
+            h += 9.0 + sum
+        }
+        set.push(texts)
+    }
+    Figure {
+        form: .Rect, size: size((w + 26.0).max(84.0), h.max(38.0)), zone
+        body: .Class(ClassBox { kind: heading, name: title, lists: set, style })
+    }
+}
+
+/// How high a row of a table is.
+fn row_height(cells: Vec<Text>) -> f32 { highest(cells) + CELL_Y * 2.0 }
+
+/// Draws a figure around `at`.
+fn Canvas.figure(mut c: Canvas, f: Figure, at: Pt, radius: f32, look: Look) {
+    let r = f.size.around(at)
+    match f.body {
+        .Start => { c.fill(ellipse(at, 8.0, 8.0), look.line) }
+        .End => {
+            c.shape(ellipse(at, 10.0, 10.0), look.node_fill, look.line, 1.5)
+            c.fill(ellipse(at, 5.5, 5.5), look.line)
+        }
+        .Bar => { c.fill(rounded(r, 2.0), look.line) }
+        .Label(label, style) => {
+            let first = c.shapes.len()
+            c.node(f.form, label, at, f.size, style.paint(look), look, radius)
+            // A width in the style is that of the outline, which is 1 wide otherwise.
+            if style.width is .Some(w) {
+                for i in first..c.shapes.len() {
+                    if c.shapes[i].pen is .Some(pen) { c.shapes[i].pen = .Some(Pen { width: pen.width * w, ..pen }) }
+                }
+            }
+        }
+        .Class(b) => { c.class_box(b, r, look) }
+        .Table(t) => { c.table(t, r, look) }
+        .Card(d) => { c.card(d, f.form, at, f.size, look) }
+    }
+}
+
+priv fn Canvas.class_box(mut c: Canvas, b: ClassBox, r: Rect, look: Look) {
+    let p = b.style.paint(look)
+    let mid = (r.x0 + r.x1) / 2.0
+    c.shape(rounded(r, 4.0), p.fill, p.border, 1.0)
+    let y = r.y0 + 8.0
+    if b.kind is .Some(t) {
+        c.label(t, pt(mid, y + t.size.h / 2.0), look.kind_font(), look.muted, .Center)
+        y += t.size.h + 2.0
+    }
+    c.label(b.name, pt(mid, y + b.name.size.h / 2.0), look.font.sound().bold(), p.text, .Center)
+    y += b.name.size.h + 8.0
+    for list in b.lists {
+        if list.is_empty() { continue }
+        c.line([pt(r.x0, y), pt(r.x1, y)], 1.0, p.border)
+        y += 6.0
+        for t in list {
+            c.label_at(t, pt(r.x0 + 12.0, y), look.small(), p.text, .Start)
+            y += t.size.h + 3.0
+        }
+        y += 3.0
+    }
+}
+
+priv fn Canvas.table(mut c: Canvas, t: Table, r: Rect, look: Look) {
+    let p = t.style.paint(look)
+    let head = t.name.size.h + CELL_Y * 2.0
+    c.shape(rounded(r, 4.0), p.fill, p.border, 1.0)
+    c.label(t.name, pt((r.x0 + r.x1) / 2.0, r.y0 + head / 2.0), look.font.bold(), p.text, .Center)
+    let y = r.y0 + head
+    for i in 0..t.rows.len() {
+        let h = row_height(t.rows[i])
+        if i % 2 == 1 { c.fill(box_outline(Rect { x0: r.x0 + 0.5, y0: y, x1: r.x1 - 0.5, y1: y + h }), p.text.alpha(0.035)) }
+        c.line([pt(r.x0, y), pt(r.x1, y)], if i == 0 { 1.0 } else { 0.5 }, if i == 0 { p.border } else { p.border.alpha(0.5) })
+        let x = r.x0
+        for k in 0..std.num.min(t.rows[i].len(), t.columns.len()) {
+            let cell = t.rows[i][k]
+            // Types and names come first, then keys and comments.
+            c.label_at(cell, pt(x + CELL_X, y + (h - cell.size.h) / 2.0), look.small(), if k >= 2 { look.muted } else { p.text }, .Start)
+            x += t.columns[k]
+        }
+        y += h
+    }
+}
+
+priv fn Canvas.card(mut c: Canvas, d: Card, form: Form, at: Pt, s: Size, look: Look) {
+    c.node(form, no_text(), at, s, d.paint, look, RECT_RADIUS)
+    let total: f32 = if d.person { PERSON } else { 0.0 }
+    let sum: f32 = 0.0
+    for (t, _) in d.lines { sum += t.size.h + 3.0 }
+    total = total + sum - 3.0
+    let lid: f32 = if form == .Cylinder { rim(s.w) } else { 0.0 }
+    let y = at.y - total / 2.0 + lid / 2.0
+    if d.person {
+        c.fill(ellipse(pt(at.x, y + 6.0), 6.0, 6.0), d.paint.text)
+        c.fill(arc(pt(at.x, y + 23.0), 11.0, 8.5, 180.0, 360.0, 16), d.paint.text)
+        y += PERSON
+    }
+    for (t, font) in d.lines {
+        c.label(t, pt(at.x, y + t.size.h / 2.0), font, d.paint.text, .Center)
+        y += t.size.h + 3.0
+    }
+}

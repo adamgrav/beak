@@ -1,0 +1,242 @@
+/// Bringing back windows at the size they had, without the first fit clamping their scroll.
+namespace beak
+
+priv fn again_frame(width: u32, height: u32) -> repo.Frame {
+    repo.Frame {
+        position: repo.pair(10, 20)
+        content_position: repo.pair(10, 48)
+        content_size: repo.pair(width * 2, height * 2)
+        scale: 2.0
+    }
+}
+
+priv fn again_root(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = folder("scroll-again-$name", [])
+    let code: str = ""
+    for i in 0..220u64 { code.push("line $i of the file\n") }
+    code.push("${std.text.repeat("wide ", 80)}end\n")
+    let md = "# Notes\n\n"
+    for i in 0..90u64 { md.push("Paragraph $i of a long page with enough words to wrap in a narrow window and make the page tall.\n\n") }
+    let _ = try std.sys.Fs.write_atomic("$root/code.rs", code)
+    let _ = try std.sys.Fs.write_atomic("$root/notes.md", md)
+    std.sys.Fs.resolve(root) ?? root
+}
+
+test "a short window keeps source scroll after the first fit and a late fit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = again_root("short-source")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.w = 640.0
+        s.h = 400.0
+        s.fit()
+        let x = s.pane.open[0].view.scroll.most_x() - 1.0
+        let y = s.pane.open[0].view.scroll.most_y() - 1.0
+        assert x > 0.0 && y > 0.0
+        s.pane.open[0].view.scroll.x = x
+        s.pane.open[0].view.scroll.y = y
+        s.keeping.frame = .Some(again_frame(640, 400))
+        let kept = s.as_kept()
+        assert kept.tabs[0].scroll == repo.pair(x, y)
+
+        // The default size would have clamped both before the short native size arrived.
+        let wider = Window.load(2, .Some(root.clone()), mut tx)
+        wider.open("code.rs", .None, true, mut tx)
+        wider.fit()
+        assert wider.pane.open[0].view.scroll.most_x() < x
+        assert wider.pane.open[0].view.scroll.most_y() < y
+
+        let there = Window.load(3, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.w == 640.0 && there.h == 400.0
+        there.fit()
+        there.w = 640.0
+        there.h = 400.0
+        there.fit()
+        assert there.pane.open[0].view.scroll.x == x
+        assert there.pane.open[0].view.scroll.y == y
+        assert there.as_kept() == kept
+    }
+}
+
+test "a short window keeps Markdown page scroll after the first fit and a late fit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = again_root("short-page")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.w = 640.0
+        s.h = 400.0
+        s.fit()
+        let y = s.pane.open[0].page.page.scroll.most_y() - 1.0
+        assert y > 0.0
+        s.pane.open[0].page.page.scroll.y = y
+        s.keeping.frame = .Some(again_frame(640, 400))
+        let kept = s.as_kept()
+        assert kept.tabs[0].page_scroll == y
+
+        let wider = Window.load(2, .Some(root.clone()), mut tx)
+        wider.open("notes.md", .None, true, mut tx)
+        wider.fit()
+        assert wider.pane.open[0].page.page.scroll.most_y() < y
+
+        let there = Window.load(3, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.w == 640.0 && there.h == 400.0
+        there.fit()
+        there.w = 640.0
+        there.h = 400.0
+        there.fit()
+        assert there.pane.open[0].page.page.scroll.y == y
+        assert there.as_kept() == kept
+    }
+}
+
+test "a short Markdown source tab keeps its source scroll" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = again_root("short-md-source")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.show_as(.Source, mut tx)
+        s.w = 640.0
+        s.h = 400.0
+        s.fit()
+        let x = s.pane.open[0].view.scroll.most_x() - 1.0
+        let y = s.pane.open[0].view.scroll.most_y() - 1.0
+        assert x > 0.0 && y > 0.0
+        s.pane.open[0].view.scroll.x = x
+        s.pane.open[0].view.scroll.y = y
+        s.keeping.frame = .Some(again_frame(640, 400))
+        let kept = s.as_kept()
+        assert kept.tabs[0].source && kept.tabs[0].scroll == repo.pair(x, y)
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.w == 640.0 && there.h == 400.0
+        there.fit()
+        there.w = 640.0
+        there.h = 400.0
+        there.fit()
+        assert there.pane.open[0].shown is .Source
+        assert there.pane.open[0].view.scroll.x == x
+        assert there.pane.open[0].view.scroll.y == y
+        assert there.as_kept() == kept
+    }
+}
+
+test "a tall window restores lower source and Markdown scroll" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = again_root("tall")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        s.w = 1440.0
+        s.h = 900.0
+        s.activate(0)
+        s.fit()
+        let x = s.pane.open[0].view.scroll.most_x() - 1.0
+        let y = s.pane.open[0].view.scroll.most_y() - 1.0
+        assert x > 0.0 && y > 0.0
+        s.pane.open[0].view.scroll.x = x
+        s.pane.open[0].view.scroll.y = y
+        s.activate(1)
+        s.fit()
+        let page = s.pane.open[1].page.page.scroll.most_y() - 1.0
+        assert page > 0.0
+        s.pane.open[1].page.page.scroll.y = page
+        s.keeping.frame = .Some(again_frame(1440, 900))
+        let kept = s.as_kept()
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.w == 1440.0 && there.h == 900.0
+        there.fit()
+        there.activate(0)
+        there.fit()
+        assert there.pane.open[0].view.scroll.x == x
+        assert there.pane.open[0].view.scroll.y == y
+        there.activate(1)
+        there.fit()
+        assert there.pane.open[1].page.page.scroll.y == page
+        assert there.as_kept() == kept
+    }
+}
+
+test "a short split window restores both panes' scroll" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = again_root("short-split")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("code.rs", .None, true, mut tx)
+        s.open("notes.md", .None, true, mut tx)
+        let first = s.pane.id
+        s.send_tab("notes.md", first, .Side { right: true }, false, mut tx)
+        s.w = 640.0
+        s.h = 400.0
+        s.fit()
+        let page = s.pane.open[0].page.page.scroll.most_y() - 1.0
+        assert page > 0.0
+        s.pane.open[0].page.page.scroll.y = page
+        s.use_side(false, mut tx)
+        s.fit()
+        let x = s.pane.open[0].view.scroll.most_x() - 1.0
+        let y = s.pane.open[0].view.scroll.most_y() - 1.0
+        assert x > 0.0 && y > 0.0
+        s.pane.open[0].view.scroll.x = x
+        s.pane.open[0].view.scroll.y = y
+        s.keeping.frame = .Some(again_frame(640, 400))
+        let kept = s.as_kept()
+        let .Some(side) = kept.beside.clone() else { assert false; return }
+        assert kept.tabs[0].path == "code.rs" && kept.tabs[0].scroll == repo.pair(x, y)
+        assert side.tabs[0].path == "notes.md" && side.tabs[0].page_scroll == page
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept.clone(), mut tx)
+        assert there.w == 640.0 && there.h == 400.0
+        there.fit()
+        there.w = 640.0
+        there.h = 400.0
+        there.fit()
+        assert there.pane.open[0].path == "code.rs"
+        assert there.pane.open[0].view.scroll.x == x && there.pane.open[0].view.scroll.y == y
+        assert there.beside.len() == 1
+        assert there.beside[0].open[0].path == "notes.md"
+        assert there.beside[0].open[0].page.page.scroll.y == page
+        assert there.as_kept() == kept
+    }
+}
+
+test "a cold window stays at the default room and a frameless restore keeps its scroll" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = again_root("cold")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let cold = Window.load(1, .Some(root.clone()), mut tx)
+        cold.open("code.rs", .None, true, mut tx)
+        assert cold.w == 1440.0 && cold.h == 900.0
+        cold.fit()
+        assert cold.pane.open[0].view.scroll.x == 0.0 && cold.pane.open[0].view.scroll.y == 0.0
+        let x = cold.pane.open[0].view.scroll.most_x() - 1.0
+        let y = cold.pane.open[0].view.scroll.most_y() - 1.0
+        assert x > 0.0 && y > 0.0
+        cold.pane.open[0].view.scroll.x = x
+        cold.pane.open[0].view.scroll.y = y
+        let kept = cold.as_kept()
+        assert kept.frame is .None
+
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.bring_back(kept, mut tx)
+        assert there.w == 1440.0 && there.h == 900.0
+        there.fit()
+        assert there.pane.open[0].view.scroll.x == x
+        assert there.pane.open[0].view.scroll.y == y
+    }
+}

@@ -1,0 +1,138 @@
+/// What Git and the disk are asked to do.
+namespace repo
+
+/// Something that is done in its turn, one after the other.
+@derive(Eq)
+pub enum Op {
+    /// Check only conflicted files for which no markers were approved.
+    Stage { paths: Vec<str>, check: Vec<str> = [] }
+    Unstage { shown: Vec<ChangeStamp> }
+    Discard {
+        /// As they were shown.
+        tracked: Vec<Change>
+        untracked: Vec<ChangeStamp>
+        /// Paths and the text of these that was not saved when it was asked whether to discard them.
+        unsaved: Vec<(str, str)>
+    }
+    /// Stages `to` as the text of a file, if `from` still is. With `staged`, this takes back what
+    /// was staged.
+    Index { path: str, from: str, to: str, staged: bool }
+    /// Writes a file, if it still holds `from`.
+    Rewrite { path: str, from: str, to: str }
+    /// Moves files or folders to the Trash.
+    Trash { paths: Vec<str> }
+    /// Copies files or folders from anywhere into this folder.
+    Copy { from: Vec<str>, folder: str }
+    /// Moves on to what was fetched.
+    FastForward
+    /// Checks out this branch, which may only be on this remote.
+    Switch { name: str, remote: Option<str> }
+    /// Makes a branch and checks it out.
+    Branch { name: str }
+    /// Settles the conflict in a file with our version of all of it, or else theirs.
+    Take { expected: ChangeStamp, ours: bool }
+    /// Finishes what Git is in the middle of.
+    GoOn { doing: Doing }
+    /// Goes back to how it was before that.
+    Abort { doing: Doing, expected: Vec<ChangeStamp> }
+    /// Stages the files first, if any.
+    Commit { message: str, paths: Vec<str> }
+    /// Gives the last commit this message, and what is staged as well, if it still is this one.
+    Amend { message: str, id: str }
+    Replace { what: Replace }
+    /// Writes files back as they were.
+    Restore { files: Vec<Rewrite> }
+}
+
+/// What talks to a remote. It may take long, so it doesn't hold up the rest.
+@derive(Eq, Show)
+pub enum Sync {
+    Fetch
+    /// Only the first half: moving on to what was fetched changes files, and waits its turn.
+    Pull
+    Push
+    /// To this remote, for the first time.
+    Publish { remote: str }
+}
+
+/// What it is called while it is done, and whether it is up to Git, which can be stopped.
+pub fn Op.doing(op: Op) -> (str, bool) {
+    match op {
+        .Stage { .. } | .Index { staged: false, .. } => ("Staging…", true)
+        .Unstage { .. } | .Index { staged: true, .. } => ("Unstaging…", true)
+        .Discard { .. } => ("Discarding…", true)
+        .Commit { .. } | .Amend { .. } => ("Committing…", true)
+        .Switch { .. } | .Branch { .. } => ("Switching branches…", true)
+        .FastForward => ("Pulling…", true)
+        .Take { .. } => ("Resolving…", true)
+        .GoOn { .. } => ("Continuing…", true)
+        .Abort { .. } => ("Aborting…", true)
+        .Rewrite { .. } => ("Discarding…", false)
+        .Trash { .. } => ("Moving to the Trash…", false)
+        .Copy { .. } => ("Copying…", false)
+        .Replace { .. } => ("Replacing…", false)
+        .Restore { .. } => ("Undoing…", false)
+    }
+}
+
+/// Does `op` in `root`. [[Op.Replace]] is not done here, as it has more to say than whether it worked.
+fn Op.run(op: Op, root: str) -> Option<str> needs { Machine, Trash, std.tasks.Tasks } fails { Fault } {
+    match op {
+        .Stage { paths, check } => {
+            let widths = marker_sizes(root, check)?
+            for i in 0..check.len() {
+                let path = check[i]
+                if (try read("$root/$path")) is .Ok(file) && has_markers(file.text, widths[i]) {
+                    fail Fault.new("$path has conflict markers again. Check the file before staging it.")
+                }
+            }
+            stage(root, paths)?
+        }
+        .Unstage { shown } => unstage(root, shown.view_of())?
+        .Discard { tracked, untracked, .. } => discard(root, tracked, untracked)?
+        .Index { path, from, to, .. } => write_index(root, path, from, to)?
+        .Rewrite { path, from, to } => {
+            return try { save("$root/$path", .Some(from.clone()), to)? } catch {
+                SaveError.Changed => fail Fault.changed_meanwhile()
+                SaveError.Failed { why } => fail why
+            }
+        }
+        .Trash { paths } => trash(root, paths)?
+        .Copy { from, folder } => copy_entries(root, from, folder)?
+        .FastForward => fast_forward(root)?
+        .Switch { name, remote } => switch(root, name, remote)?
+        .Branch { name } => create_branch(root, name)?
+        .Take { expected, ours } => {
+            check_paths(root, [expected.clone()])?
+            take(root, expected.path, ours)?
+        }
+        .GoOn { doing } => go_on(root, doing)?
+        .Abort { doing, expected } => {
+            let fresh = snapshot(root, .Stages)?
+            if fresh.doing != .Some(doing) || fresh.stamps() != expected { fail Fault.changed_meanwhile() }
+            // Git protects unrelated untracked files during a merge abort.
+            // Other operations, such as a rebase, can reset the whole tree.
+            for c in expected {
+                if doing is .Merge && c.status is .Untracked { continue }
+                c.require_known()?
+            }
+            abort(root, doing)?
+        }
+        .Commit { message, paths } => {
+            stage(root, paths)?
+            commit(root, message)?
+        }
+        .Amend { message, id } => amend(root, id, message)?
+        .Replace { .. } => {}
+        .Restore { files } => return restore(root, files)?
+    }
+    .None
+}
+
+fn Sync.run(sync: Sync, root: str) needs { std.sys.Process, Shell } fails { Fault } {
+    match sync {
+        .Fetch | .Pull => fetch(root)?
+        .Push => push(root)?
+        .Publish { remote } => publish(root, remote)?
+    }
+}

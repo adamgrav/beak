@@ -1,0 +1,109 @@
+namespace terminal
+
+priv fn stream_shown(s: Screen) -> str {
+    let out = ""
+    for i in 0..s.size.lines {
+        if i > 0 { out.push("/") }
+        out.push(s.t.row_text(i))
+    }
+    out
+}
+
+test "inline graphics are classified as ignored payloads" {
+    assert seen("\x1b_G") == .Graphic { len: 3 }
+    assert seen("\x1b_") == .Unfinished
+    assert seen("\x1b_25a1;") == .Plain { len: 2 }
+    assert seen("\x1bP") == .Unfinished
+    assert seen("\x1bPq") == .Graphic { len: 3 }
+    let sixel = "\x1bP0;1;0q"
+    assert seen(sixel) == .Graphic { len: sixel.len }
+    assert seen("\x1bP\x07q") == .Graphic { len: 4 }
+    assert seen("\x1bP+q") == .Plain { len: 2 }
+    assert seen("\x1bP$$q") == .Plain { len: 2 }
+    assert seen("\x1bP1:2q") == .Plain { len: 2 }
+    assert seen("\x1bP1;2;3;4q") == .Plain { len: 2 }
+    assert seen("\x1bPa") == .Plain { len: 2 }
+    assert seen("\x1bP\x18q") == .Plain { len: 2 }
+    let cut = "\x1bP1\x1b[?2027h"
+    assert seen(cut) == .Plain { len: 2 }
+}
+
+test "graphic payloads stop at escape or cancel" {
+    let payload: [u8] = "abc\x1b\\def\x18ghi\x1ajkl"
+    assert skip_graphic(payload, 0) == 3
+    assert skip_graphic(payload, 4) == 8
+    assert skip_graphic(payload, 5) == 8
+    assert skip_graphic(payload, 9) == 12
+    assert skip_graphic(payload, 13) == payload.len
+    assert seen("\x1bc") == .Reset { len: 2 }
+}
+
+test "DEC mode 2027 is removed from multi-mode sequences" {
+    assert seen("\x1b[?2027h") == .Dropped { len: 8 }
+    assert seen("\x1b[?2027;2027l") == .Dropped { len: 13 }
+    let many = "\x1b[?2027;25h"
+    assert seen(many) == .Modes { len: many.len }
+    assert without_2027(many) == "\x1b[?25h"
+    assert without_2027("\x1b[?25;2027;1049h") == "\x1b[?25;1049h"
+    assert without_2027("\x1b[?02027;25h") == "\x1b[?25h"
+    assert without_2027("\x1b[?2027:1;25h") == "\x1b[?25h"
+    assert without_2027("\x1b[?25;;2027;2026h") == "\x1b[?25;;2026h"
+    assert seen("\x1b[?2026h") == .Together { len: 8 }
+    assert seen("\x1b[?25h") == .Change { len: 6, what: .Mode }
+    let cancelled = "\x1b[?2027;25\x1bh"
+    assert seen(cancelled) == .Plain { len: cancelled.len - 2 }
+}
+
+test "partial sequences wait for their end" {
+    let kitty: [u8] = "\x1b_G"
+    let kitty_end: u64 = kitty.len - 1
+    for i in 0..kitty_end { assert seen(kitty[0..i + 1]) == .Unfinished }
+    assert seen(kitty) == .Graphic { len: 3 }
+    let sixel: [u8] = "\x1bP0;1;0q"
+    let sixel_end: u64 = sixel.len - 1
+    for i in 0..sixel_end { assert seen(sixel[0..i + 1]) == .Unfinished }
+    assert seen(sixel) == .Graphic { len: sixel.len }
+    let mode: [u8] = "\x1b[?2027;25h"
+    let mode_end: u64 = mode.len - 1
+    for i in 0..mode_end { assert seen(mode[0..i + 1]) == .Unfinished }
+    assert seen(mode) == .Modes { len: mode.len }
+}
+
+test "inline graphics leave cursor and screen alone" {
+    let s = Screen.new(Size { columns: 20, lines: 5 })
+    let out = Outcome {}
+    s.feed("a\x1b_Ga=T,f=32,s=1,v=1;AQIDBA==\x1b\\b", 0, mut out)
+    s.feed("\x1bPq#0;2;0;0;0~\x1b\\c", 0, mut out)
+    assert stream_shown(s) == "abc////"
+    assert s.t.cursor().col == 3
+    let chunk: [u8] = "\x1b_Ga=T,f=32,s=1,v=1;AQIDBA==\x1b\\d\x1bPq#0;2;0;0;0~\x1b\\e"
+    for i in 0..chunk.len { s.feed(chunk[i..i+1], 0, mut out) }
+    assert stream_shown(s) == "abcde////"
+}
+
+test "reset interrupts an ignored graphic" {
+    let s = Screen.new(Size { columns: 10, lines: 5 })
+    let out = Outcome {}
+    s.feed("a\x1b_Gjunk\x1bcb", 0, mut out)
+    assert stream_shown(s) == "b////"
+}
+
+test "filtered modes keep the others across chunks, cancel and reset" {
+    let s = Screen.new(Size { columns: 10, lines: 2 })
+    let out = Outcome {}
+    let hide = "\x1b[?2027;25l"
+    let bytes: [u8] = hide
+    for i in 0..bytes.len { s.feed(bytes[i..i + 1], 0, mut out) }
+    assert !s.modes().cursor_visible && !s.modes().grapheme_cluster
+    s.feed("\x1b[?2027;25h", 0, mut out)
+    assert s.modes().cursor_visible && !s.modes().grapheme_cluster
+    s.feed("\x1b[?2027;25l", 0, mut out)
+    s.feed("\x1b[?2027;25\x18h", 0, mut out)
+    assert !s.modes().cursor_visible && !s.modes().grapheme_cluster
+    s.feed("\x1bc", 0, mut out)
+    assert s.modes().cursor_visible && !s.modes().grapheme_cluster
+    s.feed("one\r\ntwo", 0, mut out)
+    s.select_all()
+    s.feed("\x1b[?2027;1049h", 0, mut out)
+    assert s.selection is .None && s.t.is_alt_screen()
+}

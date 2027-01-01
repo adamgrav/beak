@@ -1,0 +1,134 @@
+/// Which files of a diff were looked through already.
+///
+/// Marks follow the path and both sides of the change. They survive staging and
+/// committing, and disappear when the contents change.
+namespace repo
+
+/// How many marks are kept for a repository. The oldest go first.
+priv const MOST_MARKS: u64 = 5000
+
+/// What was seen, by [[Change.print]], and when it was marked, in milliseconds since 1970.
+pub struct Reviewed {
+    pub marks: std.Map<u64, u64> = std.Map.new()
+}
+
+/// Whether `c` can be marked as reviewed: what it holds was read, and has a fingerprint.
+pub fn can_mark(c: Change) -> bool {
+    c.print != 0 && c.unread is .None
+}
+
+/// Whether the change was marked as reviewed.
+pub fn Reviewed.has(r: Reviewed, c: Change) -> bool {
+    can_mark(c) && r.marks.contains(c.print)
+}
+
+/// How many of `changes` were marked as reviewed.
+pub fn Reviewed.count(r: Reviewed, changes: Vec<Change>) -> u64 {
+    let count = 0u64
+    for c in changes {
+        if r.has(c) { count += 1 }
+    }
+    count
+}
+
+/// Marks `print` as reviewed, or takes the mark away. When there are too many, the oldest go
+/// first, with the first in number order when they were marked at the same time.
+pub fn Reviewed.set(mut r: Reviewed, print: u64, on: bool, at: u64) {
+    if !on {
+        let _ = r.marks.remove(print)
+        return
+    }
+    if print == 0 { return }
+    let _ = r.marks.insert(print, at)
+    while r.marks.len() > MOST_MARKS {
+        let oldest = oldest_mark(r.marks)
+        let _ = r.marks.remove(oldest)
+    }
+}
+
+/// Marks `c` as reviewed, or takes the mark away, unless it is unread or has no fingerprint. Says
+/// whether the mark was changed.
+pub fn Reviewed.mark(mut r: Reviewed, c: Change, on: bool, at: u64) -> bool {
+    if !can_mark(c) { return false }
+    r.set(c.print, on, at)
+    true
+}
+
+/// Reads the marks for `root`, which another window may have changed. A missing file clears
+/// the marks. An unreadable one leaves them alone.
+pub fn Reviewed.read(mut r: Reviewed, state: str, root: str) needs { std.sys.Fs } {
+    let file = reviewed_file(state, root)
+    let loaded = try { read_reviewed(file)? } catch { _ => return }
+    r = loaded
+}
+
+/// Writes the marks for `root` into the state folder, or removes the file when there are none.
+pub fn Reviewed.save(r: Reviewed, state: str, root: str) needs { std.sys.Fs } fails { Fault } {
+    write_reviewed(reviewed_file(state, root), r)?
+}
+
+/// The oldest mark, and the first in number order among the oldest.
+priv fn oldest_mark(marks: std.Map<u64, u64>) -> u64 {
+    let keys = marks.keys_view()
+    let values = marks.values_view()
+    let id: u64 = keys[0]
+    let at: u64 = values[0]
+    for i in 1..keys.len {
+        let other = values[i]
+        if other < at || (other == at && keys[i] < id) {
+            id = keys[i]
+            at = other
+        }
+    }
+    id
+}
+
+/// Where the marks on the repository at `root` are kept.
+pub fn reviewed_file(state: str, root: str) -> str {
+    // The same from one version to the next, as [[notes_file]] does.
+    let name = ""
+    name.push_hex_u64(fnv1a(root), 16)
+    "$state/reviewed/$name.json"
+}
+
+/// The marks in `file`: none if it isn't there. Fails if they can't be read, so that they are not
+/// written over.
+pub fn read_reviewed(file: str) -> Reviewed needs { std.sys.Fs } fails { Fault } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Reviewed {}
+        std.sys.IoError { path, kind } => fail Fault.io(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Fault.new("it is not UTF-8 text")
+    }
+    let saved = std.json.decode<std.Map<str, u64>>(text) ?? fail Fault.new("the reviewed marks make no sense")
+    let marks = Reviewed {}
+    let ids = saved.keys_view()
+    let times = saved.values_view()
+    for i in 0..ids.len {
+        let id = std.text.parse_u64(ids[i]) ?? fail Fault.new("a mark has no number")
+        // Preserve the entire map when opening a file. The cap applies when marking a change.
+        let _ = marks.marks.insert(id, times[i])
+    }
+    marks
+}
+
+/// Keeps `r` in `file`, which goes when there are no marks.
+pub fn write_reviewed(file: str, r: Reviewed) needs { std.sys.Fs } fails { Fault } {
+    if r.marks.is_empty() {
+        forget_file(file)?
+        return
+    }
+    private_store(std.path.parent(file) ?? "/", "reviewed")?
+    let saved: std.Map<str, u64> = std.Map.new()
+    for (id, when) in sorted_marks(r.marks) { let _ = saved.insert("$id", when) }
+    put_whole(file, std.json.encode(saved), true)?
+}
+
+/// The entries of `marks` in number order.
+priv fn sorted_marks(marks: std.Map<u64, u64>) -> Vec<(u64, u64)> {
+    let keys = marks.keys_view()
+    let values = marks.values_view()
+    let out: Vec<(u64, u64)> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len { out.push((keys[i], values[i])) }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}

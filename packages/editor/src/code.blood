@@ -1,0 +1,438 @@
+/// A text shown as code: numbers beside the lines, every character in its column, and as wide and
+/// long as it is. Only what shows is drawn.
+namespace editor
+
+/// A place that is marked, such as one that was looked for.
+@derive(Copy)
+pub struct Mark { pub from: u64, pub to: u64, pub color: ui.Color, pub ring: Option<ui.Color> = .None }
+
+/// What stands at the left edge beside some lines, from `first` to `last`. A press on it is told
+/// to the app instead of selecting the line.
+@derive(Copy)
+pub struct Beside { pub first: u64, pub last: u64, pub look: Look }
+@derive(Copy, Eq)
+pub enum Look { Bar { color: u32 }, Dot { color: u32 } }
+
+/// Whole rows with a faint background and a bar beside their numbers.
+/// The range is zero-based, excluding end.
+@derive(Copy)
+pub struct LineFill { pub from: u64, pub end: u64, pub color: u32 }
+
+pub struct Code {
+    pub fills: Vec<LineFill> = []
+    pub scroll: kit.Scroll = kit.Scroll {}
+    pub grid: Grid = Grid {}
+    /// The app sets these to have them shown.
+    pub marks: Vec<Mark> = []
+    pub beside: Vec<Beside> = []
+    pub focused: bool = false
+    pub blink: Blink = Blink {}
+    /// How much room there is, with the numbers.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    held: Held = .Nothing
+    /// The horizontal viewport starts after the line numbers and scrolls
+    /// vertically with the code. Its thumb is on the last row of the viewport.
+    over_x: bool = false
+    /// The lines selected from the numbers, from which on.
+    lines_from: Option<u64> = .None
+    /// Where the pointer is while a button is down, for scrolling at the edges.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    composing: str = ""
+    composing_at: u64 = 0
+    brackets: Option<(u64, u64)> = .None
+    /// The text and the caret that the brackets are of.
+    seen: Option<(u64, u64)> = .None
+    /// Retain the widest shaped line as it scrolls out of view.
+    measured_for: Option<(u64, kit.Code, u64)> = .None
+    measured_columns: f32 = 0.0
+    /// The viewport already included in that maximum for this revision.
+    measured_rows: Option<(u64, u64)> = .None
+}
+
+/// What an event did.
+pub struct Outcome {
+    pub did: Did
+    /// The text is another.
+    pub changed: bool
+    /// A press on something in `beside`, at this line.
+    pub pressed: Option<u64> = .None
+    /// The button is held past the edge: call `tick` again soon.
+    pub again: bool = false
+}
+
+pub const PAD_Y: f32 = 8.0
+pub const PAD_X: f32 = 10.0
+
+/// How wide the numbers and the room around them are.
+pub fn Code.gutter(c: Code, e: Edit) -> f32 {
+    let digits: u64 = 1
+    let n = e.text.lines()
+    while n >= 10 {
+        n /= 10
+        digits += 1
+    }
+    (std.num.max(digits, 2).to_f32() * c.grid.code.char_w + PAD_X * 2.0).ceil()
+}
+
+/// Takes in how much room there is. To be called whenever that or the text was changed other than
+/// by an event.
+pub fn Code.fit(mut c: Code, e: Edit, w: f32, h: f32) {
+    let resized = c.w != w || c.h != h
+    c.w = w
+    c.h = h
+    c.keep(e, resized && c.is_composing())
+}
+
+/// The preview can extend past the longest line even though the text
+/// and its revision have not changed. Keep it through every relayout.
+priv fn Code.fit_scroll(mut c: Code, e: Edit) {
+    let code = c.grid.code
+    let key = (e.rev(), code, c.grid.ruler.generation())
+    if c.measured_for != .Some(key) {
+        c.measured_for = .Some(key)
+        c.measured_columns = 0.0
+        c.measured_rows = .None
+    }
+    let columns = std.num.max(e.text.widest().to_f32(), c.measured_columns)
+    if !c.composing.is_empty() {
+        let line = e.text.line_of(c.focus(e))
+        let (whole, _, _, _) = composed_line(e, c.composing, line)
+        columns = std.num.max(columns, c.grid.measure_columns(whole))
+    }
+    c.scroll.fit(std.num.max(c.w - c.gutter(e), 0.0), c.h, columns * code.char_w + PAD_X * 2.0, e.text.lines().to_f32() * code.line_h + PAD_Y * 2.0)
+}
+
+priv fn Code.keep(mut c: Code, e: Edit, reveal: bool = false) {
+    c.fit_scroll(e)
+    if reveal { c.show_caret(e) }
+    let caret = c.focus(e)
+    if c.seen != .Some((e.rev(), caret)) {
+        c.seen = .Some((e.rev(), caret))
+        c.brackets = if e.has_selection() { .None } else { e.text.brackets(caret) }
+    }
+    let (first, end) = c.lines(e)
+    let wide = c.measured_columns
+    let (a, b) = c.measured_rows ?? (0, 0)
+    e.text.each_mixed(first, std.num.min(end, a)) { line => wide = std.num.max(wide, c.grid.measured(line)) }
+    e.text.each_mixed(std.num.max(first, b), end) { line => wide = std.num.max(wide, c.grid.measured(line)) }
+    c.measured_rows = .Some((std.num.min(first, end), end))
+    if wide > c.measured_columns {
+        c.measured_columns = wide
+        if wide > e.text.widest().to_f32() {
+            c.fit_scroll(e)
+            if reveal { c.show_caret(e) }
+        }
+    }
+}
+
+/// Finds out how wide the writing is that no grid fits. The app's loop calls this after events.
+/// A true result calls for one more paint, even if the longest row did
+/// not change. Individual runs, the caret or a selection can still move.
+pub fn Code.settle(mut c: Code, e: Edit) -> bool needs { ui.WindowHost } {
+    if !c.grid.ruler.settle() { return false }
+    c.measured_rows = .None
+    c.keep(e, c.is_composing())
+    true
+}
+
+/// The first and one past the last of the lines that show.
+pub fn Code.lines(c: Code, e: Edit) -> (u64, u64) {
+    let h = c.grid.code.line_h
+    let first = std.num.min((std.num.max(c.scroll.y - PAD_Y, 0.0) / h).to_u64(), e.text.lines())
+    (first, std.num.min(((c.scroll.y + c.h - PAD_Y) / h).ceil().to_u64(), e.text.lines()))
+}
+
+/// Where a place is, from the top left corner of the view.
+pub fn Code.place(c: Code, e: Edit, at: u64) -> (f32, f32) {
+    let at = if c.is_composing() && at == e.caret().focus { e.caret().from() } else { at }
+    let line = e.text.line_of(at)
+    let start = e.text.line_start(line)
+    let s = e.text.line(line)
+    let col = if !c.composing.is_empty() {
+        let (whole, lo, hi, has) = composed_line(e, c.composing, line)
+        let local = at - start
+        let more = if has { c.composing.len } else { 0 }
+        let edge = if at == e.caret().from() && has {
+            lo + c.composing_at
+        } else if local <= lo { local } else if local >= hi { local - hi + lo + more } else { lo + more }
+        c.grid.column(whole, edge)
+    } else {
+        c.grid.column(s, at - start)
+    }
+    let x = col * c.grid.code.char_w
+    (c.gutter(e) + PAD_X + x - c.scroll.x, PAD_Y + line.to_f32() * c.grid.code.line_h - c.scroll.y)
+}
+
+/// The caret's rectangle in the view, which is where an input method shows its choices.
+pub fn Code.caret_rect(c: Code, e: Edit) -> ui.Rect {
+    let (x, y) = c.place(e, e.caret().focus)
+    ui.Rect.new(x, y, 1.5, c.grid.code.line_h)
+}
+
+/// The place nearest to a point of the view, and the character under it.
+pub fn Code.hit(c: Code, e: Edit, x: f32, y: f32) -> (u64, u64) {
+    let row = (y + c.scroll.y - PAD_Y) / c.grid.code.line_h
+    if row < 0.0 { return (0, 0) }
+    if row >= e.text.lines().to_f32() { return (e.text.len(), e.text.len()) }
+    let line = row.to_u64()
+    let s = e.text.line(line)
+    let start = e.text.line_start(line)
+    let col = (x - c.gutter(e) - PAD_X + c.scroll.x) / c.grid.code.char_w
+    let at = c.grid.at_column(s, col)
+    let under = if at > 0 && c.grid.column(s, at) > col && !(at < s.len && c.grid.column(s, at) > c.grid.column(s, s.len)) { std.text.prev_grapheme(s, at) } else { at }
+    (start + at, start + under)
+}
+
+/// Shows the caret, going no further than is needed.
+pub fn Code.reveal(mut c: Code, e: Edit) { c.keep(e, true) }
+
+priv fn Code.show_caret(mut c: Code, e: Edit) {
+    // Match the native caret viewport on both axes. Padding belongs to
+    // the scrolled content. A jump to column zero can leave it offscreen.
+    let r = c.caret_rect(e)
+    let gutter = c.gutter(e)
+    let dx = if r.x < gutter { r.x - gutter } else { std.num.max(0.0, r.x + r.w - c.w) }
+    let dy = if r.y < 0.0 { r.y } else { std.num.max(0.0, r.y + r.h - c.h) }
+    if dx != 0.0 || dy != 0.0 { let _ = c.scroll.by(dx, dy) }
+}
+
+/// Shows a range in the middle if it is out of sight, or too near the top, where the find bar may
+/// cover it.
+pub fn Code.reveal_range(mut c: Code, e: Edit, from: u64, to: u64) {
+    let code = c.grid.code
+    let y = e.text.line_of(from).to_f32() * code.line_h
+    let top = c.scroll.y
+    let margin = 2.0 * code.line_h
+    if y < top + margin && top > 0.0 || y + margin > top + c.h { top = std.num.max(y - c.h / 2.0, 0.0) }
+    let line = e.text.line_of(to)
+    let right = c.grid.column(e.text.line(line), to - e.text.line_start(line)) * code.char_w
+    let room = c.w - c.gutter(e)
+    c.keep(e)
+    let _ = c.scroll.to(if right + 80.0 > room { right + 160.0 - room } else { 0.0 }, top)
+    c.keep(e)
+}
+
+/// Whether an event is for the text. The rest is left to the app, such as its own shortcuts and
+/// a pointer that only passes over.
+pub fn Code.wants(c: Code, e: Edit, ev: ui.InputEvent) -> bool {
+    match ev.kind {
+        .Down { button, clicks: _ } => button == .Left
+        .Move => !(c.held is .Nothing) || c.lines_from is .Some(_) || c.scroll.is_held() || c.scroll.is_held(true) || !c.scroll.near || c.scroll.over != c.over_bar(ev.x) || c.over_x != c.on_across(ev.x, ev.y)
+        .Key { key, repeat: _ } => !c.composing.is_empty() || e.takes(key, ev.mods)
+        .KeyUp { key: _ } | .Mods => false
+        .Leave => c.scroll.near
+        _ => true
+    }
+}
+priv fn Code.over_bar(c: Code, x: f32) -> bool { x >= c.w - kit.BAR_W && x <= c.w && c.scroll.most_y() > 0.0 }
+
+fn Code.across_y(c: Code) -> f32 { c.h + (c.scroll.most_y() - c.scroll.y) }
+
+fn Code.across_thumb(c: Code) -> Option<(f32, f32)> {
+    let (at, long) = kit.thumb_on(c.scroll.w - 4.0, c.scroll.w, c.scroll.most_x(), c.scroll.x)?
+    .Some((c.w - c.scroll.w + 2.0 + at, long))
+}
+
+priv fn Code.on_across(c: Code, x: f32, y: f32) -> bool {
+    x >= c.w - c.scroll.w && x < c.w && y <= c.h && y >= c.across_y() - 14.0 && c.scroll.most_x() > 0.0 && c.scroll.w > 28.0
+}
+
+priv fn Code.horizontal(c: Code) -> kit.Track {
+    kit.Track { across: true, start: c.w - c.scroll.w + 2.0, length: c.scroll.w - 4.0, room: c.scroll.w }
+}
+
+/// Does what an event asks for. The window must be drawn again after it.
+pub fn Code.handle(mut c: Code, mut e: Edit, ev: ui.InputEvent, bars: kit.Bars = kit.Bars {}) -> Outcome {
+    let (x, y) = (c.scroll.x, c.scroll.y)
+    let held_x = c.over_x || c.scroll.is_held(true)
+    let held_y = c.scroll.over || c.scroll.is_held()
+    let out = c.input(mut e, ev, bars)
+    if c.scroll.repeat_at() is .Some(_) { out.again = true }
+    let left_x = held_x && !c.over_x && !c.scroll.is_held(true)
+    let left_y = held_y && !c.scroll.over && !c.scroll.is_held()
+    c.scroll.indicate(ev.time_ns, x != c.scroll.x || left_x, y != c.scroll.y || left_y)
+    out
+}
+
+priv fn Code.input(mut c: Code, mut e: Edit, ev: ui.InputEvent, bars: kit.Bars) -> Outcome {
+    let was = e.rev()
+    let out = Outcome { did: Did {}, changed: false }
+    let shows = false
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button != .Left { return out }
+            c.blink.touch(ev.time_ns)
+            c.x = ev.x
+            c.y = ev.y
+            let jump = bars.jump != ev.mods.opt
+            if c.scroll.grab(ev.x - (c.w - c.scroll.w), ev.y, 0.0, jump, bars.now) { return out }
+            if c.on_across(ev.x, ev.y) {
+                let t = c.horizontal()
+                if c.scroll.take_track(t, ev.x, jump, bars.now) { return out }
+            }
+            c.end_composing()
+            if ev.x < c.gutter(e) - 1.0 {
+                let (at, _) = c.hit(e, ev.x, ev.y)
+                let line = e.text.line_of(at)
+                if c.is_beside(line) { out.pressed = .Some(line) } else {
+                    c.lines_from = .Some(if ev.mods.shift { e.text.line_of(e.caret().anchor) } else { line })
+                    c.select_lines(mut e, line)
+                }
+            } else {
+                let (at, under) = c.hit(e, ev.x, ev.y)
+                c.held = e.press(at, under, ev.x, ev.y, clicks, ev.mods)
+            }
+        }
+        .Move => {
+            c.scroll.near = true
+            c.scroll.over = c.over_bar(ev.x)
+            c.over_x = c.on_across(ev.x, ev.y)
+            c.x = ev.x
+            c.y = ev.y
+            if c.scroll.is_held() { c.scroll.drag(ev.y) } else if c.scroll.is_held(true) { let t = c.horizontal(); c.scroll.pull_track(t, ev.x) } else { out.again = c.follow(mut e) }
+        }
+        .Up { button: _ } => {
+            if c.scroll.is_held(true) || c.scroll.is_held() { c.scroll.release(); return out }
+            let (at, _) = c.hit(e, ev.x, ev.y)
+            e.release(std.mem.replace(mut c.held, .Nothing), at, ev.mods)
+            c.lines_from = .None
+            c.scroll.release()
+        }
+        .Cancel => {
+            c.held = .Nothing
+            c.lines_from = .None
+            c.scroll.release()
+        }
+        .Leave => { c.scroll.over = false; c.scroll.near = false; c.over_x = false }
+        .Wheel { dx, dy, precise: _ } => { let _ = c.scroll.by(dx, dy) }
+        .Key { key, repeat: _ } => {
+            if !c.composing.is_empty() {
+                if !is_history(key, ev.mods) { return out }
+                c.end_composing()
+            }
+            c.blink.touch(ev.time_ns)
+            let page = std.num.max((c.h / c.grid.code.line_h).to_u64(), 2) - 1
+            out.did = e.key(mut c.grid, key, ev.mods, page)
+            if out.did.pages != 0 { let _ = c.scroll.by(0.0, out.did.pages.to_f32() * page.to_f32() * c.grid.code.line_h) } else { shows = out.did.used && !stays(key, ev.mods) }
+        }
+        .Text { text } => {
+            c.blink.touch(ev.time_ns)
+            let composed = !c.composing.is_empty()
+            c.end_composing()
+            e.typed(text, composed && !ev.composed)
+            shows = true
+        }
+        .Composing { text, caret } => {
+            c.blink.touch(ev.time_ns)
+            if e.locked { return out }
+            c.composing_at = composing_offset(text, caret)
+            c.composing = text.clone()
+            shows = true
+        }
+        .Focus => {
+            c.focused = true
+            c.blink.touch(ev.time_ns)
+        }
+        .Blur => c.blur()
+        _ => {}
+    }
+    out.changed = e.rev() != was
+    c.keep(e, shows)
+    out
+}
+
+/// Drop a live drag and its timer when focus moves to another control or tab.
+pub fn Code.blur(mut c: Code) {
+    c.scroll.leave()
+    c.over_x = false
+    c.lines_from = .None
+    c.held = .Nothing
+    c.focused = false
+    c.end_composing()
+}
+
+/// Selecting or copying all of a text leaves what shows as it is.
+fn stays(key: ui.KeyIn, mods: ui.Mods) -> bool { mods.cmd && key is .Char(c) && (c == 97 || c == 65 || c == 99 || c == 67) }
+
+pub fn Code.end_composing(mut c: Code) {
+    c.composing.clear()
+    c.composing_at = 0
+}
+pub fn Code.preedit(c: Code) -> view str { c.composing }
+pub fn Code.is_composing(c: Code) -> bool { !c.composing.is_empty() }
+
+/// Where an input method's caret is in what it composes, on a grapheme boundary.
+pub fn composing_offset(text: str, caret: u64) -> u64 {
+    let at = std.num.min(caret, text.len)
+    let at = text.floor_char_boundary(at)
+    if at == 0 || at == text.len { return at }
+    let from = std.text.prev_grapheme(text, at)
+    if std.text.next_grapheme(text, from) == at { at } else { from }
+}
+
+/// Keep the document and both ends of a selection intact through IME updates.
+fn Code.focus(c: Code, e: Edit) -> u64 { if c.is_composing() { e.caret().from() } else { e.caret().focus } }
+
+/// The line as it shows while an input method composes: what is selected is left out, and the
+/// composed text stands at the selection or caret. Says where the left out range starts and
+/// ends in the shown line, and whether the composed text is on it.
+pub fn composed_line(e: Edit, composing: str, line: u64) -> (str, u64, u64, bool) {
+    let s = e.text.line(line)
+    let start = e.text.line_start(line)
+    let end = start + s.len
+    let c = e.caret()
+    let at = c.from()
+    let put = at >= start && at <= end
+    let removed = !c.is_empty() && c.from() < end && c.to() > start
+    if !put && !removed { return (s.to_owned(), 0, 0, false) }
+    let lo = if removed { std.num.max(c.from(), start) - start } else { at - start }
+    let hi = if removed { std.num.min(c.to(), end) - start } else { lo }
+    let whole = if put { "${s[..lo]}${composing}${s[hi..]}" } else { "${s[..lo]}${s[hi..]}" }
+    (move whole, lo, hi, put)
+}
+
+priv fn Code.is_beside(c: Code, line: u64) -> bool {
+    for b in c.beside { if line >= b.first && line <= b.last { return true } }
+    false
+}
+
+/// Selects whole lines from the one pressed to `line`.
+priv fn Code.select_lines(mut c: Code, mut e: Edit, line: u64) {
+    let .Some(from) = c.lines_from else { return }
+    let (a, _) = e.text.unit(e.text.line_start(std.num.min(from, line)), .Line)
+    let (_, b) = e.text.unit(e.text.line_start(std.num.max(from, line)), .Line)
+    if line < from { e.select(b, a) } else { e.select(a, b) }
+}
+
+/// Follows the pointer while a button is down. Says whether it is at an edge that there is more
+/// text behind.
+priv fn Code.follow(mut c: Code, mut e: Edit) -> bool {
+    if c.lines_from is .Some(_) {
+        let (at, _) = c.hit(e, 0.0, c.y)
+        c.select_lines(mut e, e.text.line_of(at))
+    } else if c.held is .Nothing { return false } else {
+        let (at, under) = c.hit(e, c.x, c.y)
+        e.drag(mut c.held, at, under, c.x, c.y)
+        if c.held is .Holding { x: _, y: _ } { return false }
+    }
+    let down = past(c.y, c.h)
+    let across = if c.lines_from is .Some(_) { 0.0 } else { past(c.x - c.gutter(e), c.scroll.w) }
+    down < 0.0 && c.scroll.y > 0.0 || down > 0.0 && c.scroll.y < c.scroll.most_y() || across < 0.0 && c.scroll.x > 0.0 || across > 0.0 && c.scroll.x < c.scroll.most_x()
+}
+
+/// Goes on scrolling while the button is held at an edge, `seconds` after the last time. Says
+/// whether to call it again.
+pub fn Code.tick(mut c: Code, mut e: Edit, seconds: f32, now: u64 = 0) -> bool {
+    if c.scroll.repeat_at() is .Some(_) {
+        let across = c.scroll.is_held(true)
+        let track = if across { c.horizontal() } else { c.scroll.vertical() }
+        return c.scroll.repeat_track(track, if across { c.x } else { c.y }, now)
+    }
+    if c.held is .Nothing && c.lines_from is .None { return false }
+    let across = if c.lines_from is .Some(_) { 0.0 } else { past(c.x - c.gutter(e), c.scroll.w) }
+    let _ = c.scroll.by(drift(across, seconds), drift(past(c.y, c.h), seconds))
+    c.keep(e)
+    c.follow(mut e)
+}

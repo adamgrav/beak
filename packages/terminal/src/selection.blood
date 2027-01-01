@@ -1,0 +1,204 @@
+/// What is selected in a terminal, by characters, words or lines, also in what has scrolled away.
+namespace terminal
+
+/// A cell, by the name of its line.
+@derive(Eq, Ord, Show, Copy)
+pub struct Place { pub line: u64, pub column: u64 }
+
+/// A place, and the half of the cell that was meant.
+@derive(Eq, Show, Copy)
+pub struct Edge { pub at: Place, pub right: bool }
+
+@derive(Eq, Show, Copy)
+pub enum Unit { Characters, Words, Lines }
+
+@derive(Eq, Show, Copy)
+pub struct Selection {
+    pub unit: Unit
+    /// Where the button went down, and where the pointer is now.
+    pub from: Edge
+    pub to: Edge
+}
+
+/// The first and the last of the selected cells.
+@derive(Eq, Show, Copy)
+pub struct Range { pub first: Place, pub last: Place }
+
+/// The selected columns of `line`, up to before the second.
+pub fn Range.columns(r: Range, line: u64, columns: u64) -> (u64, u64) {
+    if line < r.first.line || line > r.last.line { return (0, 0) }
+    let from = if line == r.first.line { r.first.column } else { 0 }
+    let to = if line == r.last.line { r.last.column + 1 } else { columns }
+    (from, to)
+}
+
+pub fn Selection.at(unit: Unit, edge: Edge) -> Selection { Selection { unit, from: edge, to: edge } }
+
+priv fn Selection.ordered(s: Selection) -> (Edge, Edge) { if s.from.at > s.to.at { (s.to, s.from) } else { (s.from, s.to) } }
+
+/// Whether not a single character is selected. One is when both of its halves are.
+pub fn Selection.is_empty(s: Selection) -> bool {
+    if !(s.unit is .Characters) { return false }
+    let (start, end) = s.ordered()
+    start == end || start.right && !end.right && start.at.line == end.at.line && start.at.column + 1 == end.at.column
+}
+
+/// Whether any of the lines from `first` to before `end` may be selected.
+fn Selection.touches(s: Selection, first: u64, end: u64) -> bool {
+    let (start, stop) = s.ordered()
+    start.at.line < end && stop.at.line >= first
+}
+
+/// The cells that are selected on this screen.
+pub fn Selection.range(s: Selection, screen: vt.Screen) -> Option<Range> {
+    let all = extent(screen)
+    let (start, end) = s.ordered()
+    if end.at.line < all.first || start.at.line >= all.end { return .None }
+    if start.at.line < all.first { start = Edge { at: Place { line: all.first, column: 0 }, right: false } }
+    if end.at.line >= all.end { end = Edge { at: Place { line: all.end - 1, column: screen.cols - 1 }, right: true } }
+    match s.unit {
+        .Characters => if s.is_empty() { .None } else { .Some(characters(start, end, screen.cols)) }
+        .Words => .Some(words(screen, start.at, end.at))
+        .Lines => .Some(Range { first: line_start(screen, start.at.line), last: line_end(screen, end.at.line) })
+    }
+}
+
+priv fn characters(start: Edge, end: Edge, columns: u64) -> Range {
+    let (first, last) = (start.at, end.at)
+    if first != last {
+        // The halves that were left out.
+        if !end.right { last = before(last, columns) }
+        if start.right { first = after(first, columns) }
+    }
+    Range { first, last }
+}
+
+priv fn before(p: Place, columns: u64) -> Place {
+    if p.column > 0 { Place { line: p.line, column: p.column - 1 } } else { Place { line: p.line - 1, column: columns - 1 } }
+}
+
+priv fn after(p: Place, columns: u64) -> Place {
+    if p.column + 1 < columns { Place { line: p.line, column: p.column + 1 } } else { Place { line: p.line + 1, column: 0 } }
+}
+
+/// What ends a word: `,│`|:"' ()[]{}<>` and a tab.
+priv fn ends_word(c: u32) -> bool {
+    match c {
+        9 | 32 | 34 | 39 | 40 | 41 | 44 | 58 | 60 | 62 | 91 | 93 | 96 | 123 | 124 | 125 | 0x2502 => true
+        _ => false
+    }
+}
+
+priv fn words(s: vt.Screen, start: Place, end: Place) -> Range {
+    if start == end {
+        if partner(s, start) is .Some(other) {
+            return if other < start { Range { first: other, last: start } } else { Range { first: start, last: other } }
+        }
+    }
+    Range { first: word_start(s, start), last: word_end(s, end) }
+}
+
+priv fn char_at(s: vt.Screen, p: Place) -> u32 { char_of(page_of(s, p.line), cells_of(s, p.line)[p.column]) }
+
+priv fn word_start(s: vt.Screen, from: Place) -> Place {
+    let first = extent(s).first
+    // The last cell that belongs to the word, leaving out what only makes room.
+    let (at, start) = (from, from)
+    loop {
+        if at.column == 0 && (at.line == first || !goes_on(s, at.line - 1)) { return if at == start { start } else { at } }
+        at = before(at, s.cols)
+        let raw = cells_of(s, at.line)[at.column]
+        if is_spacer(raw) { continue }
+        if ends_word(char_of(page_of(s, at.line), raw)) { return start }
+        start = at
+    }
+}
+
+priv fn word_end(s: vt.Screen, from: Place) -> Place {
+    let end = extent(s).end
+    let (at, last) = (from, from)
+    loop {
+        let raw = cells_of(s, at.line)[at.column]
+        if !is_spacer(raw) && ends_word(char_of(page_of(s, at.line), raw)) { return last }
+        last = at
+        if at.column + 1 == s.cols && (at.line + 1 == end || !goes_on(s, at.line)) { return last }
+        at = after(at, s.cols)
+    }
+}
+
+/// The bracket that belongs to the one at `from`.
+priv fn partner(s: vt.Screen, from: Place) -> Option<Place> {
+    let open = char_at(s, from)
+    let (close, forward): (u32, bool) = match open {
+        40 => (41, true), 91 => (93, true), 123 => (125, true), 60 => (62, true)
+        41 => (40, false), 93 => (91, false), 125 => (123, false), 62 => (60, false)
+        _ => return .None
+    }
+    let all = extent(s)
+    let at = from
+    let inside: u64 = 0
+    loop {
+        if forward {
+            if at.column + 1 == s.cols && at.line + 1 == all.end { return .None }
+            at = after(at, s.cols)
+        } else {
+            if at.column == 0 && at.line == all.first { return .None }
+            at = before(at, s.cols)
+        }
+        let c = char_at(s, at)
+        if c == close {
+            if inside == 0 { return .Some(at) }
+            inside -= 1
+        } else if c == open {
+            inside += 1
+        }
+    }
+}
+
+/// The start of the text that `line` is a part of, which may be longer than the screen is wide.
+priv fn line_start(s: vt.Screen, line: u64) -> Place {
+    let first = extent(s).first
+    let at = line
+    while at > first && goes_on(s, at - 1) { at -= 1 }
+    Place { line: at, column: 0 }
+}
+
+priv fn line_end(s: vt.Screen, line: u64) -> Place {
+    let end = extent(s).end
+    let at = line
+    while at + 1 < end && goes_on(s, at) { at += 1 }
+    Place { line: at, column: s.cols - 1 }
+}
+
+/// The text that is selected. Lines that the terminal broke are whole again.
+pub fn Selection.text(s: Selection, screen: vt.Screen) -> str {
+    let .Some(range) = s.range(screen) else { return "" }
+    let out = ""
+    let ended = false
+    for line in range.first.line..=range.last.line {
+        if ended { out.push("\n") }
+        let (from, to) = range.columns(line, screen.cols)
+        ended = push_line(mut out, screen, line, from, to)
+    }
+    if s.unit is .Lines { out.push("\n") }
+    out
+}
+
+/// Says whether the text ends with this line.
+priv fn push_line(mut out: str, s: vt.Screen, line: u64, from: u64, to: u64) -> bool {
+    let page = page_of(s, line)
+    let cells = cells_of(s, line)
+    let more = goes_on(s, line)
+    let end = cells.len
+    if !more { while end > 0 && !is_spacer(cells[end - 1]) && !is_combined(cells[end - 1]) && char_of(page, cells[end - 1]) == 32 { end -= 1 } }
+    let at = from
+    // Half of a wide character is all of it.
+    if at > 0 && vt.Cell.from_raw(cells[at]).width_bits() == vt.WIDE_TAIL { at -= 1 }
+    while at < std.num.min(end, to) {
+        if !is_spacer(cells[at]) { push_cell(mut out, page, cells[at]) }
+        at += 1
+    }
+    !more
+}
+
+priv fn is_combined(raw: u64) -> bool { vt.Cell.from_raw(raw).tag_bits() == vt.TAG_GRAPHEME }

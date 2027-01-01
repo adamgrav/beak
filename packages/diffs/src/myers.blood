@@ -1,0 +1,118 @@
+/// The shortest way from one list to another, after Myers, in linear space: a point in the middle
+/// of the way splits it into two smaller ones.
+namespace diffs
+
+/// After this many edits the search stops and splits where it got furthest. A file rewritten as a
+/// whole costs bounded time, and what it shows is no worse.
+priv const MOST_EDITS: i64 = 1024
+priv const NEVER: i64 = 0x7fff_ffff
+
+/// How far along the old list each diagonal got, from the start and from the end.
+priv struct Reach { ahead: Vec<i32>, back: Vec<i32>, zero: i64 }
+
+/// Marks the items of `a` that go and those of `b` that come.
+priv fn mark_changes(a: [u32], b: [u32], mut gone: [bool], mut come: [bool]) {
+    let size = a.len + b.len + 3
+    let r = Reach { ahead: Vec.filled(size, 0), back: Vec.filled(size, 0), zero: b.len.to_i64() + 1 }
+    conquer(a, 0, a.len, b, 0, b.len, mut r, mut gone, mut come)
+}
+
+priv fn conquer(a: [u32], a_from: u64, a_to: u64, b: [u32], b_from: u64, b_to: u64, mut r: Reach, mut gone: [bool], mut come: [bool]) {
+    let (a0, a1, b0, b1) = (a_from, a_to, b_from, b_to)
+    while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
+        a0 += 1
+        b0 += 1
+    }
+    while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] {
+        a1 -= 1
+        b1 -= 1
+    }
+    if a0 < a1 && b0 < b1 {
+        if middle(a, a0, a1, b, b0, b1, mut r) is .Some(at) {
+            conquer(a, a0, at.0, b, b0, at.1, mut r, mut gone, mut come)
+            conquer(a, at.0, a1, b, at.1, b1, mut r, mut gone, mut come)
+            return
+        }
+    }
+    for i in a0..a1 { gone[i] = true }
+    for j in b0..b1 { come[j] = true }
+}
+
+/// A point on a shortest way through `a[a0..a1]` and `b[b0..b1]`, neither of which is empty and
+/// which differ at both ends. Diagonals are places in `a` less places in `b`. Both searches widen
+/// by one diagonal a step until they meet the edge of the box.
+priv fn middle(a: [u32], a0: u64, a1: u64, b: [u32], b0: u64, b1: u64, mut r: Reach) -> Option<(u64, u64)> {
+    let (x0, x1, y0, y1) = (a0.to_i64(), a1.to_i64(), b0.to_i64(), b1.to_i64())
+    let (least, most) = (x0 - y1, x1 - y0)
+    let (start, end) = (x0 - y0, x1 - y1)
+    let (f0, f1, e0, e1) = (start, start, end, end)
+    let odd = (start - end) % 2 != 0
+    let zero = r.zero
+    r.ahead[(start + zero).to_u64()] = x0.to_i32()
+    r.back[(end + zero).to_u64()] = x1.to_i32()
+    for _ in 0..MOST_EDITS {
+        if f0 > least {
+            f0 -= 1
+            r.ahead[(f0 - 1 + zero).to_u64()] = -1
+        } else { f0 += 1 }
+        if f1 < most {
+            f1 += 1
+            r.ahead[(f1 + 1 + zero).to_u64()] = -1
+        } else { f1 -= 1 }
+        let d = f1
+        while d >= f0 {
+            let i = (d + zero).to_u64()
+            let (lo, hi) = (r.ahead[i - 1].to_i64(), r.ahead[i + 1].to_i64())
+            let x = if lo >= hi { lo + 1 } else { hi }
+            let y = x - d
+            while x < x1 && y < y1 && a[x.to_u64()] == b[y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            r.ahead[i] = x.to_i32()
+            if odd && e0 <= d && d <= e1 && r.back[i].to_i64() <= x { return inside(x, y, x0, x1, y0, y1) }
+            d -= 2
+        }
+        if e0 > least {
+            e0 -= 1
+            r.back[(e0 - 1 + zero).to_u64()] = NEVER.to_i32()
+        } else { e0 += 1 }
+        if e1 < most {
+            e1 += 1
+            r.back[(e1 + 1 + zero).to_u64()] = NEVER.to_i32()
+        } else { e1 -= 1 }
+        d = e1
+        while d >= e0 {
+            let i = (d + zero).to_u64()
+            let (lo, hi) = (r.back[i - 1].to_i64(), r.back[i + 1].to_i64())
+            let x = if lo < hi { lo } else { hi - 1 }
+            let y = x - d
+            while x0 < x && y0 < y && a[(x - 1).to_u64()] == b[(y - 1).to_u64()] {
+                x -= 1
+                y -= 1
+            }
+            r.back[i] = x.to_i32()
+            if !odd && f0 <= d && d <= f1 && x <= r.ahead[i].to_i64() { return inside(x, y, x0, x1, y0, y1) }
+            d -= 2
+        }
+    }
+    let (best, at): (i64, i64) = (std.i64.MIN, 0)
+    let d = f0
+    while d <= f1 {
+        let x = r.ahead[(d + zero).to_u64()].to_i64()
+        if 2 * x - d >= best {
+            best = 2 * x - d
+            at = d
+        }
+        d += 2
+    }
+    let x = r.ahead[(at + zero).to_u64()].to_i64()
+    inside(x, x - at, x0, x1, y0, y1)
+}
+
+/// The point as a place in the box, unless it is one of the corners, which split nothing.
+priv fn inside(x: i64, y: i64, x0: i64, x1: i64, y0: i64, y1: i64) -> Option<(u64, u64)> {
+    let (x, y) = (std.num.min(std.num.max(x, x0), x1), std.num.min(std.num.max(y, y0), y1))
+    if (x == x1 && y == y1) || (x == x0 && y == y0) { return .None }
+    .Some((x.to_u64(), y.to_u64()))
+}

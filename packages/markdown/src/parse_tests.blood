@@ -1,0 +1,86 @@
+namespace markdown.tests
+
+fn quoted(s: str) -> str {
+    let out = ""
+    out.push(std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "\n", "\\n"), "\r", "\\r"))
+    out
+}
+
+/// The name of a variant without that of its type.
+fn bare(s: str) -> str { s[(s.find(".") ?? 0) + 1..].clone() }
+
+/// An event as a line of text, as in the fixtures.
+fn line_of(doc: markdown.Doc, text: str, e: markdown.Event) -> str {
+    let s = "${e.from}..${e.to} ${bare("${e.what}")}"
+    if e.what == .Start || e.what == .End {
+        s.push(" ${bare("${e.tag}")}")
+        match e.tag {
+            .Heading => { s.push(" ${e.a}") },
+            .Code => { s.push(" ${quoted(doc.words(text, e))}") },
+            .List => { if e.b == 1 { s.push(" ${e.a}") } },
+            .Table => { for i in e.a..e.b { s.push(" ${bare("${doc.aligns[i]}")}") } },
+            .Link | .Image => { s.push(" ${bare("${doc.links[e.a].kind}")} ${quoted(doc.dest(text, e.a))}|${quoted(doc.title(text, e.a))}") },
+            _ => {},
+        }
+    } else if e.what == .Task {
+        s.push(" ${e.a}")
+    } else if e.what != .SoftBreak && e.what != .HardBreak && e.what != .Rule {
+        s.push(" ${quoted(doc.words(text, e))}")
+    }
+    s
+}
+
+fn unquoted(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len {
+        if s.byte(i) != '\\' {
+            let n = std.text.scalar_len(s.byte(i))
+            out.push(s[i..i + n])
+            i += n
+            continue
+        }
+        out.push(match s.byte(i + 1) { 'n' => "\n", 'r' => "\r", 't' => "\t", '0' => "\0", _ => "\\" })
+        i += 2
+    }
+    out
+}
+
+test "texts read as they did when the fixtures were made" {
+    let all = provide { std.sys.SystemFs } {
+        let here = "fixtures/read.txt"
+        let file = if std.sys.Fs.exists(here)? { here } else { "packages/markdown/fixtures/read.txt" }
+        std.sys.Fs.read_text(file)?
+    }
+    let text = ""
+    let got: Vec<str> = []
+    let (at, n) = (0u64, 0u64)
+    for line in all.split("\n") {
+        if line.starts_with("= ") {
+            if at != got.len() { dbg(quoted(text)) }
+            assert at == got.len()
+            let live = line.starts_with("= live ")
+            text = unquoted(line[(if live { 7u64 } else { 9 })..])
+            let o = if live { markdown.Options {} } else { markdown.Options { autolinks: false, pad_rows: false, tables_after_text: true, depth: 1024 } }
+            let doc = markdown.parse(text, o)
+            got = []
+            for e in doc.events { got.push(line_of(doc, text, e)) }
+            at = 0
+            n += 1
+        } else if line.len() > 0 && n > 0 {
+            if at >= got.len() || got[at].trim_end() != line.trim_end() { dbg("${quoted(text)}: $line") }
+            assert at < got.len() && got[at].trim_end() == line.trim_end()
+            at += 1
+        }
+    }
+    assert n > 500
+}
+
+test "marks that nothing closes take no longer than others" {
+    for part in ["[", "[a](", "*a ", "**a* ", "<!-- ", "<a b=\"", "[a](b '", "<?", "www.", "> ", "- ", "[a\n", "[a]: b \"c\n", "_a ", "`` ` "] {
+        let text = std.text.repeat(part, 20000)
+        let t = std.perf.now_ns()
+        assert markdown.parse(text, markdown.Options {}).events.len() > 0
+        assert std.perf.now_ns() - t < 2000000000
+    }
+}

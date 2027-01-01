@@ -1,0 +1,166 @@
+/// Finding HTML: blocks of it, and the tags among text.
+namespace markdown
+
+/// The names of tags that start a block of HTML wherever they are.
+const BLOCK_TAGS: str = " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul "
+
+/// The names of tags whose blocks end with their closing tag.
+const RAW_TAGS: str = " pre script style textarea "
+
+/// Which of the seven kinds of HTML blocks the line from `at` to `to` starts, or 0. The last kind
+/// can't follow a line of text, so `alone` says if there is none.
+fn html_start(s: str, at: u64, to: u64, alone: bool) -> u64 {
+    let b: [u8] = s
+    if to < at + 2 || b[at] != '<' { return 0 }
+    if starts_loosely(b, at, to, "<!--") { return 2 }
+    if b[at + 1] == '?' { return 3 }
+    if to >= at + 9 && s[at + 1..to].starts_with("![CDATA[") { return 5 }
+    if b[at + 1] == '!' && to >= at + 3 && is_letter(b[at + 2]) { return 4 }
+    let closing = b[at + 1] == '/'
+    let name = at + (if closing { 2 } else { 1 })
+    let end = tag_name_end(b, name, to)
+    if end == name { return 0 }
+    let raw = has_name(RAW_TAGS, s[name..end])
+    if !closing && raw && (end == to || is_gap(b[end]) || b[end] == '>') { return 1 }
+    let edge = end == to || is_gap(b[end]) || b[end] == '>' || (b[end] == '/' && end + 1 < to && b[end + 1] == '>')
+    if edge && has_name(BLOCK_TAGS, s[name..end]) { return 6 }
+    if alone && (closing || !raw) {
+        let no = Missing {}
+        let e = if closing { close_tag_end(b, at, to) } else { open_tag_end(b, at, to, mut no) }
+        if e > 0 && blank_in(b, e, to) { return 7 }
+    }
+    0
+}
+
+priv fn has_name(names: str, name: str) -> bool {
+    if name.len > 10 { return false }
+    names.contains(" ${std.text.ascii_lower_str(name)} ")
+}
+
+/// Whether a line of a block of HTML of `kind` ends it.
+fn html_end(b: [u8], kind: u64, at: u64, to: u64) -> bool {
+    match kind {
+        1 => {
+            for i in at..to {
+                if b[i] != '<' || i + 1 >= to || b[i + 1] != '/' { continue }
+                let k = i + 2
+                if starts_loosely(b, k, to, "pre>") || starts_loosely(b, k, to, "style>") || starts_loosely(b, k, to, "script>")
+                    || starts_loosely(b, k, to, "textarea>") { return true }
+            }
+            false
+        },
+        2 => find_word(b, at, to, "-->").is_some(),
+        3 => find_word(b, at, to, "?>").is_some(),
+        4 => find_word(b, at, to, ">").is_some(),
+        5 => find_word(b, at, to, "]]>").is_some(),
+        _ => false,
+    }
+}
+
+/// Where the name of a tag that starts at `at` ends, or `at` if there is none.
+fn tag_name_end(b: [u8], at: u64, to: u64) -> u64 {
+    if at >= to || !is_letter(b[at]) { return at }
+    let i = at + 1
+    while i < to && (is_alnum(b[i]) || b[i] == '-') { i += 1 }
+    i
+}
+
+priv fn skip_white(b: [u8], at: u64, to: u64) -> u64 {
+    let i = at
+    while i < to && (b[i] == 32 || (b[i] >= 9 && b[i] <= 10) || b[i] == 13) { i += 1 }
+    i
+}
+
+/// What was looked for to the end of a text and isn't there. Without it, a text with many openings
+/// that nothing closes would be read to its end for each of them.
+@derive(Copy)
+struct Missing {
+    comment: bool = false
+    question: bool = false
+    cdata: bool = false
+    angle: bool = false
+    single: bool = false
+    double: bool = false
+    title_single: bool = false
+    title_double: bool = false
+}
+
+/// Where the opening tag at `at` ends, or 0 if there is none.
+fn open_tag_end(b: [u8], at: u64, to: u64, mut no: Missing) -> u64 {
+    let i = tag_name_end(b, at + 1, to)
+    if i == at + 1 { return 0 }
+    while true {
+        let k = skip_white(b, i, to)
+        if k >= to { return 0 }
+        if b[k] == '>' { return k + 1 }
+        if b[k] == '/' { return if k + 1 < to && b[k + 1] == '>' { k + 2 } else { 0 } }
+        if k == i || !(is_letter(b[k]) || b[k] == '_' || b[k] == ':') { return 0 }
+        i = k + 1
+        while i < to && (is_alnum(b[i]) || b[i] == '_' || b[i] == '.' || b[i] == ':' || b[i] == '-') { i += 1 }
+        let eq = skip_white(b, i, to)
+        if eq >= to || b[eq] != '=' { continue }
+        i = skip_white(b, eq + 1, to)
+        if i >= to { return 0 }
+        let quote = b[i]
+        if quote == '"' || quote == '\'' {
+            if if quote == '"' { no.double } else { no.single } { return 0 }
+            i += 1
+            while i < to && b[i] != quote { i += 1 }
+            if i >= to {
+                if quote == '"' { no.double = true } else { no.single = true }
+                return 0
+            }
+            i += 1
+        } else {
+            let from = i
+            while i < to && !is_space(b[i]) && b[i] != '"' && b[i] != '\'' && b[i] != '=' && b[i] != '<' && b[i] != '>' && b[i] != '`' {
+                i += 1
+            }
+            if i == from { return 0 }
+        }
+    }
+    0
+}
+
+/// Where the closing tag at `at` ends, or 0 if there is none.
+fn close_tag_end(b: [u8], at: u64, to: u64) -> u64 {
+    let name = tag_name_end(b, at + 2, to)
+    if name == at + 2 { return 0 }
+    let i = skip_white(b, name, to)
+    if i < to && b[i] == '>' { i + 1 } else { 0 }
+}
+
+/// Where the tag, comment or other piece of HTML that starts at `at` ends, or 0 if there is none.
+fn inline_html_end(b: [u8], at: u64, to: u64, mut no: Missing) -> u64 {
+    if at + 1 >= to { return 0 }
+    match b[at + 1] {
+        '/' => close_tag_end(b, at, to),
+        '?' => {
+            if no.question { return 0 }
+            if find_word(b, at + 2, to, "?>") is .Some(e) { return e + 2 }
+            no.question = true
+            0
+        },
+        '!' => {
+            if starts_loosely(b, at, to, "<!-->") { return at + 5 }
+            if starts_loosely(b, at, to, "<!--->") { return at + 6 }
+            if starts_loosely(b, at, to, "<!--") {
+                if no.comment { return 0 }
+                if find_word(b, at + 4, to, "-->") is .Some(e) { return e + 3 }
+                no.comment = true
+                return 0
+            }
+            if to >= at + 9 && find_word(b, at + 2, at + 9, "[CDATA[").is_some() {
+                if no.cdata { return 0 }
+                if find_word(b, at + 9, to, "]]>") is .Some(e) { return e + 3 }
+                no.cdata = true
+                return 0
+            }
+            if at + 2 >= to || !is_letter(b[at + 2]) || no.angle { return 0 }
+            if find_word(b, at + 2, to, ">") is .Some(e) { return e + 1 }
+            no.angle = true
+            0
+        },
+        _ => open_tag_end(b, at, to, mut no),
+    }
+}

@@ -1,0 +1,134 @@
+/// What is read from the source of diagrams with nodes and edges, and of sequences.
+namespace diagrams.tests
+
+fn source_of(text: str) -> diagrams.Source fails { diagrams.Refusal } { diagrams.Source.read(text) ?? fail .TooDeep }
+
+fn flow(text: str) -> diagrams.Flowchart fails { diagrams.Refusal } { diagrams.read_flowchart(source_of(text)?, 400)? }
+fn sequence(text: str) -> diagrams.Sequence fails { diagrams.Refusal } { diagrams.read_sequence(source_of(text)?, 400)? }
+fn classes(text: str) -> diagrams.ClassDiagram fails { diagrams.Refusal } { diagrams.read_classes(source_of(text)?, 400)? }
+fn entities(text: str) -> diagrams.EntityDiagram fails { diagrams.Refusal } { diagrams.read_entities(source_of(text)?, 400)? }
+fn states(text: str) -> diagrams.StateDiagram fails { diagrams.Refusal } { diagrams.read_states(source_of(text)?, 400)? }
+
+/// The edges as `from>to`, by the labels of their nodes.
+fn pairs(f: diagrams.Flowchart) -> Vec<str> { ["${f.nodes[e.from].label}>${f.nodes[e.to].label}" for e in f.edges] }
+
+test "nodes have the shape of their brackets" {
+    let f = flow("flowchart LR\n  A[Start] --> B(Round)\n  B --> C([Stadium]) --> D[[Sub]]\n  D --> E[(Data)] & F((Circle))\n  F --> G>Flag] --> H{Decide?} --> I{{Hex}}\n  I --> J[/Lean/] --> K[/Trap\\]\n  K --> L[\\Back\\] --> M[\\Top/] --> N(((Stop)))")?
+    assert f.dir == .Right
+    let want: Vec<(str, diagrams.Form)> = [
+        ("Start", .Rect), ("Round", .Round), ("Stadium", .Stadium), ("Sub", .Subroutine), ("Data", .Cylinder), ("Circle", .Circle)
+        , ("Flag", .Asymmetric), ("Decide?", .Diamond), ("Hex", .Hexagon), ("Lean", .LeanRight), ("Trap", .TrapBottom)
+        , ("Back", .LeanLeft), ("Top", .TrapTop), ("Stop", .DoubleCircle)
+    ]
+    assert f.nodes.len() == want.len()
+    for i in 0..want.len() { assert f.nodes[i].label == want[i].0 && f.nodes[i].form == want[i].1 }
+    assert pairs(f)[3] == "Sub>Data" && pairs(f)[4] == "Sub>Circle"
+}
+
+test "links have lines, heads, lengths and labels" {
+    let f = flow("graph TD\nA --> B\nA --- C\nA -.-> D\nA ==> E\nA -- yes --> F\nA -->|no| G\nA <--> H\nA --o I\nA --x J\nA ---> K\nA -. maybe .-> L\nA == sure ==> M\nA ~~~ N\nA-->O;O-->P")?
+    let e = f.edges
+    assert e[0].line is .Solid && e[0].end == .Arrow && e[0].ranks == 1
+    assert e[1].line is .Solid && e[1].end == .None
+    assert e[2].line is .Dotted && e[2].end == .Arrow
+    assert e[3].line is .Thick
+    assert e[4].label == .Some("yes") && e[5].label == .Some("no")
+    assert e[6].start == .Arrow && e[6].end == .Arrow
+    assert e[7].end == .Circle && e[8].end == .Cross
+    assert e[9].ranks == 2
+    assert e[10].line is .Dotted && e[10].label == .Some("maybe")
+    assert e[11].line is .Thick && e[11].label == .Some("sure")
+    assert e[12].line is .Hidden
+    assert pairs(f)[14] == "O>P"
+}
+
+test "labels may be quoted, and hold brackets and line breaks" {
+    let f = flow("graph TD\n  web-server[\"Web (edge) server\"] --> db[(\"Postgres<br/>primary\")]\n  db --> E(Call fn(x)) --> G[items[0]]\n  G -->|\"a | b\"| E")?
+    assert [n.label.clone() for n in f.nodes] == ["Web (edge) server", "Postgres\nprimary", "Call fn(x)", "items[0]"]
+    assert f.edges[3].label == .Some("a | b")
+}
+
+test "a shape that is not closed is a box with its text" {
+    let f = flow("flowchart LR\n  A[List + count] --> B[/items split view]\n  B --> C[Pause / Resume]")?
+    assert f.nodes[1].label == "/items split view" && f.nodes[1].form == .Rect
+    assert f.nodes[2].label == "Pause / Resume"
+    assert flow("graph TD\nA(open round")?.nodes[0].label == "open round"
+    assert flow("graph TD\nA@{ shape: not_a_shape } --> B")?.nodes[0].form == .Rect
+}
+
+test "subgraphs nest and hold the nodes that they name" {
+    let f = flow("graph TB\n  c1-->a2\n  subgraph one [The first]\n    a1-->a2\n    subgraph inner\n      x1\n    end\n  end\n  subgraph \"two\"\n    b1-->b2\n  end\n  classDef hot fill:#f00\n  class a1 hot\n  style b1 fill:#0f0\n  a1:::hot --> b1")?
+    assert [s.title.clone() for s in f.subgraphs] == ["The first", "inner", "two"]
+    assert f.subgraphs[1].parent == .Some(0)
+    for n in f.nodes {
+        let want: Option<u64> = match n.label { "c1" => .None, "a1" | "a2" => .Some(0), "x1" => .Some(1), _ => .Some(2) }
+        assert n.zone == want
+        assert (n.style.fill is .Some(_)) == (n.label == "a1" || n.label == "b1")
+    }
+}
+
+test "an edge to a subgraph goes to a node in it" {
+    let f = flow("flowchart TD\nApp[Viewer] --> core\nsubgraph core [Rune Core]\nEl[El tree] --> Store@{ shape: cyl, label: \"AnimationStore\" }\nend\ncore --> GPU@{ shape: hex, label: \"wgpu\" }\nlinkStyle 0 stroke:#22c55e,stroke-width:2px")?
+    assert pairs(f) == ["Viewer>El tree", "El tree>AnimationStore", "AnimationStore>wgpu"]
+    assert f.nodes.len() == 4
+    assert f.edges[0].style.width == .Some(2.0)
+}
+
+test "a sequence has people, messages and activity" {
+    let s = sequence("sequenceDiagram\n  actor U as User\n  participant A as API server\n  U->>+A: GET /items\n  A-->>-U: 200 OK\n  A->B: plain\n  A-xB: lost\n  B--)A: async\n  A<<->>B: both\n  A->>A: think")?
+    assert [p.label.clone() for p in s.people] == ["User", "API server", "B"]
+    assert s.people[0].role == .Actor && s.people[1].role == .Box
+    let said: Vec<str> = []
+    for e in s.events { if e is .Message(m) { said.push("${m.from}${m.to} ${m.tip} ${m.dotted} ${m.both} ${m.activate} ${m.deactivate} ${m.text}") } }
+    let want: Vec<str> = [
+        "01 Tip.Filled false false true false GET /items", "10 Tip.Filled true false false true 200 OK", "12 Tip.None false false false false plain"
+        , "12 Tip.Cross false false false false lost", "21 Tip.Open true false false false async", "12 Tip.Filled false true false false both"
+        , "11 Tip.Filled false false false false think"
+    ]
+    assert said.len() == want.len()
+    for i in 0..want.len() { assert said[i] == want[i] }
+}
+
+test "notes, frames and boxes hold what stands in them" {
+    let s = sequence("sequenceDiagram\ntitle Frame commit\nbox rgb(30, 60, 90) Desk\nparticipant web-app\nend\nbox Storage\nparticipant db\nend\nNote right of web-app: thinks\nnote over web-app,db: shared<br>two lines\nloop Every minute\nweb-app->>db: ping\nend\nalt ok\ndb-->>web-app: rows\nelse error\ndb-->>web-app: 500\nend")?
+    assert s.title == .Some("Frame commit")
+    assert [b.title.clone() for b in s.boxes] == ["Desk", "Storage"]
+    assert s.boxes[0].color is .Some(_)
+    assert s.people[0].group == .Some(0) && s.people[1].group == .Some(1)
+    assert s.events[0] is .Note(n) && n.side == .Right && n.text == "thinks"
+    assert s.events[1] is .Note(m) && m.side == .Over && m.first == 0 && m.last == 1 && m.text == "shared\ntwo lines"
+    assert s.events[2] is .Open(o) && o.kind == .Some("loop") && o.label == "Every minute"
+}
+
+test "classes have a kind, fields, methods and relations" {
+    let c = classes("classDiagram\ndirection LR\nnamespace core {\nclass Runtime~S~ {\n<<struct>>\n+S state\n+Scene motion\n+frame(dt: f64)\n}\n}\nRuntime \"1\" *-- \"*\" El : builds\nWidget <|.. Button : implements\nstyle Runtime fill:#dcf5dc")?
+    assert c.dir == .Right && c.namespaces == ["core"]
+    let r = c.classes[0]
+    assert r.label == "Runtime<S>" && r.kind == .Some("struct")
+    assert r.fields.len() == 2 && r.methods.len() == 1 && r.style.fill is .Some(_)
+    assert c.edges[0].start == .FullDiamond && c.edges[1].start == .Triangle && c.edges[1].line is .Dotted
+}
+
+test "entities have attributes, and relations say how many" {
+    let d = entities("erDiagram\nCUSTOMER ||--o{ ORDER : places\nCUSTOMER }|..|{ ADDRESS : uses\nCAR 1 to zero or more DRIVER : allows\nPERSON |o--o| SEAT : \"sits in\"\nCUSTOMER {\nstring name\nstring number PK \"the key\"\nlist~string~ tags\nint order FK, UK\n}")?
+    let ends = ["${e.start} ${e.end}" for e in d.edges]
+    let want = ["Head.One Head.MaybeMany", "Head.Many Head.Many", "Head.One Head.MaybeMany", "Head.MaybeOne Head.MaybeOne"]
+    for i in 0..4 { assert ends[i] == want[i] }
+    assert d.edges[1].line is .Dotted && d.edges[3].label == .Some("sits in")
+    let a = d.entities[0].attributes
+    assert a.len() == 4
+    assert a[1].kind == "string" && a[1].name == "number" && a[1].keys == "PK" && a[1].comment == "the key"
+    assert a[2].kind == "list<string>" && a[3].keys == "FK, UK"
+}
+
+test "states start, end, hold others and have notes" {
+    let d = states("stateDiagram-v2\ndirection LR\n[*] --> Queued\nstate \"In flight\" as Working {\nQueued --> Applying : turn starts\nstate Check <<choice>>\nApplying --> Check\n}\nApplied : Card moves to Review\nApplied --> [*]\nnote left of Applied\n  does the work\n  then stops\nend note")?
+    assert d.dir == .Right && d.composites.len() == 1 && d.composites[0].title == "In flight"
+    let roles: Vec<u64> = [0, 0, 0, 0]
+    for s in d.states {
+        match s.role { .Start => roles[0] += 1, .End => roles[1] += 1, .Choice => roles[2] += 1, .Note => roles[3] += 1, _ => {} }
+        if s.id == "Applied" { assert s.lines == ["Card moves to Review"] }
+        if s.role is .Note { assert s.label == "does the work\nthen stops" }
+    }
+    assert roles == [1, 1, 1, 1]
+}

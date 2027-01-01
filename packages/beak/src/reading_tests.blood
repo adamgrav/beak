@@ -1,0 +1,59 @@
+namespace beak
+
+priv fn reading_window() -> Window {
+    let b = Buffer.new(1, "guide.md", "# Start\n\n## North\n\nWind\n", .None, false)
+    Window {
+        key: 1, kin: Kin {}, paths: ["guide.md"], edits: Edits { root: "fixture" }
+        pane: Pane { id: 1, open: [move b] }
+    }
+}
+
+test "reading an outline on the other side activates its page before navigating" {
+    let s = reading_window()
+    let tx = Tx {}
+    let b = Buffer.new(2, "other.md", "# Elsewhere\n\n## Arrival\n", .None, false)
+    s.beside.push(Pane { id: 2, open: [move b] })
+    let _ = s.pane.fit_outline(true, 680.0, 390.0)
+    let _ = s.beside[0].fit_outline(true, 680.0, 390.0)
+    s.on_outline(2, .Wheel { dx: 0.0, dy: 20.0 }, mut tx)
+    assert s.pane.id == 1
+    s.on_outline(2, .Activate { row: 1 }, mut tx)
+    assert s.pane.id == 2 && s.pane.open[0].top == .Some(13)
+    assert s.beside[0].open[0].top is .None
+}
+
+test "reading a page resumes after a picture without starting to edit" {
+    let s = reading_window()
+    let tx = Tx {}
+    let id = s.shelf.want(.File { path: "charts/bay.png" })
+    s.pane.open[0].edit.set_caret(9)
+    s.pane.open[0].focused = false
+    s.enlarge(id, mut tx, "High tide in the bay")
+    assert s.enlarged is .Some(pic) && pic.alt == "High tide in the bay"
+    s.leave_enlarged(mut tx)
+    assert !s.pane.open[0].focused
+    assert tx.wishes.any { w => w is .Focus { on: .Page } }
+    assert !s.element(.Page).is_none() && s.element(.Page) == s.element(.Editor)
+    assert s.pane.open[0].edit.range() == (9, 9)
+    s.pane.open[0].focused = true
+    s.enlarge(id, mut tx)
+    assert s.enlarged is .Some(pic) && pic.alt == "bay.png"
+    s.pane.blur()
+    s.leave_enlarged(mut tx)
+    assert s.pane.open[0].focused
+}
+
+test "reading a heading link from a diff switches an existing source tab to its page" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let s = reading_window()
+        let tx = Tx {}
+        s.pane.open[0].shown = .Source
+        s.pane.open.push(Buffer.diff_tab(2, DiffTab.all(.None), false))
+        s.pane.active = 1
+        s.follow("guide.md", "#north", mut tx)
+        assert s.pane.active == 0
+        assert s.pane.open[0].is_page()
+        assert s.pane.open[0].top == .Some(9)
+        assert !s.pane.open[0].focused
+    }
+}

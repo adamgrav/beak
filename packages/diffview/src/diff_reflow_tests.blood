@@ -1,0 +1,142 @@
+/// Layout changes keep what is anchored, across files and while walking their changes.
+namespace diffview.tests
+
+priv fn reflow_diff(files: [diffs.FileDiff], split: bool, w: f32, h: f32) -> diffview.Diff {
+    let keys = [f.path().to_owned() for f in files]
+    let d = diffview.Diff {}
+    d.rows.split = split
+    d.show(files, move keys)
+    d.fit(files, w, h)
+    d
+}
+
+test "switching layouts keeps the anchored line in each expanded file" {
+    let a = file("a.txt", lines(1, 140), "${lines(1, 19)}a twenty\n${lines(21, 69)}a seventy\n${lines(71, 119)}a hundred twenty\n${lines(121, 140)}")
+    let b = file("b.txt", lines(1, 160), "${lines(1, 24)}b twenty five\n${lines(26, 59)}b sixty\n${lines(61, 94)}b ninety five\n${lines(96, 129)}b hundred thirty\n${lines(131, 160)}")
+    let c = file("c.txt", lines(1, 90), "${lines(1, 29)}c thirty\n${lines(31, 59)}c sixty\n${lines(61, 90)}")
+    let files = [a, b, c]
+    let d = reflow_diff(files, false, 720.0, 360.0)
+    d.rows.open(files, 0, 1, .All)
+    d.rows.open(files, 1, 1, .All)
+    let _ = d.fold_file(files, 2)
+    assert d.rows.files[2].collapsed
+    assert d.scroll_to_line(files, 1, new(45))
+    let _ = d.scroll.by(0.0, 7.0)
+    let before = d.rows.find(1, new(45)) ?? diffs.Spot { file: 0, band: 0 }
+    let y_before = d.rows.y(before) - d.scroll.y.to_f64()
+    d.set_split(files, true)
+    let after = d.rows.find(1, new(45)) ?? diffs.Spot { file: 0, band: 0 }
+    assert (d.rows.y(after) - d.scroll.y.to_f64() - y_before).abs() < 0.01
+    assert d.visible_file() == .Some(1) && d.sticky() == .Some(1)
+    assert d.rows.files[2].collapsed && d.rows.files[0].folds[1].all && d.rows.files[1].folds[1].all
+    // Another file keeps its own place when the layout switches back.
+    assert d.scroll_to_line(files, 0, new(55))
+    let _ = d.scroll.by(0.0, 9.0)
+    let first = d.rows.find(0, new(55)) ?? diffs.Spot { file: 0, band: 0 }
+    let y_first = d.rows.y(first) - d.scroll.y.to_f64()
+    d.set_split(files, false)
+    let last = d.rows.find(0, new(55)) ?? diffs.Spot { file: 0, band: 0 }
+    assert (d.rows.y(last) - d.scroll.y.to_f64() - y_first).abs() < 0.01
+    assert d.visible_file() == .Some(0) && d.sticky() == .Some(0)
+    assert d.rows.files[2].collapsed && d.rows.files[0].folds[1].all && d.rows.files[1].folds[1].all
+}
+
+test "a collapsed file header stays at the top when earlier files reflow" {
+    let a = file("a.txt", lines(1, 80), "${lines(1, 9)}a ten\n${lines(11, 29)}a thirty\n${lines(31, 49)}a fifty\n${lines(51, 80)}")
+    let b = file("b.txt", lines(1, 20), "${lines(1, 4)}b five\n${lines(6, 20)}")
+    let c = file("c.txt", lines(1, 120), "${lines(1, 19)}c twenty\n${lines(21, 39)}c forty\n${lines(41, 59)}c sixty\n${lines(61, 79)}c eighty\n${lines(81, 99)}c hundred\n${lines(101, 120)}")
+    let files = [a, b, c]
+    let d = reflow_diff(files, false, 700.0, 360.0)
+    let _ = d.fold_file(files, 1)
+    assert d.rows.files[1].collapsed
+    d.scroll_to_file(files, 1)
+    let top = d.rows.top(1).to_f32()
+    assert d.scroll.y == top && d.visible_file() == .Some(1) && d.sticky() is .None
+    d.set_split(files, true)
+    assert d.rows.top(1).to_f32() != top
+    assert d.scroll.y == d.rows.top(1).to_f32() && d.visible_file() == .Some(1) && d.sticky() is .None
+    assert d.rows.files[1].collapsed
+    d.set_split(files, false)
+    assert d.scroll.y == top && d.visible_file() == .Some(1) && d.sticky() is .None
+    assert d.rows.files[1].collapsed
+}
+
+test "walking changes crosses expanded files, skips collapsed ones and survives layout switches" {
+    let a = file("a.txt", lines(1, 100), "${lines(1, 24)}a twenty five\n${lines(26, 74)}a seventy five\n${lines(76, 100)}")
+    let b = file("b.txt", lines(1, 100), "${lines(1, 29)}b thirty\n${lines(31, 79)}b eighty\n${lines(81, 100)}")
+    let c = file("c.txt", lines(1, 100), "${lines(1, 34)}c thirty five\n${lines(36, 84)}c eighty five\n${lines(86, 100)}")
+    let files = [a, b, c]
+    let d = reflow_diff(files, false, 700.0, 300.0)
+    for i in 0..files.len {
+        let g = files[i].gaps() - 1
+        d.rows.open(files, i.to_u32(), g, .All)
+    }
+    let _ = d.fold_file(files, 1)
+    for (wanted, line) in [(0u32, 25u32), (0, 75), (2, 35), (2, 85)] {
+        assert d.next_hunk(files, true)
+        assert d.position() is .Some(at) && at.file == wanted
+        let spot = d.rows.find(wanted, new(line)) ?? diffs.Spot { file: 0, band: 0 }
+        let y = d.rows.y(spot) - d.scroll.y.to_f64()
+        assert y >= 0.0 && y < 300.0
+    }
+    assert !d.next_hunk(files, true)
+    for (wanted, line) in [(2u32, 35u32), (0, 75), (0, 25)] {
+        assert d.next_hunk(files, false)
+        assert d.position() is .Some(at) && at.file == wanted
+        let spot = d.rows.find(wanted, new(line)) ?? diffs.Spot { file: 0, band: 0 }
+        let y = d.rows.y(spot) - d.scroll.y.to_f64()
+        assert y >= 0.0 && y < 300.0
+    }
+    assert !d.next_hunk(files, false)
+    let expanded = reflow_diff(files, false, 700.0, 300.0)
+    for i in 0..files.len {
+        let g = files[i].gaps() - 1
+        expanded.rows.open(files, i.to_u32(), g, .All)
+    }
+    expanded.scroll_to(files, 0.0)
+    for (wanted, line) in [(0u32, 25u32), (0, 75), (1, 30), (1, 80), (2, 35), (2, 85)] {
+        assert expanded.next_hunk(files, true)
+        assert expanded.position() is .Some(at) && at.file == wanted
+        let spot = expanded.rows.find(wanted, new(line)) ?? diffs.Spot { file: 0, band: 0 }
+        let y = expanded.rows.y(spot) - expanded.scroll.y.to_f64()
+        assert y >= 0.0 && y < 300.0
+    }
+    assert !expanded.next_hunk(files, true)
+    expanded.set_split(files, true)
+    expanded.scroll_to(files, 0.0)
+    for (wanted, line) in [(0u32, 25u32), (0, 75), (1, 30), (1, 80), (2, 35), (2, 85)] {
+        assert expanded.next_hunk(files, true)
+        assert expanded.position() is .Some(at) && at.file == wanted
+        let spot = expanded.rows.find(wanted, new(line)) ?? diffs.Spot { file: 0, band: 0 }
+        let y = expanded.rows.y(spot) - expanded.scroll.y.to_f64()
+        assert y >= 0.0 && y < 300.0
+    }
+    assert !expanded.next_hunk(files, true)
+}
+
+test "walking changes anchors the same hunk through folds and layout switches" {
+    let files = [file("long.txt", lines(1, 240), "${lines(1, 39)}line forty\n${lines(41, 109)}line hundred ten\n${lines(111, 179)}line hundred eighty\n${lines(181, 240)}")]
+    let d = reflow_diff(files, false, 700.0, 320.0)
+    d.rows.open(files, 0, 1, .All)
+    let tail = files[0].gaps() - 1
+    d.rows.open(files, 0, tail, .All)
+    assert d.go_to_change(files, 1)
+    assert d.change_rows(files).len() == 3 && d.change_at(d.change_rows(files)) == .Some(1)
+    let line = new(107)
+    let before = d.rows.find(0, line) ?? diffs.Spot { file: 0, band: 0 }
+    let y_before = d.rows.y(before) - d.scroll.y.to_f64()
+    d.set_split(files, true)
+    let middle = d.rows.find(0, line) ?? diffs.Spot { file: 0, band: 0 }
+    assert (d.rows.y(middle) - d.scroll.y.to_f64() - y_before).abs() < 0.01
+    assert d.rows.split && d.rows.files[0].folds[1].all
+    assert d.change_at(d.change_rows(files)) == .Some(1)
+    assert d.step_in_changes(files, true) && d.change_at(d.change_rows(files)) == .Some(2)
+    assert d.step_in_changes(files, false) && d.change_at(d.change_rows(files)) == .Some(1)
+    let split = d.rows.find(0, line) ?? diffs.Spot { file: 0, band: 0 }
+    let y_split = d.rows.y(split) - d.scroll.y.to_f64()
+    d.set_split(files, false)
+    let back = d.rows.find(0, line) ?? diffs.Spot { file: 0, band: 0 }
+    assert (d.rows.y(back) - d.scroll.y.to_f64() - y_split).abs() < 0.01
+    assert !d.rows.split && d.rows.files[0].folds[1].all
+    assert d.change_at(d.change_rows(files)) == .Some(1)
+}

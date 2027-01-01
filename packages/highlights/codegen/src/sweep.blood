@@ -1,0 +1,91 @@
+/// Takes out the values that nothing reads.
+///
+/// The module is optimised already, but an instruction that keeps its operand on the stack makes
+/// names that turn out to have no use. A call stays, for what else it does.
+namespace codegen
+
+pub fn sweep(mut f: Function) {
+    loop {
+        let read: Set<str> = Set.new()
+        find_reads(f.body, mut read)
+        let before = std.mem.take(mut f.body)
+        let done = true
+        f.body = without_unread(move before, read, mut done)
+        f.read = move read
+        if done { return }
+    }
+}
+
+priv fn find_reads(body: Vec<Stmt>, mut read: Set<str>) {
+    for s in body {
+        match s {
+            .Line(text) => { add_names(text, mut read) }
+            .Let { value, .. } | .Set { value, .. } => { add_names(value, mut read) }
+            .Return(value) => { add_names(value, mut read) }
+            .Jump(_) => {}
+            .Block { body: inner, .. } | .Loop { body: inner, .. } => { find_reads(inner, mut read) }
+            .If { cond, then, other } => {
+                add_names(cond, mut read)
+                find_reads(then, mut read)
+                find_reads(other, mut read)
+            }
+            .Switch { on, targets, .. } => {
+                add_names(on, mut read)
+                for t in targets { find_reads(t, mut read) }
+            }
+        }
+    }
+}
+
+/// Adds every name in `text`: a letter and digits that aren't part of something longer.
+priv fn add_names(text: str, mut read: Set<str>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        while at < text.len() && is_word(text.byte(at)) { at += 1 }
+        if at - from > 1 && std.text.is_ascii_digit(text.byte(from + 1)) { read.insert(text[from..at].clone()) }
+        if at == from { at += 1 }
+    }
+}
+
+priv fn is_word(b: u8) -> bool { b == '_' || std.text.is_ascii_alnum(b) }
+
+/// `body` without what gives a value to a name that isn't in `read`. `done` is false if there
+/// was any, as what that value read may have no other use.
+priv fn without_unread(move body: Vec<Stmt>, read: Set<str>, mut done: bool) -> Vec<Stmt> {
+    let out: Vec<Stmt> = []
+    for s in move body {
+        match move s {
+            .Let { name, ty, value } => {
+                if read.contains(name) { out.push(.Let { name: move name, ty: move ty, value: move value }) } else {
+                    done = false
+                    if is_call(value) { out.push(.Line("let _ = $value")) }
+                }
+            }
+            .Set { name, value } => {
+                if read.contains(name) { out.push(.Set { name: move name, value: move value }) } else { done = false }
+            }
+            .Block { label, body: inner } => { out.push(.Block { label, body: without_unread(move inner, read, mut done) }) }
+            .Loop { label, body: inner } => { out.push(.Loop { label, body: without_unread(move inner, read, mut done) }) }
+            .If { cond, then, other } => {
+                let then = without_unread(move then, read, mut done)
+                let other = without_unread(move other, read, mut done)
+                out.push(.If { cond: move cond, then: move then, other: move other })
+            }
+            .Switch { on, arms, targets } => {
+                let kept: Vec<Vec<Stmt>> = []
+                for t in move targets { kept.push(without_unread(move t, read, mut done)) }
+                out.push(.Switch { on: move on, arms: move arms, targets: move kept })
+            }
+            other => { out.push(move other) }
+        }
+    }
+    out
+}
+
+/// Whether evaluating `value` does something. Only `Function.call` makes such a value, and names
+/// it right away, so it's never inside of another.
+priv fn is_call(value: str) -> bool {
+    let is_function = value.starts_with("f") && value.len() > 1 && std.text.is_ascii_digit(value.byte(1))
+    is_function || value.starts_with("indirect") || value.starts_with("m.grow(")
+}

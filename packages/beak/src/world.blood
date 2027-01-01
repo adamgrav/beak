@@ -1,0 +1,285 @@
+/// The app as it runs: its windows on the screen, and what they ask of macOS and of the repository's
+/// workers.
+namespace beak
+
+/// Something that happened in the window `win`.
+pub struct Msg { pub win: u32, pub act: Happened }
+
+pub enum Happened {
+    Did { what: What }
+    /// A menu was used, or macOS has something to tell.
+    Hot { id: u32 }
+    Resized { info: ui.WindowInfo }
+    Close
+    Quit
+    /// A worker has something.
+    News
+    /// So has a shell.
+    Shells
+    Blink
+    /// There is more of a file to be read for its colours.
+    Colour
+    /// A button is held at the edge of a text, which goes on scrolling.
+    Roll
+    PictureFrame
+}
+
+/// What is chosen from a menu at the mouse is numbered from here.
+const CHOICE: u32 = 1000
+/// How long until a text goes on scrolling, in milliseconds.
+priv const ROLL_MS: u64 = 16
+
+pub struct World {
+    pub app: App
+    /// The time as of the last thing that happened.
+    pub now: u64 = 0
+    /// What the open menu at the mouse is about.
+    subject: Option<(u32, Subject)> = .None
+    /// The windows that were set up, and what measures text for them.
+    pub ready: Vec<(u32, u64)> = []
+    /// Open requests can be delivered once the new windows have their key bindings.
+    opening: Vec<u32> = []
+    /// A later Finder target can already exist when earlier windows are still opening.
+    after_open: Option<u32> = .None
+    /// In thousandths.
+    pub zoom: u64 = 1000
+    zoomed: u64 = 1000
+    code: kit.Code = kit.Code {}
+    /// Where the user's things are, and which copy of the app this is.
+    pub home: Option<repo.Home> = .None
+    pub site: Option<repo.Site> = .None
+    updates: repo.Updates = repo.Updates {}
+    pub daily: bool = false
+    menu_state: Option<(bool, bool)> = .None
+    /// All windows are asked whether they can close for the new version.
+    updating: bool = false
+    /// The jobs named in this particular restart warning.
+    restart_jobs: Vec<terminal.Job> = []
+    /// Retained through any busy operation or question until quit is cancelled.
+    ending_session: bool = false
+    pub settings: repo.Settings = repo.Settings {}
+    /// What the file with them said when it was last read, and whether the font is still to follow.
+    settings_text: Option<str> = .None
+    restyle: bool = true
+    pub wake: i32 = -1
+    pub shells: i32 = -1
+    pub script: Script = Script {}
+    pointing: Pointing = Pointing {}
+}
+
+/// The size of a new window.
+priv const FIRST_W: f32 = 1440.0
+priv const FIRST_H: f32 = 900.0
+
+fn Window.initial_size(s: Window) -> ui.Size {
+    if s.saved_size() is .Some(size) { size }
+    else if s.is_small() { ui.Size.new(1000.0, 800.0) }
+    else { ui.Size.new(FIRST_W, FIRST_H) }
+}
+
+pub fn World.shell(w: World, mut sh: ui.app.Shell<u32, Msg>) {
+    for s in w.app.windows {
+        let win = s.key
+        sh.window_with(win, s.window_title(), ui.app.WindowSpec {
+            kind: .Standard { initial_size: s.initial_size(), min: .Some(ui.Size.new(640.0, 400.0)) }
+            // Start with a small scene. It grows to fit, and each frame walks its slots.
+            capacity: 64
+        })
+        sh.on_change { info => Msg { win, act: .Resized { info } } }
+        sh.on_close(Msg { win, act: .Close })
+        if s.keeping.due() is .Some(at) { sh.wake_at(at) }
+    }
+    if !w.ready.is_empty() && w.script.due() is .Some(at) { sh.wake_at(at) }
+    sh.on_quit(Msg { win: w.front(), act: .Quit })
+    if w.wake >= 0 { sh.fd(w.wake, Msg { win: 0, act: .News }) }
+    if w.shells >= 0 { sh.fd(w.shells, Msg { win: 0, act: .Shells }) }
+    for d in w.dues() { sh.at(d.name, d.at, d.msg.clone()) }
+}
+
+/// What is to happen at a certain time, unless something else changes that.
+struct Due { name: str, at: u64, msg: Msg }
+
+fn Window.bars(s: Window) -> kit.Bars { kit.Bars { always: s.keep_bars, now: s.now, jump: s.jump_bars } }
+
+priv fn Window.indicator_due(s: Window, p: Pane) -> Option<u64> {
+    let b = p.current()?
+    if b.diff is .Some(_) { return s.changes.d.scroll.bars_due(s.bars()) }
+    if b.is_picture() { return .None }
+    if b.is_page() { return b.page.page.scroll.bars_due(s.bars()) }
+    b.view.scroll.bars_due(s.bars())
+}
+
+priv fn Window.bars_due(s: Window) -> Option<u64> {
+    if s.keep_bars { return .None }
+    let next = s.indicator_due(s.pane)
+    for p in s.beside {
+        if s.indicator_due(p) is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
+    }
+    next
+}
+
+/// Text selection scrolls at frame cadence. A held scrollbar has its own slower repeat.
+priv fn Window.repeat_at(s: Window) -> Option<u64> {
+    let b = s.pane.current()?
+    if b.diff is .Some(_) { return s.changes.d.scroll.repeat_at() }
+    if b.is_page() { return b.page.page.scroll.repeat_at() }
+    b.view.scroll.repeat_at()
+}
+
+fn World.dues(w: World) -> Vec<Due> {
+    let out: Vec<Due> = []
+    for s in w.app.windows {
+        let win = s.key
+        if s.enlarged is .Some(z) && z.is_gliding() {
+            out.push(Due { name: "picture-$win", at: s.zoom_at + 8_333_333, msg: Msg { win, act: .PictureFrame } })
+        }
+        if s.pill_due() is .Some(at) { out.push(Due { name: "pill-$win", at, msg: Msg { win, act: .Blink } }) }
+        if s.bars_due() is .Some(at) { out.push(Due { name: "indicators-$win", at, msg: Msg { win, act: .Blink } }) }
+        if s.busy.due() is .Some(at) { out.push(Due { name: "busy-$win", at, msg: Msg { win, act: .Blink } }) }
+        if s.terminals.due() is .Some(at) { out.push(Due { name: "terminal-$win", at, msg: Msg { win, act: .Blink } }) }
+        if s.colours_at(w.now) is .Some(at) { out.push(Due { name: "colour-$win", at, msg: Msg { win, act: .Colour } }) }
+        // The tick on the button that copied something goes.
+        let copied = s.copied_at + markdown.COPIED_NS
+        if copied > w.now { out.push(Due { name: "copied-$win", at: copied, msg: Msg { win, act: .Blink } }) }
+    }
+    if w.blinks() is .Some(at) { out.push(Due { name: "blink", at, msg: Msg { win: 0, act: .Blink } }) }
+    if w.app.at(w.front()) is .Some(at) && w.app.windows[at].rolls {
+        let when = w.app.windows[at].repeat_at() ?? (w.now + ROLL_MS * 1_000_000)
+        out.push(Due { name: "roll", at: when, msg: Msg { win: w.front(), act: .Roll } })
+    }
+    out
+}
+
+/// The window the Finder event went to, or the next one in front after it closed.
+fn World.for_open(w: World, win: u32) -> Option<u32> {
+    if w.app.windows.is_empty() { return .None }
+    if w.app.at(win) is .Some(_) { .Some(win) } else { .Some(w.front()) }
+}
+
+/// The window used last.
+pub fn World.front(w: World) -> u32 { if w.app.windows.is_empty() { 0 } else { w.app.windows[w.app.windows.len() - 1].key } }
+
+/// When the caret comes or goes next.
+priv fn World.blinks(w: World) -> Option<u64> {
+    let at = w.app.at(w.front())?
+    let wait = w.app.windows[at].blink()?.wait(w.now)?
+    .Some(w.now + wait.ns.to_u64())
+}
+
+/// The scene has already routed the input to a particular node. These
+/// stable editor paths have the same handlers as draw_buffer and diff.draw.
+/// Leave other panes, views and transient controls to the general draw.
+fn Window.answer_editor(s: Window, win: u32, mut v: ui.View<Msg>) -> bool {
+    if s.error is .Some(_) { return false }
+    let .Some(b) = s.pane.current() else { return false }
+    if b.diff is .Some(_) {
+        if s.changes.facing != .Some(b.id) || s.changes.files.is_empty() { return false }
+        let d: view diffview.Diff = s.changes.d
+        return v.answer_input(s.element(.Diff), editor.text_inputs()) { move ev =>
+            if !d.wants(ev) { .Pass }
+            else if d.is_idle(s.changes.files, ev) { .Take }
+            else { .Send(Msg { win, act: .Did { what: .Diff { e: .Input { ev } } } }) }
+        }
+    }
+    if b.is_picture() || b.is_page() && b.page.rev is .None { return false }
+    let side = s.pane.id
+    v.answer_input(s.element(.Editor), editor.text_inputs()) { move e =>
+        let wants = if b.is_page() { b.page.wants(b.edit, e) } else { b.view.wants(b.edit, e) }
+        if wants { .Send(Msg { win, act: .Did { what: .Text { side, e } } }) } else { .Pass }
+    }
+}
+
+pub fn World.draw(w: World, win: u32, mut v: ui.View<Msg>) {
+    let .Some(at) = w.app.at(win) else { return }
+    let s = w.app.windows[at]
+    if v.is_probe && s.answer_editor(win, mut v) { return }
+    let caret = match s.blink() { .Some(b) => b.is_shown(w.now), .None => true }
+    v.scope("app", |move what: What| -> Msg { Msg { win, act: .Did { what } } }, |mut v| { s.draw(mut v, caret) })
+    // A scratch draw answers just one input request. Its bindings are
+    // discarded, and the active keys remain those of the displayed view.
+    if v.is_probe { return }
+    // Blink and hold deadlines come from the app. A later display tick
+    // alone does not change the controls, text or positions we declared.
+    v.static_between_ticks()
+    // The preview covers the window. Route menu events and native gestures
+    // to the overlay itself. Ordinary editor bindings stay behind the modal.
+    let scope = if s.enlarged is .Some(_) { kit.id_of("app/window/enlarged") } else { ui.Id.none() }
+    for i in 0..COMMANDS.len() {
+        let id = i.to_u32() + 1
+        v.hotkey_in(scope, id, Msg { win, act: .Hot { id } })
+    }
+    if w.subject is .Some((_, subject)) {
+        for i in 0..subject.len() { v.key(.Hotkey { id: CHOICE + i.to_u32() }, ui.Mods {}, Msg { win, act: .Hot { id: CHOICE + i.to_u32() } }) }
+    }
+    for id in [mac.OPEN_FILES, mac.PLACED, mac.DROP_FILES, mac.MAGNIFY] { v.hotkey_in(scope, id, Msg { win, act: .Hot { id } }) }
+    // The menus take only those with Command.
+    for i in 0..COMMANDS.len() {
+        // Most have it, and need not be taken apart for each frame.
+        let keys = COMMANDS[i].keys
+        if keys.is_empty() || keys.starts_with("mod+") { continue }
+        if chord(keys) is .Some((key, mods)) && !mods.cmd { v.key(key, mods, Msg { win, act: .Hot { id: i.to_u32() + 1 } }) }
+    }
+}
+
+priv fn Subject.len(s: Subject) -> u64 { match s { .Tab { acts, .. } => acts.len(), .Row { deeds, .. } => deeds.len(), .Table { changes, .. } => changes.len() } }
+
+/// Keys as written in the list of commands.
+pub fn chord(keys: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    if keys.is_empty() { return .None }
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in keys.split_views("+") {
+        match part {
+            "mod" => mods.cmd = true
+            "ctrl" => mods.ctrl = true
+            "alt" => mods.opt = true
+            "shift" => mods.shift = true
+            "up" => key = .Some(.Up)
+            "down" => key = .Some(.Down)
+            "enter" => key = .Some(.Enter)
+            "tab" => key = .Some(.Tab)
+            "backspace" => key = .Some(.Backspace)
+            _ => {
+                let function = if part.len > 1 && part.starts_with("f") { std.text.parse_u64(part[1..]) ?? 0 } else { 0 }
+                key = .Some(if function > 0 { .F { n: function.to_u8() } } else { .Char { ch: std.text.byte(part, 0).to_u32() } })
+            }
+        }
+    }
+    .Some((key?, mods))
+}
+
+/// The same for a menu of macOS.
+fn menu_keys(keys: str) -> (str, u64) {
+    let (key, mods) = ("", 0u64)
+    for part in keys.split_views("+") {
+        match part {
+            "mod" => mods = mods | mac.CMD
+            "ctrl" => mods = mods | mac.CTRL
+            "alt" => mods = mods | mac.OPT
+            "shift" => mods = mods | mac.SHIFT
+            "up" => key = "\u{f700}"
+            "down" => key = "\u{f701}"
+            "enter" => key = "\r"
+            "tab" => key = "\t"
+            "backspace" => key = "\u{8}"
+            "f2" => key = "\u{f705}"
+            "f5" => key = "\u{f708}"
+            _ => key = part.to_owned()
+        }
+    }
+    // With Shift, AppKit compares the typed letter. Keep Shift in the mask
+    // for the menu legend and for non-printing keys.
+    if mods & mac.SHIFT != 0 && key.len() == 1 { key = std.text.upper(key) }
+    (key, mods)
+}
+
+pub fn put_menus(daily: bool, ready: bool) needs { mac.Mac } {
+    let keys: Vec<(str, u64)> = []
+    for c in COMMANDS { keys.push(menu_keys(c.keys)) }
+    let items: Vec<mac.Item> = []
+    for i in 0..COMMANDS.len() {
+        let c = COMMANDS[i]
+        items.push(mac.Item { title: c.title.clone(), checked: c.what is .LookForUpdatesOnceADay && daily, enabled: !(c.what is .RestartToUpdate) || ready, id: i.to_u32() + 1, key: keys[i].0.clone(), mods: keys[i].1, menu: c.menu.clone() })
+    }
+    mac.menu_bar("Beak", ["File", "Edit", "View", "Git", "Help"], items)
+}

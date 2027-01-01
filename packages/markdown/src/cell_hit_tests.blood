@@ -1,0 +1,102 @@
+namespace markdown.tests
+
+test "blank space right of a narrow table is not a table hit" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("| a |\n| --- |\n| c |\n", 700.0, 400.0)
+        defer { r.close() }
+        let at = r.s.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let gw = if r.s.l.blocks[0].grid is .Some(g) { g.w() } else { assert false; 0.0f32 }
+        assert gw + 22.0 < at.w
+        // Well past the column rail, still inside the full-width room of the table.
+        let (x, y) = (at.x + gw + 40.0, at.y + 10.0)
+        assert x < at.x + at.w
+        r.move_to(x, y)
+        rest(mut r)
+        assert r.s.l.over is .Nothing
+        r.click(x, y)
+        rest(mut r)
+        assert r.s.l.focused && in_cell(r) == "0,0 a|"
+    }
+}
+
+test "a narrow table keeps its cell and column rail hits" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("| a |\n| --- |\n| c |\n", 700.0, 400.0)
+        defer { r.close() }
+        let (x, y) = cell(r, 0, 1, 0)
+        r.click(x, y)
+        rest(mut r)
+        assert in_cell(r) == "1,0 c|"
+        let at = r.s.l.place_of(0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let gw = if r.s.l.blocks[0].grid is .Some(g) { g.w() } else { assert false; 0.0f32 }
+        r.click(at.x + gw + 4.0 + 9.0, at.y + 10.0)
+        rest(mut r)
+        assert in_cell(r) == "1,1 |"
+    }
+}
+
+const TABLE_AND_CODE: str = "| a long table heading | another long table heading |\n| --- | --- |\n| c | d |\n```rust\nlet x = 1;\n```\n"
+
+test "a table next to a fence leaves Copy in front of the add row control" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let src = TABLE_AND_CODE
+        let r = desk(src, 300.0, 490.0)
+        defer { r.close() }
+        assert r.s.l.plan.code.len() == 1
+        let box = r.s.l.copy_at(0)
+        let (x, y) = (box.x + 12.0, box.y + 12.0)
+        r.move_to(x, y)
+        rest(mut r)
+        assert r.s.l.over == .Copy { i: 0 }
+        r.click(x, y)
+        rest(mut r)
+        assert r.s.e.text.same(src)
+        assert r.s.copied == "let x = 1;"
+    }
+}
+
+test "a press giving focus to a page beginning with a table uses the cell and rail as drawn" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let src = TABLE_AND_CODE
+        for row in [false, true] {
+            let r = desk(src, 300.0, 490.0)
+            defer { r.close() }
+            if row {
+                let .Some(box) = r.rect("root/page/add row 0/target") else { assert false; return }
+                r.click(box.x + 5.0, box.y + 7.0)
+                rest(mut r)
+                assert in_cell(r) == "2,0 |"
+                assert r.s.e.text.all().contains("```rust\nlet x = 1;\n```")
+            } else {
+                let (x, y) = cell(r, 0, 1, 0)
+                r.click(x, y)
+                rest(mut r)
+                assert in_cell(r) == "1,0 c|" && r.s.e.text.same(src)
+            }
+            assert r.s.copied.is_empty()
+        }
+    }
+}
+
+test "a press below a table lands on the text that was visible" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts } {
+        let r = desk("$TABLE_AND_CODE\nFollowing text here.\n", 300.0, 490.0)
+        defer { r.close() }
+        let at = find(r, "Following") + 4
+        press(mut r, at)
+        assert r.s.e.caret().focus == at
+        assert in_cell(r) == "-"
+    }
+}
+
+test "a table next to even runs of backslashes uses the same columns for reading and editing" {
+    for row in ["| a \\\\| b |", "| a | b \\\\|", "| a \\\\\\| more | b |", "| a \\| more | b |"] {
+        let src = "$row\n| --- | --- |\n| c | d |\n"
+        let l = drawn_live(src)
+        assert l.blocks.len() == 1
+        let .Some(g) = l.blocks[0].grid else { assert false; return }
+        assert g.leans.len() == 2 && g.cells.len() == 2
+        let .Some(t) = markdown.Table.parse(src) else { assert false; return }
+        assert t.columns() == 2
+    }
+}

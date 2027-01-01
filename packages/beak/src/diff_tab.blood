@@ -1,0 +1,149 @@
+/// What a tab with a diff is of: one file, or all of them, of the changes, a commit or a branch
+/// compared with.
+namespace beak
+
+/// What the path of a tab with a diff starts with. No file can have such a path.
+priv const DIFF: str = "\0"
+
+/// Whether `path` is that of a tab with a diff.
+pub fn is_diff(path: str) -> bool { path.starts_with(DIFF) }
+
+/// What a tab with a diff shows.
+@derive(Eq)
+pub struct DiffTab {
+    /// The commit id, or `compared:` and the branch it is compared with, or none for the working
+    /// tree changes.
+    pub commit: Option<str> = .None
+    /// Whether the change is staged and the path of its file, or none for all of them.
+    pub file: Option<Side> = .None
+}
+
+/// The tab of all changes, or of all that changed in a commit or a comparison.
+pub fn DiffTab.all(commit: Option<str>) -> DiffTab {
+    DiffTab { commit: commit.clone(), file: .None }
+}
+
+/// The tab of one change: `side` gives whether it is staged and its path.
+pub fn DiffTab.of(commit: Option<str>, side: Side) -> DiffTab {
+    DiffTab { commit: commit.clone(), file: .Some(side.clone()) }
+}
+
+/// The path of its tab. Uncommitted tabs keep the key that Rust's `View::key` gave them, so
+/// that they open again from what an earlier version kept.
+pub fn DiffTab.key(t: DiffTab) -> str {
+    let out = "\0"
+    match t.commit {
+        .Some(id) => out.push(id)
+        .None => {
+            let staged = t.file is .Some(file) && file.staged
+            out.push(if staged { "staged" } else { "changes" })
+        }
+    }
+    if t.file is .Some(file) {
+        out.push("/")
+        out.push(file.path)
+    }
+    out
+}
+
+/// The tab whose path is `key`, if its diff can be opened again: only the changes, not one of a
+/// commit or a comparison. A path with slashes stays whole after the first one.
+pub fn DiffTab.from_key(key: str) -> Option<DiffTab> {
+    if !is_diff(key) { return .None }
+    let rest: view str = key[1..]
+    if rest == "changes" {
+        return .Some(DiffTab { commit: .None, file: .None })
+    }
+    let .Some(slash) = std.bytes.find_byte_opt(rest, '/') else { return .None }
+    let of: view str = rest[0..slash]
+    let path: view str = rest[slash + 1..]
+    if of == "changes" {
+        .Some(DiffTab { commit: .None, file: .Some(Side { staged: false, path: path.to_owned() }) })
+    } else if of == "staged" {
+        .Some(DiffTab { commit: .None, file: .Some(Side { staged: true, path: path.to_owned() }) })
+    } else {
+        .None
+    }
+}
+
+/// What its tab is called.
+pub fn DiffTab.label(t: DiffTab) -> str {
+    let of: Option<str> = match t.commit {
+        .Some(id) => {
+            if branch_of(id) is .Some(label) {
+                .Some("since $label")
+            } else {
+                let short = std.num.min(id.len(), 7)
+                .Some(id[..short].clone())
+            }
+        }
+        .None => .None,
+    }
+    match t.file {
+        .None => match of {
+            .Some(id) => "All changes ($id)",
+            .None => "All changes",
+        },
+        .Some(file) => {
+            let name = base_name(file.path)
+            match of {
+                .Some(id) => "$name ($id)",
+                .None => if file.staged { "$name (staged)" } else { "$name (changes)" },
+            }
+        }
+    }
+}
+
+/// The last part of `path`, after its last slash.
+priv fn base_name(path: str) -> view str {
+    match std.bytes.rfind_byte(path, '/') {
+        .Some(at) => path[at + 1..],
+        .None => path[..],
+    }
+}
+
+/// The place of `side` among `sides`, telling staged from unstaged.
+pub fn side_at(sides: [Side], side: Side) -> Option<u64> {
+    for i in 0..sides.len() {
+        if sides[i] == side { return .Some(i) }
+    }
+    .None
+}
+
+/// The place of its one file among `sides`, telling staged from unstaged, or none when all files
+/// show or that file is not there.
+pub fn DiffTab.place(t: DiffTab, sides: [Side]) -> Option<u64> {
+    match t.file {
+        .Some(file) => side_at(sides, file),
+        .None => .None,
+    }
+}
+
+/// The places among `sides` that the tab shows: every one for all changes, just its own for one
+/// file, or none when that file is not there.
+pub fn DiffTab.places(t: DiffTab, sides: [Side]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match t.file {
+        .None => for i in 0..sides.len() { out.push(i) }
+        .Some(_) => if t.place(sides) is .Some(at) { out.push(at) }
+    }
+    out
+}
+
+/// Whether all changes show on its page.
+pub fn DiffTab.is_all(t: DiffTab) -> bool { t.file is .None }
+
+/// Whether `side` is among those that the tab shows.
+pub fn DiffTab.contains(t: DiffTab, side: Side) -> bool {
+    match t.file {
+        .None => true,
+        .Some(file) => file == side,
+    }
+}
+
+/// Whether its tab is kept and opens again, rather than a commit or a comparison that is read
+/// again from Git.
+pub fn DiffTab.persistable(t: DiffTab) -> bool { t.commit is .None }
+
+/// Whether another worktree keeps its tab: the page with all changes, not one file's diff.
+pub fn DiffTab.shared(t: DiffTab) -> bool { t.persistable() && t.file is .None }

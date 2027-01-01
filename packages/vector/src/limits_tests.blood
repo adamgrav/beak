@@ -1,0 +1,253 @@
+namespace vector.tests
+
+/// Whether a file with `inside` in it is refused.
+fn refused(inside: str) -> bool needs { vector.CoreText } { vector.render_svg(whole(16, inside), 16, 16) is .None }
+
+fn many(s: str, n: u64) -> str { std.text.repeat(s, n) }
+
+/// `inside`, as a picture in another picture.
+fn within(inner: str) -> str {
+    let held = base64(inner)
+    "<image width=\"16\" height=\"16\" href=\"data:image/svg+xml;base64,$held\"/>"
+}
+
+test "groups are nested 512 deep at most" {
+    provide { vector.CoreText } {
+        let p = drawn(16, "${many("<g>", 511)}<rect width=\"16\" height=\"16\" fill=\"lime\"/>${many("</g>", 511)}")
+        assert p.at(8, 8) == 0x00ff00ff
+        assert refused("${many("<g>", 513)}<rect/>${many("</g>", 513)}")
+        assert refused(many("<g>", 100_000))
+        // End tags in a comment close nothing.
+        assert refused("${many("<g>", 600)}<!-- ${many("</g>", 600)} -->${many("</g>", 600)}")
+    }
+}
+
+test "groups with a layer each may be nested as deep" {
+    provide { vector.CoreText } {
+        let p = drawn(4, "${many("<g opacity=\".999\">", 500)}<rect width=\"4\" height=\"4\"/>${many("</g>", 500)}")
+        assert p.at(2, 2) & 255 > 0
+    }
+}
+
+test "uses that multiply are refused" {
+    provide { vector.CoreText } {
+        let defs = "<rect id=\"u0\" width=\"1\" height=\"1\"/>"
+        for i in 1..=10 { defs = "$defs<g id=\"u$i\">${many("<use href=\"#u${i - 1}\"/>", 10)}</g>" }
+        assert refused("<defs>$defs</defs><use href=\"#u10\"/>")
+        assert !refused("<defs>$defs</defs><use href=\"#u2\"/>")
+        // A clip takes shapes only, so that groups add nothing to it, but each use of the clip counts.
+        assert drawn(16, "<defs>$defs</defs><clipPath id=\"c\"><use href=\"#u10\"/></clipPath><rect width=\"9\" height=\"9\" clip-path=\"url(#c)\"/>").at(4, 4) == 0
+        assert refused("<clipPath id=\"c\">${many("<rect width=\"1\" height=\"1\"/>", 100)}</clipPath>${many("<rect width=\"9\" height=\"9\" clip-path=\"url(#c)\"/>", 1100)}")
+        assert refused("<defs>$defs</defs><mask id=\"m\"><use href=\"#u10\"/></mask><rect width=\"9\" height=\"9\" mask=\"url(#m)\"/>")
+    }
+}
+
+test "patterns, masks and markers that multiply are refused or end" {
+    provide { vector.CoreText } {
+        let (p, m, k) = ("", "", "")
+        for i in 1..=12 {
+            let next = i + 1
+            p = "$p<pattern id=\"p$i\" width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\">${many("<rect width=\"4\" height=\"4\" fill=\"url(#p$next)\"/>", 8)}</pattern>"
+            m = "$m<mask id=\"m$i\">${many("<rect width=\"16\" height=\"16\" fill=\"#fff\" mask=\"url(#m$next)\"/>", 8)}</mask>"
+            k = "$k<marker id=\"k$i\">${many("<path d=\"M0 0L4 4\" marker-end=\"url(#k$next)\"/>", 8)}</marker>"
+        }
+        assert refused("$p<rect width=\"16\" height=\"16\" fill=\"url(#p1)\"/>")
+        assert refused("$m<rect width=\"16\" height=\"16\" mask=\"url(#m1)\"/>")
+        assert refused("$k<path d=\"M0 0L4 4\" marker-end=\"url(#k1)\"/>")
+    }
+}
+
+test "a line with a marker on each of a great many points ends" {
+    provide { vector.CoreText } {
+        let line = "<path d=\"M0 0${many("L9 9L0 0", 60_000)}\" fill=\"none\" marker-mid=\"url(#k)\"/>"
+        assert refused("<marker id=\"k\"><rect width=\"4\" height=\"4\"/></marker>$line")
+    }
+}
+
+test "references that go round end" {
+    provide { vector.CoreText } {
+        let all = "width=\"16\" height=\"16\""
+        let units = "width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\""
+        for inside in [
+            "<clipPath id=\"a\" clip-path=\"url(#b)\"><rect $all/></clipPath><clipPath id=\"b\" clip-path=\"url(#c)\"><rect $all/></clipPath><clipPath id=\"c\" clip-path=\"url(#a)\"><rect $all/></clipPath><rect $all clip-path=\"url(#a)\"/>",
+            "<mask id=\"a\" mask=\"url(#b)\"><rect $all/></mask><mask id=\"b\" mask=\"url(#a)\"><rect $all/></mask><rect $all mask=\"url(#a)\"/>",
+            "<pattern id=\"a\" $units><rect $all fill=\"url(#b)\"/></pattern><pattern id=\"b\" $units><rect $all fill=\"url(#a)\"/></pattern><rect $all fill=\"url(#a)\"/>",
+            "<marker id=\"a\"><path d=\"M0 0L4 4\" marker-end=\"url(#b)\"/></marker><marker id=\"b\"><path d=\"M0 0L4 4\" marker-end=\"url(#a)\"/></marker><path d=\"M2 2L9 9\" marker-end=\"url(#a)\"/>",
+            "<filter id=\"f\"><feImage href=\"#g\"/></filter><g id=\"g\" filter=\"url(#f)\"><rect $all/></g>",
+            "<filter id=\"f\"><feImage xlink:href=\"#h\"/></filter><filter id=\"e\"><feImage xlink:href=\"#g\"/></filter><g id=\"g\" filter=\"url(#f)\"><rect $all/></g><g id=\"h\" filter=\"url(#e)\"><rect $all/></g>",
+            "<filter id=\"f\"><feImage href=\"#g\"/></filter><mask id=\"m\"><rect $all filter=\"url(#f)\"/></mask><g id=\"g\" mask=\"url(#m)\"><rect $all/></g><g filter=\"url(#f)\" mask=\"url(#m)\"><rect $all/></g>",
+            "<linearGradient id=\"a\" href=\"#b\"/><linearGradient id=\"b\" href=\"#a\"/><rect $all fill=\"url(#a)\"/>",
+            "<pattern id=\"a\" href=\"#b\"/><pattern id=\"b\" href=\"#a\"/><rect $all fill=\"url(#a)\"/>",
+            "<g id=\"a\"><use href=\"#b\"/></g><g id=\"b\"><use href=\"#a\"/></g>",
+            "<text id=\"a\"><tref href=\"#a\"/></text>",
+        ] {
+            // Whatever they show, what comes before them is there.
+            assert drawn(20, "<rect x=\"17\" width=\"3\" height=\"20\" fill=\"lime\"/>$inside").at(18, 18) == 0x00ff00ff
+        }
+    }
+}
+
+test "a use of what it stands in is left out, and one of a sibling is not" {
+    provide { vector.CoreText } {
+        let p = drawn(16, "<g id=\"a\"><g><rect width=\"4\" height=\"4\" fill=\"red\"/><use href=\"#a\" x=\"8\"/></g></g><use id=\"u\" href=\"#u\"/>")
+        assert p.at(2, 2) == 0xff0000ff
+        assert p.at(10, 2) == 0
+        assert drawn(16, "<g id=\"s\"><rect width=\"4\" height=\"4\" fill=\"red\"/></g><use href=\"#s\" x=\"8\"/>").at(10, 2) == 0xff0000ff
+    }
+}
+
+test "entities stand for no more than a file may hold" {
+    provide { vector.CoreText } {
+        let after = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\""
+        let chunk = many("x", 32 << 10)
+        let bomb = "<!DOCTYPE svg [<!ENTITY a \"$chunk\"><!ENTITY b \"${many("&a;", 32)}\">]>$after"
+        assert vector.render_svg("$bomb>${many("&b;", 33)}</svg>", 8, 8) is .None
+        assert vector.render_svg("$bomb data-x=\"${many("&b;", 33)}\"/>", 8, 8) is .None
+        // Neither do they hide how deep a file goes.
+        let deep = "<!DOCTYPE svg [<!ENTITY g \"${many("<g>", 100)}\"><!ENTITY c \"${many("</g>", 100)}\">]>$after>"
+        assert vector.render_svg("$deep${many("&g;", 6)}${many("&c;", 6)}</svg>", 8, 8) is .None
+        assert vector.render_svg("$deep${many("&g;", 2)}${many("&c;", 2)}</svg>", 8, 8) is .Some(_)
+        // What is never used costs nothing.
+        assert vector.render_svg("<!DOCTYPE svg [<!ENTITY u \"${many("<g>", 600)}\"><!ENTITY l \"icon\">]>$after data-l=\"&l; &amp; &#160;\"/>", 8, 8) is .Some(_)
+        // One that means itself.
+        let _ = vector.render_svg("<!DOCTYPE svg [<!ENTITY a \"&b;&b;\"><!ENTITY b \"&a;&a;\">]>$after>&a;</svg>", 8, 8)
+    }
+}
+
+test "pictures inside of pictures have tighter limits" {
+    provide { vector.CoreText } {
+        assert !refused(within(whole(8, many("<!-- a -->", 100))))
+        assert refused(within(whole(8, "<!--${many("a", 257 << 10)}-->")))
+        assert refused(within(whole(8, "${many("<g>", 200)}${many("</g>", 200)}")))
+        let chunk = many("x", 32 << 10)
+        assert refused(within("<!DOCTYPE svg [<!ENTITY a \"$chunk\">]>${whole(8, many("&a;", 10))}"))
+        assert refused(many(within(whole(8, "")), 33))
+        assert !refused(many(within(whole(8, "")), 32))
+    }
+}
+
+test "tiles and layers have a largest size" {
+    provide { vector.CoreText } {
+        let fill = "<rect width=\"16\" height=\"16\" fill=\"url(#p)\"/>"
+        assert refused("<pattern id=\"p\" width=\"20000\" height=\"20000\" patternUnits=\"userSpaceOnUse\"><rect width=\"1\" height=\"1\"/></pattern>$fill")
+        assert refused("<pattern id=\"p\" width=\"10\" height=\"10\" patternUnits=\"userSpaceOnUse\" patternTransform=\"scale(2000)\"><rect width=\"1\" height=\"1\"/></pattern>$fill")
+        assert !refused("<pattern id=\"p\" width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"1\" height=\"1\"/></pattern>$fill")
+        assert vector.render_svg(whole(8, ""), 100_000, 100_000) is .None
+        assert vector.render_svg(whole(8, ""), 0, 8) is .None
+    }
+}
+
+test "a picture that says it is huge is not unpacked" {
+    provide { vector.CoreText } {
+        for side in [100_000u32, 0xffffffffu32] {
+            let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+            for _ in 0..2 { for shift in [24u32, 16u32, 8u32, 0u32] { png.push(((side >> shift) & 255).to_u8()) } }
+            for b in [8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { png.push(b) }
+            let held = base64(png)
+            assert drawn(16, "<image width=\"8\" height=\"8\" href=\"data:image/png;base64,$held\"/>").at(4, 4) == 0
+        }
+    }
+}
+
+test "places beyond all numbers draw nothing there, and spoil nothing here" {
+    provide { vector.CoreText } {
+        let here = "<rect width=\"16\" height=\"16\" fill=\"lime\"/>"
+        let shown: u64 = 0
+        for inside in [
+            "<g opacity=\".5\"><path d=\"M-1e30 0L-1e30 1e20\"/></g>",
+            "<g opacity=\".5\" transform=\"translate(-3000000000,0)\"><rect width=\"4096\" height=\"4096\"/></g>",
+            "<filter id=\"f\"><feGaussianBlur stdDeviation=\"1\"/></filter><g filter=\"url(#f)\" transform=\"translate(3000000000,3000000000)\"><rect width=\"4096\" height=\"4096\"/></g>",
+            "<g transform=\"scale(1e25)\"><g transform=\"scale(1e25)\"><path d=\"M1 1h1v1z\"/></g></g>",
+            "<svg x=\"3e38\" width=\"3e38\" height=\"4\"><rect width=\"4\" height=\"4\"/></svg>",
+            "<rect x=\"3e38\" width=\"3e38\" height=\"4\"/>",
+            "<path d=\"M0 -9L1e40 -9\" stroke=\"red\"/>",
+            "<path d=\"M-9 -9L-1e9 -1e9\" stroke=\"red\" stroke-dasharray=\".001\"/>",
+            "<text x=\"1e38\" font-size=\"1e30\">a</text>",
+            "<circle cx=\"1e20\" r=\"1e10\"/>",
+        ] {
+            let r = vector.render_svg(whole(16, "$inside"), 16, 16)
+            if r is .Some(p) { assert p.at(8, 8) == 0 }
+            let r = vector.render_svg(whole(16, "$inside$here"), 16, 16)
+            if r is .Some(p) { assert p.at(8, 8) == 0x00ff00ff; shown += 1 }
+        }
+        // Being refused is right for a layer that has no place, and for nothing else.
+        assert shown >= 8
+        let _ = drawn(16, "<path d=\"M-1e30 0L-1e30 1e20\"/>")
+    }
+}
+
+test "numbers that are none are left out of filters" {
+    provide { vector.CoreText } {
+        let p = drawn(8, "<filter id=\"f\" x=\"0\" y=\"0\" width=\"1e38in\" height=\"10\"><feDropShadow dx=\"NaN\" dy=\"-inf\" stdDeviation=\"NaN\"/><feOffset dx=\"inf\" dy=\"NaN\"/><feColorMatrix type=\"hueRotate\" values=\"NaN\"/><feComposite operator=\"arithmetic\" k1=\"NaN\" k2=\"1\" k3=\"inf\" k4=\"-inf\"/></filter><rect width=\"8\" height=\"8\" fill=\"#783cc8\" filter=\"url(#f)\"/><rect width=\"4\" height=\"8\" fill=\"lime\"/>")
+        assert p.at(2, 4) == 0x00ff00ff
+        let q = drawn(16, "<filter id=\"d\"><feDropShadow dx=\"-1e20\" dy=\"-1e20\" stdDeviation=\"1\"/></filter><rect width=\"8\" height=\"8\" fill=\"red\" filter=\"url(#d)\"/>")
+        assert q.at(4, 4) == 0xff0000ff
+    }
+}
+
+test "a filter has 256 steps at most" {
+    provide { vector.CoreText } {
+        let on = "<rect width=\"8\" height=\"8\" filter=\"url(#f)\"/>"
+        assert !refused("<filter id=\"f\">${many("<feOffset/>", 256)}</filter>$on")
+        assert refused("<filter id=\"f\">${many("<feOffset/>", 257)}</filter>$on")
+        assert !refused("<filter id=\"f\"><feMerge>${many("<feMergeNode/>", 255)}</feMerge></filter>$on")
+        assert refused("<filter id=\"f\"><feMerge>${many("<feMergeNode/>", 256)}</feMerge></filter>$on")
+        assert refused("<rect width=\"8\" height=\"8\" filter=\"${many("blur(1px) ", 257)}\"/>")
+    }
+}
+
+test "packed files are read, and those that unpack to too much are not" {
+    provide { vector.CoreText } {
+        let svg = whole(8, "<rect width=\"8\" height=\"8\" fill=\"lime\"/>")
+        let .Some(p) = vector.render_svg(packed(svg), 8, 8) else { assert false; return }
+        assert p.at(4, 4) == 0x00ff00ff
+        assert vector.svg_size(packed(svg)) == .Some(vector.SvgSize { w: 8.0, h: 8.0 })
+        let bomb = packed("$svg${many(" ", 33 << 20)}")
+        assert bomb.len() < 100_000
+        assert vector.render_svg(bomb, 8, 8) is .None
+        let broken = packed(svg)
+        let at = broken.len() - 6
+        broken[at] = broken[at] ^ 255
+        assert vector.render_svg(broken, 8, 8) is .None
+    }
+}
+
+/// `s` in the format of gzip.
+fn packed(s: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+    std.compress.deflate.deflate_into(s, mut out)
+    for v in [std.hash.crc32(s), s.len.to_u32()] { for shift in [0u32, 8u32, 16u32, 24u32] { out.push(((v >> shift) & 255).to_u8()) } }
+    out
+}
+
+test "a file that is cut off anywhere is refused or drawn, and stops nothing" {
+    provide { vector.CoreText } {
+        let svg = whole(16, r##"<style>.a > b, #c:first-child { fill: url(#g); font: 12px "Menlo" }</style><!-- x --><defs><linearGradient id="g"><stop offset="50%" stop-color="rgb(1 2 3 / 50%)"/></linearGradient>
+            <filter id="f"><feColorMatrix type="matrix" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0"/></filter></defs><path class="a" d="M1 1a2 3 4 0 1 5-6C1 2 3 4 5 6s1 2 3 4z" transform="rotate(4 5,6) skewX(3)" stroke-dasharray="1,2" stroke="#abc"/>
+            <text x="1 2" y="9">a&#233;é😀<![CDATA[<b>]]></text><image href="data:image/png;base64,iVBORw0KGgo=" width="4" height="4"/>"##)
+        let whole = std.bytes.of_str(svg)
+        let b = whole.view_of()
+        for n in 0..=b.len { let _ = vector.render_svg(b[0..n], 16, 16) }
+        // Neither does a byte that is another.
+        for n in 0..b.len {
+            let other = whole.clone()
+            other[n] = [0u8, 0x22, 0x3c, 0x80, 0xff][n % 5]
+            let _ = vector.render_svg(other, 16, 16)
+        }
+        assert vector.render_svg(b, 16, 16) is .Some(_)
+    }
+}
+
+test "paint that lies over itself without end is refused" {
+    let b = vector.Budget {}
+    for _ in 0..16 { assert (try b.take_paint(1_000_000_000)) is .Ok(_) }
+    assert (try b.take_paint(1)) is .Err(_)
+}
+
+test "names of fonts that do not exist are looked up only so often" {
+    provide { vector.CoreText } {
+        let text = ""
+        for i in 0u32..2100u32 { text.push("<text font-family=\"No$i\">a</text>") }
+        assert refused(text)
+    }
+}

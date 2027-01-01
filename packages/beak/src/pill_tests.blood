@@ -1,0 +1,335 @@
+/// The update pill: its words, buttons, width and time.
+namespace beak
+
+test "the pill says what each update phase is doing" {
+    assert pill_line(.Idle) == "Looking for updates…"
+    assert pill_line(.Checking) == "Looking for updates…"
+    assert pill_line(.Current) == "Beak is up to date"
+    assert pill_line(.Updated) == "Beak is up to date"
+    assert pill_line(.Available) == "Update available"
+    assert pill_line(.Loading(5)) == "Downloading update"
+    assert pill_line(.Ready) == "Update ready"
+    assert pill_line(.Busy(["cargo"].to_vec())) == "Restarting ends cargo"
+    assert pill_line(.Busy(["cargo", "vim"].to_vec())) == "Restarting ends 2 programs"
+    assert pill_line(.Restarting) == "Restarting…"
+    assert pill_line(.ByHand("Move Beak to Applications")) == "Move Beak to Applications"
+    assert pill_line(.Failed("no network")) == "Couldn’t update. Nothing has changed."
+}
+
+test "the pill names no version and only explains failures and several programs" {
+    for phase in [repo.Phase.Available, repo.Phase.Loading(5), repo.Phase.Ready, .Current, .Updated] {
+        let text = pill_line(phase)
+        assert !text.contains("0") && !text.contains("1") && !text.contains("2") && !text.contains("3")
+        assert !text.contains("4") && !text.contains("5") && !text.contains("6") && !text.contains("7")
+        assert !text.contains("8") && !text.contains("9")
+    }
+    assert pill_more(.Failed("no network")) == .Some("no network")
+    assert pill_more(.Busy(["cargo"].to_vec())) == .None
+    assert pill_more(.Busy(["cargo", "vim"].to_vec())) == .Some("cargo, vim")
+    assert pill_more(.Available) == .None
+    assert pill_more(.Ready) == .None
+}
+
+test "the pill offers the button of its phase with the macOS shortcut" {
+    assert pill_action(.Available) == .Some(.Download)
+    assert pill_action(.Ready) == .Some(.Restart)
+    assert pill_action(.Busy(["cargo"].to_vec())) == .Some(.RestartAnyway)
+    assert pill_action(.ByHand("by hand")) == .Some(.OpenReleases)
+    assert pill_action(.Failed("why")) == .Some(.OpenReleases)
+    assert pill_action(.Idle) == .None && pill_action(.Checking) == .None
+    assert pill_action(.Current) == .None && pill_action(.Updated) == .None
+    assert pill_action(.Loading(10)) == .None && pill_action(.Restarting) == .None
+    assert pill_action_label(.Download) == "Download"
+    assert pill_action_label(.Restart) == "Restart"
+    assert pill_action_label(.RestartAnyway) == "Restart anyway"
+    assert pill_action_label(.OpenReleases) == "Open Releases"
+    assert pill_action_label(.Dismiss) == "Dismiss"
+    assert pill_action_keys(.Restart) == "⇧⌘U"
+    assert pill_action_keys(.Download) == "" && pill_action_keys(.RestartAnyway) == ""
+    assert pill_action_keys(.OpenReleases) == "" && pill_action_keys(.Dismiss) == ""
+}
+
+test "the pill shows a close button except while restarting and shows progress only while loading" {
+    assert !pill_shows_close(.Restarting)
+    assert pill_shows_close(.Idle) && pill_shows_close(.Current) && pill_shows_close(.Available)
+    assert pill_shows_close(.Loading(5)) && pill_shows_close(.Ready) && pill_shows_close(.Failed("why"))
+    assert pill_percent(.Loading(42)) == .Some(42)
+    assert pill_percent(.Available) == .None && pill_percent(.Ready) == .None
+    assert pill_progress(0) == 0.0
+    assert pill_progress(50) == 0.5
+    assert pill_progress(100) == 1.0
+    assert pill_progress(150) == 1.0
+}
+
+test "the pill has room for its text and stays clear of the edges" {
+    assert PILL_INSET == 16.0
+    assert pill_max_width(400.0) == 368.0
+    assert pill_max_width(20.0) == 0.0
+    assert pill_fixed_width(0.0, false, false) == 55.0
+    assert pill_fixed_width(0.0, false, true) == 83.0
+    assert pill_fixed_width(0.0, true, true) == 133.0
+    assert pill_fixed_width(50.0, false, true) == 143.0
+    assert pill_room(400.0, 0.0, false, false) == 313.0
+    assert pill_room(400.0, 0.0, false, true) == 285.0
+    assert pill_room(400.0, 0.0, true, true) == 235.0
+    assert pill_room(400.0, 50.0, false, true) == 225.0
+    assert pill_room(30.0, 0.0, false, false) == 0.0
+}
+
+test "the pill stays four seconds only while current or updated" {
+    let p = Pill { open: true }
+    assert p.due(.Current, 100) == .Some(4_000_000_100)
+    assert p.deadline(.Current) == .Some(4_000_000_100)
+    assert p.due(.Current, 200) == .Some(4_000_000_100)
+    assert p.due(.Updated, 300) == .Some(4_000_000_100)
+    assert p.due(.Available, 400) == .None
+    assert p.deadline(.Current) == .None
+    let closed = Pill {}
+    assert closed.due(.Current, 500) == .None
+    assert closed.deadline(.Current) == .None
+}
+
+test "a current window closes the pill after four seconds" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.updates.phase = .Current
+        s.pill.open = true
+        s.now = 1_000_000_000
+        assert s.pill_due() == .None
+        assert !s.poll_pill()
+        assert s.pill_due() == .Some(5_000_000_000)
+        s.now = 4_999_999_999
+        assert !s.poll_pill()
+        assert s.pill.open
+        s.now = 5_000_000_000
+        assert s.poll_pill()
+        assert !s.pill.open && s.pill_due() == .None
+        s.updates.phase = .Available
+        s.pill.open = true
+        s.now += 1
+        assert !s.poll_pill() && s.pill.open
+        s.dismiss_pill(mut tx)
+        assert !s.pill.open
+    }
+}
+
+test "the pill buttons ask the world for what they say" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.pill.open = true
+        s.on_pill(.Download, mut tx)
+        assert tx.wishes.any { w => w is .Update { what: .Load } }
+        assert s.pill.open
+        tx.wishes.clear()
+        s.on_pill(.Restart, mut tx)
+        assert tx.wishes.any { w => w is .Update { what: .Restart } }
+        tx.wishes.clear()
+        s.on_pill(.RestartAnyway, mut tx)
+        assert tx.wishes.any { w => w is .Update { what: .RestartAnyway } }
+        tx.wishes.clear()
+        s.on_pill(.OpenReleases, mut tx)
+        assert !s.pill.open && tx.wishes.any { w => w is .OpenUrl { url } && url == repo.RELEASES }
+        tx.wishes.clear()
+        s.pill.open = true
+        s.on_pill(.Dismiss, mut tx)
+        assert !s.pill.open && tx.wishes.any { w => w is .Focus { on: .Editor } }
+    }
+}
+
+priv struct PillProbe { s: Window, heard: Vec<PillAction> = [] }
+
+impl ui.App<What> for PillProbe {
+    fn draw(a: PillProbe, mut v: ui.View<What>) {
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(kit.rgb(kit.BG)) }) }) { mut v =>
+            a.s.draw_pill(mut v, 400.0, 0.0)
+        }
+    }
+    fn on(mut s: PillProbe, msg: What, mut _cmds: ui.Cmds<What>) {
+        match msg {
+            .Pill { action } => s.heard.push(action)
+            _ => {}
+        }
+    }
+}
+
+test "the pill sits at the bottom right with its button and close control" {
+    provide { ui.WindowHost, std.sys.Host, kit.Fonts, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.updates.phase = .Available
+        s.pill.open = true
+        let r: kit.Rig<PillProbe, What> = kit.Rig.open(PillProbe { s }, 400.0, 300.0)
+        kit.load_icons(mut r.run)
+        r.turn()
+        let .Some(card) = r.rect("root/pill/update-pill") else { assert false; return }
+        assert (card.x + card.w - 384.0).abs() < 0.01
+        assert (card.y - 244.0).abs() < 0.01
+        assert card.h == 40.0
+        let .Some(do_box) = r.rect("root/pill/update-pill/do") else { assert false; return }
+        r.click(do_box.x + do_box.w / 2.0, do_box.y + do_box.h / 2.0)
+        assert r.s.heard.len() == 1 && r.s.heard[0] == .Download
+        let .Some(close_box) = r.rect("root/pill/update-pill/close") else { assert false; return }
+        r.click(close_box.x + close_box.w / 2.0, close_box.y + close_box.h / 2.0)
+        assert r.s.heard.len() == 2 && r.s.heard[1] == .Dismiss
+        r.close()
+    }
+}
+
+test "an update does not replace a question or leave another window waiting" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let w = World { app: App.new(1) }
+        let tx = Tx {}
+        for id in 1u32..3u32 {
+            let s = Window.load(id, .None, mut tx)
+            s.notice("Wait", "File changed on disk")
+            s.show_updates(mut tx)
+            assert s.pill.open
+            assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Wait"
+            w.app.windows.push(s)
+        }
+        w.updates.phase = .Current
+        w.tell_updates()
+        w.app.windows[0].now = 10
+        w.app.windows[1].now = 100
+        w.poll_pills()
+        assert w.app.windows[0].pill_due() == .Some(PILL_STAYS + 10)
+        w.app.windows[0].now += PILL_STAYS
+        w.poll_pills()
+        assert !w.app.windows.any({ s => s.pill.open })
+        assert w.updates.phase == .Idle
+        assert w.app.windows[1].updates.phase == .Idle
+        w.updates.phase = .Busy(["cat"])
+        w.tell_updates()
+        w.settle_update()
+        assert w.app.windows[0].updates.phase == .Ready && w.app.windows[1].updates.phase == .Ready
+    }
+}
+
+test "a restart warning belongs to the foreground jobs that were shown" {
+    let w = World { app: App.new(1) }
+    w.updates.phase = .Ready
+    let a = terminal.Job { shell: 21, group: 22, name: "sleep" }
+    let b = terminal.Job { shell: 21, group: 23, name: "sleep" }
+    assert !w.restart_permitted([a.clone()])
+    assert w.updates.phase == .Busy(["sleep"])
+    assert !w.restart_permitted([b.clone()])
+    assert w.updates.phase == .Busy(["sleep"])
+    assert w.restart_permitted([b.clone()])
+    assert w.updates.phase == .Restarting
+    w.updates.phase = .Ready
+    assert !w.restart_permitted([a.clone()])
+    assert w.restart_permitted([])
+}
+
+test "a failed replacement clears shutdown consent for the next quit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let w = World { app: App.new(1), updating: true, ending_session: true }
+        let tx = Tx {}
+        w.app.windows.push(Window.load(1, .None, mut tx))
+        assert w.site is .None
+        assert !w.replace_app()
+        assert !w.updating && !w.ending_session
+        assert w.updates.phase is .Failed(_) && w.app.windows[0].pill.open
+    }
+}
+
+priv fn hint_area(role: mac.Role, label: str, x: f64, y: f64, w: f64, h: f64) -> mac.Area {
+    mac.Area { role, label: label.clone(), rect: mac.Rect { x, y, w, h } }
+}
+
+test "the pill help reads its static text area, not a field or a covered pill" {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "/repo" } }
+    s.updates.phase = .Busy(["cargo", "vim"].to_vec())
+    s.pill.open = true
+    let line = pill_line(s.updates.phase)
+    let .Some(text) = pill_more(s.updates.phase) else { assert false; return }
+    let word = mac.Rect { x: 560.0, y: 510.0, w: 90.0, h: 18.0 }
+    let tips = s.tips([
+        hint_area(.Other, line, 500.0, 500.0, 200.0, 40.0),
+        hint_area(.Other, line, word.x, word.y, word.w, word.h),
+        hint_area(.Button, "Restart anyway", 640.0, 506.0, 100.0, 28.0),
+    ])
+    assert tips.len() == 1 && tips[0].rect == word && tips[0].text == text
+    assert s.tips([hint_area(.Text, line, word.x, word.y, word.w, word.h)]).is_empty()
+    assert s.tips([hint_area(.Other, "Other words", word.x, word.y, word.w, word.h)]).is_empty()
+    s.pill.open = false
+    assert s.tips([hint_area(.Other, line, word.x, word.y, word.w, word.h)]).is_empty()
+    s.pill.open = true
+    s.notice("Wait", "File changed on disk")
+    assert s.tips([
+        hint_area(.Other, line, word.x, word.y, word.w, word.h),
+        hint_area(.Other, "Wait", 0.0, 0.0, 800.0, 600.0),
+    ]).is_empty()
+
+    let f = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { root: "/repo" } }
+    f.updates.phase = .Failed("no network")
+    f.pill.open = true
+    let failed_line = pill_line(f.updates.phase)
+    let failed = f.tips([hint_area(.Other, failed_line, word.x, word.y, word.w, word.h)])
+    assert failed.len() == 1 && failed[0].text == "no network"
+}
+
+test "Command over a terminal link points, unless a question covers the terminal" {
+    provide { std.sys.Host } {
+        let p = terminal.Panel {}
+        p.fit(620.0, 500.0, kit.Code { char_w: 8.0 })
+        p.toggle()
+        p.feed(1, "see https://example.com/\r\n", 0)
+        let e = ui.InputEvent { x: 70.0, y: 1.0, rect: ui.Rect.new(0.0, 0.0, 620.0, 248.0), mods: ui.Mods {}, kind: .Move, time_ns: 1 }
+        let _ = p.follow(e, "", [])
+        e.mods.cmd = true
+        e.kind = .Mods
+        let _ = p.follow(e, "", [])
+        assert p.is_over_link()
+        let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo" }, terminals: p }
+        let cursor = Pointing {}
+        assert cursor.changed(s, (70.0, 100.0), false)
+        assert !cursor.changed(s, (70.0, 100.0), false)
+        assert s.shape([hint_area(.Other, "Terminal", 0.0, 0.0, 800.0, 300.0)], [], 70.0, 100.0) == .Pointer
+        s.notice("Wait", "File changed on disk")
+        assert cursor.changed(s, (70.0, 100.0), false)
+        assert s.shape([
+            hint_area(.Other, "Terminal", 0.0, 0.0, 800.0, 300.0),
+            hint_area(.Other, "Wait", 0.0, 0.0, 800.0, 300.0),
+        ], [], 70.0, 100.0) == .Default
+        s.edits.ask = .None
+        assert cursor.changed(s, (70.0, 100.0), false)
+        e.kind = .Leave
+        let _ = s.terminals.follow(e, "", [])
+        assert !s.terminals.is_over_link()
+        assert cursor.changed(s, (70.0, 100.0), false)
+        assert s.shape([hint_area(.Other, "Terminal", 0.0, 0.0, 800.0, 300.0)], [], 70.0, 100.0) == .Text
+    }
+}
+
+test "Open Releases shows the desktop error when the browser is unavailable" {
+    provide { ui.desktop.Host.Memory } {
+        let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {} }
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Failed { message: "No browser" }))
+        s.open_url(repo.RELEASES)
+        assert s.edits.ask is .Some(.Notice { title, message }) && title == "Couldn’t open the page" && message == "No browser"
+        s.edits.ask = .None
+        s.open_url(repo.RELEASES)
+        assert s.edits.ask is .None
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls() == [repo.RELEASES]
+    }
+}
+
+test "a job arriving during an update quit cancels consent and reopens the warning" {
+    let w = World { app: App.new(1), updating: true, ending_session: true }
+    w.app.windows.push(Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits {} })
+    w.updates.phase = .Restarting
+    let shown = terminal.Job { shell: 21, group: 22, name: "cargo" }
+    let new = terminal.Job { shell: 21, group: 23, name: "cargo" }
+    w.restart_jobs = [shown.clone()]
+    assert w.recheck_restart([shown.clone()])
+    assert w.updating && w.updates.phase == .Restarting
+    assert !w.recheck_restart([new.clone()])
+    assert !w.updating && !w.ending_session
+    assert w.app.windows[0].pill.open && w.updates.phase == .Busy(["cargo"])
+    assert w.restart_jobs == [new.clone()]
+    assert !w.restart_permitted([shown.clone()])
+    assert w.restart_permitted([shown])
+}

@@ -1,0 +1,335 @@
+/// Undo and redo in a split editor with one file open on both sides.
+namespace beak
+
+priv fn mirror_undo_key(key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns }
+}
+
+priv fn mirror_undo_text(text: str, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: .Text { text: text.clone() }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+priv fn both_views(s: Window, plain: str, draft: Option<str>) {
+    assert s.pane.open[0].edit.text.same(plain)
+    if !s.beside.is_empty() { assert s.beside[0].open[0].edit.text.same(plain) }
+    assert s.edits.draft("a") == draft
+    assert s.is_dirty(s.pane.open[0]) == (draft is .Some(_))
+}
+
+test "undo after mirrored typing can switch sides and redo without undoing the mirror" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-undo", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "base\r\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.pane.open[0].edit.set_caret(3)
+        s.on_open_tab(.Split, mut tx)
+        let right = s.pane.id
+        assert s.beside.len() == 1 && right != left
+        s.pane.open[0].edit.set_caret(0)
+        let key: ui.KeyIn = .Char { ch: 122 }
+        let undo = ui.Mods { cmd: true }
+        let redo = ui.Mods { cmd: true, shift: true }
+        s.on(.Text { side: right, e: mirror_undo_text("a", 1) }, mut tx)
+        s.on(.Text { side: right, e: mirror_undo_text("b", 2) }, mut tx)
+        both_views(s, "abbase\n", .Some("abbase\r\n"))
+        assert s.pane.open[0].edit.caret().focus == 2
+        s.on(.Text { side: right, e: mirror_undo_key(key, undo, 3) }, mut tx)
+        both_views(s, "base\n", .None)
+        assert s.pane.open[0].edit.caret().focus == 0
+
+        s.use_pane(left)
+        assert s.pane.open[0].edit.caret().focus == 3
+        s.on(.Text { side: left, e: mirror_undo_key(key, undo, 4) }, mut tx)
+        both_views(s, "base\n", .None)
+        s.on(.Text { side: left, e: mirror_undo_key(key, redo, 5) }, mut tx)
+        both_views(s, "abbase\n", .Some("abbase\r\n"))
+        s.close_here(["a"], mut tx)
+        assert s.pane.id == right && s.beside.is_empty()
+        s.on(.Text { side: right, e: mirror_undo_key(key, undo, 6) }, mut tx)
+        both_views(s, "base\n", .None)
+        assert std.sys.Fs.read_text("$root/a")? == "base\r\n"
+    }
+}
+
+test "reopening the other side after a one-line save shares line endings and undo" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-reopen", ["b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "base\r\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.pane.open[0].edit.select(0, 5)
+        s.pane.open[0].edit.insert("one")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "one"
+
+        s.open("b", .None, true, mut tx)
+        s.send_tab("b", left, .Side { right: true }, false, mut tx)
+        let right = s.pane.id
+        assert right != left
+        s.open_in_window("a", .None, true, mut tx)
+        s.use_pane(left)
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .Some("one\r\n")
+        s.refresh()
+        s.use_pane(right)
+        let i = s.pane.active
+        assert s.pane.open[i].edit.text.same("one\n")
+        assert s.pane.open[i].text() == "one\r\n"
+        assert s.pane.open[i].edit.undo()
+        s.typed(mut tx)
+        assert s.edits.draft("a") == .None
+        assert s.pane.open[i].edit.text.same("one")
+        assert s.beside[0].open[0].edit.text.same("one")
+    }
+}
+
+test "reopening the other side after an external edit advances both panes before saving" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-new-disk", ["b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "old\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.open("b", .None, true, mut tx)
+        s.send_tab("b", left, .Side { right: true }, false, mut tx)
+        std.sys.Fs.write_atomic("$root/a", "new\r\n")?
+        s.open_in_window("a", .None, true, mut tx)
+        s.use_pane(left)
+        s.pane.open[0].edit.set_caret(0)
+        s.pane.open[0].edit.insert("!")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert std.sys.Fs.read_text("$root/a")? == "!new\r\n"
+    }
+}
+
+test "reopening the other side of a draft preserves a literal CR before LF" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-literal", ["b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "ab\nc")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let left = s.pane.id
+        s.pane.open[0].edit.set_caret(1)
+        s.pane.open[0].edit.insert("\r")
+        s.pane.open[0].edit.insert("\n")
+        s.typed(mut tx)
+        s.open("b", .None, true, mut tx)
+        s.send_tab("b", left, .Side { right: true }, false, mut tx)
+        s.open_in_window("a", .None, true, mut tx)
+        s.refresh()
+        assert s.pane.open[s.pane.active].edit.text.same("a\r\nb\nc")
+        assert s.pane.open[s.pane.active].text() == "a\r\nb\nc"
+        assert s.beside[0].open[0].edit.text.same("a\r\nb\nc")
+    }
+}
+
+test "splitting after an edit and opening a second copy keep the earlier steps" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("mirror-before", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "hé\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on(.Text { side: s.pane.id, e: mirror_undo_text("字", 1) }, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        both_views(s, "字hé\n", .Some("字hé\n"))
+        s.on(.Text { side: s.pane.id, e: mirror_undo_key(.Char { ch: 122 }, ui.Mods { cmd: true }, 2) }, mut tx)
+        both_views(s, "hé\n", .None)
+        s.open("b", .None, true, mut tx)
+        s.close_here(["a"], mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on(.Text { side: s.pane.id, e: mirror_undo_key(.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, 3) }, mut tx)
+        assert s.edits.draft("a") == .Some("字hé\n")
+        assert s.pane.open[s.pane.active].text() == s.beside[0].open[0].text()
+    }
+}
+
+priv fn start_mark(mut b: Buffer) {
+    b.focused = true
+    b.edit.select(1, 4)
+    let e = ui.InputEvent { kind: .Composing { text: "にほ", caret: 6 }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 7 }
+    if b.is_page() {
+        let shelf = markdown.Shelf {}
+        b.fit_page(mut shelf, 400.0, 100.0, false)
+        let _ = b.page_event(mut shelf, e)
+        assert b.page.page.is_composing()
+    } else {
+        b.view.fit(b.edit, 400.0, 100.0)
+        let _ = b.view.handle(mut b.edit, e)
+        assert b.view.is_composing()
+    }
+    assert b.edit.text.same("start") && b.edit.range() == (1, 4)
+}
+
+test "a pane change drops the marked text without altering either selection" {
+    let a = Buffer.new(1, "a.rs", "start", .None, false)
+    let b = Buffer.new(2, "b.md", "start", .None, false)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+    start_mark(mut s.pane.open[0])
+    s.use_pane(2)
+    assert !s.beside[0].open[0].view.is_composing()
+    start_mark(mut s.pane.open[0])
+    s.use_pane(1)
+    assert !s.beside[0].open[0].page.page.is_composing()
+    assert s.pane.open[0].edit.range() == (1, 4) && s.pane.open[0].edit.text.same("start")
+    assert s.beside[0].open[0].edit.range() == (1, 4) && s.beside[0].open[0].edit.text.same("start")
+}
+
+test "a refresh keeps marked text only while its underlying selection is valid" {
+    for name in ["a.rs", "a.md"] {
+        let b = Buffer.new(1, name, "start", .None, false)
+        start_mark(mut b)
+        b.set_text("start")
+        assert b.view.is_composing() || b.page.page.is_composing()
+        b.set_text("new")
+        assert !b.view.is_composing() && !b.page.page.is_composing()
+        assert b.edit.text.same("new") && b.edit.undo() && b.edit.text.same("start")
+    }
+}
+
+test "a delayed key for the old pane cannot edit an untracked copy" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let a = Buffer.new(1, "a.rs", "start", .None, false)
+        let b = a.again(2)
+        let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+        let tx = Tx {}
+        s.on(.Text { side: 2, e: mirror_undo_text("a", 9) }, mut tx)
+        assert s.pane.open[0].edit.text.same("start") && s.beside[0].open[0].edit.text.same("start")
+        assert s.edits.draft("a.rs") is .None
+    }
+}
+
+test "a press finishes marked text in its original tab before switching panes" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for name in ["a.rs", "b.md"] {
+            let tx = Tx {}
+            let a = Buffer.new(1, name, "start", .None, false)
+            let b = a.again(2)
+            let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+            s.edits.opened(name, "start")
+            start_mark(mut s.pane.open[0])
+            let owner = s.input_owner(s.element(.Editor))
+            assert owner.marked && owner.buffer is .Some((1, _))
+            let e = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 8 }
+            s.on(.Text { side: 2, e }, mut tx)
+            assert s.pane.id == 2 && s.edits.draft(name) == .Some("sにほt")
+            assert s.pane.open[0].edit.text.same("sにほt") && s.beside[0].open[0].edit.text.same("sにほt")
+            assert !s.beside[0].open[0].is_composing()
+            assert s.pane.open[0].edit.undo() && s.pane.open[0].edit.text.same("start")
+        }
+    }
+}
+
+test "a tab change resets marked text even when the editor element stays put" {
+    let a = Buffer.new(1, "a.rs", "start", .None, false)
+    let b = Buffer.new(2, "b.rs", "more", .None, false)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a, move b] }, edits: Edits { root: "/repo", git: true } }
+    start_mark(mut s.pane.open[0])
+    let focus = s.element(.Editor)
+    s.typing = s.input_owner(focus)
+    s.typing.active = true
+    let same = s.input_owner(focus)
+    same.active = true
+    assert !s.typing.ends(same)
+    s.activate(1)
+    let next = s.input_owner(focus)
+    next.active = true
+    assert s.typing.ends(next) && !next.marked
+}
+
+test "input owner is no longer the old editor after a split switch" {
+    let a = Buffer.new(1, "a.rs", "start", .None, false)
+    let b = a.again(2)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, beside: [Pane { id: 2, open: [move b] }], edits: Edits { root: "/repo", git: true } }
+    let focus = s.element(.Editor)
+    s.typing = s.input_owner(focus)
+    s.typing.active = true
+    s.use_pane(2)
+    let now = s.input_owner(focus)
+    assert now.place is .Nowhere && s.typing.ends(now)
+}
+
+test "focus commands finish a preedit in the source or page before opening a field" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        for name in ["a.rs", "a.md"] {
+            for op in [Do.Find, .GoToFile, .CommandPalette, .GoToLine, .Replace] {
+                let b = Buffer.new(1, name, "start", .None, false)
+                let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move b] }, edits: Edits { root: "/repo", git: true } }
+                let tx = Tx {}
+                s.edits.opened(name, "start")
+                start_mark(mut s.pane.open[0])
+                s.run_command(op, mut tx)
+                assert s.edits.draft(name) == .Some("sにほt")
+                assert !s.pane.open[0].is_composing()
+                assert s.pane.open[0].edit.undo() && s.pane.open[0].edit.text.same("start")
+            }
+        }
+    }
+}
+
+test "saving leaves marked text out of the file and Undo acts on committed typing" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("marked-save", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        let side = s.pane.id
+        s.pane.open[0].edit.set_caret(0)
+        s.pane.open[0].focused = true
+        s.on(.Text { side, e: mirror_undo_text("x", 1) }, mut tx)
+        let mark = ui.InputEvent { kind: .Composing { text: "にほ", caret: 6 }, x: 0.0, y: 0.0,
+            rect: ui.Rect.new(0.0, 0.0, 400.0, 100.0), mods: ui.Mods {}, time_ns: 2 }
+        s.on(.Text { side, e: move mark }, mut tx)
+        s.run_command(.Save, mut tx)
+        assert s.pane.open[0].is_composing() && s.edits.draft("a") is .None
+        assert std.sys.Fs.read_text("$root/a")? == "xa"
+        let key: ui.KeyIn = .Char { ch: 'z' }
+        s.on(.Text { side, e: mirror_undo_key(key, ui.Mods { cmd: true }, 3) }, mut tx)
+        assert !s.pane.open[0].is_composing() && s.edits.draft("a") == .Some("a")
+        s.on(.Text { side, e: mirror_undo_key(key, ui.Mods { cmd: true, shift: true }, 4) }, mut tx)
+        assert s.edits.draft("a") is .None && s.pane.open[0].edit.text.same("xa")
+    }
+}
+
+test "native text clients receive UTF-16 selection and marked anchors" {
+    let source = "aé水🌱z"
+    let a = Buffer.new(1, "a.rs", source, .None, false)
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1, open: [move a] }, edits: Edits {} }
+    let rect = ui.Rect.new(60.0, 40.0, 1.5, 23.0)
+    s.find.wanted.field.set("start")
+    s.find.wanted.field.edit.set_caret(5)
+    let ordinary = s.ime_cursor(.Find, rect)
+    assert ordinary.sel_start == 5 && ordinary.sel_end == 5
+    s.find.wanted.field.set(source)
+    s.find.wanted.field.edit.select(10, 3)
+    s.pane.open[0].edit.select(3, 10)
+    s.changes.d.editing.edit = editor.Edit.new(source)
+    s.changes.d.editing.file = .Some(0)
+    s.changes.d.editing.edit.select(10, 3)
+    for on in [Place.Find, .Editor, .Diff] {
+        let c = s.ime_cursor(on, rect)
+        assert c.sel_start == 2 && c.sel_end == 5
+        assert c.x == rect.x && c.y == rect.y && c.active == 1
+    }
+    s.pane.open[0] = Buffer.new(2, "file.rs", "start", .None, false)
+    start_mark(mut s.pane.open[0])
+    let marked = s.ime_cursor(.Editor, rect)
+    assert marked.sel_start == 1 && marked.sel_end == 4
+    assert s.ime_cursor(.Terminal, rect) == ui.ImeCursor.at(rect, 0, 0)
+}

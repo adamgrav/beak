@@ -1,0 +1,264 @@
+/// Colours for code in a language that has no lexer of its own.
+///
+/// Most languages write strings, comments, numbers and names alike, so this reads those as most
+/// would, and takes a word for a keyword that many of them have. What it says of a line only
+/// depends on the line and on the `State` that the one before left.
+namespace highlights.auto
+
+/// What a line can leave open.
+@derive(Copy, Eq)
+pub enum State {
+    Code
+    /// `/* */`, which may be inside each other.
+    Comment { depth: u8, doc: bool }
+    /// Strings that go over lines: three double quotes, three single ones, or a backtick.
+    TripleDouble
+    TripleSingle
+    Backtick
+    /// `r"..."`, closed by as many `#` as it starts with.
+    Raw { hashes: u8 }
+}
+
+/// How far a scan came, and what it left open there.
+@derive(Copy, Eq)
+pub struct Stop { pub at: u64, pub state: State }
+
+/// What of a line is behind, as far as it matters for what's next.
+@derive(Copy, Eq)
+pub struct Around {
+    /// The last byte that wasn't white space, or 0.
+    before: u8 = 0
+    after_dot: bool = false
+    after_function: bool = false
+    /// Inside `<'a, 'b>`.
+    in_lifetimes: bool = false
+    /// Up to where there's no `]`.
+    no_bracket_before: u64 = 0
+    /// No single quote follows any more.
+    no_quote: bool = false
+    /// The next single quote, whether it opens a literal, and one past the last place before it
+    /// that looks like code.
+    next_quote: u64 = 0
+    quote_opens: bool = false
+    last_code: u64 = 0
+}
+
+priv fn Around.advance(mut c: Around, b: u8) {
+    c.after_function = false
+    c.after_dot = false
+    match b {
+        '>' | ';' | '{' | '}' | '(' | ')' => { c.in_lifetimes = false }
+        _ => {}
+    }
+    c.before = b
+}
+
+/// Adds the spans of `text` to `out`.
+pub fn highlight_into(text: [u8], mut out: Vec<highlights.Span>) {
+    let spans: Vec<highlights.Span> = []
+    let state: State = .Code
+    let from: u64 = 0
+    while from < text.len() {
+        let to = from + highlights.find_line_end(text[from..text.len()])
+        spans.clear()
+        let c = Around {}
+        state = lex(text[from..to], 0, state, mut c, std.u64.MAX, mut spans).state
+        for s in spans { out.push(highlights.Span { at: s.at + from.to_u32(), ..s }) }
+        from = if at(text, to) == '\r' && at(text, to + 1) == '\n' { to + 2 } else { to + 1 }
+    }
+}
+
+/// Adds the spans of `line` from `from` on to `out`, up to the line's end or the first end of a
+/// token that is `most` bytes further.
+pub fn lex(line: [u8], from: u64, before: State, mut c: Around, most: u64, mut out: Vec<highlights.Span>) -> Stop {
+    let i = from
+    let state = before
+    while i < line.len() && i - from < most {
+        let stop = if state == .Code { token(line, i, mut c, mut out) } else { go_on(line, i, state, mut c, mut out) }
+        i = stop.at
+        state = stop.state
+    }
+    Stop { at: i, state }
+}
+
+/// Goes on with what an earlier line, or the last token, opened.
+priv fn go_on(line: [u8], i: u64, state: State, mut c: Around, mut out: Vec<highlights.Span>) -> Stop {
+    if state is .Comment { depth, doc } {
+        let stop = scan_comment(line, i, depth, doc, mut out)
+        if stop.state == .Code {
+            c.after_function = false
+            c.after_dot = false
+        }
+        return stop
+    }
+    let stop = if state is .Raw { hashes } { scan_raw_string(line, i, hashes, mut out) } else { scan_long_string(line, i, state, mut out) }
+    if stop.state == .Code { c.advance('"') }
+    stop
+}
+
+/// Adds the token up to `to`, after which nothing is open.
+priv fn finish(line: [u8], from: u64, to: u64, token: highlights.Token, mut c: Around, mut out: Vec<highlights.Span>) -> Stop {
+    push(mut out, from, to, token)
+    c.advance(line[to - 1])
+    Stop { at: to, state: .Code }
+}
+
+/// Goes to the line's end, which a comment has.
+priv fn line_comment(line: [u8], i: u64, doc: bool, mut out: Vec<highlights.Span>) -> Stop {
+    push(mut out, i, line.len(), if doc { COMMENT_DOC } else { COMMENT })
+    Stop { at: line.len(), state: .Code }
+}
+
+/// Adds what opens a string, and leaves the rest to the next turn.
+priv fn open_string(from: u64, to: u64, state: State, mut out: Vec<highlights.Span>) -> Stop {
+    push(mut out, from, to, STRING)
+    Stop { at: to, state }
+}
+
+/// Adds a string that ends on this line, opened by what is from `from` up to `to`.
+priv fn short_string(line: [u8], from: u64, to: u64, mut c: Around, mut out: Vec<highlights.Span>) -> Stop {
+    push(mut out, from, to, STRING)
+    let end = scan_string(line, to, mut out)
+    c.advance('"')
+    Stop { at: end, state: .Code }
+}
+
+/// Adds the token at `i`, or goes past white space.
+priv fn token(line: [u8], i: u64, mut c: Around, mut out: Vec<highlights.Span>) -> Stop {
+    let b = line[i]
+    if std.text.is_ascii_space(b) {
+        let end = i + 1
+        while end < line.len() && std.text.is_ascii_space(line[end]) { end += 1 }
+        return Stop { at: end, state: .Code }
+    }
+    if b == 'r' || b == 'b' || b == 'c' || b == 'f' {
+        if prefixed(line, i, mut c, mut out) is .Some(stop) { return stop }
+    }
+    if is_name_start(b) {
+        let end = name_end(line, i + 1)
+        let word = name_word(line, i, end, c)
+        let stop = finish(line, i, end, word.token, mut c, mut out)
+        c.after_function = word.defines_function
+        return stop
+    }
+    if std.text.is_ascii_digit(b) { return finish(line, i, number_end(line, i), NUMBER, mut c, mut out) }
+    if b >= 0x80 { return foreign_name(line, i, mut c, mut out) }
+    let next = at(line, i + 1)
+    match b {
+        '(' | ')' | '[' | ']' | '{' | '}' => finish(line, i, i + 1, BRACKET, mut c, mut out)
+        ',' | ';' => finish(line, i, i + 1, DELIMITER, mut c, mut out)
+        '.' if next == '.' => {
+            let end = i + 2
+            while at(line, end) == '.' { end += 1 }
+            if at(line, end) == '=' { end += 1 }
+            finish(line, i, end, OPERATOR, mut c, mut out)
+        }
+        '.' => {
+            let stop = finish(line, i, i + 1, DELIMITER, mut c, mut out)
+            c.after_dot = true
+            stop
+        }
+        ':' if next == '=' => finish(line, i, i + 2, OPERATOR, mut c, mut out)
+        ':' => finish(line, i, if next == ':' { i + 2 } else { i + 1 }, DELIMITER, mut c, mut out)
+        '/' if next == '/' => {
+            let third = at(line, i + 2)
+            line_comment(line, i, third == '!' || third == '/' && at(line, i + 3) != '/', mut out)
+        }
+        '/' if next == '*' => {
+            let third = at(line, i + 2)
+            let fourth = at(line, i + 3)
+            let doc = third == '!' || third == '*' && fourth != '*' && fourth != '/'
+            push(mut out, i, i + 2, if doc { COMMENT_DOC } else { COMMENT })
+            Stop { at: i + 2, state: .Comment { depth: 1, doc } }
+        }
+        '-' if next == '-' && starts_dash_comment(line, i) => {
+            let third = at(line, i + 2)
+            line_comment(line, i, third == '!' || third == '|', mut out)
+        }
+        '"' => if next == '"' && at(line, i + 2) == '"' { open_string(i, i + 3, .TripleDouble, mut out) } else { short_string(line, i, i + 1, mut c, mut out) }
+        '`' => open_string(i, i + 1, .Backtick, mut out)
+        '\'' => {
+            if next == '\'' && at(line, i + 2) == '\'' { return open_string(i, i + 3, .TripleSingle, mut out) }
+            let end = scan_single_quote(line, i, mut c, mut out)
+            c.advance(line[end - 1])
+            Stop { at: end, state: .Code }
+        }
+        '#' => hash_sign(line, i, mut c, mut out)
+        '@' => {
+            let end = name_at(line, i + 1)
+            // At the start of a line, `@(` and `@[` are attributes too.
+            let is_attribute = end > i + 1 || c.before == 0 && (next == '(' || next == '[')
+            finish(line, i, end, if is_attribute { ATTRIBUTE } else { OPERATOR }, mut c, mut out)
+        }
+        '$' if next == '"' => short_string(line, i, i + 2, mut c, mut out)
+        '$' => {
+            let end = name_at(line, i + 1)
+            let kind = if end == i + 1 { OPERATOR } else if is_called(line, end) { FUNCTION } else { VARIABLE }
+            finish(line, i, end, kind, mut c, mut out)
+        }
+        '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^' | '~' | '?' | '\\' => finish(line, i, i + 1, OPERATOR, mut c, mut out)
+        _ => finish(line, i, i + 1, highlights.NONE, mut c, mut out)
+    }
+}
+
+/// Whether the `--` at `i` is what Lua, SQL, Ada and Haskell start a comment with, and not C's.
+priv fn starts_dash_comment(line: [u8], i: u64) -> bool {
+    if i > 0 && ends_value(line[i - 1]) { return false }
+    if i + 2 == line.len() { return true }
+    match line[i + 2] {
+        ' ' | '\t' | '-' | '!' | '|' => true
+        _ => false
+    }
+}
+
+/// A character that isn't ASCII: a name, or nothing special.
+priv fn foreign_name(line: [u8], i: u64, mut c: Around, mut out: Vec<highlights.Span>) -> Stop {
+    let end = name_at(line, i)
+    if end == i {
+        c.advance(line[i])
+        return Stop { at: i + char_at(line, i).len, state: .Code }
+    }
+    let kind = if c.after_function || is_called(line, end) { FUNCTION } else { highlights.NONE }
+    push(mut out, i, end, kind)
+    c.advance('a')
+    Stop { at: end, state: .Code }
+}
+
+/// What a `#` starts: an attribute, a colour, a directive or a comment.
+priv fn hash_sign(line: [u8], i: u64, mut c: Around, mut out: Vec<highlights.Span>) -> Stop {
+    let attribute = attribute_end(line, i, mut c)
+    if attribute > i { return finish(line, i, attribute, ATTRIBUTE, mut c, mut out) }
+    if i == 0 && at(line, 1) == '!' { return line_comment(line, i, false, mut out) }
+    let color = hex_color_end(line, i)
+    if color > i { return finish(line, i, color, NUMBER, mut c, mut out) }
+    if i > 0 && !std.text.is_ascii_space(line[i - 1]) { return finish(line, i, i + 1, OPERATOR, mut c, mut out) }
+    let directive = directive_end(line, i)
+    if directive == i { return line_comment(line, i, false, mut out) }
+    let kind = if is_in(HASH_ATTRIBUTES, line[i + 1..directive]) { ATTRIBUTE } else { PREPROC }
+    finish(line, i, directive, kind, mut c, mut out)
+}
+
+/// The string or character that starts with letters, such as `r"`, `br#"` and `b'`, at `i`.
+priv fn prefixed(line: [u8], i: u64, mut c: Around, mut out: Vec<highlights.Span>) -> Option<Stop> {
+    let first = line[i]
+    let second = at(line, i + 1)
+    let two = if first == 'r' { second == 'b' || second == 'f' } else { second == 'r' }
+    let end = if two { i + 2 } else { i + 1 }
+    let raw = first == 'r' || second == 'r'
+    if raw && at(line, end) == '#' {
+        let hashes: u64 = 0
+        while hashes <= 255 && at(line, end + hashes) == '#' { hashes += 1 }
+        if hashes > 255 || at(line, end + hashes) != '"' { return .None }
+        return .Some(open_string(i, end + hashes + 1, .Raw { hashes: hashes.to_u8() }, mut out))
+    }
+    if at(line, end) == '"' {
+        if at(line, end + 1) == '"' && at(line, end + 2) == '"' { return .Some(open_string(i, end + 3, .TripleDouble, mut out)) }
+        if raw { return .Some(open_string(i, end + 1, .Raw { hashes: 0 }, mut out)) }
+        return .Some(short_string(line, i, end + 1, mut c, mut out))
+    }
+    if first != 'b' || two || char_literal_end(line, end) == 0 { return .None }
+    push(mut out, i, end, STRING)
+    let stop = scan_single_quote(line, end, mut c, mut out)
+    c.advance(line[stop - 1])
+    .Some(Stop { at: stop, state: .Code })
+}

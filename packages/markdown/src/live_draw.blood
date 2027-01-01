@@ -1,0 +1,172 @@
+/// Draws a page: its text, and over that what is drawn in place of text.
+namespace markdown
+
+/// Draws the page in the room that `fit` was told of. `caret` is whether the caret shows just now,
+/// by `blink`, and `now` is the time of the events.
+pub fn Live.draw<Msg>(l: Live, e: editor.Edit, shelf: Shelf, mut v: ui.View<Msg>, key: str, caret: bool, now: u64, send: |move ui.InputEvent| -> Msg, activate: |PageAction| -> Msg, label: str = "Markdown", bars: kit.Bars = kit.Bars {}) {
+    // Nothing is laid out before the first `fit`.
+    if l.rev is .None { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(l.w), h: ui.Sizing.fixed(l.h), style: clip }) { mut v =>
+        let owner = v.scope_id()
+        let cell = l.cell_rect()
+        let visible = cell is .Some(at) && at.y < l.h && at.y + at.h > 0.0
+        // The paint layer below supplies the tables, pictures and rules itself.
+        l.page.draw_only(e, mut v, "page", caret, "", { mut _v, _i => {} }, label, false, .Some(bars))
+        if !visible { v.describe_focus_for(owner) }
+        v.stack("drawn", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v => l.paint(e, mut v, now) }
+        l.hang(mut v, shelf)
+        if visible && l.cell is .Some(c) && cell is .Some(at) {
+            let kit.Place { row, col, inner } = kit.Place.at(at.x, at.y, at.w, at.h)
+            v.row("cell", row) { mut v => v.col("across", col) { mut v => v.stack("in", inner) { mut v =>
+                c.page.draw_only(c.edit, mut v, "Cell", caret, "", { mut _v, _i => {} }, "Table cell")
+                v.describe_focus_for(owner)
+            } } }
+        }
+        l.rails(e, mut v)
+        l.access(e, mut v, activate)
+    }
+    v.on_input_masked(editor.text_inputs()) { move ev => if l.wants(e, ev) { .Send(send(move ev)) } else { .Pass } }
+}
+
+/// The rooms whose boxes overlap `sight`, in their order. Rooms that only touch an edge of it are
+/// left out, so geometry is not made for what is offscreen.
+fn Live.rooms_in_sight(l: Live, sight: (f32, f32)) -> (u64, u64) {
+    let (lo, hi) = (0u64, l.rooms.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = l.page.room(mid)
+        if at.y + at.h <= sight.0 { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let (lo, hi) = (first, l.rooms.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = l.page.room(mid)
+        if at.y < sight.1 { lo = mid + 1 } else { hi = mid }
+    }
+    (first, lo)
+}
+
+/// The tasks whose marks start in `from..=to`, in their order.
+fn Live.tasks_in_sight(l: Live, from: u64, to: u64) -> (u64, u64) {
+    let count = l.plan.tasks.len()
+    let (lo, hi) = (0u64, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.tasks[mid].from < from { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let (lo, hi) = (first, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.tasks[mid].from <= to { lo = mid + 1 } else { hi = mid }
+    }
+    (first, lo)
+}
+
+/// The code blocks whose stretches overlap `from..=to`, in their order.
+fn Live.code_in_sight(l: Live, from: u64, to: u64) -> (u64, u64) {
+    let count = l.plan.code.len()
+    let (lo, hi) = (0u64, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.code[mid].to < from { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let (lo, hi) = (first, count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.plan.code[mid].from <= to { lo = mid + 1 } else { hi = mid }
+    }
+    (first, lo)
+}
+
+/// Limit the visible buttons further to the copies near the selection on large pages.
+fn Live.visible_copies(l: Live, e: editor.Edit, selected: Option<(u64, u64)>, from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = l.plan.copy_range(l.text.len, e.range().0, selected)
+    // The opening fence can be visible just before the code itself.
+    let (c, d) = l.code_in_sight(from, to + 1)
+    let first = std.num.max(a, c)
+    (first, std.num.max(first, std.num.min(b, d)))
+}
+
+priv fn Live.paint<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>, now: u64) {
+    let sight = (0.0f32, l.h)
+    let fresh = l.last != .None && now < l.last_at + COPIED_NS
+    let (room_from, room_end) = l.rooms_in_sight(sight)
+    for n in room_from..room_end {
+        let at = l.page.room(n)
+        match l.rooms[n] {
+            .Space { rule } => { if rule { kit.fill(mut v, at.x, at.y + RULE_AT, at.w, 1.0, kit.rgb(kit.SEPARATOR)) } },
+            .Across => kit.fill(mut v, at.x, at.y, at.w, 1.0, kit.rgb(kit.SEPARATOR)),
+            .Drawn { i } => {
+                if l.blocks[i].grid is .Some(g) {
+                    let but: Option<(u64, u64)> = .None
+                    if l.cell is .Some(c) { if c.table == l.plan.drawn[i].from { but = .Some((c.row, c.col)) } }
+                    g.paint(mut v, at.x, at.y, sight, l.page.ruler, but)
+                }
+                if l.blocks[i].sheaf is .Some(s) {
+                    let touch = Touch {}
+                    if l.over is .CopyIn { i: j, part } && j == i { touch.over = .Some(part) }
+                    if fresh && l.last is .In { i: j, part } && j == i { touch.copied = .Some(part) }
+                    s.paint(mut v, at.x, at.y, sight, l.page.ruler, touch)
+                }
+            },
+        }
+    }
+    if l.plan.tasks.is_empty() && l.plan.code.is_empty() { return }
+    let (from, to) = l.in_sight()
+    let selected = l.selected(e)
+    let (task_from, task_end) = l.tasks_in_sight(from, to)
+    for i in task_from..task_end {
+        let t = l.plan.tasks[i]
+        if shows_raw(selected, t.from, t.to) || l.is_covered(t.from, selected) { continue }
+        let at = l.box_of(t)
+        tick_box(mut v, at.x, at.y, t.done, kit.rgb(BOX_LINE))
+    }
+    let (first, end) = l.visible_copies(e, selected, from, to)
+    for i in first..end {
+        let c = l.plan.code[i]
+        if l.is_covered(c.from, selected) { continue }
+        let at = l.copy_at(i)
+        copy_button(mut v, at.x, at.y, fresh && l.last == .Code { i }, l.over == .Copy { i })
+    }
+}
+
+/// Puts the pictures in their places.
+priv fn Live.hang<Msg>(l: Live, mut v: ui.View<Msg>, shelf: Shelf) {
+    let (room_from, room_end) = l.rooms_in_sight((0.0, l.h))
+    for n in room_from..room_end {
+        let .Drawn { i } = l.rooms[n] else { continue }
+        let at = l.page.room(n)
+        if l.blocks[i].sheaf is .Some(s) { s.hang_pictures(mut v, shelf, at.x, at.y, (0.0, l.h), "drawn $i") }
+        if l.blocks[i].grid is .Some(g) {
+            let but: Option<(u64, u64)> = .None
+            if l.cell is .Some(c) { if c.table == l.plan.drawn[i].from { but = .Some((c.row, c.col)) } }
+            g.hang_pictures(mut v, shelf, at.x, at.y, (0.0, l.h), "drawn $i", but)
+        }
+    }
+}
+
+/// The buttons beside the table that the pointer is over.
+priv fn Live.rails<Msg>(l: Live, e: editor.Edit, mut v: ui.View<Msg>) {
+    let .Table { i, rail } = l.over else { return }
+    if e.locked || i >= l.blocks.len() { return }
+    let .Some(at) = l.place_of(i) else { return }
+    let .Some(g) = l.blocks[i].grid else { return }
+    rail_button(mut v, "Add column", g.column_rail(at.x, at.y), rail == .Column)
+    rail_button(mut v, "Add row", g.row_rail(at.x, at.y), rail == .Row)
+}
+
+priv fn rail_button<Msg>(mut v: ui.View<Msg>, name: str, at: ui.Rect, over: bool) {
+    let (w, h) = (at.w, at.h)
+    let kit.Place { row, col, inner } = kit.Place.at(at.x, at.y, w, h)
+    v.row(name, row) { mut v =>
+        v.decorative()
+        v.col("across", col) { mut v => v.col("in", inner) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: kit.rgb(kit.PANEL), radius: 4.0, border_w: 1.0, border_color: kit.rgb(TABLE_RULES) })
+            kit.icon(mut v, .Plus, (w - 12.0) / 2.0, (h - 12.0) / 2.0, 12.0, kit.rgb(if over { kit.TEXT } else { kit.MUTED }))
+        } }
+    }
+}

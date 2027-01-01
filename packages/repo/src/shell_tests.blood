@@ -1,0 +1,154 @@
+namespace repo
+
+test "reads what a shell sets" {
+    let vars = parse_vars("Welcome!\n\n--environment--\nA=1\0PWD=/x\0B=two\nlines=3\0\0")
+    assert vars == .Some([("A", "1"), ("B", "two\nlines=3")])
+    assert parse_vars("nothing") is .None
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let .Some(set) = ask("/bin/sh", Shell.own()) else { fail Fault.new("no variables") }
+        assert set.any { v => v.0 == "PATH" }
+        assert ask("/no/such/shell", Shell.own()) is .None
+    }
+}
+
+test "a login shell adds to the app's own variables" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("shell")?
+        defer remove_folder(dir)
+        // A shell that says how often it was asked.
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho hello\necho --environment--\nprintf 'A=new\\0C=3\\0TERM=x\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        provide { Shell.Login(["A=old", "B=2"], "$dir/shell") } {
+            assert Shell.full() == ["B=2", "A=new", "C=3"]
+            assert Shell.full().len() == 3
+            assert Shell.own() == ["A=old", "B=2"]
+        }
+        assert text_at("$dir/asked")? == "\n"
+        provide { Shell.Login(["A=old"], "/no/such/shell") } { assert Shell.full() == ["A=old"] }
+    }
+}
+
+test "the first explorer and root probe do not start a login shell on success" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("first-list")?
+        defer remove_folder(dir)
+        let root = "$dir/project"
+        put("$root/a", "a")?
+        git_run(root, ["init", "-q"])?
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho --environment--\nprintf 'FOUND=1\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let own = Shell.own()
+        provide { Shell.Login(move own, "$dir/shell") } {
+            assert open(root)? == (root.clone(), true)
+            assert files(root, true)? == ["a"]
+            assert (try text_at("$dir/asked")) is .Err(_)
+            // The normal scan still runs with the complete environment.
+            assert list(root, true)?.files == ["a"]
+            assert var_in(Shell.full(), "FOUND") == .Some("1")
+            assert text_at("$dir/asked")? == "\n"
+        }
+    }
+}
+
+test "a Git error on the quick path retries with the shell environment" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("try-full")?
+        defer remove_folder(dir)
+        let root = "$dir/project"
+        put("$root/a", "a")?
+        git_run(root, ["init", "-q"])?
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho --environment--\nprintf 'GIT_CONFIG_COUNT=0\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let missing = with_var(Shell.own(), "GIT_CONFIG_COUNT", "bad")
+        provide { Shell.Login(missing.clone(), "$dir/shell") } {
+            assert open(root)? == (root.clone(), true)
+            assert files(root, true)? == ["a"]
+        }
+        provide { Shell.Login(move missing, "$dir/shell") } {
+            assert files(root, true)? == ["a"]
+            assert open(root)? == (root.clone(), true)
+        }
+        assert text_at("$dir/asked")? == "\n\n"
+    }
+}
+
+test "after login all Git commands use the shell's Git, including a checked unstage" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("git-path")?
+        defer remove_folder(dir)
+        let root = "$dir/work"
+        put("$root/a", "a\n")?
+        put("$root/.gitignore", "out\n")?
+        git_run(root, ["init", "-q", "-b", "trunk"])?
+        // Tag every invocation and pass the exact argument vector on to Git.
+        for which in ["early", "login"] {
+            put("$dir/$which/git", "#!/bin/sh\necho $which >> '$dir/asked'\nexec /usr/bin/git \"$@\"\n")?
+            set_mode("$dir/$which/git", "755")?
+        }
+        let path = "/usr/bin:/bin"
+        put("$dir/shell", "#!/bin/sh\necho --environment--\nprintf 'PATH=$dir/login:$path\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        put("$dir/asked", "")?
+        let own = with_var(Shell.own(), "PATH", "$dir/early:$path")
+        provide { Shell.Login(move own, "$dir/shell") } {
+            assert open(root)? == (root.clone(), true)
+            assert files(root, true)?.len() == 2
+            assert text_at("$dir/asked")?.contains("early")
+            let _ = git_dirs(root)?
+            put("$dir/asked", "")?
+            assert open(root)? == (root.clone(), true)
+            assert list(root, true)?.files.len() == 2
+            let _ = glance(root)?
+            stage(root, ["a"])?
+            let seen = snapshot(root, .Stages)?
+            let staged = [c.stamp() for c in seen.changes if c.staged]
+            assert staged.len() == 1 && staged[0].path == "a"
+            unstage(root, staged.view_of())?
+            assert ignores_all(root, ["out"])?
+            let _ = branches(root)?
+            let _ = log(root, 9)?
+            let calls = text_at("$dir/asked")?
+            assert std.text.lines(calls).len() > 9
+            for line in std.text.lines(calls) { assert line == "login" }
+        }
+        // A missing Git must not silently use the app process's own executable.
+        provide { Shell.Fixed(["PATH=$dir/missing"]) } {
+            assert (try git_dirs(root)) is .Err(_)
+        }
+        put("$dir/disabled/git", "#!/bin/sh\nexit 1\n")?
+        set_mode("$dir/disabled/git", "644")?
+        std.sys.Fs.symlink("$dir/login", "$dir/Git Tools")?
+        for suffix in ["", ":"] {
+            put("$dir/asked", "")?
+            provide { Shell.Fixed(["PATH=$dir/disabled:$dir/Git Tools:$path$suffix"]) } {
+                let _ = git_dirs(root)?
+                assert text_at("$dir/asked")? == "login\n"
+            }
+        }
+    }
+}
+
+test "the first Git worker and terminal share one login program" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("lazy-login")?
+        defer remove_folder(dir)
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho --environment--\nprintf 'NEW_VARIABLE=set\\0SHELL=/other\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let vars: Vec<str> = ["SHELL=$dir/shell"]
+        provide { Shell.Login(move vars, "") } {
+            assert Shell.provisional()
+            assert Shell.login_path() == .Some("$dir/shell")
+            assert (try text_at("$dir/asked")) is .Err(_)
+            assert var_in(Shell.full(), "NEW_VARIABLE") == .Some("set")
+            assert !Shell.provisional()
+            assert Shell.login_path() == .Some("$dir/shell")
+            assert text_at("$dir/asked")? == "\n"
+        }
+    }
+}

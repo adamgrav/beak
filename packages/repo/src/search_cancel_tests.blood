@@ -1,0 +1,143 @@
+namespace repo
+
+priv fn cancel_paths(found: Found) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..found.files.len() { out.push(found.files[i].path.clone()) }
+    out
+}
+
+priv fn cancel_total(found: Found) -> u64 {
+    let n = 0u64
+    for i in 0..found.files.len() { n += found.files[i].hits.len() }
+    n
+}
+
+test "a stopped search does not list or read the folder" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search-cancel")?
+        remove_folder(dir)
+        let matcher = query("needle", "").matcher()?
+        let drafts = SearchDrafts {}
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        stop.set()
+        let found = search(dir, false, matcher, .None, drafts, 9, stop)?
+        assert found.files.is_empty() && !found.more
+        let git = search(dir, true, matcher, .None, drafts, 9, stop)?
+        assert git.files.is_empty() && !git.more
+    }
+}
+
+test "reading a file stops when asked and resumes from the start" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search-read-cancel")?
+        defer remove_folder(dir)
+        put("$dir/big", "${"x".repeat(2_100_000)}needle")?
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        stop.set()
+        let bytes = std.bytes.Bytes.new()
+        assert !read_head_first("$dir/big", stop, mut bytes)
+        assert bytes.len() == 0
+        Stop.reset(stop)
+        assert read_head_first("$dir/big", stop, mut bytes)
+        assert bytes.len() == 2_100_006
+    }
+}
+
+test "search limits, ordering and case" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search-limit")?
+        defer remove_folder(dir)
+        put("$dir/a", "Needle needle needle\nneedle")?
+        put("$dir/b", "needle")?
+        put("$dir/c", "no match\n")?
+        put("$dir/d", "needle needle")?
+        let matcher = query("needle", "").matcher()?
+        let drafts = SearchDrafts {}
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        let all = search(dir, false, matcher, .None, drafts, 99, stop)?
+        assert cancel_paths(all) == ["a", "b", "d"]
+        assert cancel_total(all) == 7 && !all.more
+        let exact = search(dir, false, matcher, .None, drafts, 7, stop)?
+        assert cancel_total(exact) == 7 && !exact.more
+        let cut = search(dir, false, matcher, .None, drafts, 5, stop)?
+        assert cancel_paths(cut) == ["a", "b"]
+        assert cut.files[0].hits.len() == 4 && cut.files[1].hits.len() == 1
+        assert cancel_total(cut) == 5 && cut.more
+        let zero = search(dir, false, matcher, .None, drafts, 0, stop)?
+        assert zero.files.is_empty() && zero.more
+        let most = search(dir, false, matcher, .None, drafts, std.u64.MAX, stop)?
+        assert cancel_total(most) == 7 && !most.more
+        let sensitive = query("needle", "c").matcher()?
+        let exact_case = search(dir, false, sensitive, .None, drafts, 99, stop)?
+        assert cancel_total(exact_case) == 6 && !exact_case.more
+    }
+}
+
+test "search skips binary, links and noise in a folder" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search-folder-scope")?
+        defer remove_folder(dir)
+        put("$dir/a", "needle\n")?
+        put_bytes("$dir/bin", [0, 'n', 'e', 'e', 'd', 'l', 'e'])?
+        put_bytes("$dir/bad", [0xff, 'n', 'e', 'e', 'd', 'l', 'e'])?
+        put("$dir/empty", "")?
+        put("$dir/.DS_Store", "needle")?
+        put("$dir/.git/HEAD", "needle")?
+        put("$dir/nested/long", "${"x".repeat(120_000)}needle")?
+        put("$dir/nested/needle.txt", "needle")?
+        std.sys.Fs.symlink("a", "$dir/link")?
+        let matcher = query("needle", "").matcher()?
+        let drafts = SearchDrafts {}
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        let found = search(dir, false, matcher, .None, drafts, 9, stop)?
+        assert cancel_paths(found) == ["a", "nested/long", "nested/needle.txt"]
+        assert cancel_total(found) == 3 && !found.more
+        assert found.files[1].hits.len() == 1
+        assert found.files[1].hits[0].line == 1
+        assert found.files[1].hits[0].excerpt[found.files[1].hits[0].mark.start..found.files[1].hits[0].mark.end] == "needle"
+    }
+}
+
+test "search git files skips ignored, deleted and links but takes drafts" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars) } {
+        let dir = temp_folder("search-git-scope")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        put("$dir/.gitignore", "out\n.env\n")?
+        put("$dir/a", "needle\n")?
+        put("$dir/dir/b", "needle\n")?
+        put("$dir/gone", "needle\n")?
+        git_run(dir, ["add", "gone"])?
+        std.sys.Fs.remove("$dir/gone")?
+        put_bytes("$dir/bin", [0, 'n', 'e', 'e', 'd', 'l', 'e'])?
+        put("$dir/stale", "needle")?
+        put("$dir/draft", "none")?
+        put("$dir/out/x", "needle")?
+        put("$dir/.env", "needle")?
+        std.sys.Fs.symlink("a", "$dir/link")?
+        let drafts = SearchDrafts {}
+        drafts.add("bin", "needle", false)
+        drafts.add("stale", "nothing", false)
+        drafts.add("draft", "one needle\r\nneedle", true)
+        drafts.add("gone", "needle", false)
+        let matcher = query("needle", "").matcher()?
+        let stop = Stop.new()
+        defer Stop.release(move stop)
+        let found = search(dir, true, matcher, .None, drafts, 9, stop)?
+        assert cancel_paths(found) == ["a", "bin", "dir/b", "draft"]
+        assert cancel_total(found) == 5 && !found.more
+        assert found.files[1].hits.len() == 1
+        assert found.files[3].hits.len() == 2
+        assert found.files[3].hits[0].line == 1
+        assert found.files[3].hits[1].line == 2
+    }
+}

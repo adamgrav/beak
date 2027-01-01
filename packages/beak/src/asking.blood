@@ -1,0 +1,114 @@
+/// The question that waits for an answer, in words, and what each answer does.
+namespace beak
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Save, Discard, LeaveOut, Cancel, DiscardMine, Overwrite, Lose, Replace, Fine,
+    Abort, QuitAnyway, CloseAnyway, StopIt, StageAnyway, StageOthers, KeepOurs, KeepTheirs, KeepFile, DeleteFile }
+
+@derive(Copy, Eq, Show)
+pub enum Weight { Neutral, Danger, Submit }
+
+pub struct Button { pub answer: Answer, pub label: str, pub weight: Weight, pub left: bool = false }
+
+/// A dialog: its words and its buttons, those on the left first.
+pub struct Asking { pub title: str, pub message: str, pub choices: Vec<Button> }
+
+/// The open question.
+pub fn Window.asking(s: Window) -> Option<Asking> {
+    let ask = s.edits.ask?
+    let cancel = Button { answer: .Cancel, label: "Cancel", weight: .Neutral }
+    match ask {
+        .Unsaved { paths, then } => {
+            let why = match then {
+                .Stay => "Save or discard your edits to:"
+                .Close { .. } => "Closing would lose your edits to:"
+                .CloseWindow => "Closing the window would lose your edits to:"
+                .Worktree { .. } => "Save or discard these before switching worktrees:"
+                .Folder { .. } => "Opening another folder would lose your edits to:"
+                .Quit => "Quitting would lose your edits to:"
+                .Run { op: .Trash { .. } } => "In the Trash, your edits to these would be missing:"
+                .Run { op: .Switch { .. } } => "Save or discard these before switching branches:"
+                .Run { op: .Take { .. } } => "Saving cancels the version change. To replace these edits, discard them:"
+                .Run { op: .Abort { .. } } => "Saving cancels the abort. To proceed, discard these edits:"
+                .Run { op: .GoOn { .. } } => "Save or discard these first:"
+                .Run { .. } => "The commit would not have your unsaved edits to:"
+            }
+            let without = if then is .Run { op: .Commit { .. } } {
+                Button { answer: .LeaveOut, label: "Leave out", weight: .Neutral, left: true }
+            } else {
+                Button { answer: .Discard, label: "Discard edits", weight: .Danger, left: true }
+            }
+            .Some(Asking { title: "Unsaved edits", message: "$why\n${some(paths)}", choices: [without, cancel, Button { answer: .Save, label: "Save", weight: .Submit }] })
+        }
+        .Changed { paths, .. } => .Some(Asking {
+            title: "Changed on disk"
+            message: "Something else changed these since they were loaded:\n${some(paths)}"
+            choices: [
+                Button { answer: .DiscardMine, label: "Discard mine", weight: .Danger, left: true }
+                Button { answer: .Overwrite, label: "Overwrite", weight: .Danger, left: true }
+                cancel
+            ]
+        })
+        .Discard { op } => Asking.discard(op)
+        .Markers { marked, paths, .. } => .Some(Asking.markers(marked, paths))
+        .Version { expected, sides } => .Some(Asking.version(expected.path, sides, s.snapshot.doing))
+        .Abort { doing, .. } => .Some(Asking.abort(doing))
+        .FailedKeep { lost } => {
+            let folders = lost.map { k => if k.root.is_empty() { "Untitled" } else { k.root.clone() } }
+            let work = if lost.any({ k => k.note is .Some(_) || !k.drafts.is_empty() }) {
+                "unsaved work"
+            } else if lost.len() == 1 { "a commit message" } else { "commit messages" }
+            .Some(Asking {
+                title: "Couldn’t save the session"
+                message: "Quitting now could lose $work in:\n${some(folders)}"
+                choices: [cancel, Button { answer: .QuitAnyway, label: "Quit Anyway", weight: .Danger }]
+            })
+        }
+        .Ends { programs, quitting } => .Some(Asking.ends(terminal.job_names(programs), quitting))
+        .Busy { .. } => if s.busy.any() { .Some(Asking.busy(s.busy.ops[0].0, s.busy.ops[0].1)) } else { .None }
+        .Replace { what } => .Some(Asking { title: "Replace all?", message: s.replace_question(what), choices: [cancel, Button { answer: .Replace, label: "Replace", weight: .Submit }] })
+        .Notice { title, message } => .Some(Asking.notice(title, message))
+    }
+}
+
+/// Does what the button of the open question says.
+pub fn Window.answer(mut s: Window, a: Answer, mut tx: Tx) needs { Machine } {
+    if a is .Cancel | .Fine { s.cancel(mut tx); return }
+    let .Some(ask) = std.mem.take(mut s.edits.ask) else { return }
+    s.question += 1
+    match move ask {
+        .Unsaved { paths, then } => match a {
+            .Save => s.save(paths, false, then, mut tx)
+            .LeaveOut => s.go_on(then, mut tx)
+            .Discard => s.discard(paths, then, mut tx)
+            _ => {}
+        }
+        .Changed { paths, then } => if a is .Overwrite { s.save(paths, true, then, mut tx) } else if a is .DiscardMine { s.discard(paths, then, mut tx) }
+        .Discard { op } => if a is .Lose { s.go_on(.Run { op }, mut tx) }
+        .Markers { marked, paths, check } => {
+            if a is .StageOthers { paths.retain { p => !marked.contains(p) } }
+            if a is .StageOthers | .StageAnyway && !paths.is_empty() { s.run(.Stage { paths, check }, mut tx) }
+        }
+        .Version { expected, sides } => {
+            let ours = match a {
+                .KeepOurs => true
+                .KeepTheirs => false
+                .KeepFile => sides.0
+                .DeleteFile => !sides.0
+                _ => return
+            }
+            s.leave([expected.path.clone()], .Run { op: .Take { expected, ours } }, mut tx)
+        }
+        .FailedKeep { lost } => if a is .QuitAnyway { tx.wish(.QuitWithoutKeeping { lost }) }
+        .Ends { quitting, programs } => if (quitting && a is .QuitAnyway) || (!quitting && a is .CloseAnyway) {
+            tx.wish(.AgreeEnd { quitting, programs })
+        }
+        .Busy { then } => if a is .StopIt { s.stop_git(.Some(then), mut tx) }
+        .Abort { doing, expected } => if a is .Abort {
+            let unsaved = s.edits.unsaved()
+            s.leave(unsaved, .Run { op: .Abort { doing, expected } }, mut tx)
+        }
+        .Replace { what } => if a is .Replace { s.replace_all(what, mut tx) }
+        _ => {}
+    }
+}

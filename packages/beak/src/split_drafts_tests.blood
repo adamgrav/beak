@@ -1,0 +1,190 @@
+/// Split panes share one draft, keep each side's caret and give up or save it together.
+namespace beak
+
+test "split duplicates a preview and mirrors edits both ways with its caret" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-split-duplicate", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.write_atomic("$root/a", "one two\nthree\n")) is .Ok(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, false, mut tx)
+        assert s.pane.open[0].preview
+        let left = s.pane.id
+        s.pane.open[0].view.scroll.x = 53.0
+        s.pane.open[0].view.scroll.y = 271.0
+        s.pane.open[0].page.page.scroll.y = 420.0
+        s.pane.open[0].edit.set_caret(4)
+
+        s.on_open_tab(.Split, mut tx)
+        assert s.pane.id != left
+        assert s.pane.open[0].view.scroll.x == 53.0 && s.pane.open[0].view.scroll.y == 271.0
+        assert s.pane.open[0].page.page.scroll.y == 420.0
+        assert s.pane.open.len() == 1 && s.pane.open[0].path == "a"
+        assert s.beside.len() == 1 && s.beside[0].id == left
+        assert s.beside[0].open.len() == 1 && s.beside[0].open[0].path == "a"
+        assert !s.pane.open[0].preview && s.beside[0].open[0].preview
+        assert s.pane.open[0].edit.caret().focus == 4
+        assert s.beside[0].open[0].edit.caret().focus == 4
+
+        s.pane.open[0].edit.insert("new ")
+        s.typed(mut tx)
+        let edited = "one new two\nthree\n"
+        assert s.edits.draft("a") == .Some(edited.clone())
+        assert s.pane.open[0].edit.text.all() == edited
+        assert s.beside[0].open[0].edit.text.all() == edited
+        assert s.pane.open[0].edit.caret().focus == 8
+        assert s.beside[0].open[0].edit.caret().focus == 8
+        assert !s.pane.open[0].preview && !s.beside[0].open[0].preview
+
+        // Typing on the other side goes back to the first just the same.
+        s.use_pane(left)
+        assert s.pane.id == left && s.beside[0].id != left
+        s.pane.open[0].edit.set_caret(0)
+        s.pane.open[0].edit.insert("first ")
+        s.typed(mut tx)
+        let twice = "first one new two\nthree\n"
+        assert s.edits.draft("a") == .Some(twice.clone())
+        assert s.pane.open[0].edit.text.all() == twice
+        assert s.beside[0].open[0].edit.text.all() == twice
+        assert s.pane.open[0].edit.caret().focus == 6
+        assert s.beside[0].open[0].edit.caret().focus == 14
+    }
+}
+
+test "saving and discarding a split draft keeps both texts and carets in step" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-split-save", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.write_atomic("$root/a", "one two\nthree\n")) is .Ok(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.set_caret(4)
+        s.on_open_tab(.Split, mut tx)
+
+        s.pane.open[0].edit.insert("new ")
+        s.typed(mut tx)
+        let saved = "one new two\nthree\n"
+        assert s.edits.draft("a") == .Some(saved.clone())
+        assert s.pane.open[0].edit.text.all() == saved
+        assert s.beside[0].open[0].edit.text.all() == saved
+
+        s.save_current(mut tx)
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == saved
+        assert (s.edits.disk("a") ?? "") == saved
+        assert s.edits.draft("a") is .None && !s.edits.is_unsaved("a")
+        assert s.edits.unsaved().is_empty()
+        assert s.pane.open[0].edit.text.all() == saved
+        assert s.beside[0].open[0].edit.text.all() == saved
+        assert s.pane.open[0].edit.caret().focus == 8
+        assert s.beside[0].open[0].edit.caret().focus == 8
+
+        // A second edit is discarded back to what was saved, on both sides and at the same caret.
+        s.pane.open[0].edit.insert("more ")
+        s.typed(mut tx)
+        let draft = "one new more two\nthree\n"
+        assert s.edits.draft("a") == .Some(draft.clone())
+        assert s.pane.open[0].edit.text.all() == draft
+        assert s.beside[0].open[0].edit.text.all() == draft
+        assert s.pane.open[0].edit.caret().focus == 13
+        assert s.beside[0].open[0].edit.caret().focus == 13
+
+        s.leave(["a"], .Stay, mut tx)
+        assert s.edits.ask is .Some(.Unsaved { paths, .. }) && paths.len() == 1 && paths[0] == "a"
+        s.answer(.Discard, mut tx)
+        assert s.edits.ask is .None
+        assert s.edits.draft("a") is .None && !s.edits.is_unsaved("a")
+        assert (s.edits.disk("a") ?? "") == saved
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == saved
+        assert s.pane.open[0].edit.text.all() == saved
+        assert s.beside[0].open[0].edit.text.all() == saved
+        assert s.pane.open[0].edit.caret().focus == 8
+        assert s.beside[0].open[0].edit.caret().focus == 8
+    }
+}
+
+test "a changed file keeps the split draft until it is overwritten" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("proof-split-overwrite", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.write_atomic("$root/a", "base\n")) is .Ok(_)
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.on_open_tab(.Split, mut tx)
+
+        s.pane.open[0].edit.insert("mine ")
+        s.typed(mut tx)
+        let draft = "mine base\n"
+        assert s.edits.draft("a") == .Some(draft.clone())
+        assert s.pane.open[0].edit.text.all() == draft
+        assert s.beside[0].open[0].edit.text.all() == draft
+
+        assert (try std.sys.Fs.write_atomic("$root/a", "theirs\n")) is .Ok(_)
+        s.save_current(mut tx)
+        assert s.edits.ask is .Some(.Changed { paths, .. }) && paths.len() == 1 && paths[0] == "a"
+        assert s.edits.draft("a") == .Some(draft.clone()) && s.edits.is_unsaved("a")
+        assert (s.edits.disk("a") ?? "") == "base\n"
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == "theirs\n"
+        assert s.pane.open[0].edit.text.all() == draft
+        assert s.beside[0].open[0].edit.text.all() == draft
+        assert s.pane.open[0].edit.caret().focus == 5
+        assert s.beside[0].open[0].edit.caret().focus == 5
+
+        s.answer(.Overwrite, mut tx)
+        assert s.edits.ask is .None
+        assert s.edits.draft("a") is .None && !s.edits.is_unsaved("a")
+        assert (s.edits.disk("a") ?? "") == draft
+        assert (std.sys.Fs.read_text("$root/a") ?? "") == draft
+        assert s.pane.open[0].edit.text.all() == draft
+        assert s.beside[0].open[0].edit.text.all() == draft
+        assert s.pane.open[0].edit.caret().focus == 5
+        assert s.beside[0].open[0].edit.caret().focus == 5
+    }
+}
+
+test "typing keeps previews of the same file in both ordinary and single diff tabs" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("split-diff-keep", ["x", "y"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("x", .None, false, mut tx)
+        s.on_open_tab(.Split, mut tx)
+        let tab = DiffTab.of(.None, Side { path: "x", staged: false })
+        s.beside[0].open.push(Buffer.diff_tab(tx.number(), tab, true))
+        let other = DiffTab.of(.None, Side { path: "y", staged: false })
+        s.pane.open.push(Buffer.diff_tab(tx.number(), other, true))
+        s.pane.open[0].edit.insert("keep ")
+        s.typed(mut tx)
+        assert !s.beside[0].open[0].preview && !s.beside[0].open[1].preview
+        assert s.pane.open[1].preview
+    }
+}
+
+test "split edits touch the changed pieces without making a copy of the large document" {
+    let line = "one é\r\ntwo 漢字\r\n"
+    let disk = line.repeat(80000)
+    let s = Window { key: 1, kin: Kin {}, edits: Edits {}, pane: Pane { id: 1 }, beside: [Pane { id: 2 }] }
+    s.pane.open.push(Buffer.new(1, "x", disk, .None, false))
+    s.beside[0].open.push(Buffer.new(2, "x", disk, .None, true))
+    let end = s.pane.open[0].edit.text.len()
+    s.beside[0].open[0].edit.set_caret(end)
+    s.pane.open[0].edit.set_caret(end / 2)
+    s.pane.open[0].edit.insert("🐦")
+    let before = std.perf.heap_bytes()
+    s.show_beside()
+    let bytes = std.perf.heap_bytes() - before
+    assert s.beside[0].open[0].edit.text.same(s.pane.open[0].edit.text.all())
+    assert s.beside[0].open[0].edit.caret().focus == end + 4
+    assert !s.beside[0].open[0].edit.can_undo() && !s.beside[0].open[0].preview
+    assert bytes < 65536
+    let unchanged = std.perf.heap_bytes()
+    s.show_beside()
+    assert std.perf.heap_bytes() - unchanged < 1024
+    assert s.pane.open[0].edit.undo()
+    s.show_beside()
+    assert s.beside[0].open[0].edit.caret().focus == end
+    assert s.beside[0].open[0].text() == disk
+}

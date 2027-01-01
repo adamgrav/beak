@@ -1,0 +1,204 @@
+/// The shells of all windows. They are no part of the windows' state, as that has to be plain data.
+namespace terminal
+
+priv linear struct Held {
+    win: u32
+    id: u64
+    process: u32
+    agreed: Option<Job> = .None
+    agreed_until: u64 = 0
+    wire: Shared<Mutex<Wire>>
+}
+
+pub linear struct Shells {
+    fresh: std.sync.Sink<Fresh>
+    bells: Bells
+    all: Vec<Held>
+    /// The shell to start, and the variables it gets.
+    program: str
+    vars: Vec<(str, str)>
+    /// Takes the place of what a shell wrote while that is read.
+    spare: std.bytes.Bytes
+}
+
+/// Shells that run in `hall`. An empty `program` uses the login shell
+/// when the first terminal starts. `own` and `version` belong to Beak.
+pub fn Shells.new(hall: Hall, program: str, own: Vec<str>, version: str) -> Shells {
+    Shells { fresh: hall.fresh.sink(), bells: hall.bells, all: Vec.new_linear(), program: program.clone(), vars: shell_vars(own, program, version), spare: std.bytes.Bytes.new() }
+}
+
+/// Can be read from when a shell has something for [[Shells.bring]].
+pub fn Shells.fd(s: Shells) -> i32 { s.bells.windows.fd }
+
+/// Ends all shells, so that [[serve]] can end.
+pub fn Shells.stop(mut s: Shells) needs { repo.WakePipe } {
+    while move s.all.try_pop() is .Some(h) { h.drop() }
+    s.fresh.close()
+    s.bells.shells.wake()
+}
+
+pub fn Shells.release(move s: Shells) {
+    let Shells { fresh, all, .. } = move s
+    Vec.drain_with(move all) { move h => h.drop() }
+    std.sync.Sink.release(move fresh)
+}
+
+priv fn Held.drop(move h: Held) {
+    let Held { wire, .. } = move h
+    wire.with_mutex { mut w => w.dropped = true }
+    Shared.release_mutex(move wire)
+}
+
+/// Does what the panel of the window `win` wants of its shells, and starts them in `folder`.
+/// Returns what is left for the app. To be called after every step of the window.
+pub fn Shells.carry(mut s: Shells, win: u32, mut p: Panel, folder: str) -> Vec<Ask> needs { repo.WakePipe, pty.PtySys, std.os.Libc, repo.Shell, std.sys.Process } {
+    let rest: Vec<Ask> = []
+    let rings = false
+    for ask in move p.take_asks() {
+        match move ask {
+            .Shell { id, order } => {
+                rings = true
+                match move order {
+                    .Start { size } => {
+                        if s.program.is_empty() {
+                            s.program = repo.Shell.login_path() ?? repo.users_shell(repo.Shell.own())
+                            for v in mut s.vars { if v.0 == "SHELL" { v.1 = s.program.clone() } }
+                        }
+                        let wanted = p.folder_of(id)
+                        let place = if wanted.is_empty() { folder.clone() } else { wanted.clone() }
+                        match (try s.start(win, id, place, size)) {
+                            .Ok(_) => p.started(id, name_of(s.program), place)
+                            .Err(e) => { p.failed(id); rest.push(.Failed { title: "Couldn’t start a terminal", text: "${repo.Fault.io(e).text}" }) }
+                        }
+                    }
+                    .Send { bytes, reply } => if s.find(win, id) is .Some(i) { s.all[i].wire.with_mutex { mut w => w.queue(bytes, reply) } }
+                    .Resize { size } => if s.find(win, id) is .Some(i) { s.all[i].wire.with_mutex { mut w => w.size = .Some(size) } }
+                    .End => if s.find(win, id) is .Some(i) { if move s.all.try_remove(i) is .Some(h) { h.drop() } }
+                }
+            }
+            other => rest.push(move other)
+        }
+    }
+    if rings { s.bells.shells.wake() }
+    rest
+}
+
+priv fn name_of(path: str) -> str {
+    match (try std.text.rfind(path, "/")) { .Ok(at) => path[at + 1..].clone(), .Err(_) => path.clone() }
+}
+
+priv fn Shells.find(s: Shells, win: u32, id: u64) -> Option<u64> { s.all.find_index { h => h.win == win && h.id == id } }
+
+priv fn Shells.start(mut s: Shells, win: u32, id: u64, folder: str, size: Size) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions { cwd: folder.clone(), env: .Clear(s.vars.clone()), size: window(size) }
+    let shell = pty.Pty.spawn(s.program, ["-l"], options)?
+    let process = shell.process_id().raw()
+    let wire = Shared.new_mutex<Wire>(Wire {})
+    s.all.push_linear(Held { win, id, process, wire: wire.share() })
+    match move s.fresh.send(Fresh { shell: move shell, wire: move wire }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Fresh { shell, wire } = move item
+            Shared.release_mutex(move wire)
+            let _ = shell.kill_and_close()
+        }
+    }
+}
+
+/// To be called when `fd` can be read from, before [[Shells.bring]] for every window.
+pub fn Shells.heard(s: Shells) needs { repo.WakePipe } { s.bells.windows.clear() }
+
+/// Gives the panel of the window `win` what its shells wrote, at the time `now` in nanoseconds.
+pub fn Shells.bring(mut s: Shells, win: u32, mut p: Panel, now: u64) needs { repo.WakePipe } {
+    let i: u64 = 0
+    let rings = false
+    while i < s.all.len() {
+        if s.all[i].win != win { i += 1; continue }
+        let ended = s.all[i].wire.with_mutex { mut w =>
+            std.mem.swap(mut w.out, mut s.spare)
+            w.told = false
+            w.ended
+        }
+        // It may write again, if it had to wait.
+        if s.spare.len() >= MOST_WAITING { rings = true }
+        let id = s.all[i].id
+        if s.spare.len() > 0 { p.feed(id, s.spare.view_of(), now) }
+        s.spare.clear()
+        if !ended { i += 1; continue }
+        if move s.all.try_remove(i) is .Some(h) { h.drop() }
+        p.ended(id)
+    }
+    if rings { s.bells.shells.wake() }
+}
+
+/// Ends the shells of all windows but these.
+pub fn Shells.follow(mut s: Shells, windows: Vec<u32>) needs { repo.WakePipe } {
+    let i: u64 = 0
+    let rings = false
+    while i < s.all.len() {
+        if windows.contains(s.all[i].win) { i += 1; continue }
+        if move s.all.try_remove(i) is .Some(h) { h.drop(); rings = true }
+    }
+    if rings { s.bells.shells.wake() }
+}
+
+/// The programs that shells wait for, in all windows.
+pub fn Shells.running(s: Shells) -> Vec<Job> needs { JobControl } {
+    s.programs(.None, .None)
+}
+
+/// A quit passes through the windows one by one. Remember the answer for
+/// the jobs named in this question long enough to finish the others.
+pub fn Shells.agree(mut s: Shells, jobs: Vec<Job>, now: u64) {
+    for i in 0..s.all.len() {
+        for j in jobs {
+            if j.shell != s.all[i].process { continue }
+            s.all[i].agreed = .Some(j.clone())
+            s.all[i].agreed_until = now + 20_000_000_000
+            break
+        }
+    }
+}
+
+pub fn Shells.to_end(s: Shells, win: Option<u32>, now: u64) -> Vec<Job> needs { JobControl } {
+    s.programs(win, .Some(now))
+}
+
+priv fn Shells.programs(s: Shells, win: Option<u32>, now: Option<u64>) -> Vec<Job> needs { JobControl } {
+    let jobs: Vec<Job> = []
+    for h in s.all {
+        if win is .Some(w) && w != h.win { continue }
+        let .Some(job) = h.foreground(true) else { continue }
+        if now is .Some(t) && t < h.agreed_until && h.agreed is .Some(accepted) && accepted == job { continue }
+        jobs.push(move job)
+    }
+    jobs
+}
+
+/// Ask only about this terminal's foreground job. Pty.spawn makes the shell
+/// the session leader. A shell prompt, even one accepting bracketed pastes,
+/// is never a review destination.
+priv fn Held.foreground(h: Held, for_quit: bool) -> Option<Job> needs { JobControl } {
+    h.wire.with_mutex { mut w =>
+        if w.dropped || w.ended || w.master < 0 { return .None }
+        let front = JobControl.group(w.master)
+        let shell = h.process.to_i32()
+        if front <= 1 || front == shell { return .None }
+        let name = job_name(shell, front)
+        if front != JobControl.group(w.master) { return .None }
+        // A pipeline may outlive its leader. Still ask before ending it,
+        // but do not offer it as a place to send text.
+        let title = if for_quit { name ?? "a program" } else { name? }
+        .Some(Job { shell: h.process, group: front, name: title })
+    }
+}
+
+/// The terminals of the window `win` that have a program in front, by tab and name.
+pub fn Panel.running(p: Panel, win: u32, shells: Shells) -> Vec<(u64, str)> needs { JobControl } {
+    let out: Vec<(u64, str)> = []
+    for h in shells.all {
+        if h.win != win || !p.list.any({ t => t.id == h.id }) { continue }
+        if h.foreground(false) is .Some(job) { out.push((h.id, job.name.clone())) }
+    }
+    out
+}

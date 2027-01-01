@@ -1,0 +1,64 @@
+namespace repo
+
+test "note anchors an unchanged note through CRLF" {
+    let n = Note { path: "src/a.rs", lines: pair(2, 2) }
+    assert n.put_on("one\ntwo\nthree\n")
+    n.find("one\ntwo\nthree\n")
+    assert !n.outdated && n.lines == pair(2, 2)
+    n.find("one\r\ntwo\r\nthree\r\n")
+    assert !n.outdated && n.lines == pair(2, 2)
+    assert n.before == ["one"] && n.code == ["two"] && n.after == ["three"]
+}
+
+test "note anchors moved notes without touching committed or sibling paths" {
+    let notes: Vec<Note> = [
+        Note { id: 1, path: "src/a.rs", lines: pair(2, 3), text: "move" },
+        Note { id: 2, path: "src/a.rs", lines: pair(4, 4), text: "stay", commit: .Some(pair("abc", "Fix")) },
+        Note { id: 3, path: "src/ab.rs", lines: pair(1, 1), text: "sibling" },
+    ]
+    assert move_notes(mut notes, "src/a.rs", "lib/a.rs")
+    assert notes[0].path == "lib/a.rs"
+    assert notes[1].path == "src/a.rs" && notes[2].path == "src/ab.rs"
+    assert !move_notes(mut notes, "src/a.rs", "src/z.rs")
+    assert move_notes(mut notes, "lib", "moved") && notes[0].path == "moved/a.rs"
+    assert notes[1].path == "src/a.rs"
+    assert move_notes(mut notes, "src/ab.rs", "moved/b.rs")
+    assert notes[2].path == "moved/b.rs"
+}
+
+test "note anchors count unicode letters as words" {
+    let short = Note { path: "src/a.rs", lines: pair(2, 2) }
+    assert short.put_on("before\nééé\nafter\n")
+    short.find("changed\nmoved\nééé\n")
+    assert short.outdated
+    let long = Note { path: "src/a.rs", lines: pair(2, 2) }
+    assert long.put_on("before\néééé\nafter\n")
+    long.find("changed\nmoved\néééé\n")
+    assert !long.outdated && long.lines == pair(3, 3)
+    assert long.code.len() == 1 && long.code[0] == "éééé"
+}
+
+test "note anchors choose the last equally familiar duplicate" {
+    let n = Note {
+        path: "src/a.rs", lines: pair(4, 4),
+        code: ["same"], before: ["ctx"], after: ["end"], text: "tie",
+    }
+    n.find("ctx\nsame\nend\ngap\nctx\nsame\nend\n")
+    assert !n.outdated
+    assert n.lines == pair(6, 6)
+}
+
+test "note anchors require exact trailing whitespace" {
+    let n = Note { path: "src/a.rs", lines: pair(2, 2) }
+    assert n.put_on("head\nvalue  \ntail\n")
+    n.find("head\nvalue\nvalue  \ntail\n")
+    assert !n.outdated && n.lines == pair(3, 3)
+    assert n.code.len() == 1 && n.code[0] == "value  "
+    n.find("head\nvalue\ntail\n")
+    assert n.outdated
+    // Rust's str::lines keeps a carriage return that is not before a line feed.
+    let edge = Note { path: "src/b.rs", lines: pair(1, 1) }
+    assert edge.put_on("word\n")
+    edge.find("word\r")
+    assert edge.outdated
+}

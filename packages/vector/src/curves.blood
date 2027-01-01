@@ -1,0 +1,69 @@
+/// `feComponentTransfer`: every channel of a colour looked up in a table of its own.
+namespace vector
+
+/// What each value of red, green, blue and alpha becomes: four tables of 256, one behind the other.
+fn Doc.curves(d: Doc, id: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1024)
+    for _ in 0u64..4u64 { for v in 0u32..256u32 { out.push(v.to_u8()) } }
+    let at = d.node(id).first
+    while at != NONE {
+        let start: u64 = match d.of(d.node(at).name) { "feFuncR" => 0, "feFuncG" => 256, "feFuncB" => 512, "feFuncA" => 768, _ => 1024 }
+        if start < 1024 && !d.is_text(at) { d.read_curve(at, mut out, start) }
+        at = d.node(at).next
+    }
+    out
+}
+
+priv fn Doc.read_curve(d: Doc, id: u32, mut out: Vec<u8>, start: u64) {
+    let how = std.text.trim_view(d.attr(id, "type") ?? "")
+    let slope = d.number_of(id, "slope", 1.0)
+    let more = d.number_of(id, "intercept", 0.0)
+    let amplitude = d.number_of(id, "amplitude", 1.0)
+    let exponent = d.number_of(id, "exponent", 1.0)
+    let offset = d.number_of(id, "offset", 0.0)
+    let values: Vec<f32> = []
+    if how == "table" || how == "discrete" {
+        let list = d.attr(id, "tableValues") ?? ""
+        let at: u64 = 0
+        while values.len() < 256 && next_number(list, mut at) is .Some(v) { values.push(v) }
+    }
+    let n = values.len()
+    for i in 0u64..256u64 {
+        let c = i.to_f32() / 255.0
+        let v = match how {
+            "linear" => slope * c + more
+            "gamma" => amplitude * std.f32.pow(c, exponent) + offset
+            "table" if n > 0 => {
+                let place = c * (n - 1).to_f32()
+                let k = std.num.min(place.to_u64(), n - 1)
+                let next = values[std.num.min(k + 1, n - 1)]
+                values[k] + (next - values[k]) * (place - k.to_f32())
+            }
+            "discrete" if n > 0 => values[std.num.min((c * n.to_f32()).to_u64(), n - 1)]
+            _ => c
+        }
+        out[start + i] = byte_from(v.max(0.0).min(1.0)).to_u8()
+    }
+}
+
+/// Looks every pixel up in the tables of [[Doc.curves]].
+@overflow(wrap)
+fn curve(mut pixels: Vec<u8>, tables: Vec<u8>) {
+    let n = pixels.len()
+    let at: u64 = 0
+    let to = pixels.view_of_mut()
+    let clear_stays = tables[768] == 0
+    while at < n {
+        let p = std.bytes.load_u32_le(to, at)
+        if p != 0 || !clear_stays {
+            let q = straight(p)
+            let a = tables[768 + (q >> 24).to_u64()].to_u32()
+            let color = tables[(q & 255).to_u64()].to_u32()
+                | (tables[256 + ((q >> 8) & 255).to_u64()].to_u32() << 8)
+                | (tables[512 + ((q >> 16) & 255).to_u64()].to_u32() << 16)
+                | 0xff00_0000
+            std.bytes.store_u32_le_slice(mut to, at, scale_pixel(color, a))
+        }
+        at += 4
+    }
+}

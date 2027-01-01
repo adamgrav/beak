@@ -1,0 +1,222 @@
+namespace beak
+
+test "notes map to the side that shows in a comparison or commit" {
+    let keys: Vec<Side> = [
+        Side { staged: false, path: "src/a.rs" },
+        Side { staged: true, path: "src/b.rs" },
+    ]
+    let compared = repo.pair("compared:origin/main", "Compared with origin/main")
+    let commit = repo.pair("a41f09c", "Fix")
+
+    let new_file = repo.Note { path: "src/a.rs", old: false, commit: .None }
+    let old_file = repo.Note { path: "src/a.rs", old: true, commit: .None }
+    let compared_old = repo.Note { path: "src/a.rs", old: true, commit: .Some(compared.clone()) }
+    let committed = repo.Note { path: "src/a.rs", old: false, commit: .Some(commit.clone()) }
+
+    // Working tree: both sides are there, and staging takes notes along.
+    assert note_at(keys, .None, new_file.clone()) == .Some(0)
+    assert note_at(keys, .None, old_file.clone()) == .Some(0)
+    assert note_at(keys, .None, repo.Note { path: "src/b.rs", staged: false }) == .Some(1)
+    assert note_at(keys, .None, repo.Note { path: "gone.rs" }) is .None
+
+    // Comparison: notes on the old side belong to the compared commit, those on the new side to
+    // the file itself.
+    assert note_at(keys, .Some(compared.a.clone()), new_file.clone()) == .Some(0)
+    assert note_at(keys, .Some(compared.a.clone()), old_file.clone()) is .None
+    assert note_at(keys, .Some(compared.a.clone()), compared_old.clone()) == .Some(0)
+    assert note_at(keys, .Some(compared.a.clone()), committed.clone()) is .None
+
+    // A commit shows only notes on that commit.
+    assert note_at(keys, .Some(commit.a.clone()), committed.clone()) == .Some(0)
+    assert note_at(keys, .Some(commit.a.clone()), new_file.clone()) is .None
+    assert note_at(keys, .Some(commit.a.clone()), old_file.clone()) is .None
+    assert note_commit(.Some(commit.clone()), false) == .Some(commit.clone())
+    assert note_commit(.Some(commit.clone()), true) == .Some(commit.clone())
+    assert note_commit(.Some(compared.clone()), false) is .None
+    assert note_commit(.Some(compared.clone()), true) == .Some(compared)
+    assert note_commit(.None, true) is .None
+}
+
+test "drafts stay only where their note is shown" {
+    let keys: Vec<Side> = [Side { staged: false, path: "src/a.rs" }]
+    let compared = repo.pair("compared:origin/main", "Compared with origin/main")
+    let commit = repo.pair("a41f09c", "Fix")
+    let working_new = repo.Note { path: "src/a.rs", old: false, commit: .None }
+    let working_old = repo.Note { path: "src/a.rs", old: true, commit: .None }
+    let compared_old = repo.Note { path: "src/a.rs", old: true, commit: .Some(compared.clone()) }
+
+    assert draft_available(keys, .None, working_new.clone())
+    assert draft_available(keys, .None, working_old.clone())
+    assert draft_available(keys, .Some(compared.a.clone()), working_new.clone())
+    assert !draft_available(keys, .Some(compared.a.clone()), working_old.clone())
+    assert draft_available(keys, .Some(compared.a.clone()), compared_old)
+    assert !draft_available(keys, .Some(commit.a.clone()), working_new)
+    assert !draft_available(keys, .None, repo.Note { path: "src/gone.rs" })
+}
+
+test "passed on notes count, labels and colours" {
+    let fresh = repo.Note { id: 1 }
+    let passed = repo.Note { id: 2, copied: true }
+    let stale = repo.Note { id: 3, copied: true, outdated: true }
+    let notes: Vec<repo.Note> = [fresh.clone(), passed.clone(), stale.clone()]
+    assert uncopied(notes) == 1
+    assert note_color(fresh) == kit.MODIFIED
+    assert note_color(passed) == kit.MUTED
+    // Outdated shows ahead of passed on.
+    assert note_color(stale) == 0xffca00
+
+    assert action_label("Copy", 0) == "Copy Again"
+    assert action_label("Copy", 1) == "Copy 1 Note"
+    assert action_label("Copy", 2) == "Copy 2 Notes"
+    assert action_label("Send", 0) == "Send Again"
+    assert action_label("Send", 1) == "Send 1 Note"
+    assert action_label("Send", 2) == "Send 2 Notes"
+    let (one_label, one_first) = copy_offer(1, false)
+    assert one_label == "Copy 1 Note" && one_first
+    let (again_label, again_first) = copy_offer(0, false)
+    assert again_label == "Copy Again" && !again_first
+    // With a terminal to send to, copying stays available but is not the first button.
+    let (both_label, both_first) = copy_offer(1, true)
+    assert both_label == "Copy" && !both_first
+
+    let sent = repo.notes_to_copy(notes)
+    assert sent.len() == 1 && sent[0].id == 1
+    assert repo.mark_passed(mut notes, sent)
+    assert uncopied(notes) == 0
+    let all = repo.notes_to_copy(notes)
+    assert all.len() == 3
+    assert !repo.mark_passed(mut notes, all)
+}
+
+test "old and new sides map to diff sides" {
+    assert note_side(true) == .Old
+    assert note_side(false) == .New
+    assert note_side(true) == diffs.Side.Old
+    assert note_side(false) == diffs.Side.New
+}
+
+priv fn split_note_event(move kind: ui.InputKind, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns }
+}
+
+test "review note focus, add and change follow the diff pane across a split" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let change = repo.Change { path: "a", status: .Modified, old: "one\n", new: "two\n" }
+        let tab = DiffTab.of(.None, Side { staged: false, path: "a" })
+        let s = Window {
+            key: 1
+            kin: Kin {}
+            pane: Pane { id: 10 }
+            edits: Edits { root: "fixture", git: true }
+            changes: Changes { tab: .Some(tab.clone()) }
+            reviewed: repo.Reviewed {}
+        }
+        s.pane.open.push(Buffer.diff_tab(1, tab, true))
+        s.snapshot = repo.Snapshot { root: "fixture", git: true, name: "repo", changes: [change.clone()] }
+        s.changes.read([diff_of(change.clone(), change.new)])
+        s.fill_diff()
+        s.changes.facing = .Some(1)
+        s.w = 1000.0
+        s.h = 400.0
+        s.sidebar_open = false
+        s.beside.push(Pane { id: 20 })
+        s.beside[0].open.push(Buffer.new(2, "other.txt", "other\n", .None, true))
+        s.review.notes = [
+            repo.Note { id: 1, path: "a", lines: repo.pair(1, 1), text: "first" }
+            repo.Note { id: 2, path: "a", lines: repo.pair(1, 1), text: "second" }
+        ]
+        s.fit_diff()
+        let tx = Tx {}
+        s.note_press(.Change { id: 1 }, mut tx)
+        s.on(.Field { on: .Note, e: split_note_event(.Focus, 1) }, mut tx)
+        s.on(.Field { on: .Note, e: split_note_event(.Text { text: " typed" }, 2) }, mut tx)
+        let owned = kit.id_of("app/window/all/body/right/main/panes/pane-10/below/changes/diff/views/clip/annotation/#1/note/note/card/text/field")
+        let other = kit.id_of("app/window/all/body/right/main/panes/pane-20/below/changes/diff/views/clip/annotation/#1/note/note/card/text/field")
+        assert s.element(.Note) == owned
+        // Switching to the other pane leaves the composer open, owned by the diff pane.
+        s.use_pane(20)
+        assert !s.in_diff() && s.front_diff() is .Some(_)
+        assert s.element(.Note) == owned && s.element(.Note) != other
+        let diff_id = kit.id_of("app/window/all/body/right/main/panes/pane-10/below/changes/diff/input")
+        assert s.element(.Diff) == diff_id && diff_id != kit.id_of("app/window/all/body/right/main/panes/pane-20/below/changes/diff/input")
+        assert s.review.draft is .Some(d) && d.field.text() == "first typed"
+
+        // Adding a note from the menu while the other pane is active keeps that draft.
+        let add = Tx {}
+        s.write_note(diffs.Lines.one(0, diffs.LineRef { side: .New, line: 1 }), mut add)
+        assert add.wishes.any { w => w is .Focus { on: .Note } }
+        assert s.review.notes[0].text == "first typed"
+        assert s.review.draft is .Some(d) && d.note.id != 1 && d.note.id != 2
+        s.on(.Field { on: .Note, e: split_note_event(.Focus, 3) }, mut add)
+        s.on(.Field { on: .Note, e: split_note_event(.Text { text: "fresh" }, 4) }, mut add)
+        assert s.review.draft is .Some(d) && d.field.text() == "fresh"
+
+        // Editing another note saves the open composed note and focuses the new draft.
+        let edit = Tx {}
+        s.note_press(.Change { id: 2 }, mut edit)
+        assert edit.wishes.any { w => w is .Focus { on: .Note } }
+        let new_at = s.review.notes.find_index { n => n.text == "fresh" }
+        assert new_at is .Some(_) && s.review.notes.len() == 3
+        assert s.review.draft is .Some(d) && d.note.id == 2 && d.field.text() == "second"
+        assert s.element(.Note) == kit.id_of("app/window/all/body/right/main/panes/pane-10/below/changes/diff/views/clip/annotation/#2/note/note/card/text/field")
+        s.on(.Field { on: .Note, e: split_note_event(.Focus, 5) }, mut edit)
+        s.on(.Field { on: .Note, e: split_note_event(.Text { text: " edited" }, 6) }, mut edit)
+        assert s.review.draft is .Some(d) && d.field.page.focused && d.field.text() == "second edited"
+    }
+}
+
+test "a single-file diff retains other files' notes on both sides, through staging and drafts" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.root = "fixture"
+        s.edits.git = true
+        s.changes.keys = [Side { path: "a", staged: false }]
+        s.snapshot.changes = [
+            repo.Change { path: "a", status: .Modified, old: "before", new: "now" }
+            repo.Change { path: "b", status: .Modified, old: "prior", new: "indexed", staged: true }
+            repo.Change { path: "b", status: .Modified, old: "indexed", new: "work" }
+        ]
+        s.edits.opened("b", "work")
+        s.edits.changed("b", "first\ndraft\n")
+        s.review.notes = [
+            repo.Note { id: 1, path: "b", old: true, code: ["indexed"] }
+            repo.Note { id: 2, path: "b", code: ["draft"] }
+            repo.Note { id: 3, path: "b", staged: true, code: ["indexed"] }
+            repo.Note { id: 4, path: "b", old: true, code: ["prior"], staged: true }
+            repo.Note { id: 5, path: "b", code: ["ancient"], commit: .Some(repo.pair("abc", "older")) }
+        ]
+        s.find_notes()
+        assert !s.review.notes.any { note => note.outdated }
+        assert s.review.notes[1].lines.a == 2 && !s.review.notes[1].staged
+        assert s.review.notes[2].staged && s.review.notes[3].staged
+        s.snapshot.changes[2].locked = .Some("mixed endings")
+        s.find_notes()
+        assert s.review.notes[1].outdated && !s.review.notes[2].outdated
+        let _ = s.snapshot.changes.try_pop()
+        s.find_notes()
+        assert s.review.notes[0].staged && s.review.notes[0].outdated
+        assert s.review.notes[1].staged && !s.review.notes[4].outdated
+    }
+}
+
+test "path after a move follows a draft even when saved notes cannot be read" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("notes-after-move", ["before/a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.edits.git = true
+        s.dirs.state = .Some(root.clone())
+        std.sys.Fs.make_dir_all("$root/notes")?
+        let file = repo.notes_file(root, root)
+        std.sys.Fs.write_atomic(file, "{broken")?
+        s.review.draft = .Some(Drafted.new(repo.Note { path: "before/a" }, "text in progress"))
+        s.move_notes("before", "after")
+        assert s.review.draft is .Some(d) && d.note.path == "after/a" && d.field.text() == "text in progress"
+        assert std.sys.Fs.read_text(file)? == "{broken"
+        s.review.draft = .Some(Drafted.new(repo.Note { path: "before/a", commit: .Some(repo.pair("abc", "A commit")) }, "fixed"))
+        s.move_notes("before", "after")
+        assert s.review.draft is .Some(d) && d.note.path == "before/a"
+    }
+}

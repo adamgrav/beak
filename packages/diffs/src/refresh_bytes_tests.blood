@@ -1,0 +1,112 @@
+/// Keeping the scroll target on refresh, and what finding it costs.
+namespace diffs.tests
+
+/// The mapping that scanning the full context-0 diff's chunks gave.
+priv fn by_chunks(was: str, now: str, n: u32) -> u32 {
+    let f = diffs.diff(.None, .None, was.clone(), now.clone(), diffs.Options { context: 0 })
+    let to = n
+    for c in f.chunks {
+        if c.old > n { break }
+        if n < c.old + c.old_n { return c.new + std.num.min(n - c.old, std.num.max(c.new_n, 1) - 1) }
+        to = c.new + c.new_n + (n - c.old - c.old_n)
+    }
+    to
+}
+
+test "a line maps as it does through the chunks" {
+    let cases: Vec<(str, str)> = [
+        ("", ""), ("", "a\nb\n"), ("a\nb\n", ""), ("a\nb\nc\n", "a\nX\nc\n"),
+        ("\n\na\n\nb\n", "\na\n\n\nb\n\n"), ("a\r\nb\r\nc\r\n", "a\r\n\nb\r\nc\r\n"),
+        ("a\r\nb\nc\r\nd\n", "a\nb\r\nc\r\nD\n"), ("one\ntwo", "one\ntwo\n"),
+        ("a\nb\nc\nd\ne\n", "x\na\nb\nc\nd\ne\ny\n"),
+        (
+            "let total_amount = compute_invoice_total(items, discount_rate);\n",
+            "// Prepare billing state.\nlet currency = Currency::Usd;\nlet total_amount = compute_invoice_total(items, updated_rate);\n",
+        ),
+        (
+            "a\nlet total = count(items, rate);\nz\n",
+            "a\n// One\n// Two\nlet total = count(items, other);\nz\n",
+        ),
+    ]
+    for (old, new) in cases {
+        let was = diffs.Text.new(old.clone())
+        let now = diffs.Text.new(new.clone())
+        for n in 0u32..std.num.max(was.len(), now.len()) + 3u32 {
+            assert diffs.moved_line(was, now, n) == by_chunks(old, new, n)
+        }
+    }
+}
+
+test "refresh tracks full diff pairing on repeated lines and mixed endings" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..40u64 {
+        let old = random_text(mut rng, 24)
+        let new = if rng.below(3) == 0 { random_text(mut rng, 24) } else { random_change(mut rng, old) }
+        if rng.below(4) == 0 { old = old.replace("\n", "\r\n") }
+        if rng.below(4) == 0 { new = new.replace("\n", "\r\n") }
+        let was = diffs.Text.new(old.clone())
+        let now = diffs.Text.new(new.clone())
+        let n = rng.below(was.len().to_u64() + 2).to_u32()
+        assert diffs.moved_line(was, now, n) == by_chunks(old, new, n)
+    }
+}
+
+/// A large file with a line changed at `at`, and optionally another at `also`.
+priv fn huge(n: u64, at: u64, also: Option<u64>) -> str {
+    let out = ""
+    for i in 0..n {
+        if i == at || also == .Some(i) { out.push("changed line $i\n") } else { out.push("line $i with plenty of ordinary text in it\n") }
+    }
+    out
+}
+
+priv fn refresh_bytes(was: [diffs.FileDiff], now: [diffs.FileDiff], where: u32) -> u64 {
+    let r = diffs.Rows {}
+    r.show(was, ["key"])
+    let y = match where { 0 => 0.0, 1 => r.height() / 2.0, _ => r.height() }
+    let before = std.perf.heap_bytes()
+    let _ = r.refresh(was, now, ["key"], y)
+    std.perf.heap_bytes() - before
+}
+
+test "refreshing a huge diff at home, middle and end does not copy its sides" {
+    let base = huge(12_000, 12_000, .None)
+    let first = huge(12_000, 50, .None)
+    let second = huge(12_000, 50, .Some(11_500))
+    let was = [diffs.diff(.Some("a"), .Some("a"), base.clone(), first, diffs.Options {})]
+    let now = [diffs.diff(.Some("a"), .Some("a"), base, second, diffs.Options {})]
+    for where in [0u32, 1, 2] {
+        let used = refresh_bytes(was, now, where)
+        assert used < 256u64 * 1024u64
+    }
+}
+
+test "a duplicate key keeps the last matching file's target on refresh" {
+    let first = diffs.diff(.Some("a"), .Some("a"), "base\n".clone(), "one\n".clone(), diffs.Options {})
+    let second = diffs.diff(.Some("a"), .Some("a"), "base\n".clone(), "two\n".clone(), diffs.Options {})
+    let r = diffs.Rows {}
+    r.show([first.clone(), second.clone()], ["same", "same"])
+    let y = r.y(r.find(1, diffs.LineRef { side: .New, line: 1 }) ?? diffs.Spot { file: 0, band: 0 })
+    let changed = diffs.diff(.Some("a"), .Some("a"), "base\n".clone(), "new\ntwo\n".clone(), diffs.Options {})
+    let to = r.refresh([first, second], [changed.clone(), changed], ["same", "same"], y)
+    let at = r.at(to) ?? diffs.Spot { file: 0, band: 0 }
+    assert r.line(at, .New) == .Some(diffs.LineRef { side: .New, line: 2 })
+}
+
+test "changed blocks match a full diff with pairing, repeated lines and separate hunks" {
+    let rng = std.rand.seeded(18320)
+    let pieces = ["\u{0}", "x", " \n", "a\r\n", "😀", "z\n", "const value = 2\n", "const value = 4\n", "\n"]
+    for _ in 0u64..1600 {
+        let old = ""
+        let new = ""
+        let first = if rng.below(32) == 0 { 0u64 } else { 1u64 }
+        for _ in 0..rng.below(40) {
+            let item = pieces[first + rng.below(pieces.len() - first)]
+            let side = rng.below(3)
+            if side != 0 { old.push(item) }
+            if side != 1 { new.push(item) }
+        }
+        let reference = diffs.diff(.Some(""), .Some(""), old.clone(), new.clone()).blocks()
+        assert diffs.changed_blocks(move old, move new) == reference
+    }
+}

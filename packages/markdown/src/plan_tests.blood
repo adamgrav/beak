@@ -1,0 +1,196 @@
+namespace markdown.tests
+
+fn plan(text: str) -> markdown.Plan {
+    let shelf = markdown.Shelf {}
+    markdown.plan_of(text, mut shelf)
+}
+
+/// `text` as it shows with `selected`.
+fn shows(text: str, selected: Option<(u64, u64)>) -> str {
+    let out = ""
+    let at = 0u64
+    for h in plan(text).hidden(selected) {
+        out.push(text[at..h.from])
+        out.push(h.shown)
+        at = h.to
+    }
+    out.push(text[at..])
+    out
+}
+
+test "marks are hidden away from the caret" {
+    for (text, want) in [
+        ("# One #\n\ntwo", "One\n\ntwo"),
+        ("**a** _b_ ~~c~~ `d` ***e***", "a b c d e"),
+        ("[a](b) <https://c> https://d", "a https://c https://d"),
+        ("[**a**](b)", "a"),
+        ("- a\n  - b\n1. c", "\u{2022} a\n\u{2022} b\n1. c"),
+        ("> a\n> b\nc", "a b c"),
+        ("a\\\nb", "a\nb"),
+        ("- [x] a\n- [ ] b", " a\n b"),
+        ("```rust\nlet x;\n```\n", " \nlet x;\n \n"),
+        ("---\na: b\n---\n**c**", "---\na: b\n---\nc"),
+        ("2 * 3 ** a", "2 * 3 ** a"),
+        ("caf\u{e9} **\u{e9}**", "caf\u{e9} \u{e9}"),
+        ("#", "#"),
+        ("```", " "),
+    ] { assert shows(text, .None) == want }
+}
+
+test "marks show at the caret" {
+    let text = "**a** _b_"
+    assert shows(text, .Some((3, 3))) == "**a** b"
+    assert shows(text, .Some((5, 5))) == "**a** b"
+    assert shows(text, .Some((7, 7))) == "a _b_"
+    assert shows(text, .Some((0, 9))) == text
+    assert shows("> a\n> b", .Some((3, 3))) == "> a b"
+}
+
+fn drawn(text: str) -> str {
+    let out = ""
+    for d in plan(text).drawn { out.push("${text[d.from..d.to]}${if d.stays { "+" } else { "" }}") }
+    out
+}
+
+test "tables, pictures and diagrams are drawn" {
+    let table = "| a |\n| --- |\n| b |"
+    assert drawn("x\n\n$table\n\ny") == table
+    for alone in ["![a](b.png)", "[![a](b)](c) ![d](e)", "```mermaid\npie\n```"] { assert drawn(alone) == "$alone+" }
+    for whole in [
+        "<img src=\"a.png\">", "a ![b](c)", "- ![a](b)", "`a` ![b](c)", "- a\n\n  | b |\n  | - |", "press <kbd>a</kbd>",
+        "a\n| b | c |\n| - | :-: |\n| d | e |",
+    ] { assert drawn(whole) == whole }
+    for not in ["<!-- a -->", "```rust\n```", "a <!-- b --> c", "<https://a>"] { assert drawn(not) == "" }
+}
+
+test "the caret goes into what is drawn" {
+    let text = "a\n\n| b |\n| --- |\n| c |\n\nd"
+    let p = plan(text)
+    assert p.enter_drawn(text, 2, true) == .Some(3)
+    assert p.enter_drawn(text, 0, true) == .None
+    assert p.enter_drawn(text, 3, true) == .None
+    assert p.enter_drawn(text, text.len - 2, false) == .Some(17)
+    assert p.enter_drawn(text, 0, false) == .None
+    assert p.enter_drawn(text, text.len, true) == .None
+}
+
+/// The text after a key at `at`, with a bar where the caret is then, or `-` if the key is left to
+/// the editor.
+fn typed(text: str, at: u64, key: str) -> str {
+    let e = editor.Edit.new(text, .Page)
+    e.set_caret(at)
+    let p = plan(text)
+    let done = if key == "return" { markdown.new_line(mut e, p) } else if key == "back" { markdown.delete_back(mut e, p) } else { markdown.indent(mut e, key == "out") }
+    if !done { return "-" }
+    let c = e.caret().focus
+    "${e.text.slice(0, c)}|${e.text.slice(c, e.text.len())}"
+}
+
+test "Return goes on with a list" {
+    for (text, want) in [
+        ("- a", "- a\n- |"), ("  9. a", "  9. a\n  10. |"), ("- [x] a", "- [x] a\n- [ ] |"), ("- a\n- ", "- a\n\n|\n"),
+        ("- a\n  - ", "- a\n- |"), ("> a", "> a\n>\n> |"), ("> a\n>\n> ", "> a\n\n|\n"),
+    ] { assert typed(text, text.len, "return") == want }
+}
+
+test "Return starts a paragraph" {
+    for (text, at, want) in [
+        ("a - b", 5u64, "a - b\n\n|\n"), ("a\n", 1, "a\n\n|\n"), ("a\n\nb", 1, "a\n\n|\n\nb"), ("a b", 2, "a\n\n|b"), ("a\nb", 1, "a\n\n|b"),
+        ("```\na\n```\n", 5, "-"), ("---\na: b", 8, "-"), ("| a |", 5, "-"), ("```rust", 7, "-"), ("a\n\n", 3, "-"),
+    ] { assert typed(text, at, "return") == want }
+}
+
+test "Backspace joins what shows apart" {
+    for (text, at, want) in [
+        ("a\n\nb", 3u64, "a|b"), ("- a\n- b", 6, "- a\n\n|b"), ("- [ ] a", 6, "|a"), ("- a\n  - b", 8, "- a\n- |b"), ("ab", 1, "-"),
+        ("```\na\n```\n\nb", 11, "-"),
+    ] { assert typed(text, at, "back") == want }
+}
+
+test "Tab nests under the parent marker and keeps the selected text" {
+    for (text, nested) in [
+        ("1. one\n- two", "1. one\n   - two"),
+        ("1. one\n\n- two", "1. one\n\n   - two"),
+        ("10. [x] first\n- [ ] second", "10. [x] first\n    - [ ] second"),
+        ("- first\n1. second", "- first\n  1. second"),
+        ("- a\n  1. one\n  - two", "- a\n  1. one\n     - two"),
+        ("- a\n  1. b\n  2. c\n- d", "- a\n  1. b\n  2. c\n  - d"),
+        ("-   a\n- b", "-   a\n    - b"),
+        ("1. a\n  continuation\n- b", "1. a\n  continuation\n   - b"),
+        ("1. a\n\ntext\n\n- b", "1. a\n\ntext\n\n  - b"),
+        ("- a\n  9. x\n  10. b", "- a\n  9. x\n     10. b"),
+        ("10. a\n\t- b\n\t1. c", "10. a\n\t- b\n\t  1. c"),
+    ] {
+        let e = editor.Edit.new(text, .Page)
+        e.select(text.len - 1, text.len)
+        assert markdown.indent(mut e, false)
+        assert e.text.all() == nested
+        assert e.range() == (nested.len - 1, nested.len)
+        assert markdown.indent(mut e, true)
+        assert e.text.all() == text
+        assert e.range() == (text.len - 1, text.len)
+    }
+    let page = plan("1. one\n   - two")
+    assert page.sets.len() == 2 && page.sets[1].wrap_x == 2.0 * page.sets[0].wrap_x
+    let siblings = "1. one\n   - a\n   - b"
+    assert typed(siblings, siblings.len, "out") == "1. one\n   - a\n- b|"
+}
+
+test "Tab moves a list item" {
+    for (text, key, want) in [("- a", "in", "  - a|"), ("1. a", "in", "   1. a|"), ("  - a", "out", "- a|"), ("- a", "out", "- a|"), ("a", "in", "-")] {
+        assert typed(text, text.len, key) == want
+    }
+}
+
+test "the caret keeps off what sets blocks apart" {
+    let settle = "a\n\nb\n"
+    assert plan(settle).settle(settle, 2, .None) == 1
+    assert plan(settle).settle(settle, 2, .Right) == 3
+    assert plan(settle).settle(settle, settle.len, .None) == 4
+    let list = "- a\n  - [ ] b"
+    assert plan(list).settle(list, 5, .None) == 12
+    assert plan(list).settle(list, 11, .Left) == 3
+    assert plan(list).settle(list, 0, .Left) == 2
+    for (text, at, way, want) in [("a\n\n\n\nb", 3u64, markdown.Way.None, 3u64), ("a\n\n- b", 3, .Left, 1), ("```\n\n```", 4, .None, 4)] {
+        assert plan(text).settle(text, at, way) == want
+    }
+}
+
+test "a box is ticked where it is" {
+    let e = editor.Edit.new("- [ ] a", .Page)
+    e.set_caret(7)
+    assert markdown.toggle(mut e, 2) && e.text.all() == "- [x] a" && e.caret().focus == 7
+    assert markdown.toggle(mut e, 2) && e.undo() && e.text.all() == "- [x] a"
+}
+
+test "page spacing charges each heading rule only once" {
+    let leading = plan("# One\n\n## Two\n\n### Three")
+    assert leading.blanks.len() == 2 && leading.rooms.len() == 2
+    assert leading.blanks[0].h + leading.rooms[0].h == 22.0
+    assert leading.blanks[1].h + leading.rooms[1].h == 18.0
+    let paired = plan("Text\n\n## One\n\n## Two")
+    assert paired.rooms.len() == 2
+    // A lower heading before another rule has a separate line of its own.
+    assert paired.blanks[1].h == 22.0 && paired.rooms[0].h == 5.0
+}
+
+test "page spacing draws table borders inside the grid and preserves the cell under a pointer" {
+    let .Some(t) = markdown.Table.parse("| A | B |\n|---|---|\n| 1 | 2 |") else { assert false; return }
+    let shelf = markdown.Shelf {}
+    let g = markdown.grid_of_table(t, "", "README.md", mut shelf)
+    let ruler = editor.Ruler {}
+    g.fit(680.0, mut ruler)
+    assert g.w() == 96.0 && g.h() == 70.0
+    assert g.cell_at(0.0, 0.0) == .Some((0, 0))
+    assert g.cell_at(47.9, 34.9) == .Some((0, 0))
+    assert g.cell_at(48.0, 35.0) == .Some((1, 1))
+    assert g.cell_at(95.9, 69.9) == .Some((1, 1))
+    assert g.cell_at(96.0, 70.0) is .None
+}
+
+test "page spacing leaves a caret line before a paragraph after three blank lines" {
+    let p = plan("Port\n\n\n\nStarboard")
+    assert p.blanks.len() == 3 && p.blanks[0].h == 12.0
+    assert p.blanks[1].h == 23.0 && p.blanks[2].h == 23.0
+    assert p.blanks[0].gap && !p.blanks[1].gap && p.blanks[2].gap
+}

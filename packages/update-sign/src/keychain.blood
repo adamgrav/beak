@@ -1,0 +1,46 @@
+/// The key that releases are signed with, in the Keychain of whoever makes them.
+namespace update_sign
+
+const SERVICE: str = "Beak Update Signing"
+
+/// The login Keychain. Lengths go beside the texts, so nothing has to end in a zero.
+extern service Keychain {
+    fn add(keychain: u64, service_len: u32, @ptr service: [u8], account_len: u32, @ptr account: [u8], secret_len: u32, @ptr secret: [u8], item: u64) -> i32 = "SecKeychainAddGenericPassword";
+    fn find(keychain: u64, service_len: u32, @ptr service: [u8], account_len: u32, @ptr account: [u8], mut secret_len: u32, mut secret: u64, item: u64) -> i32 = "SecKeychainFindGenericPassword";
+    fn free(attributes: u64, secret: u64) -> i32 = "SecKeychainItemFreeContent";
+    fn copy(from: u64, @ptr mut to: [u8], len: u64) = "bcopy";
+    fn erase(at: u64, len: u64) = "bzero";
+}
+
+/// Keeps `seed` under its public half, so that no key replaces another. Written in base64.
+fn keep_seed(public: str, seed: std.crypto.Secret<[u8; 32]>) needs { Keychain } fails { repo.Fault } {
+    let encoded = std.crypto.Secret.new(std.bytes.of_str(std.enc.base64_str(seed.expose_bytes(), .Standard)))
+    defer encoded.wipe()
+    let secret = encoded.expose_bytes()
+    let status = Keychain.add(0, SERVICE.len().to_u32(), SERVICE, public.len().to_u32(), public, secret.len.to_u32(), secret, 0)
+    if status != 0 { fail repo.Fault.new("Cannot put the key in the Keychain: error $status") }
+}
+
+/// The seed whose public half is `public`.
+fn kept_seed(public: str) -> std.crypto.Secret<[u8; 32]> needs { Keychain } fails { repo.Fault } {
+    let (len, at) = (0u32, 0u64)
+    let status = Keychain.find(0, SERVICE.len().to_u32(), SERVICE, public.len().to_u32(), public, mut len, mut at, 0)
+    if status != 0 { fail repo.Fault.new("Cannot get the key from the Keychain: error $status") }
+    let bytes: Vec<u8> = Vec.filled(len.to_u64(), 0)
+    Keychain.copy(at, mut bytes, len.to_u64())
+    Keychain.erase(at, len.to_u64())
+    let _ = Keychain.free(0, at)
+    let encoded = std.crypto.Secret.new(move bytes)
+    defer encoded.wipe()
+    seed_from(encoded.expose_bytes())?
+}
+
+fn seed_from(encoded: [u8]) -> std.crypto.Secret<[u8; 32]> fails { repo.Fault } {
+    let .Ok(decoded) = (try std.enc.base64_decode_vec(encoded, .Standard)) else { fail repo.Fault.new("The key in the Keychain is not one") }
+    let bytes = std.crypto.Secret.new(decoded)
+    defer bytes.wipe()
+    if bytes.expose_bytes().len != 32 { fail repo.Fault.new("The key in the Keychain is not one") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes.expose_bytes()[i] }
+    std.crypto.Secret.from_mut(mut seed)
+}

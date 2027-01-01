@@ -1,0 +1,210 @@
+/// Prints a function's tree as Blood.
+///
+/// Blood has no labels, so a block that something jumps out of becomes a loop that runs once. A
+/// jump that leaves more than one loop says where it goes in a variable of the innermost one,
+/// and what follows that loop goes on from there; the optimiser turns that into the jump it was.
+namespace codegen
+
+/// A loop that is open where a statement is printed.
+priv struct Scope {
+    number: u64
+    /// The labels that `break` gets to, and the one that `continue` does.
+    breaks: Vec<u64>
+    again: Option<u64>
+    /// The labels that something inside goes to by way of this loop's variable.
+    leaves: Vec<u64> = []
+}
+
+priv struct Printer {
+    out: std.bytes.Bytes
+    depth: u64 = 1
+    scopes: Vec<Scope> = []
+    numbers: u64 = 0
+    /// What a function that ran out of fuel returns.
+    nothing: str
+}
+
+/// `f` as the Blood function `f$index`.
+pub fn print(f: Function, signature: Signature, index: u64, mut out: std.bytes.Bytes) {
+    out.push_str("\n@overflow(wrap)\npriv fn f$index(mut m: Memory")
+    for i in 0..f.params { out.push_str(", ${if f.changes[i] { "a" } else { "l" }}$i: ${f.locals[i].blood()}") }
+    out.push_str(")")
+    let nothing: str = ""
+    if signature.result is .Some(ty) {
+        out.push_str(" -> ${ty.blood()}")
+        nothing = ty.zero()
+    }
+    out.push_str(" {\n")
+    let p = Printer { out: std.mem.take(mut out), nothing: move nothing }
+    p.tick()
+    for i in 0..f.locals.len() {
+        if !f.read.contains("l$i") { continue }
+        if i < f.params {
+            if f.changes[i] { p.line("let l$i: ${f.locals[i].blood()} = a$i") }
+        } else { p.line("let l$i: ${f.locals[i].blood()} = ${f.locals[i].zero()}") }
+    }
+    p.body(f.body, [])
+    if signature.result is .Some(_) && runs_on(f.body) { p.line(p.nothing.clone()) }
+    out = std.mem.take(mut p.out)
+    out.push_str("}\n")
+}
+
+priv fn Printer.line(mut p: Printer, text: str) {
+    for _ in 0..p.depth { p.out.push_byte(' ') }
+    p.out.push_str(text)
+    p.out.push_byte('\n')
+}
+
+priv fn Printer.tick(mut p: Printer) {
+    let text = if p.nothing == "" { "if m.tick() { return }" } else { "if m.tick() { return ${p.nothing} }" }
+    p.line(text)
+}
+
+/// Prints `body`, after which control is at each of the labels in `ends`.
+priv fn Printer.body(mut p: Printer, body: Vec<Stmt>, ends: Vec<u64>) {
+    for i in 0..body.len() {
+        let here: Vec<u64> = if i + 1 == body.len() { ends.clone() } else { [] }
+        p.stmt(body[i], here)
+    }
+}
+
+/// Prints `body` one step further in.
+priv fn Printer.inside(mut p: Printer, body: Vec<Stmt>, ends: Vec<u64>) {
+    p.depth += 1
+    p.body(body, ends)
+    p.depth -= 1
+}
+
+priv fn Printer.stmt(mut p: Printer, s: Stmt, move ends: Vec<u64>) {
+    match s {
+        .Line(text) => { p.line(text) }
+        .Let { name, ty, value } => { p.line("let $name: $ty = $value") }
+        .Set { name, value } => { p.line("$name = $value") }
+        .Return(value) => { p.line(if value == "" { "return" } else { "return $value" }) }
+        .Jump(label) => { p.jump(label, ends) }
+        .If { cond, then, other } => { p.branch(cond, then, other, ends) }
+        .Switch { on, arms, targets } => { p.switch(on, arms, targets, ends) }
+        .Block { label, body } => {
+            ends.push(label)
+            if needs_jump(body, label, true) {
+                p.scope(Scope { number: 0, breaks: ends.clone(), again: .None }, body, ends)
+            } else { p.body(body, ends) }
+        }
+        .Loop { label, body } => {
+            p.scope(Scope { number: 0, breaks: ends.clone(), again: .Some(label) }, body, ends)
+        }
+    }
+}
+
+priv fn Printer.branch(mut p: Printer, cond: str, then: Vec<Stmt>, other: Vec<Stmt>, ends: Vec<u64>) {
+    let has_other = !does_nothing(other, ends)
+    if does_nothing(then, ends) {
+        if !has_other { return }
+        p.line("if !($cond) {")
+        p.inside(other, ends)
+        p.line("}")
+        return
+    }
+    p.line("if $cond {")
+    p.inside(then, ends)
+    if has_other {
+        p.line("} else {")
+        p.inside(other, ends)
+    }
+    p.line("}")
+}
+
+/// Whether `body` only runs on to where control gets anyway.
+priv fn does_nothing(body: Vec<Stmt>, ends: Vec<u64>) -> bool {
+    if body.is_empty() { return true }
+    if body.len() > 1 { return false }
+    if body[0] is .Jump(l) { ends.contains(l) } else { false }
+}
+
+priv fn Printer.switch(mut p: Printer, on: str, arms: Vec<u64>, targets: Vec<Vec<Stmt>>, ends: Vec<u64>) {
+    let rest = arms[arms.len() - 1]
+    p.line("match $on {")
+    p.depth += 1
+    for t in 0..targets.len() {
+        if t == rest { continue }
+        let values = ["$i" for i in 0..arms.len() - 1 if arms[i] == t]
+        if values.is_empty() { continue }
+        p.line("${std.text.join(values, " | ")} => {")
+        p.inside(targets[t], ends)
+        p.line("}")
+    }
+    p.line("_ => {")
+    p.inside(targets[rest], ends)
+    p.line("}")
+    p.depth -= 1
+    p.line("}")
+}
+
+/// Prints a loop around `body`, then what the jumps that go further do next.
+priv fn Printer.scope(mut p: Printer, move scope: Scope, body: Vec<Stmt>, ends: Vec<u64>) {
+    p.numbers += 1
+    let number = p.numbers
+    scope.number = number
+    let repeats = scope.again is .Some(_)
+    p.scopes.push(move scope)
+    // Whether the loop needs its variable is only known once its body is printed.
+    let before = std.mem.take(mut p.out)
+    p.line("loop {")
+    p.depth += 1
+    if repeats { p.tick() }
+    p.body(body, ends)
+    if gets_out(body, ends) { p.line("break") }
+    p.depth -= 1
+    p.line("}")
+    let printed = std.mem.replace(mut p.out, move before)
+    let leaves: Vec<u64> = match p.scopes.try_pop() {
+        .Some(s) => s.leaves.clone()
+        .None => []
+    }
+    if leaves.is_empty() {
+        p.out.push_bytes(printed)
+        return
+    }
+    let goes_on = gets_out(body, ends) || ends.any({ e => jumps_to(body, e) })
+    if !goes_on && leaves.len() == 1 {
+        // There is only one place to go on from here, so nothing has to say which.
+        let says = "go$number = ${leaves[0]}"
+        for text in (printed.to_str() ?? "").lines() { if text.trim() != says { p.out.push_str("$text\n") } }
+        p.jump(leaves[0], [])
+        return
+    }
+    p.line("let go$number: u32 = 0")
+    p.out.push_bytes(printed)
+    for i in 0..leaves.len() {
+        let label = leaves[i]
+        if !goes_on && i + 1 == leaves.len() {
+            p.jump(label, [])
+            continue
+        }
+        p.line("if go$number == $label {")
+        p.depth += 1
+        p.jump(label, [])
+        p.depth -= 1
+        p.line("}")
+    }
+}
+
+/// Prints a jump to `label` from where running on gets to each of `ends`.
+priv fn Printer.jump(mut p: Printer, label: u64, ends: Vec<u64>) {
+    if ends.contains(label) { return }
+    let last = p.scopes.len() - 1
+    if p.scopes[last].breaks.contains(label) {
+        p.line("break")
+        return
+    }
+    if p.scopes[last].again is .Some(again) {
+        if again == label {
+            p.line("continue")
+            return
+        }
+    }
+    if !p.scopes[last].leaves.contains(label) { p.scopes[last].leaves.push(label) }
+    let number = p.scopes[last].number
+    p.line("go$number = $label")
+    p.line("break")
+}

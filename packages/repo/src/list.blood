@@ -1,0 +1,260 @@
+/// The files of a folder.
+namespace repo
+
+/// How many files of a folder outside Git are listed. Nothing says there which are of no
+/// interest, and it may be a whole disk.
+pub const FOLDER_LIMIT: u64 = 20_000
+
+/// Some files and folders, sorted.
+@derive(Eq)
+pub struct Paths {
+    pub files: Vec<str> = []
+    pub folders: Vec<str> = []
+}
+
+pub fn Paths.sort(mut p: Paths) {
+    p.files.sort_unstable()
+    p.folders.sort_unstable()
+}
+
+/// What there is on disk, by path.
+@derive(Eq)
+pub struct Listing {
+    pub files: Vec<str> = []
+    /// At least those folders that hold none of the files, which don't tell of them.
+    pub folders: Vec<str> = []
+    /// What Git ignores, with a folder of which it ignores everything standing for all in it.
+    pub ignored: Paths = Paths {}
+}
+
+/// Every file and folder on disk, sorted: tracked and untracked ones, and apart from them ignored
+/// ones, in a Git repository, or all in another folder, up to [[FOLDER_LIMIT]] of each.
+pub fn list(root: str, git: bool) -> Listing needs { Machine } fails { Fault } {
+    if !git { return folder(root)? }
+    let (files, gone) = files_and_gone(root)?
+    let folders = untracked_folders(root)?
+    let emptied = emptied_folders(root, gone)
+    folders.append_move(emptied)
+    folders.sort_unstable()
+    folders.dedup()
+    folders.truncate(FOLDER_LIMIT)
+    let ignored = ignored_paths(root)?
+    Listing { files, folders, ignored }
+}
+
+/// Only the files of [[list]], for the initial explorer. Like the root
+/// probe, retry with the full login environment if the quick read fails.
+pub fn files(root: str, git: bool) -> Vec<str> needs { Machine } fails { Fault } {
+    if !git { return folder(root)?.files }
+    if Shell.provisional() {
+        let vars = Shell.own()
+        let early = provide { Shell.Fixed(move vars) } { try files_and_gone(root) }
+        if move early is .Ok((paths, _)) { return paths }
+    }
+    let (files, _) = files_and_gone(root)?
+    files
+}
+
+/// The files on disk, and those that Git tracks but are no longer there.
+priv fn files_and_gone(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Process, Shell } fails { Fault } {
+    let out = lossy(output(root, ["ls-files", "-t", "-z", "--cached", "--others", "--deleted", "--exclude-standard"])?)
+    tagged_files(out)?
+}
+
+// Status tags occupy exactly two bytes with the space. Everything after
+// them belongs to the path, including any leading spaces and newlines.
+// A removed path is also listed as cached, a conflict once per stage.
+priv fn tagged_files(out: str) -> (Vec<str>, Vec<str>) fails { Fault } {
+    let all: Vec<str> = []
+    let gone: Vec<str> = []
+    for line in out.split_views("\0") {
+        if line.len == 0 { continue }
+        if line.len <= 2 || line.byte(1) != ' ' { fail Fault.new("Git returned an incomplete file listing.") }
+        match line.byte(0) {
+            'R' => gone.push(line[2..].clone())
+            'H' | 'M' | 'S' | '?' => all.push(line[2..].clone())
+            _ => fail Fault.new("Git returned an unknown file status.")
+        }
+    }
+    distinct_paths(mut all)
+    distinct_paths(mut gone)
+    if gone.is_empty() { return (all, gone) }
+    let next: u64 = 0
+    all.retain { path =>
+        while next < gone.len() && gone[next] < path { next += 1 }
+        next == gone.len() || gone[next] != path
+    }
+    (all, gone)
+}
+
+// Git gives each kind in order, so there is mostly nothing to do.
+priv fn distinct_paths(mut paths: Vec<str>) {
+    if !in_order(paths) {
+        paths.sort_unstable()
+        paths.dedup()
+    }
+}
+
+/// Whether each of `paths` comes after the one before it.
+priv fn in_order(paths: Vec<str>) -> bool {
+    for i in 1..paths.len() { if !(paths[i - 1] < paths[i]) { return false } }
+    true
+}
+
+/// The folders on disk that held the files in `gone`. Git takes them for tracked until that is
+/// staged, so it doesn't list them even when nothing is left in them.
+priv fn emptied_folders(root: str, gone: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let found: std.Set<str> = std.Set.new()
+    let missing: std.Set<str> = std.Set.new()
+    for path in gone {
+        // From the outside in, as nothing in a link to a folder is part of the repository.
+        let at: u64 = 0
+        while at < path.len {
+            let end = std.bytes.find_byte(path, at, path.len, '/')
+            if end == path.len { break }
+            let folder = path[..end].clone()
+            if found.contains_str(folder) { at = end + 1; continue }
+            if missing.contains_str(folder) { break }
+            let is_dir = match (try std.sys.Fs.stat(std.path.join(root, folder))) {
+                .Ok(stat) => stat.kind is .Dir
+                .Err(_) => false
+            }
+            if !is_dir {
+                let _ = missing.insert_str_view(folder)
+                break
+            }
+            let _ = found.insert_str_view(folder)
+            at = end + 1
+        }
+    }
+    found.items()
+}
+
+/// The folders that hold nothing tracked, and are not ignored. Git knows only the outermost ones,
+/// so those inside are looked up here.
+priv fn untracked_folders(root: str) -> Vec<str> needs { Machine } fails { Fault } {
+    let out = lossy(output(root, [
+        "ls-files", "-z", "--others", "--directory", "--exclude-standard",
+    ])?)
+    let level: Vec<str> = Vec.new()
+    for part in std.text.split(out, "\0") {
+        if part.ends_with("/") { level.push(part[..part.len - 1].clone()) }
+    }
+    let found: Vec<str> = Vec.new()
+    while !level.is_empty() && found.len() < FOLDER_LIMIT {
+        // Git lists another repository in this one by itself, and says nothing of what is in it.
+        level.retain { path => !is_there(std.path.join(std.path.join(root, path), ".git")) }
+        let inside: Vec<str> = Vec.new()
+        for folder in level {
+            // It may be gone by now, or closed to us.
+            let entries = try { std.sys.Fs.list(std.path.join(root, folder))? } catch {
+                std.sys.IoError { .. } => continue
+            }
+            for entry in entries {
+                if entry.kind is .Dir { inside.push("$folder/${entry.name}") }
+            }
+        }
+        found.append_move(level)
+        if !inside.is_empty() {
+            let ignored = check_ignored(root, inside)?
+            inside.retain { folder => !ignored.contains_str(folder) }
+        }
+        level = inside
+    }
+    found
+}
+
+/// Those of `paths` that Git ignores.
+priv fn check_ignored(root: str, paths: Vec<str>) -> std.Set<str> needs { std.sys.Process, Shell } fails { Fault } {
+    let ran = run_watched(reading(root, ["check-ignore", "-z", "--stdin"]), .Some(std.text.join(paths, "\0")))?
+    let found: std.Set<str> = std.Set.new()
+    let ignored = lossy(ran.out)
+    for path in ignored.split_views("\0") {
+        if !path.is_empty() { let _ = found.insert_str_view(path) }
+    }
+    found
+}
+
+/// What is in and under `root`, that nearest to it first when there is too much.
+priv fn folder(root: str) -> Listing needs { std.sys.Fs } fails { Fault } {
+    let found: Vec<str> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    let folders: Vec<str> = [""]
+    let next: u64 = 0
+    while next < folders.len() {
+        let folder = folders[next].clone()
+        next += 1
+        let entries = try { std.sys.Fs.list(std.path.join(root, folder))? } catch {
+            e => {
+                // Some of what is further down may be closed to us.
+                if !folder.is_empty() { continue }
+                fail Fault.io(e)
+            }
+        }
+        for entry in entries {
+            let path = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
+            if entry.kind is .Dir {
+                if entry.name != ".git" { folders.push(path) }
+            } else if entry.name != ".DS_Store" {
+                found.push(path)
+            }
+        }
+        if !folder.is_empty() { seen.push(folder) }
+        if found.len() >= FOLDER_LIMIT || seen.len() >= FOLDER_LIMIT { break }
+    }
+    found.truncate(FOLDER_LIMIT)
+    seen.truncate(FOLDER_LIMIT)
+    found.sort_unstable()
+    seen.sort_unstable()
+    Listing { files: found, folders: seen, ignored: Paths {} }
+}
+
+/// Whether what is called `name` is of no interest to anyone.
+priv fn is_noise(name: str) -> bool { name == ".DS_Store" || name == ".git" }
+
+/// What the entry at `path` is called.
+priv fn leaf(path: str) -> view str {
+    let at = std.text.rfind(path, "/") ?? return path[..]
+    path[at + 1..]
+}
+
+/// What Git ignores, but not what is in a folder that is ignored as a whole.
+priv fn ignored_paths(root: str) -> Paths needs { std.sys.Process, Shell } fails { Fault } {
+    let out = lossy(output(root, [
+        "ls-files", "-z", "--others", "--ignored", "--directory", "--exclude-standard",
+    ])?)
+    let paths = std.text.split(out, "\0")
+    paths.retain { p => !p.is_empty() }
+    paths.sort_unstable()
+    let found = Paths {}
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if path.ends_with("/") {
+            // Git also names a folder that merely holds nothing else, with what is in it.
+            if i + 1 < paths.len() && paths[i + 1].starts_with(path) { continue }
+            found.folders.push(path[..path.len - 1].clone())
+        } else if is_noise(leaf(path)) {
+            continue
+        } else {
+            found.files.push(path.clone())
+        }
+    }
+    found.files.truncate(FOLDER_LIMIT)
+    found.folders.truncate(FOLDER_LIMIT)
+    found.sort()
+    found
+}
+
+/// Lists the direct children only, when the user expands an ignored folder.
+pub fn look_in(root: str, folder: str) -> Paths needs { std.sys.Fs } fails { Fault } {
+    let found = Paths {}
+    check_entry(root, "$folder/_")?
+    let entries = io(try std.sys.Fs.list(std.path.join(root, folder)))?
+    for entry in entries {
+        if is_noise(entry.name) { continue }
+        let path = std.path.join(folder, entry.name)
+        if entry.kind is .Dir { found.folders.push(path) } else { found.files.push(path) }
+    }
+    found.sort()
+    found
+}

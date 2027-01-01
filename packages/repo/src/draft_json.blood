@@ -1,0 +1,95 @@
+/// Reuse the quoted disk string when an edit leaves large stretches of it intact.
+namespace repo
+
+// Keep at most one quoted string, and skip small drafts that cost little
+// to encode. Bound both raw inputs and the size of the retained copy.
+priv const BLOCK: u64 = 16384
+priv const MAX_QUOTED: u64 = 8 * 1024 * 1024
+
+fn large_window(k: Kept) -> bool {
+    k.drafts.len() == 1 && k.aside.is_empty() && big_pair(k.drafts[0])
+        && k.drafts[0].text.len <= MAX_QUOTED && k.drafts[0].disk.len <= MAX_QUOTED
+}
+
+/// Count only complete equal blocks. The unmatched middle will be quoted
+/// afresh. Stop at UTF-8 boundaries, even across a block split.
+priv fn matching_ends(old: str, next: str) -> (u64, u64) {
+    let a: [u8] = old
+    let b: [u8] = next
+    let limit = std.num.min(a.len, b.len)
+    let (left, right) = (0u64, 0u64)
+    while left + BLOCK <= limit && std.bytes.eq(a[left..left + BLOCK], b[left..left + BLOCK]) { left += BLOCK }
+    while left + right + BLOCK <= limit && std.bytes.eq(a[a.len - right - BLOCK..a.len - right], b[b.len - right - BLOCK..b.len - right]) { right += BLOCK }
+    left = old.floor_char_boundary(left)
+    while right > 0 && !old.is_char_boundary(old.len - right) { right -= 1 }
+    (left, right)
+}
+
+/// The caller has verified that quoted is the canonical JSON string for
+/// exactly the same bytes as old. Count escapes only on the shorter end.
+priv fn write_changed(file: std.sys.AtomicFile, old: str, quoted: str, next: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (left, right) = matching_ends(old, next)
+    if left + right == 0 { file.write_all(std.json.encode(next))?; return }
+    let bytes: [u8] = old
+    let skipped = std.json.bytes_encoded_len(bytes[left..old.len - right]) - 2
+    let prefix = if left <= right {
+        std.json.bytes_encoded_len(bytes[..left]) - 1
+    } else {
+        quoted.len - skipped - (std.json.bytes_encoded_len(bytes[old.len - right..]) - 1)
+    }
+    let changed = std.json.encode(next[left..next.len - right])
+    let from: [u8] = quoted
+    let different: [u8] = changed
+    file.write_all(from[..prefix])?
+    file.write_all(different[1..different.len - 1])?
+    file.write_all(from[prefix + skipped..])?
+}
+
+/// Stream one draft from a single quoted copy. The encoded copy lives
+/// only until this draft is complete unless the journal kept it for reuse.
+priv fn write_pair(file: std.sys.AtomicFile, d: KeptDraft, quoted: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file.write_all("{\"path\":")?
+    file.write_all(std.json.encode(d.path))?
+    file.write_all(",\"disk\":")?
+    file.write_all(quoted)?
+    file.write_all(",\"text\":")?
+    write_changed(file, d.disk, quoted, d.text)?
+    file.write_all("}")?
+}
+
+/// Keep the generated serializer in charge of all window fields. Check
+/// both shapes before writing any bytes and fall back if either changes.
+priv fn write_pieces(file: std.sys.AtomicFile, mut k: Kept, quoted: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let drafts = std.mem.take(mut k.drafts)
+    let shell = std.json.encode(k)
+    k.drafts = drafts
+    let tail = "],\"aside\":[]}"
+    if !shell.ends_with(",\"drafts\":[$tail") || std.json.encode(KeptDraft {}) != "{\"path\":\"\",\"disk\":\"\",\"text\":\"\"}" {
+        file.write_all(std.json.encode(k))?
+        return
+    }
+    file.write_all(shell[..shell.len - tail.len])?
+    for i in 0..k.drafts.len() {
+        let d = k.drafts[i]
+        if i != 0 { file.write_all(",")? }
+        if k.drafts.len() == 1 && !quoted.is_empty() { write_pair(file, d, quoted)? }
+        else if big_pair(d) { write_pair(file, d, std.json.encode(d.disk))? }
+        else { file.write_all(std.json.encode(d))? }
+    }
+    file.write_all(tail)?
+}
+
+fn any_large_pair(k: Kept) -> bool {
+    k.aside.is_empty() && k.drafts.any({ d => big_pair(d) })
+}
+
+priv fn big_pair(d: KeptDraft) -> bool { d.text.len >= 32 * BLOCK && d.disk.len >= 32 * BLOCK }
+
+fn reuse_disk(path: str, mut k: Kept, quoted: str) needs { std.sys.Fs } fails { Fault } {
+    let file = io(try std.sys.AtomicFile.create(path, 0o600))?
+    if (try write_pieces(file, mut k, quoted)) is .Err(e) {
+        file.abort()
+        fail Fault.io(e)
+    }
+    io(try file.commit_with(.Some(.Stable)))?
+}

@@ -1,0 +1,328 @@
+/// Keeps windows on disk from one run to the next.
+///
+/// Every run of the app keeps its windows in a folder of its own, which it holds locked. A folder
+/// that nobody holds is of a run that ended, and the next one takes its windows over.
+namespace repo
+
+/// How long after something happened the window is kept as it is then, in nanoseconds.
+pub const KEEP_AFTER_NS: u64 = 700_000_000
+
+/// A window of a run that ended.
+@derive(Eq)
+pub struct Ended {
+    pub kept: Kept
+    priv file: str
+}
+
+/// The folder of this run, and the lock on it. Files are written by [[write_kept]], which has to run
+/// with `jobs` on another thread, one after the other.
+pub linear struct Keeper {
+    pub jobs: std.sync.Channel<KeepJob>
+    priv dir: str
+    priv lock: std.os.Fd
+    priv waiting: std.sync.Shared<std.sync.Mutex<WakeBatches>>
+}
+
+/// Timer snapshots waiting for the writer, one per window, and the batch that the next one joins.
+priv struct WakeBatches {
+    current: Option<std.sync.Shared<std.sync.Mutex<Vec<(str, Kept)>>>> = .None
+}
+
+pub linear enum KeepJob {
+    Write { file: str, kept: Kept }
+    Wait { file: str, kept: Kept, done: std.sync.Sink<bool> }
+    Together { dir: str, changes: Vec<MovedWindow> }
+    /// A batch of timer snapshots that are ready to be written, after the producer has put them in.
+    Batch { batch: std.sync.Shared<std.sync.Mutex<Vec<(str, Kept)>>> }
+}
+
+/// Starts keeping windows in the folder `state`, and returns those of runs that ended, the one used
+/// last at the end. If it fails, windows are not kept, and quitting has to ask about unsaved text.
+pub fn Keeper.begin(state: str) -> (Keeper, Vec<Ended>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let all = "$state/windows"
+    private_store(all, "windows")?
+    // One at a time, so that nobody takes a folder for abandoned that is being made.
+    let turn = lock_file(all)?
+    defer std.sys.Fs.close_quiet(move turn)
+    io(try std.sys.Fs.lock(turn, .Exclusive))?
+    let others = io(try std.sys.Fs.list(all))?
+    let dir = new_run_dir(all)?
+    let lock = lock_file(dir)?
+    if (try std.sys.Fs.lock(lock, .Exclusive)) is .Err(e) {
+        std.sys.Fs.close_quiet(move lock)
+        fail Fault.io(e)
+    }
+    let found: Vec<Ended> = []
+    for entry in others {
+        if entry.kind is .Dir { take_over("$all/${entry.name}", dir, mut found) }
+    }
+    found.sort_by { a, b => a.kept.used.cmp(b.kept.used) }
+    let waiting = std.sync.Shared.new_mutex<WakeBatches>(WakeBatches {})
+    (Keeper { jobs: std.sync.Channel.unbounded(), dir, lock, waiting }, found)
+}
+
+priv fn lock_file(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
+    io(try std.sys.Fs.open("$dir/lock", .ReadWriteCreate))?
+}
+
+priv fn new_run_dir(all: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let base = "${now_ms()}-${std.sys.Process.pid()}"
+    for i in 0..64 {
+        let dir = if i == 0 { "$all/$base" } else { "$all/$base-$i" }
+        match (try std.sys.Fs.create_dir_mode(dir, 0o700)) {
+            .Ok(_) => return dir
+            .Err(e) => if !(e.kind is .Exists) { fail Fault.io(e) }
+        }
+    }
+    fail Fault.new("Cannot make a folder for the windows")
+}
+
+priv fn read_kept(file: str) -> Option<Kept> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    let kept = std.json.decode<Kept>(text) ?? return .None
+    .Some(kept)
+}
+
+/// Moves the windows in `dir` into `into` for `found`, unless a run that goes on holds it.
+priv fn take_over(dir: str, into: str, mut found: Vec<Ended>) needs { std.sys.Fs } {
+    let .Ok(lock) = (try lock_file(dir)) else { return }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { return }
+    if (std.sys.Fs.exists("$dir/$TRANSFER") ?? true) && !finish_move(dir) { return }
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
+    let leftover = false
+    for entry in entries {
+        if entry.name == "lock" { continue }
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { leftover = true; continue }
+        let file = "$dir/${entry.name}"
+        // Perhaps unreadable or of a later version: that one may still want it.
+        let .Some(kept) = read_kept(file) else {
+            leftover = true
+            continue
+        }
+        let moved = "$into/taken-${found.len()}.json"
+        if (try std.sys.Fs.rename(file, moved)) is .Err(_) {
+            leftover = true
+            continue
+        }
+        found.push(Ended { kept, file: moved })
+    }
+    if !leftover { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+/// Makes `found` the window `key` of this run.
+pub fn Keeper.claim(k: Keeper, move found: Ended, key: str) -> Kept needs { std.sys.Fs } {
+    let Ended { kept, file } = move found
+    // If it can't be moved, the window is written anew, and comes back twice next time.
+    let _ = try std.sys.Fs.rename(file, k.file(key))
+    kept
+}
+
+fn Keeper.file(k: Keeper, key: str) -> str { "${k.dir}/$key.json" }
+
+/// Whether it can be brought back: there is unsaved text, or its folder or files are there.
+pub fn Ended.is_useful(f: Ended) -> bool needs { std.sys.Fs } {
+    f.kept.useful()
+}
+
+priv fn Kept.useful(k: Kept) -> bool needs { std.sys.Fs } {
+    if !k.drafts.is_empty() || k.note is .Some(_) || !k.message.is_empty() { return true }
+    if !k.root.is_empty() && is_there(k.root) { return true }
+    if surviving_tab(k.root, k.tabs) { return true }
+    if k.beside is .Some(side) && surviving_tab(k.root, side.tabs) { return true }
+    for other in k.aside { if other.useful() { return true } }
+    false
+}
+
+priv fn surviving_tab(root: str, tabs: [KeptTab]) -> bool needs { std.sys.Fs } {
+    for t in tabs {
+        if t.path.is_empty() { continue }
+        if t.path.starts_with("/") || root.is_empty() {
+            if is_there(t.path) { return true }
+        } else if is_there(std.path.join(root, t.path)) { return true }
+    }
+    false
+}
+
+pub fn Ended.forget(move f: Ended) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(f.file) }
+
+/// Puts the small windows after the ones that they belong to. Without that one, they are no longer
+/// small.
+pub fn sort_ended(mut found: Vec<Ended>) {
+    // A crash can leave snapshots from opposite sides of a worktree
+    // change. An id alone cannot associate relative paths across roots.
+    let full: Vec<(u64, str)> = []
+    for f in found {
+        if !f.kept.is_small() && f.kept.id != 0 { full.push((f.kept.id, f.kept.root.clone())) }
+    }
+    for f in mut found {
+        if f.kept.owner is .Some(id) && !full.any({ p => p.0 == id && p.1 == f.kept.root }) {
+            f.kept.owner = .None
+        }
+    }
+    found.sort_by { a, b => rank(a).cmp(rank(b)) }
+}
+
+priv fn rank(f: Ended) -> u8 { if f.kept.is_small() { 1 } else { 0 } }
+
+/// Writes and removes files until [[Keeper.end]], one thing after the other.
+/// An acknowledgement belongs to one window and one request. A failed
+/// background write never answers a later, successful save on quit.
+pub fn write_kept(jobs: std.sync.Channel<KeepJob>) needs { std.sys.Fs } {
+    let journal = Journal {}
+    loop {
+        match move (try jobs.recv()) {
+            .Ok(.Write { file, kept }) => { let _ = Journal.put(mut journal, move file, move kept, false) }
+            .Ok(.Wait { file, kept, done }) => {
+                let saved = Journal.put(mut journal, move file, move kept, true)
+                let _ = done.send(saved)
+                std.sync.Sink.release(move done)
+            }
+            .Ok(.Together { dir, changes }) => { let _ = Journal.together(mut journal, move dir, move changes) }
+            .Ok(.Batch { batch }) => {
+                let items = batch.with_mutex { mut items => std.mem.take(mut items) }
+                std.sync.Shared.release_mutex(move batch)
+                for (file, kept) in move items { let _ = Journal.put(mut journal, move file, move kept, false) }
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = Journal.flush(mut journal)
+}
+
+priv fn KeepJob.refuse(move job: KeepJob) {
+    match move job {
+        .Wait { done, .. } => std.sync.Sink.release(move done)
+        .Write { .. } | .Together { .. } => {}
+        .Batch { batch } => std.sync.Shared.release_mutex(move batch)
+    }
+}
+
+priv fn Keeper.give(k: Keeper, move job: KeepJob) -> bool {
+    match move k.jobs.try_send(move job) {
+        .Ok(_) => true
+        .Err(.Full { item }) => {
+            item.refuse()
+            false
+        }
+        .Err(.Closed { item }) => {
+            item.refuse()
+            false
+        }
+    }
+}
+
+/// A timer can replace an older timer for this window only until the
+/// writer takes the batch or a move, explicit save or close seals it.
+priv fn WakeBatches.replace(mut b: WakeBatches, move next: Option<std.sync.Shared<std.sync.Mutex<Vec<(str, Kept)>>>>) {
+    if move std.mem.replace(mut b.current, move next) is .Some(old) {
+        std.sync.Shared.release_mutex(move old)
+    }
+}
+
+priv fn Keeper.write_soon(k: Keeper, move path: str, move value: Kept) -> bool {
+    let incoming: Option<(str, Kept)> = .Some((path, value))
+    k.waiting.with_mutex { mut batches =>
+        if batches.current is .Some(held) {
+            let joined = held.with_mutex { mut items =>
+                if items.is_empty() { return false }
+                let .Some((window, snapshot)) = std.mem.take(mut incoming) else { return false }
+                if items.find_index({ old => old.0 == window }) is .Some(i) {
+                    items[i] = (window, snapshot)
+                } else { items.push((window, snapshot)) }
+                true
+            }
+            if joined { return true }
+        }
+        let .Some(item) = std.mem.take(mut incoming) else { return false }
+        let items: Vec<(str, Kept)> = [item]
+        let batch = std.sync.Shared.new_mutex<Vec<(str, Kept)>>(move items)
+        if k.give(.Batch { batch: batch.share() }) {
+            batches.replace(.Some(batch))
+            true
+        } else {
+            std.sync.Shared.release_mutex(move batch)
+            false
+        }
+    }
+}
+
+/// A synchronous write or multi-window move must stay in order.
+priv fn Keeper.after_batch(k: Keeper, move job: KeepJob) -> bool {
+    let next: Option<KeepJob> = .Some(move job)
+    let given = k.waiting.with_mutex { mut batches =>
+        batches.replace(.None)
+        let .Some(job) = move std.mem.take(mut next) else { return false }
+        k.give(move job)
+    }
+    if move next is .Some(left) { left.refuse() }
+    given
+}
+
+/// Queues a cross-window action before either window's next ordinary save.
+pub fn Keeper.together(k: Keeper, move changes: Vec<MovedWindow>) -> bool {
+    k.after_batch(.Together { dir: k.dir.clone(), changes: move changes })
+}
+
+priv fn Keeper.write_now(k: Keeper, move file: str, move kept: Kept) -> bool {
+    let answer: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let given = k.after_batch(.Wait { file, kept: move kept, done: answer.sink() })
+    let fine = given && (answer.recv() ?? false)
+    std.sync.Channel.release(move answer)
+    fine
+}
+
+/// Ends [[write_kept]] once it has done what it was given.
+pub fn Keeper.end(k: Keeper) {
+    k.waiting.with_mutex { mut batches =>
+        batches.replace(.None)
+        k.jobs.close()
+    }
+}
+
+pub fn Keeper.release(move k: Keeper) needs { std.sys.Fs } {
+    let Keeper { jobs, dir: _, lock, waiting } = move k
+    jobs.close_drain() { move job => job.refuse() }
+    std.sys.Fs.close_quiet(move lock)
+    std.sync.Shared.release_mutex_with(move waiting) { move batches =>
+        let WakeBatches { current } = move batches
+        if move current is .Some(batch) { std.sync.Shared.release_mutex(move batch) }
+    }
+}
+
+/// What a window knows of how it is kept. It is part of its state.
+@derive(Eq)
+pub struct Keeping {
+    /// What the window is called in this run.
+    pub key: str
+    /// When the window was used last, in milliseconds since 1970.
+    pub used: u64 = 0
+    pub frame: Option<Frame> = .None
+    /// When it is to be looked at again, on the clock that measures time.
+    priv due: Option<u64> = .None
+    priv closed: bool = false
+}
+
+pub fn Keeping.new(key: str) -> Keeping { Keeping { key: key.clone() } }
+
+/// Has the window kept as it is a little after `now`.
+pub fn Keeping.soon(mut w: Keeping, now: u64) { if w.due is .None { w.due = .Some(now + KEEP_AFTER_NS) } }
+
+/// When to call [[Keeping.keep]], if at all.
+pub fn Keeping.due(w: Keeping) -> Option<u64> { w.due }
+
+/// Keeps the window as it is now. Says whether that is certain, if `wait`ed for. When it isn't, it is
+/// tried again when something else happens.
+pub fn Keeping.keep(mut w: Keeping, k: Keeper, move kept: Kept, wait: bool) -> bool {
+    w.due = .None
+    if w.closed { return false }
+    let file = k.file(w.key)
+    if wait { k.write_now(move file, move kept) } else { k.write_soon(move file, move kept) }
+}
+
+/// Forgets the window, which the user closed. The app may end with its last window, so this waits.
+pub fn Keeping.no_more(mut w: Keeping, k: Keeper) {
+    w.closed = true
+    w.due = .None
+    let _ = k.write_now(k.file(w.key), Kept {})
+}

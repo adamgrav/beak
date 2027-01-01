@@ -1,0 +1,113 @@
+namespace widgets.tests
+
+test "inserting into a compressed prefix reparents rows without losing path identity" {
+    let t = widgets.Tree.from_entries(["a/b/c/one.rs", "a/b/c/two.rs", "root.rs"], [])
+    assert t.reveal("a/b/c/two.rs")
+    t.select("a/b/c")
+    assert t.used() == .Some("a/b/c")
+    t.insert("a/b", "a/b/temp")
+    assert t.row(0).id == "a/b" && t.row(0).name == "a/b" && !t.row(0).used
+    assert t.row(1).id == "a/b/c" && t.row(1).name == "c" && t.row(1).used
+    assert t.row(1).depth == 1 && t.row(1).folder && t.row(1).open
+    assert t.row(2).id == "a/b/c/one.rs" && t.row(2).depth == 2
+    assert t.row(3).id == "a/b/c/two.rs" && t.row(3).depth == 2
+    assert t.row(4).id == "a/b/temp" && t.row(4).name.is_empty() && t.row(4).depth == 1
+    assert t.row(5).id == "root.rs" && t.row(5).depth == 0
+    assert t.used() == .Some("a/b/c") && t.used_row() == .Some(1)
+    assert t.row_of("a/b") == .Some(0) && t.row_of("a/b/c") == .Some(1)
+    assert t.row_of("a/b/c/two.rs") == .Some(3) && t.row_of("a/b/temp") == .Some(4)
+    assert t.is_open("a/b") && t.is_open("a/b/c")
+    t.select("root.rs")
+    t.insert("a/b/c", "a/b/c/new")
+    assert t.used() == .Some("root.rs") && t.used_row() == .Some(6)
+    assert t.row_of("root.rs") == .Some(6)
+    assert t.row_of("a/b/c/new") == .Some(4) && t.row(4).depth == 2
+    assert t.row_of("a/b/temp") == .Some(5) && t.row(5).depth == 1
+    assert t.is_open("a/b/c")
+}
+
+test "split compressed rows expose root-relative components" {
+    let t = widgets.Tree.from_entries(["a/b/c/one.rs", "a/b/c/two.rs", "root.rs"], [])
+    assert t.reveal("a/b/c/one.rs")
+    t.insert("a", "a/new")
+    assert t.len() == 6
+    let r = t.row(1)
+    assert r.id == "a/b/c" && r.name == "b/c" && r.depth == 1
+    assert r.folder && r.open && !r.used
+    assert r.part(0) == .Some("a/b")
+    assert r.part(1) == .Some("a/b/c")
+    assert r.part(2) is .None
+    assert t.part_path(1, 0) == .Some("a/b")
+    assert t.part_path(1, 1) == .Some("a/b/c")
+    assert t.part_path(1, 2) is .None
+    assert t.part_path(99, 0) is .None
+    assert t.path_at(1, .Part { at: 0 }) == .Some("a/b")
+    assert t.path_at(1, .Part { at: 1 }) == .Some("a/b/c")
+    assert t.path_at(1, .None) == .Some("a/b/c")
+    assert t.path_at(1, .Act { at: 0 }) is .None
+    assert t.folder_at(1, .Part { at: 0 }) == .Some("a/b")
+    assert t.folder_at(1, .Part { at: 1 }) == .Some("a/b/c")
+    assert t.folder_at(4, .None) == .Some("a")
+    assert t.folder_at(5, .None) == .Some("")
+    assert t.row_of("a") == .Some(0) && t.row_of("a/b") == .Some(1)
+    assert t.row_of("a/b/c") == .Some(1) && t.row_of("a/b/c/one.rs") == .Some(2)
+    assert t.used() == .Some("a/b/c/one.rs") && t.row(2).used
+    assert t.is_folder("a/b") && t.is_folder("a/b/c") && !t.is_folder("a/new")
+
+    let u = widgets.Tree.from_entries(["é/日本/文.txt", "z.txt"], [])
+    let top = u.row(0)
+    assert top.id == "é/日本" && top.name == "é/日本"
+    assert top.part(0) == .Some("é")
+    assert top.part(1) == .Some("é/日本")
+    assert top.part(2) is .None
+    assert u.reveal("é/日本/文.txt")
+    assert u.part_path(0, 0) == .Some("é") && u.part_path(0, 1) == .Some("é/日本")
+}
+
+test "keyboard navigation follows a restored path after reloading" {
+    let old = widgets.Tree.new(["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11"])
+    old.scroll.fit(200.0, 60.0, 200.0, 12.0 * widgets.ROW_H)
+    old.focused = true
+    assert old.reveal("n8")
+    assert old.scroll.y == 156.0
+    let reloaded = widgets.Tree.new(["a", "n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11"])
+    reloaded.keep(old)
+    reloaded.scroll.fit(200.0, 60.0, 200.0, 13.0 * widgets.ROW_H)
+    assert reloaded.focused
+    assert reloaded.used() == .Some("n8")
+    assert reloaded.row_of("n8") == .Some(9)
+    assert reloaded.scroll.y == 156.0
+    // Up and Down continue from the path, not the old row, and scroll the moved row into sight.
+    assert reloaded.key(.Up) == .Chosen && reloaded.used() == .Some("n7")
+    assert reloaded.used_row() == .Some(8)
+    assert reloaded.key(.Down) == .Chosen && reloaded.used() == .Some("n8")
+    assert reloaded.used_row() == .Some(9)
+    assert reloaded.scroll.y == 180.0
+    assert reloaded.key(.End) == .Chosen && reloaded.used() == .Some("n11")
+    assert reloaded.used_row() == .Some(12)
+    assert reloaded.scroll.y == 252.0
+    assert reloaded.key(.Home) == .Chosen && reloaded.used() == .Some("a")
+    assert reloaded.scroll.y == 0.0
+}
+
+test "reveal after reload reopens split folders and scrolls the row into sight" {
+    let old = widgets.Tree.from_entries(["x/a/b/one.rs", "x/a/b/two.rs", "z.rs"], [])
+    old.scroll.fit(200.0, 48.0, 200.0, 2.0 * widgets.ROW_H)
+    assert old.reveal("x/a/b/two.rs")
+    assert old.used() == .Some("x/a/b/two.rs") && old.scroll.y == 24.0
+    let reloaded = widgets.Tree.from_entries(["x/a/b/one.rs", "x/a/b/two.rs", "x/a/c/three.rs", "z.rs"], [])
+    reloaded.keep(old)
+    reloaded.scroll.fit(200.0, 48.0, 200.0, 6.0 * widgets.ROW_H)
+    assert reloaded.is_open("x/a") && reloaded.is_open("x/a/b") && !reloaded.is_open("x/a/c")
+    assert reloaded.used() == .Some("x/a/b/two.rs")
+    assert reloaded.row_of("x/a/b/two.rs") == .Some(3)
+    assert reloaded.scroll.y == 24.0
+    assert reloaded.reveal("x/a/b/two.rs")
+    assert reloaded.used() == .Some("x/a/b/two.rs")
+    assert reloaded.row_of("x/a/b/two.rs") == .Some(3)
+    assert reloaded.scroll.y == 48.0
+    assert reloaded.reveal("x/a/c/three.rs")
+    assert reloaded.is_open("x/a/c") && reloaded.used() == .Some("x/a/c/three.rs")
+    assert reloaded.row_of("x/a/c/three.rs") == .Some(5)
+    assert reloaded.scroll.y == 96.0
+}

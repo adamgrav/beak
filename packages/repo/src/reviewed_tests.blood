@@ -1,0 +1,91 @@
+namespace repo
+
+priv fn review_sample(path: str, old: str, new: str) -> Change {
+    change(path.clone(), .None, .Modified, old, std.bytes.of_str(new))
+}
+
+test "marks follow the change and skip unread" {
+    let a = review_sample("a", "one\n", "two\n")
+    let staged = Change { staged: true, locked: .Some("it is staged"), ..a.clone() }
+    let changed_content = review_sample("a", "one\n", "three\n")
+    let changed_before = review_sample("a", "zero\n", "two\n")
+    let moved = review_sample("b", "one\n", "two\n")
+    let unread = Change { unread: .Some("it can’t be read"), ..a.clone() }
+    let unknown = Change { print: 0, ..a.clone() }
+    let marks = Reviewed {}
+    assert !marks.has(a)
+    assert marks.count([a.clone(), staged.clone()]) == 0
+    assert marks.mark(a, true, 100)
+    assert marks.has(a) && marks.has(staged)
+    assert !marks.has(changed_content) && !marks.has(changed_before) && !marks.has(moved)
+    assert !marks.has(unread) && !marks.has(unknown)
+    assert !marks.mark(unread, true, 101)
+    assert marks.count([a.clone(), staged.clone(), changed_content.clone(), unread.clone()]) == 2
+    assert marks.mark(a, false, 102)
+    assert !marks.has(a) && !marks.has(staged)
+}
+
+test "evicts the oldest mark first, sorted on ties" {
+    let marks = Reviewed {}
+    for i in 1u64..5002 {
+        marks.set(i, true, i)
+    }
+    assert marks.marks.len() == 5000
+    assert !marks.marks.contains(1)
+    assert marks.marks.contains(2) && marks.marks.contains(5001)
+
+    let tied = Reviewed {}
+    for i in 1u64..5001 {
+        tied.set(i, true, 10)
+    }
+    tied.set(5001, true, 10)
+    assert tied.marks.len() == 5000
+    assert !tied.marks.contains(1)
+    assert tied.marks.contains(5001)
+
+    let one = Reviewed {}
+    one.set(7, true, 10)
+    one.set(7, true, 20)
+    assert one.marks.get_cloned(7) == .Some(20)
+    one.set(7, false, 30)
+    assert !one.marks.contains(7)
+}
+
+test "keeps reviewed marks atomically with exact ids" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let state = temp_folder("reviewed")?
+        defer remove_folder(state)
+        let file = reviewed_file(state, "/a/b")
+        assert file == "$state/reviewed/363e289cb38ee0cc.json"
+        assert read_reviewed(file)?.marks.is_empty()
+        let marks = Reviewed {}
+        marks.set(1, true, 10)
+        marks.set(9_007_199_254_740_993u64, true, 20)
+        marks.set(0xffff_ffff_ffff_ffffu64, true, 0xffff_ffff_ffff_ffffu64)
+        write_reviewed(file, marks)?
+        assert text_at(file)? == "{\"1\":10,\"9007199254740993\":20,\"18446744073709551615\":18446744073709551615}"
+        assert sorted_marks(read_reviewed(file)?.marks) == sorted_marks(marks.marks)
+        assert mode_of(std.path.parent(file) ?? fail Fault.new("missing parent"))? == 0o700
+        let root = "/a/b"
+        let loaded = Reviewed {}
+        loaded.read(state, root)
+        assert sorted_marks(loaded.marks) == sorted_marks(marks.marks)
+        loaded.set(2, true, 30)
+        loaded.save(state, root)?
+        let again = Reviewed {}
+        again.read(state, root)
+        assert again.marks.contains(2)
+        put(file, "[{]")?
+        let kept = Reviewed {}
+        kept.set(7, true, 70)
+        kept.read(state, root)
+        assert kept.marks.contains(7) && !kept.marks.contains(1)
+        assert why(try read_reviewed(file)) != ""
+        write_reviewed(file, Reviewed {})?
+        write_reviewed(file, Reviewed {})?
+        assert !is_there(file)
+        kept.read(state, root)
+        assert kept.marks.is_empty()
+    }
+}

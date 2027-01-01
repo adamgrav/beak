@@ -1,0 +1,240 @@
+/// What the languages of all diagrams share: labels, statements, and a cursor over one line.
+namespace diagrams
+
+/// A label's markup as plain text: `<br>` and `\n` break lines, entities are letters.
+fn clean(s: str) -> str { cleaned(s, false) }
+
+/// [[clean]] for text that may be in quotes, inside which `\"` is a quote.
+fn clean_quoted(s: str) -> str {
+    let t = trim(s)
+    match within(t, "\"", "\"") {
+        .Some(inner) => cleaned(inner, true)
+        .None => cleaned(t, false)
+    }
+}
+
+priv fn cleaned(text: str, in_quotes: bool) -> str {
+    let s = trim(text)
+    // Backticks around all of it make a Markdown string; those inside it mark code.
+    if within(s, "`", "`") is .Some(inner) { if !inner.contains("`") { s = inner } }
+    let b: [u8] = s
+    let at = next_mark(b, 0)
+    if at == b.len { return trim(s).to_owned() }
+    let out = ""
+    let (from, line_start): (u64, u64) = (0, 0)
+    let ended = false
+    while true {
+        if at > from {
+            let seg = s[from..at]
+            if out.len() == line_start { out.push(trim_start(seg)) } else { out.push(seg) }
+            ended = false
+        }
+        if at == b.len { break }
+        let (len, put) = mark_at(s, at, in_quotes)
+        if put == "\n" {
+            let end = line_start + trim_end(out[line_start..out.len()]).len()
+            out = out[0..end].clone()
+            out.push("\n")
+            line_start = out.len()
+            ended = true
+        } else {
+            out.push(put)
+            ended = false
+        }
+        from = at + len
+        at = next_mark(b, from)
+    }
+    let end = if ended { out.len() - 1 } else { line_start + trim_end(out[line_start..out.len()]).len() }
+    out[0..end].clone()
+}
+
+/// Where the next byte is that may begin markup.
+priv fn next_mark(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len {
+        let c = b[i]
+        if c == '<' || c == '#' || c == '&' || c == '\\' || c == '\n' { return i }
+        i += 1
+    }
+    b.len
+}
+
+/// How long the markup at `at` is, and what it stands for.
+priv fn mark_at(s: str, at: u64, in_quotes: bool) -> (u64, view str) {
+    let c = s.byte(at)
+    if c == '\n' { return (1, "\n") }
+    if c == '<' {
+        for br in ["<br>", "<br/>", "<br />"] { if starts_with_any_case(s, at, br) { return (br.len(), "\n") } }
+        return (1, "<")
+    }
+    if c == '\\' {
+        if stands_at(s, at, "\\n") { return (2, "\n") }
+        if in_quotes && stands_at(s, at, "\\\"") { return (2, "\"") }
+        return (1, "\\")
+    }
+    if stands_at(s, at + 1, "quot;") { return (6, "\"") }
+    if stands_at(s, at + 1, "apos;") { return (6, "'") }
+    if c == '#' {
+        if stands_at(s, at, "#59;") { return (4, ";") }
+        if stands_at(s, at, "#35;") { return (4, "#") }
+        return (1, "#")
+    }
+    if stands_at(s, at, "&amp;") { return (5, "&") }
+    if stands_at(s, at, "&lt;") { return (4, "<") }
+    if stands_at(s, at, "&gt;") { return (4, ">") }
+    (1, "&")
+}
+
+/// Whether `what` stands at `at` in `s`.
+fn stands_at(s: str, at: u64, what: str) -> bool {
+    let b: [u8] = s
+    let w: [u8] = what
+    if at + w.len > b.len { return false }
+    for i in 0..w.len { if b[at + i] != w[i] { return false } }
+    true
+}
+
+/// Whether `what`, in small letters, stands at `at` in `s` in any case.
+fn starts_with_any_case(s: str, at: u64, what: str) -> bool {
+    let b: [u8] = s
+    let w: [u8] = what
+    if at + w.len > b.len { return false }
+    for i in 0..w.len { if lower(b[at + i]) != w[i] { return false } }
+    true
+}
+
+/// An ASCII letter as a small one.
+fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether the character at `at` is a letter or digit of any script.
+fn alnum_at(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if b < 128 { return is_digit(b) || is_letter(b) }
+    std.text.is_alphanumeric(s.decode_char(at).c)
+}
+
+/// The first word of a statement, up to white space or a colon: `subgraph` in `subgraph one[One]`.
+fn keyword(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len && s.byte(at) != ':' && space_at(s, at) == 0 { at += s.decode_char(at).len }
+    s[0..at]
+}
+
+/// What follows the word `w`, trimmed: `None` when `s` starts with something else.
+fn word(s: str, w: str) -> Option<view str> {
+    if !s.starts_with(w) { return .None }
+    if s.len == w.len || space_at(s, w.len) > 0 { .Some(trim(s[w.len..s.len])) } else { .None }
+}
+
+/// The text of a statement that begins with `title`, unless it says nothing.
+fn title_of(s: str) -> Option<str> {
+    let t = clean_quoted(s[5..s.len])
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// A line split at each `;` that is outside quotes and brackets and ends no entity.
+fn statements(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let (from, depth): (u64, u64) = (0, 0)
+    let (quoted, escaped) = (false, false)
+    for i in 0..b.len {
+        let c = b[i]
+        if escaped {
+            escaped = false
+        } else if quoted {
+            if c == '\\' { escaped = true } else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '[' || c == '(' || c == '{' {
+            depth += 1
+        } else if c == ']' || c == ')' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if c == ';' && depth == 0 && !ends_in_entity(line[from..i]) {
+            if statement(line[from..i]) is .Some(t) { out.push(t.to_owned()) }
+            from = i + 1
+        }
+    }
+    if statement(line[from..b.len]) is .Some(t) { out.push(t.to_owned()) }
+    out
+}
+
+priv fn statement(s: str) -> Option<view str> {
+    let t = trim(s)
+    if t.is_empty() || t.starts_with("%%") { .None } else { .Some(t) }
+}
+
+/// Whether `s` ends in an entity that lacks its semicolon: `&amp`, `#quot`, `#59`. Colours such
+/// as `fill:#333` are none.
+priv fn ends_in_entity(s: str) -> bool {
+    for name in ["&amp", "&lt", "&gt", "&quot", "&apos", "#quot", "#apos"] {
+        if s.len >= name.len() && starts_with_any_case(s, s.len - name.len(), name) { return true }
+    }
+    if is_styling(s) { return false }
+    let b: [u8] = s
+    let n: u64 = 0
+    while n < b.len && is_digit(b[b.len - 1 - n]) { n += 1 }
+    if n < 1 || n > 6 || b.len <= n || b[b.len - 1 - n] != '#' { return false }
+    !((n == 3 || n == 4 || n == 6) && follows_color_name(s[0..b.len - 1 - n]))
+}
+
+/// Whether `s` is a `style`, `classDef` or `linkStyle` statement.
+priv fn is_styling(s: str) -> bool {
+    let t = trim_start(s)
+    for w in ["style", "classdef", "linkstyle"] {
+        if starts_with_any_case(t, 0, w) && t.len > w.len() && space_at(t, w.len()) > 0 { return true }
+    }
+    false
+}
+
+/// Whether `s` ends in the name of a colour property and its colon.
+priv fn follows_color_name(s: str) -> bool {
+    let .Some(rest) = before(trim_end(s), ":") else { return false }
+    let name = trim_end(rest)
+    for p in ["fill", "stroke", "color", "background", "background-color"] {
+        if name.len < p.len() { continue }
+        let at = name.len - p.len()
+        if !starts_with_any_case(name, at, p) { continue }
+        if at == 0 { return true }
+        let c = name.char_start_before(at)
+        if !alnum_at(name, c) && name.byte(c) != '_' && name.byte(c) != '-' { return true }
+    }
+    false
+}
+
+/// A cursor over one statement.
+struct Cursor { s: view str, i: u64 }
+
+fn cursor(s: str) -> Cursor { Cursor { s, i: 0 } }
+
+fn Cursor.rest(c: Cursor) -> view str { c.s[c.i..c.s.len] }
+
+fn Cursor.done(c: Cursor) -> bool { c.i >= c.s.len }
+
+/// The next byte, or 0 at the end.
+fn Cursor.peek(c: Cursor) -> u8 { if c.i < c.s.len { c.s.byte(c.i) } else { 0 } }
+
+/// Passes over one character.
+fn Cursor.bump(mut c: Cursor) { if c.i < c.s.len { c.i += c.s.decode_char(c.i).len } }
+
+/// Passes over `t` if it comes next.
+fn Cursor.eat(mut c: Cursor, t: str) -> bool {
+    let hit = stands_at(c.s, c.i, t)
+    if hit { c.i += t.len() }
+    hit
+}
+
+/// Whether white space comes next.
+fn Cursor.at_space(c: Cursor) -> bool { c.i < c.s.len && space_at(c.s, c.i) > 0 }
+
+fn Cursor.skip_space(mut c: Cursor) {
+    while c.i < c.s.len {
+        let n = space_at(c.s, c.i)
+        if n == 0 { return }
+        c.i += n
+    }
+}

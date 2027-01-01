@@ -1,0 +1,239 @@
+/// Going from change to change in one file, and where the marks of its changes are down the edge.
+namespace diffview
+
+/// How many rows above a change show when going to it.
+priv const ABOVE: u32 = 3
+/// How wide a mark in the lane is.
+pub const MARK_W: f32 = 4.0
+/// The least height of a mark.
+priv const LEAST_MARK: f32 = 3.0
+
+/// A clickable mark in the lane beside a single file: the change it goes to, and where it is.
+@derive(Copy, Eq, Show)
+pub struct ChangeMark {
+    /// Which change it is, counted from 0.
+    pub index: u32
+    /// The row where the change starts.
+    pub row: u32
+    pub block: diffs.Block
+    pub color: u32
+    /// Its top, from the top of the lane.
+    pub y: f32
+    pub h: f32
+}
+
+/// Whether `y` is on the mark.
+pub fn ChangeMark.holds(m: ChangeMark, y: f32) -> bool { y >= m.y && y < m.y + m.h }
+
+/// How many rows all the files have.
+pub fn Diff.row_count(d: Diff) -> u32 {
+    let n: u32 = 0
+    for f in d.rows.files { n += f.rows }
+    n
+}
+
+/// The row at which a file starts.
+priv fn Diff.file_base(d: Diff, file: u32) -> Option<u32> {
+    if file.to_u64() >= d.rows.files.len() { return .None }
+    if d.rows.files[file.to_u64()].bands.is_empty() { return .None }
+    .Some(d.rows.number(diffs.Spot { file, band: 0 }))
+}
+
+/// Where the first row of a block is, unless the block is hidden.
+priv fn Diff.block_start(d: Diff, file: u32, b: diffs.Block) -> Option<u32> {
+    let old = d.rows.find(file, diffs.LineRef { side: .Old, line: b.old + 1 })
+    let new = d.rows.find(file, diffs.LineRef { side: .New, line: b.new + 1 })
+    if b.old_to > b.old && old is .Some(a) {
+        if b.new_to > b.new && new is .Some(b) && b.is_before(a) { return .Some(d.rows.number(b)) }
+        return .Some(d.rows.number(a))
+    }
+    if b.new_to > b.new && new is .Some(at) { return .Some(d.rows.number(at)) }
+    .None
+}
+
+/// The line that row `row` of `file` shows, the new side where there is one.
+pub fn Diff.row_line(d: Diff, file: u32, row: u32) -> Option<diffs.LineRef> {
+    let .Some(base) = d.file_base(file) else { return .None }
+    if row < base { return .None }
+    let local = row - base
+    let bands: [diffs.Band] = d.rows.files[file.to_u64()].bands
+    // A band of many unchanged lines is a single entry. Notes and padding share
+    // their row number with the next line, so take the last start through local.
+    let (lo, hi) = (0u64, bands.len)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if bands[mid].row <= local { lo = mid } else { hi = mid }
+    }
+    let b = bands[lo]
+    if !b.kind.is_line() || local >= b.row + b.n { return .None }
+    let k = local - b.row
+    if b.line(k, .New) is .Some(at) { return .Some(at) }
+    b.line(k, .Old)
+}
+
+/// The row where line `at` of `file` shows, unless it is folded away.
+pub fn Diff.row_of_line(d: Diff, file: u32, at: diffs.LineRef) -> Option<u32> {
+    let .Some(s) = d.rows.find(file, at) else { return .None }
+    .Some(d.rows.number(s))
+}
+
+/// The row where block `block` of `file` starts, if it is shown.
+pub fn Diff.block_row(d: Diff, files: [diffs.FileDiff], file: u32, block: u32) -> Option<u32> {
+    if file.to_u64() >= files.len { return .None }
+    let blocks = files[file.to_u64()].blocks()
+    if block.to_u64() >= blocks.len() { return .None }
+    d.block_start(file, blocks[block.to_u64()])
+}
+
+/// The row where each block of `file` starts, from top to bottom, for the rows as they are.
+pub fn Diff.change_rows(d: Diff, files: [diffs.FileDiff], file: u32 = 0) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if file.to_u64() >= files.len { return out }
+    let blocks = files[file.to_u64()].blocks()
+    let last: Option<u32> = .None
+    for b in blocks {
+        let .Some(row) = d.block_start(file, b) else { continue }
+        if last != .Some(row) {
+            out.push(row)
+            last = .Some(row)
+        }
+    }
+    out
+}
+
+/// Where the first row at or after `at` is.
+priv fn lower_row(rows: [u32], at: u32) -> u64 {
+    let (lo, hi): (u64, u64) = (0, rows.len)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rows that show, from the first to one past the last.
+priv fn Diff.shown_range(d: Diff) -> Option<(u32, u32)> {
+    let .Some(first) = d.rows.at(d.scroll.y.to_f64()) else { return .None }
+    let start = d.rows.number(first)
+    let total = d.row_count()
+    if d.h <= 0.0 { return .Some((start, start)) }
+    let bottom = d.scroll.y.to_f64() + d.h.to_f64() - 0.001
+    if bottom >= d.rows.height() { return .Some((start, total)) }
+    let .Some(last) = d.rows.at(std.num.max(bottom, d.scroll.y.to_f64())) else { return .None }
+    let end = std.num.min(d.rows.number(last) + 1, total)
+    .Some((start, end))
+}
+
+/// The change that was gone to last if it still shows, or the one nearest what shows.
+pub fn Diff.change_at(d: Diff, rows: [u32], file: u32 = 0) -> Option<u32> {
+    if rows.is_empty() { return .None }
+    let .Some((start, end)) = d.shown_range() else { return .None }
+    let first = lower_row(rows, start)
+    let near: Option<u32> = if first < rows.len && rows[first] < end {
+        .Some(first.to_u32())
+    } else if first > 0 {
+        .Some((first - 1).to_u32())
+    } else { .None }
+    if d.gone_change(rows, file, start, end) is .Some(i) { return .Some(i) }
+    near
+}
+
+/// The last visited change is identified by its number in the file. Its
+/// visual row may have changed after unfolding or switching the layout.
+priv fn Diff.gone_change(d: Diff, rows: [u32], file: u32, start: u32, end: u32) -> Option<u32> {
+    let .Some((at, index)) = d.walk.at else { return .None }
+    if at != file || index.to_u64() >= rows.len { return .None }
+    let row = rows[index.to_u64()]
+    if row >= start && row < end { .Some(index) } else { .None }
+}
+
+/// Goes to change `i` of `file`, with up to three lines above it in sight. Says whether it went.
+pub fn Diff.go_to_change(mut d: Diff, files: [diffs.FileDiff], i: u32, file: u32 = 0) -> bool {
+    if file.to_u64() >= files.len { return false }
+    let rows = d.change_rows(files, file)
+    if i.to_u64() >= rows.len() { return false }
+    let row = rows[i.to_u64()]
+    let .Some(start_line) = d.row_line(file, row) else { return false }
+    let begin = row.saturating_sub(ABOVE)
+    let at: Option<diffs.LineRef> = .None
+    let r = begin
+    while r <= row {
+        if d.row_line(file, r) is .Some(line) { at = .Some(line); break }
+        if r == row { break }
+        r += 1
+    }
+    let .Some(line) = at else { return false }
+    if !d.scroll_to_line(files, file, line) { return false }
+    d.walk.at = .Some((file, i))
+    if d.rows.find(file, start_line) is .Some(start) { d.nav = .Some((start, d.rows.rev)) }
+    true
+}
+
+/// Goes to the next change or the one before in `file`. Says whether there was one.
+pub fn Diff.step_in_changes(mut d: Diff, files: [diffs.FileDiff], forward: bool, file: u32 = 0) -> bool {
+    if file.to_u64() >= files.len { return false }
+    let rows = d.change_rows(files, file)
+    if rows.is_empty() { return false }
+    let .Some((start, end)) = d.shown_range() else { return false }
+    let gone = d.gone_change(rows, file, start, end)
+    let next: Option<u32> = if gone is .Some(i) {
+        if forward {
+            if i.to_u64() + 1 < rows.len() { .Some(i + 1) } else { .None }
+        } else if i > 0 { .Some(i - 1) } else { .None }
+    } else {
+        let first = lower_row(rows, start)
+        if forward {
+            if first < rows.len() { .Some(first.to_u32()) } else { .None }
+        } else if first > 0 { .Some((first - 1).to_u32()) } else { .None }
+    }
+    let .Some(i) = next else { return false }
+    d.go_to_change(files, i, file)
+}
+
+/// The clickable marks down the edge of a single file, for the changes that show.
+pub fn Diff.change_marks(d: Diff, files: [diffs.FileDiff], height: f32, file: u32 = 0) -> Vec<ChangeMark> {
+    let out: Vec<ChangeMark> = []
+    if height <= 0.0 || file.to_u64() >= files.len { return out }
+    let count = d.row_count()
+    let line_h = d.rows.heights.line
+    let whole = std.num.max(HEADER_H + count.to_f32() * line_h, height)
+    let blocks = files[file.to_u64()].blocks()
+    for block in blocks {
+        let .Some(row) = d.block_start(file, block) else { continue }
+        let k = out.len()
+        let old_n = block.old_to - block.old
+        let new_n = block.new_to - block.new
+        let color = if old_n == 0 { kit.ADDED } else if new_n == 0 { kit.DELETED } else { kit.MODIFIED }
+        let lines = std.num.max(old_n, new_n)
+        let y0 = (HEADER_H + (row.to_f32() - 1.0) * line_h) / whole * height
+        let y1 = (HEADER_H + ((row + lines).to_f32() - 1.0) * line_h) / whole * height
+        let h = std.num.min(height, std.num.max(y1 - y0, LEAST_MARK))
+        let top = std.num.min(y0, height - h)
+        out.push(ChangeMark { index: k.to_u32(), row, block, color, y: top, h })
+    }
+    out
+}
+
+/// The change whose mark is at `y` of the lane, if any.
+pub fn mark_at(marks: [ChangeMark], y: f32) -> Option<u32> {
+    for m in marks { if m.holds(y) { return .Some(m.index) } }
+    .None
+}
+
+
+/// The marks for a tab showing just one file. Scrolling does not change these.
+pub struct Walk {
+    pub at: Option<(u32, u32)> = .None
+    rev: Option<u64> = .None
+    height: f32 = 0.0
+    pub marks: Vec<ChangeMark> = []
+    pub rows: Vec<u32> = []
+}
+
+pub fn Walk.fit(mut w: Walk, d: Diff, files: [diffs.FileDiff], height: f32) {
+    if w.rev == .Some(d.rows.rev) && w.height == height { return }
+    w.marks = d.change_marks(files, height)
+    w.rows = [m.row for m in w.marks]
+    w.rev = .Some(d.rows.rev)
+    w.height = height
+}

@@ -1,0 +1,98 @@
+/// Keeping file headers and fold bars in place when rows reflow.
+namespace diffview.tests
+
+priv fn anchor_lines(from: u32, to: u32) -> str {
+    let out = ""
+    for i in from..to + 1 { out.push("line $i\n") }
+    out
+}
+
+/// One file with two changes and an unfolded bar between them.
+priv fn anchor_two_hunks() -> diffs.FileDiff {
+    let old = anchor_lines(1, 140)
+    let new = "${anchor_lines(1, 29)}line thirty\n${anchor_lines(31, 89)}line ninety\n${anchor_lines(91, 140)}"
+    file("anchor.txt", old, new)
+}
+
+/// One file of `last` lines with line `change` replaced.
+priv fn anchor_one_change(path: str, last: u32, change: u32, text: str) -> diffs.FileDiff {
+    let old = anchor_lines(1, last)
+    let new = "${anchor_lines(1, change - 1)}$text\n${anchor_lines(change + 1, last)}"
+    file(path, old, new)
+}
+
+priv fn anchor_diff(files: [diffs.FileDiff], split: bool, w: f32, h: f32) -> diffview.Diff {
+    let keys = [f.path().to_owned() for f in files]
+    let d = diffview.Diff {}
+    d.rows.split = split
+    d.show(files, move keys)
+    d.fit(files, w, h)
+    d
+}
+
+priv fn anchor_fold(d: diffview.Diff, file: u32, wanted: u32) -> Option<diffs.Spot> {
+    let bands = d.rows.files[file.to_u64()].bands
+    for i in 0..bands.len() {
+        if bands[i].kind is .Fold { gap } {
+            if gap == wanted { return .Some(diffs.Spot { file, band: i.to_u32() }) }
+        }
+    }
+    .None
+}
+
+test "a fold bar stays under the sticky header across split and unified layouts" {
+    let files = [anchor_two_hunks()]
+    let d = anchor_diff(files, false, 700.0, 240.0)
+    let .Some(bar) = anchor_fold(d, 0, 1) else { assert false; return }
+    d.scroll_to(files, (d.rows.y(bar) - diffview.HEADER_H.to_f64()).to_f32())
+    assert d.position() == .Some(bar)
+    d.set_split(files, true)
+    let .Some(split_bar) = anchor_fold(d, 0, 1) else { assert false; return }
+    assert d.position() == .Some(split_bar)
+    assert (d.rows.y(split_bar) - d.scroll.y.to_f64() - diffview.HEADER_H.to_f64()).abs() < 0.01
+    d.set_split(files, false)
+    let .Some(back) = anchor_fold(d, 0, 1) else { assert false; return }
+    assert (d.rows.y(back) - d.scroll.y.to_f64() - diffview.HEADER_H.to_f64()).abs() < 0.01
+}
+
+test "a file header below the sticky header stays put across split and unified layouts" {
+    let files = [anchor_two_hunks(), anchor_one_change("other.txt", 20, 5, "changed")]
+    let d = anchor_diff(files, false, 700.0, 160.0)
+    d.scroll_to(files, (d.rows.top(1) - diffview.HEADER_H.to_f64()).to_f32())
+    let header = diffs.Spot { file: 1, band: 0 }
+    assert d.position() == .Some(header)
+    d.set_split(files, true)
+    assert d.position() == .Some(header)
+    assert (d.rows.top(1) - d.scroll.y.to_f64() - diffview.HEADER_H.to_f64()).abs() < 0.01
+}
+
+test "a fold bar stays put when a note above it refolds the file" {
+    let files = [anchor_two_hunks()]
+    let d = anchor_diff(files, false, 700.0, 240.0)
+    let .Some(bar) = anchor_fold(d, 0, 1) else { assert false; return }
+    d.scroll_to(files, (d.rows.y(bar) - diffview.HEADER_H.to_f64()).to_f32())
+    assert d.position() == .Some(bar)
+    let note = diffs.Note { file: 0, at: diffs.LineRef { side: .New, line: 30 }, h: 60.0, id: 1 }
+    d.set_notes(files, [note])
+    let .Some(moved) = anchor_fold(d, 0, 1) else { assert false; return }
+    assert d.position() == .Some(moved)
+    assert (d.rows.y(moved) - d.scroll.y.to_f64() - diffview.HEADER_H.to_f64()).abs() < 0.01
+    let empty: Vec<diffs.Note> = []
+    d.set_notes(files, move empty)
+    let .Some(back) = anchor_fold(d, 0, 1) else { assert false; return }
+    assert (d.rows.y(back) - d.scroll.y.to_f64() - diffview.HEADER_H.to_f64()).abs() < 0.01
+}
+
+test "a file header stays at the top when notes refold earlier files" {
+    let files = [anchor_one_change("a.txt", 20, 5, "changed"), anchor_one_change("b.txt", 20, 5, "changed")]
+    let d = anchor_diff(files, false, 700.0, 160.0)
+    d.scroll_to_file(files, 1)
+    assert d.scroll.y == d.rows.top(1).to_f32()
+    let note = diffs.Note { file: 0, at: diffs.LineRef { side: .New, line: 5 }, h: 60.0, id: 1 }
+    d.set_notes(files, [note])
+    assert (d.rows.top(1) - d.scroll.y.to_f64()).abs() < 0.01
+    assert d.position() == .Some(diffs.Spot { file: 1, band: 0 })
+    let empty: Vec<diffs.Note> = []
+    d.set_notes(files, move empty)
+    assert (d.rows.top(1) - d.scroll.y.to_f64()).abs() < 0.01
+}

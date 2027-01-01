@@ -1,0 +1,182 @@
+/// Keeping and bringing back working-tree diff tabs among files and other diffs.
+namespace beak
+
+test "restoring working diff tabs keeps their selection preview and scroll after filtering commits" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("restore-diff-mixed", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open("a", .None, true, mut tx)
+
+        let all = Buffer.diff_tab(tx.number(), DiffTab.all(.None), true)
+        all.view.scroll.x = 2.5
+        all.view.scroll.y = 111.0
+        all.page.page.scroll.y = 17.0
+        s.pane.open.push(all)
+
+        // A commit diff is read again from Git, so it is not kept between runs.
+        let commit = Buffer.diff_tab(tx.number(), DiffTab.all(.Some("abc1234")), false)
+        commit.view.scroll.y = 999.0
+        s.pane.open.push(commit)
+
+        let changed = Buffer.diff_tab(tx.number(), DiffTab.of(.None, Side { staged: false, path: "c" }), false)
+        changed.view.scroll.x = 0.5
+        changed.view.scroll.y = 44.25
+        changed.page.page.scroll.y = 6.5
+        s.pane.open.push(changed)
+
+        let staged = Buffer.diff_tab(tx.number(), DiffTab.of(.None, Side { staged: true, path: "c" }), true)
+        staged.view.scroll.y = 78.0
+        s.pane.open.push(staged)
+        s.activate(3)
+
+        let kept = s.as_kept()
+        assert kept.tabs.len() == 4 && kept.active == 2
+        assert kept.tabs[0].path == "a" && !kept.tabs[0].preview
+        assert kept.tabs[1].path == "\0changes" && kept.tabs[1].preview
+        assert kept.tabs[1].scroll == repo.pair(2.5, 111.0) && kept.tabs[1].page_scroll == 17.0
+        assert kept.tabs[2].path == "\0changes/c" && !kept.tabs[2].preview
+        assert kept.tabs[2].scroll == repo.pair(0.5, 44.25) && kept.tabs[2].page_scroll == 6.5
+        assert kept.tabs[3].path == "\0staged/c" && kept.tabs[3].preview
+        assert kept.tabs[3].scroll == repo.pair(0.0, 78.0)
+
+        let saved = std.json.decode<repo.Kept>(std.json.encode(kept)) ?? repo.Kept {}
+        assert saved == kept
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.loading = false
+        there.edits.git = true
+        there.bring_back(saved, mut tx)
+        assert there.pane.open.len() == 4 && there.pane.active == 2
+        assert there.pane.open[0].path == "a" && there.pane.open[0].diff is .None
+        assert there.pane.open[1].path == "\0changes"
+        assert there.pane.open[1].diff == .Some(DiffTab.all(.None))
+        assert there.pane.open[1].preview
+        assert there.pane.open[1].view.scroll.x == 2.5 && there.pane.open[1].view.scroll.y == 111.0
+        assert there.pane.open[1].page.page.scroll.y == 17.0
+        assert there.pane.open[2].path == "\0changes/c"
+        assert there.pane.open[2].diff == .Some(DiffTab.of(.None, Side { staged: false, path: "c" }))
+        assert !there.pane.open[2].preview
+        assert there.pane.open[2].view.scroll.x == 0.5 && there.pane.open[2].view.scroll.y == 44.25
+        assert there.pane.open[2].page.page.scroll.y == 6.5
+        assert there.pane.open[3].path == "\0staged/c"
+        assert there.pane.open[3].diff == .Some(DiffTab.of(.None, Side { staged: true, path: "c" }))
+        assert there.pane.open[3].preview
+        assert there.pane.open[3].view.scroll.y == 78.0
+        assert there.as_kept() == kept
+    }
+}
+
+test "restoration filters missing and unopenable tabs around the selected working diff" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("restore-diff-filter", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let kept = repo.Kept {
+            root: root.clone()
+            tabs: [
+                repo.KeptTab { path: "gone" }
+                repo.KeptTab { path: "\0changes", scroll: repo.pair(0.0, 63.5), page_scroll: 8.0 }
+                repo.KeptTab { path: "\0compared:main", preview: true, scroll: repo.pair(0.0, 400.0) }
+                repo.KeptTab { path: "\0changes/c", preview: true, scroll: repo.pair(1.0, 27.5), page_scroll: 4.0 }
+                repo.KeptTab { path: "a" }
+            ]
+            active: 3
+        }
+        let there = Window.load(2, .Some(root.clone()), mut tx)
+        there.loading = false
+        there.edits.git = true
+        there.bring_back(kept, mut tx)
+        assert there.pane.open.len() == 3 && there.pane.active == 1
+        assert there.pane.open[0].path == "\0changes"
+        assert there.pane.open[0].diff == .Some(DiffTab.all(.None)) && !there.pane.open[0].preview
+        assert there.pane.open[0].view.scroll.y == 63.5 && there.pane.open[0].page.page.scroll.y == 8.0
+        assert there.pane.open[1].path == "\0changes/c"
+        assert there.pane.open[1].diff == .Some(DiffTab.of(.None, Side { staged: false, path: "c" }))
+        assert there.pane.open[1].preview
+        assert there.pane.open[1].view.scroll.x == 1.0 && there.pane.open[1].view.scroll.y == 27.5
+        assert there.pane.open[1].page.page.scroll.y == 4.0
+        assert there.pane.open[2].path == "a" && there.pane.open[2].diff is .None
+    }
+}
+
+test "switching worktrees filters one-file diffs but keeps the selected all changes diff and its scroll" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let home = folder("restore-diff-work-home", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let away = folder("restore-diff-work-away", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(away) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(home.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.open("a", .None, true, mut tx)
+        s.open("b", .None, true, mut tx)
+
+        let one = Buffer.diff_tab(tx.number(), DiffTab.of(.None, Side { staged: false, path: "a" }), false)
+        one.view.scroll.y = 55.0
+        s.pane.open.push(one)
+        let all = Buffer.diff_tab(tx.number(), DiffTab.all(.None), true)
+        all.view.scroll.x = 3.5
+        all.view.scroll.y = 123.0
+        all.page.page.scroll.y = 21.5
+        s.pane.open.push(all)
+        let staged = Buffer.diff_tab(tx.number(), DiffTab.of(.None, Side { staged: true, path: "a" }), true)
+        staged.view.scroll.y = 66.0
+        s.pane.open.push(staged)
+        s.activate(3)
+
+        let kept = s.as_kept()
+        assert kept.tabs.len() == 5 && kept.active == 3
+        let moved = kept.for_worktree(away.clone(), .None)
+        assert moved.root == away && moved.tabs.len() == 3 && moved.active == 2
+        assert moved.tabs[0].path == "a" && moved.tabs[1].path == "b" && moved.tabs[2].path == "\0changes"
+        assert moved.tabs[2].preview && moved.tabs[2].scroll == repo.pair(3.5, 123.0)
+        assert moved.tabs[2].page_scroll == 21.5
+
+        let saved = std.json.decode<repo.Kept>(std.json.encode(moved)) ?? repo.Kept {}
+        assert saved == moved
+        let there = Window.load(2, .Some(away.clone()), mut tx)
+        there.loading = false
+        there.edits.git = true
+        there.bring_back(saved, mut tx)
+        assert there.pane.open.len() == 3 && there.pane.active == 2
+        assert there.pane.open[0].path == "a" && there.pane.open[1].path == "b"
+        assert there.pane.open[2].path == "\0changes"
+        assert there.pane.open[2].diff == .Some(DiffTab.all(.None)) && there.pane.open[2].preview
+        assert there.pane.open[2].view.scroll.x == 3.5 && there.pane.open[2].view.scroll.y == 123.0
+        assert there.pane.open[2].page.page.scroll.y == 21.5
+    }
+}
+
+test "a restored preview diff tab still gives its place to the next preview" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("restore-diff-preview", ["a", "b", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let kept = repo.Kept {
+            root: root.clone()
+            tabs: [
+                repo.KeptTab { path: "a" }
+                repo.KeptTab { path: "\0changes", preview: true, scroll: repo.pair(0.0, 100.0) }
+                repo.KeptTab { path: "\0changes/c", scroll: repo.pair(0.0, 50.0) }
+            ]
+            active: 1
+        }
+        let s = Window.load(2, .Some(root.clone()), mut tx)
+        s.loading = false
+        s.edits.git = true
+        s.bring_back(kept, mut tx)
+        assert s.pane.open.len() == 3 && s.pane.active == 1
+
+        s.open("b", .None, false, mut tx)
+        assert s.pane.open.len() == 3 && s.pane.active == 1
+        assert s.pane.open[0].path == "a"
+        assert s.pane.open[1].path == "b" && s.pane.open[1].diff is .None && s.pane.open[1].preview
+        assert s.pane.open[2].path == "\0changes/c"
+        assert s.pane.open[2].diff == .Some(DiffTab.of(.None, Side { staged: false, path: "c" }))
+        assert !s.pane.open[2].preview && s.pane.open[2].view.scroll.y == 50.0
+    }
+}
