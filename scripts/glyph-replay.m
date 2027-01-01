@@ -38,6 +38,24 @@ static bool check_label_replay(void) {
     c.align |= 0x04u; // UI_RUN_TRIM_CAP uses a different outline weight.
     ok = ok && check_label(m, c, false) && check_label(m, t, false)
         && check_label(m, t, true);
+    // Moving runs have fractional positions in both dimensions.
+    // They must change phase without inheriting snapped positions.
+    c = t;
+    c.rect[0] += 0.36f;
+    c.loose = 1.0f;
+    ok = ok && check_label(m, c, false);
+    for (unsigned i = 0; ok && i < 32; ++i) {
+        c.rect[1] = 15.375f + (float)i * (1.0f / 7.0f);
+        ok = check_label(m, c, true);
+    }
+    c.loose = 0.5f;
+    ok = ok && check_label(m, c, false);
+    c.loose = 0.0f;
+    ok = ok && check_label(m, c, false) && check_label(m, c, true);
+    c.loose = 1.0f;
+    ok = ok && check_label(m, c, false) && check_label(m, c, true);
+    c.clip = (blood_f32x4){ 46.5f, 15, 60, 30 };
+    ok = ok && check_label(m, c, false);
     ui_metal_destroy(m);
     return ok;
 }

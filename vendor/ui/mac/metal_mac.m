@@ -171,7 +171,7 @@ typedef struct { float x, y; CGGlyph glyph; } FlatGlyph;
 // the cache (including those on the ASCII fast path) keeps only a pointer.
 typedef struct {
     uint32_t bytes, run_count;
-    bool simple, seen;
+    bool simple, seen, moving;
     uint8_t weight;
     uint32_t atlas_size, count;
     float origin, scale;
@@ -4063,8 +4063,8 @@ static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {
 
 // Draws what emit_ct_line_glyphs would for the same line.
 // Conservative bounds of an unscaled flat run, relative to its baseline.
-// Only integer-positioned glyphs can use this proof. Rounded or shifted
-// clips and unsuccessful proofs fall back to the full per-glyph test.
+// Round fractional coverage outward. Rounded clips and unsuccessful
+// proofs fall back to the full per-glyph test.
 static bool flat_inside(FlatLine *f, float base, float scale, const ClipRect *box) {
     if (!box || !f->bounded || !(scale >= 1e-4f) || !isfinite(scale) || box->radii[0] || box->radii[1] ||
         box->radii[2] || box->radii[3]) return false;
@@ -4086,10 +4086,12 @@ static bool emit_flat_line(
     uint32_t start = *out_count;
     uint64_t dropped = m->frame_dropped_glyphs;
     uint32_t atlas_size = m->atlas_size;
-    float base = roundf(baseline_y_pt * sc);
+    float y_px = baseline_y_pt * sc;
+    float base = roundf(y_px);
+    float dy = loose * (y_px - base);
     bool simple = f->simple && fabsf(origin_x_pt) < 1048576.0f && fabsf(base) < 1048576.0f &&
-                  !shift_px[0] && !shift_px[1] && !loose && m->atlas_tex;
-    if (simple && f->glyphs && weight == f->weight && f->origin == origin_x_pt &&
+                  !shift_px[0] && !shift_px[1] && (loose == 0.0f || loose == 1.0f) && m->atlas_tex;
+    if (simple && f->glyphs && f->moving == (loose == 1.0f) && weight == f->weight && f->origin == origin_x_pt &&
         f->scale == sc && f->atlas_size == m->atlas_size && font_for_id(m, f->runs[0].font_id)) {
         while (out_glyphs->capacity - start < f->count) {
             if (!grow_glyphs(m, out_glyphs)) return false;
@@ -4099,6 +4101,7 @@ static bool emit_flat_line(
         for (uint32_t j = 0; j < f->count; j++) {
             out[j] = f->glyphs[j];
             out[j].pos[1] += base;
+            if (loose) out[j].pos[1] += dy;
             memcpy(&out[j].color, col, sizeof(out[j].color));
             out[j].clip_ix = clip_ix;
         }
@@ -4132,6 +4135,7 @@ static bool emit_flat_line(
             f->bytes += need;
             m->flat_bytes += need;
         }
+        f->moving = loose == 1.0f;
         f->weight = weight;
         f->origin = origin_x_pt;
         f->scale = sc;
@@ -4143,14 +4147,18 @@ static bool emit_flat_line(
         f->right = f->bottom = -FLT_MAX;
         for (uint32_t j = 0; j < count; j++) {
             f->glyphs[j] = ((GlyphInst *)out_glyphs->items)[start + j];
-            f->glyphs[j].pos[1] -= base;
-            float x = f->glyphs[j].pos[0], y = f->glyphs[j].pos[1];
-            if (fabsf(x) >= 1048576.0f || fabsf(y) >= 1048576.0f ||
-                x != floorf(x) || y != floorf(y)) f->bounded = false;
-            f->left = fminf(f->left, x);
-            f->top = fminf(f->top, y);
-            f->right = fmaxf(f->right, x + ceilf((float)f->glyphs[j].size[0]));
-            f->bottom = fmaxf(f->bottom, y + ceilf((float)f->glyphs[j].size[1]));
+            // The bearing is a signed 16-bit integer. At |base| < 2^20
+            // the residual from adding the fractional offset and
+            // subtracting the baseline is well below half a pixel.
+            float y = f->glyphs[j].pos[1] - base;
+            f->glyphs[j].pos[1] = loose ? roundf(y - dy) : y;
+            float x = f->glyphs[j].pos[0];
+            y = f->glyphs[j].pos[1];
+            if (!(fabsf(x) < 1048576.0f && fabsf(y) < 1048576.0f)) f->bounded = false;
+            f->left = fminf(f->left, floorf(x));
+            f->top = fminf(f->top, y - loose);
+            f->right = fmaxf(f->right, ceilf(x) + ceilf((float)f->glyphs[j].size[0]));
+            f->bottom = fmaxf(f->bottom, y + loose + ceilf((float)f->glyphs[j].size[1]));
         }
     }
     return true;
@@ -4393,19 +4401,23 @@ static inline bool replay_label(
     // Only trim-cap runs use the outline weight. Every other
     // weight is a pure function of the matched RGBA bytes.
     if (!f || !f->glyphs || !f->simple || f->weight == GLYPH_OUTLINE || !m->atlas_tex ||
+        tr->loose != (f->moving ? 1.0f : 0.0f) ||
         f->origin != tr->rect[0] || f->scale != m->scale || f->atlas_size != m->atlas_size ||
         m->last_font_id != f->runs[0].font_id || !m->last_font ||
         (tr->rect[2] > 20.0f && l->width > tr->rect[2] + 1.0) ||
         memcmp(f->rgba, tr->rgba, 4) || glyphs->capacity - *count < f->count) return false;
     float ox, baseline;
     single_line_origin(tr, false, 0, l->width, asc, desc, 0, &ox, &baseline);
-    float base = roundf(baseline * m->scale);
+    float y_px = baseline * m->scale;
+    float base = roundf(y_px);
+    float dy = y_px - base;
     if (!(fabsf(base) < 1048576.0f) || !flat_inside(f, base, m->scale, box)) return false;
     GlyphInst *out = (GlyphInst *)glyphs->items + *count;
     memset(glyph_textures(glyphs) + *count, 0, f->count * sizeof(uint16_t));
     for (uint32_t j = 0; j < f->count; j++) {
         out[j] = f->glyphs[j];
         out[j].pos[1] += base;
+        if (f->moving) out[j].pos[1] += dy;
         out[j].clip_ix = UI_GLYPH_CLIP_NONE | (pol << 30);
     }
     *count += f->count;
@@ -4529,7 +4541,7 @@ static bool shape_runs_to_glyphs(
         // a partial hit can still use the ordinary clip and weight logic.
         Label *ready = NULL;
         if (cur_has_features && cur_font && tr->size_milli == cur_size && tr->face == cur_face &&
-            !trim_cap && (tr->align & 3u) == 0u && !shift_x && !shift_y && !loose && !pitch &&
+            !trim_cap && (tr->align & 3u) == 0u && !shift_x && !shift_y && (loose == 0.0f || loose == 1.0f) && !pitch &&
             !has_fade_y && ui_run_scale(tr) == 1.0f && ui_run_scale_y(tr, 1.0f) == 1.0f &&
             !(m->font_id_count == FONT_ID_CAP && m->last_font_id != cur_font_id) &&
             tr->byte_len <= LABEL_MAX_BYTES && tr->rect[3] <= (float)tr->size_milli / 64.0f * 2.2f) {
