@@ -13,6 +13,8 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 ## Changes since the baseline
 
+- `vt.Scrollback.FixedLines` keeps up to 10,000 rows of history in Beak's primary terminal. The byte allowance follows the grid on resize. One extra page can hold a partly consumed head. The existing byte ceiling still applies. Wider grids can use more memory, narrower grids less. The alternate screen keeps no history. The upstream `Lines` and `Bytes` policies remain available.
+
 - `Runner.next_prepared` lets Beak restore a new window’s placement and viewport before drawing. The macOS host checks every window’s inbox and waits on a single AppKit queue, so Beak opts into `Runner.share_events`. Individual window deadlines, display ticks and file descriptor wakes still apply.
 - `Runner.with_host` lends the native window and its scene together during image uploads, pointer hit tests and input method updates. This keeps the window slots in place even during a drag. A headless test pairs two different scenes with their hosts and checks the missing-window case.
 - The macOS runner waits for a requested display-link tick instead of polling an animation every 16 ms. AppKit can stop the ticks for a covered window. File changes and explicit timer deadlines still wake the runner.
@@ -42,7 +44,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 ## Checking the changes
 
-Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.30 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. It checks the macOS image table size against the two pressure tests, which fill all 1,024 slots and force eviction or reuse. The suite also exercises the wheel easing, bidi and field stop changes, plus VT encoding, DCS, OSC and Kitty image handling. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
+Run `python3 scripts/check-ui.py /path/to/blood` on macOS with Blood 0.0.30 and Xcode. The script overlays the changes on a temporary copy of the exact upstream sources. It checks the macOS image table size against the two pressure tests, which fill all 1,024 slots and force eviction or reuse. The suite also exercises the wheel easing, bidi and field stop changes, plus the full upstream VT package, including resize, reflow, compression, selection, protocol and image tests. Two upstream expectations assume that all monochrome text has one weight. Beak checks those differently.
 
 - The mixed emoji test counts new shapes separately. A new weight must upload exactly the monochrome shapes. Another frame, a change in opacity or any recoloring of the emoji must upload none.
 - The polarity test allows light letters up to 16% heavier than black and expects near-white to be at least 10% heavier with font smoothing on. It retains the original 6% tolerance for the same grey on opposite backgrounds.

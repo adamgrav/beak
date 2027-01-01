@@ -94,9 +94,8 @@ def verify(checkout, raw):
                  'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi',
                  'a11y', 'scope', 'slab/memo', 'routing/on_click', 'routing/wheel_ease',
                  'routing/input_handler', 'app/runner_internal', 'slab/field_stops', 'field/bidi_offsets']
-        vt_tests = ['encode', 'dcs', 'osc_ext', 'kitty_graphics', 'ops_m2']
         tests = [f'pkg/ui/{name}_tests.blood' for name in ui_tests]
-        tests.extend(f'pkg/vt/{name}_tests.blood' for name in vt_tests)
+        tests.append('pkg/vt')
         runner_tests = work / 'pkg/ui/app/runner_internal_tests.blood'
         with runner_tests.open('a') as f:
             f.write('\n' + (ROOT / 'scripts/wheel-tests.blood').read_text())

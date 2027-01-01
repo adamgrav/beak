@@ -687,6 +687,15 @@ pub struct PageList {
     priv saved_gens: Vec<u32>,
 }
 
+/// One extra page covers a partially consumed head. The last row
+/// on that page must stay readable until its turn to leave.
+priv fn fixed_history_bytes(rows: u64, cols: u64, lines: u64) -> u64 {
+    if lines == 0u64 { return 0u64 }
+    let cap = PAGE_CELLS / cols
+    let pages = (rows + std.num.min(lines, MAX_SCROLLBACK_LINES) + cap - 1u64) / cap + 1u64
+    std.num.min(pages * PAGE_CELL_BYTES, MAX_SCROLLBACK_BYTES)
+}
+
 /// Compute `(rows_cap, max_pages, max_total_rows)` for a `PageList`.
 /// Callers must pass already-clamped `viewport_rows` (`MIN_DIM..=MAX_ROWS`) and `cols`
 /// (`MIN_DIM..=MAX_COLS`). Shared by `PageList.new` and `screen_resize_with_scroll`.
@@ -695,13 +704,17 @@ priv fn page_list_limits(
     cols: u64,
     max_bytes: u64,
     has_scrollback: bool,
+    fixed_lines: u64,
 ) -> (u64, u64, u64) {
     let mb: u64 = if max_bytes > MAX_SCROLLBACK_BYTES { MAX_SCROLLBACK_BYTES } else { max_bytes }
     let rows_cap: u64 = PAGE_CELLS / cols
     let min_pages: u64 = ((viewport_rows + rows_cap - 1u64) / rows_cap) + 2u64
     let req_pages: u64 = if has_scrollback { mb / PAGE_CELL_BYTES } else { 0u64 }
     let max_pages: u64 = if req_pages < min_pages { min_pages } else { req_pages }
-    let max_total_rows: u64 = if has_scrollback && req_pages < min_pages {
+    let max_total_rows: u64 = if has_scrollback && fixed_lines != 0u64 {
+        let want = viewport_rows + std.num.min(fixed_lines, MAX_SCROLLBACK_LINES)
+        std.num.min(want, (max_pages - 1u64) * rows_cap)
+    } else if has_scrollback && req_pages < min_pages {
         viewport_rows + (mb / row_budget_bytes(cols))
     } else {
         0u64
@@ -715,10 +728,11 @@ pub fn PageList.new(
     max_bytes: u64,
     has_scrollback: bool,
     initial_row_id: u64,
+    fixed_lines: u64 = 0u64,
 ) -> PageList {
     let c: u64 = clamp_dim(cols, MIN_DIM, MAX_COLS)
     let r: u64 = clamp_dim(viewport_rows, MIN_DIM, MAX_ROWS)
-    let (rows_cap, max_pages, max_total_rows) = page_list_limits(r, c, max_bytes, has_scrollback)
+    let (rows_cap, max_pages, max_total_rows) = page_list_limits(r, c, max_bytes, has_scrollback, fixed_lines)
     let ring_cap: u64 = next_pow2(max_pages)
     let pl: PageList = PageList {
         pages: Vec.new<Page>(),

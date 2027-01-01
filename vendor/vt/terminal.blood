@@ -6,6 +6,8 @@ namespace vt
 pub enum Scrollback {
     Disabled,
     Lines(u64),
+    /// Preserve a row count across resizes, up to MAX_SCROLLBACK_BYTES.
+    FixedLines(u64),
     Bytes(u64),
 }
 
@@ -259,14 +261,19 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
 pub fn Terminal.with_config(config: Config) -> Terminal {
     let r: u64 = clamp_dim(config.size.rows, MIN_DIM, MAX_ROWS)
     let c: u64 = clamp_dim(config.size.cols, MIN_DIM, MAX_COLS)
+    let fixed = match config.scrollback {
+        .FixedLines(n) => std.num.min(n, MAX_SCROLLBACK_LINES),
+        _ => 0u64,
+    }
     let max_b: u64 = match config.scrollback {
+        .FixedLines(_) => fixed_history_bytes(r, c, fixed),
         .Disabled => 0u64,
         .Lines(lines) => if lines == 0u64 { 0u64 } else { default_scrollback_bytes(r, c, lines) },
         .Bytes(bytes) => if bytes > MAX_SCROLLBACK_BYTES { MAX_SCROLLBACK_BYTES } else { bytes },
     }
     let modes: Modes = Modes { color_scheme: config.color_scheme, ..Modes.default() }
     Terminal {
-        primary: Screen.new(r, c, max_b, max_b > 0u64, 1u64),
+        primary: Screen.new(r, c, max_b, max_b > 0u64, 1u64, fixed),
         alt: Screen.new(r, c, 0u64, false, 2u64),
         modes,
         parser: Parser.new(),
@@ -383,6 +390,10 @@ pub fn Terminal.resize_with_pixels(mut t: Terminal, size: GridSize, pixel_size: 
     term_clear_kitty_pending(mut t.sink)
     t.pixel_size = pixel_size
     if grid_changed {
+        if t.primary.fixed_lines != 0u64 {
+            t.scrollback_bytes = fixed_history_bytes(r, c, t.primary.fixed_lines)
+            t.primary.max_bytes = t.scrollback_bytes
+        }
         let none_saved: Option<SavedCursor> = .None
         screen_reflow_resize_with_kitty(mut t.primary, r, c, t.modes, mut none_saved, mut t.sink.kitty)
         t.sink.kitty_last_pruned = t.primary.evicted_rows

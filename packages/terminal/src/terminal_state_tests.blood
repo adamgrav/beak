@@ -113,3 +113,95 @@ test "resize keeps scrollback and clamps a scrolled viewport" {
     assert state_shown(s) == "33333/44444/55555"
     assert s.picture.caret == .Some(terminal.Caret { line: 2, column: 5, width: 1, shape: .Hollow, shown: true })
 }
+
+priv fn numbered_lines(n: u64) -> str {
+    let rows = "0"
+    for i in 1..n { rows.push("\r\n$i") }
+    rows
+}
+
+priv fn check_history(mut s: terminal.Screen, last: u64) {
+    let kept = s.t.scrollback_len()
+    assert kept == 10_000
+    let first = last + 1 - kept - s.size.lines
+    s.scroll(20_000)
+    assert s.scrolled() == kept
+    assert s.t.row_text(0) == "$first"
+    s.scroll_down()
+    assert s.t.row_text(s.size.lines - 1) == "$last"
+}
+
+test "scrollback holds ten thousand lines after the terminal widens" {
+    let s = terminal.Screen.new(terminal.Size { columns: 80, lines: 5 })
+    s.resize(terminal.Size { columns: 220, lines: 5 })
+    s.feed(numbered_lines(11_030), 0, mut terminal.Outcome {})
+    check_history(mut s, 11_029)
+}
+
+test "scrollback keeps the oldest allowed line across resizing and hard reset" {
+    let s = terminal.Screen.new(terminal.Size { columns: 120, lines: 7 })
+    s.feed(numbered_lines(12_100), 0, mut terminal.Outcome {})
+    for cols in [120u64, 280, 28, 8, 193, 80] {
+        s.resize(terminal.Size { columns: cols, lines: 7 })
+        check_history(mut s, 12_099)
+    }
+    s.feed("\x1bc", 0, mut terminal.Outcome {})
+    assert s.t.scrollback_len() == 0
+    s.feed(numbered_lines(10_031), 0, mut terminal.Outcome {})
+    check_history(mut s, 10_030)
+}
+
+test "scrollback does not keep extra pages of a narrow terminal" {
+    let s = terminal.Screen.new(terminal.Size { columns: 23, lines: 3 })
+    s.feed(numbered_lines(22_543), 0, mut terminal.Outcome {})
+    check_history(mut s, 22_542)
+}
+
+test "scrollback respects the row limit across height changes, reflow and a full screen program" {
+    let s = terminal.Screen.new(terminal.Size { columns: 12, lines: 18 })
+    let out = terminal.Outcome {}
+    s.feed(numbered_lines(10_046), 0, mut out)
+    check_history(mut s, 10_045)
+    s.resize(terminal.Size { columns: 12, lines: 3 })
+    check_history(mut s, 10_045)
+    s.scroll(300)
+    let top = s.t.row_text(0)
+    s.feed("\r\n10046", 0, mut out)
+    assert s.scrolled() == 301 && s.t.row_text(0) == top
+    s.scroll_down()
+    s.feed("\x1b[?1049h", 0, mut out)
+    assert s.t.is_alt_screen() && s.t.scrollback_len() == 0
+    s.resize(terminal.Size { columns: 127, lines: 3 })
+    s.feed("temporary\x1b[?1049l", 0, mut out)
+    assert !s.t.is_alt_screen()
+    check_history(mut s, 10_046)
+    s.resize(terminal.Size { columns: 127, lines: 8 })
+    assert s.t.scrollback_len() == 9995
+    s.feed("\r\n10047\r\n10048\r\n10049\r\n10050\r\n10051", 0, mut out)
+    check_history(mut s, 10_051)
+}
+
+test "small fixed history evicts one physical row at a time even within a page" {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(3, 80), scrollback: .FixedLines(6) })
+    t.feed_str("0")
+    for i in 1..900 {
+        t.feed_str("\r\n$i")
+        assert t.scrollback_len() == if i <= 2 { 0u64 } else { std.num.min(6u64, i - 2) }
+    }
+    t.primary.scroll_offset = t.scrollback_len()
+    assert t.row_text(0) == "891"
+    t.primary.scroll_offset = 0
+    t.feed_str("\r\nabcdefghijklmnop")
+    t.resize(3, 8)
+    assert t.scrollback_len() == 6
+    // The cursor was just past p. At exactly eight columns the
+    // next character belongs at column zero of the third row.
+    assert t.row_text(0) == "abcdefgh" && t.row_text(1) == "ijklmnop"
+    t.feed_str("q")
+    assert t.row_text(2) == "q"
+    t.primary.scroll_offset = t.scrollback_len()
+    assert t.row_text(0) == "894"
+    t.primary.scroll_offset = 0
+    t.clear_scrollback()
+    assert t.scrollback_len() == 0 && t.row_text(2) == "q"
+}
