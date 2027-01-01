@@ -91,6 +91,11 @@ priv fn App.settle(mut a: App, mut out: Vec<Asked>, move notes: Vec<(u32, Note)>
         if now.is_empty() && !seen { return }
         now.drain_with { move n =>
             let (win, note) = move n
+            // A return is a group. If anything in it changed before delivery,
+            // leave every tab with its sender and cancel the owner's close.
+            if note is .Offer { from, owner, root, tabs, .. } && !a.current_offer(from, owner, root, tabs) {
+                note = .Stay
+            }
             if a.at(win) is .Some(i) { a.turn(i, mut out, mut notes, { mut s, mut tx => s.on_note(std.mem.replace(mut note, .Stay), mut tx) }) }
         }
         let _ = a.see()
@@ -129,6 +134,7 @@ priv fn App.turn(mut a: App, i: u64, mut out: Vec<Asked>, mut notes: Vec<(u32, N
             }
             .Detach { tabs, current, at } => {
                 let .Some(source) = a.at(win) else { return }
+                if !a.windows[source].still_has(tabs) { return }
                 let owner = a.windows[source].kin.family()
                 let root = a.windows[source].edits.root.clone()
                 let new = a.open(if root.is_empty() { .None } else { .Some(root.clone()) }, .Some(owner))
@@ -218,9 +224,42 @@ fn Peer.is_of(p: Peer, s: Window) -> bool {
     n == p.open.len()
 }
 
+priv fn App.current_offer(a: App, from: u32, owner: u64, root: str, tabs: [Taken]) -> bool {
+    let .Some(at) = a.at(from) else { return false }
+    let s = a.windows[at]
+    s.kin.owner == .Some(owner) && s.edits.root == root && s.still_has(tabs)
+}
+
+priv fn Window.still_has(s: Window, tabs: [Taken]) -> bool {
+    for t in tabs {
+        let path = t.tab.path
+        if !s.has(path) || (s.edits.disk(path) ?? "") != t.disk { return false }
+        if t.unsaved is .Some(text) {
+            if !s.edits.draft_is(path, text) { return false }
+        } else if s.edits.is_unsaved(path) { return false }
+    }
+    true
+}
+
+priv fn Window.still_dragging(s: Window, d: Dragged) -> bool {
+    if s.edits.root != d.root { return false }
+    let here = if s.pane.id == d.side { s.pane.has(d.path) }
+        else { s.beside.any { p => p.id == d.side && p.has(d.path) } }
+    if !here { return false }
+    if d.unsaved is .Some((disk, text)) {
+        return (s.edits.disk(d.path) ?? "") == disk && s.edits.draft_is(d.path, text)
+    }
+    !s.edits.is_unsaved(d.path)
+}
+
 /// Drops the tab `d` on this place of the window `to`, or where new tabs go. The window that it came
 /// from gives it up if it was taken.
 pub fn App.drop(mut a: App, d: Dragged, to: u32, target: Option<Target>) -> Vec<Asked> needs { Machine } {
+    if d.win != to {
+        a.moved.clear()
+        let .Some(from) = a.at(d.win) else { return [] }
+        if !a.windows[from].still_dragging(d) { return [] }
+    }
     let taken = false
     let out = a.step(to, { mut s, mut tx =>
         let at: Target = target ?? .In { side: s.pane.id, at: .None }

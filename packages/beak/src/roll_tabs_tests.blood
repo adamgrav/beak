@@ -226,3 +226,75 @@ test "releasing a tab over the other side ends its original drag" {
         assert !s.pane.strip.dragging && s.pane.strip.held is .None
     }
 }
+
+test "a stale drag cannot retire an untitled draft after another edit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let app = App.new(1)
+        let from = app.open(.None, .None)
+        let to = app.open(.None, .None)
+        let _ = app.step(from, { mut s, mut tx => {
+            s.new_tab(mut tx)
+            s.pane.open[0].edit.insert("first")
+            s.typed(mut tx)
+        } })
+        let path = app.windows[0].pane.path() ?? ""
+        let d = { let s = app.windows[0]; s.dragged(s.pane.id, path) }
+        let _ = app.step(from, { mut s, mut tx => {
+            s.pane.open[0].edit.insert(" second")
+            s.typed(mut tx)
+        } })
+        let _ = app.drop(d, to, .Some(.Side { right: true }))
+        assert app.windows[0].edits.draft(path) == .Some("first second")
+        assert app.windows[0].has(path) && app.windows[1].edits.unsaved().is_empty()
+        assert app.windows[1].open_paths().is_empty() && app.movement().is_empty()
+    }
+}
+
+test "a later edit in one of two offered tabs cancels the entire move" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("stale-group", ["a", "b"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let id = app.windows[0].kin.id
+        let small = app.open(.Some(root.clone()), .Some(id))
+        let _ = app.step(small, { mut s, mut tx => {
+            for path in ["a", "b"] {
+                s.open_in_window(path, .None, true, mut tx)
+                s.pane.open[s.pane.active].edit.insert("draft ")
+                s.typed(mut tx)
+            }
+        } })
+        app.windows[0].closing = true
+        let _ = app.step(small, { mut s, mut tx => {
+            s.return_tabs(mut tx)
+            s.pane.open[s.pane.active].edit.insert("later ")
+            s.typed(mut tx)
+        } })
+        assert app.windows.len() == 2 && app.windows[0].key == main && !app.windows[0].closing
+        assert app.windows[0].edits.unsaved().is_empty() && !app.windows[0].has("a") && !app.windows[0].has("b")
+        assert app.windows[1].edits.draft("a") == .Some("draft a\n")
+        assert app.windows[1].edits.draft("b") == .Some("draft later b\n")
+        assert app.movement().is_empty()
+        let _ = app.step(small, { mut s, mut tx => s.return_tabs(mut tx) })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        assert app.windows[0].edits.draft("b") == .Some("draft later b\n")
+    }
+}
+
+test "detaching a tab cannot overwrite a later edit in the same step" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("late-detach", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let _ = app.step(main, { mut s, mut tx => {
+            s.open("a", .None, true, mut tx)
+            s.tab_to_window("a", .None, mut tx)
+            s.pane.open[0].edit.insert("later ")
+            s.typed(mut tx)
+        } })
+        assert app.windows.len() == 1 && app.windows[0].has("a")
+        assert app.windows[0].edits.draft("a") == .Some("later a\n") && app.movement().is_empty()
+    }
+}
