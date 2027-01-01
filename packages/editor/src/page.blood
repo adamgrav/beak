@@ -54,6 +54,8 @@ pub struct Page {
     end_flow: u64 = 0
     /// Where each paragraph starts, with the room above it, and where the last one ends.
     tops: Vec<f32> = []
+    /// Total height of each paragraph including its rooms, in the same order as pieces.
+    heights: Vec<f32> = []
     /// The paragraph of each room and how far it starts after others on the same side.
     room_tops: Vec<(u64, f32)> = []
     /// The byte range covered by each run of grounds, in paint order.
@@ -63,7 +65,6 @@ pub struct Page {
     spans_at: Vec<u64> = []
     /// The text that all this is of.
     rev: Option<u64> = .None
-    wide: f32 = 0.0
     held: Held = .Nothing
     x: f32 = 0.0
     y: f32 = 0.0
@@ -216,6 +217,7 @@ priv fn Page.arrange(mut p: Page, e: Edit) {
     p.give_rooms()
     p.bound_grounds()
     p.reuse(move old)
+    p.measure_pieces()
     p.stack()
     p.look_around(e)
     if restore > 0.0 {
@@ -363,29 +365,41 @@ priv fn Para.take(mut p: Para, mut old: Para) {
     p.flow = .Some(move f)
 }
 
-/// Adds up the heights.
-priv fn Page.stack(mut p: Page) {
-    p.tops.clear()
-    let y: f32 = 0.0
-    let wide: f32 = 0.0
-    // Reuse may move a measured paragraph to a different index.
+/// Reuse may move a measured paragraph to a different index.
+priv fn Page.measure_pieces(mut p: Page) {
+    p.heights.clear()
     let first: u64 = 0
     let end: u64 = 0
     for i in p.pieces {
-        p.tops.push(y)
-        y += i.above + i.h + i.below
-        if i.flow is .Some(f) {
-            wide = std.num.max(wide, f.wide)
-            if end == 0 { first = p.tops.len() - 1 }
-            end = p.tops.len()
+        p.heights.push(i.above + i.h + i.below)
+        if i.flow is .Some(_) {
+            if end == 0 { first = p.heights.len() - 1 }
+            end = p.heights.len()
         }
     }
     p.first_flow = first
     p.end_flow = end
+}
+
+/// Adds up the heights in reading order. Visiting just the heights keeps
+/// this pass small when a measurement changes on a very long page.
+priv fn Page.stack(mut p: Page) {
+    p.tops.clear()
+    let y: f32 = 0.0
+    for h in p.heights {
+        p.tops.push(y)
+        y += h
+    }
     p.tops.push(y)
-    p.wide = wide
-    let (_, room) = p.column()
-    let across = if p.frame.wraps { p.w } else { std.num.max(p.w, wide + p.w - room + CARET_ROOM) }
+    let across = p.w
+    if !p.frame.wraps {
+        let wide: f32 = 0.0
+        for i in p.first_flow..p.end_flow {
+            if p.pieces[i].flow is .Some(f) { wide = std.num.max(wide, f.wide) }
+        }
+        let (_, room) = p.column()
+        across = std.num.max(p.w, wide + p.w - room + CARET_ROOM)
+    }
     p.scroll.fit(p.w, p.h, across, y + p.frame.top + p.frame.bottom)
 }
 /// A caret after the last letter of a line shows as well.
@@ -401,6 +415,7 @@ priv fn Page.lay(mut p: Page, t: Text, caret: u64, i: u64) -> f32 {
     if p.frame.lean > 0.0 && p.frame.wraps { f.lean(room, p.frame.lean) }
     let more = f.h - p.pieces[i].h
     p.pieces[i].h = f.h
+    p.heights[i] = p.pieces[i].above + f.h + p.pieces[i].below
     p.pieces[i].known = !f.rough
     p.pieces[i].flow = .Some(move f)
     if p.first_flow == p.end_flow || i < p.first_flow { p.first_flow = i }
@@ -540,12 +555,20 @@ fn Flow.caret_at(f: Flow, row: u64, x: f32, ruler: Ruler) -> (Caret, u64, bool) 
     (Caret { upper, ..Caret.at(f.text_at(at)) }, f.text_at(under), on)
 }
 
+/// Update the scroll limits before jumping. A newly measured line may
+/// widen an unwrapped page without changing its height.
+priv fn Page.measure_target(mut p: Page, e: Edit, i: u64) {
+    if p.pieces[i].flow is .Some(_) { return }
+    let more = p.lay(e.text, p.focus(e.caret()), i)
+    if more != 0.0 || !p.frame.wraps { p.stack() }
+}
+
 /// Shows the caret, going no further than is needed.
 pub fn Page.reveal(mut p: Page, e: Edit) {
     p.reveals = true
     let c = e.caret()
     let i = p.piece_of(p.focus(c))
-    if p.lay(e.text, p.focus(e.caret()), i) != 0.0 { p.stack() }
+    p.measure_target(e, i)
     let (x, y, h) = p.place(c)
     let above = if i == 0 { p.frame.top } else { 0.0 }
     let below = if i + 1 == p.pieces.len() { p.frame.bottom } else { 0.0 }
@@ -559,7 +582,7 @@ pub fn Page.reveal(mut p: Page, e: Edit) {
 
 /// Shows a range in the middle if it is out of sight.
 pub fn Page.reveal_range(mut p: Page, e: Edit, from: u64, to: u64) {
-    if p.lay(e.text, p.focus(e.caret()), p.piece_of(from)) != 0.0 { p.stack() }
+    p.measure_target(e, p.piece_of(from))
     let (_, y, h) = p.place(Caret.at(from))
     if y < h * 2.0 && p.scroll.y > 0.0 || y + h * 2.0 > p.h { let _ = p.scroll.by(0.0, y - (p.h - h) / 2.0) }
     p.look_around(e, .Some(p.piece_of(from)))

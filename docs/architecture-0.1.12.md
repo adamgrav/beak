@@ -37,7 +37,9 @@ profiles. Edits saved to the same checkout affect both editors.
 [Startup](../packages/beak/src/main.blood) starts [display discovery](https://developer.apple.com/documentation/coregraphics/quartz-display-services) as settings load.
 AppKit still picks the current screen on the main thread. Desktop setup and
 the first Metal queue overlap workspace restoration. Beak keeps the first window
-hidden through the initial draw. A recovered dependent window
+hidden through the initial draw. The first regular window opens without
+an animation. The host restores the window’s animation policy before any
+later minimize or reopen. A recovered dependent window
 keeps its owner only if their worktree and owner ID agree. The journal
 reconciles unfinished transfers before claiming windows. Up to three
 independent folder reads can run at once. The saved order controls the
@@ -86,6 +88,14 @@ outlines, metrics and character map.
   The [replay check](../scripts/glyph-replay.m) tests the new placement
   against ordinary emission. Fractional motion, negative bearings and
   atlas changes matter. Keep shaping through Core Text for fallback.
+- A [page](../packages/editor/src/page.blood) tracks the range of paragraphs
+  that can have a layout. While scrolling, discard only the edges that
+  leave the retention window. Refresh estimated text widths within the
+  range and rebuild it when edits move paragraphs. Each paragraph keeps
+  one extra 32-bit height including adjacent rooms. Summing this compact
+  array in the original order preserves the same floating-point offsets.
+  [The layout tests](../packages/editor/src/page_tests.blood) compare eviction
+  with a full scan and check heights after jumps, edits and font changes.
 - [Markdown diff pages](../packages/beak/src/pages.blood) estimate distant
   content and reconcile measured heights around a source position. The
   [pairing algorithm](../packages/markdown/src/pairing.blood) bounds score
