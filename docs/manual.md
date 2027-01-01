@@ -206,7 +206,8 @@ checkboxes that changed marked. Source shows their lines again.
   If a selected file or the Git version that would replace it has changed since the diff was
   read, review the refreshed diff before trying again.
 - Beak uses your login shell's environment for Git operations, including when opened from the Dock.
-  To open a window promptly, the initial file list can use the environment that launched Beak.
+  The initial file list can use the environment that launched Beak. A login script can change the
+  Git executable on the search path. Repository and index overrides stay as they were at launch.
 - Git runs the repository's hooks, and what it says when a commit fails is shown. When Git takes longer
   than a second, the title bar says what it does, with a link that stops it.
 - To Git, a conflict is settled once its file is staged. Beak asks before it stages a file that still has

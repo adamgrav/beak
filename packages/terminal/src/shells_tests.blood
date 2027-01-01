@@ -1,7 +1,7 @@
 namespace terminal.tests
 
 /// All that real shells need, and what the app gives them.
-priv bundle Real = { terminal.Office, terminal.JobControl, std.sys.Clock, std.sys.Process }
+priv bundle Real = { repo.Shell, terminal.Office, terminal.JobControl, std.sys.Clock, std.sys.Process }
 
 const SECOND: u64 = 1000000000
 
@@ -31,8 +31,17 @@ fn pid_in(text: str) -> Option<str> {
     found
 }
 
+/// All that `program` prints, if it can be run.
+priv fn printed(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.Command { args: args.to_vec(), ..std.sys.command(program) }
+    match (try std.sys.run_bytes(command, 0)) {
+        .Ok(out) => .Some(std.text.from_utf8_lossy(out.stdout.view_of()))
+        .Err(_) => .None
+    }
+}
+
 fn runs_still(pid: str) -> bool needs { std.sys.Process } {
-    match terminal.printed("/bin/ps", ["-p", pid.clone(), "-o", "pid="]) { .Some(out) => !out.trim().is_empty(), .None => true }
+    match printed("/bin/ps", ["-p", pid.clone(), "-o", "pid="]) { .Some(out) => !out.trim().is_empty(), .None => true }
 }
 
 fn dies(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
@@ -66,7 +75,7 @@ fn staged(program: str, play: |mut terminal.Shells, mut terminal.Panel| -> () fr
 fn joined(p: terminal.Panel) -> str { p.text().replace("\n", "").replace(" ", "") }
 
 test "runs a shell and hangs up on it" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -98,7 +107,7 @@ fn check(seen: Vec<bool>, steps: u64) needs { std.test.Asserts } {
 }
 
 test "a terminal goes when its shell ends" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -118,7 +127,7 @@ test "a terminal goes when its shell ends" {
 }
 
 test "a shell that can't be started" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/nowhere/sh") { mut s, mut p =>
             let rest = s.carry(1, mut p, "/")
@@ -130,7 +139,7 @@ test "a shell that can't be started" {
 }
 
 test "a program that does not read holds up nobody" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -154,7 +163,7 @@ test "a program that does not read holds up nobody" {
 }
 
 test "all output arrives, even when nobody looks for a while" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -168,7 +177,7 @@ test "all output arrives, even when nobody looks for a while" {
 }
 
 test "only a live foreground job in this tab is a review destination" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -213,7 +222,7 @@ test "only a live foreground job in this tab is a review destination" {
 }
 
 test "a shell started inside the terminal cannot receive review notes" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Fixed(plain_vars()) } {
         let seen: Vec<bool> = []
         staged("/bin/sh") { mut s, mut p =>
             let rest: Vec<terminal.Ask> = []
@@ -240,9 +249,24 @@ test "the variables of a shell" {
 
 test "the shell of the user" {
     provide { std.sys.Host } {
-        assert terminal.users_shell(["SHELL=/bin/some"]) == "/bin/some"
+        assert repo.users_shell(["SHELL=/bin/some"]) == "/bin/some"
         // The one a Nix shell names is not the user's.
-        assert terminal.users_shell(["SHELL=/bin/some", "IN_NIX_SHELL=1"]) != "/bin/some"
-        assert terminal.users_shell(["USER=nobody-is-called-this"]) == "/bin/zsh"
+        assert repo.users_shell(["SHELL=/bin/some", "IN_NIX_SHELL=1"]) != "/bin/some"
+        assert repo.users_shell(["USER=nobody-is-called-this"]) == "/bin/zsh"
+    }
+}
+
+test "a terminal can start with the login path before the login environment is ready" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, terminal.JobControl, repo.WakePipe, std.tasks.PoolTasks, repo.Shell.Login(["SHELL=/bin/sh"], "") } {
+        let seen: Vec<bool> = []
+        assert repo.Shell.provisional()
+        staged("") { mut s, mut p =>
+            let rest: Vec<terminal.Ask> = []
+            p.send("echo current=$$SHELL\r")
+            seen.push(until(mut s, mut p, mut rest) { p, _s => joined(p).contains("current=/bin/sh") })
+            seen.push(p.titles() == ["sh"])
+        }?
+        check(seen, 2)
+        assert repo.Shell.provisional() && repo.Shell.login_path() == .Some("/bin/sh")
     }
 }

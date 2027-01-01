@@ -46,7 +46,9 @@ claims, tabs and frontmost window even when a read fails.
 The [Git listing](../packages/repo/src/list.blood) collects tracked,
 untracked and missing paths with a single [ls-files](https://git-scm.com/docs/git-ls-files) call. The first listing can use the
 process environment while the login shell starts. Subsequent commands
-use the login environment's Git. The [shell merge](../packages/repo/src/shell.blood)
+use the login environment's Git. Git workers and terminals share the
+login program path on demand. A Finder launch without `SHELL` no longer
+has to run `dscl` before setting up the window. The [shell merge](../packages/repo/src/shell.blood)
 preserves the launching process's choice of repository, working tree,
 index, object directory and discovery settings. A shell startup script
 can otherwise redirect a later read or write with [Git environment
