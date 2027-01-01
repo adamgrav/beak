@@ -17,13 +17,14 @@ from projects import contents, environment, make, verify
 from stress import check_peer, fixture, state
 
 FILES = ("offscreen.py", "offscreen.c", "peer.c", "verify_tail.c", "projects.py",
-         "build.py", "stress.py", "measure.py")
+         "build.py", "stress.py", "measure.py", "agent.py", "exercise.py")
 
 
 def build(dest, revision):
     dest.mkdir(parents=True)
     for name in FILES:
         shutil.copyfile(HERE / name, dest / name)
+    (dest / "exercise.py").chmod(0o700)
     for name, flags in [("peer", []), ("verify_tail", ["-framework", "CoreFoundation",
                           "-framework", "CoreGraphics", "-framework", "ImageIO"])]:
         run(dest, "/usr/bin/clang", "-Wall", "-Werror", "-O2", "-mmacosx-version-min=15.0",
@@ -39,6 +40,9 @@ def build(dest, revision):
         if commands.count("Terminal") != 1:
             raise ValueError("No unique Terminal command")
         terminal = commands.index("Terminal") + 1
+        if commands.count("SendReviewNotesToTerminal") != 1:
+            raise ValueError("No unique Send Review command")
+        review = commands.index("SendReviewNotesToTerminal") + 1
         shutil.copyfile(dest / "offscreen.c", package / "offscreen.c")
         manifest = package / "package.blood"
         before = 'macos: Link { frameworks: ["AppKit"] }'
@@ -46,13 +50,13 @@ def build(dest, revision):
             raise ValueError("Unexpected Beak package")
         manifest.write_text(manifest.read_text().replace(
             before, 'macos: Link { c_sources: ["offscreen.c"], '
-            f'c_flags: ["-O2", "-DTERMINAL_COMMAND={terminal}"], '
+            f'c_flags: ["-O2", "-DTERMINAL_COMMAND={terminal}", "-DREVIEW_COMMAND={review}"], '
             'frameworks: ["AppKit"] }'
         ))
         os.environ["BLOOD_DB"] = str(Path(tmp) / "db")
         run(source, "blood", "build", "beak.main", "--release", "-o", dest / "blood")
         info = dict(commit=commit, compiler=output(source, "blood", "--version"),
-                    terminal_command=terminal, files=hashes(dest))
+                    terminal_command=terminal, review_command=review, files=hashes(dest))
         (dest / "input.json").write_text(json.dumps(info, indent=2) + "\n")
 
 

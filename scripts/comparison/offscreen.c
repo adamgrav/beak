@@ -46,6 +46,40 @@ static void mark(int step, int wheels) {
             r.ri_phys_footprint, r.ri_lifetime_max_phys_footprint, r.ri_user_time + r.ri_system_time);
 }
 
+// The interactive exercise uses this same private host and driver. Each
+// byte from its parent chooses one action. No input goes to the desktop.
+static void *interact(void *arg) {
+    char c;
+    int count = 0;
+    while (read(0, &c, 1) == 1) {
+        switch (c) {
+            case 'T':
+                post(13, 0, 0, 0);
+                post(11, 0, TERMINAL_COMMAND, 0);
+                break;
+            case 'P': post(11, 0, REVIEW_COMMAND, 0); break;
+            case 'K':
+                post(8, 0, 0, 'a');
+                post(8, 0, 0, 0x03bb);
+                post(8, 0, 0, 0x6c34);
+                post(8, 0, 0, 0x1f331);
+                post(7, 0, 0xf700, 0); // Up
+                post(7, 0, 13, 0);     // Return
+                break;
+            case 'S': post(2, 0, 948 * 16, 680 * 16); break;
+            case 'L': post(2, 0, 1180 * 16, 760 * 16); break;
+            case 'X': post(8, 0, 0, 'x'); break;
+            case 'Y': post(8, 0, 0, 'y'); break;
+            case 'I': post(7, 8, 'c', 0); break;
+            case 'C': post(7, 0, 27, 0); break; // Escape
+            case 'Q': post(10, 1, 0, 0); break;
+            default: _exit(86);
+        }
+        fprintf(stderr, "ACTION %d %c\n", ++count, c);
+    }
+    return NULL;
+}
+
 static void *play(void *arg) {
     int count = atoi(getenv("LAB_APP_SOAK")) / 10;
     if (count < 2 || count > 8640) _exit(83);
@@ -92,6 +126,6 @@ __attribute__((constructor)) static void trial(void) {
     if (argc != 4 || strcmp(argv[2], "--headless-render") ||
         !getenv("BEAK_STATE") || !getenv("LAB_APP_SOAK")) _exit(84);
     pthread_t thread;
-    if (pthread_create(&thread, NULL, play, NULL)) _exit(85);
+    if (pthread_create(&thread, NULL, getenv("LAB_TUI") ? interact : play, NULL)) _exit(85);
     pthread_detach(thread);
 }

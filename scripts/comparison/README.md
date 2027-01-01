@@ -394,3 +394,32 @@ Keep the entire staged directory, including `input.json` and `endurance/`.
 Re-audit only your own trusted builds. The audit checks the build and
 fixture hashes, reads the saved session and uses the staged image verifier.
 A missing receipt, a skipped cycle or a mismatched reply fails the test.
+
+## A foreground job in a private terminal
+
+The same offscreen build supports a separate interactive exercise. Use the
+dedicated test Mac with its existing Python 3 interpreter and a fresh name.
+The peer is a small local program. It accepts no commands and contacts no
+external service. It runs only in the PTY inside the test app.
+
+```sh
+python3 -B agent.py . --live review --turns 3600
+python3 -B agent.py . --audit review
+```
+
+The exercise starts at a shell prompt advertising bracketed paste. Beak
+must decline to send a review there. The peer then hands the PTY to a new
+foreground process group. This job enters the alternate screen, switches
+cursor mode, reads typed Unicode, receives a resize, redraws a changing
+diff, and checks a cursor reply every 12 updates. It must receive one
+complete fenced review in a bracketed paste with no trailing Return.
+
+The driver requests Quit while the job is in front, types a character
+that the dialog must consume, cancels and uses the Terminal command to
+restore keyboard focus. The same job must receive the next character
+and Control-C. Finally the original shell regains the PTY and writes
+10,000 rows. The final image must contain the terminal’s colour marker,
+with the source unchanged and no accidental editor draft. Keep
+`interactive/` with the build for rechecking. The count measures
+updates sent by the peer. Neither it nor a cursor reply establishes the
+number of frames visible on a display.
