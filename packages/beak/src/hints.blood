@@ -1,12 +1,29 @@
 /// The shape of the pointer, and the words that show where it rests.
 namespace beak
 
-/// The pointer as it was last looked at, so that things are looked up only once it moves.
+/// The native cursor and tooltip areas can change without a mouse move.
+/// Keep the cheap inputs separate from querying the full accessibility tree.
+@derive(Eq, Copy)
+priv struct Hover {
+    link: bool
+    terminal_link: bool
+    diff: Option<ui.PointerCursor>
+    covered: bool
+    screen: Screen
+    sidebar: bool
+    changes_y: f32
+    commits_y: f32
+    compared_y: f32
+    notes_y: f32
+}
+
+/// Last pointer position and the controls under it.
 pub struct Pointing {
     win: u32 = 0
     x: f64 = -1.0
     y: f64 = -1.0
     pressed: bool = false
+    priv hover: Option<Hover> = .None
     /// The tips of each window.
     tips: Vec<(u32, Vec<mac.Tip>)> = []
 }
@@ -155,19 +172,37 @@ priv fn Window.add_acts(s: Window, r: mac.Rect, mut out: Vec<mac.Tip>) {
     }
 }
 
-/// Looks at where the pointer is, if it moved. `at` stands in for it in a script.
+fn Pointing.changed(mut p: Pointing, s: Window, here: (f64, f64), pressed: bool) -> bool {
+    let hover = Hover {
+        link: s.is_over_link()
+        terminal_link: s.terminals.is_over_link()
+        diff: if s.changes.facing is .Some(_) { .Some(s.changes.d.pointer()) } else { .None }
+        covered: s.edits.ask is .Some(_) || s.palette is .Some(_) || s.enlarged is .Some(_)
+        screen: s.screen
+        sidebar: s.sidebar_open
+        changes_y: s.source.tree.scroll.y
+        commits_y: s.source.commits.scroll.y
+        compared_y: s.source.compared.scroll.y
+        notes_y: s.review.list.scroll.y
+    }
+    if p.win == s.key && p.x == here.0 && p.y == here.1 && p.pressed == pressed && p.hover == .Some(hover) { return false }
+    p.win = s.key
+    p.x = here.0
+    p.y = here.1
+    p.pressed = pressed
+    p.hover = .Some(hover)
+    true
+}
+
+/// Refresh the pointer after a move or a change underneath it. `at` supplies scripted coordinates.
 pub fn World.point(mut w: World, mut r: ui.app.Runner<u32, Msg>, at: Option<(f64, f64)> = .None) needs { ui.WindowHost, mac.Mac } {
     let win = w.front()
     let host = w.host(win)
     if host == 0 { return }
     let here = at ?? mac.pointer_in(host)
     let pressed = mac.is_pressed()
-    if w.pointing.win == win && w.pointing.x == here.0 && w.pointing.y == here.1 && w.pointing.pressed == pressed { return }
-    w.pointing.win = win
-    w.pointing.x = here.0
-    w.pointing.y = here.1
-    w.pointing.pressed = pressed
     let .Some(i) = w.app.at(win) else { return }
+    if !w.pointing.changed(w.app.windows[i], here, pressed) { return }
     let zoom = w.zoom.to_f64() / 1000.0
     let areas = mac.areas(host)
     for k in 0..areas.len() { areas[k].rect = scaled(areas[k].rect, 1.0 / zoom) }
