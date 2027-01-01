@@ -7,7 +7,10 @@ pub struct Ruler {
     host: u64 = 0
     /// A face can change while its digit width stays the same.
     generation: u64 = 0
+    // A negative entry is waiting for the host. Queue its text just
+    // once, but count every miss so each affected layout stays rough.
     widths: Map<u64, f32> = Map.new()
+    waiting: u64 = 0
     missed: Vec<Missed> = []
 }
 
@@ -23,6 +26,7 @@ pub fn Ruler.follow(mut r: Ruler, host: u64) {
     r.host = host
     r.widths = Map.new()
     r.missed.clear()
+    r.waiting = 0
 }
 pub fn Ruler.host(r: Ruler) -> u64 { r.host }
 pub fn Ruler.generation(r: Ruler) -> u64 { r.generation }
@@ -38,14 +42,24 @@ priv fn name_of(text: str, font: ui.Font) -> u64 {
 priv fn guess(text: str, size: f32) -> f32 { std.text.str_width(text).to_f32() * size * 0.6 }
 
 /// The width of `text` in points, or a guess as long as it has not been measured.
-pub fn Ruler.known(r: Ruler, text: str, font: ui.Font) -> f32 { r.widths.lookup(name_of(text, font)) ?? guess(text, font.effective_pt()) }
+pub fn Ruler.known(r: Ruler, text: str, font: ui.Font) -> f32 {
+    if r.widths.lookup(name_of(text, font)) is .Some(w) && w >= 0.0 { return w }
+    guess(text, font.effective_pt())
+}
 
 /// As `known`, but what is not known will be.
 pub fn Ruler.width(mut r: Ruler, text: str, font: ui.Font) -> f32 {
     if text.is_empty() { return 0.0 }
     let name = name_of(text, font)
-    if r.widths.lookup(name) is .Some(w) { return w }
-    if r.host != 0 { r.miss(name, "$text", font) }
+    let width = r.widths.lookup(name)
+    if width is .Some(w) && w >= 0.0 { return w }
+    if r.host != 0 {
+        r.waiting += 1
+        if width is .None {
+            r.widths.insert(name, -1.0)
+            r.miss(name, "$text", font)
+        }
+    }
     guess(text, font.effective_pt())
 }
 
@@ -56,15 +70,15 @@ priv fn Ruler.miss(mut r: Ruler, name: u64, move text: str, font: ui.Font) {
 /// Measures what was missed. Says whether there was anything, so that it is worth laying out again.
 pub fn Ruler.settle(mut r: Ruler) -> bool needs { ui.WindowHost } {
     if r.missed.is_empty() { return false }
-    if r.widths.len() + r.missed.len() > MOST { r.widths = Map.new() }
+    if r.widths.len() > MOST { r.widths = Map.new() }
     for m in r.missed {
-        if r.widths.contains(m.name) { continue }
         let w = ui.WindowHost.measure_text(r.host, m.text, m.size, m.face.to_u64(), m.text[..0])
         r.widths.insert(m.name, if std.f32.is_finite(w) && w > 0.0 { w } else { guess(m.text, m.size) })
     }
     r.missed.clear()
+    r.waiting = 0
     true
 }
 
-/// How many pieces of text wait to be measured.
-fn Ruler.waits(r: Ruler) -> u64 { r.missed.len() }
+/// How many times a layout has needed an unmeasured width since the last reply.
+fn Ruler.waits(r: Ruler) -> u64 { r.waiting }
