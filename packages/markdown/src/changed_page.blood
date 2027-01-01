@@ -199,10 +199,8 @@ priv fn above(b: Body) -> f32 {
     }
 }
 
-/// Decides what shows.
-priv fn ChangedPage.build(mut p: ChangedPage, mut shelf: Shelf) {
-    let rows: Vec<Shown> = []
-    let (names_old, names_new) = (names_in(p.old), names_in(p.new))
+/// Estimating and mounting must agree on which unchanged runs collapse.
+priv fn ChangedPage.shown_pairs(p: ChangedPage) -> (Vec<bool>, bool) {
     let many = p.pairs.len()
     let shows: Vec<bool> = []
     let any = false
@@ -212,12 +210,103 @@ priv fn ChangedPage.build(mut p: ChangedPage, mut shelf: Shelf) {
         any = any || near
         shows.push(near)
     }
+    (move shows, any)
+}
+
+priv fn ChangedPage.run_in(p: ChangedPage, shows: [bool], i: u64) -> (u64, bool) {
+    let hidden = 0u64
+    while i + hidden < shows.len && !shows[i + hidden] { hidden += 1 }
+    let open = false
+    if hidden >= FEW { for o in p.opened { if o == i { open = true } } }
+    (hidden, open)
+}
+
+priv fn estimate_breaks(text: str) -> u64 {
+    let n = 0u64
+    for i in 0..text.len { if std.text.byte(text, i) == 10u8 { n += 1 } }
+    n
+}
+
+priv fn estimate_line(l: ProseLine, first: bool, whole: bool) -> f32 {
+    let gap: f32 = if first { 0.0 } else if l.marker == .None { 8.0 } else { 4.0 }
+    let rule: f32 = if !whole { 0.0 } else if l.level == 1 { 9.0 } else if l.level == 2 { 7.0 } else { 0.0 }
+    let rows = 1u64
+    for word in l.words { rows += estimate_breaks(word.text) }
+    gap + base_of(l.level).line_h * rows.to_f32() + rule
+}
+
+priv fn estimate_block(body: Body, old: Option<view Body>) -> f32 {
+    match body {
+        .Prose { lines } => {
+            let h: f32 = 0.0
+            if old is .Some(.Prose { lines: before }) {
+                let rows = compare_lines(before, lines)
+                for i in 0..rows.len() {
+                    let line: view ProseLine = match rows[i] {
+                        .Removed { old: j } => before[j]
+                        .Same { new: j, .. } | .Changed { new: j, .. } | .Added { new: j } => lines[j]
+                    }
+                    h += estimate_line(line, i == 0, false)
+                }
+            } else {
+                for i in 0..lines.len() { h += estimate_line(lines[i], i == 0, true) }
+            }
+            h
+        }
+        .Table { rows, .. } => {
+            let n = if old is .Some(.Table { rows: before, .. }) { compare_tables(before, rows).1.len() } else { rows.len() }
+            2.0 + 35.0 * n.to_f32()
+        }
+        .Code { lines, .. } => {
+            let n = if old is .Some(.Code { lines: before, .. }) { compare_code(before, lines).len() } else { lines.len() }
+            20.0 + CODE_LINE_H * n.to_f32()
+        }
+        .Other { source } => LINE_H * (1u64 + estimate_breaks(source.trim_end_view())).to_f32()
+    }
+}
+
+/// Height of a small unvisited comparison, without constructing text runs,
+/// requesting pictures or measuring fonts. Wrapping is corrected on approach.
+pub fn ChangedPage.estimate(p: ChangedPage) -> f32 {
+    let (shows, any) = p.shown_pairs()
+    let h = 8.0 + BOTTOM
+    let i = 0u64
+    while i < p.pairs.len() {
+        let (hidden, open) = p.run_in(shows, i)
+        if hidden >= FEW && !open {
+            h += 24.0 + FOLD_H
+            i += hidden
+            continue
+        }
+        for at in i..i + std.num.max(hidden, 1) {
+            let pair = p.pairs[at]
+            let body: view Body = match pair {
+                .Removed { old: j } => p.before[j].body
+                .Same { new: j, .. } | .Changed { new: j, .. } | .Added { new: j } => p.after[j].body
+            }
+            h += if at == 0 { 8.0 } else { above(body) }
+            if pair is .Changed { old: j, .. } { h += estimate_block(body, .Some(p.before[j].body)) }
+            else { h += estimate_block(body, .None) }
+        }
+        i += std.num.max(hidden, 1)
+    }
+    h + if any { 0.0 } else { 40.0 }
+}
+
+/// An off-screen selection still owns its endpoints until it is released.
+pub fn ChangedPage.engaged(p: ChangedPage) -> bool {
+    p.held || p.pressed is .Some(_) || p.selected is .Some(_)
+}
+
+/// Decides what shows.
+priv fn ChangedPage.build(mut p: ChangedPage, mut shelf: Shelf) {
+    let rows: Vec<Shown> = []
+    let (names_old, names_new) = (names_in(p.old), names_in(p.new))
+    let many = p.pairs.len()
+    let (shows, any) = p.shown_pairs()
     let i = 0u64
     while i < many {
-        let hidden = 0u64
-        while i + hidden < many && !shows[i + hidden] { hidden += 1 }
-        let open = false
-        for o in p.opened { if o == i { open = true } }
+        let (hidden, open) = p.run_in(shows, i)
         if hidden >= FEW && !open {
             rows.push(Shown { above: 12.0, fate: .Same, changed: false, inside: .Fold { first: i, many: hidden } })
             i += hidden

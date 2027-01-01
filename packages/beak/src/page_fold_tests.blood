@@ -147,3 +147,63 @@ test "a picture diff keeps its height when earlier images leave the shelf" {
     s.fit_leaves(500.0)
     assert s.changes.leaves[0].h > 240.0 && s.changes.leaves[0].h < original
 }
+
+priv fn many_pages(n: u64) -> Window {
+    let s = page_fold_window("first.md", PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+    let keys: Vec<str> = [" false first.md"]
+    for i in 1..n {
+        let path = "another-$i.md"
+        let change = page_fold_change(path, PAGE_FOLD_OLD, PAGE_FOLD_NEW)
+        keys.push(" false $path")
+        s.changes.keys.push(Side { staged: false, path })
+        s.changes.places.push(i)
+        s.changes.files.push(diff_of(change, PAGE_FOLD_NEW))
+        s.snapshot.changes.push(change)
+    }
+    s.changes.d.rows.show(s.changes.files, keys)
+    s.changes.d.fit(s.changes.files, 640.0, 200.0)
+    s.pages = true
+    s
+}
+
+test "unvisited Markdown pages have height without building views, even after a far jump" {
+    let s = many_pages(48)
+    s.fit_leaves(622.0)
+    assert s.changes.leaves.len() == 48
+    assert s.changes.leaves[0].page is .Some(_)
+    assert s.changes.leaves[12].page is .None && s.changes.leaves[12].h > 56.0
+    assert s.changes.leaves[32].page is .None && s.changes.leaves[32].h > 56.0
+    s.changes.d.scroll_to_file(s.changes.files, 32)
+    s.fit_leaves(622.0)
+    assert s.changes.d.visible_file() == .Some(32)
+    assert s.changes.d.scroll.y == s.changes.d.rows.top(32).to_f32()
+    assert s.changes.leaves[32].page is .Some(_)
+    assert s.changes.leaves[12].page is .None
+}
+
+test "large unvisited pages take their estimate from the hunks, including deleted lines" {
+    let source = ""
+    for _ in 0..2000 { source.push("word word word word\n\n") }
+    let add = diff_of(page_fold_change("large.md", "# Before\n", source), source)
+    let remove = diff_of(page_fold_change("large.md", source, "# After\n"), "# After\n")
+    assert page_estimate(add, []) == 56.0 + 4000.0 * 23.0
+    assert page_estimate(remove, []) == 56.0 + 4000.0 * 23.0
+}
+
+test "an evicted Markdown page keeps open folds without keeping its views or jumping" {
+    let s = many_pages(48)
+    s.fit_leaves(622.0)
+    let .Some(p) = std.mem.take(mut s.changes.leaves[0].page) else { assert false; return }
+    p.open_folds([2u64])
+    s.changes.leaves[0].page = .Some(p)
+    s.fit_leaves(622.0)
+    let open = s.changes.leaves[0].h
+    s.changes.d.scroll_to_file(s.changes.files, 36)
+    s.fit_leaves(622.0)
+    assert s.changes.leaves[0].page is .None && s.changes.leaves[0].h == open
+    assert s.changes.leaves[0].folds == [2u64]
+    s.changes.d.scroll_to_file(s.changes.files, 0)
+    s.fit_leaves(622.0)
+    let .Some(again) = s.changes.leaves[0].page else { assert false; return }
+    assert again.folds() == [2u64] && again.height() == open
+}
