@@ -96,6 +96,7 @@ def verify(checkout, raw):
         if not raw:
             check_mask(work)
             check_weighted_letters(work)
+            check_group_clips(work)
         env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))
         failed = []
         if not raw:
@@ -126,6 +127,23 @@ def check_mask(work):
         '    assert ui.InputMask.empty().is_empty()'
     )
     file.write_text(text)
+
+
+def check_group_clips(work):
+    # Recompute every reused clip in the disposable toolkit. The four lanes
+    # include packed integers, so compare the bits even for NaNs.
+    src = work / 'pkg/ui/gpu/paint_text.blood'
+    text = src.read_text()
+    at = '            run.clip = encoded'
+    if text.count(at) != 1:
+        raise ValueError('Check the text group clip cache against upstream')
+    text = text.replace(at, '''            let again = apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, scale * it.scale, it.run_style, scale_y * it.scale)
+            matched_group_clip((run.align | extra) == again.align)
+            for lane in 0u64..4u64 {
+                matched_group_clip(std.simd.f32x4.to_array(encoded)[lane].to_bits() == std.simd.f32x4.to_array(again.clip)[lane].to_bits())
+            }
+            run.clip = encoded''')
+    src.write_text(text + '\npriv fn matched_group_clip(ok: bool) requires ok { () }\n')
 
 
 def checked_glyphs(text):
