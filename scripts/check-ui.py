@@ -128,6 +128,25 @@ def check_mask(work):
     file.write_text(text)
 
 
+def checked_glyphs(text):
+    # In the disposable toolkit only, emit the same run both ways. Compare
+    # every byte, including subpixel placement, colors, UVs and clip indices.
+    at = '        *out_count += f->count;'
+    if text.count(at) != 1:
+        raise ValueError('Check the glyph replay path against upstream')
+    return text.replace(at, '''        GlyphInst expected[32];
+        if (!f->count || f->count > 32) abort();
+        memcpy(expected, out, f->count * sizeof(*out));
+        f->simple = false;
+        bool ok = emit_flat_line(m, f, origin_x_pt, baseline_y_pt, shift_px, loose,
+                                 col, weight, clip_ix, out_glyphs, out_count);
+        f->simple = true;
+        if (!ok || *out_count != start + f->count ||
+            memcmp(expected, (GlyphInst *)out_glyphs->items + start, f->count * sizeof(*out))) abort();
+        for (uint32_t j = start; j < *out_count; j++)
+            if (glyph_textures(out_glyphs)[j] != 0u) abort();''')
+
+
 def check_weighted_letters(work):
     # Keep the upstream emoji pixel, alpha and repeat-frame checks. Count
     # uploads separately so a reused emoji cannot hide a new monochrome shape.
@@ -140,7 +159,7 @@ def check_weighted_letters(work):
     s = s.replace('uint64_t ui_metal_test_glyph_uploads(',
                   'uint64_t beak_color_uploads(UiMetal *m) { return m->test_color_uploads; }\n'
                   'uint64_t ui_metal_test_glyph_uploads(')
-    metal.write_text(s)
+    metal.write_text(checked_glyphs(s))
 
     smoke = work / 'pkg/ui/mac/smoke_mac.m'
     s = smoke.read_text()

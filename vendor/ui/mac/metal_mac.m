@@ -169,7 +169,15 @@ typedef struct { CTFontRef font; double size; uint32_t font_id, count; bool colo
 typedef struct { float x, y; CGGlyph glyph; } FlatGlyph;
 // Runs and then glyphs share the same allocation. A label that never uses
 // the cache (including those on the ASCII fast path) keeps only a pointer.
-typedef struct { uint32_t bytes, run_count; FlatRun runs[]; } FlatLine;
+typedef struct {
+    uint32_t bytes, run_count;
+    bool simple, seen;
+    uint8_t weight;
+    uint32_t atlas_size, count;
+    float origin, scale;
+    GlyphInst *glyphs;
+    FlatRun runs[];
+} FlatLine;
 typedef struct {
     CTLineRef line;
     CTLineRef trunc;      // `line` cut with "…" to `trunc_w` points, or NULL.
@@ -2651,6 +2659,7 @@ static void free_flat(UiMetal *m, FlatLine **slot) {
     if (!f) return;
     for (uint32_t i = 0; i < f->run_count; i++) CFRelease(f->runs[i].font);
     if (m) m->flat_bytes -= f->bytes;
+    free(f->glyphs);
     free(f);
     *slot = NULL;
 }
@@ -4011,6 +4020,9 @@ static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {
     if (!f) return false;
     f->bytes = (uint32_t)need;
     f->run_count = 0;
+    f->simple = nruns == 1 && total <= 32;
+    f->seen = false;
+    f->glyphs = NULL;
     FlatGlyph *glyphs = (FlatGlyph *)(f->runs + nruns);
     enum { BATCH = 256 };
     CGGlyph gs[BATCH];
@@ -4035,6 +4047,12 @@ static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {
         };
     }
     if (at != total) { free_flat(NULL, &f); return false; }
+    if (f->simple) {
+        if (f->runs[0].color) f->simple = false;
+        for (CFIndex j = 0; j < total; j++) {
+            if (glyphs[j].y != 0.0f || !isfinite(glyphs[j].x)) f->simple = false;
+        }
+    }
     m->flat_bytes += need;
     *out = f;
     return true;
@@ -4047,6 +4065,30 @@ static bool emit_flat_line(
 ) {
     float sc = m->scale;
     const FlatGlyph *g = (const FlatGlyph *)(f->runs + f->run_count);
+    // Single-font baseline-aligned runs have the same atlas quads after
+    // vertical scrolling. Recompute the baseline and the clip every frame.
+    uint32_t start = *out_count;
+    uint64_t dropped = m->frame_dropped_glyphs;
+    uint32_t atlas_size = m->atlas_size;
+    float base = roundf(baseline_y_pt * sc);
+    bool simple = f->simple && fabsf(origin_x_pt) < 1048576.0f && fabsf(base) < 1048576.0f &&
+                  !shift_px[0] && !shift_px[1] && !loose && m->atlas_tex;
+    if (simple && f->glyphs && weight == f->weight && f->origin == origin_x_pt &&
+        f->scale == sc && f->atlas_size == m->atlas_size && font_for_id(m, f->runs[0].font_id)) {
+        while (out_glyphs->capacity - start < f->count) {
+            if (!grow_glyphs(m, out_glyphs)) return false;
+        }
+        GlyphInst *out = (GlyphInst *)out_glyphs->items + start;
+        memset(glyph_textures(out_glyphs) + start, 0, f->count * sizeof(uint16_t));
+        for (uint32_t j = 0; j < f->count; j++) {
+            out[j] = f->glyphs[j];
+            out[j].pos[1] += base;
+            memcpy(&out[j].color, col, sizeof(out[j].color));
+            out[j].clip_ix = clip_ix;
+        }
+        *out_count += f->count;
+        return true;
+    }
     for (uint32_t r = 0; r < f->run_count; r++) {
         FlatRun *run = &f->runs[r];
         // The number of a font is given up when many others were used since.
@@ -4056,6 +4098,32 @@ static bool emit_flat_line(
             if (!emit_glyph_inst(m, run->font, run->font_id, single_bin, run->color, g->glyph,
                                  (origin_x_pt + g->x) * sc, (baseline_y_pt - g->y) * sc,
                                  shift_px, loose, col, weight, clip_ix, out_glyphs, out_count)) return false;
+        }
+    }
+    if (simple && atlas_size == m->atlas_size && !m->glyph_budget_short && dropped == m->frame_dropped_glyphs) {
+        // Cache repeated labels only, never dedicated textures, fallback
+        // boxes, partial runs, or text computed across atlas growth.
+        if (!f->seen) { f->seen = true; return true; }
+        uint32_t count = *out_count - start;
+        if (!count || count > f->runs[0].count) return true;
+        for (uint32_t j = start; j < *out_count; j++)
+            if (glyph_textures(out_glyphs)[j] != 0u) return true;
+        if (!f->glyphs) {
+            size_t need = sizeof(GlyphInst) * f->runs[0].count;
+            if (m->flat_bytes + need > FLAT_CACHE_MAX_BYTES) return true;
+            f->glyphs = malloc(need);
+            if (!f->glyphs) return true;
+            f->bytes += need;
+            m->flat_bytes += need;
+        }
+        f->weight = weight;
+        f->origin = origin_x_pt;
+        f->scale = sc;
+        f->atlas_size = m->atlas_size;
+        f->count = count;
+        for (uint32_t j = 0; j < count; j++) {
+            f->glyphs[j] = ((GlyphInst *)out_glyphs->items)[start + j];
+            f->glyphs[j].pos[1] -= base;
         }
     }
     return true;
