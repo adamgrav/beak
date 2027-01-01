@@ -61,11 +61,11 @@ def command(project, kind, n, shot, original=False):
     return prefix + "mark start\n" + actions + suffix + "wait 250\nquit\n"
 
 
-def run(exe, root, out, commands, kind, old, window=False, wait_ready=True):
+def run(exe, root, out, commands, kind, old, window=False, wait_ready=True, rust_wheel="marker", home=None):
     verify(root)
     if contents(root) != old:
         raise ValueError("The fixture has changed")
-    env = environment(out, root.parent)
+    env = environment(home or out, root.parent)
     script = out / "actions.txt"
     script.write_text(commands)
     env["LAB_SCRIPT"] = str(script)
@@ -75,8 +75,10 @@ def run(exe, root, out, commands, kind, old, window=False, wait_ready=True):
         env["LAB_TIMING"] = "1"
     if window:
         env.update(LAB_WINDOW_SAMPLES="1", DYLD_INSERT_LIBRARIES=str(exe.parent / "window.dylib"))
-    if exe.name.startswith("rust"):
+    if exe.name.startswith("rust") and rust_wheel != "native":
         env["LAB_RESPONDER"] = "1"
+        if rust_wheel == "consume":
+            env["LAB_CONSUME"] = "1"
     with (out / "log").open("wb") as log:
         begin = clock.mach_absolute_time() * NS_PER_TICK * 1e-9
         with subprocess.Popen(
@@ -101,6 +103,28 @@ def run(exe, root, out, commands, kind, old, window=False, wait_ready=True):
     return begin, ready
 
 
+def ownership(lines, begin):
+    """Match the first successful layer, focus, visibility and any observer to one window."""
+    records = [s.split() for s in lines if s.startswith("LAB owner ")]
+    if not records:
+        return {}  # Earlier generic comparison stages predate this independent check.
+    (owner,) = records
+    if len(owner) != 7 or owner[4:] != ["1", "1", "1"] or int(owner[3]) <= 0:
+        raise ValueError("First drawable, keyboard focus or visibility belonged to a different window")
+    attached = [s.split() for s in lines if s.startswith(("OBS request ", "KEY focus "))]
+    if any(s[-1] != owner[3] for s in attached):
+        raise ValueError("Observer or key was attached to another window")
+    offset = 1000 * (float(owner[2]) - begin)
+    if not math.isfinite(offset) or offset <= 0:
+        raise ValueError("Missing or implausible first drawable request")
+    return dict(launch_window=int(owner[3]), first_request_ms=offset)
+
+
+def wheel_route(lines, wanted):
+    if [s for s in lines if s.startswith("LAB wheel-route ")] != ["LAB wheel-route " + wanted]:
+        raise ValueError("Wheel dispatch did not use the requested route")
+
+
 def launch(lines, begin):
     result = {}
     for line in lines:
@@ -121,6 +145,12 @@ def launch(lines, begin):
             result.setdefault("first_key_ms", offset)
         elif event == "constructor":
             result["constructor_ms"] = offset
+    # The first acquired drawable might never call its presented handler.
+    # Record the request even then. No claim that acquisition means display.
+    owned = ownership(lines, begin)
+    if owned and owned["first_request_ms"] > result.get("first_request_ms", math.inf) + 1e-4:
+        raise ValueError("Earlier drawable does not match the recorded owner")
+    result.update(owned)
     return result
 
 
@@ -342,8 +372,45 @@ def compositor(lines, begin, launching):
     )
 
 
+def launch_state(out, build):
+    (window,) = (out / profile(out, build)).glob("windows/*/*.json")
+    if window.name not in ("main.json", "window-1.json"):
+        raise ValueError("Unexpected launch window name")
+    return window.read_bytes()
+
+
+def same_window(before, after):
+    a, b = json.loads(before), json.loads(after)
+    if (not a["id"] or a["id"] != b["id"] or a["root"] != b["root"] or not a["root"]
+            or any(d.get(k) for d in (a, b) for k in ("tabs", "beside", "drafts", "aside"))):
+        raise ValueError("Relaunch did not restore the same empty project window")
+    return dict(initial_session=hashlib.sha256(before).hexdigest(),
+                restored_session=hashlib.sha256(after).hexdigest())
+
+
+def relaunch(exe, root, out, old, build):
+    """Reuse the same synthetic home and project in a second process after clean exit."""
+    folder = out / "repeat"
+    folder.mkdir()
+    before = launch_state(out, build)
+    (folder / "before.json").write_bytes(before)
+    # The updater receipt may have been produced by a control. Retain it
+    # separately so it cannot make a repeat launch look ready.
+    (out / "ready").rename(folder / "first-ready")
+    time.sleep(0.25)
+    actions = command("code", "launch", 0, False)
+    begin, _ = run(exe, root, folder, actions, "launch", old, window=True, wait_ready=False,
+                   home=out)
+    lines = (folder / "log").read_text(errors="replace").splitlines()
+    result = dict(**launch(lines, begin), **compositor(lines, begin, True),
+                  **same_window(before, launch_state(out, build)))
+    if not result.get("launch_window") or json.loads(before)["root"] != str(root):
+        raise ValueError("Relaunch target differs")
+    return result
+
+
 def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False, window=False,
-          build=None, wait_ready=True):
+          build=None, wait_ready=True, rust_wheel="marker", repeat_start=False):
     out.mkdir(parents=True)
     name = exe.name
     r = dict(
@@ -365,9 +432,14 @@ def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False,
             old,
             window,
             wait_ready,
+            rust_wheel,
         )
         profile(out, build)
         log = (out / "log").read_text(errors="replace").splitlines()
+        if kind == "scroll":
+            route = rust_wheel if name.startswith("rust") else "native"
+            wheel_route(log, route)
+            r["wheel_route"] = route
         if window:
             r.update(compositor(log, begin, kind == "launch"))
         if kind == "launch":
@@ -378,6 +450,8 @@ def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False,
                 raise RuntimeError("No confirmed visible presentation")
             if not r.get("first_key_ms"):
                 raise RuntimeError("Window never obtained keyboard focus")
+            if repeat_start:
+                r["repeat"] = relaunch(exe, root, out, old, build)
         else:
             r.update(counters(log))
             if kind in ("idle", "hidden"):

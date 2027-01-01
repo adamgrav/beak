@@ -74,7 +74,15 @@ def main():
         action="store_true",
         help="observe WindowServer display times using the optional app-only ScreenCaptureKit observer",
     )
+    parser.add_argument("--rust-wheel", choices=("marker", "consume", "native"), default="marker",
+                        help="delivery control for synthetic Rust scroll events")
+    parser.add_argument("--repeat-start", action="store_true",
+                        help="also launch a second process with the same project and saved window")
     args = parser.parse_args()
+    if args.rust_wheel != "marker" and (
+        "rust" not in args.names or any(CASES[c][1] != "scroll" for c in args.cases)
+    ):
+        parser.error("Use --rust-wheel for scroll comparisons including rust.")
     observer = None
     if args.window_samples:
         if args.resources_only or set(args.cases) & {"empty", "hidden", "idle"}:
@@ -124,6 +132,8 @@ def main():
     # RC1 doesn't produce the updater's file. Keep the parent process out
     # of the polling loop for every build in these series.
     wait_ready = not any(meta.get("entry") == "beak.rc1.main" for meta in binaries.values())
+    if args.repeat_start and (args.cases != ["start"] or not args.window_samples or wait_ready):
+        parser.error("--repeat-start requires --cases start --window-samples and a private build.")
     target.mkdir(parents=True)
     fixtures = target / "fixtures"
     expected = prepare(fixtures)
@@ -132,6 +142,8 @@ def main():
         machine=machine(),
         builds=binaries,
         wait_ready=wait_ready,
+        rust_wheel=args.rust_wheel,
+        repeat_start=args.repeat_start,
         seed=args.seed,
         rounds=args.rounds,
         events=args.events,
@@ -169,6 +181,8 @@ def main():
                         args.window_samples,
                         binaries[name],
                         wait_ready,
+                        args.rust_wheel,
+                        args.repeat_start,
                     )
                     row.update(block=index, case=case, position=position)
                     print(json.dumps(row, separators=(",", ":")), file=stream, flush=True)

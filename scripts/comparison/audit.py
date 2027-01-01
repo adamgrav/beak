@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from build import digest
-from measure import command, compositor, counters, launch, resource_counters, validate
+from measure import command, compositor, counters, launch, launch_state, resource_counters, same_window, validate, wheel_route
 from projects import code, profile
 from summarize import checked, require
 
@@ -72,6 +72,19 @@ def trial(folder, row, build, check_saved):
         compare(launch(lines, origin), row, context)
         if row["mode"] == "window":
             compare(compositor(lines, origin, True), row, context)
+        if "repeat" in row:
+            again = row["repeat"]
+            folder = run / "repeat"
+            require((folder / "actions.txt").read_text() == want, context + " wrong repeat script")
+            before = (folder / "before.json").read_bytes()
+            compare(same_window(before, launch_state(run, build)), again, context)
+            extra = (folder / "log").read_text(errors="replace").splitlines()
+            (ctor,) = [float(s.split()[2]) for s in extra if s.startswith("BOOT constructor ")]
+            origin = ctor - again["constructor_ms"] / 1000
+            clocks = launch(extra, origin)
+            require(clocks.get("launch_window"), context + " unowned repeat launch")
+            compare(clocks, again, context)
+            compare(compositor(extra, origin, True), again, context)
         return
     result = counters(lines)
     if row["mode"] in ("resources", "window"):
@@ -102,6 +115,8 @@ def trial(folder, row, build, check_saved):
             context + " caret",
         )
     if row["workload"] == "scroll":
+        if "wheel_route" in row:
+            wheel_route(lines, row["wheel_route"])
         require(
             row["distance"] == row["events"] * 24
             and row["events"] == row["wheels_delivered"]

@@ -8,6 +8,31 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CABase.h>
 #import <objc/runtime.h>
+// Verify launch ownership on the main thread at the end of the run. The
+// drawable hook itself can execute on a worker. Do not retain windows or
+// layers across the measurement or inspect NSView from the worker.
+static __weak CAMetalLayer *bootLayer;
+static __weak NSWindow *bootKey, *bootVisible;
+static double bootRequest;
+static BOOL belongsTo(CALayer *layer, NSView *view) {
+    for (CALayer *p = layer; p; p = p.superlayer)
+        if (p == view.layer)
+            return YES;
+    for (NSView *child in view.subviews)
+        if (belongsTo(layer, child))
+            return YES;
+    return NO;
+}
+static void checkLaunch(NSWindow *w) {
+    CAMetalLayer *layer;
+    double start;
+    @synchronized([CAMetalLayer class]) {
+        layer = bootLayer;
+        start = bootRequest;
+    }
+    fprintf(stderr, "LAB owner %.9f %ld %d %d %d\n", start, w.windowNumber,
+            (int)belongsTo(layer, w.contentView), (int)(bootKey == w), (int)(bootVisible == w));
+}
 static BOOL timing;
 static void watchFrames(void) {
     if (timing || !getenv("LAB_TIMING"))
@@ -93,6 +118,8 @@ static void prepareWheels(void) {
     if (wheels)
         return;
     wheels = [NSMutableDictionary new];
+    const BOOL respond = getenv("LAB_RESPONDER") != NULL;
+    const BOOL consume = respond && getenv("LAB_CONSUME") != NULL;
     SEL sel = @selector(nextEventMatchingMask:untilDate:inMode:dequeue:);
     Class app = object_getClass(NSApp);
     Method method = class_getInstanceMethod(app, sel);
@@ -113,13 +140,20 @@ static void prepareWheels(void) {
                         fprintf(stderr, "LAB dequeued %d window %ld at %.1f,%.1f dy %.1f\n", n,
                                 wheel.window.windowNumber, wheel.locationInWindow.x,
                                 wheel.locationInWindow.y, wheel.scrollingDeltaY);
-                    if (getenv("LAB_RESPONDER")) {
+                    if (n == 1)
+                        fprintf(stderr, "LAB wheel-route %s\n",
+                                consume ? "consume" : respond ? "marker" : "native");
+                    if (respond) {
                         NSView *surface = [wheel.window.contentView hitTest:wheel.locationInWindow];
                         if (n == 1)
                             fprintf(stderr, "LAB responder %s\n",
                                     NSStringFromClass(surface.class).UTF8String);
                         if (remove)
                             [surface scrollWheel:wheel];
+                        // Sensitivity control. Suppress the extra marker that
+                        // normally returns to the Rust host after delivery.
+                        if (remove && consume)
+                            return nil;
                         return e;
                     }
                     return wheel;
@@ -413,6 +447,8 @@ static void tick(void) {
             // the rest interval, never the number of events, to absorb drift.
             next = firstCycle + 10.0 * cycle;
         } else if ([op isEqual:@"quit"]) {
+            if (getenv("LAB_BOOT"))
+                checkLaunch(w);
             mark(@"end", w);
             [NSApp terminate:nil];
             return;
@@ -443,6 +479,12 @@ __attribute__((constructor)) static void install_test_driver(void) {
                 id<CAMetalDrawable> d = get(layer, sel);
                 if (d && layer.drawableSize.width > 600) {
                     double end = now();
+                    @synchronized([CAMetalLayer class]) {
+                        if (!bootRequest || start < bootRequest) {
+                            bootLayer = layer;
+                            bootRequest = start;
+                        }
+                    }
                     [d addPresentedHandler:^(id<MTLDrawable> s) {
                         fprintf(stderr, "BOOT drawable %.9f %.9f %.9f %.9f\n", start, end,
                                 s.presentedTime, now());
@@ -465,6 +507,12 @@ __attribute__((constructor)) static void install_test_driver(void) {
                                     NSWindow *window = note.object;
                                     if (window.frame.size.width > 410 &&
                                         window.frame.size.height > 260) {
+                                        if ([note.name isEqual:NSWindowDidBecomeKeyNotification] &&
+                                            !bootKey)
+                                            bootKey = window;
+                                        if ([note.name isEqual:NSWindowDidChangeOcclusionStateNotification] &&
+                                            !bootVisible && (window.occlusionState & NSWindowOcclusionStateVisible))
+                                            bootVisible = window;
                                         fprintf(stderr, "BOOT %s %.9f %d\n", note.name.UTF8String,
                                                 now(),
                                                 (int)!!(window.occlusionState &

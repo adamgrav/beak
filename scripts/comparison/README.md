@@ -18,11 +18,13 @@ dependencies in its local caches.
 ```sh
 lab=$(mktemp -d)
 scripts="$PWD/scripts/comparison"
+candidate=$(git rev-parse HEAD)
 python3 "$scripts/build.py" "$lab" rust "$rust"
 python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 7d82f9c
-python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision HEAD --rc1
+python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision "$candidate" --rc1
 python3 "$scripts/portable.py" "$lab" "$lab/stage" --candidates
 python3 "$scripts/observer.py" "$lab/stage"
+python3 "$scripts/first_key.py" "$lab/stage" --build
 python3 "$scripts/stress.py" "$lab/stage" --build
 ```
 
@@ -38,7 +40,7 @@ In a private copy of `stage` on a dedicated test desktop, run the three
 series separately.
 
 ```sh
-python3 -B tools/run.py . start --names rust blood blood-next --cases start --rounds 12 --window-samples --stop-on-error
+python3 -B tools/run.py . start --names rust blood blood-next --cases start --rounds 12 --window-samples --repeat-start --stop-on-error
 python3 -B tools/run.py . active --names rust blood blood-next --cases source diff markdown type large --rounds 6 --events 200 --pictures --resources-only --stop-on-error
 python3 -B tools/run.py . pace --names rust blood blood-next --cases source diff markdown --rounds 6 --events 200 --pictures --window-samples --stop-on-error
 ```
@@ -50,9 +52,45 @@ first such sample is an upper bound on the time until a visible update.
 A key-window notification measures focus. It does not establish that the
 first character was drawn.
 
+The launch clock starts in the parent immediately before invoking the
+executable. This includes process startup and bypasses Launch Services.
+The first pass uses a fresh synthetic home for each process, with ordinary
+system caches. The repeat starts a new process in that same home 250 ms
+after clean exit. It must restore the same project and saved window ID.
+The driver checks the first acquired Metal layer against the measured
+window's view hierarchy. It requires the focus, visibility, observer and any
+first edit to refer to that window. The request time precedes acquisition.
+
+To check how much returning an extra marker to Rust matters, repeat the
+scroll trials with a different tag and add `--rust-wheel consume`. The
+same responder receives each wheel. Dequeue then returns no event for
+the marker. `--rust-wheel native` instead asks the host to route the
+synthetic event itself. Any change in distance or missed event invalidates
+the trial. Keep separate summaries for each delivery path.
+
+### Verifying a private candidate
+
+`summarize.py` supports earlier controls and generic compiler comparisons.
+For an RC1 claim use the following additional audit from the build checkout.
+Keep the exact staged executables, observer, tools, complete series folders
+and keystroke folders. Use the full candidate SHA recorded at build time.
+This checks the private entry, all three commits and Git trees, the driver
+from that revision, staged executables, observer, saved profiles, launch
+ownership, delivery paths and underlying logs. A regular Blood build cannot
+stand in for the private one.
+
+```sh
+python3 -B "$scripts/rc1_evidence.py" --rc1-revision "$candidate" --stage "$lab/stage" \
+    "$lab/stage/series/start" "$lab/stage/series/active" "$lab/stage/series/pace"
+```
+
+Append any restored first-key folders to the command as well. If the
+measurements were taken on a different Mac, use their collected paths
+with the same frozen build stage.
+
 ## First rendered edit in a restored draft
 
-Build a separate observer in the same `stage` on the build Mac, after
+If you skipped the first-key build above, build its observer on the build Mac after
 `observer.py` and before copying the folder to the test desktop.
 
 ```sh

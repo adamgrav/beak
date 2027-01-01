@@ -105,7 +105,7 @@ def compile_blood(source, binary, rc1=False):
     return output(source, "blood", "--version")
 
 
-def inner(source, name, binary, sha, rc1):
+def inner(source, name, binary, sha, tree, rc1):
     os.environ.update(
         CARGO_NET_OFFLINE="true",
         GIT_CONFIG_GLOBAL="/dev/null",
@@ -121,6 +121,7 @@ def inner(source, name, binary, sha, rc1):
     record = dict(
         name=name,
         commit=sha,
+        tree=tree,
         compiler=compiler,
         platform=platform.mac_ver()[0],
         driver=digest(HERE / "driver.m"),
@@ -179,12 +180,13 @@ def main():
         args.name,
         binary,
         sha,
+        output(repo, "git", "rev-parse", sha + "^{tree}"),
         "rc1" if args.rc1 else "regular",
     )
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 7 and sys.argv[1] == "_compile" and sys.argv[6] in ("rc1", "regular"):
-        inner(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), sys.argv[5], sys.argv[6] == "rc1")
+    if len(sys.argv) == 8 and sys.argv[1] == "_compile" and sys.argv[7] in ("rc1", "regular"):
+        inner(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), sys.argv[5], sys.argv[6], sys.argv[7] == "rc1")
     else:
         main()

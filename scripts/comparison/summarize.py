@@ -128,6 +128,12 @@ def checked(plan, records):
     )
     require(rounds >= 6 and rounds % 6 == 0, "Need complete six-block cycles")
     names = names_for(plan["builds"])
+    if "rust_wheel" in plan:
+        require(plan["rust_wheel"] in ("marker", "consume", "native"), "Unknown Rust wheel route")
+        for r in records:
+            if r["workload"] == "scroll":
+                expected = plan["rust_wheel"] if r["name"].startswith("rust") else "native"
+                require(r.get("wheel_route") == expected, "Wrong wheel route")
     private = [n for n, b in plan["builds"].items() if b.get("entry") == "beak.rc1.main"]
     require(not private or private == ["blood-next"], "Unexpected RC1 profile")
     require(plan.get("wait_ready", True) is (not private), "Inconsistent ready polling")
@@ -181,6 +187,13 @@ def checked(plan, records):
             require(
                 all(sample(r, key) for key in required), context + " missing startup measurement"
             )
+            require(("repeat" in r) == plan.get("repeat_start", False), context + " missing relaunch")
+            if "repeat" in r:
+                other = r["repeat"]
+                require(private and mode == "window" and other["size"] == r["size"]
+                        and other.get("launch_window") and other.get("restored_session")
+                        and other.get("initial_session") and all(sample(other, k) for k in required),
+                        context + " mismatched repeat launch")
         else:
             require(
                 r["size"] == r["size_end"] and r["size"] in ([1180, 760, 1], [1180, 760, 2]),
@@ -257,6 +270,8 @@ def describe(case, blocks):
     if rows[0].get("mode") == "window":
         # Capturing a window has a cost. Keep resource measurements separate.
         keys = WINDOW_START if case == "start" else WINDOW_TAILS + ("window_samples",)
+        if case == "start" and "repeat" in rows[0]:
+            keys += tuple("repeat." + k for k in WINDOW_START)
     result = dict(
         rounds=len(blocks),
         max_hz=rows[0].get("max_hz"),
@@ -297,7 +312,8 @@ def summarize(folders):
         by_case = checked(plan, records)
         require(not results.keys() & by_case.keys(), "Duplicate case across series")
         shared = {key: plan[key] for key in ("machine", "builds", "scripts")}
-        shared.update(mode=plan.get("mode", "metal"), observer=plan.get("observer"))
+        shared.update(mode=plan.get("mode", "metal"), observer=plan.get("observer"),
+                      rust_wheel=plan.get("rust_wheel"))
         if header is None:
             header = shared
         require(header == shared, "Different hosts, builds or scripts. Summarize separately.")
@@ -340,6 +356,9 @@ def markdown(report):
             "first_request_ms",
             "first_present_ms",
             "first_window_ms",
+            "repeat.first_request_ms",
+            "repeat.first_key_ms",
+            "repeat.first_window_ms",
             "input_to_window_ms.p95",
             "input_to_window_ms.p99",
             "window_pacing_ms.p95",

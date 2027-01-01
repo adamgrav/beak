@@ -78,8 +78,8 @@ static void attach(NSWindow *w, unsigned attempts) {
                 fprintf(stderr, "OBS output %ld\n", (long)err.code);
                 return;
             }
-            fprintf(stderr, "OBS request %.9f %zu %zu\n", CACurrentMediaTime(), cfg.width,
-                    cfg.height);
+            fprintf(stderr, "OBS request %.9f %zu %zu %u\n", CACurrentMediaTime(), cfg.width,
+                    cfg.height, (unsigned)wanted);
             [stream startCaptureWithCompletionHandler:^(NSError *problem) {
                 fprintf(stderr, "OBS start %.9f %ld\n", CACurrentMediaTime(), (long)problem.code);
             }];
