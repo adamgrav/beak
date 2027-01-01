@@ -57,8 +57,27 @@ pub fn files(root: str, git: bool) -> Vec<str> needs { Machine } fails { Fault }
 
 /// The files on disk, and those that Git tracks but are no longer there.
 priv fn files_and_gone(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Process, Shell } fails { Fault } {
-    let gone = listed(root, ["--deleted"])?
-    let all = listed(root, ["--cached", "--others", "--exclude-standard"])?
+    let out = lossy(output(root, ["ls-files", "-t", "-z", "--cached", "--others", "--deleted", "--exclude-standard"])?)
+    tagged_files(out)?
+}
+
+// Status tags occupy exactly two bytes with the space. Everything after
+// them belongs to the path, including any leading spaces and newlines.
+// A removed path is also listed as cached, a conflict once per stage.
+priv fn tagged_files(out: str) -> (Vec<str>, Vec<str>) fails { Fault } {
+    let all: Vec<str> = []
+    let gone: Vec<str> = []
+    for line in out.split_views("\0") {
+        if line.len == 0 { continue }
+        if line.len <= 2 || line.byte(1) != ' ' { fail Fault.new("Git returned an incomplete file listing.") }
+        match line.byte(0) {
+            'R' => gone.push(line[2..].clone())
+            'H' | 'M' | 'S' | '?' => all.push(line[2..].clone())
+            _ => fail Fault.new("Git returned an unknown file status.")
+        }
+    }
+    distinct_paths(mut all)
+    distinct_paths(mut gone)
     if gone.is_empty() { return (all, gone) }
     let next: u64 = 0
     all.retain { path =>
@@ -68,19 +87,12 @@ priv fn files_and_gone(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Proces
     (all, gone)
 }
 
-/// What `git ls-files` lists, sorted and each once.
-priv fn listed(root: str, args: [str]) -> Vec<str> needs { std.sys.Process, Shell } fails { Fault } {
-    let all: Vec<str> = ["ls-files", "-z"]
-    for a in args { all.push(a.clone()) }
-    let out = lossy(output(root, all)?)
-    let paths = std.text.split(out, "\0")
-    paths.retain { p => !p.is_empty() }
-    // Git gives each kind in order, so there is mostly nothing to do.
+// Git gives each kind in order, so there is mostly nothing to do.
+priv fn distinct_paths(mut paths: Vec<str>) {
     if !in_order(paths) {
         paths.sort_unstable()
         paths.dedup()
     }
-    paths
 }
 
 /// Whether each of `paths` comes after the one before it.

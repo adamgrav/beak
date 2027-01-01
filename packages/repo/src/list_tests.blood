@@ -91,3 +91,31 @@ test "lists folders whose tracked files are gone" {
         assert staged.folders == before.folders
     }
 }
+
+test "the file list keeps status-like names and sparse entries separate from deletions" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("listing-status")?
+        defer remove_folder(dir)
+        git_run(dir, ["init", "-q"])?
+        for name in ["gone", " R tracked", "R path", "M tab\tname", "S skip", "docs/n\nx"] { put("$dir/$name", "x")? }
+        git_run(dir, ["add", "."])?
+        git_run(dir, ["update-index", "--skip-worktree", "S skip"])?
+        for name in ["gone", "docs/n\nx", "S skip"] { std.sys.Fs.remove("$dir/$name")? }
+        put("$dir/? new", "untracked")?
+        put("$dir/水", "untracked")?
+        put("$dir/.gitignore", "silent\n")?
+        put("$dir/silent", "ignored")?
+        let (paths, gone) = files_and_gone(dir)?
+        assert paths == [" R tracked", ".gitignore", "? new", "M tab\tname", "R path", "S skip", "水"]
+        assert gone == ["docs/n\nx", "gone"]
+        assert list(dir, true)?.folders == ["docs"]
+    }
+}
+
+test "a deletion cancels all stages of a path exactly once" {
+    let (paths, gone) = tagged_files("M a\0M a\0M b\0R b\0M b\0R b\0? c\0H d\0R d\0")?
+    assert paths == ["a", "c"] && gone == ["b", "d"]
+    assert (try tagged_files("H keep\0Q odd\0")) is .Err(_)
+    assert (try tagged_files("R \0")) is .Err(_)
+}
