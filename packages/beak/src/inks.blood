@@ -18,7 +18,7 @@ pub struct Ink {
     lines: Vec<(u32, Vec<kit.Tint>)> = []
     /// The revision and how far it was read when the lines were coloured.
     read: Option<(u64, u64)> = .None
-    /// The last line that shows.
+    /// The last lexer line needed for the visible rows.
     last: u32 = 0
     /// How many line tints were built, for tests.
     built: u64 = 0
@@ -53,15 +53,19 @@ pub fn Changes.colour(mut c: Changes) {
             let rev = if c.d.editing.file == .Some(s.0) { c.d.editing.edit.rev() } else { 0 }
             c.inks.push(Ink { file: s.0, side: s.1, session: ink_session(c.files[s.0.to_u64()], s.1), rev })
         }
-        c.inks[i].colour(s.2)
+        let side = c.files[s.0.to_u64()].text(s.1)
+        let count = side.len().to_u64() + (if side.ends_open() { 0u64 } else { 1u64 })
+        c.inks[i].colour(s.2, count)
     }
 }
 
-priv fn Ink.colour(mut k: Ink, lines: Vec<u32>) {
+priv fn Ink.colour(mut k: Ink, lines: Vec<u32>, count: u64) {
     if lines.is_empty() { k.last = 0; k.lines.clear(); k.read = .None; return }
     k.last = lines[lines.len() - 1]
     let .Some(known) = std.mem.take(mut k.session) else { return }
-    let end = k.last.to_u64()
+    known.match_rows(count)
+    let end = known.lexer_line(k.last.to_u64())
+    k.last = end.to_u32()
     if known.next() is .Some(at) && at < end { let _ = known.step(end, std.u64.MAX, INK_SLICE) }
     if known.is_lost() {
         k.lines.clear()
@@ -69,7 +73,7 @@ priv fn Ink.colour(mut k: Ink, lines: Vec<u32>) {
         k.session = .Some(known)
         return
     }
-    let read = known.next() ?? known.lines()
+    let read = known.read_rows()
     let (seen_rev, prev_read): (u64, u64) = match k.read {
         .Some(seen) => (seen.0, seen.1),
         .None => (std.u64.MAX, 0),
@@ -93,7 +97,7 @@ priv fn Ink.colour(mut k: Ink, lines: Vec<u32>) {
                 out.push((n, std.mem.take(mut k.lines[old_i].1)))
             } else {
                 spans.clear()
-                if idx < known.lines() { let _ = known.spans(idx, mut spans) }
+                known.row_spans(idx, mut spans)
                 out.push((n, [kit.Tint { at: p.at, len: p.len, kind: look_of_kind(p.token.kind()) } for p in spans]))
                 k.built += 1
             }
@@ -146,10 +150,11 @@ fn Changes.edit_ink(mut c: Changes, file: u32) {
     c.inks[i].read = .None
     c.inks[i].lines.clear()
     let fits = false
-    // Its line breaks may be longer than those of what is edited.
-    if !c.files[file.to_u64()].new.text.contains("\r\n") && c.d.editing.edit.since(was) is .Some(deltas) {
+    // The edit offsets refer to the previous text. After deleting the
+    // last break only the editing session still knows that it occupied two bytes.
+    if !c.d.editing.uses_crlf() && c.d.editing.edit.since(was) is .Some(deltas) {
         known.follow([highlights.Change { at: d.at, removed: d.removed, added: d.inserted } for d in deltas]) { from, to => c.d.editing.edit.text.slice(from, to) }
-        fits = !known.is_lost()
+        fits = !known.is_lost() && known.len() == c.files[file.to_u64()].new.text.len
     }
     c.inks[i].session = if fits { .Some(known) } else { ink_session(c.files[file.to_u64()], .New) }
 }

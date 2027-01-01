@@ -268,3 +268,87 @@ test "a cold tab keeps only the viewport that still matches its revision" {
     b.colour()
     assert b.tints_of(b.colours.first).len == 0
 }
+
+/// A fresh lexer with every terminator expressed as LF is the reference.
+/// Translate token ranges back into the original display rows by hand.
+priv fn mixed_reference(path: str, text: str) -> Vec<Vec<kit.Tint>> {
+    let lang = highlights.Lang.of_file(path, text) ?? highlights.PLAIN
+    let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    let fresh = highlights.Session.new(lang, normalized)
+    fresh.finish()
+    let rows: Vec<Vec<kit.Tint>> = []
+    let spans: Vec<highlights.Span> = []
+    let i = 0u64
+    let offset = 0u64
+    let start = 0u64
+    let line: Vec<kit.Tint> = []
+    for at in 0..(text.len + 1) {
+        if at < text.len && text.byte(at) != '\r' && text.byte(at) != '\n' { continue }
+        if at < text.len && text.byte(at) == '\n' && at > 0 && text.byte(at - 1) == '\r' { continue }
+        let _ = fresh.spans(i, mut spans)
+        for p in spans { line.push(kit.Tint { at: offset.to_u32() + p.at, len: p.len, kind: look_of_kind(p.token.kind()) }) }
+        i += 1
+        if at == text.len || text.byte(at) == '\n' || (at + 1 < text.len && text.byte(at + 1) == '\n') {
+            rows.push(std.mem.take(mut line))
+            offset = 0
+            start = at + (if at < text.len && text.byte(at) == '\r' { 2u64 } else { 1u64 })
+        } else { offset = at + 1 - start }
+    }
+    rows
+}
+
+test "source colours follow displayed rows through literal carriage returns, CRLF and undo" {
+    let text = "/* λ */\r// β\rlet x = 1;\nfn head() {}\r\n// line\r\nlet y = 2;\r// fin\r\nfn tail() {}\r"
+    let b = open_at(text, "a.rs", 0.0, 620.0)
+    for i in 0..3 {
+        if i == 1 { b.edit.select(0, 9); b.edit.insert("new ") }
+        if i == 2 { assert b.edit.undo() }
+        b.colour()
+        while b.reads_on() { b.colour() }
+        let expected = mixed_reference("a.rs", b.edit.text.all())
+        assert expected.len() == b.edit.text.lines()
+        for row in 0..expected.len() { assert tints_same(b.tints_of(row), expected[row].view_of()) }
+    }
+}
+
+test "mixed line breaks keep diff highlights inside the displayed entries" {
+    for (path, text) in [
+        ("a.rs", "/* λ */\r// β\rlet x = 1;\nfn head() {}\r\n\nlet y = 2;\r// fin\r\nfn tail() {}\r"),
+        ("a.py", "# שלום\rdef hello():\n    return '🪶'\r\n# hi\rprint(hello())\n"),
+        ("a.md", "# hi\r**one**\n\n> a\r\n\r\n## Next\n"),
+        ("a.toml", "[one]\rname = '🍃'\r\nactive = false\n# hi\r")
+    ] {
+        let c = Changes {}
+        c.files = [diffs.diff(.Some(path.clone()), .Some(path.clone()), "", text.clone())]
+        c.d.show(c.files, [path.clone()])
+        c.d.fit(c.files, 780.0, 800.0)
+        c.colour()
+        while c.reads_on() { c.colour() }
+        let expected = mixed_reference(path, text)
+        let rows = shown_lines(c)
+        assert !rows.is_empty()
+        for (file, at) in rows {
+            assert at.side is .New && at.line > 0
+            assert tints_same(c.tints_of(file, at), expected[at.line.to_u64() - 1].view_of())
+        }
+    }
+}
+
+test "replacing a CRLF diff with one line retires the old lexer offsets" {
+    let c = changes_at("", "fn first() {}\r\n// 🪶\r\n/*z*/\r\n", 800.0, 360.0, 0.0)
+    assert c.d.edit(c.files, 0, .Some(1))
+    c.start_ink(0)
+    c.d.editing.edit.select(0, c.d.editing.edit.text.len())
+    let out = c.d.paste(c.files, "let x = 1;")
+    let .Some(now) = move out.now else { assert false; return }
+    c.files[0] = now
+    c.d.changed(c.files, 0)
+    c.edit_ink(0)
+    c.colour()
+    let shown = shown_lines(c)
+    assert shown.len() == 1
+    assert c.files[0].new.text == "let x = 1;"
+    let .Some(i) = c.inks.find_index({ k => k.file == 0 && k.side is .New }) else { assert false; return }
+    assert c.inks[i].session is .Some(s) && s.len() == c.files[0].new.text.len
+    assert_changes(c, shown)
+}

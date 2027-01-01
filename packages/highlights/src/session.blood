@@ -24,6 +24,7 @@ pub struct Session {
     size: u64
     /// Where the line starts that was looked for last: the next one is mostly close by.
     near: Near
+    joined: Vec<(u64, u64)> = []
 }
 
 @derive(Copy)
@@ -64,7 +65,7 @@ pub fn Session.is_pending(s: Session) -> bool { s.next() is .Some(_) }
 pub fn Session.is_lost(s: Session) -> bool { s.live.failed }
 
 /// How much memory it takes, about.
-pub fn Session.memory(s: Session) -> u64 { s.live.memory.bytes.cap() + s.auto.size() }
+pub fn Session.memory(s: Session) -> u64 { s.live.memory.bytes.cap() + s.auto.size() + 16 * s.joined.cap() }
 
 /// Lets go of everything once something went wrong.
 priv fn Session.forget_failed(mut s: Session) {
@@ -112,6 +113,7 @@ pub fn Session.edit(mut s: Session, at: u64, removed: u64, with: str) {
 pub fn Session.follow(mut s: Session, edits: [Change], read: |u64, u64| -> str) {
     let changes = as_one(edits)
     if changes.is_empty() || s.is_lost() { return }
+    s.joined.clear()
     let patches: Vec<Patch> = []
     let first = Near {}
     let size = s.size
@@ -192,6 +194,68 @@ priv fn Session.find(mut s: Session, at: u64) -> (u64, u64) {
 priv fn Session.line_len(mut s: Session, line: u64) -> u64 { if s.lang == AUTO { s.auto.line_len(line) } else { s.live.line_len(line) } }
 
 priv fn Session.ending(mut s: Session, line: u64) -> Ending { if s.lang == AUTO { s.auto.ending(line) } else { s.live.ending(line) } }
+
+/// Source and diff panes use LF rows. The lexer also treats a standalone
+/// carriage return as a break. Keep one pair (row, last lexer line) per
+/// affected row. Ordinary LF and CRLF documents never build this index.
+pub fn Session.match_rows(mut s: Session, rows: u64) {
+    if !s.joined.is_empty() || s.lines() <= rows { return }
+    let missing = s.lines() - rows
+    let extra = 0u64
+    for i in 0..s.lines() {
+        if s.ending(i) != .Cr { continue }
+        let row = i - extra
+        let n = s.joined.len()
+        if n > 0 && s.joined[n - 1].0 == row {
+            s.joined[n - 1] = (row, i + 1)
+        } else { s.joined.push((row, i + 1)) }
+        extra += 1
+        if extra == missing { break }
+    }
+}
+
+/// The first lexer line of a display row, including the end of the viewport.
+pub fn Session.lexer_line(s: Session, row: u64) -> u64 {
+    let (a, b) = (0u64, s.joined.len())
+    while a < b {
+        let mid = (a + b) / 2
+        if s.joined[mid].0 < row { a = mid + 1 } else { b = mid }
+    }
+    if a == 0 { return row }
+    let (at, last) = s.joined[a - 1]
+    row + (last - at)
+}
+
+/// Do not count a partly coloured display row as settled.
+pub fn Session.read_rows(s: Session) -> u64 {
+    let read = s.next() ?? s.lines()
+    let (a, b) = (0u64, s.joined.len())
+    while a < b {
+        let mid = (a + b) / 2
+        if s.joined[mid].1 < read { a = mid + 1 } else { b = mid }
+    }
+    let row = if a == 0 { read } else { read - (s.joined[a - 1].1 - s.joined[a - 1].0) }
+    if a < s.joined.len() { std.num.min(row, s.joined[a].0) } else { row }
+}
+
+/// Keep offsets in UTF-8 bytes within the displayed row. A standalone
+/// carriage return occupies one byte in the original text.
+pub fn Session.row_spans(mut s: Session, row: u64, mut out: Vec<Span>) {
+    if s.joined.is_empty() { let _ = s.spans(row, mut out); return }
+    let start = s.lexer_line(row)
+    let end = s.lexer_line(row + 1)
+    if start + 1 == end { let _ = s.spans(start, mut out); return }
+    out.clear()
+    let part: Vec<Span> = []
+    let offset = 0u64
+    for line in start..end {
+        let len = s.line_len(line)
+        if offset + len > LONGEST_LINE { out.clear(); return }
+        let _ = s.spans(line, mut part)
+        for p in part { out.push(Span { at: offset.to_u32() + p.at, ..p }) }
+        offset += len + 1
+    }
+}
 
 /// A copy of a part of a line.
 priv fn Session.part_of(mut s: Session, line: u64, from: u64, to: u64) -> str {
