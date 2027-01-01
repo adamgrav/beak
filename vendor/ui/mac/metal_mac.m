@@ -6288,6 +6288,35 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+// Beak always renders with Metal. While the main thread sets up AppKit,
+// ask for the first command queue without a layer or a window. Only the
+// application thread touches the group. Waiting publishes the worker's
+// result. Later windows and failed allocations use normal device selection.
+static dispatch_group_t preparing_queue;
+static id<MTLCommandQueue> first_queue;
+
+void beak_start_metal(void) {
+#if TARGET_OS_OSX && defined(__arm64__)
+    if (!pthread_main_np() || preparing_queue) return;
+    preparing_queue = dispatch_group_create();
+    dispatch_group_async(preparing_queue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            first_queue = [device newCommandQueue];
+        }
+    });
+#endif
+}
+
+static id<MTLCommandQueue> take_first_queue(void) {
+    if (!pthread_main_np() || !preparing_queue) return nil;
+    dispatch_group_wait(preparing_queue, DISPATCH_TIME_FOREVER);
+    preparing_queue = nil;
+    id<MTLCommandQueue> queue = first_queue;
+    first_queue = nil;
+    return queue;
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     static dispatch_once_t colors;
     dispatch_once(&colors, ^{ fill_srgb_lin(); });
@@ -6322,10 +6351,11 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->icon_mu_init = true;
     m->pso_mu_init = true;
 
-    m->device = ui_default_device();
+    m->queue = take_first_queue();
+    m->device = m->queue.device ?: ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
     m->direct_atlas_supported = device_supports_direct_atlas(m->device);
-    m->queue = [m->device newCommandQueue];
+    if (!m->queue) m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
     if (!m->queue || !m->inflight) {
         fprintf(stderr, "ui metal: no command queue or frame semaphore\n");
