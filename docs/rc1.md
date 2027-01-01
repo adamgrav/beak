@@ -49,7 +49,11 @@ python3 -B scripts/rc1_profile.py "${args[@]}" --copy-to-home "$HOME" --config-h
 ```
 
 The tool copies only recognized profile files, including window drafts and any
-pending transfer record. It skips updater files and locks, verifies the bytes
+pending transfer record. Each draft needs a path, disk baseline and edited text.
+Two drafts for the same path in one window stop the import. The same relative
+path in a different window or worktree is fine.
+
+The tool skips updater files and locks, verifies the bytes
 and requires fresh RC1 destinations. It checks active locks and rechecks the
 source before publishing. Keep both apps closed throughout. Treat an unknown
 format as a reason to stop the import and inspect a separate copy. Never remove

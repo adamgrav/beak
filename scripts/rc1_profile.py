@@ -42,9 +42,19 @@ def valid(value, shape):
     if shape is bool:
         return type(value) is bool
     if isinstance(shape, dict):
-        return isinstance(value, dict) and all(
+        if not isinstance(value, dict) or not all(
             k in shape and valid(v, shape[k]) for k, v in value.items()
-        )
+        ):
+            return False
+        # The Rust writer always emits all three strings. A missing baseline
+        # is different from an empty file. Restore indexes by path within
+        # each window, so a repeated draft could silently replace another.
+        if shape is DRAFT:
+            return value.keys() == DRAFT.keys() and bool(value["path"])
+        if shape is WINDOW:
+            drafts = value.get("drafts", [])
+            return len({d["path"] for d in drafts}) == len(drafts)
+        return True
     if isinstance(shape, list):
         return isinstance(value, list) and all(valid(v, shape[0]) for v in value)
     if isinstance(shape, tuple):

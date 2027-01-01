@@ -130,6 +130,35 @@ class ProfileTest(unittest.TestCase):
                     self.copy()
                 self.assertFalse(self.home.exists())
 
+    def test_require_complete_drafts_and_one_baseline_per_path_in_each_window(self):
+        complete = self.other["drafts"][0]
+        cases = [
+            [{k: v for k, v in complete.items() if k != drop}]
+            for drop in ("disk", "path", "text")
+        ] + [
+            [dict(complete, path="")],
+            [complete, dict(complete, text="later edit")],
+            [complete, dict(complete, disk="different original")],
+        ]
+        for i, drafts in enumerate(cases):
+            with self.subTest(drafts=drafts):
+                self.receipt.write_text(json.dumps({"main": {"aside": [{"drafts": drafts}]}}))
+                before = file_map(self.source)
+                home = self.home / str(i)
+                with self.assertRaisesRegex(ValueError, "transfer"):
+                    rc.migrate(self.source, self.settings, home)
+                self.assertEqual(file_map(self.source), before)
+                self.assertFalse(home.exists())
+
+    def test_same_relative_path_in_separate_windows_and_worktrees_is_valid(self):
+        draft = self.other["drafts"][0]
+        owner = dict(self.owner, drafts=[dict(draft, text="first")],
+                     aside=[dict(self.owner["aside"][0], drafts=[dict(draft, text="second")])])
+        self.receipt.write_text(json.dumps({"main": owner, "window-1": self.other}))
+        self.assertTrue(self.copy()["copied"])
+        copied = self.state / self.receipt.relative_to(self.source)
+        self.assertEqual(copied.read_bytes(), self.receipt.read_bytes())
+
     def test_refuse_newer_settings_and_wrong_data_types(self):
         for content in ['{"tabWidth":false}', '{"new":1}', '{"size":45}', '{"font":null}']:
             self.settings.write_text(content)
