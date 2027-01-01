@@ -155,18 +155,18 @@ def check_group_clips(work):
 def checked_glyphs(text):
     # In the disposable toolkit only, emit the same run both ways. Compare
     # every byte, including subpixel placement, colors, UVs and clip indices.
-    at = '        *out_count += f->count;'
+    at = '        *out_count += v->count;'
     if text.count(at) != 1:
         raise ValueError('Check the glyph replay path against upstream')
     text = text.replace(at, '''        GlyphInst expected[32];
-        if (!f->count || f->count > 32) abort();
-        memcpy(expected, out, f->count * sizeof(*out));
+        if (!v->count || v->count > 32) abort();
+        memcpy(expected, out, v->count * sizeof(*out));
         f->simple = false;
         bool ok = emit_flat_line(m, f, origin_x_pt, baseline_y_pt, shift_px, loose,
                                  col, weight, clip_ix, out_glyphs, out_count, rgba);
         f->simple = true;
-        if (!ok || *out_count != start + f->count ||
-            memcmp(expected, (GlyphInst *)out_glyphs->items + start, f->count * sizeof(*out))) abort();
+        if (!ok || *out_count != start + v->count ||
+            memcmp(expected, (GlyphInst *)out_glyphs->items + start, v->count * sizeof(*out))) abort();
         for (uint32_t j = start; j < *out_count; j++)
             if (glyph_textures(out_glyphs)[j] != 0u) abort();''')
     # A fully covered label also skips clipping and color conversion.
@@ -188,7 +188,7 @@ def checked_glyphs(text):
 #ifdef UI_METAL_TEST
                 m->test_full_labels++;
 #endif
-                n_replay = ready->line_flat->count;
+                n_replay = flat_view(ready->line_flat, tr->rect[0])->count;
                 if (!n_replay || n_replay > 32 || *out_glyph_count < n_replay) abort();
                 first_clip = *out_clip_count;
                 *out_glyph_count -= n_replay;

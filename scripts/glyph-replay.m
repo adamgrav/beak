@@ -56,6 +56,21 @@ static bool check_label_replay(void) {
     ok = ok && check_label(m, c, false) && check_label(m, c, true);
     c.clip = (blood_f32x4){ 46.5f, 15, 60, 30 };
     ok = ok && check_label(m, c, false);
+    // One word can appear in several columns. Its Core Text layout
+    // stays the same, but the raster bin and fractional x can differ.
+    const uint8_t bytes[] = "Xbeacon";
+    TextRun columns[] = { run(20, 2, 200, 30, 0, 1, 16, 4), t, t };
+    columns[1].rect[2] = columns[2].rect[2] = 100;
+    columns[1].rect[0] = 12.0f;
+    columns[2].rect[0] = 134.25f;
+    columns[1].loose = columns[2].loose = 1.0f;
+    for (unsigned i = 0; ok && i < 12; ++i) {
+        uint64_t before = beak_full_labels(m);
+        columns[1].rect[1] = columns[2].rect[1] = 30 + (float)i * (1.0f / 7.0f);
+        ok = ui_metal_render(m, NULL, 0, columns, 3, bytes, sizeof(bytes) - 1,
+                             NULL, 0, NULL, 0, false, 0);
+        if (i > 2) ok = ok && beak_full_labels(m) == before + 2;
+    }
     ui_metal_destroy(m);
     return ok;
 }

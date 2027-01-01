@@ -167,11 +167,10 @@ typedef struct {
 #define FLAT_CACHE_MAX_BYTES (2u << 20)
 typedef struct { CTFontRef font; double size; uint32_t font_id, count; bool color; } FlatRun;
 typedef struct { float x, y; CGGlyph glyph; } FlatGlyph;
-// Runs and then glyphs share the same allocation. A label that never uses
-// the cache (including those on the ASCII fast path) keeps only a pointer.
+// A snapshot at a particular x coordinate. The same shaped line can
+// start in different subpixel bins at different columns of code.
 typedef struct {
-    uint32_t bytes, run_count;
-    bool simple, seen, moving;
+    bool moving;
     uint8_t weight;
     uint32_t atlas_size, count;
     float origin, scale;
@@ -179,6 +178,16 @@ typedef struct {
     bool bounded;
     uint8_t rgba[4];
     float left, top, right, bottom;
+} FlatView;
+
+#define EXTRA_POSITIONS 16u
+// Runs and then glyphs share the same allocation. A label that never uses
+// the cache (including those on the ASCII fast path) keeps only a pointer.
+typedef struct {
+    uint32_t bytes, run_count;
+    bool simple, seen;
+    uint64_t frame;
+    FlatView primary, *others;
     FlatRun runs[];
 } FlatLine;
 typedef struct {
@@ -2662,7 +2671,11 @@ static void free_flat(UiMetal *m, FlatLine **slot) {
     if (!f) return;
     for (uint32_t i = 0; i < f->run_count; i++) CFRelease(f->runs[i].font);
     if (m) m->flat_bytes -= f->bytes;
-    free(f->glyphs);
+    if (f->others) {
+        for (size_t i = 0; i < EXTRA_POSITIONS; i++) free(f->others[i].glyphs);
+        free(f->others);
+    }
+    free(f->primary.glyphs);
     free(f);
     *slot = NULL;
 }
@@ -4025,7 +4038,9 @@ static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {
     f->run_count = 0;
     f->simple = nruns == 1 && total <= 32;
     f->seen = false;
-    f->glyphs = NULL;
+    f->frame = 0;
+    f->primary = (FlatView){0};
+    f->others = NULL;
     FlatGlyph *glyphs = (FlatGlyph *)(f->runs + nruns);
     enum { BATCH = 256 };
     CGGlyph gs[BATCH];
@@ -4061,18 +4076,26 @@ static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {
     return true;
 }
 
-// Draws what emit_ct_line_glyphs would for the same line.
+// A collision only replaces a snapshot. Both callers still check its
+// exact x coordinate and all rendering inputs before using it.
+static inline FlatView *flat_view(FlatLine *f, float x) {
+    if (!f->others || x == f->primary.origin) return &f->primary;
+    uint32_t token;
+    memcpy(&token, &x, sizeof(token));
+    return f->others + (((uint64_t)(token * 0x9E3779B1u) * EXTRA_POSITIONS) >> 32);
+}
+
 // Conservative bounds of an unscaled flat run, relative to its baseline.
 // Round fractional coverage outward. Rounded clips and unsuccessful
 // proofs fall back to the full per-glyph test.
-static bool flat_inside(FlatLine *f, float base, float scale, const ClipRect *box) {
-    if (!box || !f->bounded || !(scale >= 1e-4f) || !isfinite(scale) || box->radii[0] || box->radii[1] ||
+static bool flat_inside(FlatView *v, float base, float scale, const ClipRect *box) {
+    if (!box || !v->bounded || !(scale >= 1e-4f) || !isfinite(scale) || box->radii[0] || box->radii[1] ||
         box->radii[2] || box->radii[3]) return false;
     double sc = (double)scale;
-    return f->left >= (double)box->rect[0] * sc &&
-           f->top + base >= (double)box->rect[1] * sc &&
-           f->right <= (double)(box->rect[0] + box->rect[2]) * sc &&
-           f->bottom + base <= (double)(box->rect[1] + box->rect[3]) * sc;
+    return v->left >= (double)box->rect[0] * sc &&
+           v->top + base >= (double)box->rect[1] * sc &&
+           v->right <= (double)(box->rect[0] + box->rect[2]) * sc &&
+           v->bottom + base <= (double)(box->rect[1] + box->rect[3]) * sc;
 }
 
 static bool emit_flat_line(
@@ -4091,21 +4114,22 @@ static bool emit_flat_line(
     float dy = loose * (y_px - base);
     bool simple = f->simple && fabsf(origin_x_pt) < 1048576.0f && fabsf(base) < 1048576.0f &&
                   !shift_px[0] && !shift_px[1] && (loose == 0.0f || loose == 1.0f) && m->atlas_tex;
-    if (simple && f->glyphs && f->moving == (loose == 1.0f) && weight == f->weight && f->origin == origin_x_pt &&
-        f->scale == sc && f->atlas_size == m->atlas_size && font_for_id(m, f->runs[0].font_id)) {
-        while (out_glyphs->capacity - start < f->count) {
+    FlatView *v = flat_view(f, origin_x_pt);
+    if (simple && v->glyphs && v->moving == (loose == 1.0f) && weight == v->weight && v->origin == origin_x_pt &&
+        v->scale == sc && v->atlas_size == m->atlas_size && font_for_id(m, f->runs[0].font_id)) {
+        while (out_glyphs->capacity - start < v->count) {
             if (!grow_glyphs(m, out_glyphs)) return false;
         }
         GlyphInst *out = (GlyphInst *)out_glyphs->items + start;
-        memset(glyph_textures(out_glyphs) + start, 0, f->count * sizeof(uint16_t));
-        for (uint32_t j = 0; j < f->count; j++) {
-            out[j] = f->glyphs[j];
+        memset(glyph_textures(out_glyphs) + start, 0, v->count * sizeof(uint16_t));
+        for (uint32_t j = 0; j < v->count; j++) {
+            out[j] = v->glyphs[j];
             out[j].pos[1] += base;
             if (loose) out[j].pos[1] += dy;
             memcpy(&out[j].color, col, sizeof(out[j].color));
             out[j].clip_ix = clip_ix;
         }
-        *out_count += f->count;
+        *out_count += v->count;
         return true;
     }
     for (uint32_t r = 0; r < f->run_count; r++) {
@@ -4127,38 +4151,53 @@ static bool emit_flat_line(
         if (!count || count > f->runs[0].count) return true;
         for (uint32_t j = start; j < *out_count; j++)
             if (glyph_textures(out_glyphs)[j] != 0u) return true;
-        if (!f->glyphs) {
+        // One label may recur at several columns in the same frame.
+        // Leave moving text and unique labels in their original slot.
+        if (f->runs[0].count <= 12 && !f->others && f->primary.glyphs &&
+            f->primary.origin != origin_x_pt && f->frame == m->glyph_frame_seq) {
+            size_t bytes = sizeof(FlatView) * EXTRA_POSITIONS;
+            if (m->flat_bytes + bytes <= FLAT_CACHE_MAX_BYTES) {
+                f->others = calloc(EXTRA_POSITIONS, sizeof(FlatView));
+                if (f->others) {
+                    f->bytes += bytes;
+                    m->flat_bytes += bytes;
+                    v = flat_view(f, origin_x_pt);
+                }
+            }
+        }
+        f->frame = m->glyph_frame_seq;
+        if (!v->glyphs) {
             size_t need = sizeof(GlyphInst) * f->runs[0].count;
             if (m->flat_bytes + need > FLAT_CACHE_MAX_BYTES) return true;
-            f->glyphs = malloc(need);
-            if (!f->glyphs) return true;
+            v->glyphs = malloc(need);
+            if (!v->glyphs) return true;
             f->bytes += need;
             m->flat_bytes += need;
         }
-        f->moving = loose == 1.0f;
-        f->weight = weight;
-        f->origin = origin_x_pt;
-        f->scale = sc;
-        f->atlas_size = m->atlas_size;
-        f->count = count;
-        memcpy(f->rgba, rgba, 4);
-        f->bounded = true;
-        f->left = f->top = FLT_MAX;
-        f->right = f->bottom = -FLT_MAX;
+        v->moving = loose == 1.0f;
+        v->weight = weight;
+        v->origin = origin_x_pt;
+        v->scale = sc;
+        v->atlas_size = m->atlas_size;
+        v->count = count;
+        memcpy(v->rgba, rgba, 4);
+        v->bounded = true;
+        v->left = v->top = FLT_MAX;
+        v->right = v->bottom = -FLT_MAX;
         for (uint32_t j = 0; j < count; j++) {
-            f->glyphs[j] = ((GlyphInst *)out_glyphs->items)[start + j];
+            v->glyphs[j] = ((GlyphInst *)out_glyphs->items)[start + j];
             // The bearing is a signed 16-bit integer. At |base| < 2^20
             // the residual from adding the fractional offset and
             // subtracting the baseline is well below half a pixel.
-            float y = f->glyphs[j].pos[1] - base;
-            f->glyphs[j].pos[1] = loose ? roundf(y - dy) : y;
-            float x = f->glyphs[j].pos[0];
-            y = f->glyphs[j].pos[1];
-            if (!(fabsf(x) < 1048576.0f && fabsf(y) < 1048576.0f)) f->bounded = false;
-            f->left = fminf(f->left, floorf(x));
-            f->top = fminf(f->top, y - loose);
-            f->right = fmaxf(f->right, ceilf(x) + ceilf((float)f->glyphs[j].size[0]));
-            f->bottom = fmaxf(f->bottom, y + loose + ceilf((float)f->glyphs[j].size[1]));
+            float y = v->glyphs[j].pos[1] - base;
+            v->glyphs[j].pos[1] = loose ? roundf(y - dy) : y;
+            float x = v->glyphs[j].pos[0];
+            y = v->glyphs[j].pos[1];
+            if (!(fabsf(x) < 1048576.0f && fabsf(y) < 1048576.0f)) v->bounded = false;
+            v->left = fminf(v->left, floorf(x));
+            v->top = fminf(v->top, y - loose);
+            v->right = fmaxf(v->right, ceilf(x) + ceilf((float)v->glyphs[j].size[0]));
+            v->bottom = fmaxf(v->bottom, y + loose + ceilf((float)v->glyphs[j].size[1]));
         }
     }
     return true;
@@ -4400,27 +4439,29 @@ static inline bool replay_label(
     FlatLine *f = l->line_flat;
     // Only trim-cap runs use the outline weight. Every other
     // weight is a pure function of the matched RGBA bytes.
-    if (!f || !f->glyphs || !f->simple || f->weight == GLYPH_OUTLINE || !m->atlas_tex ||
-        tr->loose != (f->moving ? 1.0f : 0.0f) ||
-        f->origin != tr->rect[0] || f->scale != m->scale || f->atlas_size != m->atlas_size ||
+    if (!f) return false;
+    FlatView *v = flat_view(f, tr->rect[0]);
+    if (!v->glyphs || !f->simple || v->weight == GLYPH_OUTLINE || !m->atlas_tex ||
+        tr->loose != (v->moving ? 1.0f : 0.0f) ||
+        v->origin != tr->rect[0] || v->scale != m->scale || v->atlas_size != m->atlas_size ||
         m->last_font_id != f->runs[0].font_id || !m->last_font ||
         (tr->rect[2] > 20.0f && l->width > tr->rect[2] + 1.0) ||
-        memcmp(f->rgba, tr->rgba, 4) || glyphs->capacity - *count < f->count) return false;
+        memcmp(v->rgba, tr->rgba, 4) || glyphs->capacity - *count < v->count) return false;
     float ox, baseline;
     single_line_origin(tr, false, 0, l->width, asc, desc, 0, &ox, &baseline);
     float y_px = baseline * m->scale;
     float base = roundf(y_px);
     float dy = y_px - base;
-    if (!(fabsf(base) < 1048576.0f) || !flat_inside(f, base, m->scale, box)) return false;
+    if (!(fabsf(base) < 1048576.0f) || !flat_inside(v, base, m->scale, box)) return false;
     GlyphInst *out = (GlyphInst *)glyphs->items + *count;
-    memset(glyph_textures(glyphs) + *count, 0, f->count * sizeof(uint16_t));
-    for (uint32_t j = 0; j < f->count; j++) {
-        out[j] = f->glyphs[j];
+    memset(glyph_textures(glyphs) + *count, 0, v->count * sizeof(uint16_t));
+    for (uint32_t j = 0; j < v->count; j++) {
+        out[j] = v->glyphs[j];
         out[j].pos[1] += base;
-        if (f->moving) out[j].pos[1] += dy;
+        if (v->moving) out[j].pos[1] += dy;
         out[j].clip_ix = UI_GLYPH_CLIP_NONE | (pol << 30);
     }
-    *count += f->count;
+    *count += v->count;
     return true;
 }
 
