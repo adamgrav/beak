@@ -7,6 +7,10 @@ default:
 review dir="target/review": platform
     python3 scripts/review.py "{{ absolute_path(dir) }}"
 
+# Isolated replacement candidate with its own preferences and draft recovery
+rc1 dir="target/rc1": platform
+    python3 scripts/review.py --rc1 "{{ absolute_path(dir) }}"
+
 # Build the small Apple CryptoKit adapters for release verification and signing
 platform:
     @scripts/platform.sh
