@@ -13,6 +13,8 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 ## Changes since the baseline
 
+- `ShellCore.keep_text_on_grid` lets Beak keep code and line numbers aligned to pixels while another element animates. The scrollbar fades as before. Explicit text shifts and scaling still work. Other windows retain the default toolkit behavior.
+
 - `vt.Scrollback.FixedLines` keeps up to 10,000 rows of history in Beak's primary terminal. The byte allowance follows the grid on resize. One extra page can hold a partly consumed head. The existing byte ceiling still applies. Wider grids can use more memory, narrower grids less. The alternate screen keeps no history. The upstream `Lines` and `Bytes` policies remain available.
 
 - `Runner.next_prepared` lets Beak restore a new window’s placement and viewport before drawing. The macOS host checks every window’s inbox and waits on a single AppKit queue, so Beak opts into `Runner.share_events`. Individual window deadlines, display ticks and file descriptor wakes still apply.
