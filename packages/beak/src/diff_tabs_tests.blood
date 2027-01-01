@@ -221,3 +221,47 @@ test "leaving all changes does not count the hidden draft in the next tab" {
         assert s.edits.draft("a") == .Some("a\nnew\nmore\n")
     }
 }
+
+test "only unheld drafts need new tabs among many open files, both panes and diff sides" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("many-drafts", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for n in [2u64, 13, 14, 15, 16, 17, 128] {
+            let tx = Tx {}
+            let s = diff_window(root, mut tx)
+            s.open_diff(of_file("a"), true, mut tx)
+            s.open_diff(of_file("c", true), true, mut tx)
+            for path in ["a", "c"] {
+                s.edits.opened(path, path)
+                s.edits.changed(path, "working $path")
+            }
+            s.beside.push(Pane { id: 8 })
+            for i in 0..n {
+                let path = "part-${(i * 13) % 257}.rs"
+                s.edits.opened(path, "disk")
+                s.edits.changed(path, "draft $i")
+                if i % 5 == 0 { continue }
+                let b = Buffer.from_edit(tx.number(), path, "draft $i", .None, false, 4, s.edits)
+                if i % 3 == 0 { s.beside[0].open.push(move b) }
+                else { s.pane.open.push(move b) }
+            }
+            s.edits.opened("untouched", "disk")
+            let expected: Vec<str> = []
+            for path in move s.edits.unsaved() {
+                if !s.is_held(path) { expected.push(path) }
+            }
+            assert expected.contains("c") && !expected.contains("a")
+            assert expected.len() == 1 + (n + 4) / 5
+            assert s.unheld() == expected
+            let count = s.pane.open.len()
+            s.adopt_lost(mut tx)
+            assert s.pane.open.len() == count + expected.len()
+            for i in 0..expected.len() {
+                let tab = s.pane.open[count + i]
+                assert tab.path == expected[i] && s.edits.draft_is(tab.path, tab.text())
+            }
+            s.adopt_lost(mut tx)
+            assert s.pane.open.len() == count + expected.len() && s.unheld().is_empty()
+        }
+    }
+}
