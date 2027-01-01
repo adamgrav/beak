@@ -25,8 +25,12 @@ priv struct Point { x: f64, y: f64 }
 @repr(C)
 pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 
-// A structure among other arguments arrives garbled with Blood 0.0.22, so its numbers go one by one,
-// which is the same to the processor.
+@derive(Copy, Eq)
+@repr(C)
+priv struct Range { location: u64, length: u64 }
+
+// AppKit takes points, frames and ranges by value. A borrowed
+// structure in an extern service would pass its address instead.
 pub extern service Mac {
     priv fn start_metal() = "beak_start_metal";
     priv fn find_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
@@ -52,14 +56,14 @@ pub extern service Mac {
     priv fn trash(object: u64, sel: u64, url: u64, result: u64, mut error: u64) -> u8 = "objc_msgSend";
     priv fn double_of(object: u64, sel: u64) -> f64 = "objc_msgSend";
     priv fn point_of(object: u64, sel: u64) -> Point = "objc_msgSend";
-    priv fn point_with(object: u64, sel: u64, x: f64, y: f64, a: u64) -> Point = "objc_msgSend";
+    priv fn point_with(object: u64, sel: u64, move point: Point, view: u64) -> Point = "objc_msgSend";
     priv fn send_double(object: u64, sel: u64, value: f64) -> u64 = "objc_msgSend";
     priv fn rect_of(object: u64, sel: u64) -> Rect = "objc_msgSend";
-    priv fn rect_from_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) -> Rect = "objc_msgSend";
-    priv fn set_rect(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64) = "objc_msgSend";
-    priv fn set_rect_now(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, display: u64) = "objc_msgSend";
+    priv fn rect_from_rect(object: u64, sel: u64, move frame: Rect) -> Rect = "objc_msgSend";
+    priv fn set_rect(object: u64, sel: u64, move frame: Rect) = "objc_msgSend";
+    priv fn set_rect_now(object: u64, sel: u64, move frame: Rect, display: u8) = "objc_msgSend";
     priv fn mark(object: u64, sel: u64, text: u64, from: u64, len: u64, at: u64, over: u64) -> u64 = "objc_msgSend";
-    priv fn first_rect(object: u64, sel: u64, from: u64, len: u64, actual: u64) -> Rect = "objc_msgSend";
+    priv fn first_rect(object: u64, sel: u64, move range: Range, actual: u64) -> Rect = "objc_msgSend";
     priv fn add_tip(object: u64, sel: u64, x: f64, y: f64, w: f64, h: f64, owner: u64, data: u64) -> u64 = "objc_msgSend";
     priv fn set_point(object: u64, sel: u64, x: f64, y: f64) = "objc_msgSend";
     priv fn show_menu(menu: u64, sel: u64, item: u64, x: f64, y: f64, view: u64) -> u8 = "objc_msgSend";
@@ -417,7 +421,7 @@ priv fn place_lights(window: u64) needs { Mac } {
     let outer = Mac.rect_of(window, frame)
     let now = Mac.rect_of(bar, frame)
     if now.h != BAR_H || now.y != outer.h - BAR_H {
-        Mac.set_rect(bar, Mac.selector(c"setFrame:"), 0.0, outer.h - BAR_H, outer.w, BAR_H)
+        Mac.set_rect(bar, Mac.selector(c"setFrame:"), Rect { x: 0.0, y: outer.h - BAR_H, w: outer.w, h: BAR_H })
     }
     let first = Mac.rect_of(close, frame)
     let pitch = Mac.rect_of(Mac.send1(window, Mac.selector(c"standardWindowButton:"), 1), frame).x - first.x
@@ -504,7 +508,7 @@ pub fn placement(host: u64) -> Option<Placement> needs { Mac } {
     if window == 0 { return .None }
     let f = Mac.rect_of(window, Mac.selector(c"frame"))
     let main = main_height()
-    let c = Mac.rect_from_rect(window, Mac.selector(c"contentRectForFrameRect:"), f.x, f.y, f.w, f.h)
+    let c = Mac.rect_from_rect(window, Mac.selector(c"contentRectForFrameRect:"), f)
     let full = Mac.send(window, Mac.selector(c"styleMask")) & FULL_SCREEN != 0
     .Some(Placement {
         frame: top_down(f, main)
@@ -554,9 +558,9 @@ pub fn place(host: u64, p: Placement) needs { Mac } {
         if reachable(want, p.full_screen, bounds, work) { seen = true; break }
     }
     if seen {
-        let outer = if p.content.w > 0.0 && p.content.h > 0.0 { Mac.rect_from_rect(window, Mac.selector(c"frameRectForContentRect:"), 0.0, 0.0, p.content.w, p.content.h) } else { p.frame }
+        let outer = if p.content.w > 0.0 && p.content.h > 0.0 { Mac.rect_from_rect(window, Mac.selector(c"frameRectForContentRect:"), Rect { x: 0.0, y: 0.0, w: p.content.w, h: p.content.h }) } else { p.frame }
         let f = Rect { x: p.frame.x, y: main - p.frame.y - outer.h, w: outer.w, h: outer.h }
-        Mac.set_rect_now(window, Mac.selector(c"setFrame:display:"), f.x, f.y, f.w, f.h, 1)
+        Mac.set_rect_now(window, Mac.selector(c"setFrame:display:"), f, 1)
     }
     let zoomed = Mac.send(window, Mac.selector(c"isZoomed")) & 0xff != 0
     if should_zoom(p, zoomed) { let _ = Mac.send1(window, Mac.selector(c"performZoom:"), 0) }
@@ -860,7 +864,7 @@ priv fn logical_xy(x: f64, y: f64, height: f64, flipped: bool, scale: f32) -> (f
 }
 
 priv fn view_point(view: u64, host: u64, at: Point) -> (f64, f64) needs { Mac } {
-    let local = Mac.point_with(view, Mac.selector(c"convertPoint:fromView:"), at.x, at.y, 0)
+    let local = Mac.point_with(view, Mac.selector(c"convertPoint:fromView:"), at, 0)
     let height = Mac.rect_of(view, Mac.selector(c"bounds")).h
     let flipped = Mac.send(view, Mac.selector(c"isFlipped")) & 0xff != 0
     logical_xy(local.x, local.y, height, flipped, Mac.ui_scale(host))
@@ -1210,7 +1214,7 @@ pub fn input_place(host: u64) -> Rect needs { Mac } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let window = window_of(host)
-    let r = Mac.first_rect(view_in(window), Mac.selector(c"firstRectForCharacterRange:actualRange:"), 0, 0, 0)
+    let r = Mac.first_rect(view_in(window), Mac.selector(c"firstRectForCharacterRange:actualRange:"), Range { location: 0, length: 0 }, 0)
     let f = Mac.rect_of(window, Mac.selector(c"frame"))
     Rect { x: r.x - f.x, y: f.y + f.h - r.y - r.h, w: r.w, h: r.h }
 }
