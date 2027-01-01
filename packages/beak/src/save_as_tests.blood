@@ -67,3 +67,65 @@ test "Save As checks the loaded bytes at either name of the original file" {
         assert (try repo.read("$root/a")) is .Ok(original) && original.text == "external"
     }
 }
+
+priv layer SaveDirectoryFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    ..
+}
+
+test "published save follows the chosen name despite a directory sync error" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-folder-issue", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.new_tab(mut tx)
+        s.pane.open[0].edit.insert("first")
+        s.typed(mut tx)
+        let .Some(path) = s.pane.path() else { assert false; return }
+        tx.wishes.clear()
+        provide { SaveDirectoryFailure } {
+            s.save_chosen(path, [], .Quit, .Some("$root/a"), mut tx)
+        }
+        assert std.sys.Fs.read_text("$root/a")? == "first"
+        assert s.pane.path() == .Some("a") && !s.edits.is_unsaved("a")
+        assert s.edits.disk("a") is .Some(bytes) && bytes == "first"
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message.contains("folder")
+        assert tx.wishes.any({ w => w is .Saved }) && tx.wishes.any({ w => w is .Stay })
+        assert !tx.wishes.any({ w => w is .Quit })
+        s.edits.ask = .None
+        s.pane.open[0].edit.insert(" again")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert s.edits.ask is .None && std.sys.Fs.read_text("$root/a")? == "first again"
+    }
+}
+
+test "published save updates the disk baseline when a directory sync fails" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("save-sync-error", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("mine ")
+        s.typed(mut tx)
+        tx.wishes.clear()
+        provide { SaveDirectoryFailure } { s.save(["a"], false, .Quit, mut tx) }
+        assert std.sys.Fs.read_text("$root/a")? == "mine a"
+        assert !s.edits.is_unsaved("a")
+        assert s.edits.disk("a") is .Some(bytes) && bytes == "mine a"
+        assert s.edits.ask is .Some(.Notice { message, .. }) && message.contains("folder")
+        assert tx.wishes.any({ w => w is .Saved }) && tx.wishes.any({ w => w is .Stay })
+        assert !tx.wishes.any({ w => w is .Quit })
+        s.edits.ask = .None
+        std.sys.Fs.write_atomic("$root/a", "outside")?
+        s.pane.open[0].edit.insert("again ")
+        s.typed(mut tx)
+        s.save_current(mut tx)
+        assert s.edits.ask is .Some(.Changed { .. })
+        assert std.sys.Fs.read_text("$root/a")? == "outside"
+    }
+}

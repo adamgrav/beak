@@ -26,6 +26,7 @@ pub struct Replaced {
     pub saved: Vec<Rewrite> = []
     /// Files with unsaved edits, which stay unsaved.
     pub drafts: Vec<Rewrite> = []
+    pub warnings: Vec<str> = []
 }
 
 pub fn Replaced.summary(r: Replaced) -> str {
@@ -45,6 +46,7 @@ pub fn Replace.hits(r: Replace) -> u64 { r.files.fold(0u64) { n, f => n + f.1.le
 pub struct FileReplaced {
     pub file: Rewrite
     pub count: u64
+    warning: Option<str> = .None
 }
 
 /// Replaces in `old`, the text of the file at `i`. Nothing if that changes nothing.
@@ -95,6 +97,7 @@ pub fn Replace.run(r: Replace, root: str) -> (Replaced, Option<str>) needs { Mac
             .Ok(.Some(done)) => {
                 out.count += done.count
                 out.saved.push(done.file.clone())
+                if done.warning is .Some(note) { out.warnings.push("${done.file.path} — $note") }
             }
             .Ok(.None) => {}
             .Err(e) => failed.push("${r.files[i].0}: ${e.text}")
@@ -112,24 +115,31 @@ priv fn Replace.run_one(r: Replace, root: str, matcher: Matcher, i: u64) -> Opti
     if locked is .Some(why) { fail Fault.new(why) }
     let crlf = text.contains("\r\n")
     let .Some(done) = r.rewrite(matcher, i, move text, crlf) else { return .None }
-    save_over(path, done.file.old, done.file.new)?
+    done.warning = save_over(path, done.file.old, done.file.new)?
     .Some(done)
 }
 
 /// Writes `files` back as they were, unless they changed since.
-pub fn restore(root: str, files: Vec<Rewrite>) needs { Machine, std.tasks.Tasks } fails { Fault } {
+pub fn restore(root: str, files: Vec<Rewrite>) -> Option<str> needs { Machine, std.tasks.Tasks } fails { Fault } {
     let done = std.tasks.for_n_bounded(files.len(), AT_ONCE) { i =>
         let f = files[i]
         try save_over("$root/${f.path}", f.new, f.old)
     }
     let failed: Vec<str> = []
+    let warnings: Vec<str> = []
     for i in 0..files.len() {
         if done[i] is .Err(e) { failed.push("${files[i].path}: ${e.text}") }
+        if done[i] is .Ok(.Some(note)) { warnings.push("${files[i].path} — $note") }
     }
-    if some(failed) is .Some(text) { fail Fault { text } }
+    let warning = some(warnings)
+    if some(failed) is .Some(text) {
+        if warning is .Some(note) { fail Fault.new("$text\n\n$note") }
+        fail Fault { text }
+    }
+    warning
 }
 
-priv fn save_over(path: str, expected: str, new: str) needs { Machine } fails { Fault } {
+priv fn save_over(path: str, expected: str, new: str) -> Option<str> needs { Machine } fails { Fault } {
     try { save(path, .Some(expected.clone()), new)? } catch {
         SaveError.Changed => fail Fault.new("it changed in the meantime")
         SaveError.Failed { why } => fail why

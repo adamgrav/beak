@@ -61,3 +61,28 @@ test "replaces in unsaved text only there" {
     assert replace.files.len() == 1
     assert replace.files[0].0 == "x"
 }
+
+test "a directory warning still records rewritten files for Undo Replace" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        let dir = temp_folder("warning-replace")?
+        defer remove_folder(dir)
+        put("$dir/a", "one")?
+        let replace = Replace {
+            query: Query { text: "one" }, with: "two", files: [("a", [at(1, 0)])]
+        }
+        provide { FailReviewDirectorySync } {
+            let (done, failed) = replace.run(dir)
+            assert failed is .None && done.count == 1
+            assert done.warnings.len() == 1 && done.warnings[0].contains("folder")
+            assert done.saved.len() == 1 && done.saved[0].old == "one" && done.saved[0].new == "two"
+            assert text_at("$dir/a")? == "two"
+            let back = Op.run(.Restore { files: done.saved.clone() }, dir.clone())?
+            assert back is .Some(note) && note.contains("folder")
+            assert text_at("$dir/a")? == "one"
+            let note = Op.run(.Rewrite { path: "a", from: "one", to: "changed" }, dir.clone())?
+            assert note is .Some(message) && message.contains("folder")
+            assert text_at("$dir/a")? == "changed"
+        }
+    }
+}

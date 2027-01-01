@@ -30,8 +30,9 @@ pub enum SaveError {
 /// Replaces the contents of the regular file at `path` with `new`, whole or not at all.
 ///
 /// With `expected`, fails with [[SaveError.Changed]] unless the file still holds that text. Without it, a
-/// file that is gone is made again.
-pub fn save(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError } {
+/// file that is gone is made again. A successful rename updates the baseline even if
+/// the subsequent directory flush returns a warning. Only pre-publication errors fail.
+pub fn save(path: str, expected: Option<str>, new: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError } {
     try { save_now(path, expected, new)? } catch {
         SaveError.Changed => fail SaveError.Changed
         SaveError.Failed { why } => fail SaveError.Failed { why }
@@ -39,7 +40,7 @@ pub fn save(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.
     }
 }
 
-priv fn save_now(path: str, expected: Option<str>, new: str) needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError, Fault } {
+priv fn save_now(path: str, expected: Option<str>, new: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, FileCalls } fails { SaveError, Fault } {
     let before = look(path)?
     if before is .Some(stat) {
         if !(stat.kind is .File) { fail Fault.new("not a regular file") }
@@ -69,8 +70,10 @@ priv fn save_now(path: str, expected: Option<str>, new: str) needs { std.sys.Fs,
         defer { if !installed { let _ = try std.sys.Fs.remove(temp) } }
         install_text(temp, path, before, new)?
         installed = true
-        sync_folder(folder)?
-        return
+        return match (try sync_folder(folder)) {
+            .Ok(_) => .None
+            .Err(e) => .Some("The file was saved, but its folder could not be synced. ${e.text}")
+        }
     }
     fail Fault.os(std.os.EEXIST)
 }
