@@ -150,3 +150,57 @@ test "long words clip inside the blame spans without moving the gaps" {
         one.close()
     }
 }
+
+test "the blame span matches a flat-file comparison at every character boundary" {
+    for old in ["", "one", "one\n", "one\nsecond\nthird\n", "💡\n💡\n", "a\n\nthird\n", "é\r\nline"] {
+        let git = old.replace("\r\n", "\n")
+        for now in ["", "first\n", "one", "one\n", "one\n2\nmore\nthird\n", "💡\n🍎", "a\nthird\n", "é\nline\n"] {
+            let b = Buffer.new(4, "a.txt", now, .None, false)
+            let map = blame_lines(b, git)
+            let then = if git.ends_with("\n") && !now.ends_with("\n") { git[..git.len - 1].clone() } else { git.clone() }
+            for at in 0..now.len + 1 {
+                if !now.is_char_boundary(at) { continue }
+                assert map.row(b.edit.text, at) == repo.line_before(then, now, at)
+            }
+        }
+    }
+}
+
+test "a fresh blame answer and the next edit each replace the previous line alignment" {
+    let s = Window { key: 1, kin: Kin {}, pane: Pane { id: 1 }, edits: Edits { root: "/repo", git: true } }
+    s.paths.push("a.txt")
+    s.blame.on = true
+    s.blame.path = "a.txt"
+    s.pane.open.push(Buffer.new(1, "a.txt", "one\ntwo\n", .None, false))
+    for name in ["first", "next"] {
+        s.blame_read(.Some(repo.Blame {
+            text: "one\r\ntwo\r\n"
+            lines: [.Some(0), .Some(1)]
+            commits: [repo.Commit { id: name.clone() }, repo.Commit { id: "last" }]
+        }))
+        assert s.blame.aligned is .None
+        s.fit_blame()
+        assert s.blamed(s.pane.open[0]) is .Some(c) && c.id == name
+        s.pane.open[0].edit.insert("X")
+        assert s.blamed(s.pane.open[0]) is .None
+        s.fit_blame()
+        assert s.blamed(s.pane.open[0]) is .None
+        assert s.pane.open[0].edit.undo()
+        s.fit_blame()
+        assert s.blamed(s.pane.open[0]) is .Some(c) && c.id == name
+    }
+}
+
+test "blame follows both ends after large edits without flattening later frames" {
+    let source = "let a = 1;\n".repeat(12_000)
+    let b = Buffer.new(8, "wide.rs", source, .None, false)
+    for off in [0u64, 41_639, 48_001, 105_777] {
+        b.edit.select(off, off + 120)
+        b.edit.insert("new λ\n")
+        let current = b.edit.text.all()
+        let map = blame_lines(b, source)
+        for at in [0u64, off, off + 6, off + 7, off + 12, 114_077, current.len] {
+            assert map.row(b.edit.text, at) == repo.line_before(source, current, at)
+        }
+    }
+}

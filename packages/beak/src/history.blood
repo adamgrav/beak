@@ -32,6 +32,7 @@ pub struct Blames {
     found: Option<repo.Blame> = .None
     /// The file that `found` is about.
     of: str = ""
+    aligned: Option<BlameLines> = .None
 }
 
 /// The commits that are listed: those of one file, or all.
@@ -240,21 +241,65 @@ pub fn Window.ask_blame(mut s: Window, mut tx: Tx) {
 
 pub fn Window.blame_read(mut s: Window, move found: Option<repo.Blame>) {
     s.blame.of = s.blame.path.clone()
-    s.blame.found = found
+    s.blame.aligned = .None
+    s.blame.found = match move found {
+        .Some(b) => {
+            if b.text.contains("\r\n") { b.text = b.text.replace("\r\n", "\n") }
+            .Some(b)
+        }
+        .None => .None
+    }
 }
 
 /// How much of a side the line below its text takes.
 pub fn Window.blame_h(s: Window, p: Pane, b: Buffer) -> f32 { if s.blames(p.id, b.path) { BLAME_H } else { 0.0 } }
 priv fn Window.blames(s: Window, side: u64, path: str) -> bool { s.blame.on && s.edits.git && side == s.pane.id && s.lists(path) }
 
-/// The commit that the line with the caret is from.
-priv fn Window.blamed(s: Window, b: Buffer) -> Option<view repo.Commit> from { s } {
-    let .Some(blame) = s.blame.found else { return .None }
-    let then = blame.text.replace("\r\n", "\n")
-    let now = b.edit.text.all()
+/// The unchanged prefix and suffix of the working copy compared with Git.
+/// A scroll, relayout or caret move can look up a row without making two
+/// copies of the file. The coordinates refer to one exact buffer revision.
+@derive(Copy)
+priv struct BlameLines {
+    buffer: u64, rev: u64
+    from: u64, to: u64
+    unchanged: bool, breaks: u64
+}
+
+priv fn blame_lines(b: Buffer, raw: str) -> BlameLines {
+    let t = b.edit.text
     // Git ends the last line, which the file may not.
-    if then.ends_with("\n") && !now.ends_with("\n") { then = then[..then.len() - 1].clone() }
-    let line = repo.line_before(then, now, b.edit.caret().focus)?
+    let trim = raw.ends_with("\n") && (t.len() == 0 || t.byte(t.len() - 1) != .Some(10))
+    let old = raw[..raw.len - (if trim { 1 } else { 0 })]
+    let (from, to, _, _) = t.difference(old)
+    BlameLines { buffer: b.id, rev: b.edit.rev(), from, to,
+        unchanged: from == old.len && from == t.len(), breaks: std.bytes.count_byte(old, '\n') }
+}
+
+fn BlameLines.row(at: BlameLines, t: editor.Text, caret: u64) -> Option<u64> {
+    let line = t.line_of(caret)
+    if at.unchanged || t.line_end(line) < at.from { return .Some(line) }
+    let start = t.line_start(line)
+    if start < at.to || (start == at.to && start == 0) { return .None }
+    let below = t.lines() - line - 1
+    if below <= at.breaks { .Some(at.breaks - below) } else { .None }
+}
+
+priv fn Blames.alignment(info: Blames, b: Buffer, old: str) -> BlameLines {
+    if info.aligned is .Some(a) && a.buffer == b.id && a.rev == b.edit.rev() { return a }
+    blame_lines(b, old)
+}
+
+fn Window.fit_blame(mut s: Window) {
+    if !s.blame.on || s.pane.active >= s.pane.open.len() { return }
+    let b = s.pane.open[s.pane.active]
+    if b.path != s.blame.of { return }
+    if s.blame.found is .Some(info) { s.blame.aligned = .Some(s.blame.alignment(b, info.text)) }
+}
+
+/// The commit that the line with the caret is from.
+fn Window.blamed(s: Window, b: Buffer) -> Option<view repo.Commit> from { s } {
+    let .Some(blame) = s.blame.found else { return .None }
+    let line = s.blame.alignment(b, blame.text).row(b.edit.text, b.edit.caret().focus)?
     if line >= blame.lines.len() { return .None }
     let commit = blame.lines[line]?
     blame.commits.get_view(commit.to_u64())
