@@ -204,3 +204,43 @@ test "blame follows both ends after large edits without flattening later frames"
         }
     }
 }
+
+test "blame follows disk versions across typing, Save, transfer and reopen at the same path" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("blame-disk", ["a.txt", "b.txt"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx { next: 1 }
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a.txt", .None, true, mut tx)
+        s.edits.git = true
+        s.blame.on = true
+        tx.wishes.clear()
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 1
+        let first = s.edits.disk_version("a.txt")
+        assert first is .Some(_)
+        s.edits.opened("a.txt", "a.txt")
+        s.edits.opened("b.txt", "other")
+        s.edits.changed("a.txt", "updated")
+        s.ask_blame(mut tx)
+        assert s.edits.disk_version("a.txt") == first && tx.wishes.len() == 1
+        assert s.edits.write(["a.txt"], false).written == ["a.txt"]
+        assert s.edits.disk_version("a.txt") != first
+        s.ask_blame(mut tx)
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 2
+        s.edits.received("a.txt", "another baseline", .Some("draft"))
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 3
+        s.edits.received("a.txt", "ignored", .None)
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 3 && s.edits.disk("a.txt") is .Some(t) && t == "another baseline"
+        s.edits.forget("a.txt")
+        s.edits.opened("a.txt", "back")
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 4
+        s.edits.moved("b.txt", "a.txt")
+        s.ask_blame(mut tx)
+        assert tx.wishes.len() == 5
+    }
+}

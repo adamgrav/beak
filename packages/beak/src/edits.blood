@@ -8,6 +8,8 @@ pub struct Edits {
     pub git: bool = false
     /// Sorted by path.
     priv drafts: Vec<Draft> = []
+    /// A forgotten path can be opened again with different bytes.
+    priv disk_clock: u64 = 0
     pub ask: Option<Ask> = .None
 }
 
@@ -15,6 +17,7 @@ priv struct Draft {
     path: str
     /// The text the file on disk is known to hold.
     disk: str
+    version: u64
     /// A successful save which the repository worker has yet to see.
     saved: bool = false
     /// Reopened from a diff before its first working tree snapshot.
@@ -161,6 +164,13 @@ pub fn Edits.disk(e: Edits, path: str) -> Option<view str> from { e } {
     if there { .Some(e.drafts[at].disk[..]) } else { .None }
 }
 
+/// A cheap identity for the last known disk bytes. Scope it to these
+/// Edits. Unsaved typing leaves it unchanged.
+fn Edits.disk_version(e: Edits, path: str) -> Option<u64> {
+    let (at, there) = e.at(path)
+    if there { .Some(e.drafts[at].version) } else { .None }
+}
+
 /// The text a file has here, saved or not.
 pub fn Edits.text(e: Edits, path: str) -> Option<str> {
     let (at, there) = e.at(path)
@@ -242,10 +252,13 @@ pub fn Edits.opened(mut e: Edits, path: str, text: str) {
     if there {
         if e.drafts[at].unsaved is .Some(_) || e.drafts[at].disk == text { return }
         e.drafts[at].saved = false
+        e.disk_clock += 1
+        e.drafts[at].version = e.disk_clock
         e.drafts[at].disk = text.clone()
         return
     }
-    let _ = try e.drafts.insert(at, Draft { path: path.clone(), disk: text.clone() })
+    e.disk_clock += 1
+    let _ = try e.drafts.insert(at, Draft { path: path.clone(), disk: text.clone(), version: e.disk_clock })
 }
 
 /// Moving a tab already supplied both the disk bytes and any draft.
@@ -253,9 +266,14 @@ pub fn Edits.opened(mut e: Edits, path: str, text: str) {
 fn Edits.received(mut e: Edits, path: str, move disk: str, move unsaved: Option<str>) {
     let (at, there) = e.at(path)
     if there {
-        if e.drafts[at].unsaved is .None { e.drafts[at].disk = move disk }
+        if e.drafts[at].unsaved is .None {
+            e.disk_clock += 1
+            e.drafts[at].version = e.disk_clock
+            e.drafts[at].disk = move disk
+        }
     } else {
-        let _ = try e.drafts.insert(at, Draft { path: path.clone(), disk })
+        e.disk_clock += 1
+        let _ = try e.drafts.insert(at, Draft { path: path.clone(), disk, version: e.disk_clock })
     }
     if unsaved is .Some(text) { e.changed(path, move text) }
 }
@@ -354,6 +372,8 @@ pub fn Edits.write(mut e: Edits, paths: Vec<str>, over: bool) -> Saved needs { r
             }
         }
         if kept {
+            e.disk_clock += 1
+            e.drafts[at].version = e.disk_clock
             e.drafts[at].disk = text
             e.drafts[at].unsaved = .None
             e.drafts[at].restoring = false
