@@ -20,18 +20,18 @@ priv fn send_add(mut p: terminal.Panel, id: u64, title: str) {
 test "review notes require a foreground program accepting a whole paste" {
     let p = send_panel()
     let program: Vec<(u64, str)> = [(1, "agent")]
-    assert !p.send_review("Review\nnotes", program.view_of(), "", [])
+    assert !p.send_review("Review\nnotes", program.view_of(), "")
     p.feed(1, "\x1b[?2004h", 0)
     let _ = p.take_asks()
-    assert !p.send_review("Review\nnotes", [], "", [])
-    assert !p.send_review("Review\nnotes", [(2, "stale")], "", [])
-    assert p.taker(program.view_of(), "", []) == .Some(0)
+    assert !p.send_review("Review\nnotes", [], "")
+    assert !p.send_review("Review\nnotes", [(2, "stale")], "")
+    assert p.taker(program.view_of(), "") == .Some(0)
     for name in ["zsh", "sh", "bash", "fish", "nu", "tcsh", "pwsh"] {
-        assert p.taker([(1, name.clone())], "", []) is .None
+        assert p.taker([(1, name.clone())], "") is .None
     }
     p.feed(1, "\x1b[?2004l", 0)
     let _ = p.take_asks()
-    assert !p.send_review("Review\nnotes", program.view_of(), "", [])
+    assert !p.send_review("Review\nnotes", program.view_of(), "")
     assert p.take_asks().is_empty()
 }
 
@@ -43,10 +43,10 @@ test "the active program is preferred except in another worktree" {
     p.feed(1, "\x1b[?2004h", 0)
     p.feed(2, "\x1b[?2004h", 0)
     let both: Vec<(u64, str)> = [(1, "one"), (2, "two")]
-    assert p.taker(both.view_of(), "/other", []) == .Some(1)
-    assert p.taker([(1, "agent"), (2, "zsh")], "/main", []) == .Some(0)
-    assert p.taker(both.view_of(), "/main", ["/other"]) == .Some(0)
-    assert p.taker([(2, "two")], "/main", ["/other"]) is .None
+    assert p.taker(both.view_of(), "/other") == .Some(1)
+    assert p.taker([(1, "agent"), (2, "zsh")], "/main") == .Some(0)
+    assert p.taker(both.view_of(), "/main") == .Some(0)
+    assert p.taker([(2, "two")], "/main") is .None
 }
 
 test "review notes are sent as bracketed paste to the selected tab" {
@@ -55,13 +55,13 @@ test "review notes are sent as bracketed paste to the selected tab" {
     p.feed(1, "\x1b[?2004h", 0)
     p.feed(2, "\x1b[?2004h", 0)
     let _ = p.take_asks()
-    assert p.send_review("Review\nnotes", [(1, "agent")], "", [])
+    assert p.send_review("Review\nnotes", [(1, "agent")], "")
     assert p.shown() == 0
     assert p.take_asks() == [
         terminal.Ask.Shell { id: 1, order: .Send { bytes: "\x1b[200~Review\nnotes\x1b[201~" } },
         terminal.Ask.Focus,
     ]
-    assert p.send_review("a\x1b[201~\nrm\x03", [(2, "agent")], "", [])
+    assert p.send_review("a\x1b[201~\nrm\x03", [(2, "agent")], "")
     assert p.shown() == 1
     let sent = p.take_asks()
     assert sent == [
@@ -78,13 +78,13 @@ test "closed and stale terminals are skipped" {
     let _ = p.take_asks()
     p.close(0)
     let _ = p.take_asks()
-    assert !p.send_review("Review\nnotes", [(1, "agent")], "", [])
+    assert !p.send_review("Review\nnotes", [(1, "agent")], "")
     assert p.take_asks().is_empty()
     assert p.shown() == 0
     // The program turns bracketed paste off after the list was taken.
     p.feed(2, "\x1b[?2004l", 0)
     let _ = p.take_asks()
-    assert !p.send_review("Review\nnotes", [(2, "agent")], "", [])
+    assert !p.send_review("Review\nnotes", [(2, "agent")], "")
     assert p.take_asks().is_empty()
     assert p.shown() == 0
 }
@@ -97,10 +97,30 @@ test "sending to a hidden terminal shows its tab" {
     p.hide()
     let _ = p.take_asks()
     assert !p.open
-    assert p.send_review("Review\nnotes", [(2, "agent")], "", [])
+    assert p.send_review("Review\nnotes", [(2, "agent")], "")
     assert p.open && p.shown() == 1
     assert p.take_asks() == [
         terminal.Ask.Shell { id: 2, order: .Send { bytes: "\x1b[200~Review\nnotes\x1b[201~" } },
         terminal.Ask.Focus,
     ]
+}
+
+test "terminal handoff rejects another project even outside the list of worktrees" {
+    let p = send_panel()
+    p.started(1, "zsh", "/old")
+    p.feed(1, "\x1b[?2004h", 0)
+    let _ = p.take_asks()
+    assert !p.send_review("private note", [(1, "agent")], "/new")
+    assert p.take_asks().is_empty()
+}
+
+test "terminal handoff skips remote shells and multiplexers even with bracketed paste" {
+    let p = send_panel()
+    p.started(1, "zsh", "/main")
+    p.feed(1, "\x1b[?2004h", 0)
+    let _ = p.take_asks()
+    for name in ["ssh", "mosh", "mosh-client", "script", "tmux", "screen"] {
+        assert !p.send_review("private note", [(1, name.clone())], "/main")
+    }
+    assert p.take_asks().is_empty()
 }
