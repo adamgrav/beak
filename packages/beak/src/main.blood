@@ -52,7 +52,7 @@ fn asked_for(exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Brings back the windows of the last run, and `folder` with them. The window in use is the last.
-fn open_first(seed: u64, dirs: Dirs, folder: Option<str>, tab_width: u64) -> (App, Vec<repo.Keeper>) needs { Machine } {
+fn open_first(seed: u64, dirs: Dirs, folder: Option<str>, tab_width: u64) -> (App, Vec<repo.Keeper>) needs { Machine, std.tasks.Tasks } {
     let app = App.new(seed)
     app.dirs = dirs.clone()
     app.tab_width = tab_width
@@ -75,23 +75,26 @@ fn open_first(seed: u64, dirs: Dirs, folder: Option<str>, tab_width: u64) -> (Ap
         if !k.is_small() && (folder is .None || root == .Some(k.root.clone())) && !(folder is .Some(_) && first is .Some(_)) { first = .Some(i) }
     }
     let last: Option<repo.Ended> = if first is .Some(i) { useful.try_remove(i) } else { .None }
-    let small: Vec<repo.Ended> = []
-    // Small ones are opened once those that they belong to are there.
-    useful.drain_with { move f => if f.kept.is_small() { small.push(f) } else { app.open_again(keepers, f) } }
     let main = last is .Some(_)
-    let later: Vec<repo.Ended> = []
-    if move last is .Some(f) { later.push(f) }
-    if main { small.append_move(later); small.drain_with { move f => app.open_again(keepers, f) } } else {
-        small.drain_with { move f => app.open_again(keepers, f) }
-        let _ = app.open(folder, .None)
-    }
-    (move app, move keepers)
-}
+    let ordered: Vec<repo.Ended> = []
+    let small: Vec<repo.Ended> = []
+    // Owners precede their small windows. Keep the requested window on top.
+    useful.drain_with { move f => if f.kept.is_small() { small.push(f) } else { ordered.push(f) } }
+    ordered.append_move(small)
+    if move last is .Some(f) { ordered.push(f) }
 
-priv fn App.open_again(mut app: App, keepers: Vec<repo.Keeper>, move f: repo.Ended) needs { Machine } {
-    // Its number is the one that the window is about to get.
-    let kept = keepers[0].claim(f, "window-${app.keys + 1}")
-    let _ = app.open(kept.folder(), .None, .Some(kept))
+    // Only the independent folder reads run concurrently. Even when a
+    // listing fails, the journal and the tabs must keep their original order.
+    let reads = std.tasks.for_n_bounded(ordered.len(), 3) { i => read_folder(ordered[i].kept.folder()) }
+    let i: u64 = 0
+    ordered.drain_with { move f =>
+        let read = std.mem.take(mut reads[i])
+        i += 1
+        let kept = keepers[0].claim(f, "window-${app.keys + 1}")
+        let _ = app.open_read(move read, .None, .Some(kept))
+    }
+    if !main { let _ = app.open(folder, .None) }
+    (move app, move keepers)
 }
 
 /// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.

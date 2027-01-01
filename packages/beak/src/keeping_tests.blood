@@ -234,7 +234,7 @@ test "an incomplete fullscreen frame is ignored during restore" {
 }
 
 test "the first restored buffer uses the configured tab width" {
-    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
         let root = scroll_folder("indent")
         let state = folder("state-indent", [])
         defer { let _ = try std.sys.Fs.remove_tree(state); let _ = try std.sys.Fs.remove_tree(root) }
@@ -256,5 +256,67 @@ test "the first restored buffer uses the configured tab width" {
         Vec.drain_with(move keepers) { move one => one.release() }
         assert a.windows.len() == 1 && a.windows[0].pane.open.len() == 1
         assert a.windows[0].pane.open[0].edit.indent == (.Spaces { n: 2 })
+    }
+}
+
+test "several recovered windows keep their journals, folder data and front order" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]), std.tasks.PoolTasks } {
+        let state = folder("state-many", [])
+        let root = scroll_folder("first-many")
+        let other = scroll_folder("second-many")
+        defer {
+            let _ = try std.sys.Fs.remove_tree(state)
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(other)
+        }
+        let _ = try std.sys.Fs.write_atomic("$root/a.txt", "a")
+        let _ = try std.sys.Fs.write_atomic("$other/b.txt", "b")
+        assert git_says(root, ["init", "-q"]) is .Some(_)
+        let (k, _) = repo.Keeper.begin(state)?
+        let sent = true
+        for i in 0..4u64 {
+            let path = if i == 1 { "other.md" } else { "code.rs" }
+            let kept = repo.Kept {
+                id: 101 + i, used: 100 + i
+                root: if i == 0 || i == 1 { root.clone() } else if i == 2 { "" } else { other.clone() }
+                owner: if i == 1 { .Some(101) } else { .None }
+                tabs: if i == 2 { [] } else { [repo.KeptTab { path: path.clone() }] }
+                drafts: if i == 2 { [] } else { [repo.KeptDraft { path: path.clone(), text: "draft $i" }] }
+                message: "window $i"
+            }
+            let save = repo.Keeping.new("prior-$i")
+            if !save.keep(k, move kept, false) { sent = false }
+        }
+        k.end()
+        repo.write_kept(k.jobs)
+        k.release()
+        assert sent
+
+        for requested in [false, true] {
+            let dirs = Dirs { state: .Some(state.clone()) }
+            let first: Option<str> = if requested { .Some(root.clone()) } else { .None }
+            let (app, keepers) = open_first(500, dirs, first, 4)
+            Vec.drain_with(move keepers) { move one => one.release() }
+            assert app.windows.len() == 4
+            let expected: Vec<u64> = if requested { [103, 104, 102, 101] } else { [101, 103, 102, 104] }
+            assert app.windows[0].kin.id == expected[0]
+            assert app.windows[3].kin.id == expected[3]
+            for i in 0..4u64 {
+                let w = app.windows[i]
+                assert w.key == i.to_u32() + 1 && w.kin.id == expected[i]
+                let n = w.kin.id - 101
+                assert w.as_kept().message == "window $n"
+                if n == 2 { assert w.edits.root == "" && w.pane.open.is_empty(); continue }
+                assert w.pane.open[0].edit.text.all() == "draft $n"
+                if n == 1 { assert w.kin.owner == .Some(101) }
+                if n == 3 {
+                    assert !w.edits.git && w.edits.root == other
+                    assert w.lists("b.txt") && !w.lists("a.txt")
+                } else {
+                    assert w.edits.git && w.edits.root == root
+                    assert w.lists("a.txt") && !w.lists("b.txt")
+                }
+            }
+        }
     }
 }

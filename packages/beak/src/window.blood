@@ -150,27 +150,47 @@ pub struct Window {
     copied_at: u64 = 0
 }
 
-/// Without a folder, the window starts empty.
-pub fn Window.load(key: u32, folder: Option<str>, mut tx: Tx) -> Window needs { Machine } {
-    let s = Window { key, kin: Kin { id: tx.number() }, pane: Pane { id: tx.number() }, edits: Edits {}, loading: folder is .Some(_), dirs: tx.dirs.clone(), keeping: repo.Keeping.new("window-$key") }
-    let .Some(folder) = folder else { return s }
+/// File discovery can overlap other reads at startup. Window identities,
+/// editing state and application effects still belong to the owning thread.
+struct FolderRead {
+    root: str = ""
+    git: bool = false
+    listing: repo.Listing = repo.Listing {}
+    error: Option<str> = .None
+}
+
+fn read_folder(folder: Option<str>) -> Option<FolderRead> needs { Machine } {
+    let .Some(folder) = folder else { return .None }
+    let read = FolderRead {}
     try {
         let (root, git) = repo.open(folder)?
-        s.title = repo.folder_name(root)
-        s.edits.git = git
-        // A failed listing still has a root. Only a missing folder should
-        // turn restored tabs into standalone files and detach the watcher.
-        s.edits.root = root
+        // Keep a valid root even if its Git index cannot be read.
+        read.root = root
+        read.git = git
         // The watcher supplies empty and ignored folders with the first snapshot.
-        if git {
-            let paths = repo.files(s.edits.root, true)?
-            s.list_files(move paths)
-        } else {
-            let listing = repo.list(s.edits.root, false)?
-            s.folders = listing.folders
-            s.list_files(listing.files)
+        if git { read.listing.files = repo.files(read.root, true)? }
+        else { read.listing = repo.list(read.root, false)? }
+    } catch { repo.Fault { text } => read.error = .Some(text) }
+    .Some(read)
+}
+
+/// Without a folder, the window starts empty.
+pub fn Window.load(key: u32, folder: Option<str>, mut tx: Tx) -> Window needs { Machine } {
+    Window.from_folder(key, read_folder(folder), mut tx)
+}
+
+fn Window.from_folder(key: u32, move read: Option<FolderRead>, mut tx: Tx) -> Window {
+    let s = Window { key, kin: Kin { id: tx.number() }, pane: Pane { id: tx.number() }, edits: Edits {}, loading: read is .Some(_), dirs: tx.dirs.clone(), keeping: repo.Keeping.new("window-$key") }
+    if move read is .Some(f) {
+        if !f.root.is_empty() { s.title = repo.folder_name(f.root) }
+        s.edits.root = f.root
+        s.edits.git = f.git
+        s.error = f.error
+        if s.error is .None {
+            s.folders = f.listing.folders
+            s.list_files(f.listing.files)
         }
-    } catch { repo.Fault { text } => s.error = .Some(text) }
+    }
     s
 }
 
