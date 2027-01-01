@@ -247,6 +247,14 @@ pub fn Diff.set_body(mut d: Diff, files: [diffs.FileDiff], file: u32, h: Option<
     d.hold(files, seen)
 }
 
+/// Replace estimates with measured heights without moving the reader between files.
+pub fn Diff.set_bodies(mut d: Diff, files: [diffs.FileDiff], changes: [(u32, Option<f32>)]) {
+    if changes.len == 0 { return }
+    let seen = d.anchor()
+    d.rows.set_bodies(files, changes)
+    d.hold(files, seen)
+}
+
 /// Which part of what the app draws for a file is in the view, from its top.
 pub fn Diff.body_sight(d: Diff, file: u32) -> (f32, f32) {
     let from = (d.scroll.y.to_f64() - d.rows.top(file) - HEADER_H.to_f64()).to_f32()
@@ -255,12 +263,18 @@ pub fn Diff.body_sight(d: Diff, file: u32) -> (f32, f32) {
 
 /// Keep the same line, file header or fold bar below the sticky header.
 @derive(Copy)
-priv enum AnchorAt { Line(diffs.LineRef), Header, Fold(u32) }
+priv enum AnchorAt { Line(diffs.LineRef), Header, Body, Fold(u32) }
 
 @derive(Copy)
 priv struct Anchor { file: u32, at: AnchorAt, below: f64, rev: u64 }
 
 priv fn Diff.anchor(d: Diff) -> Option<Anchor> {
+    // A whole page occupies one row. The next row to *start* below
+    // the sticky header may be thousands of points off screen.
+    if d.sticky() is .Some(file) && d.rows.at(d.scroll.y.to_f64() + HEADER_H.to_f64()) is .Some(row)
+        && row.file == file && d.rows.band(row).kind is .Body {
+        return .Some(Anchor { file, at: .Body, below: d.rows.top(file) - d.scroll.y.to_f64(), rev: d.rows.rev })
+    }
     let .Some(s) = d.top() else { return .None }
     let at: AnchorAt = match d.rows.band(s).kind {
         .Header => .Header
@@ -274,7 +288,7 @@ priv fn Anchor.find(a: Anchor, r: diffs.Rows) -> Option<diffs.Spot> {
     if a.file.to_u64() >= r.files.len() { return .None }
     match a.at {
         .Line(at) => r.find(a.file, at)
-        .Header => .Some(diffs.Spot { file: a.file, band: 0 })
+        .Header | .Body => .Some(diffs.Spot { file: a.file, band: 0 })
         .Fold(gap) => {
             let at = r.files[a.file.to_u64()].bands.find_index({ b => b.kind == (.Fold { gap }) })?
             .Some(diffs.Spot { file: a.file, band: at.to_u32() })
@@ -287,7 +301,17 @@ priv fn Diff.hold(mut d: Diff, files: [diffs.FileDiff], seen: Option<Anchor>) {
     if seen is .Some(a) && a.rev == d.rows.rev { return }
     d.keep(files)
     if seen is .Some(a) && a.find(d.rows) is .Some(s) {
-        let _ = d.scroll.to(d.scroll.x, (d.rows.y(s) - a.below).to_f32())
+        let y = d.rows.y(s) - a.below
+        if a.at is .Body {
+            let f = d.rows.files[a.file.to_u64()]
+            let top = d.rows.top(a.file)
+            let end = top + f.h.to_f64()
+            if f.body is .None || f.collapsed { y = top }
+            else if y + HEADER_H.to_f64() >= end {
+                y = std.num.max(top, end - std.num.max(d.h, HEADER_H + 1.0).to_f64())
+            }
+        }
+        let _ = d.scroll.to(d.scroll.x, y.to_f32())
         d.keep(files)
     }
     d.prune()
