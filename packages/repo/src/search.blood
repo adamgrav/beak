@@ -36,6 +36,20 @@ priv const HEAD: u64 = 8000
 /// How much is read at a time after the first bytes, so a stop can be seen soon.
 priv const READ_CHUNK: u64 = 1_048_576
 
+/// Unsaved bytes by the buffer's line-ending convention. A literal CR in an
+/// LF buffer can sit directly before a newline, even at *every* newline.
+/// Keep the distinction without copying each draft again when looking it up.
+pub struct SearchDrafts {
+    plain: Map<str, str> = Map.new()
+    crlf: Map<str, str> = Map.new()
+}
+
+/// Add a draft once, at its unique path.
+pub fn SearchDrafts.add(mut d: SearchDrafts, path: str, move text: str, crlf: bool) {
+    if crlf { d.crlf.insert_str_view(path, move text) }
+    else { d.plain.insert_str_view(path, move text) }
+}
+
 /// Finds up to `limit` matches in the files that [[files]] lists, taking the text in `drafts` over
 /// what is on disk, and what `with` would make of each. Gives up soon after `stop` is set.
 pub fn search(
@@ -43,7 +57,7 @@ pub fn search(
     git: bool,
     matcher: Matcher,
     with: Option<Replacement>,
-    drafts: std.Map<str, str>,
+    drafts: SearchDrafts,
     limit: u64,
     stop: Stop,
 ) -> Found needs { Machine, std.tasks.Tasks } fails { Fault } {
@@ -62,7 +76,9 @@ pub fn search(
             let at = next.fetch_add(1, .Relaxed)
             if at >= paths.len() { break }
             let path = paths[at]
-            let hits = if drafts.get_view(path) is .Some(text) {
+            let hits = if drafts.plain.get_view(path) is .Some(text) {
+                plain_hits(matcher, with, text, cap, mut scratch)
+            } else if drafts.crlf.get_view(path) is .Some(text) {
                 hits(matcher, with, text, cap, mut scratch)
             } else {
                 if !read_head_first("$root/$path", stop, mut bytes) { continue }

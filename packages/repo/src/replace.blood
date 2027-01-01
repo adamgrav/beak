@@ -48,9 +48,12 @@ pub struct FileReplaced {
 }
 
 /// Replaces in `old`, the text of the file at `i`. Nothing if that changes nothing.
-priv fn Replace.rewrite(r: Replace, matcher: Matcher, i: u64, move old: str) -> Option<FileReplaced> {
+priv fn Replace.rewrite(r: Replace, matcher: Matcher, i: u64, move old: str, crlf: bool) -> Option<FileReplaced> {
     let (path, places) = r.files[i]
-    let made = matcher.replace(old, matcher.replacement(r.with), .Some(places.clone()))
+    let with = matcher.replacement(r.with)
+    let wanted = Option.Some(places.clone())
+    let made = if crlf { matcher.replace_crlf(old, with, wanted) }
+        else { matcher.replace_plain(old, with, wanted) }
     if made.text == old { return .None }
     let NewText { text, count } = move made
     .Some(FileReplaced { file: Rewrite { path: path.clone(), old, new: text }, count })
@@ -58,17 +61,22 @@ priv fn Replace.rewrite(r: Replace, matcher: Matcher, i: u64, move old: str) -> 
 
 /// Takes the files that have an unsaved text in `drafts` out, and replaces in those texts. The
 /// caller puts what [[Replaced.drafts]] then holds in their place.
-pub fn Replace.run_in_drafts(mut r: Replace, drafts: Map<str, str>) -> Replaced {
+pub fn Replace.run_in_drafts(mut r: Replace, drafts: SearchDrafts) -> Replaced {
     let out = Replaced {}
     let matcher = r.query.matcher() ?? return out
     for i in 0..r.files.len() {
-        let .Some(old) = drafts.get_view(r.files[i].0) else { continue }
-        if r.rewrite(matcher, i, old.to_owned()) is .Some(done) {
+        let path = r.files[i].0
+        let made = if drafts.plain.get_view(path) is .Some(old) {
+            r.rewrite(matcher, i, old.to_owned(), false)
+        } else if drafts.crlf.get_view(path) is .Some(old) {
+            r.rewrite(matcher, i, old.to_owned(), true)
+        } else { continue }
+        if made is .Some(done) {
             out.count += done.count
             out.drafts.push(done.file.clone())
         }
     }
-    r.files.retain { f => !drafts.contains(f.0) }
+    r.files.retain { f => !drafts.plain.contains(f.0) && !drafts.crlf.contains(f.0) }
     out
 }
 
@@ -102,7 +110,8 @@ priv fn Replace.run_one(r: Replace, root: str, matcher: Matcher, i: u64) -> Opti
     let path = "$root/${r.files[i].0}"
     let TextFile { text, locked } = read(path)?
     if locked is .Some(why) { fail Fault.new(why) }
-    let .Some(done) = r.rewrite(matcher, i, move text) else { return .None }
+    let crlf = text.contains("\r\n")
+    let .Some(done) = r.rewrite(matcher, i, move text, crlf) else { return .None }
     save_over(path, done.file.old, done.file.new)?
     .Some(done)
 }

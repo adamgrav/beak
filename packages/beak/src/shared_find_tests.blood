@@ -197,3 +197,42 @@ test "revisiting unchanged matches refreshes the ring, the query and the visible
         assert s.pane.open[0].view.marks[3999].from == 31996
     }
 }
+
+test "sidebar replacement keeps literal CR beside LF and undo restores every draft byte" {
+    provide { std.sys.Host, repo.FileCalls, std.tasks.PoolTasks, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("sidebar-literal", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let stop = repo.Stop.new()
+        defer repo.Stop.release(move stop)
+        for disk in ["ab\nc\nd", "ab\nc"] {
+            std.sys.Fs.write_atomic("$root/a", disk)?
+            let s = Window.load(1, .Some(root.clone()), mut tx)
+            s.open("a", .None, true, mut tx)
+            s.pane.open[0].edit.set_caret(2)
+            s.pane.open[0].edit.insert("\r")
+            s.typed(mut tx)
+            let edited = disk.replace("b", "b\r")
+            assert s.edits.draft("a") == .Some(edited.clone())
+            s.replace_all(repo.Replace {
+                query: repo.Query { text: "b" }, with: "B"
+                files: [("a", [repo.Place { line: 1, byte: 1 }])]
+            }, mut tx)
+            let want = edited.replace("b", "B")
+            assert s.edits.draft("a") == .Some(want.clone())
+            assert s.pane.open[0].edit.text.same(want)
+            s.undo_replace(mut tx)
+            assert s.edits.draft("a") == .Some(edited.clone())
+            assert s.pane.open[0].edit.text.same(edited)
+            let literal = repo.Query { text: "\r" }
+            let found = repo.search(root, false, literal.matcher()?, .None, s.edits.for_search(), 10, stop)?
+            assert found.files.len() == 1 && found.files[0].hits.len() == 1
+            s.replace_all(repo.Replace {
+                query: literal, with: "!"
+                files: [("a", [repo.Place { line: 1, byte: 2 }])]
+            }, mut tx)
+            assert s.edits.draft("a") == .Some(disk.replace("b", "b!"))
+            assert std.sys.Fs.read_text("$root/a")? == disk
+        }
+    }
+}
