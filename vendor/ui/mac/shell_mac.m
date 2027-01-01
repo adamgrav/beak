@@ -3100,6 +3100,32 @@ static void ensure_app_initialized(void) {
     g_app_inited = true;
 }
 
+// Beak loads the workspace off the main thread. Install the application
+// delegate and menus in parallel with that read. Do not start a graphical
+// session for the command-line renderer or a background-only bundle.
+#include <pthread/qos.h>
+static pthread_override_t launch_work;
+
+void beak_start_desktop(void) {
+    if (!pthread_main_np() || g_app_inited ||
+        bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly")) return;
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--headless-render") || !strcmp(argv[i], "--headless-daemon")) return;
+    }
+    // A user waiting for the initial window depends on this work, even
+    // after a long folder read. Leave worker and steady-state QoS alone.
+    launch_work = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INITIATED, 0);
+    ensure_app_initialized();
+}
+
+void beak_finish_desktop(void) {
+    if (!pthread_main_np() || !launch_work) return;
+    pthread_override_qos_class_end_np(launch_work);
+    launch_work = NULL;
+}
+
 static NSWindowLevel ns_window_level(uint64_t level) {
     switch (level) {
         case UI_WINDOW_LEVEL_FLOATING:     return NSFloatingWindowLevel;
