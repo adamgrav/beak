@@ -77,7 +77,7 @@ static void recordLine(CMSampleBufferRef sample, double display, double received
     CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
     if (!recording || ++samples > 200 ||
         CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA ||
-        CVPixelBufferGetWidth(buffer) < 704 || CVPixelBufferGetHeight(buffer) < 136 ||
+        CVPixelBufferGetWidth(buffer) != 1180 || CVPixelBufferGetHeight(buffer) != 760 ||
         CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
         fprintf(stderr, "KEY missing strip\n");
         return;

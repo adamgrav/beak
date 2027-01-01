@@ -47,6 +47,9 @@ def strip(edited, offset=0, blink=False):
     return bytes(image)
 
 
+GEOMETRY = "OBS request 1.4 1180 760 15\nLAB mark end 3.5 0 0 0 0 0 0 0 1 1180 760 1.0\n"
+
+
 def controls():
     return reference(
         [(0.8, strip(False, -2))],
@@ -83,18 +86,29 @@ class KeyObserver(unittest.TestCase):
             out = Path(work)
             pair = "COMPOSITOR 1.5 1.6\nKEY strip 1.5 1\n"
             (out / "strips.dat").write_bytes(strip(True))
-            (out / "log").write_text(pair)
+            (out / "log").write_text(GEOMETRY + pair)
             self.assertEqual(samples(out), [(1.5, strip(True))])
             for bad in (pair + "COMPOSITOR 2.5 2.6\n", pair.replace("strip 1.5", "strip 1.4"),
                         "KEY strip 1.5 1\n"):
-                (out / "log").write_text(bad)
+                (out / "log").write_text(GEOMETRY + bad)
                 with self.assertRaises(ValueError):
+                    samples(out)
+
+    def test_reject_sample_size_from_opening_animation(self):
+        with tempfile.TemporaryDirectory() as work:
+            out = Path(work)
+            pair = "COMPOSITOR 1.5 1.6\nKEY strip 1.5 1\n"
+            (out / "strips.dat").write_bytes(strip(True))
+            for bad in (GEOMETRY.replace("1180 760", "1158 746", 1),
+                        GEOMETRY.replace("760 1.0", "760 2.0"), GEOMETRY * 2, ""):
+                (out / "log").write_text(bad + pair)
+                with self.assertRaisesRegex(ValueError, "geometry"):
                     samples(out)
 
     def test_partial_strips_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            (out / "log").write_text("COMPOSITOR 1.5 1.6\nKEY strip 1.5 1\n")
+            (out / "log").write_text(GEOMETRY + "COMPOSITOR 1.5 1.6\nKEY strip 1.5 1\n")
             (out / "strips.dat").write_bytes(strip(True)[:-1])
             with self.assertRaisesRegex(ValueError, "Incomplete"):
                 samples(out)

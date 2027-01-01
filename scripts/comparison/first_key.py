@@ -78,6 +78,10 @@ def restore(out, root, old, extra, build=None):
 
 def samples(out):
     lines = (out / "log").read_text(errors="replace").splitlines()
+    sizes = [s.split()[3:5] for s in lines if s.startswith("OBS request ")]
+    windows = [s.split()[-3:] for s in lines if s.startswith("LAB mark end ")]
+    if sizes != [["1180", "760"]] or windows != [["1180", "760", "1.0"]]:
+        raise ValueError("Unexpected capture or restored window geometry")
     stamps = []
     displayed = []
     for line in lines:

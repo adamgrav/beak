@@ -56,11 +56,17 @@ static void attach(NSWindow *w, unsigned attempts) {
             cfg.showsCursor = NO;
 #ifdef BEAK_FIRST_KEY
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            // SCWindow can still report an intermediate size during the
+            // opening animation. Sample the restored fixture at its fixed
+            // 1x geometry so the letter controls and trials have one scale.
+            cfg.width = 1180;
+            cfg.height = 760;
+#else
+            cfg.width = (size_t)round(item.frame.size.width);
+            cfg.height = (size_t)round(item.frame.size.height);
 #endif
             cfg.ignoreShadowsSingleWindow = YES;
             cfg.capturesAudio = NO;
-            cfg.width = (size_t)round(item.frame.size.width);
-            cfg.height = (size_t)round(item.frame.size.height);
             cfg.minimumFrameInterval = CMTimeMake(1, 120);
             cfg.queueDepth = 4;
             SCContentFilter *filter =
