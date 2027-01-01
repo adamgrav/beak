@@ -400,3 +400,24 @@ test "a folder has no content stamp authorizing discard" {
         assert text_at("$dir/nested/kept")? == "later"
     }
 }
+
+test "an unread untracked change cannot authorize discard" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    let base = provide { Rig, Shell.Fixed(vars.clone()) } { temp_folder("oversized-untracked")? }
+    provide { Rig, Shell.Fixed(move vars), Trash.Folder("$base/trash") } {
+        let dir = "$base/a"
+        defer remove_folder(base)
+        std.sys.Fs.make_dir_all(dir)?
+        new_repo(dir)?
+        let file = std.sys.Fs.open("$dir/large", .CreateNew)?
+        let large = (50u64 << 20) + 1
+        let resized = try std.sys.Fs.truncate(file, large)
+        std.sys.Fs.close_quiet(move file)
+        io(move resized)?
+        let shown = snapshot(dir, .Stages)?
+        assert shown.changes.len() == 1 && shown.changes[0].unread is .Some(_)
+        let failed = why(try discard(dir, [], shown.stamps()))
+        assert failed.contains("it is too large to show")
+        assert std.sys.Fs.stat("$dir/large")?.len == large
+    }
+}
