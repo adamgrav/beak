@@ -181,3 +181,43 @@ test "replacing a clean preview with a diff returns Undo to the other pane" {
         assert s.beside[0].open[0].edit.text.same("c")
     }
 }
+
+test "the summary counts every shown side and leaves hidden changes at their Git counts" {
+    let a = repo.Change { path: "a", status: .Modified, old: "a\nold\n", new: "a\n" }
+    let b = repo.Change { path: "b", status: .Modified, old: "b\n", new: "B\n" }
+    let c = repo.Change { path: "c", status: .Modified, old: "c\n1\n2\n", new: "c\n" }
+    let s = Window { key: 1, kin: Kin {}, pane: Pane {}, edits: Edits { git: true } }
+    s.statuses = [("a", .Modified), ("b", .Modified), ("c", .Modified)]
+    s.changes.tab = .Some(DiffTab.all(.None))
+    s.changes.read([diff_of(a, a.new), diff_of(b, b.new), diff_of(c, c.new)])
+    s.changes.places = [0, 2]
+    s.changes.files = [diff_of(a, "a\nmore\nnew\n"), diff_of(c, "c\nnew\n")]
+    s.count()
+    assert s.summary == "3 files  +4 −4"
+    s.changes.of = .Some("commit")
+    s.count()
+    assert s.summary == "3 files  +1 −4"
+}
+
+test "leaving all changes does not count the hidden draft in the next tab" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("live-counts", ["a", "c"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let tx = Tx {}
+        let s = diff_window(root, mut tx)
+        s.statuses = [("a", .Modified), ("c", .Modified)]
+        s.open_all(mut tx)
+        let raw = s.summary.clone()
+        assert raw == "2 files  +3 −3"
+        s.edits.opened("a", "a")
+        s.edits.changed("a", "a\nnew\nmore\n")
+        s.fill_diff()
+        assert s.summary == "2 files  +5 −3"
+        s.open_diff(of_file("c"), true, mut tx)
+        assert s.summary == raw
+        s.open_diff(of_file("a"), true, mut tx)
+        assert s.summary == "2 files  +5 −3"
+        assert s.changes.files.len() == 1 && s.changes.files[0].new.text == "a\nnew\nmore\n"
+        assert s.edits.draft("a") == .Some("a\nnew\nmore\n")
+    }
+}
