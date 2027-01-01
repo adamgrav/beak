@@ -172,7 +172,9 @@ typedef struct { float x, y; CGGlyph glyph; } FlatGlyph;
 typedef struct {
     bool moving;
     uint8_t weight;
-    uint32_t atlas_size, count;
+    // Each column may be rebuilt independently after the retained
+    // font gets a new id. Keep its atlas coordinates with their id.
+    uint32_t atlas_size, count, font_id;
     float origin, scale;
     GlyphInst *glyphs;
     bool bounded;
@@ -4116,7 +4118,8 @@ static bool emit_flat_line(
                   !shift_px[0] && !shift_px[1] && (loose == 0.0f || loose == 1.0f) && m->atlas_tex;
     FlatView *v = flat_view(f, origin_x_pt);
     if (simple && v->glyphs && v->moving == (loose == 1.0f) && weight == v->weight && v->origin == origin_x_pt &&
-        v->scale == sc && v->atlas_size == m->atlas_size && font_for_id(m, f->runs[0].font_id)) {
+        v->scale == sc && v->atlas_size == m->atlas_size && v->font_id == f->runs[0].font_id &&
+        font_for_id(m, v->font_id)) {
         while (out_glyphs->capacity - start < v->count) {
             if (!grow_glyphs(m, out_glyphs)) return false;
         }
@@ -4179,6 +4182,7 @@ static bool emit_flat_line(
         v->origin = origin_x_pt;
         v->scale = sc;
         v->atlas_size = m->atlas_size;
+        v->font_id = f->runs[0].font_id;
         v->count = count;
         memcpy(v->rgba, rgba, 4);
         v->bounded = true;
@@ -4444,7 +4448,7 @@ static inline bool replay_label(
     if (!v->glyphs || !f->simple || v->weight == GLYPH_OUTLINE || !m->atlas_tex ||
         tr->loose != (v->moving ? 1.0f : 0.0f) ||
         v->origin != tr->rect[0] || v->scale != m->scale || v->atlas_size != m->atlas_size ||
-        m->last_font_id != f->runs[0].font_id || !m->last_font ||
+        m->last_font_id != v->font_id || !m->last_font ||
         (tr->rect[2] > 20.0f && l->width > tr->rect[2] + 1.0) ||
         memcmp(v->rgba, tr->rgba, 4) || glyphs->capacity - *count < v->count) return false;
     float ox, baseline;

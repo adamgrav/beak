@@ -242,13 +242,26 @@ def check_weighted_letters(work):
     metal = work / 'pkg/ui/mac/metal_mac.m'
     s = metal.read_text()
     s = s.replace('uint64_t                   glyph_uploads;',
-                  'uint64_t                   glyph_uploads;\n    uint64_t test_color_uploads, test_full_labels;')
+                  'uint64_t                   glyph_uploads;\n    uint64_t test_color_uploads, test_full_labels, test_refusals; bool test_skip_flats;')
     s = s.replace('m->glyph_uploads++;',
                   'm->glyph_uploads++;\n    if (is_color) m->test_color_uploads++;')
     s = s.replace('uint64_t ui_metal_test_glyph_uploads(',
                   'uint64_t beak_full_labels(UiMetal *m) { return m->test_full_labels; }\n'
                   'uint64_t beak_color_uploads(UiMetal *m) { return m->test_color_uploads; }\n'
                   'uint64_t ui_metal_test_glyph_uploads(')
+    # A second renderer with no flat snapshots acts as the pixel oracle.
+    entry = 'static bool flatten_line(UiMetal *m, CTLineRef line, FlatLine **out) {'
+    limit = 'if (m->flat_bytes + need > FLAT_CACHE_MAX_BYTES) return false;'
+    if s.count(entry) != 1 or s.count(limit) != 1:
+        raise ValueError('Check the label cache limits against upstream')
+    s = s.replace(entry, entry + '\n#ifdef UI_METAL_TEST\n    if (m->test_skip_flats) return false;\n#endif')
+    s = s.replace(limit, '''if (m->flat_bytes + need > FLAT_CACHE_MAX_BYTES) {
+#ifdef UI_METAL_TEST
+        ++m->test_refusals;
+#endif
+        return false;
+    }''')
+    s += '\n#ifdef UI_METAL_TEST\n' + (ROOT / 'scripts/glyph-limits.m').read_text() + '\n#endif\n'
     metal.write_text(checked_glyphs(s))
 
     smoke = work / 'pkg/ui/mac/smoke_mac.m'
