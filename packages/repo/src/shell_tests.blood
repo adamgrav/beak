@@ -75,3 +75,60 @@ test "a Git error on the quick path retries with the shell environment" {
         assert text_at("$dir/asked")? == "\n\n"
     }
 }
+
+test "after login all Git commands use the shell's Git, including a checked unstage" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("git-path")?
+        defer remove_folder(dir)
+        let root = "$dir/work"
+        put("$root/a", "a\n")?
+        put("$root/.gitignore", "out\n")?
+        git_run(root, ["init", "-q", "-b", "trunk"])?
+        // Tag every invocation and pass the exact argument vector on to Git.
+        for which in ["early", "login"] {
+            put("$dir/$which/git", "#!/bin/sh\necho $which >> '$dir/asked'\nexec /usr/bin/git \"$@\"\n")?
+            set_mode("$dir/$which/git", "755")?
+        }
+        let path = "/usr/bin:/bin"
+        put("$dir/shell", "#!/bin/sh\necho --environment--\nprintf 'PATH=$dir/login:$path\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        put("$dir/asked", "")?
+        let own = with_var(Shell.own(), "PATH", "$dir/early:$path")
+        provide { Shell.Login(move own, "$dir/shell") } {
+            assert open(root)? == (root.clone(), true)
+            assert files(root, true)?.len() == 2
+            assert text_at("$dir/asked")?.contains("early")
+            let _ = git_dirs(root)?
+            put("$dir/asked", "")?
+            assert open(root)? == (root.clone(), true)
+            assert list(root, true)?.files.len() == 2
+            let _ = glance(root)?
+            stage(root, ["a"])?
+            let seen = snapshot(root, .Stages)?
+            let staged = [c.stamp() for c in seen.changes if c.staged]
+            assert staged.len() == 1 && staged[0].path == "a"
+            unstage(root, staged.view_of())?
+            assert ignores_all(root, ["out"])?
+            let _ = branches(root)?
+            let _ = log(root, 9)?
+            let calls = text_at("$dir/asked")?
+            assert std.text.lines(calls).len() > 9
+            for line in std.text.lines(calls) { assert line == "login" }
+        }
+        // A missing Git must not silently use the app process's own executable.
+        provide { Shell.Fixed(["PATH=$dir/missing"]) } {
+            assert (try git_dirs(root)) is .Err(_)
+        }
+        put("$dir/disabled/git", "#!/bin/sh\nexit 1\n")?
+        set_mode("$dir/disabled/git", "644")?
+        std.sys.Fs.symlink("$dir/login", "$dir/Git Tools")?
+        for suffix in ["", ":"] {
+            put("$dir/asked", "")?
+            provide { Shell.Fixed(["PATH=$dir/disabled:$dir/Git Tools:$path$suffix"]) } {
+                let _ = git_dirs(root)?
+                assert text_at("$dir/asked")? == "login\n"
+            }
+        }
+    }
+}

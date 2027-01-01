@@ -15,6 +15,7 @@ pub shareable service Shell {
     /// A window can try a read with its inherited environment until the
     /// login shell has answered. Workers and writes always use full().
     fn provisional() -> bool;
+    fn git_path(path: str) -> Option<str>;
     /// Whether a worker's Git process may be interrupted.
     fn watched() -> bool;
     fn stopped() -> bool;
@@ -22,7 +23,8 @@ pub shareable service Shell {
 }
 
 /// Has Git run with `vars` and nothing else.
-pub layer Shell.Fixed(move vars: Vec<str>): Shell {
+pub layer Shell.Fixed(move vars: Vec<str>): Shell needs { std.sys.Fs } {
+    fn git_path(path: str) -> Option<str> { locate_git(path) }
     fn watched() -> bool { false }
     fn stopped() -> bool { false }
     fn terminate(leader: i32) {}
@@ -33,7 +35,8 @@ pub layer Shell.Fixed(move vars: Vec<str>): Shell {
 
 /// Has Git run in the environment of the shell `program`, started with the variables `own`. Asking
 /// for that takes a moment, which whoever needs it first waits for.
-pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs { std.sys.Process } {
+pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs { std.sys.Process, std.sys.Fs } {
+    fn git_path(path: str) -> Option<str> { locate_git(path) }
     let known: Shared<Mutex<Option<Vec<str>>>> = Shared.new_mutex<Option<Vec<str>>>(.None)
     fn watched() -> bool { false }
     fn stopped() -> bool { false }
@@ -66,6 +69,15 @@ layer Shell.Cancellable(flag: Shared<std.sync.Atomic<bool>>): Shell needs { Shel
         if leader > 1 { let _ = std.sys.ProcSys.kill(0 - leader, std.os.SIGTERM) }
     }
     ..
+}
+
+// The macOS spawn call searches the parent process's PATH. Select Git
+// against the environment for this command instead. which considers only
+// absolute paths, so leave a relative PATH to env's ordinary lookup.
+priv fn locate_git(path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split_views(":") { if !dir.starts_with("/") { return .None } }
+    let map = std.sys.EnvMap.from([("PATH", path.clone())]) ?? return .None
+    provide { std.sys.Env.Fixed(move map) } { std.sys.which("git", .BinaryOnly) }
 }
 
 /// The value of `name` in `vars`.
