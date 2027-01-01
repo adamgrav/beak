@@ -2282,6 +2282,7 @@ pub fn start_refresh_draft<Msg>(mut w: ui.Scene<Msg>) {
 
 /// Internal to `pkg/ui`: moves `sink`'s effects onto `w.cmd_pending` and returns `sink` to `w`.
 pub fn dispatch_enqueue<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
+    let _ = sink.take_wheel_paint()
     drain_sink(mut sink, mut w.cmd_pending)
     w.cmd_buf = move sink
 }
@@ -2453,6 +2454,7 @@ priv enum HoverUndo {
 /// Zero-allocation state machine driving `dispatch_pick_with`, `edit_field_with`, `input_with`,
 /// and `input_serial_with` across `draw` and `on` turns.
 struct InputDriver {
+    wheel_paint: bool = false
     phase: InputPhase = .Done
     floor: u64 = 0u64
     need: ui.engine.FrameKind = ui.engine.FrameKind.Idle
@@ -2516,6 +2518,15 @@ priv fn start_next_drag<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option
         return .Some(.Draw)
     }
     .None
+}
+
+fn InputDriver.defer_paint<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> bool {
+    if !(d.phase is .AfterDraw) || d.flags != 0u8 || w.staged || w.has_staged_backup ||
+        w.draft.has_pending_measure() || !w.cmd_pending.is_empty() || w.eph.drag is .Some(_)
+        || w.pending_focus is .Some(_) || w.eph.preedit is .Some(_) { return false }
+    d.wheel_paint = true
+    w.invalidate()
+    true
 }
 
 fn InputDriver.idle() -> InputDriver {
@@ -4218,7 +4229,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
         .AfterDraw => {
             d.flags = d.flags & (255u8 ^ DRV_KEEP_EDIT)
             let had_drag = w.eph.drag is .Some(_)
-            ui.finish_refresh_live(mut w)
+            if d.wheel_paint { d.wheel_paint = false } else { ui.finish_refresh_live(mut w) }
             commit_input_provisional(mut d, mut w)
             arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {

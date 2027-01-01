@@ -1,7 +1,7 @@
 """Run upstream checks with Beak's vendored UI overlaid on Blood 0.0.29.
 
 All changes, including the test instrumentation, are confined to a temporary
-checkout. Use --stock-tests to see the two original weight assumptions.
+checkout. Use --stock-tests to see the original weight and input assumptions.
 """
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ import_ui = runpy.run_path(str(ROOT / 'scripts/import-ui.py'))['copy_ui']
 
 
 def check_preparation(upstream, source):
-    """The extra hook must leave the runner's ordinary turn and unwinding alone."""
+    """Guard every difference in the prepared loop and preserve the ordinary turn."""
     def turn(text, name):
         start = text.index(f'pub fn Runner.{name}<')
         return text[start:text.index('\n}\n', start) + 2]
@@ -29,9 +29,18 @@ def check_preparation(upstream, source):
         '                r.reconcile_windows()\n'
         '                if seq != r.next_win_seq { prepare(mut state, mut r) }'
     )
+    expected = expected.replace(
+        'draw: |WinId, S, mut ui.View<Msg>| -> ()', 'renderer: ui.app.Renderer<WinId, S, Msg>'
+    ).replace(
+        """                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw(wid, state, mut lw.session.scene.draft)
+                }""", '                (renderer.draw)(wid, state, mut r.live[slot].session.scene.draft)'
+    ).replace('r.end_on_any(slot, move sink)', 'r.end_on_prepared(slot, move sink)')
     actual = source.read_text()
     if turn(actual, 'next') != original or turn(actual, 'next_prepared') != expected:
-        raise SystemExit('Runner.next and next_prepared must differ only by the opening hook')
+        raise SystemExit('Unexpected change in the prepared or ordinary runner')
 
 
 def check_image_limit(base):
@@ -77,11 +86,15 @@ def verify(checkout, raw):
         ui_tests = ['mac_smoke', 'quick_wins', 's_tier_input', 'step', 'interaction',
                  'gpu/paint_rect', 'gpu/paint_text', 'mac/metal_text_clip', 'gpu_abi',
                  'a11y', 'scope', 'slab/memo', 'routing/on_click', 'routing/wheel_ease',
-                 'app/runner_internal', 'slab/field_stops', 'field/bidi_offsets']
+                 'routing/input_handler', 'app/runner_internal', 'slab/field_stops', 'field/bidi_offsets']
         vt_tests = ['encode', 'dcs', 'osc_ext', 'kitty_graphics', 'ops_m2']
         tests = [f'pkg/ui/{name}_tests.blood' for name in ui_tests]
         tests.extend(f'pkg/vt/{name}_tests.blood' for name in vt_tests)
+        runner_tests = work / 'pkg/ui/app/runner_internal_tests.blood'
+        with runner_tests.open('a') as f:
+            f.write('\n' + (ROOT / 'scripts/wheel-tests.blood').read_text())
         if not raw:
+            check_mask(work)
             check_weighted_letters(work)
         env = dict(os.environ, BLOOD_DB=str(Path(tmp) / "db"))
         failed = []
@@ -94,6 +107,25 @@ def verify(checkout, raw):
                 failed.append(test)
         if failed:
             raise SystemExit(f'Failed UI or terminal tests {failed}')
+
+
+def check_mask(work):
+    # Beak's accessible dividers add a fourteenth input kind. Retain the
+    # upstream round trips and the rejection of every unknown high bit.
+    file = work / 'pkg/ui/routing/input_handler_tests.blood'
+    text = file.read_text()
+    if text.count('0x1FFFu16') != 2 or text.count('        .with(.Wheel)') != 1:
+        raise ValueError('Check the input mask against upstream')
+    text = text.replace('0x1FFFu16', '0x3FFFu16').replace(
+        '        .with(.Wheel)', '        .with(.Wheel).with(.Adjust)'
+    ).replace(
+        '    assert ui.InputMask.empty().is_empty()',
+        '    assert ui.InputMask.of(.Adjust).bits() == 0x2000u16\n'
+        '    assert ui.InputMask.from_bits(0x4000u16) is .None\n'
+        '    assert ui.InputMask.from_bits(0x8000u16) is .None\n'
+        '    assert ui.InputMask.empty().is_empty()'
+    )
+    file.write_text(text)
 
 
 def check_weighted_letters(work):

@@ -2436,6 +2436,44 @@ pub fn Runner.begin_on_any<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: O
     }
 }
 
+/// Only skip the intermediate draft of a pair of location + wheel events
+/// at the same point in the same window. Deliver every input (including
+/// both pointer moves) and refresh normally on the final wheel, even
+/// when a click, key, resize or request follows it in this very batch.
+priv fn Runner.more_at_pointer<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool {
+    let n = r.ev_i
+    if n < 2 || n + 1 >= r.ev_n || r.ev_n > r.ev_win.len() { return false }
+    let seq = r.ev_win[n - 1]
+    if r.ev_win[n - 2] != seq || r.ev_win[n] != seq || r.ev_win[n + 1] != seq { return false }
+    let here = r.ev_buf.get(n - 2)
+    let next = r.ev_buf.get(n)
+    let wheel = r.ev_buf.get(n + 1)
+    here.kind == ui.engine.EV_MOVE && r.ev_buf.get(n - 1).kind == ui.engine.EV_SCROLL
+        && next.kind == ui.engine.EV_MOVE
+        && wheel.kind == ui.engine.EV_SCROLL && here.a == next.a && here.b == next.b
+        && here.mods == next.mods && wheel.mods == r.ev_buf.get(n - 1).mods
+}
+
+/// A noncapturing draw callback can borrow a live slot in place. Blood
+/// expands an inline block only for unindexed mutable arguments. The
+/// ordinary block API still leases a slot to allow arbitrary captures.
+pub struct Renderer<WinId, S, Msg> {
+    pub draw: fn(WinId, S, mut ui.View<Msg>) -> ()
+}
+
+/// Used by next_prepared only. Leave the regular turn and public command API unchanged.
+pub fn Runner.end_on_prepared<WinId: std.Copy + std.Eq, Msg: std.Clone>(
+    mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>, move sink: ui.Cmds<Msg>,
+) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    if sink.take_wheel_paint() && slot is .Some(ix) && r.phase is .RouteEvent &&
+        r.live.len() == 1 && ix == 0 && r.cur_slot == ix && r.route_ev_kind == ui.engine.EV_SCROLL && r.more_at_pointer() &&
+        r.route.defer_paint(mut r.live[ix].session.scene) {
+        ui.dispatch_enqueue(mut r.live[ix].session.scene, move sink)
+        return r.after_route_draw()
+    }
+    r.end_on_any(slot, move sink)
+}
+
 pub fn Runner.end_on_any<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>, move sink: ui.Cmds<Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     match slot {
         .Some(ix) => r.end_on_pump(ix, move sink)
@@ -2722,7 +2760,7 @@ pub fn Runner.next_prepared<WinId: std.Copy + std.Eq + std.Storable, S: std.Stor
     mut state: S,
     shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
     prepare: |mut S, mut ui.app.Runner<WinId, Msg>| -> (),
-    draw: |WinId, S, mut ui.View<Msg>| -> (),
+    renderer: ui.app.Renderer<WinId, S, Msg>,
     update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
 ) -> bool from {} needs { ui.WindowHost } {
     if r.should_exit() { return false }
@@ -2782,17 +2820,13 @@ pub fn Runner.next_prepared<WinId: std.Copy + std.Eq + std.Storable, S: std.Stor
             }
             .Draw { slot } => {
                 let wid = r.slot_id(slot)
-                let leased = r.take_slot(slot)
-                if move leased is .Some(lw) {
-                    defer r.restore_slot(slot, move lw)
-                    draw(wid, state, mut lw.session.scene.draft)
-                }
+                (renderer.draw)(wid, state, mut r.live[slot].session.scene.draft)
                 pump = r.after_draw()
             }
             .On { slot, msg } => {
                 let sink = r.begin_on_any(slot)
                 update(mut state, move msg, mut sink)
-                pump = r.end_on_any(slot, move sink)
+                pump = r.end_on_prepared(slot, move sink)
             }
             .ShellChange { slot, info } => {
                 probe_slot = slot
