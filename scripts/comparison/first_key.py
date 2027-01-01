@@ -225,7 +225,14 @@ def evaluate(folder, row, refs):
     return row
 
 
-def run(base, tag, rounds, names, extra):
+def line_count(lines):
+    if type(lines) is not int or lines not in (1800, 100000):
+        raise ValueError("Expected 1,800 or 100,000 source lines")
+    return lines
+
+
+def run(base, tag, rounds, names, extra, lines=1800):
+    line_count(lines)
     if not tag.replace("-", "").isalnum() or not (1 <= rounds <= 30 and 0 <= extra <= 24):
         raise ValueError("Bad tag, count or number of additional tabs")
     if len(set(names)) != len(names):
@@ -246,10 +253,10 @@ def run(base, tag, rounds, names, extra):
         builds[name] = info
     folder = base / "keystroke" / tag
     folder.mkdir(mode=0o700, parents=True)
-    files = {LABEL: code(1800), **{f"extra{i}.rs": code(500, i) for i in range(extra)}}
+    files = {LABEL: code(lines), **{f"extra{i}.rs": code(500, i) for i in range(extra)}}
     root = make(folder, "source", files, {})
     old = contents(root)
-    plan = dict(machine=machine(), builds=builds, observer=obs, rounds=rounds, extra=extra)
+    plan = dict(machine=machine(), builds=builds, observer=obs, rounds=rounds, extra=extra, lines=lines)
     (folder / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     sequence = orders(names) if len(names) > 1 else [names]
     controls = {}
@@ -287,6 +294,8 @@ if __name__ == "__main__":
     p.add_argument("base", type=Path)
     p.add_argument("--names", nargs="+", choices=CANDIDATES, default=CANDIDATES)
     p.add_argument("--rounds", type=int, default=6)
+    p.add_argument("--lines", type=int, choices=(1800, 100000), default=1800,
+                   help="line count in the source file under the restored draft")
     p.add_argument("--extra", type=int, default=0, help="additional tabs restored with the draft")
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument("--build", action="store_true")
@@ -296,4 +305,4 @@ if __name__ == "__main__":
     if args.build:
         build(base)
     else:
-        run(base, args.live, args.rounds, args.names, args.extra)
+        run(base, args.live, args.rounds, args.names, args.extra, args.lines)

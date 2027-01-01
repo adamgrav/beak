@@ -9,6 +9,25 @@ from first_key import LENGTH, WIDTH, evaluate, reference, samples, score
 
 
 class PrivateDraft(unittest.TestCase):
+    def test_exact_lengths_in_both_source_files(self):
+        from first_key import LABEL, check_state, line_count, restore
+        from projects import code, environment
+
+        for bad in (True, 1800.0, 3200, "100000", -1):
+            with self.assertRaises(ValueError):
+                line_count(bad)
+        for n in (1800, 100000):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                environment(root, root)
+                files = {LABEL: code(line_count(n)).encode()}
+                self.assertEqual(files[LABEL].count(b"\n"), n)
+                original = restore(root, root / "files", files, 0)
+                check_state(root, original, files, 0)
+                wrong = {LABEL: files[LABEL][:-1]}
+                with self.assertRaises(ValueError):
+                    check_state(root, original, wrong, 0)
+
     def test_uses_the_private_profile_for_both_creation_and_replay(self):
         from first_key import LABEL, check_state, restore
         from projects import environment

@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from build import CANDIDATES, digest
-from first_key import DELAY, LABEL, PREFIX, check_state, evaluate, reference, samples
+from first_key import DELAY, LABEL, PREFIX, check_state, evaluate, line_count, reference, samples
 from measure import compositor, launch
 from projects import code, contents
 from run import orders
@@ -48,6 +48,7 @@ def check(folder, stage=None):
     plan = json.loads((folder / "plan.json").read_bytes())
     names = list(plan["builds"])
     rounds, extra = plan["rounds"], plan["extra"]
+    lines = line_count(plan.get("lines", 1800))
     if not names or not set(names) <= set(CANDIDATES) or not (1 <= rounds <= 30 and 0 <= extra <= 24):
         raise ValueError("Invalid trial plan")
     if stage:
@@ -60,7 +61,7 @@ def check(folder, stage=None):
             digest(stage / "tools" / f) != h for f, h in obs["sources"].items()
         ):
             raise ValueError("Observer differs from the frozen stage")
-    old = {LABEL: code(1800).encode(), **{f"extra{i}.rs": code(500, i).encode() for i in range(extra)}}
+    old = {LABEL: code(lines).encode(), **{f"extra{i}.rs": code(500, i).encode() for i in range(extra)}}
     if contents(folder / "source") != old:
         raise ValueError("The source changed")
     by_key = {(r["block"], r["name"]): r for r in rows}
@@ -87,7 +88,7 @@ def check(folder, stage=None):
             if evaluate(folder, data, refs[name]) != by_key[block, name]:
                 raise ValueError(f"{out} first visible edit or trial position differed")
     return dict(
-        series=folder.name, verified=len(rows), restored_tabs=extra + 1,
+        series=folder.name, verified=len(rows), restored_tabs=extra + 1, source_lines=lines,
         controls=len(names) * 2,
         observed_edit_ms={
             name: round(median(by_key[i, name]["observed_edit_ms"] for i in range(rounds)), 2)

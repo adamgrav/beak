@@ -122,10 +122,13 @@ each series. Keep the synthetic projects and result directories together.
 ```sh
 python3 -B tools/first_key.py . --live draft --rounds 6
 python3 -B tools/first_key.py . --live many --rounds 6 --extra 15
+python3 -B tools/first_key.py . --live large --rounds 6 --lines 100000
 ```
 
-The test restores a changed 1,800-line file with the caret in the first
-comment. It posts one `a` inside the process as the window takes focus.
+The first two series restore a changed 1,800-line file with one or 16 tabs.
+The large case restores one edited 100,000-line file, including the original
+bytes and unsaved draft. Keep these cases separate. All place the caret in
+the first comment. The test posts one `a` inside the process as the window takes focus.
 During the opening animation the window can report a smaller size. The
 first-key observer requests a constant 1180 × 760 image for this 1× fixture.
 It verifies the buffer dimensions and the final window size before accepting
@@ -144,7 +147,7 @@ To replay the evidence locally, point `data` at the retrieved `keystroke`
 directory. The frozen staging directory supplies the exact tools and binaries.
 
 ```sh
-python3 -B "$scripts/audit_key.py" --stage "$lab/stage" "$data/draft" "$data/many"
+python3 -B "$scripts/audit_key.py" --stage "$lab/stage" "$data/draft" "$data/many" "$data/large"
 ```
 
 Use the elapsed time from process launch as an upper bound. When the
