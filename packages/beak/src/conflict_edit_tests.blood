@@ -184,3 +184,37 @@ test "deleting or keeping the entire file chooses the missing or the present sid
         }
     }
 }
+
+test "custom conflict markers follow the selected file and retain Markdown content" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("long-markers", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let text = "top\n<<<<<<<<<< HEAD\n=======\nours\n|||||||||| base\nold\n==========\ntheirs\n>>>>>>>>>> branch\nend\n"
+        std.sys.Fs.write_atomic("$root/a", text)?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.statuses = [("a", .Conflicted)]
+        s.snapshot.changes = [repo.Change {
+            path: "a", status: .Conflicted, old: "", new: text.clone()
+            marker_size: 10, sides: .Some((true, true))
+        }]
+        assert s.open_conflict("a", true, mut tx)
+        s.fit()
+        assert s.pane.open[0].edit.caret().focus == 4
+        let b = s.pane.open[0]
+        assert b.conflict.markers && b.conflict.all.len() == 1
+        let c = b.conflict.all[0]
+        assert c.ours_label == "HEAD" && c.theirs_label == "branch"
+        assert settled(text, c, .Theirs) == "top\ntheirs\nend\n"
+        s.stage(false, "", mut tx)
+        assert s.edits.ask is .Some(.Markers { marked, .. }) && marked == ["a"]
+        s.answer(.Cancel, mut tx)
+        s.resolve(.Choose { keep: .Ours }, mut tx)
+        assert s.edits.draft("a") == .Some("top\n=======\nours\nend\n")
+        assert s.pane.open[0].edit.undo()
+        s.typed(mut tx)
+        s.fit()
+        assert s.pane.open[0].conflict.markers
+        assert s.pane.open[0].conflict.width == 10
+    }
+}

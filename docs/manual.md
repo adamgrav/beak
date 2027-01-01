@@ -222,6 +222,10 @@ Git's names appear beside the two
 sides, with ours in blue and theirs in green. The bar above the file keeps ours,
 theirs or both, ours first, and goes on to the next. You can also edit the text yourself, and undo.
 
+Beak reads the [conflict-marker-size attribute](https://git-scm.com/docs/gitattributes)
+for each conflicted file. If two lines could both be the separator, for example when a Markdown
+heading has an underline of equals signs, edit that conflict by hand. Beak leaves the text intact.
+
 When none are left, "Mark as Resolved" saves and stages the file.
 
 - Deleted and binary files have no lines to edit. "Choose a Version…" in the header of

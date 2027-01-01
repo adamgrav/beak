@@ -6,12 +6,13 @@ pub const CONFLICT_H: f32 = 36.0
 pub struct ConflictCache {
     all: Vec<Conflict> = []
     markers: bool = false
+    width: u64 = 7
     rev: Option<u64> = .None
 }
 
 /// Stay out of ordinary files altogether. A file with example markers in a
 /// manual must never get the resolution controls.
-pub fn Buffer.fit_conflicts(mut b: Buffer, active: bool) {
+pub fn Buffer.fit_conflicts(mut b: Buffer, active: bool, width: u64 = 7) {
     if !active {
         if b.conflict.rev is .Some(_) {
             b.conflict = ConflictCache {}
@@ -19,11 +20,12 @@ pub fn Buffer.fit_conflicts(mut b: Buffer, active: bool) {
         }
         return
     }
-    if b.conflict.rev == .Some(b.edit.rev()) { return }
+    if b.conflict.rev == .Some(b.edit.rev()) && b.conflict.width == width { return }
+    b.conflict.width = width
     b.conflict.rev = .Some(b.edit.rev())
     let text = b.edit.text.all()
-    b.conflict.all = conflicts(text)
-    b.conflict.markers = !b.conflict.all.is_empty() || repo.has_markers(text)
+    b.conflict.all = conflicts(text, width)
+    b.conflict.markers = !b.conflict.all.is_empty() || repo.has_markers(text, width)
     b.view.fills.clear()
     for c in b.conflict.all {
         b.view.fills.push(editor.LineFill { from: c.all.0, end: c.ours.1, color: kit.MODIFIED })
@@ -74,7 +76,8 @@ fn Buffer.keep_side(mut b: Buffer, keep: Keep) -> bool {
     b.edit.select(from, to)
     b.edit.insert(with)
     b.edit.set_caret(from)
-    b.fit_conflicts(true)
+    let width = b.conflict.width
+    b.fit_conflicts(true, width)
     if nearest_conflict(b.conflict.all, line) is .Some(next) {
         let start = b.conflict.all[next].all.0
         b.go_to_conflict(start)
@@ -84,22 +87,31 @@ fn Buffer.keep_side(mut b: Buffer, keep: Keep) -> bool {
 
 pub enum Resolve { Step { forward: bool }, Choose { keep: Keep }, Done }
 
-fn Window.is_conflict(s: Window, p: Pane) -> bool {
-    p.current() is .Some(b) && s.status(b.path) is .Some(.Conflicted)
+/// Zero outside an active conflict. Read attributes only from the snapshot,
+/// never from the filesystem during layout.
+fn Window.conflict_width(s: Window, p: Pane) -> u64 {
+    let .Some(b) = p.current() else { return 0 }
+    if !(s.status(b.path) is .Some(.Conflicted)) { return 0 }
+    for c in s.snapshot.changes {
+        if c.status is .Conflicted && c.path == b.path { return c.marker_size }
+    }
+    7
 }
 
 fn Window.step_conflict(mut s: Window, forward: bool) -> bool {
-    if !s.is_conflict(s.pane) { return false }
+    let width = s.conflict_width(s.pane)
+    if width == 0 { return false }
     let i = s.pane.active
-    s.pane.open[i].fit_conflicts(true)
+    s.pane.open[i].fit_conflicts(true, width)
     s.pane.open[i].step_conflict(forward)
 }
 
 fn Window.resolve(mut s: Window, how: Resolve, mut tx: Tx) needs { Machine } {
-    if !s.is_conflict(s.pane) { return }
+    let width = s.conflict_width(s.pane)
+    if width == 0 { return }
     let i = s.pane.active
     if s.pane.open[i].locked is .Some(_) { return }
-    s.pane.open[i].fit_conflicts(true)
+    s.pane.open[i].fit_conflicts(true, width)
     match how {
         .Step { forward } => { let _ = s.pane.open[i].step_conflict(forward) }
         .Choose { keep } => if s.pane.open[i].keep_side(keep) {
@@ -125,7 +137,7 @@ fn Buffer.draw_conflicts(b: Buffer, mut v: ui.View<What>, w: f32) {
     v.row("conflicts", ui.Box { w: .Fill, h: .Fixed(CONFLICT_H), gap: 6.0, align: .Center, style }) { mut v =>
         let .Some(i) = b.current_conflict() else {
             if b.conflict.markers {
-                words(mut v, "marker", "A marker is left that belongs to no whole conflict", kit.MUTED, kit.face(13.0))
+                words(mut v, "marker", "Check the remaining conflict markers in the text", kit.MUTED, kit.face(13.0))
             } else {
                 words(mut v, "clear", "No conflicts left", kit.MUTED, kit.face(13.0))
                 v.space()

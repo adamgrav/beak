@@ -421,3 +421,32 @@ test "an unread untracked change cannot authorize discard" {
         assert std.sys.Fs.stat("$dir/large")?.len == large
     }
 }
+
+test "stage rechecks actual Git marker widths before accepting a conflicted path" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, std.tasks.PoolTasks, Shell.Fixed(move vars), Trash.Folder("/nowhere") } {
+        for size in [10u64, 3u64] {
+            let dir = temp_folder("custom-conflict")?
+            defer remove_folder(dir)
+            new_repo(dir)?
+            save_as(dir, ".gitattributes", "*.md conflict-marker-size=$size\n", "sizes")?
+            let path = "a name\nwith newline.md"
+            save_as(dir, path, "base\n", "base")?
+            git_run(dir, ["checkout", "-qb", "side"])?
+            save_as(dir, path, "other\n", "other")?
+            git_run(dir, ["checkout", "-q", "trunk"])?
+            save_as(dir, path, "mine\n", "mine")?
+            assert (try git_run(dir, ["merge", "-q", "side"])) is .Err(_)
+            let changes = snapshot(dir, .Stages)?.changes
+            assert changes.len() == 1 && changes[0].status is .Conflicted
+            assert changes[0].marker_size == size
+            assert changes[0].new.contains(std.text.repeat("<", size))
+            let op = Op.Stage { paths: [path.clone()], check: [path.clone()] }
+            assert why(try op.run(dir.clone())).contains("conflict markers")
+            assert snapshot(dir, .Stages)?.changes[0].status is .Conflicted
+            put("$dir/$path", "resolved\n")?
+            op.run(dir.clone())?
+            assert snapshot(dir, .Stages)?.changes[0].staged
+        }
+    }
+}

@@ -89,25 +89,58 @@ pub fn ignores_all(root: str, paths: Vec<str>) -> bool needs { std.sys.Process, 
     std.bytes.count_byte(ran.out.view_of(), 0) == paths.len()
 }
 
-/// Whether `line` is a marker made of seven of `c`, and maybe a name.
-pub fn is_marker(line: str, c: u8) -> bool {
+/// One round trip for all unresolved paths. Keep filenames byte-exact,
+/// including spaces, quotes and line breaks. A clean tree costs nothing.
+fn marker_sizes(root: str, paths: Vec<str>) -> Vec<u64> needs { std.sys.Process, Shell } fails { Fault } {
+    let widths: Vec<u64> = []
+    if paths.is_empty() { return widths }
+    let input = std.text.join(paths, "\0")
+    input.push("\0")
+    let cmd = reading(root, ["check-attr", "-z", "--stdin", "conflict-marker-size"])
+    let data = lossy(answer(cmd, input)?)
+    let fields = data.split_views("\0")
+    for i in 0..paths.len() {
+        let at = i * 3
+        if at + 2 >= fields.len() || fields[at] != paths[i] || fields[at + 1] != "conflict-marker-size" {
+            fail Fault.new("Git did not report the conflict marker sizes.")
+        }
+        let size = std.text.parse_u64(fields[at + 2]) ?? 0
+        widths.push(if size > 0 && size <= 0x7fff_ffff { size } else { 7 })
+    }
+    widths
+}
+
+/// Git uses a run of the configured length, optionally followed by a space and label.
+pub fn is_marker(line: str, c: u8, width: u64 = 7) -> bool {
     let end = line.len
     while end > 0 {
         let b = line.byte(end - 1)
         if b != '\r' && b != '\n' { break }
         end -= 1
     }
-    if end < 7 { return false }
+    if width == 0 || end < width { return false }
     let at: u64 = 0
-    while at < 7 && line.byte(at) == c { at += 1 }
-    if at != 7 { return false }
-    end == 7 || line.byte(7) == ' '
+    while at < width && line.byte(at) == c { at += 1 }
+    at == width && (end == width || (c != '=' && line.byte(width) == ' '))
 }
 
 /// Whether a marker is left in `text`, be it of a whole conflict or not.
-pub fn has_markers(text: str) -> bool {
+pub fn has_markers(text: str, width: u64 = 7) -> bool {
+    // Attributes can change while a conflict is open. If the file contains
+    // a complete block at another width, ask before staging it as well.
+    let other: u64 = 0
+    let middle = false
     for line in text.lines_views() {
-        if is_marker(line, '<') || is_marker(line, '>') { return true }
+        if is_marker(line, '<', width) || is_marker(line, '>', width) { return true }
+        if line.starts_with("<") {
+            let count: u64 = 1
+            while count < line.len && line.byte(count) == '<' { count += 1 }
+            if is_marker(line, '<', count) {
+                other = count
+                middle = false
+            }
+        } else if other > 0 && is_marker(line, '=', other) { middle = true }
+        else if middle && is_marker(line, '>', other) { return true }
     }
     false
 }
