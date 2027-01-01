@@ -102,17 +102,41 @@ pub fn Benches.follow(mut b: Benches, a: App) {
 
 priv fn Benches.of(b: Benches, win: u32) -> Option<u64> { b.all.find_index { one => one.win == win } }
 
-/// Plain code scrolls move text inside a fixed viewport. Hover, gestures,
-/// overlays and other panes can change what the next event should hit.
-fn Window.scrolls_text_only(s: Window, side: u64, e: ui.InputEvent) -> bool {
+/// A burst may move text inside a fixed input region. The move between
+/// wheels still probes the up-to-date document, including its hover state.
+priv fn Window.fixed_input(s: Window, e: ui.InputEvent) -> bool {
     if !(e.kind is .Wheel) || s.error is .Some(_) || s.loading || s.closing || s.busy.any() || s.pill.open ||
         s.leaving is .Some(_) || s.edits.ask is .Some(_) || s.find.open ||
         s.naming is .Some(_) || s.palette is .Some(_) || s.grip is .Some(_) ||
         s.holding_file is .Some(_) || s.peek is .Some(_) || s.enlarged is .Some(_) ||
-        s.blame.on || !s.beside.is_empty() || s.pane.id != side || s.terminals.is_open() { return false }
+        s.blame.on || !s.beside.is_empty() || s.terminals.is_open() { return false }
+    true
+}
+
+fn Window.scrolls_text_only(s: Window, side: u64, e: ui.InputEvent) -> bool {
+    if !s.fixed_input(e) || s.pane.id != side { return false }
     let .Some(b) = s.pane.current() else { return false }
-    !b.is_page() && !b.is_picture() && b.diff is .None && !b.view.is_composing()
+    if b.diff is .Some(_) || b.is_picture() { return false }
+    if b.is_page() {
+        // A cell editor, a provisional layout or an arriving
+        // diagram can change the next target under the pointer.
+        return b.page.rev == .Some(b.edit.rev()) && b.page.cell is .None &&
+            !b.page.held_page && !b.page.is_composing() && b.page.over_diagram() is .None &&
+            b.page.wants(b.edit, e) && !b.page.wants(b.edit, ui.InputEvent { kind: .Move, ..e })
+    }
+    !b.view.is_composing()
         && !b.view.wants(b.edit, ui.InputEvent { kind: .Move, ..e })
+}
+
+/// A note, a page, or an image can own a separate pointer target within
+/// the diff. Only the single fixed read-only input surface is eligible.
+fn Window.scrolls_diff_only(s: Window, e: ui.InputEvent) -> bool {
+    if !s.fixed_input(e) || s.changes.files.is_empty() || !s.changes.leaves.is_empty()
+        || !s.review.notes.is_empty() || s.review.draft is .Some(_)
+        || s.changes.d.editing.file is .Some(_) { return false }
+    let .Some(b) = s.pane.current() else { return false }
+    b.diff is .Some(_) && s.changes.facing == .Some(b.id)
+        && s.changes.d.is_idle(s.changes.files, ui.InputEvent { kind: .Move, ..e })
 }
 
 /// Takes in what happened, and does all that follows from it.
@@ -123,9 +147,13 @@ pub fn World.update(mut w: World, mut benches: Benches, move msg: Msg, mut cmds:
     match move msg.act {
         .Did { what } => {
             if !(what is .Tabs { e: .Over { .. }, .. }) { w.app.used(win) }
-            if what is .Text { e, side } && e.kind is .Wheel { .. } && w.subject is .None &&
-                w.app.windows.len() == 1 && w.app.windows[0].key == win && w.app.windows[0].scrolls_text_only(side, e) {
-                cmds.wheel_paint_only()
+            if w.subject is .None && w.app.windows.len() == 1 && w.app.windows[0].key == win {
+                let scroll = match what {
+                    .Text { e, side } => w.app.windows[0].scrolls_text_only(side, e)
+                    .Diff { e: .Input { ev } } => w.app.windows[0].scrolls_diff_only(ev)
+                    _ => false
+                }
+                if scroll { cmds.wheel_paint_only() }
             }
             let pressed = match what {
                 .Text { e, .. } => e.kind is .Down { .. },

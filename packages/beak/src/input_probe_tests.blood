@@ -157,3 +157,70 @@ test "only a settled code viewport can share its next wheel refresh" {
     s.notice("Restore", "File changed on disk")
     assert !s.scrolls_text_only(8, wheel)
 }
+
+priv fn same_wheel() -> ui.InputEvent {
+    ui.InputEvent { kind: .Wheel { dx: 0.0, dy: 28.0, precise: true },
+        x: 183.0, y: 145.0, time_ns: 600, rect: ui.Rect.new(0.0, 0.0, 600.0, 400.0), mods: ui.Mods {} }
+}
+
+test "a settled Markdown page can share wheel work until it needs a fresh layout or a preedit" {
+    let s = Window { key: 1, kin: Kin {}, edits: Edits { root: "fixture" }, pane: Pane { id: 8 } }
+    s.pane.open.push(Buffer.new(1, "a.md", std.text.repeat("# A page\n\n- [ ] task\n\nWords.\n\n", 120), .None, false))
+    let wheel = same_wheel()
+    let hover = ui.InputEvent { kind: .Move, ..wheel }
+    assert !s.scrolls_text_only(8, wheel)
+    s.pane.focus()
+    s.fit()
+    let _ = s.pane.open[0].page_event(mut s.shelf, hover)
+    assert !s.scrolls_text_only(8, hover)
+    assert !s.scrolls_text_only(9, wheel)
+    assert s.scrolls_text_only(8, wheel)
+    let top = s.pane.open[0].page.page.scroll.y
+    let _ = s.pane.open[0].page_event(mut s.shelf, wheel)
+    assert s.pane.open[0].page.page.scroll.y > top
+    let _ = s.pane.open[0].page_event(mut s.shelf, hover)
+    // A nonempty page starts in reading mode. Only a focused
+    // owner can receive marked text from the host.
+    let _ = s.pane.open[0].page_event(mut s.shelf, ui.InputEvent { kind: .Focus, ..wheel })
+    let composing = ui.InputEvent { kind: .Composing { text: "水", caret: 3 }, ..wheel }
+    let _ = s.pane.open[0].page_event(mut s.shelf, composing)
+    assert s.pane.open[0].page.is_composing()
+    assert !s.scrolls_text_only(8, wheel)
+    s.pane.open[0].page.stop_editing()
+    let _ = s.pane.open[0].page_event(mut s.shelf, hover)
+    assert s.scrolls_text_only(8, wheel)
+    s.pane.open[0].edit.typed("new title", true)
+    assert !s.scrolls_text_only(8, wheel)
+}
+
+test "only the diff itself may reuse the wheel target, never a note, a page or an inline edit" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let c = repo.Change { path: "a", status: .Modified, old: std.text.repeat("before\n", 120), new: std.text.repeat("after\n", 120), print: 1 }
+        let s = look_diff_window([c.clone()], DiffTab.all(.None))
+        s.pane.open.push(Buffer.diff_tab(1, DiffTab.all(.None), false))
+        s.fit()
+        let wheel = same_wheel()
+        let hover = ui.InputEvent { kind: .Move, ..wheel }
+        assert !s.scrolls_diff_only(wheel)
+        let _ = s.changes.d.handle(s.changes.files, .Input { ev: hover.clone() })
+        assert !s.scrolls_diff_only(hover)
+        assert s.scrolls_diff_only(wheel)
+        let top = s.changes.d.scroll.y
+        let _ = s.changes.d.handle(s.changes.files, .Input { ev: wheel.clone() })
+        assert s.changes.d.scroll.y > top
+        assert s.scrolls_diff_only(wheel)
+        s.review.notes.push(index_note(1, "a", 1, "note"))
+        assert !s.scrolls_diff_only(wheel)
+        s.review.notes.clear()
+        s.review.draft = .Some(Drafted.new(index_note(2, "a", 1, ""), "start"))
+        assert !s.scrolls_diff_only(wheel)
+        s.review.draft = .None
+        s.changes.leaves.push(Leaf { key: "a" })
+        assert !s.scrolls_diff_only(wheel)
+        s.changes.leaves.clear()
+        assert s.scrolls_diff_only(wheel)
+        assert s.changes.d.edit(s.changes.files, 0)
+        let _ = s.changes.d.handle(s.changes.files, .Input { ev: hover })
+        assert !s.scrolls_diff_only(wheel)
+    }
+}
