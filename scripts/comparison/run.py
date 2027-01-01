@@ -15,7 +15,7 @@ from build import CANDIDATES, HERE, NAMES, digest
 from measure import trial
 from projects import prepare
 
-CASES = {
+DEFAULT_CASES = {
     "start": ("code", "launch"),
     "type": ("code", "type"),
     "large": ("long", "type"),
@@ -25,6 +25,13 @@ CASES = {
     "idle": ("code", "idle"),
     "empty": ("empty", "idle"),
     "hidden": ("code", "hidden"),
+}
+CASES = {
+    **DEFAULT_CASES,
+    "module": ("module", "scroll"),
+    "dense": ("dense", "scroll"),
+    "longscroll": ("long", "scroll"),
+    "glide": ("glide", "scroll"),
 }
 
 
@@ -54,7 +61,7 @@ def main():
     parser.add_argument(
         "--names", nargs="+", choices=(*NAMES, "blood-original", "blood-next"), default=NAMES
     )
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(DEFAULT_CASES))
     parser.add_argument("--events", type=int, default=200)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--seed", type=int, default=317)
@@ -136,7 +143,7 @@ def main():
         parser.error("--repeat-start requires --cases start --window-samples and a private build.")
     target.mkdir(parents=True)
     fixtures = target / "fixtures"
-    expected = prepare(fixtures)
+    expected = prepare(fixtures, args.cases)
     series = dict(
         timestamp=datetime.datetime.now().astimezone().isoformat(),
         machine=machine(),

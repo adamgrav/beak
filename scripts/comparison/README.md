@@ -68,6 +68,25 @@ the marker. `--rust-wheel native` instead asks the host to route the
 synthetic event itself. Any change in distance or missed event invalidates
 the trial. Keep separate summaries for each delivery path.
 
+### Additional code scrolling trials
+
+Keep these optional cases separate from the original source score. The
+module has short and long lines, blank lines, Unicode comments and nested
+Rust functions. Dense uses a token-heavy array. Longscroll uses the same
+100,000-line file as the typing trial. Glide uses the module with a repeating
+speed change and reversal. Each 20-event burst covers 480 points net.
+Any remaining steps cover 24 points each. This exercises the delivery of
+changing deltas. It does not simulate physical trackpad momentum or timing.
+
+```sh
+python3 -B tools/run.py . extended --names rust blood blood-next --cases module dense glide longscroll --rounds 6 --events 200 --pictures --resources-only --stop-on-error
+```
+
+All four use the same event count, time interval, viewport and net
+distance as source. The offline audit regenerates every extended fixture
+and compares its bytes, the requested action script, captured frame digest,
+wheel count and final saved displacement with the recorded evidence.
+
 ### Verifying a private candidate
 
 `summarize.py` supports earlier controls and generic compiler comparisons.

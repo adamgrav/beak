@@ -29,6 +29,10 @@ CASES = {
     "idle": ("code", "idle"),
     "empty": ("empty", "idle"),
     "hidden": ("code", "hidden"),
+    "module": ("module", "scroll"),
+    "dense": ("dense", "scroll"),
+    "longscroll": ("long", "scroll"),
+    "glide": ("glide", "scroll"),
 }
 START = ("first_present_ms", "first_key_ms", "first_unoccluded_ms", "ready_ms", "first_request_ms")
 WINDOW_START = ("first_window_ms", "registration_ms") + START[1:]

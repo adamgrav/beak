@@ -58,6 +58,53 @@ def records():
 
 
 class Comparison(unittest.TestCase):
+    def test_scrolling_projects_are_deterministic(self):
+        from projects import dense_text, module_text
+
+        for generate in (dense_text, module_text):
+            source = generate()
+            self.assertEqual(source, generate())
+            self.assertGreater(len(source.splitlines()), 2000)
+        self.assertIn("風速", module_text())
+        self.assertIn("\n\n", module_text())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mach timestamps")
+    def test_optional_scrolling_cases_keep_default_events_and_distance(self):
+        from measure import command
+        from run import CASES, DEFAULT_CASES
+        from summarize import CASES as audited
+
+        self.assertEqual(CASES, audited)
+        self.assertEqual(set(CASES.keys() - DEFAULT_CASES.keys()),
+                         {"module", "dense", "glide", "longscroll"})
+        for n in (10, 20, 41, 200):
+            for project in ("code", "long", "module", "glide", "dense"):
+                actions = command(project, "scroll", n, True).splitlines()
+                steps = [int(s.split()[-1]) for s in actions if s.startswith("scroll ")]
+                self.assertEqual(len(steps), n)
+                self.assertEqual(sum(steps), n * 24)
+                self.assertEqual(actions.count("pace 8.33333"), n)
+                if project == "glide" and n >= 20:
+                    self.assertLess(min(steps), 0)
+                    self.assertGreater(max(steps), 24)
+                else:
+                    self.assertEqual(steps, [24] * n)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mach timestamps")
+    def test_disturbed_scroll_project_invalidates_audit(self):
+        from audit import verify_scroll_inputs
+        from projects import module_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            file = directory / "fixtures" / "glide" / "tide.rs"
+            file.parent.mkdir(parents=True)
+            file.write_text(module_text())
+            verify_scroll_inputs(directory, ["glide"])
+            file.write_text(file.read_text().replace("風速", "test"))
+            with self.assertRaises(ValueError):
+                verify_scroll_inputs(directory, ["glide"])
+
     @unittest.skipUnless(sys.platform == "darwin", "Mach timestamps")
     def test_repeat_launch_checks_project_window_and_empty_panes(self):
         from measure import same_window

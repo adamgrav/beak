@@ -10,7 +10,7 @@ from pathlib import Path
 
 from build import digest
 from measure import command, compositor, counters, launch, launch_state, resource_counters, same_window, validate, wheel_route
-from projects import code, profile
+from projects import EXTRA_SOURCES, code, profile
 from summarize import checked, require
 
 
@@ -125,10 +125,23 @@ def trial(folder, row, build, check_saved):
         )
 
 
+def verify_scroll_inputs(folder, cases):
+    for case in set(cases) & {"module", "dense", "glide", "longscroll"}:
+        project = "long" if case == "longscroll" else case
+        expected = code(100000) if project == "long" else EXTRA_SOURCES[project]()
+        file = folder / "fixtures" / project / "tide.rs"
+        require(
+            not file.is_symlink() and not file.parent.is_symlink()
+            and file.read_bytes() == expected.encode(),
+            case + " wrong scroll fixture",
+        )
+
+
 def check(folder, source=None):
     rows = [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
     plan = json.loads((folder / "plan.json").read_bytes())
     checked(plan, rows)
+    verify_scroll_inputs(folder, plan["measurements"])
     if source:
         for name, value in plan["scripts"].items():
             require(

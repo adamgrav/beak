@@ -88,7 +88,47 @@ def contents(root):
     return {p.name: p.read_bytes() for p in root.iterdir() if p.name != ".git"}
 
 
-def prepare(at):
+def module_text():
+    """Vary blank lines, Unicode notes, punctuation and indentation."""
+    blocks = []
+    for i in range(160):
+        comment = ("Målinger · 風速 → knots", "West buoy", "North channel", "Wet sensor")[i % 4]
+        adjustment = 3 + i % 23
+        blocks.append(
+            f"""/// {comment} (station {i})
+pub fn report_{i}(samples: &[i32], threshold: i32) -> Option<String> {{
+    let mut peak = None;
+    for &reading in samples.iter().skip({i % 7}) {{
+        let knots = match reading {{
+            i32::MIN => continue,
+            1..=90 => reading,
+            _ => reading.saturating_sub({adjustment}),
+        }};
+
+        if knots > threshold && peak.map_or(true, |v| v < knots) {{
+            peak = Some(knots);
+        }}
+    }}
+
+    peak.map(|highest| format!("Station {i} ({{highest}} kn)"))
+}}
+
+"""
+        )
+    return "".join(blocks)
+
+
+def dense_text():
+    return "pub fn levels(x: i64) -> [i64; 2400] {\n    [\n" + "".join(
+        f"        (x & {i + 1}) + (x >> {i % 31}) / {i % 13 + 1} - (x ^ {i % 9}) / 9,\n"
+        for i in range(2400)
+    ) + "    ]\n}\n"
+
+
+EXTRA_SOURCES = {"module": module_text, "dense": dense_text, "glide": module_text}
+
+
+def prepare(at, extras=()):
     at.mkdir(parents=True)
     for name, file, data in [
         ("code", "tide.rs", code(1800)),
@@ -96,9 +136,12 @@ def prepare(at):
         ("markdown", "guide.md", article(120)),
     ]:
         make(at, name, {file: data}, {})
+    optional = sorted(set(extras) & EXTRA_SOURCES.keys())
+    for name in optional:
+        make(at, name, {"tide.rs": EXTRA_SOURCES[name]()}, {})
     project(at, 25)
     expected = {}
-    for name in ("code", "long", "markdown", "changes-25"):
+    for name in ("code", "long", "markdown", "changes-25", *optional):
         root = at / name
         verify(root)
         expected[name] = contents(root)

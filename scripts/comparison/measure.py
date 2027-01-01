@@ -40,7 +40,17 @@ def command(project, kind, n, shot, original=False):
         actions = "key 0 a\npace 40\n" * n
     elif kind == "scroll":
         x = 760 if project == "changes-25" else 600
-        actions = f"scroll {x} 260 24\npace 8.33333\n" * n
+        if project == "glide":
+            # 20 signed deltas cover exactly 480 points. Keep any partial
+            # cycle uniform so the same displacement check works for any n.
+            pulse = (4, 10, 20, 34, 46, 58, 66, 68, 58, 49, 38, 25, 18, 11, 6, 3, -7, -13, -10, -4)
+            cycles, tail = divmod(n, len(pulse))
+            actions = "".join(
+                f"scroll {x} 260 {step}\npace 8.33333\n"
+                for step in (pulse * cycles + (24,) * tail)
+            )
+        else:
+            actions = f"scroll {x} 260 24\npace 8.33333\n" * n
     elif kind in ("idle", "hidden"):
         prefix += "wait 7000\n"
         actions = "wait 10000\n"
