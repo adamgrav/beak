@@ -12,6 +12,9 @@ pub shareable service Shell {
     fn own() -> Vec<str>;
     /// With what the user's shell sets on top.
     fn full() -> Vec<str>;
+    /// A window can try a read with its inherited environment until the
+    /// login shell has answered. Workers and writes always use full().
+    fn provisional() -> bool;
     /// Whether a worker's Git process may be interrupted.
     fn watched() -> bool;
     fn stopped() -> bool;
@@ -25,6 +28,7 @@ pub layer Shell.Fixed(move vars: Vec<str>): Shell {
     fn terminate(leader: i32) {}
     fn own() -> Vec<str> { vars.clone() }
     fn full() -> Vec<str> { vars.clone() }
+    fn provisional() -> bool { false }
 }
 
 /// Has Git run in the environment of the shell `program`, started with the variables `own`. Asking
@@ -35,6 +39,11 @@ pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs {
     fn stopped() -> bool { false }
     fn terminate(leader: i32) {}
     fn own() -> Vec<str> { own_vars.clone() }
+    fn provisional() -> bool {
+        // The worker may hold this lock for the entire login timeout.
+        let ready = known.try_with_mutex { mut cached => cached is .Some(_) }
+        ready != .Some(true)
+    }
     fn full() -> Vec<str> {
         known.with_mutex { mut known =>
             if known is .Some(vars) { return vars.clone() }
@@ -51,6 +60,7 @@ pub layer Shell.Login(move own_vars: Vec<str>, move program: str): Shell needs {
 /// Only let the owner of this job interrupt the processes it started.
 layer Shell.Cancellable(flag: Shared<std.sync.Atomic<bool>>): Shell needs { Shell, std.sys.ProcSys } {
     fn watched() -> bool { true }
+    fn provisional() -> bool { false }
     fn stopped() -> bool { flag.with({ f => f.load(.Relaxed) }) }
     fn terminate(leader: i32) {
         if leader > 1 { let _ = std.sys.ProcSys.kill(0 - leader, std.os.SIGTERM) }

@@ -29,3 +29,49 @@ test "a login shell adds to the app's own variables" {
         provide { Shell.Login(["A=old"], "/no/such/shell") } { assert Shell.full() == ["A=old"] }
     }
 }
+
+test "the first explorer and root probe do not start a login shell on success" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("first-list")?
+        defer remove_folder(dir)
+        let root = "$dir/project"
+        put("$root/a", "a")?
+        git_run(root, ["init", "-q"])?
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho --environment--\nprintf 'FOUND=1\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let own = Shell.own()
+        provide { Shell.Login(move own, "$dir/shell") } {
+            assert open(root)? == (root.clone(), true)
+            assert files(root, true)? == ["a"]
+            assert (try text_at("$dir/asked")) is .Err(_)
+            // The normal scan still runs with the complete environment.
+            assert list(root, true)?.files == ["a"]
+            assert var_in(Shell.full(), "FOUND") == .Some("1")
+            assert text_at("$dir/asked")? == "\n"
+        }
+    }
+}
+
+test "a Git error on the quick path retries with the shell environment" {
+    let vars = provide { std.sys.Host } { test_vars() }
+    provide { Rig, Shell.Fixed(move vars) } {
+        let dir = temp_folder("try-full")?
+        defer remove_folder(dir)
+        let root = "$dir/project"
+        put("$root/a", "a")?
+        git_run(root, ["init", "-q"])?
+        put("$dir/shell", "#!/bin/sh\necho >> '$dir/asked'\necho --environment--\nprintf 'GIT_CONFIG_COUNT=0\\0'\n")?
+        set_mode("$dir/shell", "755")?
+        let missing = with_var(Shell.own(), "GIT_CONFIG_COUNT", "bad")
+        provide { Shell.Login(missing.clone(), "$dir/shell") } {
+            assert open(root)? == (root.clone(), true)
+            assert files(root, true)? == ["a"]
+        }
+        provide { Shell.Login(move missing, "$dir/shell") } {
+            assert files(root, true)? == ["a"]
+            assert open(root)? == (root.clone(), true)
+        }
+        assert text_at("$dir/asked")? == "\n\n"
+    }
+}
