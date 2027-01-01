@@ -298,3 +298,40 @@ test "detaching a tab cannot overwrite a later edit in the same step" {
         assert app.windows[0].edits.draft("a") == .Some("later a\n") && app.movement().is_empty()
     }
 }
+
+test "closing the owner gathers an identically named untitled draft before asking" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = roll_folder("two-untitled", [])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app = App.new(1)
+        let main = app.open(.Some(root.clone()), .None)
+        let id = app.windows[0].kin.id
+        let small = app.open(.Some(root.clone()), .Some(id))
+        for win in [small, main] {
+            let _ = app.step(win, { mut s, mut tx => {
+                s.new_tab(mut tx)
+                s.pane.open[0].edit.insert(if win == main { "original" } else { "remote" })
+                s.typed(mut tx)
+            } })
+        }
+        let first = app.windows[0].pane.path() ?? ""
+        assert is_untitled(first) && app.windows[1].pane.path() == .Some(first.clone())
+        let _ = app.step(small, { mut s, mut tx => {
+            s.return_tabs(mut tx)
+            s.pane.open[0].edit.insert(" later")
+            s.typed(mut tx)
+        } })
+        assert app.windows.len() == 2 && app.windows[0].edits.draft(first) == .Some("original")
+        assert app.windows[1].edits.draft(first) == .Some("remote later")
+        let _ = app.step(main, { mut s, mut tx => s.close_window(mut tx) })
+        assert app.windows.len() == 1 && app.windows[0].key == main
+        let s = app.windows[0]
+        assert !s.closing && s.edits.ask is .Some(.Unsaved { paths, then: .CloseWindow }) && paths.len() == 2
+        let second = s.pane.path() ?? ""
+        assert first != second && is_untitled(second)
+        assert s.edits.draft(first) == .Some("original") && s.edits.draft(second) == .Some("remote later")
+        let moved = app.movement()
+        assert moved.len() == 2 && moved[0].number == main && moved[0].kept.drafts.len() == 2
+        assert moved[1].number == small && moved[1].kept.drafts.is_empty()
+    }
+}
