@@ -1183,6 +1183,21 @@ static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     pthread_mutex_unlock(&s->mu);
 }
 
+// An input method may send Escape or another command instead of an
+// insertion. Never retain one as a candidate, even until the next blur.
+// Keep spaces, and allow line breaks inside a real multi-line insertion.
+static bool ime_insertable(NSString *text, const uint8_t *bytes, size_t len) {
+    bool line_break = false;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t c = bytes[i];
+        if (c == '\r' || c == '\n') line_break = true;
+        else if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < len && bytes[i + 1] < 0xa0)) return false;
+    }
+    if (!line_break) return true;
+    NSCharacterSet *content = NSCharacterSet.whitespaceAndNewlineCharacterSet.invertedSet;
+    return [text rangeOfCharacterFromSet:content].location != NSNotFound;
+}
+
 enum { IME_ENCODE_STACK_CAP = 1024u };
 
 static bool ime_encode_nsstring(NSString *str, uint8_t *stack, size_t stack_cap,
@@ -1796,11 +1811,13 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
     }
     uint64_t ts = shell_now_ns(s);
     uint32_t scalar = first_scalar(str);
+    bool insertable = ime_insertable(str, utf8, raw_len);
     pthread_mutex_lock(&s->mu);
     bool pushed = false;
     bool accepted = false;
     bool had_preedit = s->ime_preedit.len > 0u;
     bool composed = had_preedit || s->ime_had_preedit;
+    if (composed && !insertable) raw_len = 0u;
     bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
     if (raw_len > 0u) {
         uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, raw_len);
@@ -1899,6 +1916,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
         pthread_mutex_unlock(&s->mu);
         return;
     }
+    if (!ime_insertable(str, utf8, raw_len)) raw_len = 0u;
     uint32_t copy_len = (uint32_t)raw_len;
     uint32_t sel_s = 0u;
     uint32_t sel_e = 0u;
@@ -7294,6 +7312,70 @@ static bool ime_repeat_test_clear(uint64_t h) {
     return clear;
 }
 
+// An input method can accept a candidate and type the next character
+// within one keyDown:. Drive the callbacks without a window or keyboard.
+static bool ime_accept_and_continue(void) {
+    const char title[] = "ime-accept";
+    uint64_t h = blood_ui_open(200, 150, (const uint8_t *)title, sizeof(title) - 1,
+        UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    if (!h) return false;
+    UiMetalView *view = [[UiMetalView alloc] initWithFrame:NSMakeRect(0, 0, 200, 150)];
+    view.shellHandle = h;
+    UiImeCursor cursor = { .active = 1u, .w = 1, .h = 16 };
+    bool ok = blood_ui_set_ime_cursor(h, &cursor, 1u) != 0u;
+    NSRange end = NSMakeRange(NSNotFound, 0);
+    uint8_t bytes[32];
+    HostEvent events[8];
+    (void)blood_ui_poll(h, 0, events, 8);
+    for (NSString *candidate in @[@"にほ", @"🌱", @"a\n水", @" "]) {
+        [view setMarkedText:candidate selectedRange:NSMakeRange(candidate.length, 0) replacementRange:end];
+        ok = ok && [view hasMarkedText];
+        {
+            BORROW_SHELL(ms, h);
+            if (!ms) { ok = false; break; }
+            ms->ime_in_key = ms->ime_had_preedit = true;
+        }
+        [view unmarkText];
+        [view unmarkText];
+        [view insertText:@"b" replacementRange:end];
+        {
+            BORROW_SHELL(ms, h);
+            if (!ms) { ok = false; break; }
+            ms->ime_in_key = false;
+        }
+        size_t len = [candidate lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        ok = ok && ![view hasMarkedText] && blood_ui_poll(h, 0, events, 8) == 3 &&
+             events[0].kind == UI_EV_PREEDIT && events[0].mods == 0 &&
+             events[1].kind == UI_EV_COMMIT && events[1].mods == UI_COMMIT_COMPOSED &&
+             events[2].kind == UI_EV_COMMIT && events[2].mods == 0 &&
+             blood_ui_ime_commit(h, bytes, sizeof(bytes)) == len &&
+             !memcmp(bytes, candidate.UTF8String, len) &&
+             blood_ui_ime_commit(h, bytes, sizeof(bytes)) == 1 && bytes[0] == 'b';
+        if (!ok) { fprintf(stderr, "ime_accept failed: commit then insert\n"); break; }
+    }
+    for (NSString *cancel in @[@"", @"\x1b", @"\t", @" \r\n", @"x\xc2\x85"]) {
+        if (!ok) break;
+        [view setMarkedText:@"に" selectedRange:NSMakeRange(1, 0) replacementRange:end];
+        [view setMarkedText:cancel selectedRange:NSMakeRange(0, 0) replacementRange:end];
+        [view unmarkText];
+        ok = ![view hasMarkedText] && blood_ui_poll(h, 0, events, 8) == 1 &&
+             events[0].kind == UI_EV_PREEDIT && events[0].mods == 0 &&
+             blood_ui_ime_commit(h, bytes, sizeof(bytes)) == 0;
+        if (!ok) fprintf(stderr, "ime_accept failed: a cancelled candidate was committed\n");
+    }
+    if (ok) {
+        [view setMarkedText:@"に" selectedRange:NSMakeRange(1, 0) replacementRange:end];
+        [view insertText:@"\x1b" replacementRange:end];
+        [view unmarkText];
+        ok = ![view hasMarkedText] && blood_ui_poll(h, 0, events, 8) == 1 &&
+             events[0].kind == UI_EV_PREEDIT && events[0].mods == 0 &&
+             blood_ui_ime_commit(h, bytes, sizeof(bytes)) == 0;
+        if (!ok) fprintf(stderr, "ime_accept failed: escape replaced the candidate\n");
+    }
+    blood_ui_close(h);
+    return ok;
+}
+
 bool ui_shell_test_ime_repeat(void) {
     if (![NSThread isMainThread]) {
         fprintf(stderr, "ime_repeat failed: not on main thread\n");
@@ -7305,6 +7387,7 @@ bool ui_shell_test_ime_repeat(void) {
             fprintf(stderr, "ime_repeat failed: no NSApp\n");
             return false;
         }
+        if (!ime_accept_and_continue()) return false;
         const char title[] = "ime-repeat";
         uint64_t h = blood_ui_open(200, 100, (const uint8_t *)title, sizeof(title) - 1,
             UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
