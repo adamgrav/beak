@@ -1,18 +1,22 @@
-# Comparing Beak Blood with Rust 0.1.11
+# Comparing Beak Blood with Rust 0.1.12
 
-The reference is the Rust app at `e6afd7f`. The two builds can run side by side.
+The reference is the Rust release at `dfdc258`. The two builds can run side by side.
 This is a development branch. The version in the Blood release configuration belongs
 to its own channel. It does not identify a Rust release.
 
-The **private review** build uses a third profile under
+[Beak Blood RC1](rc1.md) is a private candidate. Its bundle identifier, settings
+and recovery directory are separate from those of Rust, development and Review.
+Importing a profile is optional. Saving a project file still changes the same checkout.
+
+The **private review** build uses a separate profile under
 `~/Library/Application Support/Beak Review/Blood` and settings in
 `~/.config/beak-review/blood/settings.json`. Its Rust companion uses
 `Beak Review/Rust` and `beak-review/rust`. Neither review build installs
 the command or applies updates. An absolute `XDG_CONFIG_HOME` replaces
 `~/.config`. The usual development and release paths are listed below.
 
-See [the parity ledger](parity-0.1.11.md) for per-change evidence and
-[the architecture review](architecture-0.1.11.md) for the decisions behind it.
+See [the 0.1.12 parity ledger](parity-0.1.12.md) for per-change evidence and
+[the earlier architecture review](architecture-0.1.11.md) for background.
 
 ## What to try
 

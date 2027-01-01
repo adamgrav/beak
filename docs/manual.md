@@ -1,7 +1,8 @@
 # Beak manual
 
-This is for the Beak that is written in Blood. It is called "Beak Blood" and keeps its things apart, so that
-it can be used beside the other one.
+This manual describes Beak Blood. The paths, command and update instructions below apply to the
+regular build. [Beak Blood RC1](rc1.md) keeps a separate profile. It cannot install a command or
+apply updates. The private Review build has [its own paths](differences.md).
 
 - [Opening files and folders](#opening-files-and-folders)
 - [Editing](#editing)
@@ -85,7 +86,9 @@ to copy its path. The command palette does the same for the open file. A new nam
 
 Drag a tab along the row to put it elsewhere, onto the left or right half of the editor to split it,
 or out of the window to give it a small one of its own. Another window takes it as well, with its
-unsaved text. A file that is open on both sides has the same text in both. There are at most two sides.
+unsaved text. There are at most two sides. A file open on both shares its text and Undo and Redo
+history. Each side keeps its own selection and scroll position. If the source changes while tabs
+are moving, check the original window and try the move again.
 
 A small window has only tabs and belongs to the window they came from. The arrow beside the branch moves
 them back. A file is open in one of these windows only, so opening it in another one goes to where it is.
@@ -116,12 +119,13 @@ Files from outside the open folder can be edited as well, but Search, Changes an
 them out.
 
 - Saving replaces a file whole or not at all, keeps its permissions, and asks before overwriting a
-  version that changed on disk since it was loaded.
+  version that changed on disk since it was loaded. Save As also checks the loaded version when
+  you choose the file's original name.
 - Symlinks, binary files and files with mixed line endings open read-only to protect their contents.
 - A folder outside Git opens too, without its changes, up to its first 20,000 files.
 - The search leaves out what Git ignores. It also skips symlinks and
   files that aren't UTF-8 text, looks through unsaved text, and stops at 10,000 matches.
-- Lines longer than 20 KiB have no syntax colours.
+- Syntax colours fill in gradually in large files. Lines longer than 20 KiB have no syntax colours.
 
 ## Source control
 
@@ -158,7 +162,8 @@ opens or, on the page with all diffs, the file folds. The lists show which files
 
 "File History", in the menu of a file or its tab and in the palette, lists only the commits that changed
 that file, also from before it was renamed. Each opens what it did to that file, and a link there opens
-the rest of the commit. The cross beside the title goes back to all commits.
+the rest of the commit. When you move a file or folder in Beak, you can still open that file's history
+in the same window before committing the move. The cross beside the title goes back to all commits.
 
 "Show or Hide Blame" adds a line below the open file with who last changed the line with the caret, when,
 and in which commit. Click the commit to see it.
@@ -198,12 +203,16 @@ checkboxes that changed marked. Source shows their lines again.
 - With nothing staged, Commit All stages every change shown and commits it. It asks first about
   unsaved edits to those files, and refuses while a file has conflicts.
 - Discarding asks first. Untracked files go to the Trash. Tracked files lose their changes.
-- Beak uses the Git and the environment of your login shell, also when opened from the Dock.
+  If a selected file or the Git version that would replace it has changed since the diff was
+  read, review the refreshed diff before trying again.
+- Beak uses your login shell's environment for Git operations, including when opened from the Dock.
+  To open a window promptly, the initial file list can use the environment that launched Beak.
 - Git runs the repository's hooks, and what it says when a commit fails is shown. When Git takes longer
   than a second, the title bar says what it does, with a link that stops it.
 - To Git, a conflict is settled once its file is staged. Beak asks before it stages a file that still has
   conflict markers in it.
 - Changes lists files it cannot read and files larger than 50 MiB without showing their contents.
+  Discard, Choose a Version and Abort stop when they need to verify such a file.
 
 ### Conflicts
 
@@ -239,9 +248,14 @@ their code, to paste to a coding agent or a colleague.
 
 If a coding agent runs in the terminal, "Send Notes" or ⌥⌘J puts that message where you type to it, for
 you to add to and send with Return. Without a program that takes pasted text as a whole, such as with only
-a shell, Beak says so and sends nothing.
+a shell, Beak says so and sends nothing. Only terminals started in the current project are
+eligible. Beak skips common shells, SSH and terminal multiplexers such as tmux. Check the
+foreground program before sending.
 
 - A note follows its lines as the file changes. When they are edited or gone, it is marked as outdated.
+  A note you are writing follows a file or folder moved in this window. A move in another copy
+  of the window can leave an outdated note under the old path. A note on a commit keeps its path
+  in that commit.
 - Notes that you copied or sent stay, marked as passed on, until you remove them. The next time, only the
   new ones go along. If there are no new notes, Beak includes them all.
 - Beak stores notes in `~/Library/Application Support/Beak Blood/notes`.
@@ -296,7 +310,8 @@ become of it. Replace one, all in a file, or all results with Cmd-Enter.
 The panel below the editor runs your login shell in the open folder. Drag its top edge to resize it.
 Cmd-K clears it. Cmd-W hides it while it has the keyboard, and Shift selects text in programs that use the mouse.
 
-- Hidden terminals keep running, also when the window changes to another folder.
+- Hidden terminals keep running when the window changes to another folder. Each terminal keeps
+  its original folder. Relative file links open from there.
 - Closing a window ends its terminals, and quitting ends all of them. Beak asks first if programs run
   in them.
 - Hold Cmd and click a path to open the file, at the line in `src/a.rs:42`, `src/a.rs#L42` or
@@ -335,6 +350,8 @@ Terminals do not come back.
 - This is kept in `~/Library/Application Support/Beak Blood/windows`, unsaved text included, readable only
   by you.
 - If a file changed on disk meanwhile, saving asks which text to keep.
+- After an interrupted tab move, reopen the same build to finish recovery. The [RC1 guide](rc1.md)
+  explains how to work with a copy of a Rust 0.1.12 profile and how to switch back.
 - Closing and quitting wait for Git to finish. If that takes long, you can stop it.
 
 ## Updating

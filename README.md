@@ -2,11 +2,13 @@
 
 A native code editor for macOS, built around reading diffs. This branch is a rewrite of
 Beak in [Blood](https://blood-lang.org), with the colours and icons of
-[Pierre](https://pierre.computer)'s Diffs and Trees. It follows the Rust app through 0.1.11.
-The [manual](docs/manual.md) covers the controls and the [comparison](docs/differences.md)
-lists the remaining differences. The [parity ledger](docs/parity-0.1.11.md) covers
-the 44 Rust changes. See [architecture and tradeoffs](docs/architecture-0.1.11.md)
-and [how to reproduce the measurements](scripts/comparison/README.md).
+[Pierre](https://pierre.computer)'s Diffs and Trees. The reference release is Rust 0.1.12.
+The [manual](docs/manual.md) covers the controls. The [parity ledger](docs/parity-0.1.12.md)
+connects each of the 19 changes since 0.1.11 to its checks and [remaining differences](docs/differences.md).
+
+For a private trial, follow the [RC1 guide](docs/rc1.md). It covers the separate profile,
+optional import before first launch and how to return to Rust. See also the
+[benchmark instructions](scripts/comparison/README.md).
 
 ![Changes in two files side by side, with a review note under a line](docs/images/changes.png)
 
@@ -33,7 +35,8 @@ frameworks and the [Blood UI and terminal packages](vendor/README.md).
 ## Private comparison
 
 This companion branch uses [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
-The previous builds used 0.0.26 at `278f308` and 0.0.28 at `7d82f9c`. Review builds share the private
+The previous builds used 0.0.26 at `278f308`, 0.0.28 at `7d82f9c` and 0.0.29 at
+`ecb6543`. Review builds share the private
 Blood profile. For an independent trial, use one at a time in a separate test account or
 temporary home. The [toolchain comparison](scripts/comparison/README.md#compare-blood-releases)
 uses its own isolated homes and the same driver for both releases.
