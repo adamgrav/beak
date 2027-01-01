@@ -164,3 +164,26 @@ test "closing with dirty text while Git is busy waits and can be cancelled" {
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "a failed save stops the pending quit and leaves unsaved text available" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("quit-save-failed", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", "base\n")?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.pane.open[0].edit.insert("draft ")
+        s.typed(mut tx)
+        std.sys.Fs.remove("$root/a")?
+        std.sys.Fs.make_dir_all("$root/a")?
+        s.leave(["a"], .Quit, mut tx)
+        tx.wishes.clear()
+        s.answer(.Save, mut tx)
+        assert s.edits.ask is .Some(.Notice { title, .. }) && title == "Couldn’t save"
+        assert tx.wishes.any { w => w is .Stay }
+        assert !tx.wishes.any({ w => w is .Quit })
+        s.answer(.Fine, mut tx)
+        assert s.edits.ask is .None && s.edits.draft("a") == .Some("draft base\n")
+    }
+}
