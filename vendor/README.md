@@ -14,6 +14,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 ## Changes since the baseline
 
 - `Runner.next_prepared` lets Beak restore a new window’s placement and viewport before drawing. The macOS host checks every window’s inbox and waits on a single AppKit queue, so Beak opts into `Runner.share_events`. Individual window deadlines, display ticks and file descriptor wakes still apply.
+- `Runner.with_host` lends the native window and its scene together during image uploads, pointer hit tests and input method updates. This keeps the window slots in place even during a drag. A headless test pairs two different scenes with their hosts and checks the missing-window case.
 - The macOS runner waits for a requested display-link tick instead of polling an animation every 16 ms. AppKit can stop the ticks for a covered window. File changes and explicit timer deadlines still wake the runner.
 - `Shell.wake_at` bounds the next wait without sending a message. The regular recovery snapshot can run on time without redrawing the editor.
 - The main Metal layer uses two display surfaces to shorten the queue during scrolling. Uploads still use three slots.
