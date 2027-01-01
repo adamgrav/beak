@@ -4,7 +4,7 @@ namespace beak
 fn draw_window(win: u32, w: World, mut v: ui.View<Msg>) { w.draw(win, mut v) }
 
 /// The loop of the interface, until the last window is closed.
-fn interface(mut w: World, mut benches: Benches) needs { std.sys.Stdio, Around, kit.Fonts, std.sys.Env } {
+fn interface(mut w: World, mut benches: Benches) -> u8 needs { std.sys.Stdio, Around, kit.Fonts, std.sys.Env } {
     let r = ui.app.Runner.open<u32, Msg>()
     defer r.close()
     r.share_events()
@@ -15,6 +15,7 @@ fn interface(mut w: World, mut benches: Benches) needs { std.sys.Stdio, Around, 
     benches.follow(w.app)
     let told = false
     let opening = true
+    let failures = 0u64
     defer { if opening { mac.finish_launch() } }
     while r.next_prepared(
         mut w,
@@ -24,6 +25,16 @@ fn interface(mut w: World, mut benches: Benches) needs { std.sys.Stdio, Around, 
         { mut w, move msg, mut cmds => w.update(mut benches, move msg, mut cmds) },
     ) {
         if opening { mac.finish_launch(); opening = false }
+        // A failed Metal host leaves no window to receive Quit. Allow a
+        // transient retry, then end through the normal worker clean-up.
+        if r.open_error_count() > 0 && !w.app.windows.is_empty() {
+            failures += 1
+            if r.open_count() == 0 && failures >= 3 {
+                std.sys.Stdio.eprintln("Beak could not open a window. Check the display and Metal availability.")
+                return 2
+            }
+            if failures == 3 { std.sys.Stdio.eprintln("Beak could not open all windows. Retrying the remaining windows.") }
+        } else { failures = 0 }
         w.keep_due(benches)
         if w.dress(mut r) { r.invalidate_all() }
         if !told && !w.app.dirs.review && !w.ready.is_empty() { told = true; repo.say_started(repo.own_vars()) }
@@ -31,19 +42,21 @@ fn interface(mut w: World, mut benches: Benches) needs { std.sys.Stdio, Around, 
         w.play(mut r)
         if w.script.due() is .None { w.point(mut r) }
     }
+    0
 }
 
-fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>, fresh: std.sync.Channel<terminal.Fresh>, bells: terminal.Bells, orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) needs { std.sys.Stdio, Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env } {
+fn staffed(mut w: World, mut benches: Benches, jobs: std.sync.Channel<repo.Job<Diff>>, fresh: std.sync.Channel<terminal.Fresh>, bells: terminal.Bells, orders: std.sync.Channel<Order>, made: std.sync.Channel<Painted>, wake: repo.Wake) -> u8 needs { std.sys.Stdio, Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env } {
     scope {
         let work = fork { repo.serve(jobs) }
         let hall = fork { terminal.serve(fresh, bells) }
         let painters = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..PAINTERS { painters.push_linear(fork { paint_pictures(orders, made, wake) }) }
-        interface(mut w, mut benches)
+        let status = interface(mut w, mut benches)
         benches.stop()
         std.tasks.Task.join_ok(move work)
         std.tasks.Task.join_ok(move hall)
         Vec.drain_with(move painters) { move one => one.join_ok() }
+        status
     }
 }
 
@@ -101,7 +114,7 @@ fn open_first(seed: u64, dirs: Dirs, folder: Option<str>, tab_width: u64) -> (Ap
 }
 
 /// `feed` is a folder with a release, which takes the place of those on GitHub when the app is tried.
-pub fn start(move script: Script, feed: Option<str> = .None, shell: Option<str> = .None, profile: repo.Profile = .Regular) needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env, std.sys.Stdio } {
+pub fn start(move script: Script, feed: Option<str> = .None, shell: Option<str> = .None, profile: repo.Profile = .Regular) -> u8 needs { Around, kit.Fonts, repo.Office, terminal.Office, std.sys.Env, std.sys.Stdio } {
     mac.prepare()
     let w = World { app: App.new(repo.now_ms() * 1000), script }
     let vars = repo.own_vars()
@@ -150,17 +163,19 @@ pub fn start(move script: Script, feed: Option<str> = .None, shell: Option<str> 
             let orders = benches.easel.orders
             let made = benches.easel.made
             let wake = benches.wake
-            if benches.keeper.is_empty() { staffed(mut w, mut benches, jobs, fresh, bells, orders, made, wake) } else {
+            let status = if benches.keeper.is_empty() { staffed(mut w, mut benches, jobs, fresh, bells, orders, made, wake) } else {
                 scope {
                     let keep = benches.keeper[0].jobs
                     let writer = fork { repo.write_kept(keep) }
-                    staffed(mut w, mut benches, jobs, fresh, bells, orders, made, wake)
+                    let code = staffed(mut w, mut benches, jobs, fresh, bells, orders, made, wake)
                     std.tasks.Task.join_ok(move writer)
+                    code
                 }
             }
             benches.release()
+            status
         }
-        .Err(why) => std.sys.Stdio.eprintln("Beak can't start: ${why.text}")
+        .Err(why) => { std.sys.Stdio.eprintln("Beak can't start: ${why.text}"); 2u8 }
     }
 }
 
@@ -194,5 +209,4 @@ pub fn main() -> u8 {
             }
         }
     }
-    0
 }
