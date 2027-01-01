@@ -186,6 +186,8 @@ static NSArray<NSString *> *steps;
 static int indexOfStep;
 static double next;
 static int attempts;
+static int repeatStep, cycle, cycleLimit;
+static double firstCycle;
 static double now(void) { return CACurrentMediaTime(); }
 static NSWindow *target(void) {
     for (NSWindow *w in NSApp.orderedWindows)
@@ -389,6 +391,27 @@ static void tick(void) {
                                               clickCount:click
                                                 pressure:1]);
             }
+        } else if ([op isEqual:@"cycles"]) {
+            // Keep the live script the same size for a minute and for a full day.
+            // Reuse a wheel identifier only after the previous cycle has drained.
+            cycleLimit = args[1].intValue;
+            const char *seconds = getenv("LAB_APP_SOAK");
+            if (!seconds || cycleLimit < 2 || cycleLimit > 8640 ||
+                atoi(seconds) != 10 * cycleLimit || repeatStep)
+                abort();
+            repeatStep = indexOfStep;
+            firstCycle = now();
+        } else if ([op isEqual:@"cycle"]) {
+            if (!repeatStep || cycle >= cycleLimit || wheels.count) {
+                fprintf(stderr, "LAB incomplete cycle %d\n", cycle + 1);
+                return;
+            }
+            mark([NSString stringWithFormat:@"cycle%d", ++cycle], w);
+            if (cycle < cycleLimit)
+                indexOfStep = repeatStep;
+            // Relative dispatch delays compound over thousands of edits. Allow
+            // the rest interval, never the number of events, to absorb drift.
+            next = firstCycle + 10.0 * cycle;
         } else if ([op isEqual:@"quit"]) {
             mark(@"end", w);
             [NSApp terminate:nil];

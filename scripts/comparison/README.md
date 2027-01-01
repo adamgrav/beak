@@ -23,6 +23,7 @@ python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 7d82f9c
 python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision HEAD
 python3 "$scripts/portable.py" "$lab" "$lab/stage" --candidates
 python3 "$scripts/observer.py" "$lab/stage"
+python3 "$scripts/stress.py" "$lab/stage" --build
 ```
 
 Each Blood checkout needs a separate compiler database. The build script
@@ -208,17 +209,31 @@ series. None of these steps are needed to read the retained measurements.
 
 ```sh
 python3 tools/showcase.py . --live demo3
-python3 tools/stress.py . --live tabs3 --kind tabs
-python3 tools/stress.py . --live terminal3 --kind terminal --units 90
+# In the candidate staging directory, built with --candidates and the
+# additional helper step from the source checkout described above.
+python3 -B tools/stress.py . --live tabs3 --kind tabs --names rust blood blood-next
+python3 -B tools/stress.py . --live output3 --kind output --units 90 --names blood-next
+python3 -B tools/stress.py . --live editor3 --kind editor --units 90 --names blood-next
+python3 -B tools/stress.py . --live mixed3 --kind terminal --units 2880 --names blood-next
+python3 -B tools/stress.py . --audit mixed3 --names blood-next
 ```
 
 The recorder captures only the current test window and writes silent H.264
 clips. The tab case checks 25 named files, revisits a warm pair and then
-five older tabs. The terminal case substitutes an inert writer for the shell.
+five older tabs. The mixed case substitutes an inert writer for the shell.
 Each ten-second cycle adds 1,200 coloured rows, types one letter in the
-editor and sends 65 wheel steps each way. Check the draft, descriptor
-samples, exact row count, final screenshot and memory across the run.
-A single endurance pass can expose growth. It cannot rule out every leak.
+editor and sends 65 wheel steps each way. Use 3 units for a rehearsal and
+2,880 for eight hours. The output and editor cases isolate each workload.
+
+A changing cursor position request needs an exact reply each cycle. The
+writer also paints four coloured bands at the end. The checker reads the
+bands from the final capture of the test window. These checks cover
+processing throughout the run and delivery through its last row. They do
+not check every intervening pixel or model a particular agent. Preserve
+the full stage and endurance directory to recheck the receipts with
+`--audit` on a trusted build. Each receipt records the draft and baseline
+checks where applicable, the event totals, sampled heap and descriptor
+counts and process footprint. A single pass cannot rule out every leak.
 
 ## Sample projects for manual checks
 
@@ -238,7 +253,7 @@ are needed per series. Run the following in the staged directory with
 ```sh
 python3 "$scripts/summarize.py" series/launch series/active series/quiet
 python3 "$scripts/summarize.py" --json series/launch series/active series/quiet > comparison.json
-(cd "$scripts" && python3 -B -m unittest -v test_comparison)
+(cd "$scripts" && python3 -B -m unittest -v test_comparison test_first_key test_stress)
 ```
 
 For the separate virtual-display runs use the matching plan and scripts.
