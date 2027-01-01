@@ -3106,14 +3106,32 @@ static void ensure_app_initialized(void) {
 #include <pthread/qos.h>
 static pthread_override_t launch_work;
 
-void beak_start_desktop(void) {
-    if (!pthread_main_np() || g_app_inited ||
-        bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly")) return;
+static bool starting_desktop(void) {
+    if (!pthread_main_np() || g_app_inited) return false;
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv();
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--headless-render") || !strcmp(argv[i], "--headless-daemon")) return;
+        if (!strcmp(argv[i], "--headless-render") || !strcmp(argv[i], "--headless-daemon")) return false;
     }
+    return !bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly");
+}
+
+// Overlap the first display lookup with reading settings. AppKit
+// still chooses the actual screen on the main thread, including
+// after a display change. No screen identifier is cached here.
+void beak_start_display(void) {
+    @autoreleasepool {
+        if (!starting_desktop()) return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            (void)CGMainDisplayID();
+        }
+    });
+}
+
+void beak_start_desktop(void) {
+    if (!starting_desktop()) return;
     // A user waiting for the initial window depends on this work, even
     // after a long folder read. Leave worker and steady-state QoS alone.
     launch_work = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INITIATED, 0);

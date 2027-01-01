@@ -34,8 +34,9 @@ profiles. Edits saved to the same checkout affect both editors.
 
 ### First window
 
-[Startup](../packages/beak/src/main.blood) overlaps desktop setup and the
-first Metal queue with restoring the workspace. It keeps the first window
+[Startup](../packages/beak/src/main.blood) starts [display discovery](https://developer.apple.com/documentation/coregraphics/quartz-display-services) as settings load.
+AppKit still picks the current screen on the main thread. Desktop setup and
+the first Metal queue overlap workspace restoration. Beak keeps the first window
 hidden through the initial draw. A recovered dependent window
 keeps its owner only if their worktree and owner ID agree. The journal
 reconciles unfinished transfers before claiming windows. Up to three
