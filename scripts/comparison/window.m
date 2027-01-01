@@ -36,9 +36,10 @@
     if (mach_timebase_info(&timebase) != KERN_SUCCESS)
         return;
     double display = ticks.unsignedLongLongValue * (1e-9 * timebase.numer / timebase.denom);
-    fprintf(stderr, "COMPOSITOR %.9f %.9f\n", display, CACurrentMediaTime());
 #ifdef BEAK_FIRST_KEY
-    recordLine(sample, display);
+    recordLine(sample, display, CACurrentMediaTime());
+#else
+    fprintf(stderr, "COMPOSITOR %.9f %.9f\n", display, CACurrentMediaTime());
 #endif
 }
 @end

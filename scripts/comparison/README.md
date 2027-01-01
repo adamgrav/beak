@@ -108,7 +108,10 @@ python3 -B tools/first_key.py . --live many --rounds 6 --extra 15
 The test restores a changed 1,800-line file with the caret in the first
 comment. It posts one `a` inside the process as the window takes focus.
 The observer records a 340 × 60 strip of this window, using the next line
-to align captures. A no-input control must never match the edited line.
+to align captures. This observer stops accepting strips 1.75 s after focus,
+before the separate final screenshot. Publish each pair of timestamps only
+after the complete strip has been flushed. Both the live test and the replay
+reject orphaned timings. A no-input control must never match the edited line.
 A separate edit delayed by 800 ms identifies the changed pixels. The mask
 requires a brightness difference of at least 48 across at least 150 stable
 pixels in 80 columns. The first matching sample must follow the input,

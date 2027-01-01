@@ -1,12 +1,16 @@
 // Optional synthetic startup fixture. Only the test application's own window receives events.
 // Only the first editor line and a small margin around it are recorded, as brightness samples.
 #import <CoreVideo/CoreVideo.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
 static FILE *recording;
 static __weak NSWindow *testWindow;
 static int delay_ms;
+// End the capture before the driver's 1850 ms screenshot and clean quit.
+// A WindowServer callback after teardown can lose the tail of a strip.
+static _Atomic(double) capture_until;
 
 static void sendFirstCharacter(NSWindow *w) {
     if (!w || !w.keyWindow || w != testWindow || !w.firstResponder) {
@@ -48,7 +52,9 @@ static bool armKeyTest(void) {
                         w.frame.size.height < 320)
                         return;
                     testWindow = w;
-                    fprintf(stderr, "KEY focus %.9f %ld\n", CACurrentMediaTime(), w.windowNumber);
+                    const double focus = CACurrentMediaTime();
+                    atomic_store(&capture_until, focus + 1.75);
+                    fprintf(stderr, "KEY focus %.9f %ld\n", focus, w.windowNumber);
                     if (delay_ms < 0)
                         return;
                     if (delay_ms == 0) {
@@ -63,7 +69,10 @@ static bool armKeyTest(void) {
     return true;
 }
 
-static void recordLine(CMSampleBufferRef sample, double display) {
+static void recordLine(CMSampleBufferRef sample, double display, double received) {
+    const double limit = atomic_load(&capture_until);
+    if (limit > 0 && received > limit)
+        return;
     static unsigned samples = 0;
     CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
     if (!recording || ++samples > 200 ||
@@ -86,5 +95,7 @@ static void recordLine(CMSampleBufferRef sample, double display) {
         fprintf(stderr, "KEY write error\n");
         return;
     }
-    fprintf(stderr, "KEY strip %.9f %u\n", display, samples);
+    // Publish the timestamp pair only once the strip has reached the file.
+    fprintf(stderr, "COMPOSITOR %.9f %.9f\nKEY strip %.9f %u\n",
+            display, received, display, samples);
 }

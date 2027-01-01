@@ -79,7 +79,10 @@ def restore(out, root, old, extra, build=None):
 def samples(out):
     lines = (out / "log").read_text(errors="replace").splitlines()
     stamps = []
+    displayed = []
     for line in lines:
+        if line.startswith("COMPOSITOR "):
+            displayed.append(float(line.split()[1]))
         if line.startswith("KEY strip "):
             _, _, stamp, seq = line.split()
             stamps.append(float(stamp))
@@ -88,6 +91,8 @@ def samples(out):
         elif line.startswith("KEY ") and not line.startswith(("KEY focus ", "KEY sent ")):
             raise ValueError(line)
     raw = (out / "strips.dat").read_bytes()
+    if stamps != displayed:
+        raise ValueError("Mismatched WindowServer timestamps and recorded strips")
     if not stamps or len(raw) != LENGTH * len(stamps):
         raise ValueError("Incomplete pixel evidence")
     return sorted((t, raw[i * LENGTH:(i + 1) * LENGTH]) for i, t in enumerate(stamps))

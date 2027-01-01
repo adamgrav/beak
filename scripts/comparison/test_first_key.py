@@ -78,10 +78,23 @@ class KeyObserver(unittest.TestCase):
         with patch("first_key.samples", return_value=[(1.3, strip(True))]), self.assertRaises(ValueError):
             evaluate(Path("."), dict(row, sent=None), controls())
 
+    def test_unpaired_window_receipt_rejected(self):
+        with tempfile.TemporaryDirectory() as work:
+            out = Path(work)
+            pair = "COMPOSITOR 1.5 1.6\nKEY strip 1.5 1\n"
+            (out / "strips.dat").write_bytes(strip(True))
+            (out / "log").write_text(pair)
+            self.assertEqual(samples(out), [(1.5, strip(True))])
+            for bad in (pair + "COMPOSITOR 2.5 2.6\n", pair.replace("strip 1.5", "strip 1.4"),
+                        "KEY strip 1.5 1\n"):
+                (out / "log").write_text(bad)
+                with self.assertRaises(ValueError):
+                    samples(out)
+
     def test_partial_strips_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            (out / "log").write_text("KEY strip 1.5 1\n")
+            (out / "log").write_text("COMPOSITOR 1.5 1.6\nKEY strip 1.5 1\n")
             (out / "strips.dat").write_bytes(strip(True)[:-1])
             with self.assertRaisesRegex(ValueError, "Incomplete"):
                 samples(out)
