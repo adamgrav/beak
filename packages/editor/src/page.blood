@@ -49,6 +49,9 @@ pub struct Page {
     w: f32 = 0.0
     h: f32 = 0.0
     pieces: Vec<Para> = []
+    /// A range containing all paragraphs with a layout. It may have gaps.
+    first_flow: u64 = 0
+    end_flow: u64 = 0
     /// Where each paragraph starts, with the room above it, and where the last one ends.
     tops: Vec<f32> = []
     /// The paragraph of each room and how far it starts after others on the same side.
@@ -365,11 +368,20 @@ priv fn Page.stack(mut p: Page) {
     p.tops.clear()
     let y: f32 = 0.0
     let wide: f32 = 0.0
+    // Reuse may move a measured paragraph to a different index.
+    let first: u64 = 0
+    let end: u64 = 0
     for i in p.pieces {
         p.tops.push(y)
         y += i.above + i.h + i.below
-        if i.flow is .Some(f) { wide = std.num.max(wide, f.wide) }
+        if i.flow is .Some(f) {
+            wide = std.num.max(wide, f.wide)
+            if end == 0 { first = p.tops.len() - 1 }
+            end = p.tops.len()
+        }
     }
+    p.first_flow = first
+    p.end_flow = end
     p.tops.push(y)
     p.wide = wide
     let (_, room) = p.column()
@@ -391,6 +403,8 @@ priv fn Page.lay(mut p: Page, t: Text, caret: u64, i: u64) -> f32 {
     p.pieces[i].h = f.h
     p.pieces[i].known = !f.rough
     p.pieces[i].flow = .Some(move f)
+    if p.first_flow == p.end_flow || i < p.first_flow { p.first_flow = i }
+    p.end_flow = std.num.max(p.end_flow, i + 1)
     more
 }
 priv struct Spot { from: u64, to: u64, hidden: u64, set: Set }
@@ -441,8 +455,13 @@ fn Page.look_around(mut p: Page, e: Edit, stay: Option<u64> = .None) {
 priv fn Page.drop_far(mut p: Page) {
     if p.pieces.len() <= KEPT { return }
     let (first, end) = p.pieces_in_sight()
-    let (a, b) = (first.saturating_sub(KEPT / 2), end + KEPT / 2)
-    for i in 0..p.pieces.len() { if i < a || i > b { p.pieces[i].flow = .None } }
+    // Only the two edges can have left the kept range during a scroll.
+    let a = std.num.clamp(first.saturating_sub(KEPT / 2), p.first_flow, p.end_flow)
+    let b = std.num.clamp(end + KEPT / 2 + 1, a, p.end_flow)
+    for i in p.first_flow..a { p.pieces[i].flow = .None }
+    for i in b..p.end_flow { p.pieces[i].flow = .None }
+    p.first_flow = a
+    p.end_flow = b
 }
 
 /// Finds out how wide the text is that was not known, and lays it out once more. The app's loop
@@ -452,7 +471,7 @@ pub fn Page.settle(mut p: Page, e: Edit) -> bool needs { ui.WindowHost } {
     for _ in 0..6u64 {
         if !p.ruler.settle() { break }
         any = true
-        for i in 0..p.pieces.len() { if p.pieces[i].flow is .Some(f) && f.rough { p.pieces[i].flow = .None } }
+        for i in p.first_flow..p.end_flow { if p.pieces[i].flow is .Some(f) && f.rough { p.pieces[i].flow = .None } }
         if p.reveals {
             p.reveals = false
             p.reveal(e)
