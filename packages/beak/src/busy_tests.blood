@@ -63,7 +63,7 @@ test "terminal consent precedes unsaved edits and is scoped to the requested clo
         s.fit()
         s.terminals.add()
         s.close_window(mut tx)
-        assert tx.wishes.any { w => w is .CheckEnd }
+        assert tx.wishes.any { w => w is .CheckEnd { .. } }
         let sleep = terminal.Job { shell: 8, group: 18, name: "sleep" }
         let top = terminal.Job { shell: 9, group: 26, name: "top" }
         s.after_programs([sleep.clone()], mut tx)
@@ -145,5 +145,60 @@ test "a directory warning cancels a pending quit after a successful rewrite" {
         assert s.edits.ask is .Some(.Notice { message, .. }) && message == "saved with a folder error"
         assert tx.wishes.any({ w => w is .Stay }) && !tx.wishes.any({ w => w is .Quit })
         assert s.leaving is .None && !s.busy.any()
+    }
+}
+
+test "window close checks jobs again after a busy wait" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.fit()
+        s.terminals.add()
+        s.run(.Stage { paths: ["file"] }, mut tx)
+        s.after_programs([], mut tx)
+        assert s.leaving is .Some(.CloseWindow)
+        tx.wishes.clear()
+        s.answered(.Done { op: .Stage { paths: ["file"] }, failed: .None }, mut tx)
+        assert tx.wishes.any { w => w is .CheckEnd { .. } }
+        assert !tx.wishes.any { w => w is .CloseWindow }
+        let job = terminal.Job { shell: 8, group: 18, name: "new" }
+        s.after_programs([job], mut tx)
+        assert s.edits.ask is .Some(.Ends { quitting: false, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.leaving is .None && !tx.wishes.any({ w => w is .CloseWindow })
+    }
+}
+
+test "window close checks jobs again before discarding a draft" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let tx = Tx {}
+        let s = Window.load(1, .None, mut tx)
+        s.edits.opened("a", "base")
+        s.edits.changed("a", "keep until close")
+        s.fit()
+        s.terminals.add()
+        s.after_programs([], mut tx)
+        assert s.edits.ask is .Some(.Unsaved { then: .CloseWindow, .. })
+        tx.wishes.clear()
+        s.answer(.Discard, mut tx)
+        assert tx.wishes.any { w => w is .CheckEnd { discard } && discard == ["a"] }
+        assert !tx.wishes.any { w => w is .CloseWindow }
+        let job = terminal.Job { shell: 8, group: 18, name: "another" }
+        s.after_programs([job], mut tx, ["a"])
+        assert s.edits.ask is .Some(.Ends { quitting: false, .. })
+        s.answer(.Cancel, mut tx)
+        assert s.edits.draft("a") == .Some("keep until close")
+        assert s.edits.ask is .None && !tx.wishes.any({ w => w is .CloseWindow })
+        tx.wishes.clear()
+        s.after_programs([], mut tx, ["a"])
+        assert tx.wishes.any { w => w is .CloseWindow }
+        assert !tx.wishes.any { w => w is .CheckEnd { .. } }
+        assert s.edits.draft("a") == .Some("keep until close")
+        tx.wishes.clear()
+        s.edits.opened("b", "base")
+        s.edits.changed("b", "late")
+        s.after_programs([], mut tx, ["a"])
+        assert s.edits.ask is .Some(.Unsaved { paths, .. }) && paths.contains("b")
+        assert !tx.wishes.any { w => w is .CloseWindow }
     }
 }

@@ -246,19 +246,29 @@ pub fn Window.close_window(mut s: Window, mut tx: Tx) needs { Machine } {
         for win in to { tx.wish(.Tell { win, note: .Return }) }
         return
     }
-    if s.terminals.has_sessions() { tx.wish(.CheckEnd); return }
+    if s.terminals.has_sessions() { tx.wish(.CheckEnd {}); return }
     s.after_programs([], mut tx)
 }
 
 /// Ask about programs first, so that a later Cancel cannot leave the user
 /// in a window whose unsaved edits were already discarded.
-fn Window.after_programs(mut s: Window, move programs: Vec<terminal.Job>, mut tx: Tx) needs { Machine } {
+fn Window.after_programs(mut s: Window, move programs: Vec<terminal.Job>, mut tx: Tx, discard: Vec<str> = []) needs { Machine } {
     if !programs.is_empty() {
         s.edits.ask = .Some(.Ends { programs, quitting: false })
         return
     }
     let unsaved = s.edits.unsaved()
-    s.leave(unsaved, .CloseWindow, mut tx)
+    if unsaved.any({ path => !discard.contains(path) }) {
+        s.leave(unsaved, .CloseWindow, mut tx)
+    } else if s.busy.any() || s.edits.ask is .Some(_) {
+        // Waiting invalidates the consent for both the job and the draft.
+        s.give_up(.CloseWindow, mut tx)
+    } else {
+        // Keep drafts until the host actually removes the window. Saving a
+        // review note may still fail and cancel the close.
+        s.leaving = .None
+        tx.wish(.CloseWindow)
+    }
 }
 
 /// Closes the small windows of this one, which has closed.
