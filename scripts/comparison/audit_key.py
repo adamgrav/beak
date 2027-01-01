@@ -13,7 +13,7 @@ from projects import code, contents
 from run import orders
 
 
-def recover(out, name, block, delay, old, extra):
+def recover(out, name, block, delay, old, extra, build):
     data = json.loads((out / "result.json").read_bytes())
     begin = data["begin"]
     lines = (out / "log").read_text(errors="replace").splitlines()
@@ -32,7 +32,7 @@ def recover(out, name, block, delay, old, extra):
     expected = initial if delay < 0 else initial[:3] + "a" + initial[3:]
     actual = dict(
         name=name, block=block, delay=delay, begin=begin, sent=stamp,
-        draft_sha256=check_state(out, expected, old, extra),
+        draft_sha256=check_state(out, expected, old, extra, build),
         capture_sha256=digest(out / "end.png"), strip_sha256=digest(out / "strips.dat"),
         log_sha256=digest(out / "log"), **launch(lines, begin), **compositor(lines, begin, True),
     )
@@ -73,7 +73,7 @@ def check(folder, stage=None):
         for pos, name in enumerate(order[block % len(order)]):
             delay = {-2: -1, -1: DELAY}.get(block, 0)
             out = folder / str(block) / name
-            data = recover(out, name, block, delay, old, extra)
+            data = recover(out, name, block, delay, old, extra, plan["builds"][name])
             data["position"] = pos
             if block == -2:
                 controls[name] = data

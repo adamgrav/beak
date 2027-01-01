@@ -9,7 +9,7 @@ unexpected input. Keep separate series for each machine, display and scale.
 
 The RC1 comparison uses the Rust 0.1.12 release at `dfdc258`, Blood 0.0.28
 at `7d82f9c`, and the selected candidate. For the unoptimized 0.0.29
-control use `ecb6543` in place of HEAD. Run the following in a Blood
+control use `ecb6543` in place of HEAD and omit `--rc1`. Run the following in a Blood
 checkout with the Rust release in its Git history. Set `rust` to that
 checkout or another local clone containing the release tag. The build Mac
 needs Apple silicon, Xcode, Python 3.9 or later and the locked Nix and Cargo
@@ -20,15 +20,22 @@ lab=$(mktemp -d)
 scripts="$PWD/scripts/comparison"
 python3 "$scripts/build.py" "$lab" rust "$rust"
 python3 "$scripts/build.py" "$lab" blood "$PWD" --revision 7d82f9c
-python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision HEAD
+python3 "$scripts/build.py" "$lab" blood-next "$PWD" --revision HEAD --rc1
 python3 "$scripts/portable.py" "$lab" "$lab/stage" --candidates
 python3 "$scripts/observer.py" "$lab/stage"
 python3 "$scripts/stress.py" "$lab/stage" --build
 ```
 
 Each Blood checkout needs a separate compiler database. The build script
-creates one per executable. In a private copy of `stage` on a dedicated
-test desktop, run the three series separately.
+creates one per executable. `--rc1` uses the private entry point. Its
+recovery files must appear under the disposable home's RC1 profile.
+The ordinary state directory and updater receipt must stay empty. RC1
+does not acknowledge an update. For a series containing RC1, the parent
+skips polling for the updater file for all three builds and drops
+`ready_ms`. The drawable, focus and window clocks are unchanged.
+
+In a private copy of `stage` on a dedicated test desktop, run the three
+series separately.
 
 ```sh
 python3 -B tools/run.py . start --names rust blood blood-next --cases start --rounds 12 --window-samples --stop-on-error
@@ -258,7 +265,9 @@ python3 "$scripts/summarize.py" --json series/launch series/active series/quiet 
 
 For the separate virtual-display runs use the matching plan and scripts.
 The audit reads the raw counters, actions, draft digests and capture hashes
-without launching Beak. It uses macOS Mach timebase conversion.
+without launching Beak. For the RC1 comparison it reopens the saved windows for
+all three builds and verifies the active tab and the final draft or scroll position.
+It uses macOS Mach timebase conversion.
 
 ```sh
 python3 "$scripts/audit.py" --source tools series/active2 series/quiet2 series/starts2 series/updates2 series/previous2

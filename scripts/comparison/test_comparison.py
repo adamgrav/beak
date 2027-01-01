@@ -100,6 +100,32 @@ class Comparison(unittest.TestCase):
                 checked(plan, rows)
             plan["builds"][build][key] = saved
 
+    def test_private_entry_drops_only_the_file_receipt_for_the_entire_set(self):
+        plan, triples = records()
+        names = {"rust": "rust", "rust-tuned": "blood", "blood": "blood-next"}
+        plan["builds"] = {
+            k: dict(name=k, commit=STOCK if k == "rust" else k, driver="fixture",
+                    compiler="rustc" if k == "rust" else "blood 0.0.30", binary=k)
+            for k in names.values()
+        }
+        plan["builds"]["blood-next"]["entry"] = "beak.rc1.main"
+        plan.update(measurements=["start"], wait_ready=False)
+        rows = [dict(block=r["block"], position=r["position"], name=names[r["name"]],
+                     case="start", workload="launch", project="code", events=0, valid=True,
+                     ready_ms=None, first_present_ms=172, first_key_ms=160,
+                     first_unoccluded_ms=165, first_request_ms=125) for r in triples]
+        result = describe("start", checked(plan, rows)["start"])
+        self.assertNotIn("ready_ms", result["metrics"])
+        self.assertEqual(result["metrics"]["first_key_ms"]["rust"]["median"], 160)
+        for key, value in (("ready_ms", 180), ("first_request_ms", None), ("first_key_ms", 0)):
+            with self.assertRaises(ValueError):
+                checked(plan, [dict(rows[0], **{key: value}), *rows[1:]])
+        with self.assertRaises(ValueError):
+            checked(dict(plan, wait_ready=True), rows)
+        del plan["builds"]["blood-next"]["entry"]
+        with self.assertRaises(ValueError):
+            checked(dict(plan, wait_ready=True), rows)
+
     def test_toolchain_pair_has_its_own_reference(self):
         plan, triples = records()
         plan["builds"] = {

@@ -9,8 +9,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from build import digest
-from measure import command, compositor, counters, launch, resource_counters
-from projects import code
+from measure import command, compositor, counters, launch, resource_counters, validate
+from projects import code, profile
 from summarize import checked, require
 
 
@@ -30,7 +30,7 @@ def draft_hash(project, n):
     return hashlib.sha256(original[:index] + b"a" * n + original[index:]).hexdigest()
 
 
-def trial(folder, row):
+def trial(folder, row, build, check_saved):
     context = f"{folder.name} {row['block']} {row['case']} {row['name']}"
     run = folder / str(row["block"]) / row["case"] / row["name"]
     data = json.loads((run / "result.json").read_bytes())
@@ -61,6 +61,7 @@ def trial(folder, row):
             struct.unpack(">II", header[16:]) in ((1180, 760), (2360, 1520)),
             context + " picture size",
         )
+    profile(run, build)
     if launch_case:
         # The parent records the absolute origin only through offsets. Re-anchor the
         # first constructor timestamp and verify all other intervals independently.
@@ -83,6 +84,14 @@ def trial(folder, row):
         compare(earlier, row["settling"], context + " settling")
     if row["mode"] == "window":
         compare(compositor(lines, 0, False), row, context)
+    # Reopen the exact saved window, independently of the initial verdict.
+    if check_saved:
+        source = {}
+        if row["workload"] == "type":
+            source["tide.rs"] = code(100000 if row["project"] == "long" else 1800).encode()
+        extra = {key: result[key] for key in ("wheels_delivered", "wheels_pending") if key in result}
+        validate(run, source, row["project"], row["workload"], row["events"], extra, build)
+        compare(extra, row, context)
     if row["workload"] == "type":
         require(
             row["draft_sha256"] == draft_hash(row["project"], row["events"]),
@@ -118,7 +127,7 @@ def check(folder, source=None):
         if plan.get("observer"):
             require(plan["observer"]["source"] == digest(source / "window.m"), "Observer mismatch")
     for row in rows:
-        trial(folder, row)
+        trial(folder, row, plan["builds"][row["name"]], plan.get("wait_ready") is False)
     return dict(
         series=folder.name,
         verified=len(rows),

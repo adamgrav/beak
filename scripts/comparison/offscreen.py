@@ -13,7 +13,7 @@ import time
 
 from build import HERE, checkout, digest, output, run
 from measure import NS_PER_TICK
-from projects import contents, environment, make, verify
+from projects import contents, environment, make, profile, verify
 from stress import check_peer, fixture, state
 
 FILES = ("offscreen.py", "offscreen.c", "peer.c", "verify_tail.c", "projects.py",
@@ -70,18 +70,6 @@ def open_input(dest):
     if meta["files"] != hashes(dest):
         raise ValueError("Build or driver has changed")
     return meta
-
-
-def profile(out, build):
-    """Select the entry point's real state tree inside the synthetic home."""
-    entry = build.get("entry", "beak.main")
-    if entry == "beak.main":
-        return Path("state")
-    if entry != "beak.rc1.main":
-        raise ValueError("Unknown entry point")
-    if any((out / "state").iterdir()):
-        raise ValueError("The private app touched the regular profile")
-    return Path("home/Library/Application Support/Beak Blood RC1")
 
 
 def initial(root):

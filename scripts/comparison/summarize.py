@@ -128,6 +128,9 @@ def checked(plan, records):
     )
     require(rounds >= 6 and rounds % 6 == 0, "Need complete six-block cycles")
     names = names_for(plan["builds"])
+    private = [n for n, b in plan["builds"].items() if b.get("entry") == "beak.rc1.main"]
+    require(not private or private == ["blood-next"], "Unexpected RC1 profile")
+    require(plan.get("wait_ready", True) is (not private), "Inconsistent ready polling")
     if names == CANDIDATES:
         rust, base, candidate = (plan["builds"][name] for name in names)
         require(
@@ -169,8 +172,12 @@ def checked(plan, records):
         require((r["project"], r["workload"]) == CASES[case], context + " wrong case")
         active = CASES[case][1] in ("type", "scroll")
         require(r["events"] == (plan["events"] if active else 0), context + " wrong workload size")
+        if private:
+            require(r.get("ready_ms") is None, context + " invalid ready-file claim")
         if case == "start":
             required = WINDOW_START if mode == "window" else START
+            if private:
+                required = tuple(k for k in required if k != "ready_ms")
             require(
                 all(sample(r, key) for key in required), context + " missing startup measurement"
             )

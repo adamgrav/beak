@@ -8,6 +8,30 @@ from unittest.mock import patch
 from first_key import LENGTH, WIDTH, evaluate, reference, samples, score
 
 
+class PrivateDraft(unittest.TestCase):
+    def test_uses_the_private_profile_for_both_creation_and_replay(self):
+        from first_key import LABEL, check_state, restore
+        from projects import environment
+
+        build = {"entry": "beak.rc1.main"}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            environment(root, root)
+            files = {LABEL: b"source"}
+            original = restore(root, root, files, 0, build)
+            self.assertEqual(len(check_state(root, original, files, 0, build)), 64)
+            self.assertEqual(list((root / "state").iterdir()), [])
+            self.assertEqual(len(list((root / "home").rglob("window-1.json"))), 1)
+            with self.assertRaises(ValueError):
+                check_state(root, original, files, 0)
+            for sub in ("state", "ready"):
+                file = root / sub / "unexpected"
+                file.touch()
+                with self.assertRaises(ValueError):
+                    check_state(root, original, files, 0, build)
+                file.unlink()
+
+
 def strip(edited, offset=0, blink=False):
     image = bytearray(LENGTH)
     for y in range(14, 20):

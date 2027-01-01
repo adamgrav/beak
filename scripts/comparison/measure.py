@@ -7,7 +7,7 @@ import math
 import subprocess
 import time
 
-from projects import contents, environment, verify
+from projects import contents, environment, profile, verify
 
 clock = ctypes.CDLL(None)
 timebase = (ctypes.c_uint32 * 2)()
@@ -61,7 +61,7 @@ def command(project, kind, n, shot, original=False):
     return prefix + "mark start\n" + actions + suffix + "wait 250\nquit\n"
 
 
-def run(exe, root, out, commands, kind, old, window=False):
+def run(exe, root, out, commands, kind, old, window=False, wait_ready=True):
     verify(root)
     if contents(root) != old:
         raise ValueError("The fixture has changed")
@@ -83,12 +83,14 @@ def run(exe, root, out, commands, kind, old, window=False):
             [exe, root], env=env, cwd=root, stdout=log, stderr=log, start_new_session=True
         ) as p:
             try:
-                until = time.monotonic() + 30
-                while not any(not f.name.startswith(".") for f in (out / "ready").iterdir()):
-                    if p.poll() is not None or time.monotonic() > until:
-                        raise RuntimeError("No ready receipt")
-                    time.sleep(0.001)
-                ready = (clock.mach_absolute_time() * NS_PER_TICK * 1e-9 - begin) * 1000
+                ready = None
+                if wait_ready:
+                    until = time.monotonic() + 30
+                    while not any(not f.name.startswith(".") for f in (out / "ready").iterdir()):
+                        if p.poll() is not None or time.monotonic() > until:
+                            raise RuntimeError("No ready receipt")
+                        time.sleep(0.001)
+                    ready = (clock.mach_absolute_time() * NS_PER_TICK * 1e-9 - begin) * 1000
                 if p.wait(timeout=135) != 0:
                     raise RuntimeError(f"Unexpected return {p.returncode}")
             finally:
@@ -208,10 +210,10 @@ def counters(lines, start="start", end="finish"):
     return r
 
 
-def validate(out, old, project, kind, n, result):
+def validate(out, old, project, kind, n, result, build=None):
     state = [
         json.loads(p.read_bytes())
-        for p in (out / "state").rglob("*.json")
+        for p in (out / profile(out, build)).rglob("*.json")
         if p.parent.parent.name == "windows" and p.name != "settings.json"
     ]
     if len(state) != 1:
@@ -340,7 +342,8 @@ def compositor(lines, begin, launching):
     )
 
 
-def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False, window=False):
+def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False, window=False,
+          build=None, wait_ready=True):
     out.mkdir(parents=True)
     name = exe.name
     r = dict(
@@ -361,7 +364,9 @@ def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False,
             kind,
             old,
             window,
+            wait_ready,
         )
+        profile(out, build)
         log = (out / "log").read_text(errors="replace").splitlines()
         if window:
             r.update(compositor(log, begin, kind == "launch"))
@@ -403,7 +408,7 @@ def trial(exe, fixtures, out, kind, project, n, expected, shot, resources=False,
                 if not picture.is_file() or picture.stat().st_size < 1024:
                     raise RuntimeError("Missing capture")
                 r["capture_sha256"] = hashlib.sha256(picture.read_bytes()).hexdigest()
-            validate(out, old, project, kind, n, r)
+            validate(out, old, project, kind, n, r, build)
         r["valid"] = True
     except (ValueError, RuntimeError, KeyError, IndexError, subprocess.SubprocessError) as e:
         r.update(valid=False, error=str(e))

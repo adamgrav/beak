@@ -121,6 +121,9 @@ def main():
         ):
             parser.error("Unrecognized build or driver mismatch. Rebuild in a fresh directory.")
         binaries[name] = record
+    # RC1 doesn't produce the updater's file. Keep the parent process out
+    # of the polling loop for every build in these series.
+    wait_ready = not any(meta.get("entry") == "beak.rc1.main" for meta in binaries.values())
     target.mkdir(parents=True)
     fixtures = target / "fixtures"
     expected = prepare(fixtures)
@@ -128,6 +131,7 @@ def main():
         timestamp=datetime.datetime.now().astimezone().isoformat(),
         machine=machine(),
         builds=binaries,
+        wait_ready=wait_ready,
         seed=args.seed,
         rounds=args.rounds,
         events=args.events,
@@ -163,6 +167,8 @@ def main():
                         args.pictures,
                         args.resources_only,
                         args.window_samples,
+                        binaries[name],
+                        wait_ready,
                     )
                     row.update(block=index, case=case, position=position)
                     print(json.dumps(row, separators=(",", ":")), file=stream, flush=True)

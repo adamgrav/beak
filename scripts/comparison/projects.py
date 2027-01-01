@@ -5,6 +5,20 @@ import subprocess
 from pathlib import Path
 
 
+def profile(out, build=None):
+    """Select the entry point's real state tree inside the synthetic home."""
+    entry = (build or {}).get("entry", "beak.main")
+    if entry == "beak.main":
+        return Path("state")
+    if entry != "beak.rc1.main":
+        raise ValueError("Unknown entry point")
+    if any((out / "state").iterdir()):
+        raise ValueError("The private app touched the regular profile")
+    if (out / "ready").exists() and any((out / "ready").iterdir()):
+        raise ValueError("Unexpected updater receipt in a private trial")
+    return Path("home/Library/Application Support/Beak Blood RC1")
+
+
 def environment(home, fence):
     for sub in ("home", "config", "state", "ready", "temp", "feed"):
         (home / sub).mkdir(parents=True, exist_ok=True)

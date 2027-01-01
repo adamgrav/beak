@@ -11,7 +11,7 @@ from statistics import median
 
 from build import CANDIDATES, HERE, digest
 from measure import NS_PER_TICK, clock, compositor, launch
-from projects import code, contents, environment, make, verify
+from projects import code, contents, environment, make, profile, verify
 from run import machine, orders
 
 WIDTH, HEIGHT = 340, 60
@@ -53,9 +53,9 @@ def now():
     return clock.mach_absolute_time() * NS_PER_TICK * 1.0e-9
 
 
-def restore(out, root, old, extra):
+def restore(out, root, old, extra, build=None):
     """Use disposable state with one open draft. Nothing points to the user's files."""
-    path = out / "state/windows/previous"
+    path = out / profile(out, build) / "windows/previous"
     path.mkdir(mode=0o700, parents=True)
     disk = old[LABEL].decode()
     text = PREFIX + disk
@@ -134,8 +134,8 @@ def score(images, refs):
     return values
 
 
-def check_state(out, expected, old, extra):
-    (kept,) = (json.loads(p.read_bytes()) for p in (out / "state/windows").glob("*/*.json"))
+def check_state(out, expected, old, extra, build=None):
+    (kept,) = (json.loads(p.read_bytes()) for p in (out / profile(out, build) / "windows").glob("*/*.json"))
     (draft,) = kept["drafts"]
     tabs = kept["tabs"]
     typed = expected != PREFIX + old[LABEL].decode()
@@ -150,7 +150,7 @@ def check_state(out, expected, old, extra):
     return hashlib.sha256(draft["text"].encode()).hexdigest()
 
 
-def trial(base, folder, name, block, delay, root, old, extra):
+def trial(base, folder, name, block, delay, root, old, extra, build):
     exe = base / "bin" / name
     out = folder / str(block) / name
     verify(root)
@@ -158,7 +158,7 @@ def trial(base, folder, name, block, delay, root, old, extra):
         raise ValueError("Test source changed")
     out.mkdir(parents=True)
     env = environment(out, root.parent)
-    initial = restore(out, root, old, extra)
+    initial = restore(out, root, old, extra, build)
     actions = out / "actions.txt"
     actions.write_text("wait 1850\nshot\nwait 360\nquit\n")
     env.update(
@@ -183,7 +183,7 @@ def trial(base, folder, name, block, delay, root, old, extra):
     data = dict(
         name=name, block=block, delay=delay, begin=begin,
         sent=float(sent[0][2]) if sent else None,
-        draft_sha256=check_state(out, expected, old, extra), capture_sha256=digest(out / "end.png"),
+        draft_sha256=check_state(out, expected, old, extra, build), capture_sha256=digest(out / "end.png"),
         strip_sha256=digest(out / "strips.dat"), log_sha256=digest(out / "log"),
         **launch(lines, begin), **compositor(lines, begin, True),
     )
@@ -249,7 +249,7 @@ def run(base, tag, rounds, names, extra):
         for i in range(-2, rounds):
             for position, name in enumerate(sequence[i % len(sequence)]):
                 delay = {-2: -1, -1: DELAY}.get(i, 0)
-                data = trial(base, folder, name, i, delay, root, old, extra)
+                data = trial(base, folder, name, i, delay, root, old, extra, builds[name])
                 data["position"] = position
                 if i == -2:
                     controls[name] = data

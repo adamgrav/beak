@@ -11,7 +11,7 @@ from pathlib import Path
 
 from build import CANDIDATES, HERE, NAMES, digest
 from measure import counters, quantiles
-from projects import code, contents, environment, make, verify
+from projects import code, contents, environment, make, profile, verify
 
 
 def compile_helpers(base):
@@ -143,7 +143,7 @@ def check_cycles(lines, units, per_cycle):
             raise RuntimeError(f"Incomplete input at cycle {i}")
 
 
-def readout(out, old, kind, units):
+def readout(out, old, kind, units, build=None):
     lines = (out / "log").read_text(errors="replace").splitlines()
     marks = [s.split() for s in lines if s.startswith("LAB mark ")]
     table = {
@@ -175,7 +175,7 @@ def readout(out, old, kind, units):
     if data["size"] != data["size_end"] or data["size"] not in ([1180, 760, 1], [1180, 760, 2]):
         raise RuntimeError("Wrong window")
     data.update(marks=table, sha256=digest(out / "end.png"))
-    doc = state(out)
+    doc = state(out, profile(out, build))
     paths = [k["path"] for k in doc["tabs"]]
     data.update(paths=paths, ended=paths[doc["active"]])
     if kind == "tabs":
@@ -265,7 +265,7 @@ def evidence(out, info, old, kind, units):
     commands = out / "actions.txt"
     if commands.read_text() != script(kind, units):
         raise ValueError("Wrong action sequence")
-    data = readout(out, old, kind, units)
+    data = readout(out, old, kind, units, info)
     data.update(build=info, kind=kind, units=units, script=digest(commands), log=digest(out / "log"))
     if kind in ("output", "terminal"):
         data.update(peer=digest(out / "home/peer.log"))

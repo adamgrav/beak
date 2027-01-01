@@ -88,7 +88,7 @@ def compile_rust(source, name, binary):
     return output(source, "rustc", "--version")
 
 
-def compile_blood(source, binary):
+def compile_blood(source, binary, rc1=False):
     run(source, "git", "init", "-q")
     if binary.name != "blood-original":
         run(source, "scripts/platform.sh")
@@ -100,11 +100,12 @@ def compile_blood(source, binary):
     if text.count(start) != 1:
         raise RuntimeError("Unexpected native dependencies in the Blood package")
     package.write_text(text.replace(start, instead))
-    run(source, "blood", "build", "beak.main", "--release", "-o", binary)
+    entry = "beak.rc1.main" if rc1 else "beak.main"
+    run(source, "blood", "build", entry, "--release", "-o", binary)
     return output(source, "blood", "--version")
 
 
-def inner(source, name, binary, sha):
+def inner(source, name, binary, sha, rc1):
     os.environ.update(
         CARGO_NET_OFFLINE="true",
         GIT_CONFIG_GLOBAL="/dev/null",
@@ -113,7 +114,7 @@ def inner(source, name, binary, sha):
         BLOOD_DB=str(binary.parent.parent / ("blood-db-" + name)),
     )
     compiler = (
-        compile_blood(source, binary)
+        compile_blood(source, binary, rc1)
         if name in ("blood", "blood-original", "blood-next")
         else compile_rust(source, name, binary)
     )
@@ -126,6 +127,8 @@ def inner(source, name, binary, sha):
         binary=digest(binary),
         bytes=binary.stat().st_size,
     )
+    if rc1:
+        record["entry"] = "beak.rc1.main"
     binary.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n")
     print(name, sha[:12], compiler, flush=True)
 
@@ -139,7 +142,10 @@ def main():
     )
     parser.add_argument("--revision", default="HEAD")
     parser.add_argument("--rust-011", action="store_true", help="use the historical 0.1.11 control")
+    parser.add_argument("--rc1", action="store_true", help="use the private RC1 profile for blood-next")
     args = parser.parse_args()
+    if args.rc1 and args.name != "blood-next":
+        parser.error("--rc1 is only for blood-next")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("This comparison needs Apple silicon and macOS 15 or newer.")
     out = args.out.resolve()
@@ -173,11 +179,12 @@ def main():
         args.name,
         binary,
         sha,
+        "rc1" if args.rc1 else "regular",
     )
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 6 and sys.argv[1] == "_compile":
-        inner(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), sys.argv[5])
+    if len(sys.argv) == 7 and sys.argv[1] == "_compile" and sys.argv[6] in ("rc1", "regular"):
+        inner(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), sys.argv[5], sys.argv[6] == "rc1")
     else:
         main()
