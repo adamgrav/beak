@@ -156,3 +156,44 @@ test "ending fidelity and find marks follow the focused pane" {
         assert s.pane.open[0].view.marks.is_empty() && s.beside[0].open[0].view.marks.is_empty()
     }
 }
+
+test "revisiting unchanged matches refreshes the ring, the query and the visible view" {
+    provide { std.sys.Host, repo.FileCalls, repo.Shell.Fixed(["PATH=/usr/bin:/bin"]) } {
+        let root = folder("shared-find-visibility", ["a"])
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write_atomic("$root/a", std.text.repeat("one two\n", 4000))?
+        let tx = Tx {}
+        let s = Window.load(1, .Some(root.clone()), mut tx)
+        s.open("a", .None, true, mut tx)
+        s.open_find(mut tx)
+        s.find.wanted.field.set("one")
+        s.find_changed()
+        assert s.marks.hits.len() == 4000
+        assert s.marks.step((0, 0), false) == .Some(3999)
+        assert s.marks.step((31992, 31995), true) == .Some(0)
+        assert s.marks.step((31992, 31995), false) == .Some(3998)
+        assert s.marks.step((31993, 31993), false) == .Some(3998)
+        assert s.marks.current((31992, 31993)) == .Some(3999)
+        assert s.marks.current((31993, 31994)) == .None
+        s.pane.open[0].edit.select(31995, 31992)
+        for _ in 0..10 { s.mark() }
+        assert s.pane.open[0].view.marks[0].ring is .None
+        assert s.pane.open[0].view.marks[3999].ring is .Some(_)
+        s.pane.open[0].edit.set_caret(0)
+        s.mark()
+        assert s.pane.open[0].view.marks[3999].ring is .None
+        s.find.wanted.field.set("two")
+        s.find_changed()
+        assert s.pane.open[0].view.marks[0].from == 4
+        s.pane.open[0].view.marks.clear()
+        s.mark()
+        assert s.pane.open[0].view.marks.len() == 4000
+        let tabs = std.mem.take(mut s.pane.open)
+        s.mark()
+        assert s.marks.hits.is_empty()
+        s.pane.open = move tabs
+        s.mark()
+        assert s.marks.hits.len() == 4000
+        assert s.pane.open[0].view.marks[3999].from == 31996
+    }
+}

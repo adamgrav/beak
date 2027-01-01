@@ -62,45 +62,85 @@ pub struct Marks {
     pub hits: Vec<repo.Span> = []
     /// What `hits` are of.
     of: Seen = Seen {}
+    on: Option<u64> = .None
     asked: u64 = 1
 }
 
 /// The colour behind a match on `ground`.
 pub fn found_color(on: bool, ground: u32) -> ui.Color { kit.mix(FOUND, if on { 0.40 } else { 0.24 }, ground) }
 
+/// Matches are nonempty and disjoint. Both ends are in increasing order.
+priv fn Marks.bound(m: Marks, place: u64, ends: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = m.hits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let hit = m.hits[mid]
+        let earlier = if ends { hit.end <= place } else { hit.start < place }
+        if earlier { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 /// The match that starts where the selection does.
 pub fn Marks.current(m: Marks, selection: (u64, u64)) -> Option<u64> {
     if selection.0 >= selection.1 { return .None }
-    m.hits.find_index { h => h.start == selection.0 }
+    let i = m.bound(selection.0, false)
+    if i < m.hits.len() && m.hits[i].start == selection.0 { .Some(i) } else { .None }
 }
 
 /// The match after `selection`, or before it, going round at the ends.
 fn Marks.step(m: Marks, selection: (u64, u64), forward: bool) -> Option<u64> {
     if m.hits.is_empty() { return .None }
-    if forward { return .Some(m.hits.find_index({ h => h.start >= selection.1 }) ?? 0) }
-    let i = m.hits.find_index({ h => h.end > selection.0 }) ?? m.hits.len()
+    if forward {
+        let i = m.bound(selection.1, false)
+        return .Some(if i < m.hits.len() { i } else { 0 })
+    }
+    let i = m.bound(selection.0, true)
     .Some(if i == 0 { m.hits.len() - 1 } else { i - 1 })
+}
+
+priv fn found_mark(h: repo.Span, chosen: bool) -> editor.Mark {
+    editor.Mark { from: h.start, to: h.end, color: found_color(chosen, kit.BG), ring: if chosen { .Some(kit.rgb(FOUND)) } else { .None } }
+}
+
+/// Scrolling does not change match spans. Moving a selection changes at most two rings.
+priv fn show_marks(mut marks: Vec<editor.Mark>, hits: [repo.Span], fresh: bool, was: Option<u64>, on: Option<u64>) {
+    if fresh || marks.len() != hits.len {
+        marks.clear()
+        for k in 0..hits.len { marks.push(found_mark(hits[k], on == .Some(k))) }
+    } else if was != on {
+        if was is .Some(i) && i < hits.len { marks[i] = found_mark(hits[i], false) }
+        if on is .Some(i) && i < hits.len { marks[i] = found_mark(hits[i], true) }
+    }
 }
 
 /// Finds the matches in the open file again if there is need to.
 pub fn Window.mark(mut s: Window) {
     let i = s.pane.active
-    if i >= s.pane.open.len() { s.marks.hits.clear(); return }
+    if i >= s.pane.open.len() {
+        s.marks.of = Seen {}
+        s.marks.hits.clear()
+        s.marks.on = .None
+        return
+    }
     let of = Seen { tab: s.pane.open[i].id, rev: s.pane.open[i].edit.rev(), asked: s.marks.asked }
     let range = s.pane.open[i].edit.range()
-    if of != s.marks.of {
+    let fresh = of != s.marks.of
+    if fresh {
         s.marks.of = of
         s.marks.hits = match s.marks.matcher { .Some(m) => m.find(s.pane.open[i].edit.text.all()), .None => [] }
     }
     for b in mut s.pane.open { if b.id != of.tab { b.view.marks.clear(); b.page.page.marks.clear() } }
-    if s.marks.hits.is_empty() { s.pane.open[i].view.marks.clear(); s.pane.open[i].page.page.marks.clear(); return }
     let on = s.marks.current(range)
-    let marks: Vec<editor.Mark> = []
-    for k in 0..s.marks.hits.len() {
-        let (h, chosen) = (s.marks.hits[k], on == .Some(k))
-        marks.push(editor.Mark { from: h.start, to: h.end, color: found_color(chosen, kit.BG), ring: if chosen { .Some(kit.rgb(FOUND)) } else { .None } })
+    if s.pane.open[i].is_page() {
+        s.pane.open[i].view.marks.clear()
+        show_marks(mut s.pane.open[i].page.page.marks, s.marks.hits.view_of(), fresh, s.marks.on, on)
+    } else {
+        s.pane.open[i].page.page.marks.clear()
+        show_marks(mut s.pane.open[i].view.marks, s.marks.hits.view_of(), fresh, s.marks.on, on)
     }
-    if s.pane.open[i].is_page() { s.pane.open[i].page.page.marks = marks } else { s.pane.open[i].view.marks = marks }
+    s.marks.on = on
 }
 
 /// The text selected in the open file, if it is part of one line.
