@@ -21,6 +21,7 @@ The importer keeps the macOS sources, the generated ABI headers and shader libra
 
 - The macOS runner waits for a requested display-link tick instead of polling an animation every 16 ms. AppKit can stop the ticks for a covered window. File changes and explicit timer deadlines still wake the runner.
 - `Shell.wake_at` bounds the next wait without sending a message. The regular recovery snapshot can run on time without redrawing the editor.
+- While opening the initial project windows, the macOS host skips the opening animation and restores each window's AppKit policy immediately after ordering it onscreen. Panels, later windows and Dock reopen keep their usual behavior.
 - The main Metal layer uses two display surfaces to shorten the queue during scrolling. Uploads still use three slots.
 - `mac/metal_mac.m` draws text using the same smoothing weights as AppKit. Monochrome masks vary by luminance. Color emoji keep one shape across text colors. Labels aligned on their cap height use the original outlines. The renderer also shares a conversion table for eight-bit sRGB.
 - The input pass in `paint_text.blood` and `gpu/paint_rect.blood` omits marks that cannot affect hit testing.

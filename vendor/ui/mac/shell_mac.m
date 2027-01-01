@@ -3462,7 +3462,17 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             [s->window orderFrontRegardless];
             [s->window makeKeyWindow];
         } else {
+            // The first Metal frame is already prepared. Make it visible
+            // without a second transition. Preserve the AppKit policy for
+            // subsequent actions on this window, including Dock reopen.
+            bool initial = launch_work && !s->is_panel && !s->window.isVisible;
+            NSWindowAnimationBehavior saved = NSWindowAnimationBehaviorDefault;
+            if (initial) {
+                saved = s->window.animationBehavior;
+                s->window.animationBehavior = NSWindowAnimationBehaviorNone;
+            }
             [s->window makeKeyAndOrderFront:nil];
+            if (initial) s->window.animationBehavior = saved;
             [NSApp activateIgnoringOtherApps:YES];
         }
         if (visible && !s->no_key && s->metal_view && !s->window.attachedSheet) [s->window makeFirstResponder:s->metal_view];
