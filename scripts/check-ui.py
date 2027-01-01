@@ -62,6 +62,13 @@ def verify(checkout, raw):
         runner = Path('ui.app/runner.blood')
         check_preparation(base / runner, ROOT / 'vendor' / runner)
         check_image_limit(base)
+        # Compare partial accessibility updates, including duplicate ids,
+        # with a list model. The adapter has no window or event loop here.
+        order = Path(tmp) / 'a11y-order'
+        subprocess.run(['/usr/bin/clang', '-O2', '-fobjc-arc', '-framework', 'Cocoa',
+                        '-I', ROOT / 'vendor/ui/mac', ROOT / 'scripts/a11y-order.m',
+                        '-o', order], check=True)
+        subprocess.run([order], check=True)
         work = Path(tmp) / 'blood'
         work.mkdir()
         with subprocess.Popen(['git', '-C', checkout, 'archive', 'HEAD'],

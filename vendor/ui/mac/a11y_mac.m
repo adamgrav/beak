@@ -96,40 +96,43 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return s;
 }
 
+// These properties are private to the cache. Keep the public AppKit
+// accessibility methods dynamically dispatched.
 @interface UiA11yElement : NSAccessibilityElement
-@property (nonatomic, weak)   UiA11yStore *store;
-@property (nonatomic, assign) uint64_t     nodeId;
-@property (nonatomic, assign) uint64_t     parentId;
-@property (nonatomic, assign) uint8_t      roleRaw;
-@property (nonatomic, assign) uint8_t      flagsRaw;
-@property (nonatomic, assign) float        relX;
-@property (nonatomic, assign) float        relY;
-@property (nonatomic, assign) float        relW;
-@property (nonatomic, assign) float        relH;
-@property (nonatomic, assign) uint32_t     posInSet;
-@property (nonatomic, assign) uint32_t     setSize;
-@property (nonatomic, assign) uint32_t     splitterLimits;
-@property (nonatomic, copy)   NSString    *labelText;
-@property (nonatomic, copy)   NSString    *valueText;
-@property (nonatomic, assign) NSUInteger   orderIndex;
-@property (nonatomic, assign) uint64_t     seenSeq;
-@property (nonatomic, assign) uint64_t     addedSeq;
-@property (nonatomic, assign) uint8_t      visitState;
-@property (nonatomic, strong) NSMutableArray<UiA11yElement *> *childList;
+@property (nonatomic, direct, weak)   UiA11yStore *store;
+@property (nonatomic, direct, assign) uint64_t     nodeId;
+@property (nonatomic, direct, assign) uint64_t     parentId;
+@property (nonatomic, direct, assign) uint8_t      roleRaw;
+@property (nonatomic, direct, assign) uint8_t      flagsRaw;
+@property (nonatomic, direct, assign) float        relX;
+@property (nonatomic, direct, assign) float        relY;
+@property (nonatomic, direct, assign) float        relW;
+@property (nonatomic, direct, assign) float        relH;
+@property (nonatomic, direct, assign) uint32_t     posInSet;
+@property (nonatomic, direct, assign) uint32_t     setSize;
+@property (nonatomic, direct, assign) uint32_t     splitterLimits;
+@property (nonatomic, direct, copy)   NSString    *labelText;
+@property (nonatomic, direct, copy)   NSString    *valueText;
+@property (nonatomic, direct, assign) NSUInteger   orderIndex;
+@property (nonatomic, direct, assign) uint64_t     seenSeq;
+@property (nonatomic, direct, assign) uint64_t     addedSeq;
+@property (nonatomic, direct, assign) uint64_t     beforeId;
+@property (nonatomic, direct, assign) uint8_t      visitState;
+@property (nonatomic, direct, strong) NSMutableArray<UiA11yElement *> *childList;
 - (void)invalidateElement;
 @end
 
 @interface UiA11yStore : NSObject
-@property (nonatomic, weak)   NSView *hostView;
-@property (nonatomic, assign) UiA11yActionCb actionCb;
-@property (nonatomic, assign) void *actionCtx;
-@property (nonatomic, assign) float uiScale;
-@property (nonatomic, assign) uint64_t focusId;
-@property (nonatomic, assign) uint64_t updateSeq;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, UiA11yElement *> *byId;
-@property (nonatomic, strong) NSMutableArray<UiA11yElement *> *order;
-@property (nonatomic, strong) NSMutableArray<UiA11yElement *> *roots;
-@property (nonatomic, strong) NSMutableSet<UiA11yElement *> *textFields;
+@property (nonatomic, direct, weak)   NSView *hostView;
+@property (nonatomic, direct, assign) UiA11yActionCb actionCb;
+@property (nonatomic, direct, assign) void *actionCtx;
+@property (nonatomic, direct, assign) float uiScale;
+@property (nonatomic, direct, assign) uint64_t focusId;
+@property (nonatomic, direct, assign) uint64_t updateSeq;
+@property (nonatomic, direct, strong) NSMutableDictionary<NSNumber *, UiA11yElement *> *byId;
+@property (nonatomic, direct, strong) NSMutableArray<UiA11yElement *> *order;
+@property (nonatomic, direct, strong) NSMutableArray<UiA11yElement *> *roots;
+@property (nonatomic, direct, strong) NSMutableSet<UiA11yElement *> *textFields;
 - (NSRect)viewFrameForElement:(UiA11yElement *)el;
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
@@ -712,6 +715,9 @@ bool ui_mac_a11y_update(
         uint64_t seq = next_update_seq(st);
         NSUInteger distinct_count = 0;
         bool has_new = false;
+        // New elements form a suffix in first-seen order until the merge below.
+        NSUInteger old_count = st.order.count;
+        NSUInteger pending = old_count;
         bool existing_reordered = false;
         bool full_reordered = false;
         NSUInteger prev_existing_idx = 0;
@@ -741,6 +747,9 @@ bool ui_mac_a11y_update(
                 distinct_count++;
                 NSUInteger idx = el.orderIndex;
                 if (!is_new) {
+                    // Anchor the pending run at the next distinct survivor. Keep
+                    // its id since the old slots can still be permuted below.
+                    while (pending < st.order.count) st.order[pending++].beforeId = n->id;
                     if (have_prev_existing && idx < prev_existing_idx) existing_reordered = true;
                     prev_existing_idx = idx;
                     have_prev_existing = true;
@@ -843,33 +852,23 @@ bool ui_mac_a11y_update(
                 }
             }
             if (has_new && full_reordered) {
-                uint64_t nseq = next_update_seq(st);
-                NSMutableDictionary<NSNumber *, NSMutableArray<UiA11yElement *> *> *before = [NSMutableDictionary dictionary];
-                NSMutableArray<UiA11yElement *> *pending_new = [NSMutableArray array];
-                for (uint64_t i = 0; i < node_count; i++) {
-                    if (nodes[i].id == 0uLL) continue;
-                    NSNumber *k = @(nodes[i].id);
-                    UiA11yElement *el = st.byId[k];
-                    if (!el || el.seenSeq == nseq) continue;
-                    el.seenSeq = nseq;
-                    if (el.addedSeq == seq) {
-                        [pending_new addObject:el];
-                    } else if (pending_new.count > 0) {
-                        before[k] = pending_new;
-                        pending_new = [NSMutableArray array];
-                    }
-                }
-                NSMutableArray<UiA11yElement *> *rebuilt = [NSMutableArray arrayWithCapacity:st.order.count];
-                for (UiA11yElement *el in st.order) {
-                    if (el.addedSeq == seq) continue;
-                    for (UiA11yElement *added in before[@(el.nodeId)]) {
+                // Both subsequences are in order now. Merge them without boxing
+                // every id in the accessibility tree on a partial scroll update.
+                NSArray<UiA11yElement *> *order = st.order;
+                NSMutableArray<UiA11yElement *> *rebuilt = [NSMutableArray arrayWithCapacity:order.count];
+                NSUInteger next = old_count;
+                for (NSUInteger i = 0; i < old_count; i++) {
+                    UiA11yElement *el = order[i];
+                    while (next < order.count && order[next].beforeId == el.nodeId) {
+                        UiA11yElement *added = order[next++];
                         added.orderIndex = rebuilt.count;
                         [rebuilt addObject:added];
                     }
                     el.orderIndex = rebuilt.count;
                     [rebuilt addObject:el];
                 }
-                for (UiA11yElement *added in pending_new) {
+                while (next < order.count) {
+                    UiA11yElement *added = order[next++];
                     added.orderIndex = rebuilt.count;
                     [rebuilt addObject:added];
                 }
